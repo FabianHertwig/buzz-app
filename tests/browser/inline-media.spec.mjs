@@ -17,7 +17,7 @@ test("media opens fullscreen under inline, as under tabs, without a history step
   await context.route("**/api/relay/primary/media?**", (route) =>
     route.fulfill({
       path: fileURLToPath(
-        new URL("../../public/shell-gradient.png", import.meta.url),
+        new URL("../fixtures/attachment-media/portrait.png", import.meta.url),
       ),
       contentType: "image/png",
     }),
@@ -100,7 +100,7 @@ test.describe("From an inline thread", () => {
     await context.route("**/api/relay/primary/media?**", (route) =>
       route.fulfill({
         path: fileURLToPath(
-          new URL("../../public/shell-gradient.png", import.meta.url),
+          new URL("../fixtures/attachment-media/portrait.png", import.meta.url),
         ),
         contentType: "image/png",
       }),

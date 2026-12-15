@@ -194,6 +194,7 @@ Object.assign(window, {
     },
     state: (status: "connected" | "retrying") =>
       traffic.state({ status, routes: [] }),
+    established: () => traffic.established(),
     settle: () =>
       finishPublish?.(
         'response:{"run_id":"33333333-3333-4333-8333-333333333333"}',

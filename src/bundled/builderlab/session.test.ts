@@ -6,6 +6,8 @@ import {
   createNativeSession,
   followCommunity,
   sessionSite,
+  signInAgain,
+  SIGN_OUT_WAIT_MS,
   type BuilderlabSession,
 } from "./session";
 
@@ -185,7 +187,6 @@ it("keeps permissions at most a minute old as the session is read, without retir
         capabilities: {
           can_use_remote_agents: false,
           can_use_builderlab_decisions: true,
-          can_delete_buzz_communities: true,
         },
       }),
     });
@@ -342,6 +343,7 @@ it("follows the selected community to its own sign-in server, else the build's",
       identityOrigin: "https://peer.example",
       apiBasePath: "/goose/",
       organization: "Example",
+      communityHosts: ["peer.example", "*.peer.example"],
     },
   });
   const forCommunity = vi.fn((origin: string) =>
@@ -383,6 +385,9 @@ it("follows the selected community to its own sign-in server, else the build's",
   // Told apart from the build's by host.
   expect(session.providerName).toBe("Example");
   expect(agents.providerName).toBe("peer.example");
+  // New communities are created under its wildcard host; the build's has none.
+  expect(agents.hostSuffix).toBe("peer.example");
+  expect(session.hostSuffix).toBeUndefined();
   expect(session.snapshot().account?.subject).toBe("build");
   // Its calls go out through the plugin's own identity, naming the community.
   expect(build.request).toHaveBeenLastCalledWith({
@@ -495,4 +500,75 @@ it("names the build's site, else the selected server's origin, for usage and bil
     "https://peer.example/",
   );
   vi.unstubAllEnvs();
+});
+
+it("signs in again only after its own sign-out lands, keeping no wait behind", async () => {
+  const h = federatedFixture();
+  h.request.mockResolvedValue(me("user"));
+  h.publish({ status: "signed-in", revision: "user:1" });
+  const session = createNativeSession(h.service);
+  await expect.poll(() => session.snapshot().status).toBe("signed-in");
+  signInAgain(session);
+  expect(h.service.signOut).toHaveBeenCalledOnce();
+  await expect.poll(() => h.service.signIn).toHaveBeenCalledOnce();
+  await expect.poll(() => session.snapshot().status).toBe("signed-in");
+  // A later sign-out, by the person, starts nothing.
+  session.signOut();
+  await expect.poll(() => session.snapshot().status).toBe("signed-out");
+  expect(h.service.signIn).toHaveBeenCalledOnce();
+  session.dispose();
+});
+
+it("starts no sign-in once the session has moved to another server", async () => {
+  const h = federatedFixture();
+  h.request.mockResolvedValue(me("user"));
+  h.publish({ status: "signed-in", revision: "user:1" });
+  const session = createNativeSession(h.service);
+  await expect.poll(() => session.snapshot().status).toBe("signed-in");
+  // Hold the sign-out so the server can change before it lands.
+  const signOut = vi.mocked(h.service.signOut);
+  const land = deferred<void>();
+  const original = signOut.getMockImplementation();
+  signOut.mockImplementationOnce(async (options) => {
+    await land.promise;
+    return original?.(options) as never;
+  });
+  let target: string | undefined;
+  signInAgain({
+    ...session,
+    get target() {
+      return target;
+    },
+  });
+  // The selected community moves to another server before the sign-out lands.
+  target = "https://peer.example/goose";
+  land.resolve();
+  await expect.poll(() => session.snapshot().status).toBe("signed-out");
+  expect(h.service.signIn).not.toHaveBeenCalled();
+  session.dispose();
+});
+
+it("starts no sign-in when its sign-out never lands", async () => {
+  vi.useFakeTimers();
+  try {
+    const h = federatedFixture();
+    h.request.mockResolvedValue(me("user"));
+    h.publish({ status: "signed-in", revision: "user:1" });
+    const session = createNativeSession(h.service);
+    await vi.waitFor(() => expect(session.snapshot().status).toBe("signed-in"));
+    vi.mocked(h.service.signOut).mockImplementationOnce(async () =>
+      h.service.snapshot(),
+    );
+    signInAgain(session);
+    vi.advanceTimersByTime(SIGN_OUT_WAIT_MS);
+    // Signing out much later, by hand, doesn't start a sign-in either.
+    session.signOut();
+    await vi.waitFor(() =>
+      expect(session.snapshot().status).toBe("signed-out"),
+    );
+    expect(h.service.signIn).not.toHaveBeenCalled();
+    session.dispose();
+  } finally {
+    vi.useRealTimers();
+  }
 });

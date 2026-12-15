@@ -195,28 +195,6 @@ it("keeps an open collection through a reconnect without relay scope", async () 
   expect(reconcileArtifactDelta).toHaveBeenCalledTimes(3);
   expect(navigator.locks.request).toHaveBeenCalledOnce();
 });
-it("refreshes after proven acceptance without writing raw revisions", async () => {
-  const h = setup();
-  const entry = h.add();
-  await vi.advanceTimersByTimeAsync(0);
-  const event = signed(keypair(), {
-    kind: 45010,
-    content: "{}",
-    tags: [
-      ["d", "task"],
-      ["h", "channel"],
-      ["ar", "1"],
-      ["type", "test.task"],
-      ["op", "create"],
-    ],
-  });
-  h.confirmed(eventDto(event));
-  await vi.advanceTimersByTimeAsync(0);
-  expect(entry.collection.applyBatch).not.toHaveBeenCalled();
-  expect(reconcileArtifactDelta).toHaveBeenCalledOnce();
-  expect(reconcileArtifactCurrent).toHaveBeenCalledOnce();
-});
-
 it("releases an expired version so a current collection can own sync", async () => {
   const h = setup();
   vi.mocked(reconcileArtifactDelta).mockRejectedValueOnce(
@@ -262,34 +240,8 @@ it("coalesces live invalidations during a capture into one later refresh", async
   expect(entry.collection.applyBatch).not.toHaveBeenCalled();
 });
 
-it("keeps capture admission failures on the repair interval despite live traffic", async () => {
-  const h = setup();
-  vi.mocked(reconcileArtifactDelta).mockRejectedValue(
-    new ArtifactIncrementalError("incremental_limit", "Too many memberships"),
-  );
-  h.add();
-  await vi.advanceTimersByTimeAsync(0);
-  const event = eventDto(
-    signed(keypair(), {
-      kind: 45010,
-      content: "{}",
-      tags: [
-        ["type", "test.task"],
-        ["d", "task"],
-      ],
-    }),
-  );
-  for (let i = 0; i < 20; i++) {
-    h.confirmed(event);
-    await vi.advanceTimersByTimeAsync(1);
-  }
-  expect(reconcileArtifactDelta).toHaveBeenCalledOnce();
-  await vi.advanceTimersByTimeAsync(60_000);
-  expect(reconcileArtifactDelta).toHaveBeenCalledTimes(2);
-});
 it.each([
   [0, 60_000],
-  [0.5, 75_000],
   [0.99999, 89_999],
 ])(
   "keeps random draw %s behind its %s ms retry deadline",

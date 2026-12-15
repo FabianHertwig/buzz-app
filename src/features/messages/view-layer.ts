@@ -15,8 +15,9 @@ export type PanelLayer = Extract<OpenLayer, { target: string }>;
 export type PanelLayerContent = Readonly<{
   title: string;
   content: ReactNode;
-  /** Close the layer and open the panel as a tab. */
-  openAsTab(): void;
+  openingTrigger: HTMLElement | null;
+  /** Close the layer and open the panel in the side pane. */
+  moveToSidePanel(): void;
 }>;
 /** A page whose address carries the open layer: opening and closing it are
  * navigation. Without one, a details message opens in place and panels open

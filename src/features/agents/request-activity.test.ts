@@ -1,7 +1,8 @@
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { publishStable } from "../../shared/freeze-array";
 import { activityTranscript } from "./activity-transcript";
 import type { ActivityTurn } from "./activity";
-import { requestActivity } from "./request-activity";
+import { requestActivity, triggeredAgents } from "./request-activity";
 
 const agent = "a".repeat(64);
 const trigger = "b".repeat(64);
@@ -217,4 +218,32 @@ it("answers each request, agent and channel of a shared records array on its own
   expect(turnIds(other, "c", trigger)).toEqual([]);
   expect(turnIds(agent, "elsewhere", trigger)).toEqual([]);
   expect(turnIds(agent, "c", [trigger])).toEqual(["t"]);
+});
+
+afterEach(() => vi.unstubAllEnvs());
+
+it("caches a transcript for a published records array in a production build", () => {
+  vi.stubEnv("DEV", false);
+  const records = publishStable([
+    record(1, [
+      event("turn_started", "t", 1, { triggeringEventIds: [trigger] }),
+    ]),
+  ]);
+  expect(Object.isFrozen(records)).toBe(false);
+  const scope = { agent, channelId: "c" };
+  expect(activityTranscript(records, scope)).toBe(
+    activityTranscript(records, scope),
+  );
+  expect(activityTranscript([...records], scope)).not.toBe(
+    activityTranscript([...records], scope),
+  );
+});
+
+it("keeps one trigger index per published turns array in a production build", () => {
+  vi.stubEnv("DEV", false);
+  const turn = { agent, channelId: "c", triggeringEventIds: [trigger] };
+  const published = publishStable([turn]);
+  expect(triggeredAgents(published)).toBe(triggeredAgents(published));
+  const unpublished = [turn];
+  expect(triggeredAgents(unpublished)).not.toBe(triggeredAgents(unpublished));
 });

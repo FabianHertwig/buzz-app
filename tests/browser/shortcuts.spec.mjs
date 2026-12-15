@@ -680,7 +680,7 @@ test("Settings → Shortcuts rebinds a plugin shortcut live, blocks host conflic
 test("shortcut capture keeps its title and keyboard focus visible, with neutral notices and a Tab exit", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.goto(app.origin);
   const modifier = await mod(page);
   await button(page, "Search Buzz").waitFor();
@@ -695,111 +695,351 @@ test("shortcut capture keeps its title and keyboard focus visible, with neutral 
     name: "Open Settings",
     exact: true,
   });
-  for (const mode of ["light", "dark"]) {
-    await page.evaluate((mode) => {
-      document.documentElement.dataset.colorMode = mode;
-    }, mode);
-    for (const width of [390, 800, 1280]) {
-      await page.setViewportSize({ width, height: 950 });
-      for (const scale of [1, 2]) {
-        await page.evaluate(
-          (scale) =>
-            document.documentElement.style.setProperty(
-              "--buzz-text-scale",
-              String(scale),
-            ),
-          scale,
+  for (const width of [390, 800, 1280]) {
+    await page.setViewportSize({ width, height: 950 });
+    for (const scale of [1, 2]) {
+      await page.evaluate(
+        (scale) =>
+          document.documentElement.style.setProperty(
+            "--buzz-text-scale",
+            String(scale),
+          ),
+        scale,
+      );
+      // Enter capture through real keyboard navigation, not a pointer click.
+      await change.focus();
+      await page.keyboard.press("Shift+Tab");
+      await page.keyboard.press("Tab");
+      await expect(change).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(input).toBeFocused();
+      await expect(input).toHaveCSS("outline-style", "solid");
+      await expect(input).toHaveCSS("outline-width", "2px");
+      await expect(input).toHaveAccessibleDescription(/Press Escape to cancel/);
+      const focusColor = await input.evaluate((element) => {
+        const probe = document.createElement("span");
+        probe.style.color = "var(--border-focus)";
+        element.parentElement.append(probe);
+        const color = getComputedStyle(probe).color;
+        probe.remove();
+        return color;
+      });
+      await expect(input).toHaveCSS("outline-color", focusColor);
+      await page.evaluate(() => document.fonts.ready);
+      const headingBox = await title.boundingBox();
+      const inputBox = await input.boundingBox();
+      const rowBox = await row.boundingBox();
+      const textBoxes = await title.evaluate((element) => {
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        return [...range.getClientRects()].map(({ x, y, width, height }) => ({
+          x,
+          y,
+          width,
+          height,
+        }));
+      });
+      for (const box of textBoxes) {
+        expect(box.x + box.width).toBeLessThanOrEqual(
+          headingBox.x + headingBox.width + 1,
         );
-        // Enter capture through real keyboard navigation, not a pointer click.
-        await change.focus();
-        await page.keyboard.press("Shift+Tab");
-        await page.keyboard.press("Tab");
-        await expect(change).toBeFocused();
-        await page.keyboard.press("Enter");
-        await expect(input).toBeFocused();
-        await expect(input).toHaveCSS("outline-style", "solid");
-        await expect(input).toHaveCSS("outline-width", "2px");
-        await expect(input).toHaveAccessibleDescription(
-          /Press Escape to cancel/,
-        );
-        const focusColor = await input.evaluate((element) => {
-          const probe = document.createElement("span");
-          probe.style.color = "var(--border-focus)";
-          element.parentElement.append(probe);
-          const color = getComputedStyle(probe).color;
-          probe.remove();
-          return color;
-        });
-        await expect(input).toHaveCSS("outline-color", focusColor);
-        await page.evaluate(() => document.fonts.ready);
-        const headingBox = await title.boundingBox();
-        const inputBox = await input.boundingBox();
-        const rowBox = await row.boundingBox();
-        const textBoxes = await title.evaluate((element) => {
-          const range = document.createRange();
-          range.selectNodeContents(element);
-          return [...range.getClientRects()].map(({ x, y, width, height }) => ({
-            x,
-            y,
-            width,
-            height,
-          }));
-        });
-        for (const box of textBoxes) {
-          expect(box.x + box.width).toBeLessThanOrEqual(
-            headingBox.x + headingBox.width + 1,
-          );
-          expect(
-            box.y + box.height <= inputBox.y || box.x + box.width <= inputBox.x,
-          ).toBe(true);
-        }
         expect(
-          headingBox.y + headingBox.height <= inputBox.y ||
-            headingBox.x + headingBox.width <= inputBox.x,
+          box.y + box.height <= inputBox.y || box.x + box.width <= inputBox.x,
         ).toBe(true);
-        for (const box of [
-          inputBox,
-          await button(row, "Cancel changing Open Settings").boundingBox(),
-        ]) {
-          expect(box.x).toBeGreaterThanOrEqual(rowBox.x);
-          expect(box.x + box.width).toBeLessThanOrEqual(
-            rowBox.x + rowBox.width,
-          );
-        }
-        // A rejected chord stays in capture, announces why, and stays neutral.
-        await page.keyboard.press(`${modifier}+k`);
-        const alert = row.getByRole("alert");
-        await expect(alert).toContainText("already used by Search Buzz");
-        await expect(input).toHaveAccessibleDescription(
-          /already used by Search Buzz/,
-        );
-        await expect(alert).toHaveCSS(
-          "color",
-          await title.evaluate((el) => getComputedStyle(el).color),
-        );
-        if (scale === 1)
-          await page.screenshot({
-            path: testInfo.outputPath(`capture-${mode}-${width}.png`),
-          });
-        await page.keyboard.press("Tab");
-        await expect(input).toHaveCount(0);
-        await expect(change).toBeFocused();
-        await page.keyboard.press("Enter");
-        await expect(input).toBeFocused();
-        await page.keyboard.press("Escape");
-        await expect(change).toBeFocused();
       }
+      expect(
+        headingBox.y + headingBox.height <= inputBox.y ||
+          headingBox.x + headingBox.width <= inputBox.x,
+      ).toBe(true);
+      for (const box of [
+        inputBox,
+        await button(row, "Cancel changing Open Settings").boundingBox(),
+      ]) {
+        expect(box.x).toBeGreaterThanOrEqual(rowBox.x);
+        expect(box.x + box.width).toBeLessThanOrEqual(rowBox.x + rowBox.width);
+      }
+      // A rejected chord stays in capture, announces why, and stays neutral.
+      await page.keyboard.press(`${modifier}+k`);
+      const alert = row.getByRole("alert");
+      await expect(alert).toContainText("already used by Search Buzz");
+      await expect(input).toHaveAccessibleDescription(
+        /already used by Search Buzz/,
+      );
+      await expect(alert).toHaveCSS(
+        "color",
+        await title.evaluate((el) => getComputedStyle(el).color),
+      );
+      await page.keyboard.press("Tab");
+      await expect(input).toHaveCount(0);
+      await expect(change).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(input).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(change).toBeFocused();
     }
-    await page.keyboard.press("Enter");
-    await expect(input).toBeFocused();
-    await page.keyboard.press(`${modifier}+z`);
-    await expect(row.getByRole("alert")).toContainText(
-      "message editor handles",
-    );
-    await expect(row.getByRole("alert")).toHaveCSS(
-      "color",
-      await title.evaluate((el) => getComputedStyle(el).color),
-    );
-    await button(row, "Reset shortcut for Open Settings").click();
   }
+  await page.keyboard.press("Enter");
+  await expect(input).toBeFocused();
+  await page.keyboard.press(`${modifier}+z`);
+  await expect(row.getByRole("alert")).toContainText("message editor handles");
+  await expect(row.getByRole("alert")).toHaveCSS(
+    "color",
+    await title.evaluate((el) => getComputedStyle(el).color),
+  );
+  await button(row, "Reset shortcut for Open Settings").click();
+});
+
+test.describe("surface reload", () => {
+  test.use({ enabledPlugins: ["fixture.surface-reload"] });
+
+  test("Mod+R refreshes only the visible eligible page, obeys remaps, and falls back elsewhere and after disable", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    const modifier = await mod(page);
+    const sessionGeneration = () =>
+      page.evaluate(() => window.fixtureRelay?.snapshot().generation ?? -1);
+    const waitForCommunityReload = async (before) => {
+      await expect.poll(sessionGeneration).toBeGreaterThan(before);
+      await expect
+        .poll(() => page.evaluate(() => window.fixtureRelay?.snapshot().status))
+        .toBe("ready");
+      return sessionGeneration();
+    };
+
+    let generation = await sessionGeneration();
+    expect(generation).toBeGreaterThan(0);
+
+    const observed = () => page.evaluate(() => window.fixtureReload);
+    await expect.poll(observed).toEqual({ commands: 0, mounts: 0 });
+    // Activation owns the observer: no plugin page has ever mounted in this chat.
+    await page.keyboard.press(`${modifier}+r`);
+    generation = await waitForCommunityReload(generation);
+    await expect.poll(observed).toEqual({ commands: 1, mounts: 0 });
+
+    // On Reload surface A, real Mod+R refreshes only surface A and keeps its draft.
+    await openPage(page, "Reload surface A");
+    const status = page.getByRole("main").getByRole("status");
+    await expect(status).toHaveText("First reloads: 0; Second reloads: 0");
+    const draftA = page.getByRole("textbox", {
+      name: "Reload surface A draft",
+    });
+    await draftA.fill("Draft A");
+    await page.keyboard.press(`${modifier}+r`);
+    await expect(status).toHaveText("First reloads: 1; Second reloads: 0");
+    await expect.poll(async () => (await observed()).commands).toBe(2);
+    await expect(draftA).toHaveValue("Draft A");
+    expect(await sessionGeneration()).toBe(generation);
+
+    // Switching to Reload surface B disposes surface A's handler and refreshes only surface B.
+    await openPage(page, "Reload surface B");
+    await expect(status).toHaveText("First reloads: 1; Second reloads: 0");
+    const draftB = page.getByRole("textbox", {
+      name: "Reload surface B draft",
+    });
+    await draftB.fill("Draft B");
+    await page.keyboard.press(`${modifier}+r`);
+    await expect(status).toHaveText("First reloads: 1; Second reloads: 1");
+    await expect.poll(async () => (await observed()).commands).toBe(3);
+    await expect(draftB).toHaveValue("Draft B");
+    expect(await sessionGeneration()).toBe(generation);
+
+    // Returning false from the visible page falls back to ordinary community reload.
+    const handleReload = page.getByRole("checkbox", { name: "Handle reload" });
+    await handleReload.uncheck();
+    await page.keyboard.press(`${modifier}+r`);
+    generation = await waitForCommunityReload(generation);
+    await expect(status).toHaveText("First reloads: 1; Second reloads: 1");
+    await expect.poll(async () => (await observed()).commands).toBe(4);
+    await handleReload.check();
+
+    // Behind Search Buzz modal, the covered page does not handle Mod+R; community reload runs.
+    await button(page, "Search Buzz").click();
+    await expect(
+      page.getByRole("dialog", { name: "Search Buzz" }),
+    ).toBeVisible();
+    await page.keyboard.press(`${modifier}+r`);
+    generation = await waitForCommunityReload(generation);
+    await page.keyboard.press("Escape");
+    await expect(
+      page.getByRole("dialog", { name: "Search Buzz", includeHidden: true }),
+    ).toHaveCount(0);
+    await expect(status).toHaveText("First reloads: 1; Second reloads: 1");
+
+    // Native <dialog> modality in both light DOM and open shadow DOM:
+    // dialog.show() (modeless) keeps page reload available, while dialog.showModal()
+    // falls back to ordinary community reload until closed.
+    for (const mode of ["light", "shadow"]) {
+      await page.evaluate((targetMode) => {
+        const dialog = document.createElement("dialog");
+        dialog.id = "surface-reload-native-dialog";
+        const action = document.createElement("button");
+        action.type = "button";
+        action.textContent = "Native dialog action";
+        dialog.append(action);
+        if (targetMode === "shadow") {
+          const host = document.createElement("div");
+          host.id = "surface-reload-shadow-host";
+          host.attachShadow({ mode: "open" }).append(dialog);
+          document.body.append(host);
+        } else {
+          document.body.append(dialog);
+        }
+        dialog.show();
+        action.focus();
+      }, mode);
+      const beforeModeless = mode === "light" ? 1 : 2;
+      await page.keyboard.press(`${modifier}+r`);
+      await expect(status).toHaveText(
+        `First reloads: 1; Second reloads: ${beforeModeless + 1}`,
+      );
+      expect(await sessionGeneration()).toBe(generation);
+
+      await page.evaluate((targetMode) => {
+        const dialog =
+          targetMode === "shadow"
+            ? document
+                .getElementById("surface-reload-shadow-host")
+                ?.shadowRoot?.getElementById("surface-reload-native-dialog")
+            : document.getElementById("surface-reload-native-dialog");
+        dialog.close();
+        dialog.showModal();
+      }, mode);
+      await page.keyboard.press(`${modifier}+r`);
+      generation = await waitForCommunityReload(generation);
+      await expect(status).toHaveText(
+        `First reloads: 1; Second reloads: ${beforeModeless + 1}`,
+      );
+
+      await page.evaluate((targetMode) => {
+        if (targetMode === "shadow") {
+          const host = document.getElementById("surface-reload-shadow-host");
+          host?.shadowRoot
+            ?.getElementById("surface-reload-native-dialog")
+            ?.close();
+          host?.remove();
+        } else {
+          const dialog = document.getElementById(
+            "surface-reload-native-dialog",
+          );
+          dialog?.close();
+          dialog?.remove();
+        }
+      }, mode);
+    }
+
+    // Companion panel: real Mod+R runs ordinary community reload while the
+    // companion has focus (wide) or covers the workspace (narrow), and routes
+    // back to the page when focused in the page side-by-side or after closing.
+    const viewport = page.viewportSize();
+    await button(page, "Companion fixture").click();
+    const companion = page.getByRole("complementary", {
+      name: "Companion fixture",
+    });
+    await expect(companion).toBeVisible();
+    await expect(companion).toBeFocused();
+    await page.keyboard.press(`${modifier}+r`);
+    generation = await waitForCommunityReload(generation);
+    await expect(status).toHaveText("First reloads: 1; Second reloads: 3");
+
+    // Wide side-by-side layout: clicking back into the page lets the page handle Mod+R.
+    await draftB.click();
+    await expect(draftB).toBeFocused();
+    await page.keyboard.press(`${modifier}+r`);
+    await expect(status).toHaveText("First reloads: 1; Second reloads: 4");
+    expect(await sessionGeneration()).toBe(generation);
+
+    // Narrow layout where the companion covers the full workspace: Mod+R runs
+    // ordinary community reload even when focus moves outside the companion.
+    await page.setViewportSize({ width: 600, height: 720 });
+    await expect
+      .poll(() =>
+        companion.evaluate(
+          (el) =>
+            getComputedStyle(el.closest("[data-panel-dock]") ?? el).position,
+        ),
+      )
+      .toBe("absolute");
+    await button(page, "Search Buzz").focus();
+    await expect(button(page, "Search Buzz")).toBeFocused();
+    await page.keyboard.press(`${modifier}+r`);
+    generation = await waitForCommunityReload(generation);
+    await expect(status).toHaveText("First reloads: 1; Second reloads: 4");
+
+    await button(page, "Close Companion fixture panel").click();
+    await expect(companion).toHaveCount(0);
+    await page.keyboard.press(`${modifier}+r`);
+    await expect(status).toHaveText("First reloads: 1; Second reloads: 5");
+    expect(await sessionGeneration()).toBe(generation);
+    if (viewport) await page.setViewportSize(viewport);
+
+    // Behind Settings, Mod+R runs ordinary community reload; remapping Reload Buzz
+    // moves surface reload to the new chord once Settings closes.
+    await page.keyboard.press(`${modifier}+,`);
+    await expect(settingsDialog(page)).toBeVisible();
+    await page.keyboard.press(`${modifier}+r`);
+    generation = await waitForCommunityReload(generation);
+    await button(page, "Shortcuts").click();
+    const region = page.getByRole("region", { name: "Shortcuts", exact: true });
+    const row = region.getByRole("article", {
+      name: "Reload Buzz",
+      exact: true,
+    });
+    await button(row, "Change shortcut for Reload Buzz").click();
+    const listening = row.getByRole("textbox", {
+      name: "New shortcut for Reload Buzz",
+    });
+    await expect(listening).toBeFocused();
+    await page.keyboard.press(`${modifier}+Shift+u`);
+    await expect(listening).toHaveCount(0);
+    await closeSettings(page);
+
+    // Returning from Settings preserves the retained page's draft and resumed handler.
+    const beforeRemap = (await observed()).commands;
+    await expect(draftB).toHaveValue("Draft B");
+    await page.keyboard.press(`${modifier}+r`);
+    await expect(status).toHaveText("First reloads: 1; Second reloads: 5");
+    expect(await sessionGeneration()).toBe(generation);
+    expect((await observed()).commands).toBe(beforeRemap);
+    await page.keyboard.press(`${modifier}+Shift+u`);
+    await expect(status).toHaveText("First reloads: 1; Second reloads: 6");
+    expect(await sessionGeneration()).toBe(generation);
+    await expect
+      .poll(async () => (await observed()).commands)
+      .toBe(beforeRemap + 1);
+
+    // On Messages (ordinary conversation), the remapped Reload Buzz runs community reload
+    // while keeping the composer draft.
+    await openPage(page, "Messages");
+    const composer = page.getByRole("textbox", {
+      name: "Message #Alpha",
+      exact: true,
+    });
+    await composer.fill("Keep message draft");
+    await page.keyboard.press(`${modifier}+Shift+u`);
+    generation = await waitForCommunityReload(generation);
+    await expect(composer).toHaveJSProperty("value", "Keep message draft");
+
+    // Reset Reload Buzz to default, return to surface A, then disable the plugin:
+    // Mod+R falls back to ordinary community reload.
+    await page.keyboard.press(`${modifier}+,`);
+    await button(page, "Shortcuts").click();
+    await button(row, "Reset shortcut for Reload Buzz").click();
+    await closeSettings(page);
+    await openPage(page, "Reload surface A");
+    await expect(status).toHaveText("First reloads: 1; Second reloads: 6");
+    await page.keyboard.press(`${modifier}+,`);
+    await selectSettingsSection(page, "Manage plugins");
+    await pluginAction(page, "Reload fixture").click();
+    await closeSettings(page);
+    await expect(
+      page.getByRole("heading", { name: "Reload fixture is turned off" }),
+    ).toBeVisible();
+    const beforeDisabled = (await observed()).commands;
+    await page.keyboard.press(`${modifier}+r`);
+    generation = await waitForCommunityReload(generation);
+    expect((await observed()).commands).toBe(beforeDisabled);
+    expect(generation).toBeGreaterThan(1);
+  });
 });

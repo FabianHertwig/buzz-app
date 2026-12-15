@@ -10,9 +10,15 @@ import type { ChannelMessage } from "../relay/contracts";
 import type { OutgoingEvent } from "../relay/outbox";
 import type { ComposerSession } from "./composer-session";
 
+/** The outbox entry is an event of `kind` aimed at message `id`. */
+const targets = (item: OutgoingEvent, kind: number, id: string) =>
+  item.event.kind === kind &&
+  item.event.tags.some(([name, value]) => name === "e" && value === id);
+
 export function lastEditableMessage(
   session: ComposerSession,
   rows: readonly ChannelMessage[],
+  authorId = session.viewer,
 ): ChannelMessage | undefined {
   if (!session.viewer || !session.outbox?.supports(40003)) return;
   const pending = session.outbox.snapshot();
@@ -20,7 +26,7 @@ export function lastEditableMessage(
     .reverse()
     .find(
       (row) =>
-        row.authorId === session.viewer &&
+        row.authorId === authorId &&
         !row.membership &&
         !row.agentEnvelope &&
         !row.diff &&
@@ -29,11 +35,10 @@ export function lastEditableMessage(
           row.delivery === "seen") &&
         !pending.some(
           (item) =>
-            ((item.event.kind === 40003 &&
+            (targets(item, 40003, row.id) &&
               item.delivery !== "accepted" &&
               item.delivery !== "seen") ||
-              item.event.kind === 5) &&
-            item.event.tags.some(([name, id]) => name === "e" && id === row.id),
+            targets(item, 5, row.id),
         ),
     );
 }
@@ -102,6 +107,13 @@ export function useMessageEdit(session: ComposerSession, restore: () => void) {
   // The row shows the edit optimistically; MessageManagementStatus owns
   // failures.
   useCloseAfterPaint(!!operation && !retryable, close);
+  // Deleting the message from its menu or a key leaves nothing to edit.
+  const deleted =
+    !!target && pending.some((item) => targets(item, 5, target.id));
+  const closeDeleted = useEffectEvent(close);
+  useEffect(() => {
+    if (deleted) closeDeleted();
+  }, [deleted]);
   return {
     target,
     busy,

@@ -60,6 +60,7 @@ import {
   resourceBlockingMarks,
 } from "./composer-document";
 import { scanMarkdown } from "../relay/message-content";
+import { pastedMentionRanges } from "./pasted-mentions";
 import type {
   AnnotationObservation,
   ComposerResource,
@@ -81,6 +82,8 @@ import {
   composerCodeFence,
   composerFenceDelimiters,
   composerPrefixDelimiters,
+  composerJoinBackward,
+  composerJoinForward,
 } from "./composer-blocks";
 import { composerLinkLabel } from "./composer-link-label";
 import {
@@ -93,18 +96,29 @@ import {
   plainChatLength,
 } from "./composer-markdown";
 import {
+  applyDocumentImageInput,
   documentEditorDraft,
   documentEditorMarkdown,
+  limitDocumentImageAtoms,
 } from "./document-editor-markdown";
+import { documentTaskControls } from "./document-task-item";
 import {
   DOCUMENT_PROFILE,
   fitsDocumentRenderBudget,
 } from "../markdown/document-profile";
 import {
   MarkdownDocument,
+  MarkdownImage,
   MarkdownTable,
   sharedComponents,
 } from "../markdown/MarkdownDocument";
+import { composerEmoticon } from "./composer-emoticons";
+import { useEmoticonPreference } from "./emoticon-preference";
+import {
+  MARKDOWN_IMAGE_LIMIT,
+  type MarkdownImageOptions,
+} from "../markdown/image-options";
+import { parseGfm } from "../markdown/parse-cache";
 import {
   annotationAt,
   annotationPlugin,
@@ -119,6 +133,7 @@ import {
   buzzCopyDocument,
   externalLinkMarkdown,
   composerClipboard,
+  hasProtectedClipboardMentions,
   identityLink,
   pastedFiles,
 } from "./composer-clipboard";
@@ -404,6 +419,8 @@ export type EditableInputProps = Omit<
   /** Vet a pasted identity link as a notification recipient: the recipient under
    * its current name, or null to keep the display-only chip. */
   acceptRecipient?(pubkey: string): MentionRecipient | null;
+  /** Register resolvers for plain handles held in the paste's own undo step. */
+  onPastedMentions?: ((chips: readonly PendingChip[]) => void) | undefined;
   /** Right-click or Mod+. on a shown annotation. Without it, marks are inert. */
   onAnnotationMenu?: ((request: AnnotationMenuRequest) => void) | undefined;
 };
@@ -436,14 +453,20 @@ const tableComponents: typeof sharedComponents = {
 };
 const DocumentTable = memo(function DocumentTable({
   source,
+  images,
+  imageLimit,
 }: {
   source: string;
+  images: MarkdownImageOptions | undefined;
+  imageLimit: number;
 }) {
   return (
     <MarkdownDocument
       content={source}
       profile={DOCUMENT_PROFILE}
       components={tableComponents}
+      capabilities={{ images }}
+      imageLimit={imageLimit}
       scale="inherit"
     />
   );
@@ -460,6 +483,7 @@ export function EditableInput({
   placeholder,
   maxLength,
   markdownMode = "chat",
+  images,
   preservePlainTextLineBreaks = false,
   onDraftChange,
   onFormatsChange,
@@ -469,10 +493,12 @@ export function EditableInput({
   onPasteTooLong,
   onSemanticPaste,
   acceptRecipient,
+  onPastedMentions,
   onAnnotationMenu,
   ...events
 }: EditableInputProps & {
   draft: MentionDraft;
+  images?: MarkdownImageOptions | undefined;
   decorationsFor(draft: MentionDraft): readonly EditorDecoration[];
 }) {
   const serializeDraft =
@@ -481,11 +507,13 @@ export function EditableInput({
   const view = useRef<EditorView | null>(null);
   const { enabled: autocorrect } = useMessageAutocorrectPreference();
   const { enabled: markdownAsTyped } = useMarkdownAsTypedPreference();
+  const { enabled: emoticons } = useEmoticonPreference();
   const current = useRef({
     draft,
     decorationsFor,
     maxLength,
     markdownMode,
+    images,
     preservePlainTextLineBreaks,
     serializeDraft,
     onDraftChange,
@@ -497,16 +525,19 @@ export function EditableInput({
     onSemanticPaste,
     acceptRecipient,
     onAnnotationMenu,
+    onPastedMentions,
     disabled,
     placeholder,
     autocorrect,
     markdownAsTyped,
+    emoticons,
   });
   current.current = {
     draft,
     decorationsFor,
     maxLength,
     markdownMode,
+    images,
     preservePlainTextLineBreaks,
     serializeDraft,
     onDraftChange,
@@ -518,10 +549,12 @@ export function EditableInput({
     onSemanticPaste,
     acceptRecipient,
     onAnnotationMenu,
+    onPastedMentions,
     disabled,
     placeholder,
     autocorrect,
     markdownAsTyped,
+    emoticons,
   };
   const tokenClassName = styles.token ?? "";
   const tokenClass = useRef(tokenClassName);
@@ -542,6 +575,9 @@ export function EditableInput({
   const [, refresh] = useState(0);
   const tableHosts = useRef(
     new Map<HTMLElement, { key: number; source: string }>(),
+  );
+  const imageHosts = useRef(
+    new Map<HTMLElement, { key: number; node: EditorNode }>(),
   );
   const scrollAfterTokens = useRef(false);
   const composing = useRef(false);
@@ -566,16 +602,28 @@ export function EditableInput({
   } | null>(null);
 
   useLayoutEffect(() => {
-    const document = mount.current?.ownerDocument;
-    if (!document) return;
+    const root = mount.current;
+    const document = root?.ownerDocument;
+    if (!root || !document) return;
+    // A drag that sweeps a selection across chips keeps their artwork; a
+    // press on a chip's remove X is not a selection. Native, since a token's
+    // portal is not a React child of the editor and its presses skip the
+    // editor's React handlers.
+    const select = (event: PointerEvent) => {
+      if (!(event.target as Element | null)?.closest?.(".inline-chip-remove"))
+        root.setAttribute("data-pointer-selecting", "");
+    };
     const release = () => {
       pointing.current = false;
+      root.removeAttribute("data-pointer-selecting");
     };
+    root.addEventListener("pointerdown", select);
     document.addEventListener("pointerup", release);
     document.addEventListener("pointercancel", release);
     document.defaultView?.addEventListener("blur", release);
     return () => {
       release();
+      root.removeEventListener("pointerdown", select);
       document.removeEventListener("pointerup", release);
       document.removeEventListener("pointercancel", release);
       document.defaultView?.removeEventListener("blur", release);
@@ -609,7 +657,67 @@ export function EditableInput({
       current.current.markdownMode,
     );
     let editor: EditorView;
+    // Retained by the pending token/history, including mixed inline marks.
+    const pastedMentionFragments = new WeakMap<object, Fragment>();
+    const literalMention = (token: EditorNode): EditorNode | Fragment => {
+      const literal = pastedMentionFragments.get(token.attrs.pending);
+      if (!literal) return composerSchema.text(token.attrs.source, token.marks);
+      const originalMarks = literal.firstChild?.marks ?? [];
+      const added = token.marks.filter((mark) => !mark.isInSet(originalMarks));
+      const removed = originalMarks.filter(
+        (mark) => !mark.isInSet(token.marks),
+      );
+      return Fragment.fromArray(
+        literal.content.map((node) => {
+          let marks = node.marks;
+          for (const mark of removed) marks = mark.type.removeFromSet(marks);
+          for (const mark of added) marks = mark.addToSet(marks);
+          return node.mark(marks);
+        }),
+      );
+    };
+    const maxPendingPastedHandles = 128;
     let separateHistory = false;
+    // WebKit saves the caret as a character count before a system text
+    // replacement (smart quotes, autocorrect) and restores it by that count
+    // afterwards. Beside an uneditable chip that restore can fail, and WebKit
+    // falls back to one character past the replacement, so typing resumes
+    // inside the corrected word ("I’ltakel"). The caret from
+    // before the replacement, mapped through later edits, is put back before
+    // the next key or at the end of the task, whichever comes first.
+    let replacedCaret: number | undefined;
+    const restoreReplacedCaret = () => {
+      const head = replacedCaret;
+      replacedCaret = undefined;
+      if (head === undefined || editor.isDestroyed) return;
+      const { selection, doc } = editor.state;
+      if (
+        !selection.empty ||
+        selection.head === head ||
+        head > doc.content.size
+      )
+        return;
+      editor.dispatch(
+        editor.state.tr.setSelection(TextSelection.create(doc, head)),
+      );
+    };
+    const rememberReplacedCaret = (event: InputEvent) => {
+      replacedCaret = undefined;
+      const { selection } = editor.state;
+      const [range] = event.getTargetRanges?.() ?? [];
+      if (
+        !selection.empty ||
+        !range ||
+        !editor.dom.contains(range.endContainer)
+      )
+        return;
+      if (
+        editor.posAtDOM(range.endContainer, range.endOffset) >= selection.head
+      )
+        return;
+      replacedCaret = selection.head;
+      setTimeout(restoreReplacedCaret);
+    };
     // Mod+Shift+V (and Apple's ⌥⇧⌘V) pastes plain text verbatim. The native
     // command fires the paste event; the held chord, or the desktop menu's
     // `buzz:paste-plain` sent just before its command, marks it as raw.
@@ -900,11 +1008,7 @@ export function EditableInput({
             continue;
           const from = tr.mapping.map(token.from),
             to = tr.mapping.map(token.to);
-          tr.replaceWith(
-            from,
-            to,
-            composerSchema.text(token.node.attrs.source, token.node.marks),
-          );
+          tr.replaceWith(from, to, literalMention(token.node));
         }
         // Adjacent edits (a leading `!`, surrounding backticks) can change what
         // a resource sends. Demote it to that text, in the same history event.
@@ -998,10 +1102,18 @@ export function EditableInput({
       return EditorState.create({
         doc,
         ...(selection ? { selection } : {}),
-        plugins: [history(), normalize, annotations],
+        plugins: [
+          history(),
+          normalize,
+          annotations,
+          ...(current.current.markdownMode === "document"
+            ? [documentTaskControls]
+            : []),
+        ],
       });
     };
     const setRange = (start: number, end: number, direction?: string) => {
+      replacedCaret = undefined;
       openTokens(start, end);
       // A plugin can restore an exact saved source range inside a table. Open
       // just that table as source, just as openTokens opens an indivisible chip.
@@ -1151,7 +1263,12 @@ export function EditableInput({
                       editAsText: false,
                     },
                     null,
-                    marks,
+                    // A mention typed inside a link splits it, never joins it.
+                    marks.filter(
+                      (mark) =>
+                        mark.type !== composerSchema.marks.link &&
+                        mark.type !== composerSchema.marks.literal,
+                    ),
                   ),
               composerSchema.text(after, marks),
             ]),
@@ -1197,22 +1314,42 @@ export function EditableInput({
       if (focus) editor.focus();
       return true;
     };
-    const insertPastedText = (text: string) =>
-      insert(
-        text,
-        undefined,
-        undefined,
-        undefined,
-        true,
-        current.current.onPasteTooLong,
-      );
+    const insertPastedText = (
+      text: string,
+      onTooLong: (() => void) | undefined = current.current.onPasteTooLong,
+    ) => insert(text, undefined, undefined, undefined, true, onTooLong);
+    /** Without formatting, this app's copy pastes as its Markdown source. Its
+     * identity links stay source, so they become recipients as typed ones do. */
+    const flattenedSource = (copy: EditorNode) => {
+      const markdown = composerMarkdown(projectComposerDocument(copy).draft, {
+        authored: true,
+      });
+      const single =
+        copy.childCount === 1 &&
+        copy.firstChild?.type === composerSchema.nodes.paragraph;
+      if (single || !markdown) return markdown;
+      // A blank line keeps neighbouring text out of the block: a lazy line
+      // would join a quote or list, and some lists cannot interrupt prose.
+      const source = projection();
+      const { from, to } = editor.state.selection;
+      const before = source.draft.text.slice(0, source.source(from));
+      const after = source.draft.text.slice(source.source(to));
+      const gap = (text: string, edge: RegExp) =>
+        /[^\n]/.test(text)
+          ? "\n".repeat(Math.max(0, 2 - (edge.exec(text)?.[0].length ?? 0)))
+          : "";
+      return `${gap(before, /\n*$/)}${markdown}${gap(after, /^\n*/)}`;
+    };
     /** Paste this app's own copied blocks and marks as the nodes they are. One
      * paragraph joins the caret's line; anything else lands as sibling blocks,
      * splitting the caret's paragraph rather than merging into its text. The
      * caret then ends inside the last pasted block, as ProseMirror leaves it,
      * so Enter continues a pasted list or quote; that is deliberate. Returns
      * the range the paste occupies, which can start after the caret's text. */
-    const insertDocument = (doc: EditorNode) => {
+    const insertDocument = (
+      doc: EditorNode,
+      onTooLong: (() => void) | undefined = current.current.onPasteTooLong,
+    ) => {
       if (!editable() || composing.current || editor.composing) return null;
       const { nodes } = composerSchema;
       const single = doc.childCount === 1 ? doc.firstChild : null;
@@ -1271,10 +1408,19 @@ export function EditableInput({
       const projected = projectComposerDocument(tr.doc);
       const markdown = current.current.serializeDraft(projected.draft);
       if (markdown.length > current.current.maxLength) {
-        current.current.onPasteTooLong?.();
+        onTooLong?.();
         return null;
       }
-      if (projected.tables.length && !fitsDocumentRenderBudget(markdown))
+      if (
+        projected.tables.length &&
+        !fitsDocumentRenderBudget(
+          markdown,
+          undefined,
+          current.current.markdownMode === "document"
+            ? current.current.maxLength
+            : undefined,
+        )
+      )
         preserveTableSources(tr, true);
       editor.dispatch(tr.scrollIntoView());
       editor.focus();
@@ -1327,6 +1473,42 @@ export function EditableInput({
       editor.focus();
       return true;
     };
+    /** Deletes each mention of a matching recipient with one space after it,
+     * last first so earlier positions hold. */
+    const deleteMentions = (
+      tr: Transaction,
+      source: ReturnType<typeof projection>,
+      remove: (pubkey: string) => boolean,
+    ) => {
+      for (const person of [...source.draft.recipients].reverse()) {
+        if (!remove(person.pubkey)) continue;
+        const end =
+          person.end + (source.draft.text[person.end] === " " ? 1 : 0);
+        tr.delete(source.position(person.start), source.position(end, -1));
+      }
+    };
+    /** Applies a change to the draft's mentions, opened with closeHistory,
+     * as one undo step: the caret and stored marks carry over, and typing
+     * right after is a step of its own, as after a quote. */
+    const commitMentions = (tr: Transaction) => {
+      tr.setSelection(editor.state.selection.map(tr.doc, tr.mapping));
+      if (editor.state.storedMarks)
+        tr.setStoredMarks(
+          tr.selection.$from.parent.type.allowedMarks(editor.state.storedMarks),
+        );
+      const before = editor.state;
+      editor.dispatch(tr);
+      if (editor.state === before) return false;
+      separateHistory = true;
+      return true;
+    };
+    /** The chip's X: the mention leaves the draft, not just its tag. */
+    const removeRecipient = (pubkey: string) => {
+      if (!editable() || composing.current || editor.composing) return;
+      const tr = closeHistory(editor.state.tr);
+      deleteMentions(tr, projection(), (key) => key === pubkey);
+      if (tr.docChanged) commitMentions(tr);
+    };
     const replaceRecipients = (recipients: readonly MentionRecipient[]) => {
       if (!editable() || composing.current || editor.composing) return false;
       const source = projection();
@@ -1341,12 +1523,7 @@ export function EditableInput({
         return true;
       const added = recipients.filter((person) => !existing.has(person.pubkey));
       const tr = closeHistory(editor.state.tr);
-      for (const person of [...source.draft.recipients].reverse()) {
-        if (requested.has(person.pubkey)) continue;
-        const end =
-          person.end + (source.draft.text[person.end] === " " ? 1 : 0);
-        tr.delete(source.position(person.start), source.position(end, -1));
-      }
+      deleteMentions(tr, source, (pubkey) => !requested.has(pubkey));
       if (added.length) {
         const at = Selection.atStart(tr.doc).from;
         const code = tr.doc.resolve(at).parent.type.spec.code;
@@ -1374,14 +1551,7 @@ export function EditableInput({
         current.current.serializeDraft(next).length > current.current.maxLength
       )
         return false;
-      tr.setSelection(editor.state.selection.map(tr.doc, tr.mapping));
-      if (editor.state.storedMarks)
-        tr.setStoredMarks(
-          tr.selection.$from.parent.type.allowedMarks(editor.state.storedMarks),
-        );
-      const before = editor.state;
-      editor.dispatch(tr);
-      return editor.state !== before;
+      return commitMentions(tr);
     };
     /** The typed `@name` becomes one atom the host resolves later: one undo
      * step, like a selected mention, and the caret moves past the key that
@@ -1414,7 +1584,12 @@ export function EditableInput({
           composerSchema.nodes.token.create(
             { source: `@${name}`, pending: { id, name }, editAsText: false },
             null,
-            marks,
+            // Like a chosen mention, a typed one splits a link, never joins it.
+            marks.filter(
+              (mark) =>
+                mark.type !== composerSchema.marks.link &&
+                mark.type !== composerSchema.marks.literal,
+            ),
           ),
           composerSchema.text(terminator, marks),
         ]),
@@ -1461,6 +1636,8 @@ export function EditableInput({
     const applySettle = (id: string, recipient: MentionRecipient | null) => {
       const token = pendingToken(id);
       if (!token) return false;
+      // Capacity can change between identity resolution and an IME replay.
+      if (projection().draft.recipients.length >= 32) recipient = null;
       const convert = (person: MentionRecipient | null) =>
         editor.state.tr
           .replaceWith(
@@ -1472,7 +1649,7 @@ export function EditableInput({
                   null,
                   token.node.marks,
                 )
-              : composerSchema.text(token.node.attrs.source, token.node.marks),
+              : literalMention(token.node),
           )
           .setMeta("composer-normalized", true)
           .setMeta("addToHistory", false);
@@ -1758,7 +1935,11 @@ export function EditableInput({
       })(editor.state, (tr) => editor.dispatch(closeHistory(tr)));
       editor.focus();
     };
-    const editLink = (): ComposerLinkEdit | null => {
+    /** `range` narrows the selection for a paste that leaves mentions out. */
+    const linkEdit = (range?: {
+      from: number;
+      to: number;
+    }): ComposerLinkEdit | null => {
       if (
         !editable() ||
         composing.current ||
@@ -1770,8 +1951,8 @@ export function EditableInput({
         source = projection();
       const context = composerMarkdownContext(doc, source);
       const literals = markdownRanges(context.text).literal;
-      let { from, to } = editor.state.selection;
-      if (editor.state.selection instanceof AllSelection) {
+      let { from, to } = range ?? editor.state.selection;
+      if (!range && editor.state.selection instanceof AllSelection) {
         from = Selection.atStart(doc).from;
         to = Selection.atEnd(doc).to;
       }
@@ -1828,8 +2009,16 @@ export function EditableInput({
       }
       if (!sourceLink)
         text = source.draft.text.slice(source.source(from), source.source(to));
+      // Image links are authored in source mode. Treating a preview as a
+      // text label would escape the syntax and replace the image.
+      let containsImage = false;
+      doc.nodesBetween(from, to, (node) => {
+        if (node.type === composerSchema.nodes.markdown_image)
+          containsImage = true;
+      });
       // Inline code is literal, not a nested hyperlink. Block syntax stays source.
       if (
+        containsImage ||
         source.blocks.some(
           (block) => block.code && from < block.to && to > block.from,
         ) ||
@@ -1849,6 +2038,18 @@ export function EditableInput({
         )
       )
         return null;
+      // A mention stays a mention rather than a lookalike label for a URL. A
+      // link that already covers one (an older draft) can still be removed.
+      const mention =
+        source.tokens.some(
+          (token) =>
+            (token.node.attrs.recipient || token.node.attrs.pending) &&
+            token.from < to &&
+            token.to > from,
+        ) ||
+        (from < to &&
+          doc.rangeHasMark(from, to, composerSchema.marks.recipient));
+      if (mention && !href) return null;
       let applied = false;
       const commit = (label: string, destination?: string) => {
         // Dialog callbacks are valid only for the document that supplied the range.
@@ -1890,6 +2091,16 @@ export function EditableInput({
         const end = replace ? from + value.length : to;
         tr.removeMark(from, end, link);
         tr.addMark(from, end, composerSchema.marks.literal.create());
+        // Unlinking an older link over a mention leaves the mention a mention.
+        if (mention)
+          tr.doc.nodesBetween(from, end, (node, position) => {
+            if (node.attrs.recipient || node.attrs.pending)
+              tr.removeMark(
+                position,
+                position + node.nodeSize,
+                composerSchema.marks.literal,
+              );
+          });
         if (url) tr.addMark(from, end, link.create({ href: url }));
         tr.setSelection(TextSelection.create(tr.doc, end));
         tr.setStoredMarks(
@@ -1918,9 +2129,70 @@ export function EditableInput({
         text,
         href,
         existing: !!href,
-        save: (label, url) => commit(label, url),
+        save: (label, url) => !mention && commit(label, url),
         remove: () => commit(text),
       };
+    };
+    const editLink = () => linkEdit();
+    /** The selection without mentions and spaces at its edges, so a URL pasted
+     * over "@Honey notes" links only "notes". Undefined when no mention sits at
+     * an edge; an empty range when nothing but mentions and spaces is selected. */
+    const unmentionedSelection = () => {
+      const { doc, selection } = editor.state;
+      if (selection instanceof AllSelection) return;
+      let { from, to } = selection;
+      let trimmed = false;
+      const skip = (position: number, forward: boolean) => {
+        const near = doc.resolve(position);
+        const node = forward ? near.nodeAfter : near.nodeBefore;
+        if (!node) return 0;
+        if (
+          (node.type === composerSchema.nodes.token &&
+            (node.attrs.recipient || node.attrs.pending)) ||
+          (node.isText && composerSchema.marks.recipient.isInSet(node.marks))
+        ) {
+          trimmed = true;
+          return node.nodeSize;
+        }
+        const edge = node.isText
+          ? forward
+            ? node.text?.[0]
+            : node.text?.at(-1)
+          : undefined;
+        return edge === " " || edge === "\u00a0" ? 1 : 0;
+      };
+      for (let step = skip(from, true); step && from < to; ) {
+        from = Math.min(from + step, to);
+        step = skip(from, true);
+      }
+      for (let step = skip(to, false); step && to > from; ) {
+        to = Math.max(to - step, from);
+        step = skip(to, false);
+      }
+      return trimmed ? { from, to } : undefined;
+    };
+    // Edit → Copy stays enabled, so WebKit fires copy and cut with nothing
+    // selected. Cancelling without data leaves the system clipboard as it was
+    // (WebKit and Chromium only write a cancelled event's data when it has
+    // some) and skips WebKit's no-selection beep. Select All in an empty draft
+    // spans its one blank paragraph, which is nothing to copy either. A DOM
+    // range the editor hasn't adopted yet is adopted first, so copy keeps
+    // mentions and cut goes through an editor transaction.
+    const nothingToCopy = (event: ClipboardEvent) => {
+      if (
+        editor.state.selection.empty &&
+        editor.dom.ownerDocument.getSelection()?.isCollapsed === false
+      )
+        syncNativeSelection();
+      const { from, to, empty } = editor.state.selection;
+      const slice = editor.state.doc.slice(from, to).content;
+      const blankParagraph =
+        slice.childCount === 1 &&
+        slice.firstChild?.type === composerSchema.nodes.paragraph &&
+        !slice.firstChild.content.size;
+      if (!empty && !blankParagraph) return false;
+      event.preventDefault();
+      return true;
     };
     const copySelection = (event: ClipboardEvent) => {
       const { from, to } = editor.state.selection;
@@ -1942,11 +2214,31 @@ export function EditableInput({
     };
     /** Pasted identity links become recipients when the host accepts them; the
      * rest stay display chips. One transaction, so undo removes the paste whole. */
-    const promoteRecipients = (start: number, end: number) => {
+    const promoteRecipients = (
+      start: number,
+      end: number,
+      externalClipboard?: { html: string; plain: string },
+    ) => {
       const accept = current.current.acceptRecipient;
-      if (!accept) return;
-      const { tokens, draft } = projection();
+      const pasted = current.current.onPastedMentions;
+      if (!accept && !pasted) return;
+      const source = projection();
+      const { tokens, draft } = source;
+      const standaloneHandles = pasted
+        ? pastedMentionRanges(editor.state.doc, start, end)
+        : [];
+      const handles =
+        externalClipboard &&
+        hasProtectedClipboardMentions(
+          externalClipboard.html,
+          externalClipboard.plain,
+          standaloneHandles.map(({ name }) => name),
+        )
+          ? []
+          : standaloneHandles;
       const tr = editor.state.tr;
+      let from = -1;
+      let last = -1;
       let count = draft.recipients.length;
       // Later tokens first: earlier positions stay valid, and each boundary
       // check sees the text that now follows the token.
@@ -1968,7 +2260,7 @@ export function EditableInput({
           )
         )
           continue;
-        const recipient = accept(identity.pubkey);
+        const recipient = accept?.(identity.pubkey);
         if (!recipient) continue;
         tr.replaceWith(
           token.from,
@@ -1979,9 +2271,51 @@ export function EditableInput({
             token.node.marks,
           ),
         );
+        from = token.from;
+        if (last < 0) last = token.to;
         count++;
       }
-      if (tr.docChanged) editor.dispatch(tr);
+      const chips: PendingChip[] = [];
+      // Leave pathological pastes as prose without allocating a chip and timer
+      // per occurrence. Ordinary pastes still fill capacity after resolution.
+      const candidates =
+        handles.length <= maxPendingPastedHandles && count < 32 ? handles : [];
+      for (const handle of candidates.reverse()) {
+        const from = tr.mapping.map(source.position(handle.start));
+        const to = tr.mapping.map(source.position(handle.end, -1));
+        const pending = { id: `pending-${++pendingChips}`, name: handle.name };
+        const literal = tr.doc.slice(from, to).content;
+        pastedMentionFragments.set(pending, literal);
+        tr.replaceWith(
+          from,
+          to,
+          composerSchema.nodes.token.create(
+            { source: `@${handle.name}`, pending, editAsText: false },
+            null,
+            literal.firstChild?.marks,
+          ),
+        );
+        chips.push(pending);
+      }
+      // Resolve in paste order; only resolved recipients consume the cap.
+      if (chips.length) pasted?.(chips.reverse());
+      if (tr.docChanged) {
+        for (const handle of candidates) {
+          const position = source.position(handle.start);
+          from = from < 0 ? position : Math.min(from, position);
+          last = Math.max(last, source.position(handle.end, -1));
+        }
+        // Redo puts the caret at the end of the event's last step, so promote
+        // in one step that reaches the caret, as a plain paste's step does.
+        const to = Math.max(last, editor.state.selection.to);
+        editor.dispatch(
+          editor.state.tr.replace(
+            from,
+            to,
+            tr.doc.slice(from, tr.mapping.map(to)),
+          ),
+        );
+      }
     };
     const historyCommand = (forward: boolean) => {
       if (!editable() || composing.current || editor.composing) return;
@@ -2240,6 +2574,18 @@ export function EditableInput({
       );
       return arrow;
     };
+    let outerScroller: HTMLElement | null | undefined;
+    const findOuterScroller = (dom: HTMLElement): HTMLElement | null => {
+      for (let node = dom.parentElement; node; node = node.parentElement) {
+        const overflow = getComputedStyle(node);
+        if (
+          /auto|scroll|overlay/.test(overflow.overflowY) ||
+          /auto|scroll|overlay/.test(overflow.overflowX)
+        )
+          return node;
+      }
+      return null;
+    };
     editor = new EditorView(
       { mount: mount.current },
       {
@@ -2252,7 +2598,63 @@ export function EditableInput({
             // ProseMirror scrolls directly and does not use CSS scroll padding.
             onScrollCaret(view.coordsAtPos(head).bottom);
           }
-          return false;
+          if (onScrollCaret || view.state.selection instanceof NodeSelection) {
+            return false;
+          }
+          // ProseMirror's default scrollRectIntoView walks every ancestor up to
+          // document.body calling getBoundingClientRect + getComputedStyle on
+          // every keystroke. The docked composer scrolls inside view.dom itself;
+          // resolve any outer scrollable ancestor once and handle self-scrolling
+          // directly so ordinary typing avoids ~28 ancestor style/layout walks.
+          const scroller = view.dom;
+          if (!scroller.isConnected) return false;
+          if (
+            outerScroller === undefined ||
+            (outerScroller !== null && !outerScroller.isConnected)
+          ) {
+            outerScroller = findOuterScroller(scroller);
+          }
+          const selfOverflowsY = scroller.scrollHeight > scroller.clientHeight;
+          const selfOverflowsX = scroller.scrollWidth > scroller.clientWidth;
+          let box: DOMRect | undefined;
+          if (selfOverflowsY || selfOverflowsX) {
+            const rect = view.coordsAtPos(head, 1);
+            const nonZero = rect.top < rect.bottom || rect.left < rect.right;
+            if (nonZero || rect.left !== 0) {
+              box = scroller.getBoundingClientRect();
+              const margin = 5;
+              if (selfOverflowsY) {
+                const top = box.top + scroller.clientTop;
+                const bottom = top + scroller.clientHeight;
+                if (rect.top < top) {
+                  scroller.scrollTop -= top - rect.top + margin;
+                } else if (rect.bottom > bottom) {
+                  scroller.scrollTop +=
+                    rect.bottom - rect.top > bottom - top
+                      ? rect.top - top + margin
+                      : rect.bottom - bottom + margin;
+                }
+              }
+              if (selfOverflowsX) {
+                const left = box.left + scroller.clientLeft;
+                const right = left + scroller.clientWidth;
+                if (rect.left < left) {
+                  scroller.scrollLeft -= left - rect.left + margin;
+                } else if (rect.right > right) {
+                  scroller.scrollLeft += rect.right - right + margin;
+                }
+              }
+            }
+          }
+          if (!outerScroller) return true;
+          box ??= scroller.getBoundingClientRect();
+          const outerBox = outerScroller.getBoundingClientRect();
+          return (
+            box.top >= outerBox.top &&
+            box.bottom <= outerBox.bottom &&
+            box.top >= 0 &&
+            box.bottom <= window.innerHeight
+          );
         },
         attributes: () => ({
           role: "textbox",
@@ -2268,8 +2670,10 @@ export function EditableInput({
           writingsuggestions: "false",
         }),
         dispatchTransaction(tr: Transaction) {
-          if (tr.docChanged && current.current.markdownMode === "document")
+          if (tr.docChanged && current.current.markdownMode === "document") {
+            if (current.current.images) limitDocumentImageAtoms(tr);
             preserveTableSources(tr);
+          }
           if (tr.docChanged && separateHistory) {
             closeHistory(tr);
             separateHistory = false;
@@ -2302,7 +2706,11 @@ export function EditableInput({
             )
               tr.addStoredMark(code.create());
           }
-          const next = previous.applyTransaction(tr).state;
+          const applied = previous.applyTransaction(tr);
+          const next = applied.state;
+          if (replacedCaret !== undefined)
+            for (const each of applied.transactions)
+              replacedCaret = each.mapping.map(replacedCaret);
           if (previous === next) {
             editor.updateState(previous);
             return;
@@ -2331,6 +2739,10 @@ export function EditableInput({
               dom,
               ignoreMutation: (mutation) => mutation.type !== "selection",
               stopEvent(event) {
+                // ProseMirror's own pointer selection would select the whole
+                // table. Leave presses to the browser, so a drag selects cell
+                // text for copy and cut, and a click still selects the table.
+                if (event.type === "mousedown") return true;
                 if (
                   !(event instanceof KeyboardEvent) ||
                   event.type !== "keydown" ||
@@ -2342,6 +2754,21 @@ export function EditableInput({
               },
               destroy() {
                 tableHosts.current.delete(dom);
+                tokenViews();
+              },
+            };
+          },
+          markdown_image(node, view) {
+            const dom = view.dom.ownerDocument.createElement("span");
+            dom.contentEditable = "false";
+            dom.dataset.source = node.attrs.source;
+            imageHosts.current.set(dom, { key: ++tokenHosts, node });
+            tokenViews();
+            return {
+              dom,
+              ignoreMutation: (mutation) => mutation.type !== "selection",
+              destroy() {
+                imageHosts.current.delete(dom);
                 tokenViews();
               },
             };
@@ -2423,7 +2850,8 @@ export function EditableInput({
           // A typed delimiter converts in a second transaction: the third
           // character of a lone ``` or ~~~ line opens a code block at once, the
           // space after a lone block marker opens that block, and a
-          // closing delimiter converts its inline span. One undo restores the
+          // closing delimiter converts its inline span, and a space after an
+          // emoticon such as :D types its emoji. One undo restores the
           // typed source, that character included, and the next keystroke never
           // merges into the conversion. Near maxLength the typed character
           // itself can be filtered out; then nothing converts. Completions
@@ -2434,7 +2862,8 @@ export function EditableInput({
             !markdownAsTyped() &&
             (composerFenceDelimiters.has(text) ||
               composerPrefixDelimiters.has(text) ||
-              composerInlineDelimiters.has(text)) &&
+              composerInlineDelimiters.has(text) ||
+              (text === ")" && current.current.images)) &&
             !composing.current &&
             !editor.composing &&
             editor.state !== previous
@@ -2445,9 +2874,17 @@ export function EditableInput({
                 editor.state,
                 text,
                 current.current.markdownMode,
-              );
+              ) ??
+              (current.current.emoticons
+                ? composerEmoticon(editor.state, text)
+                : null);
             const conversion = block ?? editor.state.tr;
-            if (block || applyComposerInlineInput(conversion, text)) {
+            if (
+              block ||
+              (text === ")"
+                ? applyDocumentImageInput(conversion)
+                : applyComposerInlineInput(conversion, text))
+            ) {
               const unconverted = editor.state;
               editor.dispatch(closeHistory(conversion).scrollIntoView());
               // Generated delimiters or escapes in the serialized form can
@@ -2495,9 +2932,17 @@ export function EditableInput({
           }
           if (primary && !markdownAsTyped() && linkBindings.some(pressed)) {
             const edit = editLink();
+            // Only selected text or an existing link makes the chord a link
+            // edit. Select All in an empty draft is a non-empty ProseMirror
+            // selection over the empty paragraph, and blank text links nothing,
+            // so both leave ⌘K to Search.
+            const { from, to } = editor.state.selection;
+            const selected = /\S/.test(
+              editor.state.doc.textBetween(from, to, "\n", "\ufffc"),
+            );
             if (
               edit &&
-              (edit.existing || !editor.state.selection.empty) &&
+              (edit.existing || selected) &&
               current.current.onEditLink
             ) {
               if (!event.repeat) current.current.onEditLink(edit);
@@ -2536,6 +2981,7 @@ export function EditableInput({
           // character by the native path. Move the caret here instead.
           if (named !== event.key) return moveCaret(named, event);
           if (event.key === "Backspace" || event.key === "Delete") {
+            const backspace = event.key === "Backspace";
             if (!editable()) return false;
             if (
               deleteSelection(editor.state, (tr) =>
@@ -2544,23 +2990,32 @@ export function EditableInput({
             )
               return true;
             if (event.altKey || primary) return false;
-            if (selectAdjacentTable(event.key === "Backspace")) return true;
-            adjacent(event.key === "Backspace", false, false);
+            if (selectAdjacentTable(backspace)) return true;
+            adjacent(backspace, false, false);
             const { empty, $from } = editor.state.selection;
             if (
+              backspace &&
               empty &&
               $from.parent.type.spec.code &&
-              !$from.parentOffset &&
-              event.key === "Backspace"
+              !$from.parentOffset
             ) {
               toggleFormat("code_block");
               return true;
             }
+            const join =
+              current.current.markdownMode === "chat"
+                ? backspace
+                  ? composerJoinBackward
+                  : composerJoinForward
+                : backspace
+                  ? joinBackward
+                  : joinForward;
             if (
               editable() &&
-              (event.key === "Backspace" ? joinBackward : joinForward)(
+              join(
                 editor.state,
                 (tr) => editor.dispatch(closeHistory(tr)),
+                editor,
               )
             )
               return true;
@@ -2579,9 +3034,14 @@ export function EditableInput({
             // its native caret remains there, even with a scrollport focused.
             // Keep the saved editor caret, but release its native ownership.
             // A selected range stays available to copy or format after blur.
+            // When the window itself loses focus (another app comes forward),
+            // the editor stays the active element and keeps its caret: the
+            // browser restores it on return, and since prosemirror-view 1.43
+            // a click on the still-focused editor doesn't put it back.
             const selection = editor.dom.ownerDocument.getSelection();
             if (
               webKit() &&
+              !editor.hasFocus() &&
               selection?.isCollapsed &&
               editor.dom.contains(selection.anchorNode)
             )
@@ -2594,6 +3054,7 @@ export function EditableInput({
           },
           mousedown() {
             flushTokens();
+            replacedCaret = undefined;
             plainPaste = false;
             return false;
           },
@@ -2611,6 +3072,16 @@ export function EditableInput({
           // default capture otherwise prevents Escape before React can cancel edits.
           keydown(_view, event) {
             flushTokens();
+            if (replacedCaret !== undefined) {
+              if (
+                event.isComposing ||
+                event.metaKey ||
+                event.ctrlKey ||
+                /^(Arrow|Home$|End$|Page)/.test(keyboardKey(event))
+              )
+                replacedCaret = undefined;
+              else restoreReplacedCaret();
+            }
             // Let the shortcut dispatcher see Command arrows before ProseMirror
             // captures them for caret movement in an empty message input.
             if (
@@ -2646,6 +3117,7 @@ export function EditableInput({
           },
           compositionstart() {
             flushTokens();
+            replacedCaret = undefined;
             return false;
           },
           beforeinput(_view, event) {
@@ -2659,6 +3131,7 @@ export function EditableInput({
               return true;
             }
             flushTokens();
+            restoreReplacedCaret();
             // Native insertion can restore focus before its input/selectionchange
             // events. That focus must not overwrite the just-advanced caret.
             // Hold until the task ends: ProseMirror reads the inserted text in
@@ -2669,6 +3142,11 @@ export function EditableInput({
               nativeEditing.current = false;
             });
             if (!event.isComposing) syncNativeSelection();
+            if (
+              event.inputType === "insertReplacementText" &&
+              !event.isComposing
+            )
+              rememberReplacedCaret(event);
             // The host's native text-input path can commit a caret key as a
             // control character (Right Arrow arrives as U+001D, or as AppKit's
             // U+F703) typed as text. Cancel it before the DOM changes;
@@ -2718,11 +3196,13 @@ export function EditableInput({
           },
           copy(_view, event) {
             if (copyTableText(event)) return true;
+            if (nothingToCopy(event)) return true;
             copySelection(event);
             return true;
           },
           cut(_view, event) {
             if (copyTableText(event)) return true;
+            if (nothingToCopy(event)) return true;
             flushTokens();
             copySelection(event);
             if (editable())
@@ -2765,16 +3245,23 @@ export function EditableInput({
               !!plain || event.clipboardData?.types?.includes("text/plain");
             const copy = code
               ? undefined
-              : buzzCopyDocument(html, current.current.markdownMode);
+              : buzzCopyDocument(
+                  html,
+                  current.current.markdownMode,
+                  !!current.current.images,
+                );
             // Unformatted prose takes the text path: it inherits the caret's
             // marks and the link spacing below. Structure pastes as nodes.
             const paragraph = copy?.childCount === 1 ? copy.firstChild : null;
             const prose =
               paragraph?.type === composerSchema.nodes.paragraph &&
               paragraph.childCount <= 1 &&
+              (paragraph.firstChild?.isText ?? true) &&
               !paragraph.firstChild?.marks.length
                 ? paragraph.textContent
-                : undefined;
+                : copy && markdownAsTyped()
+                  ? flattenedSource(copy)
+                  : undefined;
             const { $from, $to } = editor.state.selection;
             if (
               current.current.markdownMode === "document" &&
@@ -2807,20 +3294,24 @@ export function EditableInput({
             const source = projection(),
               start = source.source(editor.state.selection.from),
               end = source.source(editor.state.selection.to);
-            let text =
-              (!code &&
-                (prose ??
-                  externalLinkMarkdown(html, hasPlain ? plain : undefined))) ||
-              plain ||
-              "";
+            const externalLinks =
+              !code && prose === undefined
+                ? externalLinkMarkdown(html, hasPlain ? plain : undefined)
+                : undefined;
+            const text = (!code && (prose ?? externalLinks)) || plain || "";
             if (!text) return true;
+            const fallbackPlain =
+              externalLinks && hasPlain && plain && externalLinks !== plain
+                ? plain
+                : undefined;
             // A bare URL pasted over selected text links the selection, as other
             // editors do. editLink() owns the guards (code, resources, unsafe
             // URLs, limits); when it declines, the paste replaces as before.
             // Like the Link dialog, a selection inside a longer link re-targets
-            // the whole link, while one crossing its edge splits it.
+            // the whole link, while one crossing its edge splits it. Mentions
+            // at the selection's edges stay outside the link.
             const url = text.trim().replace(/^<(.*)>$/, "$1");
-            if (!code && !editor.state.selection.empty) {
+            if (!code && !markdownAsTyped() && !editor.state.selection.empty) {
               const bare = (value: string) => {
                 let whole = false;
                 messageLinkParts(value, undefined, (start, end, href) => {
@@ -2829,7 +3320,11 @@ export function EditableInput({
                 });
                 return whole;
               };
-              const edit = bare(url) ? editLink() : null;
+              const range = unmentionedSelection();
+              const edit =
+                bare(url) && (!range || range.from < range.to)
+                  ? linkEdit(range)
+                  : null;
               // A whitespace-only label is not a link the timeline recognises,
               // and pasting over a selected URL swaps it rather than labelling it.
               if (
@@ -2839,56 +3334,84 @@ export function EditableInput({
               )
                 return true;
             }
-            let link = false;
-            if (!code)
-              messageLinkParts(text, undefined, (start, end) => {
-                if (start === 0 && end === text.length) link = true;
-              });
-            const reuse = link && source.draft.text[end] === " ";
-            if (
-              link &&
-              !reuse &&
-              source.draft.text.length - (end - start) + text.length <
-                current.current.maxLength
-            )
-              text += " ";
-            if (
-              !code &&
-              current.current.markdownMode === "document" &&
-              text.trim()
-            ) {
-              const draft = documentEditorDraft(text);
-              if (draft.document) {
-                const parsed = readComposerDocument(draft, [], "document");
-                const paragraph =
-                  parsed.childCount === 1 ? parsed.firstChild : null;
-                // Fallback blocks keep embedded source newlines; supported prose
-                // has already folded them and still inherits the caret's marks.
-                if (
-                  paragraph?.type === composerSchema.nodes.paragraph &&
-                  paragraph.childCount <= 1 &&
-                  !paragraph.firstChild?.marks.length
-                )
-                  insertPastedText(
-                    /[\r\n]/.test(paragraph.textContent)
-                      ? text
-                      : text.replace(/\r\n?|\n/g, " "),
-                  );
-                else insertDocument(parsed);
-                return true;
+            const pasteText = (
+              candidate: string,
+              onTooLong: (() => void) | undefined,
+            ) => {
+              let value = candidate;
+              let link = false;
+              if (!code)
+                messageLinkParts(value, undefined, (start, end) => {
+                  if (start === 0 && end === value.length) link = true;
+                });
+              const reuse = link && source.draft.text[end] === " ";
+              if (
+                link &&
+                !reuse &&
+                source.draft.text.length - (end - start) + value.length <
+                  current.current.maxLength
+              )
+                value += " ";
+              if (
+                !code &&
+                current.current.markdownMode === "document" &&
+                value.trim()
+              ) {
+                const draft = documentEditorDraft(
+                  value,
+                  !!current.current.images,
+                );
+                if (draft.document) {
+                  const parsed = readComposerDocument(draft, [], "document");
+                  const paragraph =
+                    parsed.childCount === 1 ? parsed.firstChild : null;
+                  // Fallback blocks keep embedded source newlines; supported prose
+                  // has already folded them and still inherits the caret's marks.
+                  if (
+                    paragraph?.type === composerSchema.nodes.paragraph &&
+                    paragraph.childCount <= 1 &&
+                    (paragraph.firstChild?.isText ?? true) &&
+                    !paragraph.firstChild?.marks.length
+                  )
+                    return !!insertPastedText(
+                      /[\r\n]/.test(paragraph.textContent)
+                        ? value
+                        : value.replace(/\r\n?|\n/g, " "),
+                      onTooLong,
+                    );
+                  return !!insertDocument(parsed, onTooLong);
+                }
               }
-            }
-            if (!insertPastedText(text)) return true;
-            const inserted = projection().source(editor.state.selection.to);
-            if (reuse) {
-              const pos = editor.state.selection.to + 1;
-              editor.dispatch(
-                editor.state.tr.setSelection(
-                  TextSelection.create(editor.state.doc, pos),
-                ),
+              if (!insertPastedText(value, onTooLong)) return false;
+              const inserted = projection().source(editor.state.selection.to);
+              if (reuse) {
+                const pos = editor.state.selection.to + 1;
+                editor.dispatch(
+                  editor.state.tr.setSelection(
+                    TextSelection.create(editor.state.doc, pos),
+                  ),
+                );
+              }
+              promoteRecipients(
+                start,
+                inserted,
+                !copy && html
+                  ? { html, plain: hasPlain ? plain : value }
+                  : undefined,
               );
-            }
-            promoteRecipients(start, inserted);
+              return true;
+            };
+            const silentTooLong = current.current.onPasteTooLong
+              ? () => {}
+              : undefined;
+            if (
+              !pasteText(
+                text,
+                fallbackPlain ? silentTooLong : current.current.onPasteTooLong,
+              ) &&
+              fallbackPlain
+            )
+              pasteText(fallbackPlain, current.current.onPasteTooLong);
             return true;
           },
           drop(_view, event) {
@@ -3038,31 +3561,27 @@ export function EditableInput({
           return inserted;
         },
       },
-      editLink: { configurable: true, value: editLink },
-      insertQuote: { configurable: true, value: insertQuote },
-      removeRecipient: {
+      convertEmoticon: {
         configurable: true,
-        value: (pubkey: string) => {
-          if (!editable()) return;
-          const tr = closeHistory(editor.state.tr);
-          editor.state.doc.descendants((node, pos) => {
-            if (
-              node.type.name === "token" &&
-              node.attrs.recipient?.pubkey === pubkey
-            )
-              tr.setNodeMarkup(pos, undefined, {
-                ...node.attrs,
-                recipient: null,
-              });
-            const mark = composerSchema.marks.recipient.isInSet(node.marks);
-            if (mark?.attrs.pubkey === pubkey)
-              tr.removeMark(pos, pos + node.nodeSize, mark);
-          });
-          if (editor.state.storedMarks)
-            tr.setStoredMarks(editor.state.storedMarks);
-          editor.dispatch(tr);
+        value: () => {
+          if (
+            !current.current.emoticons ||
+            !editable() ||
+            composing.current ||
+            editor.composing
+          )
+            return false;
+          const tr = composerEmoticon(editor.state, "");
+          if (!tr) return false;
+          editor.dispatch(closeHistory(tr).scrollIntoView());
+          // Typing after an unsent Enter is its own step, as after Space.
+          separateHistory = true;
+          return true;
         },
       },
+      editLink: { configurable: true, value: editLink },
+      insertQuote: { configurable: true, value: insertQuote },
+      removeRecipient: { configurable: true, value: removeRecipient },
       undo: { configurable: true, value: historyCommand },
       checkpoint: {
         configurable: true,
@@ -3323,6 +3842,17 @@ export function EditableInput({
     editor.focus();
     return true;
   };
+  let tableImagesRemaining = MARKDOWN_IMAGE_LIMIT - imageHosts.current.size;
+  const tables = [...tableHosts.current].map(([element, { key, source }]) => {
+    const imageLimit = tableImagesRemaining;
+    if (images && imageLimit > 0 && source.includes("!["))
+      tableImagesRemaining -= Math.min(imageLimit, parseGfm(source).imageCount);
+    return createPortal(
+      <DocumentTable source={source} images={images} imageLimit={imageLimit} />,
+      element,
+      `table-${key}`,
+    );
+  });
   return (
     <>
       {/* biome-ignore lint/a11y/useSemanticElements: ProseMirror owns this native editing surface. */}
@@ -3434,11 +3964,21 @@ export function EditableInput({
           events.onCompositionEnd?.(event as never);
         }}
       />
-      {[...tableHosts.current].map(([element, { key, source }]) =>
+      {tables}
+      {[...imageHosts.current].map(([element, { key, node }]) =>
         createPortal(
-          <DocumentTable source={source} />,
+          images && !composerSchema.marks.code.isInSet(node.marks) ? (
+            <MarkdownImage
+              src={node.attrs.url}
+              alt={node.attrs.alt}
+              title={node.attrs.title ?? undefined}
+              images={images}
+            />
+          ) : (
+            node.attrs.source
+          ),
           element,
-          `table-${key}`,
+          `image-${key}`,
         ),
       )}
       {[...hosts.current].map(([element, host]) => {

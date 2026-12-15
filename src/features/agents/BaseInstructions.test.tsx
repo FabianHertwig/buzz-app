@@ -143,9 +143,6 @@ it("discloses the sections in prompt order and preserves an edit across collapse
   const offRow = sectionRow("Progress");
   expect(offRow).toHaveAccessibleDescription("Disabled");
   expect(offRow).toHaveTextContent("Progress (Disabled)");
-  const offTitle = within(offRow).getByText("Progress");
-  expect(offTitle).toHaveClass("opacity-60");
-  expect(offTitle).not.toHaveClass("line-through");
   expect(within(offRow).getByText("Edit")).toBeVisible();
   expect(offRow).toHaveAttribute("aria-expanded", "false");
   await openSection(user, "Progress");
@@ -622,6 +619,28 @@ it("says when the saved choices cannot be read, and shows choices that are no lo
   expect(row).toHaveTextContent("No longer used");
   await user.click(row);
   expect(await screen.findByText("Mine.")).toBeInTheDocument();
+});
+
+it("shows over-budget instruction text as its exact source instead of Markdown", async () => {
+  const user = userEvent.setup();
+  // GFM pads the 60 one-cell rows to the header's 200 columns.
+  const text = `|${"h|".repeat(200)}\n|${"-|".repeat(200)}\n${"|x|\n".repeat(60)}`;
+  const { container } = render(
+    <BaseInstructions
+      store={memory({
+        "a-removed-section": { mode: "custom", text, basedOn: "x" },
+      })}
+    />,
+  );
+  await user.click(showAll(SECTIONS.length + 1));
+  await user.click(
+    screen.getByRole("button", { name: "a-removed-section, no longer used" }),
+  );
+  const region = await screen.findByRole("region", {
+    name: "a-removed-section, no longer used",
+  });
+  expect(region.querySelector("pre > code")?.textContent).toBe(text);
+  expect(container.querySelector("table")).toBeNull();
 });
 
 it("shows the restart warning inline for affected conversations", async () => {

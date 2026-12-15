@@ -13,6 +13,10 @@
   opacity: 0.15;
   transition: opacity var(--duration-settle) var(--easing-enter);
 }
+/* A short details sheet leaves the exposed history available to scroll. */
+.scrim[data-scroll-behind] {
+  pointer-events: none;
+}
 /* Inside another sheet, whose material places it, the scrim dims all of
    that sheet, header included. */
 .sheet .scrim {
@@ -84,10 +88,8 @@
   opacity: 1;
   transition: opacity var(--duration-settle) var(--easing-enter);
 }
-.sheet:is([data-starting-style], [data-ending-style]) > .content {
-  opacity: 0;
-}
 .sheet[data-ending-style] > .content {
+  opacity: 0;
   transition-duration: var(--duration-fast);
 }
 /* Close sits as far from the top as from the side, in the sheet's corner. */
@@ -124,6 +126,12 @@
   overflow: auto;
   overscroll-behavior: contain;
   padding: var(--space-4) var(--dialog-padding) var(--dialog-padding);
+}
+/* A list's rows reach past the title by their own inset, so their text
+   lines up with it; the list ends closer to the composer below. */
+.sheet[data-list] > .content > .body {
+  padding: var(--space-4)
+    calc(var(--dialog-padding) - var(--space-control-inset));
 }
 .reader {
   display: flex;
@@ -165,6 +173,23 @@
   inset: 0 0 auto;
   z-index: 2;
   padding: var(--space-4);
+}
+/* A thread of another conversation names it beside the title. A long name
+   gives way; the title and the header's controls never do. The name
+   shortens its own label: clipping this line would cut its focus ring. */
+.sheet[data-contained-composer] > .content > .header .name {
+  flex: none;
+}
+/* The two read as one phrase, so the name's smaller text sits on the title's
+   baseline, not at its middle. The name's button is taller than its text;
+   it adds no height to the line, so the title stays where it is without it. */
+.sheet[data-contained-composer] > .content > .header .byline {
+  align-items: baseline;
+}
+.sheet[data-contained-composer] > .content > .header .time {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-block: calc(-1 * var(--space-1));
 }
 .headerMaterial {
   display: block;
@@ -264,7 +289,10 @@ html[data-keyboard-navigation] :is(.scrim, .content) {
   flex: 1;
   flex-direction: column;
   overflow: hidden;
-  padding: var(--space-4) 0 0;
+  padding: var(--space-3) 0 0;
+}
+.sheet[data-reader-only]:not(:has([data-full-bleed])) > .content > .header {
+  padding-inline-start: var(--space-4);
 }
 
 /* A thread under a layer grows to fit it, so the layer over its reply box is
@@ -309,25 +337,89 @@ html[data-keyboard-navigation] .sheet[data-contained-composer] {
   }
 }
 
-/* A panel that draws to the sheet's edges, such as a profile, reads under the
-   header, which takes the material once that panel scrolls beneath it. */
-.sheet[data-reader-only]:has([data-full-bleed]) > .content > .header {
+/* The reader fills the sheet so artwork and large headings can scroll
+   beneath the fixed actions. */
+.sheet[data-reader-only]:has([data-full-bleed], [data-panel-content-heading])
+  > .content
+  > .header {
   position: absolute;
   inset: 0 0 auto;
   z-index: 2;
 }
-.sheet[data-reader-only]:has([data-full-bleed]) > .content > .body {
+.sheet[data-reader-only]:has([data-full-bleed], [data-panel-content-heading])
+  > .content
+  > .body {
   padding-top: 0;
 }
-.sheet[data-reader-only] .headerMaterial {
-  opacity: 0;
-  transition: opacity var(--duration-fast) var(--easing-state);
+.sheet[data-reader-only] [data-panel-content-heading] {
+  padding-block-start: calc(var(--sheet-header-height) + var(--space-3));
 }
-.sheet[data-reader-only]:not(:has([data-full-bleed])) .headerMaterial {
+.sheet[data-reader-only]:has([data-panel-content-heading])
+  > .content
+  > .header {
+  pointer-events: none;
+}
+.sheet[data-reader-only]:has([data-panel-content-heading]):not(
+    :has([data-panel-content-heading="with-label"])
+  )
+  > .content
+  > .header
+  .name {
+  @apply sr-only;
+}
+.sheet[data-reader-only]:has(
+  [data-panel-content-heading]
+) > .content > .header > /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoid [class~=] with :has() in Chromium. */ :global(
+  .buzz-dialog-header-actions
+) {
+  pointer-events: auto;
+}
+.sheet[data-reader-only]:has([data-panel-content-heading])
+  > .content
+  > .body
+  > .reader {
+  scroll-padding-block-start: var(--sheet-header-height);
+}
+.sheet[data-reader-only] .headerMaterial {
+  /* Opacity below 1 isolates the blur from the content it needs to sample. */
+  --scroll-edge-tint: transparent;
+}
+.sheet[data-reader-only]:not(
+    :has([data-full-bleed], [data-panel-content-heading])
+  )
+  .headerMaterial {
   display: none;
 }
-.sheet[data-reader-only][data-scrolled] .headerMaterial {
-  opacity: 1;
+.sheet[data-reader-only]:has([data-panel-content-heading]) .headerMaterial {
+  --scroll-edge-blur: var(--blur-md);
+  --scroll-edge-blur-mask: linear-gradient(
+    to bottom,
+    black calc(100% - var(--space-3)),
+    transparent
+  );
+}
+.sheet[data-reader-only][data-scrolled]:has([data-panel-content-heading])
+  .headerMaterial {
+  --scroll-edge-fill: linear-gradient(
+    to bottom,
+    var(--surface-elevated-glass) calc(100% - var(--space-3)),
+    transparent
+  );
+}
+.sheet[data-reader-only][data-scrolled]:has([data-full-bleed]):not(
+    [data-artwork-under-header]
+  )
+  .headerMaterial {
+  --scroll-edge-fill: linear-gradient(
+    to bottom,
+    var(--surface-popover) calc(100% - var(--space-3)),
+    transparent
+  );
+}
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .sheet[data-reader-only]:not([data-scrolled]) .headerMaterial {
+    display: none;
+  }
 }
 
 /* Over a composer inside another sheet, details and panels stack tightly
@@ -338,31 +430,14 @@ html[data-keyboard-navigation] .sheet[data-contained-composer] {
   height: var(--sheet-max-height);
 }
 
-/* A thread's quick open. The sheet is placed in this box, which
-   clips it only while its open motion runs on the compositor (a transform
-   pair, see revealFrom). Its top reaches far above the dock and it never
-   takes the pointer. */
-.sheetClip {
-  --sheet-gap: var(--space-2);
-  position: absolute;
-  top: -200vh;
-  left: calc(-1 * var(--sheet-gap));
-  right: calc(-1 * var(--sheet-gap));
-  bottom: calc(-1 * var(--sheet-gap));
-  z-index: 1;
-  pointer-events: none;
+/* A list hugs its rows, over a thread too. */
+.sheet .sheet[data-list] {
+  height: auto;
 }
-.sheetClip[data-moving] {
-  overflow: hidden;
-  border-bottom-left-radius: calc(var(--composer-radius) + var(--sheet-gap));
-  border-bottom-right-radius: calc(var(--composer-radius) + var(--sheet-gap));
+.sheet .sheet[data-list] > .content {
+  flex: 0 1 auto;
 }
-.sheetClip > .sheet {
-  left: 0;
-  right: 0;
-  bottom: 0;
-  pointer-events: auto;
-}
+
 /* It opens straight to its full height; a short thread leaves space. */
 .sheet[data-quick] {
   height: var(--sheet-max-height);
@@ -375,7 +450,7 @@ html .sheet[data-contained-composer][data-quick] [data-thread-history-frame] {
   flex: 1 1 auto;
   min-height: 0;
 }
-/* The thread mounts hidden and is drawn in one frame once it is ready. */
+/* Keep the thread hidden until its rows and reply box are ready. */
 .sheet[data-contained-composer][data-quick]:not([data-revealed])
   > .content
   > .body {
@@ -386,34 +461,46 @@ html .sheet[data-contained-composer][data-quick] [data-thread-history-frame],
 html .sheet[data-contained-composer][data-quick] [data-thread-rows] {
   transition: none;
 }
-/* Only a slow read shows that it is still reading. */
+/* Only show dots for a slow read, in the center of the history. Cancel the
+   delay when the history is ready, or fade the dots out if they appeared. */
 .quickLoader {
   position: absolute;
-  inset: var(--sheet-header-height) 0
-    calc(var(--composer-height) + 2 * var(--sheet-gap));
+  inset-block: var(--sheet-header-height)
+    calc(var(--composer-height) + var(--sheet-gap) - var(--sheet-border-width));
+  inset-inline: 0;
   display: flex;
   align-items: center;
   justify-content: center;
   color: var(--text-subtle);
   pointer-events: none;
   opacity: 0;
-  animation: quick-loader-in var(--duration-state, 150ms) ease-out 400ms
-    forwards;
+  visibility: hidden;
+  transition:
+    opacity var(--quick-loader-fade, 0ms) var(--easing-state),
+    visibility 0ms var(--quick-loader-fade, 0ms);
 }
-.sheet[data-revealed] .quickLoader {
-  display: none;
-}
-@keyframes quick-loader-in {
-  to {
-    opacity: 1;
+.sheet[data-open]:not([data-starting-style], [data-revealed]) > .quickLoader {
+  opacity: 1;
+  visibility: visible;
+  transition-delay: 400ms;
+
+  @starting-style {
+    opacity: 0;
+    visibility: hidden;
   }
 }
-/* The header is drawn once the sheet has reached its full height, rather than
-   being uncovered by the rising edge at the end of the motion. It comes in in
-   one frame, the one that draws a thread that is ready by then, so it never
-   lands after its rows. */
-.sheet[data-contained-composer][data-quick]:not([data-opened])
-  > .content
-  > .header {
-  opacity: 0;
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-keyboard-navigation]) .quickLoader {
+    --quick-loader-fade: var(--duration-state);
+  }
+  html:not([data-keyboard-navigation])
+    .sheet[data-quick][data-revealed]:not([data-ending-style])
+    [data-thread-history-frame] {
+    animation: sheet-reading-in var(--duration-state) var(--easing-state);
+  }
+}
+@keyframes sheet-reading-in {
+  from {
+    opacity: 0;
+  }
 }

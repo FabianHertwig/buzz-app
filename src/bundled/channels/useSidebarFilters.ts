@@ -6,10 +6,11 @@ import {
   useSyncExternalStore,
 } from "react";
 import { DEFAULT_ACTIVE_WINDOW_SECONDS } from "../../features/relay/sidebar-preferences";
-import type {
-  MentionActivityItem,
-  ThreadActivityItem,
-  UnreadCapability,
+import {
+  type MentionActivityItem,
+  rowUnread,
+  type ThreadActivityItem,
+  type UnreadCapability,
 } from "../../features/relay/unread";
 import type { sidebarSections } from "./sidebar-sections";
 
@@ -17,53 +18,67 @@ export type { SidebarFilterMode as SidebarFilter } from "../../features/relay/si
 import type { SidebarFilterMode as SidebarFilter } from "../../features/relay/sidebar-preferences";
 export const SIDEBAR_ACTIVE_WINDOW = DEFAULT_ACTIVE_WINDOW_SECONDS * 1000;
 
-/** Filter only the existing section roster; the current destination always stays. */
-export function useSidebarFilters(
-  sections: ReturnType<typeof sidebarSections>,
+/**
+ * Filter only the existing section roster to rows with unreads, or to rows
+ * active within each card's window. The current destination and conversations
+ * that need you (`keep`) always stay.
+ */
+export function useSidebarFilters<
+  Section extends ReturnType<typeof sidebarSections>[number],
+>(
+  sections: readonly Section[],
   filters: Readonly<Record<string, SidebarFilter>>,
   current: string | undefined,
+  keep: ReadonlySet<string>,
   unread: UnreadCapability,
+  muted: readonly string[] | undefined,
   windows: Readonly<Record<string, number>> = {},
   activityReady = true,
 ) {
-  const ids = JSON.stringify(
+  const targets = JSON.stringify(
     sections.flatMap((section) =>
       filters[section.key] === "unreads"
-        ? section.rows.map((row) => row.id)
+        ? section.rows.map((row) => [
+            row.id,
+            row.channelType === "dm",
+            !!muted?.includes(row.id),
+          ])
         : [],
     ),
   );
-  const unreadSet = useUnreadChannelIds(unread, ids, true);
+  const unreadIds = useShownUnreads(unread, targets);
   const [clock, tick] = useState(0);
   const now = Date.now();
   let nextExpiry = Infinity;
   // Unknown activity is not inactivity. Keep those rows during loading or a
   // failed read; a successful read can establish that a channel has no activity.
   const visible = sections.map((section) => {
-    const mode = filters[section.key] ?? "all";
+    const mode = filters[section.key];
+    const active = mode === "active";
     const activeWindow =
       (windows[section.key] ?? DEFAULT_ACTIVE_WINDOW_SECONDS) * 1000;
     const rows = section.rows.filter((channel) => {
-      if (mode === "active" && channel.lastActivityAt !== undefined) {
+      if (active && channel.lastActivityAt !== undefined) {
         const expiry = channel.lastActivityAt * 1000 + activeWindow;
         if (expiry > now) nextExpiry = Math.min(nextExpiry, expiry);
       }
+      if (mode !== "active" && mode !== "unreads") return true;
       return (
         channel.id === current ||
-        mode === "all" ||
-        (mode === "unreads" && unreadSet.has(channel.id)) ||
-        (mode === "active" &&
-          (channel.lastActivityAt === undefined
+        keep.has(channel.id) ||
+        (mode === "unreads"
+          ? unreadIds.has(channel.id)
+          : channel.lastActivityAt === undefined
             ? !channel.activityKnown && !activityReady
-            : channel.lastActivityAt * 1000 + activeWindow > now))
+            : channel.lastActivityAt * 1000 + activeWindow > now)
       );
     });
-    const visibleIds = new Set(rows.map(({ id }) => id));
+    const shown = new Set(rows.map(({ id }) => id));
     return {
       ...section,
       allRows: section.rows,
       rows,
-      hiddenRows: section.rows.filter(({ id }) => !visibleIds.has(id)),
+      hiddenRows: section.rows.filter(({ id }) => !shown.has(id)),
     };
   });
   // One owned deadline keeps an idle sidebar correct when activity ages out.
@@ -76,6 +91,44 @@ export function useSidebarFilters(
     return () => window.clearTimeout(timer);
   }, [nextExpiry, clock]);
   return visible;
+}
+
+/** Channels among `targets` (a JSON array of `[id, dm, muted]`) whose rows
+ * show unread, as their badges do: a muted channel's ordinary traffic doesn't
+ * count. Reading a conversation takes it out once you leave it. */
+function useShownUnreads(unread: UnreadCapability, targets: string) {
+  const channels = useMemo(
+    () => JSON.parse(targets) as [string, boolean, boolean][],
+    [targets],
+  );
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      const stops = channels.map(([channelId]) =>
+        unread.subscribe({ kind: "channel", channelId }, listener),
+      );
+      return () => {
+        for (const stop of stops) stop();
+      };
+    },
+    [channels, unread],
+  );
+  const snapshot = useCallback(
+    () =>
+      JSON.stringify(
+        channels
+          .filter(([channelId, dm, muted]) =>
+            rowUnread(
+              unread.snapshot({ kind: "channel", channelId }),
+              dm,
+              muted,
+            ),
+          )
+          .map(([channelId]) => channelId),
+      ),
+    [channels, unread],
+  );
+  const ids = useSyncExternalStore(subscribe, snapshot, snapshot);
+  return useMemo(() => new Set<string>(JSON.parse(ids)), [ids]);
 }
 
 /** Whether a channel has unread messages, a manual mark or unread threads.
@@ -94,13 +147,16 @@ export function channelHasUnread(
   );
 }
 
-/** Channels among `ids` (a JSON id array) with unread messages or threads.
- * `shown` asks what their rows show instead: the sidebar's Unreads filter
- * follows the rows, while search still leads with every unread conversation. */
+/** Channels among `ids` (a JSON id array) with unread messages or threads, or
+ * with `markedOnly`, just those marked unread by hand.
+ * `shown` asks what their rows show instead, while search still leads with
+ * every unread conversation. */
 export function useUnreadChannelIds(
   unread: UnreadCapability,
   ids: string,
   shown = false,
+  /** Only conversations marked unread by hand. */
+  markedOnly = false,
 ) {
   const targets = useMemo(
     () =>
@@ -126,10 +182,14 @@ export function useUnreadChannelIds(
     () =>
       JSON.stringify(
         targets
-          .filter((target) => channelHasUnread(unread, target.channelId, shown))
+          .filter((target) =>
+            markedOnly
+              ? unread.snapshot(target).manual !== "none"
+              : channelHasUnread(unread, target.channelId, shown),
+          )
           .map((target) => target.channelId),
       ),
-    [targets, unread, shown],
+    [targets, unread, shown, markedOnly],
   );
   const unreadIds = useSyncExternalStore(subscribe, snapshot, snapshot);
   return useMemo(() => new Set<string>(JSON.parse(unreadIds)), [unreadIds]);
@@ -196,6 +256,8 @@ export type UnreadReason = Readonly<{
   /** The newest thread the viewer is in with unread replies. A thread that
    * counts only for a mention or broadcast is not one. */
   thread?: ThreadActivityItem | undefined;
+  /** An ordinary message on its row is marked unread: that shows under mute. */
+  marked?: true | undefined;
 }>;
 
 /** Why each channel among `ids` (a JSON id array) needs attention beyond its
@@ -204,9 +266,10 @@ export function useUnreadReasons(unread: UnreadCapability, ids: string) {
   const channels = useMemo(() => JSON.parse(ids) as string[], [ids]);
   const subscribe = useCallback(
     (listener: () => void) => {
-      const stops = channels.map((channelId) =>
+      const stops = channels.flatMap((channelId) => [
         unread.subscribeActivity(channelId, listener),
-      );
+        unread.subscribe({ kind: "channel", channelId }, listener),
+      ]);
       return () => {
         for (const stop of stops) stop();
       };
@@ -235,11 +298,14 @@ export function useUnreadReasons(unread: UnreadCapability, ids: string) {
           );
           // Items come newest first.
           const thread = items?.find(({ participating }) => participating);
+          const marked = !!unread.snapshot({ kind: "channel", channelId }).row
+            ?.markedCount;
           const reason: UnreadReason = {
             ...(mention ? { mention } : {}),
             ...(thread ? { thread } : {}),
+            ...(marked ? { marked: true as const } : {}),
           };
-          return reason.mention || reason.thread
+          return reason.mention || reason.thread || reason.marked
             ? [[channelId, reason] as const]
             : [];
         }),

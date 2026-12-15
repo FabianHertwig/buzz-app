@@ -140,12 +140,16 @@ for (const scope of ["channel", "thread"]) {
         .locator(`[data-channel-timeline] [data-message-id="${root.id}"]`)
         .getByRole("button", { name: /^View thread:/ })
         .click();
-      // One nested descendant is collapsed; the root plus 32 direct replies mount.
+      // Every reply is unread: the thread has opened once the reader is
+      // placed at the oldest of them.
+      const thread = page.getByRole("region", {
+        name: "Thread messages",
+        exact: true,
+      });
       await expect(
-        page
-          .getByRole("region", { name: "Thread messages", exact: true })
-          .locator("[data-message-id]"),
-      ).toHaveCount(33);
+        thread.getByText("Unread reply 0", { exact: true }),
+      ).toBeInViewport();
+      await expect(thread).toHaveAttribute("aria-busy", "false");
     } else {
       await end(page);
     }
@@ -308,7 +312,10 @@ for (const scope of ["channel", "thread"]) {
         .locator(`[data-channel-timeline] [data-message-id="${root.id}"]`)
         .getByRole("button", { name: /^View thread:/ })
         .click();
-      await expect(history.locator("[data-message-id]")).toHaveCount(33);
+      await expect(
+        history.getByText("Unread reply 0", { exact: true }),
+      ).toBeInViewport();
+      await expect(history).toHaveAttribute("aria-busy", "false");
     }
     await edge(page, 1, history);
     // Created after the app's observers, so it reports each resize as painted.

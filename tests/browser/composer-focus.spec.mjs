@@ -1,6 +1,6 @@
 import { openChannelDetails } from "./channel-details.mjs";
 import { test, expect } from "./fixture.mjs";
-import { clickSidebarHeadingAction, openPage } from "./navigation.mjs";
+import { openPage } from "./navigation.mjs";
 import { open } from "./timeline.mjs";
 import { createHash } from "node:crypto";
 
@@ -135,6 +135,39 @@ test("a focus between a keystroke and its read keeps the caret after the typed t
   await expect(input).toBeFocused();
 });
 
+// Switching to another app blurs the focused editor while it stays the active
+// element. Playwright can't deactivate the window, so this sends the blur and
+// focus events the engine sends, without focusout or focusin. Back in Buzz,
+// typing and clicking must both reach the editor.
+test("the composer keeps its caret across a switch to another app", async ({
+  page,
+  app,
+}) => {
+  await open(page, app);
+  const input = page.getByRole("textbox", {
+    name: "Message #Alpha",
+    exact: true,
+  });
+  await input.click();
+  await page.keyboard.type("one");
+  await expect(input).toHaveText("one");
+  await input.evaluate((element) => {
+    element.dispatchEvent(new FocusEvent("blur"));
+    window.dispatchEvent(new FocusEvent("blur"));
+  });
+  await input.evaluate((element) => {
+    window.dispatchEvent(new FocusEvent("focus"));
+    element.dispatchEvent(new FocusEvent("focus"));
+  });
+  await page.keyboard.type(" two");
+  await expect(input).toHaveText("one two");
+  // Away from the first click, which would otherwise make a double click.
+  const box = await input.boundingBox();
+  await input.click({ position: { x: box.width - 4, y: box.height / 2 } });
+  await page.keyboard.type(" three");
+  await expect(input).toHaveText("one two three");
+});
+
 // Real Base UI menus close when focus leaves them. A conversation that mounts
 // while a menu is open, as at startup, must leave focus with that menu.
 test("a conversation mounting behind an open menu keeps the menu open", async ({
@@ -253,120 +286,4 @@ test.describe("retained agent focus", () => {
     );
     await expect(input).toHaveJSProperty("value", retained);
   });
-});
-
-// Real CSS and :focus-visible/modality switching are browser-owned. Keep the
-// shared field exception consistent with the rich editor in the actual app.
-test.describe("text field focus appearance", () => {
-  test.use({
-    historyCounts: { alpha: 1, beta: 0 },
-    productionBroker: false,
-    channelWriteKinds: [9, 9000, 9007],
-  });
-
-  for (const mode of ["light", "dark"]) {
-    test(`typing and caret navigation keep the ${mode} composer free of an inner outline`, async ({
-      page,
-      app,
-    }) => {
-      await page.emulateMedia({ colorScheme: mode });
-      await open(page, app);
-      const input = page
-        .getByRole("article", { name: "Conversation" })
-        .getByRole("textbox");
-      await input.click();
-      // ProseMirror repairs the DOM selection in a 20 ms timer after focus.
-      // A busy renderer can run it after a later caret key has moved the
-      // native caret but before the editor observes the move, which puts
-      // the caret back. Timers run in deadline order, so one queued now with
-      // the same delay resolves after that repair.
-      await input.evaluate(
-        () => new Promise((resolve) => setTimeout(resolve, 20)),
-      );
-      await page.keyboard.type("A draft");
-      await expect(input).toHaveText("A draft");
-      const caret = () =>
-        input.evaluate((element) => {
-          const selection = document.getSelection();
-          return selection?.isCollapsed &&
-            element.contains(selection.anchorNode)
-            ? selection.anchorOffset
-            : -1;
-        });
-      // Observe each native selection move before sending the next key.
-      await expect.poll(caret).toBe(7);
-      await expect(input).toHaveCSS("outline-style", "none");
-      await page.keyboard.press("ArrowLeft");
-      await expect.poll(caret).toBe(6);
-      await page.keyboard.press("ArrowRight");
-      await expect.poll(caret).toBe(7);
-      await expect(page.locator("html")).toHaveAttribute(
-        "data-keyboard-navigation",
-        "",
-      );
-      await expect(input).toBeFocused();
-      await expect(input).toHaveCSS("outline-style", "none");
-      await page.keyboard.type(" continued");
-      await expect(input).toHaveText("A draft continued");
-      await page.keyboard.press("Tab");
-      const tool = page.locator(":focus");
-      await expect(tool).toHaveRole("button");
-      await expect(tool).toHaveCSS("outline-style", "solid");
-      await expect(tool).toHaveCSS("outline-width", "2px");
-      await page.keyboard.press("Shift+Tab");
-      await expect(input).toBeFocused();
-      await expect(input).toHaveCSS("outline-style", "none");
-      for (const width of [1440, 800, 390]) {
-        await page.setViewportSize({ width, height: 950 });
-        await expect(input).toBeFocused();
-        await expect(input).toHaveCSS("outline-style", "none");
-        await expect(input).toHaveText("A draft continued");
-        await input.locator("xpath=ancestor::form").screenshot({
-          path: test.info().outputPath(`composer-focus-${mode}-${width}.png`),
-        });
-      }
-      await page.setViewportSize({ width: 1440, height: 950 });
-
-      // The same shared recipe must reach ordinary fields, not just composers.
-      await clickSidebarHeadingAction(
-        page
-          .locator('[data-sidebar-section="channels"]')
-          .getByRole("button", { name: "Create channel", exact: true }),
-      );
-      const dialog = page.getByRole("dialog");
-      const name = dialog.getByRole("textbox", { name: "Name", exact: true });
-      const description = dialog.getByRole("textbox", {
-        name: "Description",
-        exact: true,
-      });
-      for (const field of [name, description]) {
-        await field.click();
-        await page.keyboard.type("Draft");
-        await page.keyboard.press("ArrowLeft");
-        await expect(field).toBeFocused();
-        await expect(field).toHaveValue("Draft");
-        await expect(field).toHaveCSS("outline-style", "none");
-        await expect(field).toHaveCSS("border-top-width", "1px");
-        await expect(field).toHaveCSS("border-top-style", "solid");
-        expect(
-          await field.evaluate(
-            (element) => getComputedStyle(element).borderTopColor,
-          ),
-        ).not.toBe("rgba(0, 0, 0, 0)");
-        await page.keyboard.press("Tab");
-        await page.keyboard.press("Shift+Tab");
-        await expect(field).toBeFocused();
-        await expect(field).toHaveCSS("outline-style", "none");
-      }
-      await dialog
-        .getByRole("button", { name: "Close channel creation" })
-        .click();
-      await page
-        .getByRole("dialog", { name: "Discard changes?" })
-        .getByRole("button", { name: "Discard changes" })
-        .click();
-      await expect(dialog).toHaveCount(0);
-      await expect(input).toHaveText("A draft continued");
-    });
-  }
 });

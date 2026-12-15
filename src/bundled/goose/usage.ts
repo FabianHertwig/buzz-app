@@ -1,7 +1,8 @@
 // The token use of an agent's goose sessions, as goose records it on each of
 // their replies. goose owns the sessions; nothing here writes them. What each
 // session said is kept while the app runs, so a later read exports only the
-// sessions goose updated since.
+// sessions goose updated since, and what settled is kept in the usage cache
+// for the next time the app starts.
 import {
   promptMessage,
   promptSections,
@@ -10,7 +11,10 @@ import type {
   SessionUsage,
   UsageObservation,
 } from "../../features/agents/service";
-import { withRevision } from "../../features/agents/session-usage";
+import {
+  type UsageCache,
+  withRevision,
+} from "../../features/agents/session-usage";
 import { abortable } from "./sessions";
 import {
   type GooseHistory,
@@ -20,6 +24,7 @@ import {
 } from "./transcript";
 
 type Json = Record<string, unknown>;
+const HARNESS = "goose";
 /** How long after goose last updated a session it is exported again: goose
  * keeps the time to the second, so a message saved in the same second as an
  * export would leave the time unchanged. */
@@ -128,16 +133,42 @@ type Read = Readonly<{
   /** The agent its first prompt names. */
   owner?: string | undefined;
   session?: SessionUsage | undefined;
+  /** Kept by a community none of whose agents owns it: when goose last
+   * updated it, without its usage. */
+  marker?: true | undefined;
 }>;
 /** One workspace's sessions as the app's earlier reads left them. */
 type Workspace = {
   reads: Map<string, Read>;
-  /** The read under way, which every agent's read meanwhile shares; it stops
-   * once all of them are cancelled. */
+  /** The usage caches already read into `reads`, one per community, with
+   * the agents whose earlier-read sessions each has been given, and the
+   * sessions it holds only as markers. */
+  restored: WeakMap<
+    UsageCache,
+    {
+      done: Promise<void>;
+      earlier: readonly string[];
+      given: Set<string>;
+      markers: Set<string>;
+    }
+  >;
+  /** Per community's cache, every agent that has read with it: the agents
+   * whose sessions it keeps in full. */
+  members: Map<UsageCache, Set<string>>;
+  /** The read under way, from `since`, which every agent's read from then
+   * or later shares meanwhile; it stops once all of them are cancelled. */
   reading?:
-    | { done: Promise<void>; readers: number; stop: AbortController }
+    | {
+        done: Promise<void>;
+        since: number;
+        readers: number;
+        stop: AbortController;
+        /** The caches of the communities taking part in it, saved to. */
+        targets: Set<UsageCache>;
+      }
     | undefined;
 };
+type Saved = Pick<Read, "owner" | "session" | "marker">;
 /** Per history, so a plugin that reloads starts over. */
 const cache = new WeakMap<GooseHistory, Map<string, Workspace>>();
 
@@ -149,6 +180,7 @@ async function refresh(
   state: Workspace,
   since: number,
   signal: AbortSignal,
+  save: (sessionId: string, read: Read) => void,
 ) {
   const startedAt = Date.now();
   const kept = (row: GooseSessionRow) => {
@@ -161,23 +193,67 @@ async function refresh(
     (row) => !kept(row),
     signal,
   );
-  const reads = new Map<string, Read>();
+  // Into what earlier reads found: sessions outside this read's range stay
+  // for a wider one.
   for (const row of rows) {
-    const read = messages.get(row.sessionId);
-    const earlier = kept(row);
-    if (!read) {
-      if (earlier) reads.set(row.sessionId, earlier);
-      continue;
-    }
-    const session = sessionUsage(row.sessionId, read);
-    reads.set(row.sessionId, {
+    const messagesRead = messages.get(row.sessionId);
+    if (!messagesRead) continue;
+    const session = sessionUsage(row.sessionId, messagesRead);
+    const read: Read = {
       at: row.at,
       settled: row.at < startedAt - SETTLE_MS,
-      owner: ownerOf(read),
+      owner: ownerOf(messagesRead),
       session: session && (await withRevision(session)),
-    });
+    };
+    state.reads.set(row.sessionId, read);
+    if (read.settled) save(row.sessionId, read);
   }
-  state.reads = reads;
+}
+
+/** The settled sessions the usage cache kept under `key`; a full one
+ * replaces another community's marker no newer than it. Returns those it kept as markers. */
+async function restore(state: Workspace, key: string, usage: UsageCache) {
+  const prefix = `${JSON.stringify(key)}/`;
+  const markers = new Set<string>();
+  for (const [id, { stamp, value }] of await usage.load<Saved>(
+    HARNESS,
+    prefix,
+  )) {
+    const sessionId = id.slice(prefix.length);
+    if (value.marker) markers.add(sessionId);
+    // A member's session is read, not passed over for a marker.
+    const member = [...state.members.values()].some(
+      (agents) => !!value.owner && agents.has(value.owner),
+    );
+    if (value.marker && member) continue;
+    const known = state.reads.get(sessionId);
+    const at = Number(stamp);
+    // A marker newer than the full session drops, so the session is exported.
+    if (known?.marker && !value.marker && at < known.at)
+      state.reads.delete(sessionId);
+    else if (!known || (known.marker && !value.marker))
+      state.reads.set(sessionId, { at, settled: true, ...value });
+  }
+  return markers;
+}
+
+/** The sessions kept under `key` in `history`. */
+function workspaceOf(history: GooseHistory, key: string) {
+  const workspaces = cache.get(history) ?? new Map<string, Workspace>();
+  cache.set(history, workspaces);
+  const state: Workspace = workspaces.get(key) ?? {
+    reads: new Map(),
+    restored: new WeakMap(),
+    members: new Map(),
+  };
+  workspaces.set(key, state);
+  return state;
+}
+/** Counts `agent` among the members of `usage`'s community in `state`. */
+function join(state: Workspace, usage: UsageCache | undefined, agent: string) {
+  if (!usage) return;
+  const members = state.members.get(usage) ?? new Set<string>();
+  state.members.set(usage, members.add(agent));
 }
 
 /** The agent's goose sessions used since `since`, in `workspace` and in the
@@ -192,10 +268,13 @@ export async function readUsage(
   since: number,
   signal: AbortSignal,
   folders: readonly string[] = [],
+  usage?: UsageCache,
 ): Promise<SessionUsage[]> {
   signal.throwIfAborted();
+  // A member before any wait, so a read already under way keeps its sessions.
+  join(workspaceOf(history, workspace), usage, agent);
   const read = (key: string, paths: readonly string[]) =>
-    listing(history, key, paths, since, signal);
+    listing(history, key, paths, since, signal, agent, usage);
   // A folder that is the workspace itself is in the shared listing already.
   const own = await abortable(history.elsewhere(workspace, folders), signal);
   const states = await Promise.all([
@@ -219,30 +298,115 @@ async function listing(
   paths: readonly string[],
   since: number,
   signal: AbortSignal,
+  agent: string,
+  usage?: UsageCache,
 ): Promise<Workspace> {
-  const workspaces = cache.get(history) ?? new Map<string, Workspace>();
-  cache.set(history, workspaces);
-  let state = workspaces.get(key);
-  if (!state) {
-    state = { reads: new Map() };
-    workspaces.set(key, state);
+  const current = workspaceOf(history, key);
+  join(current, usage, agent);
+  // Another agent's session is kept as a marker, so it isn't exported again
+  // unchanged, with none of its usage.
+  const save = (
+    target: UsageCache,
+    sessionId: string,
+    read: Read,
+    member = true,
+  ) =>
+    target.save(
+      HARNESS,
+      `${JSON.stringify(key)}/${sessionId}`,
+      String(read.at),
+      (member
+        ? { owner: read.owner, session: read.session }
+        : { owner: read.owner, marker: true }) satisfies Saved,
+    );
+  if (usage) {
+    let restored = current.restored.get(usage);
+    if (!restored) {
+      // Sessions an earlier read found before this cache joined, which it
+      // lacks; what it restores is in it already. A cache made after a
+      // purge takes none, so what was cleared stays cleared.
+      const earlier = usage.purged ? [] : [...current.reads.keys()];
+      const markers = new Set<string>();
+      restored = {
+        earlier,
+        given: new Set(),
+        markers,
+        done: restore(current, key, usage).then(
+          (found) => {
+            for (const id of found) markers.add(id);
+          },
+          () => {},
+        ),
+      };
+      current.restored.set(usage, restored);
+    }
+    await abortable(restored.done, signal);
   }
-  const current = state;
+  // This agent's sessions kept only as markers are read; a read already
+  // under way passed them over, so one after it reads them.
+  let dropped = false;
+  for (const [sessionId, read] of current.reads)
+    if (read.marker && read.owner === agent) {
+      current.reads.delete(sessionId);
+      dropped = true;
+    }
+  if (dropped && current.reading)
+    await abortable(
+      current.reading.done.catch(() => {}),
+      signal,
+    );
+  const restored = usage && current.restored.get(usage);
+  if (usage && restored) {
+    // What memory holds in full of this agent's that its cache lacks.
+    const given = !restored.given.has(agent);
+    restored.given.add(agent);
+    for (const sessionId of [
+      ...(given ? restored.earlier : []),
+      ...restored.markers,
+    ]) {
+      const read = current.reads.get(sessionId);
+      if (read?.settled && !read.marker && read.owner === agent) {
+        save(usage, sessionId, read);
+        restored.markers.delete(sessionId);
+      }
+    }
+  }
   let reading = current.reading;
   // One stopped because every agent waiting on it was cancelled is ending; a
-  // read that starts meanwhile, as when the page opens again, starts anew.
-  if (!reading || reading.stop.signal.aborted) {
+  // read that starts meanwhile, as when the page opens again, starts anew, as
+  // does one from earlier than the read under way.
+  if (!reading || reading.stop.signal.aborted || reading.since > since) {
     const stop = new AbortController();
+    const targets = new Set<UsageCache>();
+    const saveSettled = (sessionId: string, read: Read) => {
+      for (const target of targets)
+        save(
+          target,
+          sessionId,
+          read,
+          !!read.owner && !!current.members.get(target)?.has(read.owner),
+        );
+    };
     const started: NonNullable<Workspace["reading"]> = {
       readers: 0,
+      since,
       stop,
-      done: refresh(history, paths, current, since, stop.signal).finally(() => {
+      targets,
+      done: refresh(
+        history,
+        paths,
+        current,
+        since,
+        stop.signal,
+        saveSettled,
+      ).finally(() => {
         if (current.reading === started) current.reading = undefined;
       }),
     };
     current.reading = reading = started;
   }
   const shared = reading;
+  if (usage) shared.targets.add(usage);
   shared.readers += 1;
   const leave = () => {
     shared.readers -= 1;

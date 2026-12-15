@@ -212,7 +212,14 @@ export function useTabDrag({
       // frame loop exists only during a drag, never while the workspace is idle.
       // Overlay panes can cover a still-visible main header. Real hit testing
       // chooses the frontmost host; whitespace outside hosts keeps tolerance.
-      const hit = document.elementFromPoint(point.x, point.y);
+      // Skip the root element so the tab-drag ::after cursor shield does not
+      // shadow the frontmost tab host underneath.
+      const hit =
+        typeof document.elementsFromPoint === "function"
+          ? (document
+              .elementsFromPoint(point.x, point.y)
+              .find((el) => el !== document.documentElement) ?? null)
+          : document.elementFromPoint(point.x, point.y);
       const front = [...hosts.current.values()].find((host) =>
         host.contains(hit),
       );

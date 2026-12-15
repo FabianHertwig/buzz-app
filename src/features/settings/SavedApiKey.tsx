@@ -179,6 +179,7 @@ export function SavedApiKey({
                       title="API key actions"
                       icon={<CaretDownIcon size={16} aria-hidden="true" />}
                       disabled={disabled || conceal || saving}
+                      focusableWhenDisabled
                     />
                   }
                 />

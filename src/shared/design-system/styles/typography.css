@@ -75,6 +75,10 @@
   --text-label-sm--line-height: 1.4285714285714286;
   --text-label-sm--letter-spacing: 0.0025em;
   --text-label-sm--font-weight: var(--type-weight-medium);
+  --text-card-title: var(--text-label-sm);
+  --text-card-title--line-height: calc(18 / 14);
+  --text-card-title--letter-spacing: var(--text-label-sm--letter-spacing);
+  --text-card-title--font-weight: var(--text-label-sm--font-weight);
   --text-caption: var(--type-size-12);
   --text-caption--line-height: 1.3333333333333333;
   --text-caption--letter-spacing: 0.0133em;

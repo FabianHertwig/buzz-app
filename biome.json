@@ -7,6 +7,7 @@
   },
   "files": {
     "ignoreUnknown": false,
+    "maxSize": 2097152,
     "includes": [
       "**",
       "!!**/node_modules",
@@ -97,8 +98,7 @@
       "includes": [
         "src/**/*.tsx",
         "!src/**/*.test.tsx",
-        "!src/features/profiles/AvatarEditor.tsx",
-        "!src/bundled/agents/AgentCreateHeader.tsx"
+        "!src/features/profiles/AvatarEditor.tsx"
       ],
       "plugins": ["./src/shared/avatar-source.grit"]
     },
@@ -109,6 +109,14 @@
         "!src/shared/clipboard.ts"
       ],
       "plugins": ["./src/shared/clipboard.grit"]
+    },
+    {
+      "includes": [
+        "src/features/relay/**/*.{ts,tsx}",
+        "src/features/agents/**/*.{ts,tsx}",
+        "!src/**/*.test.{ts,tsx}"
+      ],
+      "plugins": ["./src/shared/freeze-array.grit"]
     },
     {
       "includes": [

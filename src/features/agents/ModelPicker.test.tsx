@@ -56,9 +56,6 @@ it.each([
     );
     const trigger = screen.getByRole("button", { name: /^Model:/ });
     expect(trigger.querySelector("svg")?.innerHTML).toBe(artwork);
-    expect(trigger.querySelector(".buzz-select-leading")).toContainElement(
-      trigger.querySelector("svg"),
-    );
     await user.click(trigger);
     const submenu = await screen.findByRole("menuitem", { name: family });
     expect(submenu.querySelector("svg")?.innerHTML).toBe(artwork);
@@ -195,24 +192,6 @@ function setup(value = "", props: { allowCustomModel?: boolean } = {}) {
 }
 
 const control = () => screen.getByRole("combobox", { name: "Model" });
-
-it("shows the Claude mark for a Fable model whose ID omits claude", () => {
-  const reference = render(<ClaudeLogoIcon size={20} />);
-  const artwork = reference.container.querySelector("svg")?.innerHTML;
-  reference.unmount();
-  render(
-    <ModelPicker
-      models={[{ id: "fable", label: "Fable 5.2" }]}
-      value="fable"
-      defaultLabel="Choose model"
-      includeDefault={false}
-      onChange={vi.fn()}
-    />,
-  );
-  expect(control().querySelector(".buzz-select-leading svg")?.innerHTML).toBe(
-    artwork,
-  );
-});
 
 it("picks a listed model", async () => {
   const { onChange, user } = setup("");

@@ -3,27 +3,41 @@ import { gfmStrikethrough } from "micromark-extension-gfm-strikethrough";
 import { gfmStrikethroughFromMarkdown } from "mdast-util-gfm-strikethrough";
 import { gfmTable } from "micromark-extension-gfm-table";
 import { gfmTableFromMarkdown } from "mdast-util-gfm-table";
+import { gfmTaskListItem } from "micromark-extension-gfm-task-list-item";
+import { gfmTaskListItemFromMarkdown } from "mdast-util-gfm-task-list-item";
 import type { Mark, Node as EditorNode } from "prosemirror-model";
 import type { RootContent } from "mdast";
+import { TextSelection, type Transaction } from "prosemirror-state";
 import {
+  composerMarkdownContext,
   composerSchema as schema,
   projectComposerDocument,
+  readComposerSnapshot,
 } from "./composer-document";
 import { composerLinkUrl } from "./composer-link";
 import { mentionDraft, type MentionDraft } from "./mention-draft";
-import { composerMarkdown } from "./composer-markdown";
-import { MAX_MARKDOWN_LENGTH, scanMarkdown } from "../relay/message-content";
-import { fitsDocumentRenderBudget } from "../markdown/document-profile";
+import { composerMarkdown, EMPTY_TASK_LABEL } from "./composer-markdown";
+import { safeMessageUrl, scanMarkdown } from "../relay/message-content";
+import {
+  DOCUMENT_DRAFT_LENGTH,
+  DOCUMENT_MARKDOWN_LENGTH,
+  fitsDocumentRenderBudget,
+} from "../markdown/document-profile";
+import { MARKDOWN_IMAGE_LIMIT } from "../markdown/image-options";
 
 /** Use the existing editor schema; unsupported syntax remains editable source. */
-export function documentEditorDraft(markdown: string) {
-  if (markdown.length > MAX_MARKDOWN_LENGTH) return mentionDraft(markdown);
+export function documentEditorDraft(markdown: string, renderImages = false) {
+  if (markdown.length > DOCUMENT_DRAFT_LENGTH) return mentionDraft(markdown);
   const scan = scanMarkdown(markdown);
   const { tooDeep } = scan;
   if (tooDeep) return mentionDraft(markdown);
   const tree = fromMarkdown(markdown, {
-    extensions: [gfmStrikethrough(), gfmTable()],
-    mdastExtensions: [gfmStrikethroughFromMarkdown(), gfmTableFromMarkdown()],
+    extensions: [gfmStrikethrough(), gfmTable(), gfmTaskListItem()],
+    mdastExtensions: [
+      gfmStrikethroughFromMarkdown(),
+      gfmTableFromMarkdown(),
+      gfmTaskListItemFromMarkdown(),
+    ],
   });
   const raw = (node: RootContent) =>
     markdown.slice(
@@ -41,9 +55,11 @@ export function documentEditorDraft(markdown: string) {
       node.type === "emphasis" ||
       node.type === "delete") &&
       node.children.every(linkLabel));
+  let remainingImages = renderImages ? MARKDOWN_IMAGE_LIMIT : 0;
   const inline = (
     node: RootContent,
     marks: readonly Mark[] = [],
+    previewImages = true,
   ): EditorNode[] => {
     if (node.type === "text")
       return text(
@@ -58,6 +74,33 @@ export function documentEditorDraft(markdown: string) {
         : text(node.value, [schema.marks.code.create()]);
     if (node.type === "break")
       return [schema.nodes.hard_break.create(null, null, marks)];
+    if (previewImages && remainingImages > 0) {
+      // The editor keeps the whole link when it wraps a single image.
+      // References stay editable source because their definitions can change.
+      const image =
+        node.type === "link" && node.children.length === 1
+          ? node.children[0]
+          : node;
+      if (image?.type === "image") {
+        const source = raw(node);
+        const url = safeMessageUrl(image.url);
+        if (url && !/[\r\n]/.test(source)) {
+          remainingImages--;
+          return [
+            schema.nodes.markdown_image.create(
+              {
+                source,
+                url,
+                alt: image.alt ?? "",
+                title: image.title,
+              },
+              null,
+              marks,
+            ),
+          ];
+        }
+      }
+    }
     const mark =
       node.type === "strong"
         ? schema.marks.bold
@@ -68,7 +111,7 @@ export function documentEditorDraft(markdown: string) {
             : undefined;
     if (mark && "children" in node)
       return node.children.flatMap((child) =>
-        inline(child, mark.create().addToSet(marks)),
+        inline(child, mark.create().addToSet(marks), previewImages),
       );
     if (
       node.type === "link" &&
@@ -78,7 +121,11 @@ export function documentEditorDraft(markdown: string) {
       node.children.every(linkLabel)
     )
       return node.children.flatMap((child) =>
-        inline(child, [...marks, schema.marks.link.create({ href: node.url })]),
+        inline(
+          child,
+          [...marks, schema.marks.link.create({ href: node.url })],
+          previewImages,
+        ),
       );
     return text(raw(node), marks);
   };
@@ -88,7 +135,7 @@ export function documentEditorDraft(markdown: string) {
   const supportedBlock = (node: RootContent): boolean =>
     ((node.type === "paragraph" || node.type === "heading") &&
       node.children
-        .flatMap((child) => inline(child))
+        .flatMap((child) => inline(child, [], false))
         .every(
           (child) => !child.isText || !child.textContent.includes("\n"),
         )) ||
@@ -97,12 +144,10 @@ export function documentEditorDraft(markdown: string) {
     (node.type === "list" &&
       node.children.every(
         (item) =>
-          item.checked == null &&
           (item.children.length === 0 ||
             item.children[0]?.type === "paragraph") &&
           item.children.every(supportedBlock),
-      ) &&
-      !/^\s*[-*+]\s+\[[ xX]\]/m.test(raw(node)));
+      ));
   const block = (node: RootContent): EditorNode => {
     if (node.type === "heading")
       return schema.nodes.heading.create(
@@ -132,20 +177,33 @@ export function documentEditorDraft(markdown: string) {
           ...(node.ordered ? { order: node.start ?? 1 } : {}),
           spread: node.spread,
         },
-        node.children.map((item) =>
-          schema.nodes.list_item.create(
-            { spread: item.spread },
+        node.children.map((item) => {
+          const first = item.children[0];
+          const label =
+            first?.type === "paragraph" && first.children.length === 1
+              ? first.children[0]
+              : undefined;
+          const emptyTask =
+            item.checked != null &&
+            label?.type === "text" &&
+            raw(label) === EMPTY_TASK_LABEL;
+          return schema.nodes.list_item.create(
+            { spread: item.spread, checked: item.checked ?? null },
             item.children.length
-              ? item.children.map(block)
+              ? item.children.map((child, index) =>
+                  emptyTask && index === 0
+                    ? schema.nodes.paragraph.create()
+                    : block(child),
+                )
               : schema.nodes.paragraph.create(),
-          ),
-        ),
+          );
+        }),
       );
     return schema.nodes.paragraph.create(null, text(raw(node)));
   };
   const withinTableBudget =
     !tree.children.some((node) => node.type === "table") ||
-    fitsDocumentRenderBudget(markdown);
+    fitsDocumentRenderBudget(markdown, undefined, DOCUMENT_MARKDOWN_LENGTH);
   const blocks = tree.children.map((node) => {
     if (supportedBlock(node)) return block(node);
     const source = raw(node);
@@ -167,6 +225,56 @@ export function documentEditorDraft(markdown: string) {
   );
   doc.check();
   return projectComposerDocument(doc).draft;
+}
+
+/** Preview the image just completed in formatted editing. */
+export function applyDocumentImageInput(tr: Transaction) {
+  const { $from, empty } = tr.selection;
+  const before = $from.nodeBefore;
+  if (!empty || $from.parent.type.spec.code || !before?.text?.includes("!["))
+    return false;
+
+  const projection = projectComposerDocument(tr.doc);
+  const context = composerMarkdownContext(tr.doc, projection);
+  const end = projection.source($from.pos);
+  const minimum = end - before.text.length;
+  const { images, tooDeep } = scanMarkdown(context.text);
+  const match =
+    !tooDeep &&
+    images.find(
+      (image) =>
+        image.type === "image" &&
+        image.position?.end.offset === end &&
+        (image.position.start.offset ?? -1) >= minimum,
+    );
+  const start = match ? match.position?.start.offset : undefined;
+  if (start === undefined) return false;
+
+  const image = documentEditorDraft(context.text.slice(start, end), true);
+  const doc = readComposerSnapshot(image.document, "document");
+  const atom = doc?.firstChild?.firstChild;
+  if (atom?.type !== schema.nodes.markdown_image) return false;
+  const from = $from.pos - (end - start);
+  tr.replaceWith(from, $from.pos, atom.mark(before.marks));
+  tr.setSelection(TextSelection.create(tr.doc, from + atom.nodeSize));
+  return true;
+}
+
+/** Pasting or typing can add previews to an existing draft. Leave surplus
+ * image source editable before ProseMirror creates any node views for it. */
+export function limitDocumentImageAtoms(tr: Transaction) {
+  let remaining = MARKDOWN_IMAGE_LIMIT;
+  const overflow: { position: number; node: EditorNode }[] = [];
+  tr.doc.descendants((node, position) => {
+    if (node.type === schema.nodes.markdown_image && --remaining < 0)
+      overflow.push({ position, node });
+  });
+  for (const { position, node } of overflow.reverse())
+    tr.replaceWith(
+      position,
+      position + node.nodeSize,
+      schema.text(node.attrs.source, node.marks),
+    );
 }
 
 /** CommonMark document structure; bounded-parser fallbacks stay exact source. */

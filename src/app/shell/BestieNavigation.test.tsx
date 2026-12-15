@@ -176,33 +176,28 @@ async function fixture(firstAgent = false) {
   };
 }
 
-it("shows the creation invitation in the dock, then follows the configured Bestie avatar", async () => {
+it("shows the creation invitation in navigation, then follows the configured Bestie avatar", async () => {
   const f = await fixture();
   render(
     <BestieNavigationProvider pages={[page]} relay={f.relay}>
-      <PageNavigation
-        pages={[page]}
-        selected={page.key}
-        onSelect={() => {}}
-        placement="dock"
-      />
+      <PageNavigation pages={[page]} selected={page.key} onSelect={() => {}} />
     </BestieNavigationProvider>,
   );
-  const invitation = await screen.findByRole("tab", {
+  const invitation = await screen.findByRole("button", {
     name: "Create an agent",
   });
   expect(invitation.querySelector("img")).not.toBeNull();
-  expect(invitation).toHaveAttribute("aria-selected", "true");
+  expect(invitation).toHaveAttribute("aria-current", "page");
   act(() => setDefaultAgent(scope, pollen));
-  const pollenTab = await screen.findByRole("tab", { name: "Pollen" });
-  expect(pollenTab.querySelector("img")).toHaveAttribute(
+  const pollenRow = await screen.findByRole("button", { name: "Pollen" });
+  expect(pollenRow.querySelector("img")).toHaveAttribute(
     "src",
     portrait.preview,
   );
   act(() => setDefaultAgent(scope, fizz));
-  const fizzTab = await screen.findByRole("tab", { name: "Fizz" });
-  expect(fizzTab.querySelector("img")).toBeNull();
-  expect(fizzTab).toHaveTextContent("F");
+  const fizzRow = await screen.findByRole("button", { name: "Fizz" });
+  expect(fizzRow.querySelector("img")).toBeNull();
+  expect(fizzRow).toHaveTextContent("F");
 });
 
 it("shows the Bestie's published profile picture over its agent definition art", async () => {
@@ -212,15 +207,10 @@ it("shows the Bestie's published profile picture over its agent definition art",
   setDefaultAgent(scope, pollen);
   render(
     <BestieNavigationProvider pages={[page]} relay={f.relay}>
-      <PageNavigation
-        pages={[page]}
-        selected={page.key}
-        onSelect={() => {}}
-        placement="dock"
-      />
+      <PageNavigation pages={[page]} selected={page.key} onSelect={() => {}} />
     </BestieNavigationProvider>,
   );
-  const tab = await screen.findByRole("tab", { name: "Pollen" });
+  const tab = await screen.findByRole("button", { name: "Pollen" });
   // The definition's art covers the wait for the profile it asked for.
   expect(tab.querySelector("img")).toHaveAttribute("src", portrait.preview);
   await waitFor(() =>
@@ -230,7 +220,7 @@ it("shows the Bestie's published profile picture over its agent definition art",
     f.publishProfile(pollen, { name: "Pollen", picture: published.url }),
   );
   expect(
-    screen.getByRole("tab", { name: "Pollen" }).querySelector("img"),
+    screen.getByRole("button", { name: "Pollen" }).querySelector("img"),
   ).toHaveAttribute("src", published.preview);
 });
 
@@ -241,20 +231,15 @@ it("shows initials once the Bestie's published profile drops its picture", async
   setDefaultAgent(scope, pollen);
   render(
     <BestieNavigationProvider pages={[page]} relay={f.relay}>
-      <PageNavigation
-        pages={[page]}
-        selected={page.key}
-        onSelect={() => {}}
-        placement="dock"
-      />
+      <PageNavigation pages={[page]} selected={page.key} onSelect={() => {}} />
     </BestieNavigationProvider>,
   );
-  await screen.findByRole("tab", { name: "Pollen" });
+  await screen.findByRole("button", { name: "Pollen" });
   act(() =>
     f.publishProfile(pollen, { name: "Pollen", picture: published.url }),
   );
   act(() => f.publishProfile(pollen, { name: "Pollen" }));
-  const tab = screen.getByRole("tab", { name: "Pollen" });
+  const tab = screen.getByRole("button", { name: "Pollen" });
   expect(tab.querySelector("img")).toBeNull();
   expect(tab).toHaveTextContent("P");
 });
@@ -264,15 +249,10 @@ it("asks again for the Bestie's profile after a cache shrink cancels the read", 
   setDefaultAgent(scope, pollen);
   render(
     <BestieNavigationProvider pages={[page]} relay={f.relay}>
-      <PageNavigation
-        pages={[page]}
-        selected={page.key}
-        onSelect={() => {}}
-        placement="dock"
-      />
+      <PageNavigation pages={[page]} selected={page.key} onSelect={() => {}} />
     </BestieNavigationProvider>,
   );
-  await screen.findByRole("tab", { name: "Pollen" });
+  await screen.findByRole("button", { name: "Pollen" });
   await waitFor(() =>
     expect(f.ensured).toHaveBeenCalledWith([pollen], "background"),
   );
@@ -552,7 +532,6 @@ it("honors the promoted DM's mute and unread state through reads and Bestie repl
         <PageNavigation
           pages={[page]}
           selected={page.key}
-          placement="dock"
           onSelect={() => {}}
         />
       </PrimarySidebar>
@@ -566,9 +545,10 @@ it("honors the promoted DM's mute and unread state through reads and Bestie repl
     </StrictMode>
   );
   const view = render(tree());
-  const row = () => screen.getByRole("tab", { name: /^Pollen/ });
+  // Bestie is a row in the sidebar's Plugins card.
+  const row = () => screen.getByRole("button", { name: /^Pollen/ });
   const dmRow = () => document.querySelector(`[data-channel-id="${first}"]`);
-  expect(row().querySelector("[data-channel-priority]")).toBeNull();
+  expect(row().querySelector("[data-channel-needs-you]")).toBeNull();
   await waitFor(() =>
     expect(
       document.querySelector(`[data-channel-id="${second}"]`),
@@ -584,31 +564,34 @@ it("honors the promoted DM's mute and unread state through reads and Bestie repl
       ]),
     ]);
   });
-  await waitFor(() => expect(row()).toHaveAccessibleName(/1 unread thread/));
-  expect(row().querySelector("[data-channel-activity]")).toBeNull();
-  expect(
-    within(row()).getByRole("img", { name: /1 observed unread messages/ }),
-  ).toBeInTheDocument();
-  expect(row().querySelector("[data-channel-priority]")).toBeNull();
+  // Muted, the row keeps its observed evidence but never needs you.
+  await waitFor(() =>
+    expect(row()).toHaveAccessibleName(/1 observed unread messages/),
+  );
+  expect(row().querySelector("[data-channel-needs-you]")).toBeNull();
+  expect(within(row()).getAllByRole("img", { name: /unread/ })).toHaveLength(1);
   expect(dmRow()).toBeNull();
   await act(async () => {
     muted = false;
     await preferences.queries.refresh();
   });
-  expect(row().querySelector("[data-channel-activity]")).toBeInTheDocument();
+  expect(row().querySelector("[data-channel-needs-you]")).toBeInTheDocument();
+  expect(
+    within(row()).getByRole("img", { name: "1 unread" }),
+  ).toBeInTheDocument();
   await act(async () => {
     muted = true;
     await preferences.queries.refresh();
   });
-  expect(row().querySelector("[data-channel-activity]")).toBeNull();
-  expect(row()).toHaveAccessibleName(/1 unread thread/);
+  expect(row().querySelector("[data-channel-needs-you]")).toBeNull();
+  expect(row()).toHaveAccessibleName(/1 observed unread messages/);
   expect(dmRow()).toBeNull();
   view.rerender(tree());
   expect(dmRow()).toBeNull();
   await act(async () => {
     await session.unread.markChannelRead(first);
   });
-  expect(row().querySelector("[data-channel-priority]")).toBeNull();
+  expect(row().querySelector("[data-channel-needs-you]")).toBeNull();
   await act(async () => {
     await session.unread.markUnreadLocal({ kind: "channel", channelId: first });
   });
@@ -618,26 +601,28 @@ it("honors the promoted DM's mute and unread state through reads and Bestie repl
   act(() => {
     setDefaultAgent(currentScope, fizz);
   });
-  const replacement = screen.getByRole("tab", { name: "Fizz" });
-  expect(replacement.querySelector("[data-channel-priority]")).toBeNull();
+  const replacement = screen.getByRole("button", { name: /^Fizz/ });
+  expect(replacement.querySelector("[data-channel-needs-you]")).toBeNull();
   act(() => {
     live?.receive([message(agent, first, "Old bestie message", 1_700_000_006)]);
   });
-  expect(replacement.querySelector("[data-channel-priority]")).toBeNull();
+  expect(replacement.querySelector("[data-channel-needs-you]")).toBeNull();
   act(() => {
     live?.receive([
       message(agent, second, "New bestie message", 1_700_000_007),
     ]);
   });
   await waitFor(() =>
-    expect(replacement.querySelector("[data-channel-priority]")).not.toBeNull(),
+    expect(
+      replacement.querySelector("[data-channel-needs-you]"),
+    ).not.toBeNull(),
   );
   act(() => {
     forgetDefaultAgent(fizz);
   });
   expect(
     screen
-      .getByRole("tab", { name: "Create an agent" })
-      .querySelector("[data-channel-priority]"),
+      .getByRole("button", { name: /^Create an agent/ })
+      .querySelector("[data-channel-needs-you]"),
   ).toBeNull();
 });

@@ -520,7 +520,8 @@ it("shares a workspace frame while keeping selection, disclosure and chat creati
               onSelect();
               select(true);
             }}
-            onNewTask={onTask}
+            headerCreateAction={{ label: "New doc", onActivate: onTask }}
+            contentLabel="docs"
             headerAccessory={createPortal(
               <button type="button">Accessory popup action</button>,
               document.body,
@@ -539,7 +540,7 @@ it("shares a workspace frame while keeping selection, disclosure and chat creati
     const title = await screen.findByRole("button", { name: "Work" });
     expect(screen.getAllByRole("button", { name: "Work" })).toHaveLength(1);
     await user.click(
-      screen.getByRole("button", { name: "Hide tasks and chats in Work" }),
+      screen.getByRole("button", { name: "Hide docs and chats in Work" }),
     );
     expect(screen.queryByRole("button", { name: "Workspace task" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Planning" })).toBeNull();
@@ -548,12 +549,12 @@ it("shares a workspace frame while keeping selection, disclosure and chat creati
     expect(onSelect).toHaveBeenCalledOnce();
     expect(title).toHaveAttribute("aria-current", "page");
     expect(
-      screen.getByRole("button", { name: "Show tasks and chats in Work" }),
+      screen.getByRole("button", { name: "Show docs and chats in Work" }),
     ).toHaveAttribute("aria-expanded", "false");
     const card = title.closest("[data-navigation-card]");
     expect(card).toHaveAttribute("data-tone", "tonal");
     await user.click(
-      screen.getByRole("button", { name: "Show tasks and chats in Work" }),
+      screen.getByRole("button", { name: "Show docs and chats in Work" }),
     );
     expect(card).toContainElement(
       screen.getByRole("button", { name: "Workspace task" }),
@@ -561,7 +562,7 @@ it("shares a workspace frame while keeping selection, disclosure and chat creati
     expect(card).toContainElement(
       screen.getByRole("button", { name: "Planning" }),
     );
-    await user.click(screen.getByRole("button", { name: "New task in Work" }));
+    await user.click(screen.getByRole("button", { name: "New doc in Work" }));
     expect(onTask).toHaveBeenCalledOnce();
     const popupAction = screen.getByRole("button", {
       name: "Accessory popup action",
@@ -574,7 +575,7 @@ it("shares a workspace frame while keeping selection, disclosure and chat creati
     expect(screen.queryByRole("menu", { name: "Actions for Work" })).toBeNull();
     await user.click(screen.getByRole("button", { name: "Actions for Work" }));
     await user.click(
-      await screen.findByRole("menuitem", { name: /^New task$/ }),
+      await screen.findByRole("menuitem", { name: /^New doc$/ }),
     );
     expect(onTask).toHaveBeenCalledTimes(2);
     expect(onSelect).toHaveBeenCalledOnce();
@@ -606,7 +607,10 @@ it("uses task creation in a composed workspace within the unified sidebar", asyn
         undefined,
         (parts) => (
           <WorkspaceCompositionContext value={parts}>
-            <RegionWorkspace id="work" onNewTask={onTask} />
+            <RegionWorkspace
+              id="work"
+              headerCreateAction={{ label: "New doc", onActivate: onTask }}
+            />
           </WorkspaceCompositionContext>
         ),
         {
@@ -627,7 +631,7 @@ it("uses task creation in a composed workspace within the unified sidebar", asyn
   );
   try {
     const create = await screen.findByRole("button", {
-      name: "New task in Work",
+      name: "New doc in Work",
     });
     expect(
       screen.queryByRole("button", { name: "New chat in Work" }),
@@ -741,6 +745,11 @@ it("marks a chat read from its row menu and reports a failed save", async () => 
   });
   const unreadChat = snapshot("chat", 3);
   const readChat = snapshot("other", 0);
+  const emptyInbox = {
+    status: "ready" as const,
+    items: [],
+    freshness: "observed" as const,
+  };
   const unread = {
     sync: () => ({ capability: "frontier-sync" }),
     snapshot: (target: { channelId: string }) =>
@@ -748,6 +757,8 @@ it("marks a chat read from its row menu and reports a failed save", async () => 
     subscribe: () => () => {},
     markChannelRead,
     markUnreadLocal: vi.fn(),
+    inbox: () => emptyInbox,
+    subscribeInbox: () => () => {},
   };
   render(h.view(store.queries, "viewer:community", unread));
   try {

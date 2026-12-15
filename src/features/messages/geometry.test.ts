@@ -1,5 +1,9 @@
 import { expect, it, vi } from "vitest";
-import { geometryFor, geometrySignature } from "./geometry";
+import {
+  GEOMETRY_CACHE_LIMIT,
+  geometryFor,
+  geometrySignature,
+} from "./geometry";
 import { createRelaySession } from "../relay/session";
 import { foldMessages } from "../relay/fold";
 import { keypair, message } from "../relay/testing";
@@ -15,7 +19,16 @@ it("invalidates geometry for changed content, profiles, width, session, and hist
   expect(a.get("a", () => "v2", 900)).toBeUndefined();
   expect(a.get("a", () => "v1", 901)).toBeUndefined();
   expect(b.get("a", () => "v1", 900)).toBeUndefined();
-  for (const id of ["b", "c", "d"]) a.set(id, "v1", 900, cache);
+  // Switching among a typical working set of channels retains cached geometry,
+  // and cache hits refresh LRU recency before hitting GEOMETRY_CACHE_LIMIT.
+  for (let i = 0; i < GEOMETRY_CACHE_LIMIT - 1; i++)
+    a.set(`c${i}`, "v1", 900, cache);
+  expect(a.get("a", () => "v1", 900)).toBe(cache);
+  a.set("extra", "v1", 900, cache);
+  expect(a.get("a", () => "v1", 900)).toBe(cache);
+  expect(a.get("c0", () => "v1", 900)).toBeUndefined();
+  for (let i = 0; i < GEOMETRY_CACHE_LIMIT; i++)
+    a.set(`evict-${i}`, "v1", 900, cache);
   expect(a.get("a", () => "v1", 900)).toBeUndefined();
   const author = keypair();
   const rows = foldMessages("a", "relay", [message(author, "a", "hello", 20)]);
@@ -28,6 +41,30 @@ it("invalidates geometry for changed content, profiles, width, session, and hist
   );
   first.dispose();
   second.dispose();
+});
+
+it("retains cached geometry for large channels via compact hashed signatures", () => {
+  const { session, dispose } = createRelaySession(null);
+  const geometry = geometryFor(session.channels);
+  const author = keypair();
+  const body = "x".repeat(4000);
+  const rows = foldMessages(
+    "large",
+    "relay",
+    Array.from({ length: 100 }, (_, i) =>
+      message(author, "large", `${body}-${i}`, 20 + i),
+    ),
+  );
+  const sig = geometrySignature(rows, new Map());
+  expect(sig.length).toBeLessThan(128);
+  const cache = [[100, 200], 150] as unknown as Parameters<
+    typeof geometry.set
+  >[3];
+  geometry.set("large", sig, 900, cache);
+  expect(
+    geometry.get("large", () => geometrySignature(rows, new Map()), 900),
+  ).toBe(cache);
+  dispose();
 });
 
 it("builds the signature only when a saved entry could match it", () => {

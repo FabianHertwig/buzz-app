@@ -427,3 +427,25 @@ it("cancels a dismissed toast's pending removal when its host unmounts", async (
   view.unmount();
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it("leaves no toast behind when a notice's source goes before the toast mounts", async () => {
+  // Sonner adds a toast from a timer and applies a dismissal two frames later.
+  // On a busy page the frames can come first.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const view = render(
+    <ToastProvider>
+      <ToastNotice title="Checking deletion" />
+    </ToastProvider>,
+  );
+  view.rerender(<ToastProvider>{null}</ToastProvider>);
+  await act(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+      ),
+  );
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(screen.queryByText("Checking deletion")).toBeNull();
+});

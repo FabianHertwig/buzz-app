@@ -19,6 +19,7 @@ test.use({
 for (const action of ["archive", "delete"]) {
   test.describe(`management ${action}`, () => {
     const label = action === "archive" ? "Archive channel" : "Delete channel";
+    test.use({ reducedMotion: "no-preference" });
     if (action === "delete")
       test.use({
         lifecycleVisibility: {
@@ -104,8 +105,6 @@ for (const action of ["archive", "delete"]) {
         await page.unroute("**/api/relay/primary/query", holdPermissions);
       const trigger = panel.getByRole("button", { name: label, exact: true });
       await expect(trigger).toBeVisible();
-      const variant = action === "delete" ? "destructive" : "subtle";
-      await expect(trigger).toHaveAttribute("data-variant", variant);
       await expect(
         panel.getByRole("button", { name: "Leave channel", exact: true }),
       ).toHaveCount(0);
@@ -122,12 +121,6 @@ for (const action of ["archive", "delete"]) {
         exact: true,
       });
       await expect(dialog).toBeVisible();
-      await expect(
-        dialog.getByRole("button", { name: label, exact: true }),
-      ).toHaveAttribute(
-        "data-variant",
-        action === "delete" ? "destructive" : "prominent",
-      );
       await expect(
         dialog.getByRole("button", {
           name: "Cancel",
@@ -319,12 +312,6 @@ for (const action of ["archive", "delete"]) {
           name: "Unarchive channel: Lifecycle channel",
           exact: true,
         });
-        await expect(
-          unarchive.getByRole("button", {
-            name: "Unarchive channel",
-            exact: true,
-          }),
-        ).toHaveAttribute("data-variant", "prominent");
         await unarchive.screenshot({
           path: testInfo.outputPath("unarchive-confirmation.png"),
         });

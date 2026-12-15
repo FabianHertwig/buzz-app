@@ -1,0 +1,75 @@
+diff --git a/lib/index.js b/lib/index.js
+index ce0bbeb9ef06a19ca02c37a71f3e431af48cc7c8..9a1c182f1656945906836ba22958c6e36f1236cb 100644
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -659,6 +659,18 @@ const RESERVED_WORDS = ["prototype", "then"];
+ function isSpecialProperty(prop) {
+ 	return typeof prop === "symbol" || RESERVED_WORDS.includes(prop) || parseInt(prop).toString() === prop || prop.startsWith("_");
+ }
++// null means a required service whose provider is inactive.
++function findRuntimeService(target, prop, ctx) {
++	const key = target[symbols.isolate][prop];
++	let fiber = (ctx[symbols.shadow] ?? ctx).fiber;
++	while (true) {
++		const impl = fiber.store?.[prop];
++		if (impl) return impl;
++		if (prop in fiber.inject) return null;
++		if (!fiber.runtime || fiber.parent[symbols.isolate][prop] !== key) return;
++		fiber = fiber.parent.fiber;
++	}
++}
+ /**
+ * Reflection and service-resolution layer installed as `ctx.reflect`.
+ *
+@@ -672,28 +684,34 @@ var ReflectService = class {
+ 		get: (target, prop, ctx) => {
+ 			if (isSpecialProperty(prop)) return Reflect.get(target, prop, ctx);
+ 			if (Reflect.has(target, prop)) return getTraceable(ctx, Reflect.get(target, prop, ctx));
+-			const error = /* @__PURE__ */ new Error(`cannot get property "${prop}" without inject`);
++			let error;
+ 			try {
+ 				const def = target.reflect.props[prop];
+-				if (def?.type === "accessor") return def.get.call(ctx, ctx[symbols.receiver], error);
++				if (def?.type === "accessor") {
++					error = new Error(`cannot get property "${prop}" without inject`);
++					return def.get.call(ctx, ctx[symbols.receiver], error);
++				}
+ 				if (!ctx.fiber.runtime) return ctx.reflect.get(prop, false);
+-				return ctx.events.waterfall("internal/get", ctx, prop, error, () => {
+-					const key = target[symbols.isolate][prop];
+-					let fiber = (ctx[symbols.shadow] ?? ctx).fiber;
+-					while (true) {
+-						const impl = fiber.store?.[prop];
++				const events = ctx.events;
++				// Accessors and listeners receive the original Error contract. A
++				// plain service read needs that Error only when resolution fails.
++				if (events._hooks["internal/get"]?.length) {
++					error = new Error(`cannot get property "${prop}" without inject`);
++					return events.waterfall("internal/get", ctx, prop, error, () => {
++						const impl = findRuntimeService(target, prop, ctx);
+ 						if (impl) return getTraceable(ctx, impl.value);
+-						if (prop in fiber.inject) {
+-							error.message = `cannot get required service "${prop}" in inactive context`;
+-							throw error;
+-						}
+-						if (!fiber.runtime) throw error;
+-						if (fiber.parent[symbols.isolate][prop] !== key) throw error;
+-						fiber = fiber.parent.fiber;
+-					}
+-				});
++						if (impl === null) error.message = `cannot get required service "${prop}" in inactive context`;
++						throw error;
++					});
++				}
++				const impl = findRuntimeService(target, prop, ctx);
++				if (impl) return getTraceable(ctx, impl.value);
++				error = new Error(impl === null
++					? `cannot get required service "${prop}" in inactive context`
++					: `cannot get property "${prop}" without inject`);
++				throw error;
+ 			} catch (e) {
+-				throw e === error ? enhanceError(e) : e;
++				throw error && e === error ? enhanceError(error) : e;
+ 			}
+ 		},
+ 		set: (target, prop, value, ctx) => {

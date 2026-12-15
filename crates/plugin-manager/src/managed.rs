@@ -7,7 +7,7 @@
 use crate::{
     err,
     imports::{plugin_url, repository_url, valid_sha256},
-    is_reserved, valid_id, validate_candidate_path, Catalog, InstallSource, Result,
+    is_org_bundled, is_reserved, valid_id, validate_candidate_path, Catalog, InstallSource, Result,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -100,6 +100,15 @@ pub struct ManagedEntry {
     #[serde(flatten)]
     pub plugin: ManagedPlugin,
     pub state: ManagedState,
+    /// Policy modes before unsigned automatic entries are reduced to review.
+    pub declared: ManagedModes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedModes {
+    pub install: Install,
+    pub update: Update,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -223,11 +232,19 @@ pub fn status(path: Result<PathBuf>, catalog: &Catalog, signer: Option<&str>) ->
                     .plugins
                     .into_iter()
                     .map(|mut plugin| {
+                        let declared = ManagedModes {
+                            install: plugin.install,
+                            update: plugin.update,
+                        };
                         if !signed {
                             advisory(&mut plugin);
                         }
                         let state = state(&plugin, catalog);
-                        ManagedEntry { plugin, state }
+                        ManagedEntry {
+                            plugin,
+                            state,
+                            declared,
+                        }
                     })
                     .collect(),
                 problems: policy.problems,
@@ -432,6 +449,15 @@ pub fn parse(text: &str) -> Result<Policy> {
     let mut plugins = vec![];
     let mut seen = HashSet::new();
     for (index, entry) in entries.into_iter().take(MAX_PLUGINS).enumerate() {
+        // A policy may keep listing a plugin for builds that don't bundle it yet.
+        // This build bundles it, so the entry has nothing to offer and is no problem.
+        if entry
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(is_org_bundled)
+        {
+            continue;
+        }
         match entry_plugin(entry, automatic) {
             Ok(plugin) if seen.insert(plugin.id.clone()) => plugins.push(plugin),
             Ok(plugin) => report(format!(
@@ -683,6 +709,7 @@ pub(crate) mod tests {
                 id: id.into(),
                 name: id.into(),
                 api_version: 1,
+                min_buzz_version: None,
                 description: None,
                 discovery: None,
                 updates: None,
@@ -823,6 +850,28 @@ pub(crate) mod tests {
         assert_eq!(parsed.problems.len(), bad.len().min(MAX_PROBLEMS));
         assert!(parsed.problems[0].starts_with("Plugin 1: "));
         assert!(parsed.problems[3].contains("included with Buzz"));
+    }
+
+    #[test]
+    fn skips_entries_for_org_bundled_plugins_without_a_problem() {
+        let org = serde_json::json!([{
+            "manifest": { "id": "org.example.cards", "name": "Cards", "apiVersion": 1 },
+            "enabledByDefault": true,
+            "replaces": ["com.example.cards"],
+        }]);
+        crate::with_org_plugins(org, || {
+            let parsed = parse(&policy(&[
+                entry("org.example.cards"),
+                entry("com.example.cards"),
+                entry("buzz.channels"),
+                entry("acme.ok"),
+            ]))
+            .unwrap();
+            let ids: Vec<_> = parsed.plugins.iter().map(|plugin| &plugin.id).collect();
+            assert_eq!(ids, ["acme.ok"]);
+            assert_eq!(parsed.problems.len(), 1, "{:?}", parsed.problems);
+            assert!(parsed.problems[0].contains("\"buzz.channels\" is included with Buzz"));
+        });
     }
 
     #[test]
@@ -1386,6 +1435,10 @@ pub(crate) mod tests {
         assert_eq!(json["plugins"][0]["commit"], COMMIT);
         assert_eq!(json["plugins"][0]["install"], "recommend");
         assert_eq!(json["plugins"][0]["update"], "review");
+        assert_eq!(
+            json["plugins"][0]["declared"],
+            serde_json::json!({"install": "recommend", "update": "review"})
+        );
         assert_eq!(json["problems"], serde_json::json!([]));
         assert!(json.get("automatic").is_none());
     }
@@ -1467,8 +1520,12 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let url = "https://plugins.example/policy.json";
-        let v2 = policy(&[entry("acme.one").replacen('{', r#"{"install":"automatic","#, 1)])
-            .replacen(r#""version":1"#, r#""version":2"#, 1);
+        let v2 = policy(&[entry("acme.one").replacen(
+            '{',
+            r#"{"install":"automatic","update":"automatic","#,
+            1,
+        )])
+        .replacen(r#""version":1"#, r#""version":2"#, 1);
         let scratch = home.join("scratch.json");
         fs::write(&scratch, &v2).unwrap();
         let signer = crate::sign_policy(&scratch, &key).unwrap();
@@ -1489,6 +1546,10 @@ pub(crate) mod tests {
         };
         assert!(signed);
         assert_eq!(plugins[0].plugin.install, Install::Automatic);
+        assert_eq!(plugins[0].plugin.update, Update::Automatic);
+        let declared = plugins[0].declared;
+        assert_eq!(declared.install, Install::Automatic);
+        assert_eq!(declared.update, Update::Automatic);
 
         assert_eq!(store_packaged(home, url, v2.as_bytes(), None), Ok(true));
         assert!(!signature_path(&home.join(packaged_file_name(url))).exists());
@@ -1500,6 +1561,8 @@ pub(crate) mod tests {
         };
         assert!(!signed);
         assert_eq!(plugins[0].plugin.install, Install::Recommend);
+        assert_eq!(plugins[0].plugin.update, Update::Review);
+        assert_eq!(plugins[0].declared, declared);
 
         let other = "https://plugins.example/other.json";
         store_packaged(home, url, v2.as_bytes(), Some(&signature)).unwrap();

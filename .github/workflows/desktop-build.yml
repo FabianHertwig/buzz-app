@@ -37,6 +37,9 @@ env:
   # the stable feed, previews the preview feed; both trust the same key.
   BUZZ_UPDATER_PUBLIC_KEY: ${{ !inputs.candidates && 'dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJDQjQ2RDZFMUEwOERFMTEKUldRUjNnZ2FibTIwTE10QkVaMzFyYkZlY0R4ajhmbFBjdncvNVRCYnNpSm9kaFNBaHQzemZlZHkK' || '' }}
   BUZZ_UPDATER_ENDPOINT: ${{ !inputs.candidates && (inputs.release_version && 'https://github.com/block/buzz-app/releases/download/stable-feed/latest.json' || 'https://github.com/block/buzz-app/releases/download/preview-feed/latest.json') || '' }}
+  # Every updater build offers both feeds, so a saved choice survives updates.
+  # The endpoint above stays the default for a fresh install.
+  BUZZ_UPDATER_CHANNELS: ${{ !inputs.candidates && '[{"id":"stable","label":"Stable","endpoint":"https://github.com/block/buzz-app/releases/download/stable-feed/latest.json"},{"id":"beta","label":"Beta","endpoint":"https://github.com/block/buzz-app/releases/download/preview-feed/latest.json"}]' || '' }}
   # Read by scripts/candidate-version.mjs; an empty RELEASE_VERSION selects PREVIEW_VERSION.
   RELEASE_VERSION: ${{ inputs.release_version }}
   PREVIEW_VERSION: ${{ inputs.preview_version }}
@@ -92,7 +95,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup
+      - uses: $/.github/actions/setup
       # Hermit's rustup proxies select the rust-toolchain.toml release, which has
       # only the runner's (Apple Silicon) standard library. Add the Intel one to
       # that toolchain and keep nested builds on it.
@@ -104,10 +107,17 @@ jobs:
           echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       # Previews from main save; stable and beta tags only restore main's cache.
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: $/.github/actions/rust-cache
         with:
           key: macos-prerelease-${{ matrix.arch }}
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Stable/beta tag builds always compile buzz-cli fresh from source.
+      - if: inputs.release_version == ''
+        uses: $/.github/actions/buzz-cli-cache
+        with:
+          target: ${{ matrix.target }}
+          profile: release
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Set release version
@@ -133,7 +143,7 @@ jobs:
 
       - name: Sign and notarize
         id: codesign
-        uses: block/apple-codesign-action@679535d1ab7c5a7c18e6f9afcba3464512cc3dde # v1.1.0
+        uses: block/apple-codesign-action@b7b5d37c9a7c4b2e47ec8d095002efebd66ab8dd # v1.1.1
         with:
           osx-codesign-role: ${{ secrets.OSX_CODESIGN_ROLE }}
           codesign-s3-bucket: ${{ secrets.CODESIGN_S3_BUCKET }}
@@ -209,7 +219,7 @@ jobs:
           test -s "$archive" && test -s "$archive.sig" || { echo '::error::Updater signing failed'; exit 1; }
           (cd release-assets && shasum -a 256 ./*.dmg ./*.tar.gz > SHA256SUMS)
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signed-macos-${{ matrix.arch }}
           path: release-assets/
@@ -224,23 +234,23 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: signed-macos-aarch64
           path: build-assets/macos-aarch64
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: signed-macos-x64
           path: build-assets/macos-x64
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-x64-candidate
           path: build-assets/windows
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: linux-x64-candidates
           path: build-assets/linux
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-linux-updater-signatures
           path: build-assets/signatures
@@ -354,14 +364,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "RUSTUP_TOOLCHAIN=$env:RUST_VERSION" >> $env:GITHUB_ENV
       # Previews from main save; stable and beta tags only restore main's cache.
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: $/.github/actions/rust-cache
         with:
           key: windows-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      # Stable/beta tag builds always compile buzz-cli fresh from source.
+      - if: inputs.release_version == ''
+        uses: $/.github/actions/buzz-cli-cache
+        with:
+          target: x86_64-pc-windows-msvc
+          profile: release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ steps.pins.outputs.node }}
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
         with:
           version: ${{ steps.pins.outputs.pnpm }}
       - run: pnpm install --frozen-lockfile
@@ -401,7 +418,7 @@ jobs:
           printf '%s\n' "$GITHUB_SHA" > release-assets/SOURCE_COMMIT
           cd release-assets
           sha256sum ./*.exe > SHA256SUMS
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-x64-candidate
           path: release-assets/
@@ -413,7 +430,7 @@ jobs:
     name: Linux x64 installers
     runs-on: ubuntu-latest
     # Shipped old-Buzz recipe, without its mesh/Kubernetes/updater dependencies.
-    container: ubuntu:24.04@sha256:33ceb71981b602c1a7443a53469e4dba065f7503eab3078a2d7a57a2ab987517
+    container: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
     timeout-minutes: 120
     defaults:
       run:
@@ -445,11 +462,18 @@ jobs:
         with:
           persist-credentials: false
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
       # Previews from main save; stable and beta tags only restore main's cache.
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: $/.github/actions/rust-cache
         with:
           key: linux-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Stable/beta tag builds always compile buzz-cli fresh from source.
+      - if: inputs.release_version == ''
+        uses: $/.github/actions/buzz-cli-cache
+        with:
+          target: x86_64-unknown-linux-gnu
+          profile: release
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: pnpm install --frozen-lockfile
       - name: Install pinned AppImage repacking tools
@@ -505,7 +529,7 @@ jobs:
           printf '%s\n' "$GITHUB_SHA" > release-assets/SOURCE_COMMIT
           cd release-assets
           sha256sum ./*.deb ./*.AppImage > SHA256SUMS
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-x64-candidates
           path: release-assets/
@@ -525,12 +549,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: $/.github/actions/setup
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-x64-candidate
           path: build-assets/windows
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: linux-x64-candidates
           path: build-assets/linux
@@ -549,7 +573,7 @@ jobs:
             test -s "$installer.sig" || { echo '::error::Updater signing failed'; exit 1; }
             mv "$installer.sig" signatures/
           done
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-linux-updater-signatures
           path: signatures/

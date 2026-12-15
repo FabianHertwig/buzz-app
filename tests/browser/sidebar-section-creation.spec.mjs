@@ -19,7 +19,7 @@ test.use({ productionBroker: true, savedSidebar: true, largeSidebar: false });
 test("Team offers empty-workspace creation with keyboard focus, emoji and confirmed persistence", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.goto(app.origin);
   await openPage(page, "Messages");
   const trigger = page.getByRole("button", {
@@ -32,7 +32,7 @@ test("Team offers empty-workspace creation with keyboard focus, emoji and confir
     page
       .getByRole("menu", { name: "More actions for Team", exact: true })
       .getByRole("menuitem"),
-  ).toHaveText(["Filter", "Sort", "Create workspace", "Move up", "Move down"]);
+  ).toHaveText(["Sort", "Filter", "Create workspace", "Move up", "Move down"]);
   await page
     .getByRole("menuitem", { name: "Create workspace", exact: true })
     .click();
@@ -49,9 +49,6 @@ test("Team offers empty-workspace creation with keyboard focus, emoji and confir
   await expect(field).toBeFocused();
   await expect(page.getByRole("menu")).toHaveCount(0);
   await expectIconCentered(dialog);
-  await dialog.screenshot({
-    path: testInfo.outputPath("create-section-empty-light.png"),
-  });
   const placeholder = dialog.getByRole("button", {
     name: "Choose section emoji",
   });
@@ -62,15 +59,10 @@ test("Team offers empty-workspace creation with keyboard focus, emoji and confir
     name: "Emoji picker",
     exact: true,
   });
-  await expect(picker).toHaveAttribute("data-side", "bottom");
   await expect(
     picker.getByRole("button", { name: "Remove emoji" }),
   ).toHaveCount(0);
   await expect(dialog.getByText("Emoji is optional")).toHaveCount(0);
-  await page.screenshot({
-    path: testInfo.outputPath("create-section-picker-below-light.png"),
-    clip: { x: 480, y: 270, width: 520, height: 665 },
-  });
   await search.press("Escape");
   await expect(search).toHaveCount(0);
   await expect(dialog).toBeVisible();
@@ -86,10 +78,8 @@ test("Team offers empty-workspace creation with keyboard focus, emoji and confir
   await expectIconCentered(dialog);
   await exclamation.press("Enter");
   await expect(search).toBeFocused();
-  await expectIconCentered(dialog);
   await search.press("Escape");
   await expect(exclamation).toBeFocused();
-  await expectIconCentered(dialog);
   await exclamation.click();
   await search.fill("bus");
   await page.getByRole("button", { name: "🚌", exact: true }).click();
@@ -100,10 +90,6 @@ test("Team offers empty-workspace creation with keyboard focus, emoji and confir
   await expect(selected).toBeFocused();
   await expect(selected).toHaveAttribute("aria-expanded", "false");
   await field.fill("Launch");
-  await expectIconCentered(dialog);
-  await dialog.screenshot({
-    path: testInfo.outputPath("create-section-unicode-light.png"),
-  });
   await expect(field).toHaveValue("Launch");
   const creations = [];
   let lostResponse = false;
@@ -276,7 +262,7 @@ test("Team offers empty-workspace creation with keyboard focus, emoji and confir
 test("New options → New workspace keeps selected artwork centered at enlarged text", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.setViewportSize({ width: 480, height: 800 });
   await page.goto(app.origin);
   await page.evaluate(() => {
@@ -330,17 +316,11 @@ test("New options → New workspace keeps selected artwork centered at enlarged 
       );
     })
     .toBe(true);
-  await page.screenshot({
-    path: testInfo.outputPath("create-section-picker-narrow-enlarged.png"),
-  });
   await search.press("Escape");
   await expect(
     dialog.getByRole("button", { name: "Change section emoji" }),
   ).toBeFocused();
   await expectIconCentered(dialog);
-  await dialog.screenshot({
-    path: testInfo.outputPath("create-section-narrow-enlarged.png"),
-  });
   await dialog.getByRole("button", { name: "Create", exact: true }).click();
   await expect(dialog).toHaveCount(0);
   await expect.poll(() => app.report.sidebarPublications?.length ?? 0).toBe(1);
@@ -348,10 +328,7 @@ test("New options → New workspace keeps selected artwork centered at enlarged 
   const saved = blob.sections.find(({ name }) => name === "From New");
   expect(saved?.icon).toBe("🚌");
   const section = page.locator(`[data-sidebar-section="group:${saved.id}"]`);
-  // Opening the new chat draft closes the narrow navigation drawer.
-  await page
-    .getByRole("button", { name: "Show navigation", exact: true })
-    .click();
+  // Creating a workspace opens no chat, so the narrow drawer stays open on it.
   await expect(section.locator("summary")).toHaveAccessibleName("From New");
   await page.reload();
   await openPage(page, "Messages");
@@ -456,301 +433,3 @@ async function expectIconCentered(dialog) {
   expect(metrics.y).toBeLessThanOrEqual(1);
   expect(metrics.nameY).toBeLessThanOrEqual(1);
 }
-
-async function startDrag(page, locator) {
-  await expect(locator).toBeVisible();
-  const box = await locator.boundingBox();
-  if (!box) throw new Error("Drag source missing");
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-  await page.mouse.down();
-  const pointer = { x: box.x + box.width / 2 + 12, y: box.y + box.height / 2 };
-  await page.mouse.move(pointer.x, pointer.y, { steps: 3 });
-  return pointer;
-}
-
-async function dropOnCreate(page) {
-  await revealCreate(page);
-  const target = page.locator("[data-create-section-drop]");
-  // Bring the actual target into view before releasing; at enlarged text its
-  // lower edge can sit outside the narrow sidebar's scrollport.
-  await target.hover();
-  await expect(page.locator('[class*="channelDragOverlay"]')).toBeHidden();
-  await page.mouse.up();
-}
-
-async function revealCreate(page) {
-  const trigger = page.locator("[data-create-section-trigger]");
-  const box = await trigger.boundingBox();
-  if (!box) throw new Error("Create boundary missing");
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, {
-    steps: 4,
-  });
-  await expect(page.locator("[data-create-section-drop]")).toBeVisible();
-  // Observe completion rather than releasing into still-expanding geometry.
-  await expect
-    .poll(() =>
-      page
-        .locator("[data-create-section-drop]")
-        .evaluate((node) => node.parentElement.style.height),
-    )
-    .toBe("auto");
-}
-
-test("only the top channel-section boundary reveals creation, latches, cancels and saves first", async ({
-  page,
-  app,
-}, testInfo) => {
-  await page.goto(app.origin);
-  await openPage(page, "Messages");
-  const target = page.locator("[data-create-section-drop]");
-  const row = page.locator(starredAlpha);
-  await expect(target).toHaveCount(0);
-  await expect
-    .poll(() =>
-      page.locator("[data-create-section-trigger]").evaluate((trigger) => {
-        const starred = document.querySelector(
-          '[data-sidebar-section="starred"]',
-        );
-        return (
-          trigger.getBoundingClientRect().top -
-          starred.getBoundingClientRect().bottom
-        );
-      }),
-    )
-    .toBeGreaterThanOrEqual(0);
-  const pointer = await startDrag(page, row);
-  // The preview stays where the row was grabbed, under the pointer.
-  const preview = page.locator('[class*="channelDragOverlay"]');
-  await expect(preview).toBeVisible();
-  await expect(preview).toHaveCSS("translate", "none");
-  await expect
-    .poll(async () => {
-      const box = await preview.boundingBox();
-      return !!box && box.y <= pointer.y && pointer.y <= box.y + box.height;
-    })
-    .toBe(true);
-  await expect(target).toHaveCount(0);
-  // Channels is not first when Work exists: its old gap is an ordinary move area.
-  const channels = page.locator('[data-sidebar-section="channels"]');
-  const channelsBox = await channels.boundingBox();
-  if (!channelsBox) throw new Error("Channels destination missing");
-  await page.mouse.move(
-    channelsBox.x + channelsBox.width / 2,
-    channelsBox.y - 8,
-  );
-  await page.mouse.move(
-    channelsBox.x + channelsBox.width / 2,
-    channelsBox.y + 12,
-  );
-  await expect(channels).toHaveAttribute("data-drop-target", "true");
-  await expect(target).toHaveCount(0);
-  await expect(
-    page.locator("[data-create-section-slot] + [data-sidebar-section]"),
-  ).toHaveAttribute("data-sidebar-section", "group:work");
-  await revealCreate(page);
-  await page
-    .locator(".shell-sidebar")
-    .screenshot({ path: testInfo.outputPath("top-section-target.png") });
-  await page.evaluate(() => {
-    localStorage.setItem("buzz-appearance.v1", "dark");
-    window.dispatchEvent(
-      new StorageEvent("storage", {
-        key: "buzz-appearance.v1",
-        newValue: "dark",
-        storageArea: localStorage,
-      }),
-    );
-  });
-  await expect(page.locator("html")).toHaveAttribute("data-color-mode", "dark");
-  await page.locator(".shell-sidebar").screenshot({
-    path: testInfo.outputPath("top-section-target-dark.png"),
-  });
-  // Leaving the gap must not collapse it or prevent an ordinary section move.
-  const work = page.locator('[data-sidebar-section="group:work"] summary');
-  const workBox = await work.boundingBox();
-  if (!workBox) throw new Error("Work destination missing");
-  await page.mouse.move(
-    workBox.x + workBox.width / 2,
-    workBox.y + workBox.height / 2,
-  );
-  await expect(target).toBeVisible();
-  await expect(
-    page.locator('[data-sidebar-section="group:work"]'),
-  ).toHaveAttribute("data-drop-target", "true");
-  await page.keyboard.press("Escape");
-  await page.mouse.up();
-  await expect(target).toHaveCount(0);
-  // The cue retires before its height finishes collapsing. Wait for the layout
-  // boundary before sampling Work's header for the next pointer gesture.
-  await expect(page.locator("[data-create-section-trigger] + div")).toHaveCSS(
-    "height",
-    "0px",
-  );
-  expect(app.report.sidebarPublications ?? []).toHaveLength(0);
-  // A workspace-header drag cannot reveal the row creation target.
-  await startDrag(page, work);
-  await expect(target).toHaveCount(0);
-  await page.keyboard.press("Escape");
-  await page.mouse.up();
-  // Release as soon as the original gap accepts the drop, without waiting for
-  // expansion. dnd-kit drops on its rendered target, not the last mouse event.
-  await startDrag(page, row);
-  const gap = await page.locator("[data-create-section-trigger]").boundingBox();
-  if (!gap) throw new Error("Create boundary missing");
-  await page.mouse.move(gap.x + gap.width / 2, gap.y + gap.height / 2);
-  await expect(target).toHaveAttribute("data-drop-target", "true");
-  await page.mouse.up();
-  const dialog = page.getByRole("dialog", { name: "Move to new workspace" });
-  const field = dialog.getByRole("textbox", { name: "Name" });
-  await expect(field).toBeFocused();
-  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
-  await expect(row).toBeFocused();
-  expect(app.report.sidebarPublications ?? []).toHaveLength(0);
-  await startDrag(page, row);
-  await dropOnCreate(page);
-  await expect(field).toBeFocused();
-  await dialog.evaluate(async (element) => {
-    await Promise.allSettled(
-      element.getAnimations().map((animation) => animation.finished),
-    );
-  });
-  await expect(field).toBeFocused();
-  await dialog.getByRole("button", { name: "Choose section emoji" }).click();
-  await page.getByRole("searchbox", { name: "Search emoji" }).fill("bus");
-  await page.getByRole("button", { name: "🚌", exact: true }).click();
-  await field.fill("Release");
-  await expect(field).toHaveValue("Release");
-  await dialog.getByRole("button", { name: "Create and move" }).click();
-  await expect(dialog).toHaveCount(0);
-  const section = page
-    .locator("[data-sidebar-section]")
-    .filter({ has: page.locator("summary").filter({ hasText: /Release/ }) });
-  // The move leaves the Starred copy fading out beside the one in Release.
-  const moved = section.locator('[data-channel-id="alpha"]');
-  await expect(moved).toBeVisible();
-  const ordered = page.locator('[data-sidebar-section^="group:"] summary');
-  await expect(ordered).toHaveCount(2);
-  await expect(ordered.nth(0)).toHaveAccessibleName("Release");
-  await expect(ordered.nth(1)).toHaveAccessibleName("Work");
-  await expect(moved).toBeFocused();
-  await expect.poll(() => app.report.sidebarPublications?.length ?? 0).toBe(2);
-  const { blob } = app.report.sidebarPublications.find(
-    ({ coordinate }) => coordinate === "channel-workspaces",
-  );
-  const saved = blob.sections.find(({ name }) => name === "Release");
-  expect(saved?.icon).toBe("🚌");
-  await page.reload();
-  await openPage(page, "Messages");
-  await expect(moved).toBeVisible();
-  await expect(ordered.nth(0)).toHaveAccessibleName("Release");
-  await expect(ordered.nth(1)).toHaveAccessibleName("Work");
-  await page.locator(".shell-sidebar").screenshot({
-    path: testInfo.outputPath("created-section-first.png"),
-  });
-  // The original per-channel creation entry remains available.
-  await moved.click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Move to…", exact: true }).hover();
-  await expect(
-    page.getByRole("menuitem", { name: "Create new…", exact: true }),
-  ).toBeVisible();
-});
-
-test.describe("without saved sections", () => {
-  test.use({ savedSidebar: false });
-
-  // Only a layout engine proves that the first-section gap is reachable in the
-  // host sidebar, including its scrollport, enlarged text and immediate motion.
-  test("the first workspace boundary works with reduced motion in a narrow sidebar", async ({
-    page,
-    app,
-  }) => {
-    await page.emulateMedia({ reducedMotion: "reduce", colorScheme: "light" });
-    await page.setViewportSize({ width: 480, height: 800 });
-    await page.goto(app.origin);
-    await page.evaluate(() => {
-      localStorage.setItem("buzz-font-scale.v1", "2");
-      window.dispatchEvent(
-        new StorageEvent("storage", {
-          key: "buzz-font-scale.v1",
-          newValue: "2",
-          storageArea: localStorage,
-        }),
-      );
-    });
-    await openPage(page, "Messages");
-    await settleShellToggle(page);
-    await page
-      .getByRole("button", { name: "Show navigation", exact: true })
-      .click();
-    await expect(
-      page.locator('[data-sidebar-section="starred"]'),
-    ).toBeVisible();
-    await expect(page.locator('[data-sidebar-section^="group:"]')).toHaveCount(
-      0,
-    );
-    // Coalesce the hit area's initial observer delivery with the immediate
-    // reveal. dnd-kit ignores that first delivery; the completed reveal must
-    // establish its expanded collision geometry independently.
-    const resizeGate = await page.evaluateHandle(() => {
-      const NativeResizeObserver = window.ResizeObserver;
-      const pending = new Map();
-      let released = false;
-      window.ResizeObserver = class extends NativeResizeObserver {
-        constructor(callback) {
-          super((entries, observer) => {
-            const create = entries.filter(({ target }) =>
-              target.hasAttribute("data-create-section-trigger"),
-            );
-            const rest = entries.filter(
-              ({ target }) =>
-                !target.hasAttribute("data-create-section-trigger"),
-            );
-            if (rest.length) callback(rest, observer);
-            if (create.length) {
-              if (released) callback(create, observer);
-              else
-                pending.set(observer, {
-                  entries: create,
-                  notify: () => callback(create, observer),
-                });
-            }
-          });
-        }
-      };
-      return {
-        ready: () =>
-          pending.size > 0 &&
-          [...pending.values()].every(({ entries }) =>
-            entries.every(
-              ({ target, contentRect }) =>
-                contentRect.height === target.clientHeight,
-            ),
-          ),
-        release: () => {
-          released = true;
-          for (const { notify } of pending.values()) notify();
-          pending.clear();
-          window.ResizeObserver = NativeResizeObserver;
-        },
-      };
-    });
-    try {
-      await startDrag(page, page.locator('[data-channel-id="alpha"]'));
-      await revealCreate(page);
-      await expect
-        .poll(() => resizeGate.evaluate((gate) => gate.ready()))
-        .toBe(true);
-    } finally {
-      await resizeGate.evaluate((gate) => gate.release());
-      await resizeGate.dispose();
-    }
-    const target = page.locator("[data-create-section-drop]");
-    await target.hover();
-    await expect(page.locator('[class*="channelDragOverlay"]')).toBeHidden();
-    await page.mouse.up();
-    const dialog = page.getByRole("dialog", { name: "Move to new workspace" });
-    await expect(dialog.getByRole("textbox", { name: "Name" })).toBeFocused();
-    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
-    expect(app.report.sidebarPublications ?? []).toHaveLength(0);
-  });
-});

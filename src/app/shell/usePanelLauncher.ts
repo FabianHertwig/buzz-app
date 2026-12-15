@@ -64,23 +64,6 @@ export function usePanelLauncher(panels: Panels, ready: boolean) {
               },
         );
     },
-    canOpen(target: string) {
-      return ready && !!panels.resolve(target);
-    },
-    /** Show whichever registered panel claims this target; reopening keeps it. */
-    open(target: string, trigger: HTMLButtonElement) {
-      const panel = ready ? panels.resolve(target) : undefined;
-      if (panel)
-        setOpened((current) => ({
-          id:
-            current?.panel === panel && current.target === target
-              ? current.id
-              : crypto.randomUUID(),
-          panel,
-          target,
-          trigger,
-        }));
-    },
     close() {
       // Bind to this opening, not merely this panel: reopening gets a new lifetime.
       setOpened((current) => (current === opened ? undefined : current));

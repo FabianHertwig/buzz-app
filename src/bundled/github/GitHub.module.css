@@ -28,6 +28,11 @@
   align-items: center;
   gap: var(--space-2);
 }
+.root[data-panel-content-heading] {
+  isolation: isolate;
+  padding-inline: var(--space-4);
+  scroll-padding-block-start: var(--sheet-header-height);
+}
 .byline {
   flex-wrap: wrap;
 }
@@ -62,6 +67,12 @@
   .titleLink:hover {
     text-decoration: underline;
   }
+}
+.sheetTitle {
+  text-wrap: balance;
+}
+.sheetTitle .titleLink:not(:hover, :focus-visible) {
+  text-decoration: none;
 }
 .identity small,
 .identity strong {
@@ -112,7 +123,7 @@
 .external:hover {
   text-decoration: underline;
 }
-.root h2 {
+.root h2:where(:not(.sheetTitle)) {
   margin: var(--space-4) 0;
   font-size: var(--text-body-lg);
   line-height: var(--text-body-lg--line-height);
@@ -124,6 +135,9 @@
 }
 .pullTitle + .byline {
   margin-bottom: var(--space-6);
+}
+.root[data-panel-content-heading] > .byline {
+  margin-block-end: var(--space-3);
 }
 .state {
   display: inline-flex;
@@ -350,6 +364,91 @@
 }
 .description {
   margin-top: var(--space-4);
+  padding: var(--space-3);
+  border: 1px solid var(--border-standard);
+  border-radius: var(--radius-control);
+  background: var(--surface-panel);
+}
+.conversation {
+  display: grid;
+  gap: var(--space-3);
+  margin-top: var(--space-6);
+}
+.conversationTitle {
+  margin: 0;
+  font-size: var(--text-body);
+  line-height: var(--text-body--line-height);
+  letter-spacing: var(--text-body--letter-spacing);
+  font-weight: var(--text-heading--font-weight);
+}
+.conversationNote {
+  margin: 0;
+  color: var(--text-subtle);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
+}
+.timeline {
+  display: grid;
+  gap: var(--space-3);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.timelineCard {
+  border: 1px solid var(--border-standard);
+  border-radius: var(--radius-control);
+  background: var(--surface-panel);
+  min-width: 0;
+}
+.timelineHeader {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border-standard);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
+}
+.timelineBody {
+  padding: var(--space-3);
+}
+.timelineHidden {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  color: var(--text-subtle);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
+}
+.timelineEvent {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: 0 var(--space-3);
+  color: var(--text-subtle);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
+  overflow-wrap: anywhere;
+}
+.timelineName {
+  font-weight: var(--text-label--font-weight);
+  color: var(--text-standard);
+}
+.timelineOid {
+  font-family: var(--font-system-mono);
+}
+.timelineTime {
+  color: var(--text-subtle);
+}
+.composer {
+  display: grid;
+  gap: var(--space-2);
 }
 .views {
   margin-top: var(--space-4);
@@ -362,6 +461,58 @@
   display: grid;
   gap: var(--space-3);
   margin-top: var(--space-4);
+  /* PullFiles holds the reading place itself; see useHoldPlace. */
+  overflow-anchor: none;
+}
+.fileChange {
+  min-width: 0;
+  margin: 0;
+  border: 1px solid var(--border-standard);
+  border-radius: var(--radius-control);
+  overflow: clip;
+}
+.fileChangeHeader {
+  position: sticky;
+  /* The panel's top padding already clears the sheet's title. */
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  background: var(--surface-inset);
+}
+.fileChangeName {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  line-height: var(--text-mono--line-height);
+  letter-spacing: var(--text-mono--letter-spacing);
+  font-weight: var(--text-mono--font-weight);
+}
+.fileChangeCounts,
+.fileChangeType,
+.fileChangeViewed {
+  flex-shrink: 0;
+}
+.fileChangeType {
+  color: var(--text-subtle);
+  font-size: var(--text-caption);
+}
+.fileChangeCounts {
+  display: flex;
+  gap: var(--space-1);
+  font-variant-numeric: tabular-nums;
+}
+.fileViewNotice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2);
 }
 /* A Solo chat's linked pull request, in the sidebar's chat icon slot. */
 .soloPull {

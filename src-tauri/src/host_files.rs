@@ -6,6 +6,9 @@ use crate::{with_manager, PluginManager};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+pub(crate) mod transcripts;
+pub(crate) mod writes;
+
 /// The largest file a plugin reads: the community's upload limit.
 const MAX_READ_BYTES: u64 = 50 * 1024 * 1024;
 /// How long a read may take, as on a stalled network share, before its caller
@@ -59,6 +62,20 @@ pub(crate) async fn bounded_listing<T: Send + 'static>(
     tokio::time::timeout(READ_TIMEOUT, bounded(&DIRECTORIES, work))
         .await
         .map_err(|_| late.to_string())?
+}
+
+/// The most names a listing returns, so a huge folder can't flood the page.
+const MAX_LISTED: usize = 10_000;
+
+/// Runs `work` as `bounded` does with the reads' places, answering its caller
+/// that `what` took too long after the read timeout.
+async fn timed<T: Send + 'static>(
+    what: String,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::time::timeout(READ_TIMEOUT, bounded(&READS, work))
+        .await
+        .map_err(|_| format!("{what} took too long"))?
 }
 
 /// `path`, absolute or `~/…` (`~\…` too on Windows), or else relative to
@@ -230,7 +247,7 @@ pub(crate) struct FileReadLease(());
 impl FileReadLease {
     pub(crate) fn new() -> Result<Self, String> {
         FILE_READS
-            .fetch_update(
+            .try_update(
                 std::sync::atomic::Ordering::SeqCst,
                 std::sync::atomic::Ordering::SeqCst,
                 |reads| (reads < READ_EXCLUSIVE - 1).then(|| reads + 1),
@@ -680,7 +697,7 @@ fn release_batch(
                 }
                 hash.update(&buffer[..count]);
             }
-            if size != record.size || format!("{:x}", hash.finalize()) != record.hash {
+            if size != record.size || hex::encode(hash.finalize()) != record.hash {
                 return Err("Managed attachment content changed".into());
             }
             // Keep the descriptor, root and reader exclusion through final identity/unlink.
@@ -789,6 +806,7 @@ impl Drop for ManagedLock {
 
 /// One verified fixed lock covers accounting through final eligibility/cleanup.
 fn managed_lock(root: &Path) -> Result<ManagedLock, String> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -856,7 +874,7 @@ fn artifact_expiry(name: &str) -> Option<u64> {
 
 fn managed_owner(id: &str) -> String {
     use sha2::{Digest as _, Sha256};
-    format!("{:x}", Sha256::digest(id.as_bytes()))
+    hex::encode(Sha256::digest(id.as_bytes()))
 }
 
 /// Deletes only host-named files owned by this plugin; legacy unowned files refuse.
@@ -1050,7 +1068,7 @@ fn save_managed_with_io(
         .map_err(|e| e.to_string())?;
     let result = (|| {
         write(&mut file, bytes).map_err(|e| e.to_string())?;
-        if format!("{:x}", Sha256::digest(bytes)) != hash {
+        if hex::encode(Sha256::digest(bytes)) != hash {
             return Err("Managed save SHA256 mismatch".into());
         }
         sync_file(&file).map_err(|e| e.to_string())?;
@@ -1117,6 +1135,72 @@ fn save_managed_with_io(
         let _ = std::fs::remove_file(&path);
     }
     result
+}
+
+/// What the link at `path` names, or `None` when it isn't a link.
+fn read_link(path: &Path) -> Result<Option<String>, String> {
+    writes::plain(path)?;
+    let Ok(metadata) = path.symlink_metadata() else {
+        return Ok(None);
+    };
+    if !crate::managed::is_link(&metadata) {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    let target = std::fs::read_link(path);
+    // A Developer Mode symlink is a reparse point too, but not a junction.
+    #[cfg(windows)]
+    let target = junction::get_target(path).or_else(|_| std::fs::read_link(path));
+    let target = target.map_err(|error| error.to_string())?;
+    target
+        .into_os_string()
+        .into_string()
+        .map(Some)
+        .map_err(|_| "The link is not a UTF-8 path".into())
+}
+
+/// The names directly in the folder `dir`, which must not be a link: at
+/// more than `MAX_LISTED` is an error.
+fn entries(dir: &Path) -> Result<Vec<String>, String> {
+    writes::refuse_links(dir)?;
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|error| error.to_string())? {
+        // Never a partial listing: a caller cleaning a folder would miss
+        // the rest.
+        if names.len() == MAX_LISTED {
+            return Err(format!("{} has too many names to list", dir.display()));
+        }
+        let name = entry.map_err(|error| error.to_string())?.file_name();
+        names.push(name.into_string().map_err(|_| "A name is not UTF-8")?);
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// What the link at `path` names, for a plugin that reads files.
+#[tauri::command]
+pub(crate) async fn plugin_host_read_link(
+    manager: tauri::State<'_, PluginManager>,
+    id: String,
+    revision: String,
+    path: String,
+) -> Result<Option<String>, String> {
+    granted(manager, id, revision).await?;
+    let file = locate(&path, None)?;
+    timed(format!("Reading {path}"), move || read_link(&file)).await
+}
+
+/// The names directly in a folder, for a plugin that reads files.
+#[tauri::command]
+pub(crate) async fn plugin_host_list_entries(
+    manager: tauri::State<'_, PluginManager>,
+    id: String,
+    revision: String,
+    dir: String,
+) -> Result<Vec<String>, String> {
+    granted(manager, id, revision).await?;
+    let folder = locate(&dir, None)?;
+    timed(format!("Listing {dir}"), move || entries(&folder)).await
 }
 
 #[cfg(test)]
@@ -1202,6 +1286,26 @@ mod tests {
     }
 
     #[test]
+    fn an_installed_plugin_with_files_cannot_write() {
+        let fixture = managed_tests::Fixture::new(false, true);
+        let file = dunce::canonicalize(fixture.temp.path())
+            .unwrap()
+            .join("written.txt");
+        let error = fixture
+            .ipc(
+                "plugin_host_write_file",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "id": "example.bytes", "revision": fixture.revision,
+                    "path": file.to_str().unwrap(), "bytes": [120]
+                })),
+                Default::default(),
+            )
+            .unwrap_err();
+        assert_eq!(error, "\"File writes are not granted\"");
+        assert!(!file.exists());
+    }
+
+    #[test]
     fn repository_folders_check_the_file_grant_before_listing() {
         let list = |fixture: &managed_tests::Fixture, command: &str, body: serde_json::Value| {
             fixture
@@ -1221,7 +1325,7 @@ mod tests {
         let expected = serde_json::json!([{
             "name": "checkout",
             "path": root.join("checkout").to_str().unwrap(),
-            "displayPath": root.join("checkout").to_str().unwrap(),
+            "displayPath": crate::workspace_folder::display(&root.join("checkout"), dirs::home_dir().as_deref()).unwrap(),
         }]);
         let plugin = |fixture: &managed_tests::Fixture, revision: &str, path: &str| {
             let body =

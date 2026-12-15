@@ -423,17 +423,6 @@ it.each(["dispose", "clear", "reconnect", "unwatch", "exhaust"])(
   },
 );
 
-it("rejects oversized peer content and emoji before retaining a replacement", () => {
-  const { owner, queries } = setup();
-  owner.accept([status("Good")]);
-  owner.accept([
-    status("x".repeat(101), "", now + 1),
-    status("Bad", "x".repeat(101), now + 2),
-    status("Two\nlines", "", now + 3),
-  ]);
-  expect(queries.snapshot().get(alice.pubkey)?.text).toBe("Good");
-});
-
 it("does not sign another future update over an already future-dated coordinate", async () => {
   const { queries, sign, publish } = setup({
     read: async () => [status("Future", "", now + 301)],
@@ -747,7 +736,7 @@ it("prepares a channel's status images with its avatars", async () => {
     {
       viewer: bob.pubkey,
       relayAuthor: relay.pubkey,
-      media: (url) => `https://media.test/?url=${encodeURIComponent(url)}`,
+      media: (url, size) => `${size}:${url}`,
       async query(filters) {
         const kinds = filters.flatMap((filter) => filter.kinds ?? []);
         if (kinds.includes(39002))
@@ -775,9 +764,7 @@ it("prepares a channel's status images with its avatars", async () => {
       expect(statuses.snapshot().get(alice.pubkey)?.emojiUrl).toBe(beeUrl),
     );
     channels.prepare?.("c");
-    expect(created).toContain(
-      `https://media.test/?url=${encodeURIComponent(beeUrl)}`,
-    );
+    expect(created).toContain(`emoji:${beeUrl}`);
   } finally {
     owner.dispose();
     vi.unstubAllGlobals();

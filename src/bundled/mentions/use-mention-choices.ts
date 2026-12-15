@@ -22,6 +22,7 @@ import {
   allowsOutsideMentions,
   startingChat,
   archivedMention,
+  FixedDirectMessage,
 } from "../../features/messages/mention-admission";
 import { mentionHistory } from "../../features/messages/mention-history";
 import {
@@ -32,6 +33,7 @@ import {
 import { useListedChannel } from "../../features/relay/listed-channel";
 import { useProfileGeneration } from "../../features/relay/react";
 import { useNamesRevision } from "../../features/identity-names/react";
+import { splitChecked } from "../../features/search/checked-first";
 import {
   useVerifiedNames,
   withVerifiedNames,
@@ -129,6 +131,7 @@ export function namedCandidates(
   selected: readonly MentionRecipient[],
   people: readonly Person[],
   elsewhere?: readonly Pick<Agent, "pubkey" | "name" | "relay">[],
+  fixed?: string,
 ): readonly MentionChoice[] {
   const local = mentionCandidates(
     session,
@@ -137,6 +140,7 @@ export function namedCandidates(
     roster,
     undefined,
     elsewhere,
+    fixed,
   );
   // Only directory people that change the choice set; a page of members rebuilds nothing.
   const known = session.names?.scope();
@@ -148,7 +152,15 @@ export function namedCandidates(
   );
   const outside = changed.length ? page(session, changed) : none;
   const candidates = outside.length
-    ? mentionCandidates(session, channelId, invite, roster, outside, elsewhere)
+    ? mentionCandidates(
+        session,
+        channelId,
+        invite,
+        roster,
+        outside,
+        elsewhere,
+        fixed,
+      )
     : local;
   // Drafts recreate their recipient array on every edit; its names and keys
   // are the naming fact, not its identity or positions.
@@ -267,6 +279,7 @@ export function useMentionChoices(
   const agents = useAgentChoices(session, !!invite && open);
   // The owner's agents in their other communities; the snapshot is the revision.
   const community = useContext(AgentsContext);
+  const fixed = useContext(FixedDirectMessage);
   const revision = useAgentsSnapshot(community);
   const profiles = useSyncExternalStore(
     session.profiles.subscribe,
@@ -352,8 +365,9 @@ export function useMentionChoices(
         selected,
         people,
         community?.joinable(),
+        fixed,
       ),
-    [session, channelId, invite, roster, selected, people, community],
+    [session, channelId, invite, roster, selected, people, community, fixed],
   );
   // Keys known without the directory search: members and agent choices.
   const localKeys = useCallback(() => {
@@ -364,13 +378,14 @@ export function useMentionChoices(
       roster,
       undefined,
       community?.joinable(),
+      fixed,
     );
     const cached = keySets.get(local);
     if (cached) return cached;
     const keys = new Set(local.map((c) => c.recipient.pubkey));
     keySets.set(local, keys);
     return keys;
-  }, [session, channelId, invite, roster, community]);
+  }, [session, channelId, invite, roster, community, fixed]);
   const { candidates, local } = useMemo(() => {
     // Source revisions invalidate the projection; selection reads them again synchronously.
     void profiles;
@@ -475,15 +490,37 @@ export function useMentionChoices(
         .ensure(readKeys.split(":"), "background")
         .catch(() => {});
   }, [session, readKeys, profileGeneration, evictions]);
+  // Your verified agent that the loaded Agents page doesn't list is likely an
+  // old copy. Its inventory also holds unfinished agents the menu leaves out.
+  const shown =
+    agents.complete && revision?.status === "ready"
+      ? new Set(revision.agents.map((agent) => agent.pubkey))
+      : undefined;
+  const unlisted = shown
+    ? candidates
+        .flatMap((c) =>
+          !c.owned &&
+          attestedMine.has(c.recipient.pubkey) &&
+          !shown.has(c.recipient.pubkey)
+            ? [c.recipient.pubkey]
+            : [],
+        )
+        .join(":")
+    : "";
   const managedBy = useMemo(
     () =>
-      new Map(
-        [...owners].flatMap(([key, owner]) => {
+      new Map([
+        ...[...owners].flatMap(([key, owner]) => {
           const label = managedByDetail(owner, session.viewer, profiles);
           return label ? [[key, label] as const] : [];
         }),
-      ),
-    [owners, profiles, session.viewer],
+        ...(unlisted
+          ? unlisted
+              .split(":")
+              .map((key) => [key, "Not in your Agents list"] as const)
+          : []),
+      ]),
+    [owners, profiles, session.viewer, unlisted],
   );
   const matches = matchingMentions(candidates, query);
   // Ranking needs only the rows that can show.
@@ -492,7 +529,7 @@ export function useMentionChoices(
       attestedMine.size
         ? choices.map((c) =>
             !c.owned && attestedMine.has(c.recipient.pubkey)
-              ? { ...c, owned: true }
+              ? { ...c, owned: true, attested: true }
               : c,
           )
         : choices,
@@ -502,17 +539,15 @@ export function useMentionChoices(
       MENTION_ROWS,
     );
   // Browse addressed agents before the cap; typed searches keep match quality first.
-  const rank = (choices: readonly MentionChoice[]) =>
-    addressed?.size && !query.trim()
-      ? [
-          ...normalRank(
-            choices.filter((c) => addressed.has(c.recipient.pubkey)),
-          ),
-          ...normalRank(
-            choices.filter((c) => !addressed.has(c.recipient.pubkey)),
-          ),
-        ].slice(0, MENTION_ROWS)
-      : normalRank(choices);
+  const rank = (choices: readonly MentionChoice[]) => {
+    if (!addressed?.size || query.trim()) return normalRank(choices);
+    const [first, rest] = splitChecked(
+      choices,
+      addressed,
+      (choice) => choice.recipient.pubkey,
+    );
+    return [...normalRank(first), ...normalRank(rest)].slice(0, MENTION_ROWS);
+  };
   // Ranked only when read: a full set of installed rows never needs outside choices.
   let outsideRows: readonly MentionChoice[] | undefined;
   const outside = () =>
@@ -592,8 +627,13 @@ export function useMentionChoices(
         : archivedMention(session, row.recipient.pubkey)
           ? "Archived"
           : "No longer available. Change your search to refresh choices.";
+      // Keep the claim mark the row was ranked with: withTeams reads the
+      // same keys rankMentions did, or a team jumps an attested agent.
+      const fresh = now ?? row;
+      const attested = !fresh.owned && row.attested;
       return {
-        ...(now ?? row),
+        ...fresh,
+        ...(attested ? { owned: true, attested } : {}),
         disabled: reason,
         member: now?.member ?? row.member,
       };

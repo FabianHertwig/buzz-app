@@ -1,0 +1,256 @@
+// The wakes an agent's watches and timers have running, queued or held, as
+// wake_list and wake_cancel see them.
+import { afterAll, afterEach, expect, it, vi } from "vitest";
+import type { WakeSummary } from "./attention-objects";
+import { echo, setup, showAttention } from "./service-setup";
+import { bot, channel, event } from "./service-testing";
+
+/** Lets every pending promise chain finish. */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+// Services the tests leave running can still log a failed background step
+// after the last test; one reaching Vitest as its worker closes fails the run.
+afterAll(() => {
+  for (const level of ["log", "info", "warn", "error", "debug"] as const)
+    vi.spyOn(console, level).mockImplementation(() => {});
+});
+
+it("lists running, queued and due wakes, and cancels a waiting one", async () => {
+  vi.useFakeTimers({ now: 1_000_000 });
+  const { service, run, emit } = await setup({ identities: [echo] });
+  const watch = (interest: string, tags?: Record<string, string[]>) => ({
+    type: "event" as const,
+    interest_id: interest,
+    enabled: true,
+    since: 1,
+    channels: [channel],
+    kinds: [9],
+    ...(tags ? { tags } : {}),
+  });
+  await service.save(bot, {
+    attentionEnabled: true,
+    attention: {
+      "watch/channel": null,
+      "watch/a": watch("a"),
+      "watch/tick": {
+        type: "timer",
+        interest_id: "a",
+        prompt: "tick",
+        enabled: true,
+        interval_secs: 60,
+        armed_at: 1_000,
+        max_occurrences: 1,
+        expires_at: null,
+      },
+    } as never,
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  const pending = new Map<string, () => void>();
+  run.mockImplementation(
+    ({ trigger }) =>
+      new Promise<void>((resolve) => {
+        pending.set(
+          trigger.type === "watch"
+            ? `${trigger.slug}:${trigger.event.content}`
+            : trigger.type,
+          resolve,
+        );
+      }),
+  );
+  emit({
+    events: [
+      event("e1", { content: "e1", created_at: 101 }),
+      event("e2", {
+        content: "e2",
+        created_at: 102,
+        tags: [
+          ["h", channel],
+          ["t", "b"],
+        ],
+      }),
+    ],
+  });
+  await vi.waitFor(() => expect([...pending.keys()]).toEqual(["watch/a:e1"]));
+  // The timer falls due while its Interest is busy.
+  await vi.advanceTimersByTimeAsync(60_000);
+  const first = run.mock.calls[0]?.[0];
+  if (!first) throw new Error("Expected a run");
+  const { attention } = first.agent;
+  const listed = attention.wakes();
+  expect(listed.paused).toBeUndefined();
+  expect(listed.wakes).toEqual([
+    expect.objectContaining({
+      watch: "a",
+      interest_id: "a",
+      kind: "event",
+      state: "running",
+      events: [expect.stringMatching(/^e1/)],
+      started_at: 1_000,
+    }),
+    expect.objectContaining({
+      watch: "a",
+      kind: "event",
+      state: "queued",
+      events: [expect.stringMatching(/^e2/)],
+      reason: "Waits for its Interest's running wake.",
+    }),
+    expect.objectContaining({
+      id: "timer/tick@1060",
+      watch: "tick",
+      kind: "timer",
+      state: "queued",
+      due_at: 1_060,
+    }),
+  ]);
+  expect(attention.wakes({ watch: "tick" }).wakes).toHaveLength(1);
+  const [running, queued] = listed.wakes as [WakeSummary, WakeSummary];
+  expect(() => attention.cancelWake(running.id)).toThrow(/invalid-operation/);
+  // Cancelled, the queued event wake never runs.
+  expect(attention.cancelWake(queued.id)).toMatchObject({ id: queued.id });
+  expect(attention.wakes({ watch: "a" }).wakes).toEqual([
+    expect.objectContaining({ id: running.id, state: "running" }),
+  ]);
+  // Cancelled, the timer's occurrence counts as used and never runs.
+  expect(attention.cancelWake("timer/tick@1060")).toMatchObject({
+    kind: "timer",
+  });
+  expect(attention.wakes({ watch: "tick" }).wakes).toEqual([]);
+  pending.get("watch/a:e1")?.();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(attention.wakes().wakes).toEqual([]);
+  expect(() => attention.cancelWake(queued.id)).toThrow(/not-found/);
+});
+
+it("keeps a timer wake's id into its turn, and lists or spends no timer while attention is off", async () => {
+  vi.useFakeTimers({ now: 1_000_000 });
+  const { service, run, watching, ctx } = await setup({ identities: [echo] });
+  const timer = (prompt: string) => ({
+    type: "timer" as const,
+    interest_id: "t",
+    prompt,
+    enabled: true,
+    interval_secs: 60,
+    armed_at: 1_000,
+    max_occurrences: 1,
+    expires_at: null,
+  });
+  await service.save(bot, {
+    attentionEnabled: true,
+    attention: {
+      "watch/channel": null,
+      "watch/tick": timer("tick"),
+      "watch/late": timer("late"),
+    } as never,
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  const pending: (() => void)[] = [];
+  run.mockImplementation(
+    () => new Promise<void>((resolve) => pending.push(resolve)),
+  );
+  await vi.advanceTimersByTimeAsync(60_000);
+  await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+  const first = run.mock.calls[0]?.[0];
+  if (first?.trigger.type !== "timer") throw new Error("Expected a timer run");
+  const ran = first.trigger.slug.replace("watch/", "");
+  const waiting = ran === "tick" ? "late" : "tick";
+  const { attention } = first.agent;
+  // The running one keeps the id it was listed under; the other waits.
+  expect(attention.wakes().wakes).toEqual([
+    expect.objectContaining({ id: `timer/${ran}@1060`, state: "running" }),
+    expect.objectContaining({ id: `timer/${waiting}@1060`, state: "queued" }),
+  ]);
+  expect(() => attention.cancelWake(`timer/${ran}@1060`)).toThrow(/running/);
+  // Off, its timers are not listed, and none can be cancelled or spent.
+  await watching?.dispose();
+  await vi.advanceTimersByTimeAsync(0);
+  // A turn that is still finishing stays listed as running.
+  expect(attention.wakes()).toEqual({
+    paused: "Attention is off; no watch or timer wakes.",
+    wakes: [expect.objectContaining({ id: `timer/${ran}@1060` })],
+  });
+  expect(() => attention.cancelWake(`timer/${waiting}@1060`)).toThrow(
+    /not-found/,
+  );
+  for (const release of pending) release();
+  await showAttention(ctx, "two");
+  await vi.advanceTimersByTimeAsync(60_000);
+  await vi.waitFor(() =>
+    expect(
+      run.mock.calls.some(
+        ([{ trigger }]) =>
+          trigger.type === "timer" && trigger.slug === `watch/${waiting}`,
+      ),
+    ).toBe(true),
+  );
+  for (const release of pending) release();
+});
+
+it("leaves out a wake its watch's removal voided", async () => {
+  const { service, run, emit } = await setup({ identities: [echo] });
+  const watch = (interest: string, tags?: Record<string, string[]>) => ({
+    type: "event" as const,
+    interest_id: interest,
+    enabled: true,
+    since: 1,
+    channels: [channel],
+    kinds: [9],
+    ...(tags ? { tags } : {}),
+  });
+  await service.save(bot, {
+    attentionEnabled: true,
+    attention: {
+      "watch/channel": null,
+      "watch/a": watch("a"),
+      "watch/b": watch("b", { t: ["b"] }),
+    } as never,
+  });
+  await settle();
+  const pending = new Map<string, () => void>();
+  run.mockImplementation(
+    ({ trigger }) =>
+      new Promise<void>((resolve) => {
+        if (trigger.type === "watch")
+          pending.set(`${trigger.slug}:${trigger.event.content}`, resolve);
+      }),
+  );
+  emit({
+    events: [
+      event("e1", { content: "e1", created_at: 101 }),
+      event("e2", {
+        content: "e2",
+        created_at: 102,
+        tags: [
+          ["h", channel],
+          ["t", "b"],
+        ],
+      }),
+    ],
+  });
+  // Watch b heard e2 itself, beside watch a's queued wake for it.
+  await vi.waitFor(() =>
+    expect([...pending.keys()].sort()).toEqual(["watch/a:e1", "watch/b:e2"]),
+  );
+  const first = run.mock.calls[0]?.[0];
+  if (!first) throw new Error("Expected a run");
+  const { attention } = first.agent;
+  const [queued] = attention
+    .wakes({ watch: "a" })
+    .wakes.filter((wake) => wake.state === "queued");
+  if (!queued) throw new Error("Expected a queued wake");
+  // Removed, watch a's waiting wake never runs, so it is not listed.
+  await service.save(bot, { attention: { "watch/a": null } as never });
+  await settle();
+  // Its running wake still finishes.
+  expect(attention.wakes({ watch: "a" }).wakes).toEqual([
+    expect.objectContaining({
+      state: "running",
+      events: [expect.stringMatching(/^e1/)],
+    }),
+  ]);
+  expect(() => attention.cancelWake(queued.id)).toThrow(/not-found/);
+  for (const release of pending.values()) release();
+});

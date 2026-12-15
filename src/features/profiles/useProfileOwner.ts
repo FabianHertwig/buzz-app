@@ -12,7 +12,7 @@ const none = () => undefined;
  * owns live evidence (`useAgentOwnerEvidence`). Reads the owner's profile from
  * the session directory, since row-selected profiles do not include owners. */
 export function useProfileOwner(
-  session: RelaySession | undefined,
+  session: Pick<RelaySession, "profiles"> | undefined,
   pubkey: string | undefined,
 ): { id: string; profile: Profile | undefined } | undefined {
   const profiles = pubkey ? session?.profiles : undefined;

@@ -132,6 +132,26 @@ it("provides Seen through optional lookup even with no selected community", asyn
   expect(services.seen.has(key)).toBe(true);
 });
 
+it("restores shared Seen history in a native window signed in through the dev broker", async () => {
+  await services.dispose();
+  const key = "test.page/welcome";
+  vi.mocked(isTauri).mockReturnValue(true);
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (
+      command === "seen_merge" &&
+      args &&
+      "viewer" in args &&
+      args.viewer === viewer
+    )
+      return [key];
+    throw new Error("Fixture native capability unavailable");
+  });
+  services = createServices();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(services.communities.snapshot().viewer).toBe(viewer);
+  expect(plugin.seen?.has(key)).toBe(true);
+});
+
 async function openCommunities() {
   await vi.advanceTimersByTimeAsync(0);
   expect(services.pages.snapshot()).toHaveLength(1);

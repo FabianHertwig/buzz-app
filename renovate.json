@@ -1,6 +1,8 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "minimumReleaseAge": "3 days",
+  "minimumReleaseAgeBehaviour": "timestamp-optional",
   "rebaseWhen": "conflicted",
   "postUpdateOptions": ["pnpmDedupe"],
   "ignorePaths": [
@@ -15,35 +17,16 @@
   ],
   "packageRules": [
     {
-      "description": "Tauri 2 requires the GTK 0.18 native-link and type family.",
-      "matchManagers": ["cargo"],
-      "matchPackageNames": ["gtk"],
-      "allowedVersions": "<0.19"
-    },
-    {
-      "description": "sha2 0.11 removes the LowerHex implementation used for artifact revisions.",
-      "matchManagers": ["cargo"],
-      "matchPackageNames": ["sha2"],
-      "allowedVersions": "<0.11"
-    },
-    {
-      "description": "hmac and hkdf 0.13 need digest 0.11, which the sha2 hold above keeps out.",
-      "matchManagers": ["cargo"],
-      "matchPackageNames": ["hmac", "hkdf"],
-      "allowedVersions": "<0.13"
-    },
-    {
       "description": "Huddle audio passes WebSocket streams to buzz-audio-client, so tokio-tungstenite must match the version it uses.",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["tokio-tungstenite"],
       "allowedVersions": "<0.30"
     },
     {
-      "description": "secp256k1 0.32+ changes signing and key APIs, and pairing must match nostr's version, so it gets its own PR.",
+      "description": "The Windows browser host passes webview2-com's COM interfaces to windows-core, so it must stay on the 0.62 that webview2-com 0.39 uses.",
       "matchManagers": ["cargo"],
-      "matchPackageNames": ["secp256k1"],
-      "groupName": "secp256k1",
-      "groupSlug": "secp256k1"
+      "matchPackageNames": ["windows-core"],
+      "allowedVersions": "<0.63"
     },
     {
       "description": "Pairing passes nostr's keys to secp256k1 directly, so it stays on the 0.30 that nostr 0.45 links.",
@@ -59,16 +42,10 @@
       "allowedVersions": "<0.41"
     },
     {
-      "description": "mdast-util-to-markdown 2.2 drops the attentionEncodeSurroundingInfo state the composer's strikethrough serializer sets.",
+      "description": "Upgrade cordis only with a port of its patch, which pnpm-workspace.yaml applies to 4.0.2 by exact version.",
       "matchManagers": ["npm"],
-      "matchPackageNames": ["mdast-util-to-markdown"],
-      "allowedVersions": "<2.2"
-    },
-    {
-      "description": "Upgrade virtua only with a reviewed port of its WebKit scroll patch.",
-      "matchManagers": ["npm"],
-      "matchPackageNames": ["virtua"],
-      "allowedVersions": "0.54.2"
+      "matchPackageNames": ["@deepseek-ai/cordis"],
+      "allowedVersions": "4.0.2"
     },
     {
       "description": "Biome minor releases change formatting and lint results across the tree, so each gets its own PR.",
@@ -76,6 +53,12 @@
       "matchPackageNames": ["@biomejs/biome"],
       "groupName": "biome",
       "groupSlug": "biome"
+    },
+    {
+      "description": "CI checks that the Playwright browser image matches @playwright/test, so the image moves in the Playwright monorepo PR.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["mcr.microsoft.com/playwright"],
+      "groupName": "playwright monorepo"
     },
     {
       "description": "Update packageManager together with the Hermit pnpm pin in bin/.",

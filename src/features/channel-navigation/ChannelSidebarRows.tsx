@@ -1,6 +1,6 @@
 import { useDndContext } from "@dnd-kit/core";
 import { animate } from "motion/mini";
-import { AnimatePresence, motion, useIsPresent } from "motion/react";
+import { AnimatePresence, usePresence } from "motion/react";
 import {
   forwardRef,
   memo,
@@ -18,7 +18,23 @@ import styles from "./ChannelSidebarRows.module.css";
 // Fast Refresh preserves refs; a replaced module must restart the prepared batch.
 const animationGeneration = {};
 
-type RowPositions = Map<HTMLElement, { index: number; top: number }>;
+const fadeSeconds = 0.1;
+// Generous beside the fade, so only a lost completion ever reaches it.
+const fadeDeadlineMs = 500;
+
+type RowPositions = Map<
+  HTMLElement,
+  { index: number; top: number; left: number }
+>;
+
+/** Tiles wrap in a grid, so a row can move across as well as down. */
+const inTiles = (node: Element | null | undefined) =>
+  !!node?.closest('[data-card-display="icons"]');
+
+/** A motion token's value, for animations scripted outside CSS. */
+function motionToken(node: Element, name: string) {
+  return getComputedStyle(node).getPropertyValue(name).trim();
+}
 
 const reducedMotionQuery = "(prefers-reduced-motion: reduce)";
 function subscribeReducedMotion(change: () => void) {
@@ -34,6 +50,76 @@ function clearSlide(node: HTMLElement) {
     node.style.transform = "none";
   if (node.hasAttribute("data-moving")) delete node.dataset.moving;
   if (node.style.zIndex) node.style.zIndex = "";
+}
+
+function fadeOpacity(
+  node: HTMLElement,
+  to: number,
+  durationSeconds: number,
+  onDone?: () => void,
+): () => void {
+  const parsed = Number.parseFloat(node.style.opacity);
+  const from = Number.isFinite(parsed) ? parsed : 1;
+  if (durationSeconds <= 0 || from === to) {
+    node.style.opacity = String(to);
+    if (onDone) {
+      let cancelled = false;
+      queueMicrotask(() => {
+        if (!cancelled) onDone();
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    return () => {};
+  }
+  const durationMs = durationSeconds * 1000;
+  if (typeof node.animate === "function") {
+    let cancelled = false;
+    const animation = node.animate([{ opacity: from }, { opacity: to }], {
+      duration: durationMs,
+      easing: "linear",
+      fill: "forwards",
+    });
+    void animation.finished.then(
+      () => {
+        if (cancelled) return;
+        node.style.opacity = String(to);
+        animation.cancel();
+        onDone?.();
+      },
+      () => {},
+    );
+    return () => {
+      cancelled = true;
+      const progress = animation.effect?.getComputedTiming().progress;
+      if (typeof progress === "number" && Number.isFinite(progress)) {
+        node.style.opacity = String(from + (to - from) * progress);
+      }
+      animation.cancel();
+    };
+  }
+  let frame = 0;
+  let start: number | undefined;
+  let cancelled = false;
+  const step = (now: number) => {
+    if (cancelled) return;
+    start ??= now;
+    const progress = Math.min(1, Math.max(0, (now - start) / durationMs));
+    const value = from + (to - from) * progress;
+    node.style.opacity = String(value);
+    if (progress < 1) {
+      frame = requestAnimationFrame(step);
+    } else {
+      frame = 0;
+      onDone?.();
+    }
+  };
+  frame = requestAnimationFrame(step);
+  return () => {
+    cancelled = true;
+    if (frame) cancelAnimationFrame(frame);
+  };
 }
 
 type Props = Record<string, unknown>;
@@ -53,12 +139,19 @@ const sameElement = (a: ReactElement, b: ReactElement | undefined) =>
   a.key === b.key &&
   sameProps(a.props as Props, b.props as Props);
 
-type ChannelSidebarRowsProps = { children: ReactElement[]; open: boolean };
+type ChannelSidebarRowsProps = {
+  children: ReactElement[];
+  open: boolean;
+  onDisplayedOrderChange?:
+    | ((ids: readonly string[], settled: boolean) => void)
+    | undefined;
+};
 
 /** Keep local movement short; fade distant jumps between their endpoints. */
 export const ChannelSidebarRows = memo(function ChannelSidebarRows({
   children,
   open,
+  onDisplayedOrderChange,
 }: ChannelSidebarRowsProps) {
   const { active } = useDndContext();
   const reducedMotion = useSyncExternalStore(
@@ -68,12 +161,18 @@ export const ChannelSidebarRows = memo(function ChannelSidebarRows({
   const animated = open && !active && !reducedMotion;
   const desired = JSON.stringify(children.map((child) => String(child.key)));
   const [order, setOrder] = useState(desired);
+  const container = useRef<HTMLDivElement>(null);
   const positions = useRef<RowPositions>(new Map()).current;
+  const onDisplayedOrderChangeRef = useRef(onDisplayedOrderChange);
+  onDisplayedOrderChangeRef.current = onDisplayedOrderChange;
   const updateOrder = useCallback(
     (next: string) => {
       // Visibility and text scaling can change geometry without changing indices.
       // Read the live old slots together, immediately before React reorders them.
-      for (const [node, position] of positions) position.top = node.offsetTop;
+      for (const [node, position] of positions) {
+        position.top = node.offsetTop;
+        position.left = node.offsetLeft;
+      }
       setOrder(next);
     },
     [positions],
@@ -83,10 +182,38 @@ export const ChannelSidebarRows = memo(function ChannelSidebarRows({
   const pending = useRef(new Set<string>());
   const batchStart = useRef<number | null>(null);
   const generation = useRef(animationGeneration);
+  // Before Motion 13.4.4, AnimatePresence initial={false} also blocks the enter
+  // of a row that returns after its exit finished, leaving it invisible. Skip
+  // only the first render's fade, per row.
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+  }, []);
   const ids: string[] = JSON.parse(order);
   const byId = new Map(children.map((child) => [String(child.key), child]));
+  const currentStubKeys = new Set(
+    children
+      .filter((child) => "data-card-stub" in (child.props as Props))
+      .map((child) => String(child.key)),
+  );
+  const stubKeys = useRef<Set<string>>(currentStubKeys);
+  stubKeys.current = currentStubKeys;
   const sameMembers =
     ids.length === children.length && ids.every((id) => byId.has(id));
+  // Intermediate (unsettled) order commits notify synchronously before paint so
+  // overlapping reorders keep the union of active prefixes full without gaps.
+  useLayoutEffect(() => {
+    if (!onDisplayedOrderChangeRef.current) return;
+    if (order === desired && fading.size === 0) return;
+    onDisplayedOrderChangeRef.current(JSON.parse(order), false);
+  }, [order, desired, fading.size]);
+  // Settled order notifications run passively after paint so clicks/double-clicks
+  // never trigger a synchronous layout flush.
+  useEffect(() => {
+    if (!onDisplayedOrderChangeRef.current) return;
+    if (order !== desired || fading.size > 0) return;
+    onDisplayedOrderChangeRef.current(JSON.parse(order), true);
+  }, [order, desired, fading.size]);
   useLayoutEffect(() => {
     if (
       !animated ||
@@ -112,11 +239,17 @@ export const ChannelSidebarRows = memo(function ChannelSidebarRows({
         const next: string[] = JSON.parse(desired);
         const positions = new Map(next.map((id, index) => [id, index]));
         const displayed: string[] = JSON.parse(order);
-        const distant = new Set(
-          displayed.filter(
-            (id, index) => Math.abs((positions.get(id) ?? index) - index) > 2,
-          ),
-        );
+        // Tiles glide to any slot; list rows fade over long jumps instead.
+        // Stubs bypass ChannelRow and never emit onHidden, so exclude them.
+        const distant = inTiles(container.current)
+          ? new Set<string>()
+          : new Set(
+              displayed.filter(
+                (id, index) =>
+                  !stubKeys.current.has(id) &&
+                  Math.abs((positions.get(id) ?? index) - index) > 2,
+              ),
+            );
         pending.current = new Set(distant);
         if (distant.size) setFading(distant);
         else updateOrder(desired);
@@ -126,14 +259,23 @@ export const ChannelSidebarRows = memo(function ChannelSidebarRows({
     return () => clearTimeout(timer);
   }, [animated, desired, fading.size, order, sameMembers, updateOrder]);
   // Finish the prepared batch; subsequent activity gets its own quiet period.
+  const finishBatch = useCallback(() => {
+    pending.current.clear();
+    updateOrder(target.current);
+    setFading((previous) => (previous.size ? new Set() : previous));
+  }, [updateOrder]);
   const applyOrder = useCallback(
     (id: string) => {
-      if (!pending.current.delete(id) || pending.current.size) return;
-      updateOrder(target.current);
-      setFading((previous) => (previous.size ? new Set() : previous));
+      if (pending.current.delete(id) && !pending.current.size) finishBatch();
     },
-    [updateOrder],
+    [finishBatch],
   );
+  // A fade whose completion never arrives must not leave its rows invisible.
+  useEffect(() => {
+    if (!fading.size) return;
+    const timer = setTimeout(finishBatch, fadeDeadlineMs);
+    return () => clearTimeout(timer);
+  }, [fading, finishBatch]);
   // Membership changes render immediately, before their old slots can be read.
   // Preserve presence fades, but do not slide from an unverified baseline.
   const rows = sameMembers
@@ -143,25 +285,26 @@ export const ChannelSidebarRows = memo(function ChannelSidebarRows({
       })
     : children;
   return (
-    <div className={styles.rows}>
-      <AnimatePresence
-        initial={false}
-        mode="popLayout"
-        presenceAffectsLayout={false}
-      >
-        {rows.map((child, index) => (
-          <ChannelRow
-            key={child.key}
-            animated={animated}
-            slide={animated && sameMembers}
-            index={index}
-            positions={positions}
-            hiding={animated && sameMembers && fading.has(String(child.key))}
-            onHidden={applyOrder}
-          >
-            {child}
-          </ChannelRow>
-        ))}
+    <div ref={container} className={styles.rows}>
+      <AnimatePresence mode="popLayout" presenceAffectsLayout={false}>
+        {rows.map((child, index) =>
+          "data-card-stub" in (child.props as Props) ? (
+            child
+          ) : (
+            <ChannelRow
+              key={child.key}
+              animated={animated}
+              appear={mounted.current}
+              slide={animated && sameMembers}
+              index={index}
+              positions={positions}
+              hiding={animated && sameMembers && fading.has(String(child.key))}
+              onHidden={applyOrder}
+            >
+              {child}
+            </ChannelRow>
+          ),
+        )}
       </AnimatePresence>
     </div>
   );
@@ -173,6 +316,7 @@ function sameRows(
 ) {
   return (
     previous.open === next.open &&
+    previous.onDisplayedOrderChange === next.onDisplayedOrderChange &&
     previous.children.length === next.children.length &&
     previous.children.every((row, index) =>
       sameElement(row, next.children[index]),
@@ -183,6 +327,7 @@ function sameRows(
 type ChannelRowProps = {
   children: ReactElement;
   animated: boolean;
+  appear: boolean;
   slide: boolean;
   index: number;
   positions: RowPositions;
@@ -199,17 +344,19 @@ function sameRow(
 
 const ChannelRow = memo(
   forwardRef<HTMLDivElement, ChannelRowProps>(function ChannelRow(
-    { children, animated, slide, index, positions, hiding, onHidden },
+    { children, animated, appear, slide, index, positions, hiding, onHidden },
     forwardedRef,
   ) {
     const ref = useRef<HTMLDivElement>(null);
     const playback = useRef<ReturnType<typeof animate> | null>(null);
-    const present = useIsPresent();
+    const tilePlayback = useRef<Animation | null>(null);
+    const [present, safeToRemove] = usePresence();
     useImperativeHandle(forwardedRef, () => ref.current as HTMLDivElement);
     useEffect(() => {
       const node = ref.current;
       return () => {
         playback.current?.stop();
+        tilePlayback.current?.cancel();
         if (node) positions.delete(node);
         if (node) clearSlide(node);
       };
@@ -219,13 +366,47 @@ const ChannelRow = memo(
       if (!node) return;
       const previous = positions.get(node);
       const top = node.offsetTop;
-      positions.set(node, { index, top });
+      const left = node.offsetLeft;
+      positions.set(node, { index, top, left });
       if (!present || !slide) {
         playback.current?.stop();
+        tilePlayback.current?.cancel();
         clearSlide(node);
         return;
       }
-      if (!previous || previous.index === index || previous.top === top) return;
+      if (!previous || previous.index === index) return;
+      if (inTiles(node)) {
+        // Every tile glides from its old slot to its new one, together, so the
+        // one that moved to the front takes its place as the rest shift over.
+        const matrix = new DOMMatrixReadOnly(getComputedStyle(node).transform);
+        const dx = previous.left - left + matrix.m41;
+        const dy = previous.top - top + matrix.m42;
+        tilePlayback.current?.cancel();
+        if (dx === 0 && dy === 0) return;
+        node.dataset.moving = "";
+        // The tile moving forward passes over the ones making room.
+        node.style.zIndex = previous.index > index ? "2" : "1";
+        const glide = node.animate(
+          [
+            { transform: `translate(${dx}px, ${dy}px)` },
+            { transform: "translate(0px, 0px)" },
+          ],
+          {
+            duration:
+              Number.parseFloat(motionToken(node, "--duration-glide")) || 400,
+            easing: motionToken(node, "--easing-enter") || "ease-out",
+          },
+        );
+        tilePlayback.current = glide;
+        glide.onfinish = glide.oncancel = () => {
+          if (tilePlayback.current !== glide) return;
+          tilePlayback.current = null;
+          delete node.dataset.moving;
+          node.style.zIndex = "";
+        };
+        return;
+      }
+      if (previous.top === top) return;
       const matrix = new DOMMatrixReadOnly(getComputedStyle(node).transform);
       const delta = previous.top - top + matrix.m42;
       const rect = node.getBoundingClientRect();
@@ -256,22 +437,97 @@ const ChannelRow = memo(
         node.style.zIndex = "";
       });
     }, [slide, index, present, positions]);
+    const stopFade = useRef<(() => void) | undefined>(undefined);
+    const initialized = useRef(false);
+    const fadeMode = useRef<"show" | "hide" | "exit" | undefined>(undefined);
+    const safeToRemoveRef = useRef(safeToRemove);
+    safeToRemoveRef.current = safeToRemove;
+    const onHiddenRef = useRef(onHidden);
+    onHiddenRef.current = onHidden;
+    const rowKeyRef = useRef(String(children.key));
+    rowKeyRef.current = String(children.key);
+    useEffect(
+      () => () => {
+        stopFade.current?.();
+        stopFade.current = undefined;
+        fadeMode.current = undefined;
+      },
+      [],
+    );
+    useLayoutEffect(() => {
+      const node = ref.current;
+      if (!node) return;
+      if (!present) {
+        if (fadeMode.current === "exit") return;
+        stopFade.current?.();
+        stopFade.current = undefined;
+        fadeMode.current = "exit";
+        stopFade.current = fadeOpacity(
+          node,
+          0,
+          animated ? fadeSeconds : 0,
+          () => {
+            fadeMode.current = undefined;
+            safeToRemoveRef.current?.();
+          },
+        );
+        return;
+      }
+      if (!initialized.current) {
+        initialized.current = true;
+        if (appear && animated) {
+          node.style.opacity = "0";
+          fadeMode.current = "show";
+          stopFade.current = fadeOpacity(node, 1, fadeSeconds, () => {
+            fadeMode.current = undefined;
+          });
+        } else {
+          const initialOpacity = hiding ? 0 : 1;
+          node.style.opacity = String(initialOpacity);
+          fadeMode.current = undefined;
+        }
+        return;
+      }
+      const nextMode = hiding ? "hide" : "show";
+      // Avoid cancelling and restarting an in-flight fade to the same target
+      // when sibling exits re-render AnimatePresence.
+      if (fadeMode.current === nextMode) return;
+      stopFade.current?.();
+      stopFade.current = undefined;
+      fadeMode.current = nextMode;
+      if (hiding) {
+        stopFade.current = fadeOpacity(
+          node,
+          0,
+          animated ? fadeSeconds : 0,
+          () => {
+            fadeMode.current = undefined;
+            onHiddenRef.current(rowKeyRef.current);
+          },
+        );
+      } else {
+        stopFade.current = fadeOpacity(
+          node,
+          1,
+          animated ? fadeSeconds : 0,
+          () => {
+            fadeMode.current = undefined;
+          },
+        );
+      }
+    }, [present, hiding, animated, appear]);
+
     return (
-      <motion.div
+      <div
         ref={ref}
         className={styles.row}
-        initial={{ opacity: animated ? 0 : 1 }}
-        animate={{ opacity: hiding ? 0 : 1 }}
-        exit={{ opacity: 0 }}
-        transition={{ duration: animated ? 0.1 : 0 }}
-        onAnimationComplete={() => {
-          if (hiding && present) onHidden(String(children.key));
-        }}
+        data-card-row=""
         inert={!present}
         aria-hidden={!present || undefined}
+        data-card-leaving={!present || undefined}
       >
         {children}
-      </motion.div>
+      </div>
     );
   }),
   sameRow,

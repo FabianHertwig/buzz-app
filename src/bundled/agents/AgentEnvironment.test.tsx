@@ -8,6 +8,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AgentSaveState } from "../../features/agents/AgentSaveButton";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
@@ -318,7 +319,9 @@ it("tells the agent's page about an open row, through the save and its reload", 
   await waitFor(() => expect(last()).toEqual({ dirty: false, saving: false }));
 });
 
-function renderInTabs() {
+function renderInTabs(
+  component: (props: { settingsContent?: ReactNode }) => ReactNode = () => null,
+) {
   const agent = {
     key: AGENT,
     pubkey: AGENT,
@@ -339,9 +342,8 @@ function renderInTabs() {
         id: "settings",
         title: "Settings",
         role: "settings",
-        component: ({ settingsContent }: { settingsContent?: unknown }) => (
-          <>{settingsContent}</>
-        ),
+        splitSettings: true,
+        component,
       },
     ],
   } as unknown as RegisteredAgentType;
@@ -362,6 +364,7 @@ function renderInTabs() {
       channels={[]}
       settingsHost={{}}
       memories={undefined}
+      showSettings
       settingsContent={
         <AgentEnvironment agent={AGENT} restartAgent={restartAgent} />
       }
@@ -583,4 +586,25 @@ it("says a device save that fails after Settings closes", async () => {
   ).toBeInTheDocument();
   expect(document.body).not.toHaveTextContent("SAVED_KEY");
   expect(document.body).not.toHaveTextContent("secret-value");
+});
+
+it("saves a host Settings row without submitting the harness form", async () => {
+  const save = vi.fn();
+  const user = userEvent.setup();
+  // Like a plugin built when the host passed its rows in: it renders them
+  // inside its own form.
+  renderInTabs(({ settingsContent }) => (
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        save();
+      }}
+    >
+      {settingsContent}
+      <button type="submit">Save settings</button>
+    </form>
+  ));
+  await saveOnce(user);
+  expect(calls("agent_env_set")).toHaveLength(1);
+  expect(save).not.toHaveBeenCalled();
 });

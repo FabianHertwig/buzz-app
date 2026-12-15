@@ -2,7 +2,7 @@
   position: relative;
   width: 100%;
   min-height: 1.5rem;
-  max-height: 12rem;
+  max-height: var(--composer-input-max-height, 12rem);
   overflow-y: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -42,8 +42,15 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
   color: var(--text-on-selection);
 }
 .input[data-selection-inside] .token[data-editor-selected] * {
-  background-color: transparent;
   color: inherit;
+}
+/* A chip's remove X keeps its own hover and pressed fill when selected. It
+   carries the design system's unhashed class, so match it by attribute, which
+   CSS Modules leaves alone. */
+.input[data-selection-inside]
+  .token[data-editor-selected]
+  *:not([class~="inline-chip-remove"]) {
+  background-color: transparent;
 }
 /* A token paints its own selected state above. Its native selection colour is
    transparent because WebKit fills a line's selection gap with the colour of the
@@ -62,7 +69,7 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
   font: inherit;
   line-height: inherit;
 }
-.token img {
+.token img:where(:not([data-avatar-shape] img)) {
   display: inline-block;
   width: var(--size-emoji-inline);
   height: var(--size-emoji-inline);
@@ -74,7 +81,7 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
   line-height: var(--size-emoji-line);
 }
 /* Size emoji tokens only: ProseMirror adds an img separator after a trailing token. */
-.input[data-single-emoji] .token img {
+.input[data-single-emoji] .token img:where(:not([data-avatar-shape] img)) {
   vertical-align: top;
   width: var(--size-emoji-display);
   height: var(--size-emoji-display);
@@ -94,7 +101,7 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
   margin-top: calc(var(--size-emoji-display) - var(--text-body-sm));
   line-height: 0;
 }
-.input[data-emoji-images-only] .token img {
+.input[data-emoji-images-only] .token img:where(:not([data-avatar-shape] img)) {
   vertical-align: bottom;
   margin-top: calc(var(--text-body-sm) - var(--size-emoji-display));
 }
@@ -172,6 +179,25 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
 }
 .input ol {
   list-style: decimal;
+}
+.input ol ol {
+  list-style: lower-alpha;
+}
+.input ol ol ol {
+  list-style: lower-roman;
+}
+.input .taskItem {
+  position: relative;
+  list-style: none;
+}
+.taskItem > input {
+  position: absolute;
+  inset-inline-end: calc(100% + var(--space-1h));
+  inset-block-start: calc((1lh - 1em) / 2);
+  inline-size: 1em;
+  block-size: 1em;
+  margin: 0;
+  accent-color: var(--affordance-prominent);
 }
 .annotation {
   text-decoration: underline wavy var(--text-danger);

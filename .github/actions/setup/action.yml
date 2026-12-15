@@ -10,6 +10,14 @@ inputs:
 runs:
   using: composite
   steps:
+    # The bin/.*.pkg pins are all symlinks to bin/hermit, so hashFiles sees
+    # the same content for every version; key on their names instead.
+    - name: Hash Hermit pins
+      id: pins
+      shell: bash
+      run: |
+        echo "hermit=$(ls bin/.*.pkg | shasum -a 256 | cut -c1-64)" >> "$GITHUB_OUTPUT"
+        echo "pnpm=$(cd bin && ls .pnpm-*.pkg)" >> "$GITHUB_OUTPUT"
     # Only main saves caches; other refs restore main's. Per-PR copies of these
     # caches evicted main's release Rust caches within the hour.
     - name: Cache Hermit packages
@@ -19,16 +27,16 @@ runs:
         path: ${{ runner.os == 'macOS' && '~/Library/Caches/hermit/pkg' || '~/.cache/hermit/pkg' }}
         # Cache contents depend on which tools this job actually provisions.
         # A faster JS-only job must not freeze an incomplete cache for Rust jobs.
-        key: hermit-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('bin/**') }}
+        key: hermit-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ steps.pins.outputs.hermit }}
     - name: Restore Hermit packages
       if: github.ref != 'refs/heads/main'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.os == 'macOS' && '~/Library/Caches/hermit/pkg' || '~/.cache/hermit/pkg' }}
-        key: hermit-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('bin/**') }}
+        key: hermit-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ steps.pins.outputs.hermit }}
         # PR-only jobs have no main cache of their own; Hermit fetches the rest.
         restore-keys: hermit-${{ runner.os }}-${{ runner.arch }}-
-    - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+    - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
     # A cache miss downloads each tool here; bound and retry a stalled fetch.
     - name: Verify pinned tool entry points
       shell: bash
@@ -47,14 +55,14 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.pnpm.outputs.path }}
-        key: pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'bin/.pnpm-*.pkg') }}
+        key: pnpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.pins.outputs.pnpm }}-${{ hashFiles('pnpm-lock.yaml') }}
         restore-keys: pnpm-${{ runner.os }}-${{ runner.arch }}-
     - name: Restore pnpm store
       if: github.ref != 'refs/heads/main'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.pnpm.outputs.path }}
-        key: pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'bin/.pnpm-*.pkg') }}
+        key: pnpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.pins.outputs.pnpm }}-${{ hashFiles('pnpm-lock.yaml') }}
         restore-keys: pnpm-${{ runner.os }}-${{ runner.arch }}-
     - name: Install locked dependencies
       shell: bash

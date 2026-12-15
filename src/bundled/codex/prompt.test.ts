@@ -44,12 +44,12 @@ it("permits the runtime's agent CLI provider without credential or owner fallbac
 });
 
 it("tells a turn a mention starts what it owes the mention, and a wake's turn nothing of the kind", () => {
-  const asked = turnInput("agent", event, conversation, "what changed?");
+  const asked = turnInput("agent", event, conversation);
   expect(asked).toContain(`${MENTION_PROMPT}\n<buzz-event>`);
-  expect(
-    turnInput("agent", event, conversation, "what changed?", true),
-  ).toContain(MENTION_PROMPT);
-  const woken = turnInput("agent", event, conversation, "", false, undefined, {
+  expect(turnInput("agent", event, conversation, true)).toContain(
+    MENTION_PROMPT,
+  );
+  const woken = turnInput("agent", event, conversation, false, undefined, {
     type: "attention",
     channel: "chan",
     root: event.id,

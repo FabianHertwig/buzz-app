@@ -62,7 +62,6 @@ function SoloShare({
       <ChatSharedMark
         session={session}
         channel={list.channels.find((item) => item.id === channel.id)}
-        onOpen={() => setOpen(true)}
       />
       {open && (
         <ChannelMembersDialog
@@ -724,7 +723,9 @@ it("Copy alone neither saves selections nor grants access", async () => {
     .mockResolvedValue();
   await findDestination(user, dialog);
   await user.click(within(dialog).getByRole("button", { name: "Copy link" }));
-  expect(clipboard).toHaveBeenCalledWith(`buzz://channel/${source}`);
+  expect(clipboard).toHaveBeenCalledWith(
+    `https://community.test/open/channel/${source}`,
+  );
   const copied = within(dialog).getByRole("button", { name: "Link copied" });
   expect(copied).toHaveFocus();
   expect(within(dialog).getAllByText("Link copied")).toHaveLength(1);
@@ -1355,10 +1356,13 @@ it("groups agents and people by role while only verified additional humans mark 
   t.mount();
   await user.click(screen.getByRole("button", { name: "Access" }));
   let dialog = screen.getByRole("dialog", { name: "Share access" });
-  const agents = await within(dialog).findByRole("region", { name: "Agents" });
+  await user.click(
+    await within(dialog).findByRole("tab", { name: "Agents · 1" }),
+  );
+  const agents = within(dialog).getByRole("tabpanel", { name: "Agents · 1" });
   await within(agents).findByText("Helper Bot");
-  expect(within(agents).getByRole("heading")).toHaveTextContent("Agents · 1");
-  const people = within(dialog).getByRole("region", { name: "People" });
+  await user.click(within(dialog).getByRole("tab", { name: "People · 1" }));
+  const people = within(dialog).getByRole("tabpanel", { name: "People · 1" });
   expect(people).toHaveTextContent("(you)");
   expect(people).not.toHaveTextContent("Helper Bot");
 
@@ -1369,11 +1373,11 @@ it("groups agents and people by role while only verified additional humans mark 
   await waitFor(() =>
     expect(
       within(
-        within(dialog).getByRole("region", { name: "People" }),
+        within(dialog).getByRole("tabpanel", { name: "People · 2" }),
       ).getAllByRole("listitem"),
     ).toHaveLength(2),
   );
-  expect(within(dialog).getAllByText("Helper Bot")).toHaveLength(1);
+  expect(within(dialog).queryByText("Helper Bot")).toBeNull();
   await user.click(within(dialog).getByRole("button", { name: "Done" }));
   expect(document.querySelector("[data-solo-shared]")).toBeNull();
   t.addProfile(unknown, "Guest Human");
@@ -1384,7 +1388,7 @@ it("groups agents and people by role while only verified additional humans mark 
   await user.click(screen.getByRole("button", { name: "Access" }));
   dialog = screen.getByRole("dialog", { name: "Share access" });
   expect(
-    await within(dialog).findByRole("region", { name: "People" }),
+    await within(dialog).findByRole("tabpanel", { name: "People · 2" }),
   ).toHaveTextContent("Guest Human");
   expect(t.publish).not.toHaveBeenCalled();
 
@@ -1401,21 +1405,20 @@ it("shows Shared on cold render from verified members and cached human evidence 
     "ready",
   );
   expect(channel?.cached).not.toBe(true);
-  // The sidebar's mark describes the row and opens its access list.
-  const onOpen = vi.fn();
+  // The sidebar's mark describes the row; it is a mark, not a control.
   render(
     <>
       <button type="button" aria-describedby={soloSharedMarkId(source)}>
         Row
       </button>
-      <ChatSharedMark session={t.session} channel={channel} onOpen={onOpen} />
+      <ChatSharedMark session={t.session} channel={channel} />
     </>,
   );
   expect(
     screen.getByRole("button", { name: "Row" }),
   ).toHaveAccessibleDescription("Shared");
-  await userEvent.click(screen.getByRole("button", { name: "Shared" }));
-  expect(onOpen).toHaveBeenCalledOnce();
+  expect(document.querySelector("[data-solo-shared]")).not.toBeNull();
+  expect(screen.queryByRole("button", { name: "Shared" })).toBeNull();
   expect(t.session.memberAdministration.snapshot(source)?.status).not.toBe(
     "ready",
   );

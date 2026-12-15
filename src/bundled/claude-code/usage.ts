@@ -1,17 +1,20 @@
 // The token use of an agent's Claude Code sessions, read from the transcripts
 // Claude Code keeps on this computer. Claude Code owns the files; nothing here
-// writes them. What each file said is kept while the app runs, so a later read
-// opens only the files changed since.
+// writes them. What each file said is kept, so a later read opens only the
+// files changed since, and files older than the read are not opened.
 import { promptSections } from "../../features/agents/activity-transcript";
 import type {
   SessionUsage,
   UsageObservation,
 } from "../../features/agents/service";
-import { limited, withRevision } from "../../features/agents/session-usage";
-import type { Host } from "../../features/host/service";
-import { READ_LIMIT, readFile } from "../../buzz-mcp/app-client";
-import type { Spawn } from "./claude";
-import { readProject } from "./history";
+import {
+  limited,
+  type UsageCache,
+  withRevision,
+} from "../../features/agents/session-usage";
+import { READ_LIMIT } from "../../buzz-mcp/app-client";
+import { keep, readProject } from "./history";
+import type { ClaudeNative } from "./native";
 import { type SessionsPlace, workspaceProject } from "./transcript";
 
 type Json = Record<string, unknown>;
@@ -208,21 +211,18 @@ function digest(file: string): Digest {
  * decoded: it counts as unreadable, so a page and a line the app could read
  * are the most held at once. Like the app's read, it is not stopped: other
  * reads may be waiting on it. */
-async function digestPages(spawn: Spawn, path: string) {
+async function digestPages(native: ClaudeNative, path: string) {
   const digesting = digester();
   // A page ends partway through a line, which the next page finishes.
   let rest = new Uint8Array();
   // Within a line too large to read, dropped up to its end.
   let skipping = false;
   for (let page = 0; ; page++) {
-    let chunk = await readFile(
-      spawn,
-      "~/.claude/projects",
+    let chunk = await native.readPage(
       path,
-      undefined,
-      undefined,
-      "read-page",
-      [String(page * PAGE_MIB), String(PAGE_MIB)],
+      "~/.claude/projects",
+      page * (PAGE_MIB << 20),
+      (page + 1) * (PAGE_MIB << 20),
     );
     const last = chunk.length < PAGE_MIB << 20;
     if (skipping) {
@@ -334,8 +334,9 @@ export function sessionUsage(
 }
 
 export type UsageHost = Readonly<{
-  spawn: Spawn;
-  readFile: NonNullable<Host["readFile"]>;
+  native: ClaudeNative;
+  /** Where what the files said is kept across restarts. */
+  usage?: UsageCache;
 }>;
 
 const reader = limited(READERS);
@@ -359,10 +360,13 @@ export async function readUsage(
   signal: AbortSignal,
   standalone: readonly string[] = [],
 ): Promise<SessionUsage[]> {
-  const { spawn } = host;
-  const project = await workspaceProject(spawn, workspace, signal);
+  const { native, usage } = host;
+  const project = await workspaceProject(native, workspace, signal);
   if (!project) return [];
-  const current = await readProject(spawn, project);
+  const current = await readProject(native, project, {
+    since,
+    ...(usage && { usage }),
+  });
   signal.throwIfAborted();
   // A session it could not search may be the agent's: fail, not undercount.
   if (current.incomplete) throw current.incomplete;
@@ -380,15 +384,16 @@ export async function readUsage(
       try {
         return digest(
           new TextDecoder().decode(
-            await host.readFile(`~/.claude/projects/${project}/${path}`),
+            await native.readFile(`~/.claude/projects/${project}/${path}`),
           ),
         );
       } catch (error) {
         if (!/larger than 50 MB/.test(message(error))) return gone(error);
       }
-      return digestPages(spawn, `./${project}/${path}`).catch(gone);
+      return digestPages(native, `./${project}/${path}`).catch(gone);
     });
     current.digests.set(path, pending);
+    keep(current, project, path, pending, usage);
     // A failed read is tried again next time.
     pending.catch(() => {
       if (current.digests.get(path) === pending) current.digests.delete(path);
@@ -402,9 +407,20 @@ export async function readUsage(
   const worker = async () => {
     for (let name = queue.shift(); name; name = queue.shift()) {
       signal.throwIfAborted();
+      const id = name.slice(0, -".jsonl".length);
+      // Files last written before `since` hold nothing since: they are opened
+      // only for a wider read.
+      const files = [name, ...(current.subagents.get(id) ?? [])];
+      if (
+        files.every(
+          (path) =>
+            !current.digests.has(path) &&
+            (current.files.get(path) ?? -Infinity) < since,
+        )
+      )
+        continue;
       const main = await read(name);
       if (!main) continue;
-      const id = name.slice(0, -".jsonl".length);
       const subagents = new Map<string, Digest | undefined>();
       for (const path of current.subagents.get(id) ?? []) {
         signal.throwIfAborted();

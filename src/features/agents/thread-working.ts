@@ -1,4 +1,5 @@
-import { localActivity } from "./local-activity";
+import { isStableArray } from "../../shared/freeze-array.ts";
+import { localActivity, localWorkMatchesThread } from "./local-activity";
 import type { createAgentActivity } from "./activity";
 import { requestWork } from "./request-work";
 
@@ -21,7 +22,7 @@ function linkedTurns(turns: Turns, channelId: string, rootId: string) {
         else if (linked.at(-1) !== turn) linked.push(turn);
       }
     index = built;
-    if (Object.isFrozen(turns)) threadTurns.set(turns, index);
+    if (isStableArray(turns)) threadTurns.set(turns, index);
   }
   return index.get(`${channelId}\n${rootId}`) ?? [];
 }
@@ -40,7 +41,7 @@ export function threadWorkingAgents(
     .filter(
       (row) =>
         row.channelId === channelId &&
-        row.threadRootId === rootId &&
+        localWorkMatchesThread(row, rootId) &&
         (row.state === "waiting" || row.state === "working") &&
         !(
           represented?.messageId === row.messageId &&

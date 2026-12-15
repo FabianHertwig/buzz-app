@@ -5,11 +5,14 @@ import type {
 import { AttachmentView } from "../conversation/AttachmentView";
 import { AttachmentDownloadContext } from "./AttachmentDownloadContext";
 import { useConversationPresentation } from "../conversation/ConversationPresentation";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { AudioAttachment } from "./AudioAttachment";
+import { FfmpegInstall } from "./FfmpegInstall";
 import { FileTypeIcon } from "./FileTypeIcon";
 import fileIconStyles from "./FileTypeIcon.module.css";
 import { Button } from "../../shared/design-system/ui/Button";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
+import { ScrollRow } from "../../shared/design-system/ui/ScrollRow";
 import {
   AnimatePresence,
   motion,
@@ -25,7 +28,9 @@ import {
 import { XIcon } from "../../shared/design-system/icons";
 import type { DraftAttachment } from "./attachment-draft";
 import styles from "./ComposerAttachments.module.css";
+import railStyles from "./LinkPreviews.module.css";
 import { useMediaElementSource } from "./use-media-element-source";
+import { LargeRailTarget } from "./LinkPreviews";
 
 /** Follows the relay's refusal of a file's type, which offers no Retry. */
 const UNSUPPORTED_GUIDANCE = " Remove it to send.";
@@ -46,6 +51,8 @@ export function ComposerAttachments({
   remove,
   retry,
   media,
+  links,
+  linksDrawn = false,
   onExitComplete,
 }: {
   renderers?: ContributionReader<AttachmentRenderer> | undefined;
@@ -55,7 +62,12 @@ export function ComposerAttachments({
   removeGif?(markdown: string): void;
   disabled: boolean;
   remove(id: string): void;
-  retry(id: string): void;
+  /** Without it, failed uploads offer no Retry. */
+  retry?: ((id: string) => void) | undefined;
+  /** The draft's link cards, which lead the row as a sent message's do. */
+  links?: ReactNode;
+  /** Whether any of `links` draws; blank cards alone leave the section hidden. */
+  linksDrawn?: boolean;
   /** The section finished animating out after the last item was removed. */
   onExitComplete?: (() => void) | undefined;
 }) {
@@ -65,28 +77,37 @@ export function ComposerAttachments({
     return !image && !video;
   });
   const [selected, setSelected] = useState<string>();
+  const [largeRail, setLargeRail] = useState<HTMLDivElement | null>(null);
   const restoreFocus = useRef<HTMLElement | null>(null);
   const reducedMotion = useReducedMotion();
   const instant =
     reducedMotion ||
     document.documentElement.hasAttribute("data-keyboard-navigation");
   // Items present when the composer mounts are a returning draft, not new picks.
-  const shown = items.length + gifs.length > 0;
+  const held = items.length + gifs.length > 0;
+  const shown = held || !!links;
+  const [mounted, setMounted] = useState(shown);
+  if (shown && !mounted) setMounted(true);
   const [restored, setRestored] = useState(shown);
   if (restored && !shown) setRestored(false);
   if (selected && (!active || !items.some((item) => item.id === selected)))
     setSelected(undefined);
+  if (!mounted && !selected) return null;
   return (
     <>
       <AnimatePresence
-        initial={false}
-        {...(onExitComplete ? { onExitComplete } : {})}
+        initial={!restored}
+        onExitComplete={() => {
+          setMounted(false);
+          onExitComplete?.();
+        }}
       >
         {shown && (
           <motion.section
             key="attachments"
-            aria-label="Attachments"
+            aria-label={held ? "Attachments" : "Link previews"}
             className={styles.attachments}
+            hidden={!held && !linksDrawn}
             initial={instant ? false : { height: 0, overflow: "hidden" }}
             animate={{
               height: "auto",
@@ -104,10 +125,19 @@ export function ComposerAttachments({
               ease: [0.23, 1, 0.32, 1],
             }}
           >
-            <ul
-              className={`${styles.list} buzz-thin-scrollbar`}
-              data-compact-media={mixed || undefined}
+            <div ref={setLargeRail} className={styles.largeRail} />
+            <ScrollRow
+              as="ul"
+              className={`${railStyles.rail} ${styles.list}`}
+              data-compact-media={mixed || !!links || undefined}
             >
+              {links && (
+                <li className={styles.links} hidden={!linksDrawn}>
+                  <LargeRailTarget.Provider value={largeRail}>
+                    {links}
+                  </LargeRailTarget.Provider>
+                </li>
+              )}
               <AnimatePresence initial={!instant && !restored} propagate>
                 {/* GIFs precede uploads in the sent message, so here as well. */}
                 {gifs.map((gif) => (
@@ -134,7 +164,7 @@ export function ComposerAttachments({
                   />
                 ))}
               </AnimatePresence>
-            </ul>
+            </ScrollRow>
           </motion.section>
         )}
       </AnimatePresence>
@@ -246,12 +276,26 @@ function AttachmentItem({
   item: DraftAttachment;
   disabled: boolean;
   remove(id: string): void;
-  retry(id: string): void;
+  retry?: ((id: string) => void) | undefined;
 }) {
   const { instant, appearance } = useItemAppearance();
-  const { source, image, video } = useDraftAttachmentSource(item, media);
   const previewButton = useRef<HTMLButtonElement>(null);
   const [failedSource, setFailedSource] = useState<string>();
+  // An audio draft keeps playing its local file once the upload lands, so a
+  // listener is not cut off when the converted copy replaces it. It moves to
+  // the uploaded copy only if the local file cannot play.
+  const localAudio = useRef<DraftAttachment>(undefined);
+  if (
+    !item.uploaded &&
+    !item.voice &&
+    draftAttachmentMedia(item).type.startsWith("audio/")
+  )
+    localAudio.current = item;
+  const keepLocal = localAudio.current?.file === item.file && !failedSource;
+  const { source, image, video, type } = useDraftAttachmentSource(
+    keepLocal && localAudio.current ? localAudio.current : item,
+    media,
+  );
   const element = useMediaElementSource(video ? source : undefined);
   const videoSource = element.src;
   const failed = !!source && (failedSource === source || element.unavailable);
@@ -265,6 +309,17 @@ function AttachmentItem({
       ? `${Math.max(1, Math.round(bytes / 1024))} KB`
       : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   const uploadFailed = item.status === "error";
+  const encoderInstall =
+    uploadFailed && item.missingEncoder ? (
+      <FfmpegInstall
+        file={item.file}
+        disabled={disabled || !retry}
+        focusAttachment={(button) => {
+          (previewButton.current ?? button.closest("li"))?.focus();
+        }}
+        retry={() => retry?.(item.id)}
+      />
+    ) : undefined;
   const status = {
     queued: "Queued",
     preparing: "Preparing…",
@@ -277,9 +332,27 @@ function AttachmentItem({
     item.status === "queued" ||
     item.status === "preparing" ||
     item.status === "uploading";
+  // Audio files play in place, as they will once sent.
+  const player =
+    !uploadFailed && !failed && !!source && type.startsWith("audio/");
+  // A retried audio draft becomes its player, which replaces the file tile
+  // that held focus; hand focus on to the player's play control.
+  const refocus = useRef(false);
+  useLayoutEffect(() => {
+    if (!player || !refocus.current) return;
+    refocus.current = false;
+    previewButton.current?.focus();
+  }, [player]);
   if (item.voice && source && renderers)
     return (
-      <motion.li {...appearance} className={styles.voiceItem} data-voice-draft>
+      <motion.li
+        {...appearance}
+        tabIndex={-1}
+        aria-label={item.file.name}
+        className={styles.voiceItem}
+        data-voice-draft
+        data-upload-error={uploadFailed || undefined}
+      >
         <AttachmentDownloadContext value={false}>
           <AttachmentView
             registry={renderers}
@@ -293,6 +366,8 @@ function AttachmentItem({
             }}
             source={source}
             placement="composer"
+            // A failed upload leaves the slot, so its recovery has room.
+            rail={!uploadFailed}
             onRemove={disabled ? undefined : () => remove(item.id)}
             fallback={
               <div>
@@ -308,23 +383,24 @@ function AttachmentItem({
             }
           />
         </AttachmentDownloadContext>
-        {item.error && (
-          <>
-            <span role="alert">
-              {item.error}
-              {item.unsupported && UNSUPPORTED_GUIDANCE}
-            </span>
-            {!item.unsupported && (
-              <button
-                type="button"
-                disabled={disabled}
-                onClick={() => retry(item.id)}
-              >
-                Retry voice note upload
-              </button>
-            )}
-          </>
-        )}
+        {encoderInstall ??
+          (item.error && (
+            <>
+              <span role="alert">
+                {item.error}
+                {item.unsupported && UNSUPPORTED_GUIDANCE}
+              </span>
+              {!item.unsupported && (
+                <button
+                  type="button"
+                  disabled={disabled || !retry}
+                  onClick={() => retry?.(item.id)}
+                >
+                  Retry voice note upload
+                </button>
+              )}
+            </>
+          ))}
       </motion.li>
     );
   return (
@@ -333,9 +409,25 @@ function AttachmentItem({
       {...appearance}
       className={styles.item}
       data-media={!uploadFailed && (image || video) ? "" : undefined}
+      data-audio={player ? "" : undefined}
       data-upload-error={uploadFailed || undefined}
     >
-      {source && !failed && (image || video) ? (
+      {player ? (
+        <AudioAttachment
+          attachment={{
+            url: source,
+            kind: "audio",
+            name: item.file.name,
+            mime: type,
+          }}
+          source={source}
+          allowDownload={false}
+          draft
+          controlRef={previewButton}
+          // A draft that cannot play shows its file tile, name and status.
+          onUnavailable={() => setFailedSource(source)}
+        />
+      ) : source && !failed && (image || video) ? (
         <button
           ref={previewButton}
           data-media-preview=""
@@ -407,7 +499,7 @@ function AttachmentItem({
           />
         </span>
       )}
-      <div className={styles.details}>
+      <div className={styles.details} hidden={player}>
         <span className={styles.name} tabIndex={source && !failed ? -1 : 0}>
           {item.file.name}
         </span>
@@ -422,30 +514,33 @@ function AttachmentItem({
         </span>
         {failed && <span className="sr-only">Preview unavailable</span>}
       </div>
-      {uploadFailed && (
-        <p className={styles.error} role="alert">
-          <span className="sr-only">{item.file.name}: </span>
-          {item.error || "Upload failed. Retry or remove it to send."}
-          {item.unsupported && UNSUPPORTED_GUIDANCE}
-        </p>
-      )}
+      {encoderInstall ??
+        (uploadFailed && (
+          <p className={styles.error} role="alert">
+            <span className="sr-only">{item.file.name}: </span>
+            {item.error || "Upload failed. Retry or remove it to send."}
+            {item.unsupported && UNSUPPORTED_GUIDANCE}
+          </p>
+        ))}
       <div
         className={styles.actions}
         data-remove={!busy && !uploadFailed ? "" : undefined}
       >
-        {uploadFailed ? (
+        {uploadFailed && !encoderInstall ? (
           <>
             {/* The relay would refuse the same bytes again. */}
             {!item.unsupported && (
               <Button
                 size="sm"
-                disabled={disabled}
+                disabled={disabled || !retry}
                 aria-label={`Retry ${item.file.name}`}
                 onClick={(event) => {
                   // Retry replaces this control. Hand off only focus that it owns.
-                  if (document.activeElement === event.currentTarget)
+                  if (document.activeElement === event.currentTarget) {
+                    refocus.current = true;
                     previewButton.current?.focus();
-                  retry(item.id);
+                  }
+                  retry?.(item.id);
                 }}
               >
                 Retry

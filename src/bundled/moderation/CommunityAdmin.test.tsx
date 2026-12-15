@@ -204,7 +204,7 @@ it("mints a bounded invite and surfaces relay refusals", async () => {
     await screen.findByDisplayValue("https://primary.example/invite/abc"),
   ).toBeVisible();
   expect(calls.filter((c) => c.route === "invite")).toEqual([
-    { route: "invite", body: { ttl_secs: 3 * 24 * 60 * 60, max_uses: null } },
+    { route: "invite", body: { ttl_secs: 30 * 24 * 60 * 60, max_uses: null } },
   ]);
   // QR codes come from the native renderer; the browser host has none.
   expect(screen.queryByRole("img")).toBeNull();
@@ -231,7 +231,7 @@ it("mints a bounded invite and surfaces relay refusals", async () => {
     ),
   );
   expect(calls.filter((c) => c.route === "invite").at(-1)?.body).toEqual({
-    ttl_secs: 3 * 24 * 60 * 60,
+    ttl_secs: 30 * 24 * 60 * 60,
     max_uses: 1,
   });
   expect(
@@ -659,8 +659,8 @@ it("creates a fresh invite with unchanged limits after leaving the tab", async (
       .slice(-2)
       .map((call) => call.body),
   ).toEqual([
-    { ttl_secs: 3 * 24 * 60 * 60, max_uses: 1 },
-    { ttl_secs: 3 * 24 * 60 * 60, max_uses: 1 },
+    { ttl_secs: 30 * 24 * 60 * 60, max_uses: 1 },
+    { ttl_secs: 30 * 24 * 60 * 60, max_uses: 1 },
   ]);
 });
 
@@ -708,6 +708,223 @@ it("ignores a late mint from a previous Invite visit", async () => {
   ).toBeNull();
 });
 
+const permanentInvite = (code: string, expires_at: number | null = null) =>
+  Response.json({
+    invite_id: "0b9c8f7e-1d2a-4b3c-9e8f-7a6b5c4d3e2f",
+    code,
+    url: `https://primary.example/invite/${code}`,
+    expires_at,
+    max_uses: null,
+    uses_remaining: null,
+  });
+
+async function chooseNever(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(
+    screen.getByRole("button", { name: "Choose invite expiry" }),
+  );
+  await user.click(
+    await screen.findByRole("menuitemradio", { name: "Never expires" }),
+  );
+}
+
+it("mints a link that never expires only when the admin creates it", async () => {
+  const user = userEvent.setup();
+  let count = 0;
+  const calls = broker({
+    invite: () => permanentInvite(String(++count), count === 1 ? 1 : null),
+  });
+  const mints = () => calls.filter((c) => c.route === "invite");
+  const { relay: data } = relay(owner);
+  render(<CommunityAdmin relay={data} active={() => true} />);
+  await user.click(await screen.findByRole("tab", { name: "Invite" }));
+  await screen.findByDisplayValue("https://primary.example/invite/1");
+  await chooseNever(user);
+  const create = await screen.findByRole("button", { name: "Create link" });
+  expect(mints()).toHaveLength(1);
+  await user.click(create);
+  await screen.findByDisplayValue("https://primary.example/invite/2");
+  expect(mints().at(-1)?.body).toEqual({ never_expires: true, max_uses: null });
+  expect(screen.queryByRole("button", { name: "Create link" })).toBeNull();
+});
+
+it("asks again instead of minting when Never settings change or the tab returns", async () => {
+  const user = userEvent.setup();
+  let count = 0;
+  const calls = broker({ invite: () => permanentInvite(String(++count)) });
+  const mints = () => calls.filter((c) => c.route === "invite");
+  const { relay: data } = relay(owner);
+  const view = render(
+    <CommunityAdmin relay={data} active={() => true} selectedMethod="invite" />,
+  );
+  await screen.findByDisplayValue("https://primary.example/invite/1");
+  await chooseNever(user);
+  await user.click(await screen.findByRole("button", { name: "Create link" }));
+  await screen.findByDisplayValue("https://primary.example/invite/2");
+  await user.click(
+    screen.getByRole("button", { name: "Choose maximum invite uses" }),
+  );
+  await user.click(
+    await screen.findByRole("menuitemradio", { name: /^1 use$/ }),
+  );
+  expect(
+    await screen.findByRole("button", { name: "Create link" }),
+  ).toBeVisible();
+  view.rerender(
+    <CommunityAdmin
+      relay={data}
+      active={() => true}
+      selectedMethod="members"
+    />,
+  );
+  view.rerender(
+    <CommunityAdmin relay={data} active={() => true} selectedMethod="invite" />,
+  );
+  expect(
+    await screen.findByRole("button", { name: "Create link" }),
+  ).toBeVisible();
+  expect(mints()).toHaveLength(2);
+  expect(screen.queryByDisplayValue(/invite\/2$/)).toBeNull();
+});
+
+it("drops a permanent link that resolves after its settings changed", async () => {
+  const user = userEvent.setup();
+  let finish!: (response: Response) => void;
+  const held = new Promise<Response>((resolve) => {
+    finish = resolve;
+  });
+  let count = 0;
+  const calls = broker({
+    invite: () => (++count === 2 ? held : permanentInvite(String(count))),
+  });
+  const mints = () => calls.filter((c) => c.route === "invite");
+  const { relay: data } = relay(owner);
+  render(
+    <CommunityAdmin relay={data} active={() => true} selectedMethod="invite" />,
+  );
+  await screen.findByDisplayValue("https://primary.example/invite/1");
+  await chooseNever(user);
+  await user.click(await screen.findByRole("button", { name: "Create link" }));
+  await waitFor(() => expect(mints()).toHaveLength(2));
+  await user.click(
+    screen.getByRole("button", { name: "Choose maximum invite uses" }),
+  );
+  await user.click(
+    await screen.findByRole("menuitemradio", { name: /^1 use$/ }),
+  );
+  await act(async () => {
+    finish(permanentInvite("old"));
+    await held;
+  });
+  expect(screen.getByRole("button", { name: "Create link" })).toBeVisible();
+  expect(screen.queryByDisplayValue(/invite\/old$/)).toBeNull();
+  expect(mints()).toHaveLength(2);
+});
+
+it("confirms a permanent link when the relay requires membership", async () => {
+  const user = userEvent.setup();
+  let count = 0;
+  const calls = broker({
+    invite: (body) =>
+      (body as { never_expires?: boolean }).never_expires &&
+      !(body as { confirm_never_expires?: boolean }).confirm_never_expires
+        ? Response.json(
+            {
+              error:
+                "invites that never expire are not allowed on relays that require membership",
+            },
+            { status: 403 },
+          )
+        : permanentInvite(String(++count), count === 1 ? 1 : null),
+  });
+  const mints = () => calls.filter((c) => c.route === "invite");
+  const { relay: data } = relay(owner);
+  render(
+    <CommunityAdmin relay={data} active={() => true} selectedMethod="invite" />,
+  );
+  await screen.findByDisplayValue("https://primary.example/invite/1");
+  await chooseNever(user);
+  await user.click(await screen.findByRole("button", { name: "Create link" }));
+  // Cancelling sends nothing more and leaves the link uncreated.
+  await user.click(await screen.findByRole("button", { name: "Cancel" }));
+  expect(mints()).toHaveLength(2);
+  await user.click(await screen.findByRole("button", { name: "Create link" }));
+  expect(
+    await screen.findByText(
+      "This community requires membership. Anyone with this link can join until you revoke it.",
+    ),
+  ).toBeVisible();
+  await user.click(
+    screen.getByRole("button", { name: "Create permanent link" }),
+  );
+  await screen.findByDisplayValue("https://primary.example/invite/2");
+  expect(mints().at(-1)?.body).toEqual({
+    never_expires: true,
+    confirm_never_expires: true,
+    max_uses: null,
+  });
+  expect(mints()).toHaveLength(4);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("closes the permanent-link confirmation when the tab changes", async () => {
+  const user = userEvent.setup();
+  broker({
+    invite: (body) =>
+      (body as { never_expires?: boolean }).never_expires
+        ? Response.json(
+            {
+              error:
+                "invites that never expire are not allowed on relays that require membership",
+            },
+            { status: 403 },
+          )
+        : permanentInvite("1", 1),
+  });
+  const { relay: data } = relay(owner);
+  const view = render(
+    <CommunityAdmin relay={data} active={() => true} selectedMethod="invite" />,
+  );
+  await screen.findByDisplayValue("https://primary.example/invite/1");
+  await chooseNever(user);
+  await user.click(await screen.findByRole("button", { name: "Create link" }));
+  await screen.findByRole("button", { name: "Create permanent link" });
+  view.rerender(
+    <CommunityAdmin
+      relay={data}
+      active={() => true}
+      selectedMethod="members"
+    />,
+  );
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("button", { name: "Create permanent link" }),
+    ).toBeNull(),
+  );
+});
+
+it("withholds a finite link a relay returns for a Never request", async () => {
+  const user = userEvent.setup();
+  let count = 0;
+  broker({
+    invite: () => permanentInvite(String(++count), 1700003600),
+  });
+  const { relay: data } = relay(owner);
+  render(
+    <CommunityAdmin relay={data} active={() => true} selectedMethod="invite" />,
+  );
+  await screen.findByDisplayValue("https://primary.example/invite/1");
+  await chooseNever(user);
+  await user.click(await screen.findByRole("button", { name: "Create link" }));
+  expect(await screen.findByRole("status")).toHaveTextContent(
+    "This relay can’t make permanent links yet. Choose an expiry instead.",
+  );
+  expect(
+    screen.getByRole("textbox", { name: "Community invite link" }),
+  ).toHaveValue("");
+  expect(screen.queryByDisplayValue(/invite\/2$/)).toBeNull();
+  expect(screen.getByRole("button", { name: "Copy link" })).toBeDisabled();
+});
+
 it("lists invite links and revokes one by row or by pasted link", async () => {
   const user = userEvent.setup();
   const permanent = "0b9c8f7e-1d2a-4b3c-9e8f-7a6b5c4d3e2f";
@@ -720,7 +937,7 @@ it("lists invite links and revokes one by row or by pasted link", async () => {
             id: permanent,
             created_by: owner,
             created_at: 1700000000,
-            expires_at: 4102444800,
+            expires_at: null,
             max_uses: null,
             use_count: 2,
             revoked_at: revoked ? 1700000100 : null,
@@ -751,7 +968,7 @@ it("lists invite links and revokes one by row or by pasted link", async () => {
   render(<CommunityAdmin relay={data} active={() => true} />);
   await user.click(await screen.findByRole("tab", { name: "Links" }));
   const list = await screen.findByRole("list", { name: "Invite links" });
-  expect(list).toHaveTextContent("Active · 2 uses · Expires");
+  expect(list).toHaveTextContent("Active · 2 uses · Never expires");
   expect(list).toHaveTextContent("Used up · 5 of 5 uses · Expired");
   expect(calls.find((c) => c.route === "invites")?.body).toEqual({});
 
@@ -765,7 +982,7 @@ it("lists invite links and revokes one by row or by pasted link", async () => {
     }),
   );
   await waitFor(() =>
-    expect(list).toHaveTextContent("Revoked · 2 uses · Expires"),
+    expect(list).toHaveTextContent("Revoked · 2 uses · Never expires"),
   );
   expect(calls.filter((c) => c.route === "invite-revoke")).toEqual([
     { route: "invite-revoke", body: { id: permanent } },

@@ -17,10 +17,23 @@ export type SidebarRow = Readonly<{
   sectionKey: string;
   channel: ChannelSummary;
   unread: UnreadSnapshot;
+  /** The conversation the sidebar shows as open. */
+  selected: boolean;
 }>;
 export type SidebarRowSortMode = Readonly<{
   id: string;
   label: string;
+  compare: (a: SidebarRow, b: SidebarRow) => number;
+}>;
+export type SidebarRowSortModifier = Readonly<{
+  id: string;
+  label: string;
+  /** Whether this modifier starts checked on cards with no saved choice yet. Defaults to false. */
+  defaultEnabled?: boolean;
+  /**
+   * Stable ordering pass stacked on top of the card's primary sort.
+   * Return 0 to keep the underlying order between two rows.
+   */
   compare: (a: SidebarRow, b: SidebarRow) => number;
 }>;
 export type SidebarRowContribution = Readonly<{
@@ -31,6 +44,9 @@ export type SidebarRowContribution = Readonly<{
     Default: ReactElement | null,
   ) => ReactElement | null;
   sortModes?: readonly SidebarRowSortMode[];
+  /** Toggleable modifiers shown in the Sort menu beside Unreads first, stacked
+   * on top of the card's primary sort order. */
+  sortModifiers?: readonly SidebarRowSortModifier[];
   /** Items for a row's menu, after Mute, in the sidebar and the channel
    * header. Asked each time the menu renders. */
   menuItems?: (row: SidebarRow) => readonly SidebarSectionAction[];
@@ -38,6 +54,8 @@ export type SidebarRowContribution = Readonly<{
 export type RegisteredSidebarRows = Contribution<SidebarRowContribution>;
 export type SidebarRows = Readonly<{
   version: 1;
+  /** Present and true on hosts that apply `sortModifiers` in the Sort menu. */
+  readonly sortModifiers?: true;
   snapshot: () => readonly RegisteredSidebarRows[];
   subscribe: (listener: () => void) => () => void;
   settled?: () => boolean;
@@ -55,6 +73,7 @@ const idPattern = /^[a-z0-9][a-z0-9._-]*$/;
 
 export class SidebarRowsService extends Service implements SidebarRows {
   readonly version = 1 as const;
+  readonly sortModifiers = true as const;
   private readonly contributions;
   private source: readonly RegisteredSidebarRows[] = [];
   private ordered: readonly RegisteredSidebarRows[] = [];
@@ -110,6 +129,21 @@ export class SidebarRowsService extends Service implements SidebarRows {
               typeof mode.label !== "string" ||
               !mode.label.trim() ||
               typeof mode.compare !== "function",
+          ))) ||
+      (value.sortModifiers !== undefined &&
+        (!Array.isArray(value.sortModifiers) ||
+          new Set(value.sortModifiers.map((modifier) => modifier?.id)).size !==
+            value.sortModifiers.length ||
+          value.sortModifiers.some(
+            (modifier) =>
+              !modifier ||
+              typeof modifier.id !== "string" ||
+              !idPattern.test(modifier.id) ||
+              typeof modifier.label !== "string" ||
+              !modifier.label.trim() ||
+              (modifier.defaultEnabled !== undefined &&
+                typeof modifier.defaultEnabled !== "boolean") ||
+              typeof modifier.compare !== "function",
           )))
     )
       throw new Error("Invalid sidebar row contribution");
@@ -121,6 +155,14 @@ export class SidebarRowsService extends Service implements SidebarRows {
       )
         throw new Error("Invalid sidebar row sort id");
     }
+    for (const modifier of value.sortModifiers ?? []) {
+      if (
+        !isSidebarSortMode(
+          `plugin:${this.ctx.pluginOwner?.id}/${value.id}/${modifier.id}`,
+        )
+      )
+        throw new Error("Invalid sidebar row sort modifier id");
+    }
     this.contributions.register(this.ctx, value);
   }
 }
@@ -129,6 +171,7 @@ export function sidebarRow(
   channel: ChannelSummary,
   sectionKey: string,
   unread: UnreadSnapshot,
+  selected: boolean,
 ): SidebarRow {
   return {
     id: channel.id,
@@ -142,6 +185,7 @@ export function sidebarRow(
     sectionKey,
     channel,
     unread,
+    selected,
   };
 }
 
@@ -194,6 +238,25 @@ export function sidebarRowSortModes(entries: readonly RegisteredSidebarRows[]) {
   );
 }
 
+export type RegisteredSidebarRowSortModifier = Readonly<{
+  id: string;
+  label: string;
+  defaultEnabled: boolean;
+  compare: (a: SidebarRow, b: SidebarRow) => number;
+}>;
+
+export function sidebarRowSortModifiers(
+  entries: readonly RegisteredSidebarRows[],
+): readonly RegisteredSidebarRowSortModifier[] {
+  return entries.flatMap((entry) =>
+    (entry.sortModifiers ?? []).map((modifier) => ({
+      ...modifier,
+      defaultEnabled: modifier.defaultEnabled ?? false,
+      id: `plugin:${entry.key}/${modifier.id}`,
+    })),
+  );
+}
+
 export function sortSidebarRows<T>(
   rows: readonly T[],
   mode: SidebarRowSortMode | undefined,
@@ -210,4 +273,25 @@ export function sortSidebarRows<T>(
   } catch {
     return rows;
   }
+}
+
+/**
+ * Applies enabled modifiers stably on top of the card's primary sort order.
+ * Modifiers are listed in display order (highest precedence first), so they are
+ * applied from last to first; a throwing or non-finite modifier is skipped
+ * without disturbing the remaining order.
+ */
+export function applySidebarRowSortModifiers<T>(
+  rows: readonly T[],
+  modifiers: readonly SidebarRowSortMode[],
+  data: (row: T) => SidebarRow,
+): readonly T[] {
+  if (!modifiers.length || rows.length < 2) return rows;
+  let current = rows;
+  for (let index = modifiers.length - 1; index >= 0; index -= 1) {
+    const modifier = modifiers[index];
+    if (!modifier) continue;
+    current = sortSidebarRows(current, modifier, data);
+  }
+  return current;
 }

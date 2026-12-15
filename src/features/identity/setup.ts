@@ -4,6 +4,7 @@ import type {
   CommunityList,
   FirstRunAccount,
   OwnedCommunity,
+  UnpairMode,
 } from "./builderlab-account";
 import { type Restored, restoreKnown } from "./restore-communities";
 import type { Identity } from "./service";
@@ -19,6 +20,8 @@ export type SetupStep = Readonly<{
   links?: boolean;
   /** Only backup steps may be continued when the deployment lacks support. */
   backup?: boolean;
+  /** Restarts Buzz, which drops what first run holds, as Replace's sign-out does. */
+  restarts?: boolean;
 }>;
 /** Steps a step decided on once it ran, as an account check does. */
 export type Next = Readonly<{ next: readonly SetupStep[] }>;
@@ -27,7 +30,8 @@ export type Next = Readonly<{ next: readonly SetupStep[] }>;
  * isn't backed up, the connect choice for a found
  * community that is not Builderlab-hosted, an import,
  * or the returning-user pages (Welcome back, a restore from backup, the
- * start-over page for a lost key).
+ * start-over page for a lost key, or the warning that a signed-in account has
+ * no key yet).
  */
 export type SetupPause =
   | "replace-key"
@@ -35,10 +39,16 @@ export type SetupPause =
   | "key-import"
   | "welcome-back"
   | "key-restore"
-  | "key-lost";
+  | "key-lost"
+  | "no-identity";
 export type SetupSnapshot = Readonly<
   | { status: "idle" }
-  | { status: "running"; label: string }
+  | {
+      status: "running";
+      label: string;
+      /** This step or one planned after it restarts Buzz, as Replace's sign-out does. */
+      restarts?: true;
+    }
   | { status: "paused"; at: SetupPause }
   | {
       status: "failed";
@@ -51,7 +61,13 @@ export type SetupSnapshot = Readonly<
       skipsLink: boolean;
       /** Builderlab refused the link for good, so Try again cannot help. */
       bound: boolean;
+      /** A provider's verify refusal for this key, on the failing link step only. */
+      repairPubkey?: string;
       unsupportedBackup?: boolean;
+      /** Builderlab's correlation ID for the refusal, for support to look up. */
+      reference?: string;
+      /** Try again runs a step that restarts Buzz, as Replace's sign-out does. */
+      restarts?: true;
     }
   | { status: "done" }
 >;
@@ -138,10 +154,16 @@ function legacyLinkPending(): boolean {
 export function keyForAccount(
   identity: Identity,
   account: FirstRunAccount,
-): SetupStep {
+  /**
+   * Where setup rests instead of making a new key, for a sign-in that may be
+   * a returning user's: the user then chooses. Old Buzz's key still links
+   * without asking.
+   */
+  beforeCreate?: () => Resting,
+): SetupStep & { run: () => Promise<Resting | undefined> } {
   return {
     label: "Preparing your identity…",
-    run: async () => {
+    run: async (): Promise<Resting | undefined> => {
       vacant(identity);
       if (await identity.legacyAvailable().catch(() => false)) {
         // A failure from here may leave old Buzz's key linked, so the note
@@ -160,8 +182,10 @@ export function keyForAccount(
         }
         noteLegacyLink(false);
       }
+      if (beforeCreate) return beforeCreate();
       await identity.create();
       saved(identity);
+      return undefined;
     },
   };
 }
@@ -210,6 +234,39 @@ export async function importKey(identity: Identity, nsec: string) {
   vacant(identity);
   await identity.importKey(nsec);
   saved(identity);
+}
+
+/** Explicit legacy recovery never creates a key or adopts a different account's key. */
+export async function importLegacyKey(identity: Identity, expected?: string) {
+  vacant(identity);
+  const before = identity.snapshot();
+  if (before.status !== "missing" || before.busy)
+    throw new Error(
+      "Wait for the current identity check to finish, then try again.",
+    );
+  await identity.importLegacy(expected);
+  const after = identity.snapshot();
+  if (after.status === "ready" && (!expected || after.viewer === expected))
+    return;
+  if (after.status === "missing") {
+    if (after.error === "No identity from the earlier Buzz app was found")
+      throw new Error("There’s no Buzz identity saved on this Mac.");
+    if (
+      after.error ===
+      "Secure storage access was denied; allow access explicitly and retry"
+    )
+      throw new Error(
+        "Buzz couldn’t check because access wasn’t allowed. Try again and choose Allow.",
+      );
+    if (!after.error && expected)
+      throw new Error(
+        "Buzz found a different identity on this Mac. Nothing was changed. Try another email or use the key linked to this account.",
+      );
+  }
+  saved(identity);
+  throw new Error(
+    "The recovered identity doesn’t match this account. Nothing was linked.",
+  );
 }
 
 /**
@@ -271,10 +328,14 @@ export function unlinkKey(
   identity: Identity,
   account: FirstRunAccount,
   old: string,
+  mode?: UnpairMode,
 ): SetupStep {
   return {
     label: "Unlinking your old key…",
-    run: () => account.unbind(old, viewer(identity)),
+    run: () =>
+      mode
+        ? account.unbind(old, viewer(identity), mode)
+        : account.unbind(old, viewer(identity)),
   };
 }
 
@@ -448,14 +509,19 @@ export function createSetup() {
     const steps = [...planned];
     for (let index = 0; index < steps.length; index++) {
       const step = steps[index] as SetupStep;
-      publish({ status: "running", label: step.label });
+      const left = steps.slice(index);
+      // One rule for both snapshots, so a failure doesn't change what the
+      // running page said: a step still left restarts Buzz.
+      const restarts = left.some((later) => later.restarts)
+        ? { restarts: true as const }
+        : {};
+      publish({ status: "running", label: step.label, ...restarts });
       try {
         const picked = await step.run();
         if (picked && "next" in picked)
           steps.splice(index + 1, 0, ...picked.next);
         else if (picked) rest = picked;
       } catch (error) {
-        const left = steps.slice(index);
         failed = { steps: left, rest };
         publish({
           status: "failed",
@@ -467,7 +533,20 @@ export function createSetup() {
             error.retryable === false
           ),
           skipsLink: left.some((step) => step.links === true),
+          ...restarts,
           bound: boundElsewhere(error),
+          ...(step.links &&
+          error instanceof Error &&
+          "repairPubkey" in error &&
+          typeof error.repairPubkey === "string" &&
+          /^[0-9a-f]{64}$/.test(error.repairPubkey)
+            ? { repairPubkey: error.repairPubkey }
+            : {}),
+          ...(error instanceof Error &&
+          "correlationId" in error &&
+          typeof error.correlationId === "string"
+            ? { reference: error.correlationId }
+            : {}),
           ...(step.backup &&
           !left.some((step) => step.links) &&
           error instanceof BackupError &&

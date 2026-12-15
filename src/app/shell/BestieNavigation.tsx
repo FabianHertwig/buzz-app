@@ -5,6 +5,7 @@ import {
   type ReactNode,
 } from "react";
 import { agentAvatars } from "../../features/agents/avatar-packs";
+import { identityPicture } from "../../shared/avatar-source";
 import { bestieChat } from "../../bundled/bestie/chat";
 import { UnreadBadge } from "../../bundled/channels/UnreadBadge";
 import channelStyles from "../../bundled/channels/Channels.module.css";
@@ -59,14 +60,10 @@ export function BestieNavigationProvider({
     (agent || choices.status !== "ready" || !choices.complete)
       ? saved
       : undefined;
-  const channels = useSyncExternalStore(
+  const channelId = useSyncExternalStore(
     session.channels.subscribeList,
-    session.channels.list,
+    () => bestieChat(session.channels.list().channels, viewer, promoted)?.id,
   );
-  const channel = bestieChat(channels.channels, viewer, promoted);
-  // The published profile wins, as in DM rows and message avatars, including a
-  // profile without a picture (initials). The agent definition's art covers
-  // only the wait for that profile, or an agent that never published one.
   const bestie = agent?.pubkey;
   const generation = useProfileGeneration(session.profiles);
   // Evictions also count cancelled background reads, so a cache shrink while
@@ -86,7 +83,7 @@ export function BestieNavigationProvider({
   const profile = useSyncExternalStore(session.profiles.subscribe, () =>
     bestie ? session.profiles.snapshot().get(bestie) : undefined,
   );
-  const picture = profile ? profile.picture : agent?.avatar;
+  const picture = identityPicture(profile, agent?.avatar);
   const pack = agentAvatars.find((item) => item.url === picture);
   const preview = useAvatarPreview(
     pack ? "" : (picture ?? ""),
@@ -118,7 +115,7 @@ export function BestieNavigationProvider({
   return (
     <BestieNavigationContext value={mark}>
       <BestieConversationContext
-        value={channel ? { session, channelId: channel.id } : undefined}
+        value={channelId ? { session, channelId } : undefined}
       >
         {children}
       </BestieConversationContext>

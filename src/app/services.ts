@@ -1,3 +1,4 @@
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { ArtifactStorageService } from "../features/artifact-storage/service";
 import { provideArtifactStoreSync } from "../features/relay/artifact-store-sync";
 import { createAdminAccess } from "../bundled/admin-access";
@@ -23,23 +24,30 @@ import {
   type UnreadGates,
 } from "../features/notifications/community-unread";
 import { provideNavigation } from "../features/navigation/service";
+import { openPluginsForRequest } from "./plugin-request-settings";
 import {
   bindDeepLinks,
   createRejectedLinks,
 } from "../features/navigation/deep-links";
 import { bindSearchUsage } from "../features/search/usage";
-import { communityDestination } from "../features/communities/destination";
+import {
+  communityDestination,
+  resolveCommunity,
+} from "../features/communities/destination";
 import { NotificationsService } from "../features/notifications/service";
+import { UnreadService } from "../features/relay/unread-service";
 import {
   bindMessageNotifications,
   notificationAuthorized,
 } from "../features/notifications/messages";
 import { AccountActionsService } from "../features/account-actions/service";
 import { ShortcutsService } from "../features/shortcuts/service";
+import { CommandsService } from "../features/commands/service";
+import { UiContextService } from "../features/commands/ui-context";
 import { DecisionsService } from "../features/decisions/service";
 import { SpeechService } from "../features/speech/service";
 import { AgentsService } from "../features/agents/service";
-import { deviceSettings } from "./device-settings";
+import { deviceSettings, provideDeviceSettings } from "./device-settings";
 import { createShortcutBindings } from "../features/shortcuts/preferences";
 import { ConversationService } from "../features/conversation/service";
 import { createAppearance } from "../shared/theme/service";
@@ -63,15 +71,18 @@ import {
   verifyNativeStored,
 } from "../features/relay/native";
 import { createUpdates } from "../features/updates/updates";
+import { createInstallSchedule } from "../features/updates/schedule";
+import type { HuddleStatus } from "../features/huddle/service";
 import { PanelsService } from "../features/panels/service";
 import { BackdropsService } from "../features/backdrops/service";
 import { NoticesService } from "../features/notices/service";
 import { SubjectLiftService } from "../features/messages/subject-lift";
-import { pluginUi } from "../features/plugin-ui/service";
+import { createPluginUi } from "../features/plugin-ui/service";
 import { Context } from "@deepseek-ai/cordis";
 import { BrowserService } from "../features/browser/service";
 import { PagesService } from "../features/pages/service";
 import { SeenService } from "../features/seen/service";
+import { ToursService } from "../features/tours/service";
 import { SoloNavigationService } from "../features/channel-navigation/solo-navigation";
 import { SidebarRowsService } from "../features/channel-navigation/sidebar-rows-service";
 import { SidebarSectionsService } from "../features/channel-navigation/sidebar-sections-service";
@@ -82,7 +93,11 @@ import { nativeBuilderlab } from "../bundled/builderlab/session";
 import { builderlabPhone } from "../features/identity/builderlab-account";
 import { conversationFeatures } from "./conversation-features";
 import { PluginDevelopmentService } from "../features/plugin-development/service";
-import { createPluginManager } from "../plugins/manager";
+import { createPluginManager, pluginEnabled } from "../plugins/manager";
+import {
+  DRAFTS_AND_SENT,
+  hasUnsentDraft,
+} from "../features/messages/draft-places";
 import {
   createPluginInstallCore,
   createPluginInstallRequests,
@@ -116,6 +131,8 @@ export function createServices() {
   const navigation = navigationHost.navigation;
   const browser = new BrowserService(ctx);
   const shortcuts = new ShortcutsService(ctx, undefined, shortcutBindings);
+  const commands = new CommandsService(ctx);
+  const uiContext = new UiContextService(ctx);
   const decisions = new DecisionsService(ctx);
   const speech = new SpeechService(ctx);
   const pages = new PagesService(ctx);
@@ -124,8 +141,7 @@ export function createServices() {
   const pluginInstallCore = createPluginInstallCore({
     plugins,
     requests: pluginInstallRequests,
-    openPlugins: () =>
-      navigation.open({ version: 1, kind: "settings", section: "plugins" }),
+    openPlugins: () => openPluginsForRequest(navigation),
   });
   createPluginInstallerService(ctx, { core: pluginInstallCore });
   const sidebarScope = new SidebarScopeService(ctx);
@@ -134,12 +150,14 @@ export function createServices() {
   const backdrops = new BackdropsService(ctx);
   const notices = new NoticesService(ctx);
   new SubjectLiftService(ctx);
-  ctx.provide("ui", pluginUi);
+  const settings = deviceSettings(appearance);
+  provideDeviceSettings(ctx, settings);
   const accountActions = new AccountActionsService(ctx);
   const conversation = new ConversationService(ctx);
   const settingsCards = new SettingsCardsService(ctx);
   const identityNames = new IdentityNamesService(ctx, localAgents.agents);
   const identity = nativeIdentityEnabled() ? createIdentity() : undefined;
+  const unread = new UnreadService(ctx);
   const communities = createCommunities(
     ctx,
     import.meta.env.VITE_BUZZ_LIVE === "1",
@@ -151,8 +169,16 @@ export function createServices() {
     localActivity.reader,
     identity ? verifyNativeStored : undefined,
     identity ? askAgain : undefined,
+    unread.quietAgents,
   );
-  const seen = new SeenService(ctx, communities);
+  const seen = new SeenService(
+    ctx,
+    communities,
+    isTauri()
+      ? (viewer, marks) => invoke<string[]>("seen_merge", { viewer, marks })
+      : undefined,
+  );
+  new ToursService(ctx, seen, identity);
   ctx.provide("communityReader", {
     snapshot: communities.snapshot,
     subscribe: communities.subscribe,
@@ -171,6 +197,11 @@ export function createServices() {
     builderlabPhone(firstRunFederatedIdentity, identity),
   );
   const relay = communities.relay;
+  // Views that read a community, such as `UserStatus`, use the host's session.
+  ctx.provide(
+    "ui",
+    createPluginUi(() => relay),
+  );
   const artifactStorage = new ArtifactStorageService(ctx);
   provideArtifactStoreSync(ctx, artifactStorage);
   // Expose v2 only with the complete label/projection/frame/Destination/guard slice.
@@ -191,7 +222,30 @@ export function createServices() {
     localActivity,
     decisions,
     undefined,
-    deviceSettings(appearance),
+    settings,
+  );
+  // A scheduled install waits for agents' turns within its window, and skips
+  // the day rather than drop a call: the owner's Huddle, or a phone call whose
+  // agent voice runs here. Unsent drafts hold it the same way while Drafts &
+  // sent, which lists them after the restart, is off.
+  const installSchedule = createInstallSchedule(updates, {
+    agentsWorking: agents.isWorking,
+    draftsAtRisk: () =>
+      !pluginEnabled(plugins.snapshot().configuration, DRAFTS_AND_SENT) &&
+      hasUnsentDraft(relay.snapshot().session),
+    inCall: () =>
+      agents.inVoiceCall() ||
+      ["connecting", "connected"].includes(
+        (
+          ctx.reflect.get("huddleStatus") as HuddleStatus | undefined
+        )?.phase() ?? "idle",
+      ),
+  });
+  ctx.effect(() =>
+    plugins.protectRemoval({
+      protects: (id) => agents.protectedBy(id),
+      release: (id) => agents.releaseProtection(id),
+    }),
   );
   ctx.effect(() =>
     localAgents.bind({
@@ -233,6 +287,7 @@ export function createServices() {
   };
   const invites = {
     subscribe: inviteIntent.subscribe,
+    firstRun: inviteIntent.firstRun,
     /** In-memory state of the join visit `target`, for its viewer only. */
     state(target: OpenTarget, viewer: string | undefined) {
       const state = target.join && inviteIntent.get(target.join.visit);
@@ -266,11 +321,11 @@ export function createServices() {
     // opens its community.
     open(invite: JoinRequest, viewer: string) {
       const { memberships } = communities.snapshot();
-      const id = communityDestination(invite.community).id;
+      const id = resolveCommunity(invite.community).id;
       if (invite.code || !memberships.some((m) => m.id === id)) {
         openJoin(viewer, {
           viewer,
-          community: communityDestination(invite.community).url,
+          community: resolveCommunity(invite.community).url,
           code: invite.code,
           connect: invite.submitted === true,
         });
@@ -384,6 +439,7 @@ export function createServices() {
   const deepLinks = {
     ...navigationHost,
     invite: invites.open,
+    firstRun: invites.firstRun,
     authorize: externalApps.open,
     rejected: rejectedLinks.reject,
     accepted: () => rejectedLinks.clear(),
@@ -439,6 +495,7 @@ export function createServices() {
         communities,
         notifications.indicator.setUnread,
         unreadGates,
+        notifications.indicator.setActivity,
       ),
     );
   const communityUnreads = createCommunityUnreads(communities, unreadGates);
@@ -452,6 +509,8 @@ export function createServices() {
     navigation,
     navigationHost,
     shortcuts,
+    commands,
+    uiContext,
     decisions,
     speech,
     agents,
@@ -482,9 +541,11 @@ export function createServices() {
     externalApps,
     appearance,
     updates,
+    installSchedule,
     dispose() {
       identity?.dispose();
       appearance.dispose();
+      installSchedule.dispose();
       updates.dispose();
       shortcutBindings.dispose();
       // Start root cancellation without waiting for plugin-owned cleanup. Cordis

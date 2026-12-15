@@ -70,13 +70,18 @@ export type InlineHost = Readonly<{
 export type InlineView = Readonly<{
   channelId: string;
   rootId?: string | undefined;
+  /** It was opened from a tab in the side pane, not from the conversation. */
+  fromSide?: boolean | undefined;
 }>;
 
 /** Whether `host` can hold `opening` read from `view`: the one answer for
  * `placeOpening`'s `canHold`. A thread needs the conversation it belongs to,
- * on screen with its composer. A panel needs a view of this page: the
- * conversation on screen, or a thread view; without a composer it reads as
- * a centered dialog. A link to a Solo chat goes to the chat itself. */
+ * on screen with its composer, and to be opened from outside the side pane:
+ * one opened from a tab there opens beside that tab, where the viewer is
+ * reading, not over a conversation they didn't touch. A panel needs a view
+ * of this page: the conversation on screen, or a thread view; without a
+ * composer it reads as a centered dialog. A link to a Solo chat goes to the
+ * chat itself. */
 export function canHoldInline(
   opening: Opening,
   host: InlineHost,
@@ -86,7 +91,10 @@ export function canHoldInline(
   if (!host.addressed || !host.channelId) return false;
   if (opening.kind === "thread")
     return (
-      host.composes && !host.threadsInPane && view.channelId === host.channelId
+      host.composes &&
+      !host.threadsInPane &&
+      !view.fromSide &&
+      view.channelId === host.channelId
     );
   if (opening.kind === "panel")
     return view.rootId !== undefined || view.channelId === host.channelId;
@@ -104,3 +112,45 @@ export const placeIn = (
     hasTab,
     canHold: canHoldInline(opening, host, view),
   });
+
+/** What is known, when a link is chosen, of the thread in another
+ * conversation that it names. */
+export type LinkedThread = Readonly<{
+  /** The link was chosen in a tab or panel of a pane, not in the
+   * conversation on screen or the thread read inline over it. */
+  fromPane: boolean;
+  /** The relay has confirmed the viewer in the link's conversation, and its
+   * threads read inline: it is not a Solo chat. */
+  readable: boolean;
+  /** A tab already shows the thread. */
+  hasTab: boolean;
+  /** The link's conversation, as far as it is loaded, shows the message is
+   * a top-level one with no replies: there is no thread to read. */
+  plain: boolean;
+  /** A page may claim the link, which it is offered in its conversation. */
+  claimed: boolean;
+}>;
+
+/** Where a link to a message of another conversation opens. `sheet` reads its
+ * thread inline over the conversation on screen, so the reader stays where
+ * they are; `tab` selects the tab that already shows it, as a thread is
+ * never inline and in a tab at once; `channel` goes to its conversation, as
+ * every such link does under any setting but inline. */
+export function placeLinkedThread(
+  host: InlineHost,
+  link: LinkedThread,
+): "sheet" | "tab" | "channel" {
+  if (
+    threadPlacementPreference() !== "inline" ||
+    !host.channelId ||
+    !canHoldInline({ kind: "thread" }, host, {
+      channelId: host.channelId,
+      fromSide: link.fromPane,
+    }) ||
+    !link.readable ||
+    link.plain ||
+    link.claimed
+  )
+    return "channel";
+  return link.hasTab ? "tab" : "sheet";
+}

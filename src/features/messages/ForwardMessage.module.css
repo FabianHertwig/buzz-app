@@ -6,14 +6,11 @@
   gap: var(--space-4);
 }
 
-.preview {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  padding: var(--space-3);
-  border: 1px solid var(--border-standard);
-  border-radius: var(--radius-lg);
-  background: var(--surface-inset);
+/* The note fills the dialog's width, aligned with the preview below. */
+.note > [data-composer-dock] {
+  width: auto;
+  margin: 0;
+  inset-inline-start: 0;
 }
 
 .privacy {

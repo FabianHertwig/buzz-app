@@ -3,7 +3,14 @@
 // own `usage` read. Nothing is stored; it is an estimate, not a bill.
 import type { Agent, Agents } from "../../features/agents/service";
 import { loadPrices } from "../usage/pricing";
-import { since, stats, sum, type Total } from "../usage/stats";
+import {
+  DEFAULT_DAYS,
+  lastDays,
+  since,
+  stats,
+  sum,
+  type Total,
+} from "../usage/stats";
 
 export const COST_DAYS = 7;
 
@@ -30,16 +37,15 @@ export async function weekCost(
 ): Promise<WeekCost> {
   const read = agents.types().find((type) => type.key === agent.type)?.usage;
   if (!read || agent.place !== "here") throw new Error("No usage");
-  // Usage's window, not just the week: a harness that shares one read
+  // Usage's default window, not just the week: a harness that shares one read
   // between concurrent callers keeps only what the first one asked for.
   const [sessions] = await Promise.all([
-    read(agent, { since: since(now), signal }),
+    read(agent, { since: since(lastDays(now, DEFAULT_DAYS)), signal }),
     loadPrices().catch(() => {}),
   ]);
   const week = stats(
     [{ agent, harness: agent.type, sessions }],
-    now,
-    COST_DAYS,
+    lastDays(now, COST_DAYS),
   );
   return {
     days: week.days.map((day) => ({

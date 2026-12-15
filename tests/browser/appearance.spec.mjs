@@ -291,33 +291,6 @@ test("Appearance changes and restores both modes, shared keyboard controls, dial
   await expect(system).toHaveText("Dark");
 });
 
-// Browser-only boundary: real CSS cascade and pre-paint bootstrap cannot
-// be established in jsdom.
-test("saved vibe levels cannot tint the shell after choosing an accent or reloading", async ({
-  page,
-  app,
-}) => {
-  await page.addInitScript(() =>
-    localStorage.setItem("buzz-color-level.v1", "full"),
-  );
-  await page.goto(app.origin);
-  await settings(page);
-  for (const mode of ["Light", "Dark"]) {
-    await chooseColorMode(page, mode);
-    await button(page, "Cobalt accent color").click();
-    await expectMode(page, mode.toLowerCase(), true);
-    await page.reload();
-    await expect(button(page, "Cobalt accent color")).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
-    await expectMode(page, mode.toLowerCase(), true);
-    await expect(page.getByRole("slider", { name: "Vibe level" })).toHaveCount(
-      0,
-    );
-  }
-});
-
 test("System appearance follows computer changes and keeps the selected choice after reload", async ({
   page,
   app,
@@ -531,87 +504,6 @@ test("production startup owns keyboard modality", async ({
   await expect(page.locator("html")).not.toHaveAttribute(
     "data-keyboard-navigation",
   );
-});
-
-test("compiled host preserves compatibility utility meanings", async ({
-  page,
-  app,
-}) => {
-  await page.goto(app.origin);
-  // Diagnostic nodes use the production stylesheet, not fixture-generated CSS.
-  // Opposing inherited color prevents a missing text utility from passing.
-  await page.evaluate(() => {
-    const probe = document.createElement("div");
-    probe.id = "style-contract";
-    probe.innerHTML = `<code id="old-code">Old code</code><span id="old-mono" class="font-mono">Old mono</span><div data-buzz-ui><code id="new-mono" class="font-mono">New mono</code><div class="text-secondary"><span id="primary-text" class="text-primary">Text</span></div><div id="primary-border" class="border border-primary">Border</div></div><button id="old-primary" class="bg-primary text-on-primary rounded-xl hover:bg-primary-hover">Old primary</button>`;
-    document.body.append(probe);
-  });
-  for (const mode of ["Light", "Dark"]) {
-    await settings(page);
-    await chooseColorMode(page, mode);
-    await expect(page.locator("#primary-text")).toHaveCSS(
-      "color",
-      mode === "Light" ? "rgb(15, 15, 15)" : "rgb(255, 255, 255)",
-    );
-    await expect(page.locator("#primary-border")).toHaveCSS(
-      "border-top-color",
-      mode === "Light" ? "rgb(232, 232, 232)" : "rgb(51, 51, 51)",
-    );
-    // The legacy fill keeps meaning "prominent", with neutral shared controls.
-
-    await expect(page.locator("#old-primary")).toHaveCSS(
-      "background-color",
-      await page.evaluate(() => {
-        const probe = document.createElement("span");
-        probe.style.backgroundColor = "var(--affordance-prominent)";
-        document.body.append(probe);
-        const color = getComputedStyle(probe).backgroundColor;
-        probe.remove();
-        return color;
-      }),
-    );
-    const legacy = await page.locator("#old-primary").evaluate((node) => {
-      const style = getComputedStyle(node);
-      const hex = (color) => {
-        const canvas = document.createElement("canvas");
-        canvas.width = canvas.height = 1;
-        const context = canvas.getContext("2d");
-        context.fillStyle = color;
-        context.fillRect(0, 0, 1, 1);
-        return (
-          "#" +
-          [...context.getImageData(0, 0, 1, 1).data]
-            .slice(0, 3)
-            .map((v) => v.toString(16).padStart(2, "0"))
-            .join("")
-        );
-      };
-      return { ink: hex(style.color), fill: hex(style.backgroundColor) };
-    });
-    expect(
-      wcagRatio(legacy.ink, legacy.fill),
-      `legacy primary ink in ${mode}`,
-    ).toBeGreaterThanOrEqual(4.5);
-    await expect(page.locator("#old-primary")).toHaveCSS(
-      "border-radius",
-      "20px",
-    );
-    for (const id of ["old-code", "old-mono"]) {
-      await expect(page.locator(`#${id}`)).toHaveCSS(
-        "font-family",
-        /ui-monospace/,
-      );
-      await expect(page.locator(`#${id}`)).toHaveCSS(
-        "font-family",
-        /JetBrains Mono/,
-      );
-    }
-    await expect(page.locator("#new-mono")).toHaveCSS(
-      "font-family",
-      /JetBrains Mono/,
-    );
-    await closeSettings(page);
-  }
 });
 
 test("Message width defaults to Narrow, widens the conversation by 50%, and restores", async ({

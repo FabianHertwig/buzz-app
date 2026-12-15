@@ -313,6 +313,7 @@ const stats = {
   lastFrameLength: 0,
   audioClosed: 0,
   audioOpened: 0,
+  audioDeviceRefreshes: 0,
   ringPlays: 0,
   // Every raw `playing` event, diagnostic only: ringPlays is what tests assert.
   ringPlayingEvents: 0,
@@ -377,7 +378,9 @@ const huddles = createHuddles(relay, bridge, async (...args) => {
         deviceListeners.delete(fn);
       };
     },
-    async refresh() {},
+    async refresh() {
+      stats.audioDeviceRefreshes++;
+    },
     async select(kind: "input" | "output", id: string) {
       deviceState = { ...deviceState, [kind]: id };
       for (const fn of deviceListeners) fn();

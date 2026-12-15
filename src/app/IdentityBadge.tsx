@@ -12,6 +12,7 @@ import { Avatar } from "../shared/design-system/ui/Avatar";
 import { Button } from "../shared/design-system/ui/Button";
 import { IconButton } from "../shared/design-system/ui/IconButton";
 import { Tooltip } from "../shared/design-system/ui/Tooltip";
+import { useCopyFeedback } from "../shared/CopyFeedback";
 import { Panel } from "../shared/design-system/ui/Panel";
 import {
   CaretLeftIcon,
@@ -35,6 +36,7 @@ export function IdentityBadge({
   photoContext,
   backup,
   backupAccount = "your Builderlab account",
+  backupAction = "Back up",
   onCopy,
   children,
 }: {
@@ -42,15 +44,33 @@ export function IdentityBadge({
   name: string;
   picture?: string | undefined;
   photoContext?: string | undefined;
-  backup?: "pending" | "confirmed" | "attention" | "running" | undefined;
+  /**
+   * `missing`: read, and not backed up; `unconfirmed`: this device has no
+   * receipt and no account could be asked, so a backup made elsewhere may
+   * exist. The card's back holds the way to fix either, which `backupAction`
+   * names.
+   */
+  backup?:
+    | "pending"
+    | "confirmed"
+    | "attention"
+    | "running"
+    | "missing"
+    | "unconfirmed"
+    | undefined;
+  /** The link to the card's back for a `missing` or `unconfirmed` backup. */
+  backupAction?: string | undefined;
   /** Where the backup is, e.g. "your Builderlab account". */
   backupAccount?: string | undefined;
-  onCopy(): void;
+  /** Copies the Buzz ID. The Copy button shows a copy that works; a refusal
+   * is its owner's to report. */
+  onCopy(): Promise<void>;
   children(
     active: boolean,
     action: RefObject<HTMLButtonElement | null>,
   ): ReactNode;
 }) {
+  const { copied, copy, status } = useCopyFeedback();
   const [back, setBack] = useState(false);
   const [loaded, setLoaded] = useState<string>();
   const faceId = useId();
@@ -58,6 +78,7 @@ export function IdentityBadge({
   const details = useRef<HTMLElement>(null);
   const [overflowing, setOverflowing] = useState(false);
   useLayoutEffect(() => {
+    if (!back) return;
     const element = details.current;
     if (!element) return;
     const measure = () =>
@@ -67,10 +88,25 @@ export function IdentityBadge({
       typeof ResizeObserver === "undefined"
         ? undefined
         : new ResizeObserver(measure);
-    // Content can grow without changing the bounded scrollport's own size.
-    for (const box of [element, ...element.children]) observer?.observe(box);
-    return () => observer?.disconnect();
-  });
+    const observeAll = () => {
+      observer?.disconnect();
+      // Content can grow without changing the bounded scrollport's own size.
+      for (const box of [element, ...element.children]) observer?.observe(box);
+    };
+    observeAll();
+    const mutations =
+      typeof MutationObserver === "undefined"
+        ? undefined
+        : new MutationObserver(() => {
+            observeAll();
+            measure();
+          });
+    mutations?.observe(element, { childList: true });
+    return () => {
+      mutations?.disconnect();
+      observer?.disconnect();
+    };
+  }, [back]);
   const tilt = useIdentityTilt();
   const { x: pointerX, y: pointerY, reducedMotion } = tilt;
   return (
@@ -195,6 +231,24 @@ export function IdentityBadge({
                             Check backup
                           </Button>
                         </span>
+                      ) : backup === "missing" || backup === "unconfirmed" ? (
+                        <span className={`${styles.backupPill} text-label-sm`}>
+                          {backup === "missing"
+                            ? "Not backed up"
+                            : "Backup not confirmed"}{" "}
+                          ·
+                          <Button
+                            size="inline"
+                            variant="link"
+                            aria-controls={faceId}
+                            onClick={() => {
+                              action.current?.focus({ preventScroll: true });
+                              setBack(true);
+                            }}
+                          >
+                            {backupAction}
+                          </Button>
+                        </span>
                       ) : backup === "running" ? (
                         <span
                           role="status"
@@ -245,10 +299,17 @@ export function IdentityBadge({
                         <IconButton
                           aria-label="Copy Buzz ID"
                           size="xs"
-                          icon={<CopyIcon aria-hidden="true" />}
-                          onClick={onCopy}
+                          icon={
+                            copied ? (
+                              <CheckIcon aria-hidden="true" />
+                            ) : (
+                              <CopyIcon aria-hidden="true" />
+                            )
+                          }
+                          onClick={() => void copy(onCopy)}
                         />
                       </Tooltip>
+                      {status}
                     </span>
                   </div>
                 </div>

@@ -32,6 +32,7 @@ import { useAgentChoices } from "../../features/agents/use-choices";
 import { AgentCommunityScope } from "../../features/agents/AgentCommunityScope";
 import type { CommunityReader } from "../../features/communities/service";
 import { communityPresentation } from "../../features/communities/community-icon";
+import { buzzOpenUrl } from "../../features/navigation/buzz-links";
 import { splitPartition } from "../../features/relay/partition";
 import { useIdentityNames } from "../../features/identity-names/react";
 import { usePresenceStatus } from "../../features/presence/react";
@@ -52,6 +53,7 @@ import {
 import {
   matchPerson,
   matchTier,
+  peopleSearch,
   normalizeName,
 } from "../../features/search/person-match";
 import { useSearchHighlight } from "../../features/search/use-search-highlight";
@@ -69,6 +71,7 @@ import {
 import { ownSolo, soloShareDisclosure } from "../../features/solo/labels";
 import { soloChatLink } from "../../features/solo/share";
 import {
+  canonicalPublicKey,
   formatPublicKey,
   publicKeyLabels,
   typedPublicKey,
@@ -88,9 +91,9 @@ import {
   MenuPopup,
   MenuRadioGroup,
   MenuRadioItem,
-  MenuSeparator,
 } from "../../shared/design-system/ui/Menu";
 import { ChoiceRow } from "../../shared/design-system/ui/ChoiceRow";
+import { Tabs } from "../../shared/design-system/ui/Tabs";
 import { SearchField } from "../../shared/design-system/ui/SearchField";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { Tooltip } from "../../shared/design-system/ui/Tooltip";
@@ -125,9 +128,9 @@ import { messagePersonLink } from "../../features/direct-messages/message-person
 
 const INVITATION_GROUP_SIZE = 4;
 const MEMBER_PAGE_SIZE = 50;
-const accessFilterNames = (["owner", "admin", "member", "guest"] as const).map(
-  memberAccessLabel,
-);
+const accessFilterNames = (
+  ["owner", "admin", "member", "guest", "writer"] as const
+).map(memberAccessLabel);
 const accessFilterLabel = (role: MemberRole | undefined) =>
   role === undefined || role === "unknown"
     ? undefined
@@ -145,6 +148,12 @@ const additionRoles = [
     label: "View only",
     action: "Add with view-only access",
     description: "Read messages and threads.",
+  },
+  {
+    role: "writer",
+    label: "Post only",
+    action: "Add with post-only access",
+    description: "Send messages, reply, and react. Can't read the channel.",
   },
   {
     role: "admin",
@@ -221,6 +230,7 @@ const MemberIdentityRow = memo(function MemberIdentityRow({
   busy,
   addDisabled,
   canAddWithRole,
+  canGrantWriter,
   highlightId,
   highlighted,
   onHighlightMove,
@@ -261,6 +271,8 @@ const MemberIdentityRow = memo(function MemberIdentityRow({
   busy: boolean;
   addDisabled: boolean;
   canAddWithRole: boolean;
+  /** Offer writer only where the viewer may grant it in a real channel; rows offer it only to agents. */
+  canGrantWriter: boolean;
   /** Set on rows the search highlight can choose. */
   highlightId?: string | undefined;
   highlighted?: boolean | undefined;
@@ -365,6 +377,7 @@ const MemberIdentityRow = memo(function MemberIdentityRow({
       session={session}
       channelId={channelId}
       place={place}
+      canGrantWriter={canGrantWriter && isAgent}
       pubkey={pubkey}
       name={name}
       agent={isAgent}
@@ -403,23 +416,29 @@ const MemberIdentityRow = memo(function MemberIdentityRow({
                 menu={
                   <MenuGroup>
                     <MenuGroupLabel>Add as</MenuGroupLabel>
-                    {additionRoles.map((option) => (
-                      <MenuItem
-                        key={option.role}
-                        onClick={() =>
-                          onChange({
-                            pubkey,
-                            expectedRole: "absent",
-                            role: option.role,
-                          })
-                        }
-                      >
-                        <ChoiceRow
-                          label={option.label}
-                          description={option.description}
-                        />
-                      </MenuItem>
-                    ))}
+                    {additionRoles
+                      .filter(
+                        (option) =>
+                          option.role !== "writer" ||
+                          (canGrantWriter && isAgent),
+                      )
+                      .map((option) => (
+                        <MenuItem
+                          key={option.role}
+                          onClick={() =>
+                            onChange({
+                              pubkey,
+                              expectedRole: "absent",
+                              role: option.role,
+                            })
+                          }
+                        >
+                          <ChoiceRow
+                            label={option.label}
+                            description={option.description}
+                          />
+                        </MenuItem>
+                      ))}
                   </MenuGroup>
                 }
               />
@@ -668,6 +687,7 @@ export function ChannelMembersDialog({
       : undefined;
   const selection = shownIntent?.change;
   const scrollport = useRef<HTMLElement>(null);
+  const memberTabs = useRef<HTMLDivElement>(null);
   // Set when the step is left by confirming. That member's Actions are then
   // watched until its row leaves and until the change settles.
   const confirmed = useRef(false);
@@ -788,8 +808,8 @@ export function ChannelMembersDialog({
   });
   // A late archive list moves archived members to the Archived group, which
   // remounts a focused row. Its control leaves without a blur, so focus falls
-  // to the dialog or the body. Hand off to its group's heading, as a page
-  // change does, or Search, unless focus has moved on to another control.
+  // to the dialog or the body. Hand off to the selected tab, group heading or Search,
+  // unless focus has moved on to another control.
   const listFocus = useRef<{ control: HTMLElement; group: string }>(undefined);
   useLayoutEffect(() => {
     const previous = listFocus.current;
@@ -798,6 +818,13 @@ export function ChannelMembersDialog({
     listFocus.current = undefined;
     const active = document.activeElement;
     if (!list || (active && !active.contains(list))) return;
+    const tab = memberTabs.current?.querySelector<HTMLElement>(
+      '[role="tab"][aria-selected="true"]',
+    );
+    if (tab) {
+      tab.focus();
+      return;
+    }
     (
       document.getElementById(`${presenceId}-${previous.group}-page`) ??
       input.current
@@ -805,7 +832,7 @@ export function ChannelMembersDialog({
   });
   const lifetime = useRef<AbortController>(undefined);
   const [query, setQuery] = useState("");
-  const [selectedIdentity, setSelectedIdentity] = useState("All");
+  const [selectedGroup, setSelectedGroup] = useState<string>();
   const [selectedAccess, setSelectedAccess] = useState("All");
   const [directAdditions, setDirectAdditions] = useState<
     Record<string, { pending: boolean; error?: string }>
@@ -944,14 +971,15 @@ export function ChannelMembersDialog({
   // Fold the query once per render, not once per member name.
   const folded = [...normalizeName(query)];
   const nameMatches = (name: string | undefined) =>
-    !!name && matchTier(name, folded) !== undefined;
-  // Npubs of this roster: every keystroke rescans each member, and a bounded
-  // shared cache would miss on every lookup once the roster outgrows it.
+    !!name && matchTier(name, folded, peopleSearch) !== undefined;
+  // Npubs of this roster: seed the roster-local map from the shared
+  // canonicalPublicKey cache on first lookup so large rosters stay cached
+  // locally even after exceeding the shared cache's bound.
   const npubs = useMemo(() => new Map<string, string>(), []);
   const npubOf = (key: string) => {
     let npub = npubs.get(key);
     if (npub === undefined) {
-      npub = npubEncode(key);
+      npub = canonicalPublicKey(key) ?? npubEncode(key);
       npubs.set(key, npub);
     }
     return npub;
@@ -1037,10 +1065,11 @@ export function ChannelMembersDialog({
     [channel?.members],
   );
   const largeRoster = (channel?.members?.length ?? 0) > MEMBER_PAGE_SIZE;
+  // A General access change also changes who may grant writer.
   const administration = useMemberAdministration(
     session,
     channelId,
-    memberKey,
+    `${memberKey}|${channel?.visibility ?? ""}`,
     !!channel && !channel.cached,
   );
   const canAdd =
@@ -1144,19 +1173,31 @@ export function ChannelMembersDialog({
     );
   // A whole key or npub, with or without `nostr:`, finds its owner.
   const typedKey = typedPublicKey(text);
+  const lowerText = text.toLowerCase();
+  const npubPossible = /^[0-9a-z]+$/.test(lowerText);
+  const hasSpace = lowerText.includes(" ");
   // Filters every roster identity using its currently available label.
-  const matches = (key: string, name: string) =>
-    !text ||
-    key === typedKey ||
-    [
-      searchProfiles.get(key)?.name,
-      searchProfiles.get(key)?.username,
-      verifiedOf(key)?.displayName,
-      verifiedOf(key)?.username,
-      verifiedOf(key)?.fullName,
-      ...(searchProfiles.get(key)?.profileNames ?? []),
-    ].some(nameMatches) ||
-    `${name} ${key} ${npubOf(key)}`.toLowerCase().includes(text.toLowerCase());
+  const matches = (key: string, lowerName: string) => {
+    if (!text || key === typedKey) return true;
+    const sp = searchProfiles.get(key);
+    if (sp) {
+      if (nameMatches(sp.name) || nameMatches(sp.username)) return true;
+      if (sp.profileNames?.some(nameMatches)) return true;
+    }
+    const verified = verifiedOf(key);
+    if (
+      verified &&
+      (nameMatches(verified.displayName) ||
+        nameMatches(verified.username) ||
+        nameMatches(verified.fullName))
+    )
+      return true;
+    if (lowerName.includes(lowerText) || key.includes(lowerText)) return true;
+    if (npubPossible) return npubOf(key).includes(lowerText);
+    if (hasSpace)
+      return `${lowerName} ${key} ${npubOf(key)}`.includes(lowerText);
+    return false;
+  };
   // People to add use the shared name rule, like the relay's people page.
   const addable = (key: string, ...names: (string | undefined)[]) =>
     key === typedKey || names.some(nameMatches);
@@ -1178,21 +1219,40 @@ export function ChannelMembersDialog({
       resolveName,
     ],
   );
+  const memberLabelsLower = useMemo(() => {
+    const lowered = new Map<string, string>();
+    for (const [key, value] of memberLabels)
+      lowered.set(key, value.toLowerCase());
+    return lowered;
+  }, [memberLabels]);
   const memberLabel = (key: string) => memberLabels.get(key) ?? label(key);
-  // Sort again only when a member or label changes, not on every render (each
-  // filter keystroke), which would re-sort a large roster. The serialized
-  // pairs are the memo key, since they change whenever either does.
-  const labelList = useMemo(
-    () => JSON.stringify([...memberLabels]),
-    [memberLabels],
-  );
-  const currentMembers = useMemo(
-    () =>
-      (JSON.parse(labelList) as [string, string][])
-        .sort(([a, x], [b, y]) => x.localeCompare(y) || a.localeCompare(b))
-        .map(([key]) => key),
-    [labelList],
-  );
+  // Sort again only when a member or label actually changes, not on every
+  // render (each filter keystroke or page change).
+  const sortedMembersRef = useRef<
+    { labels: Map<string, string>; sorted: string[] } | undefined
+  >(undefined);
+  const currentMembers = useMemo(() => {
+    const prev = sortedMembersRef.current;
+    if (prev && prev.labels.size === memberLabels.size) {
+      let same = true;
+      for (const [k, v] of memberLabels) {
+        if (prev.labels.get(k) !== v) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return prev.sorted;
+    }
+    const collator = new Intl.Collator();
+    const sorted = [...memberLabels.entries()]
+      .sort(
+        ([a, x], [b, y]) =>
+          collator.compare(x, y) || (a < b ? -1 : a > b ? 1 : 0),
+      )
+      .map(([key]) => key);
+    sortedMembersRef.current = { labels: memberLabels, sorted };
+    return sorted;
+  }, [memberLabels]);
   const roles = administration.authority.roles;
   const accessOf = (key: string) => accessFilterLabel(roles[key]);
   // Count once per roster or role change, not on every filter keystroke,
@@ -1252,23 +1312,25 @@ export function ChannelMembersDialog({
     memberOrder.channelId !== channelId ||
     memberOrder.refresh !== refresh ||
     memberOrder.initialLoading !== initialLoading;
-  const previousMembers = new Set(
-    memberOrder.groups.flatMap((group) => group.keys),
-  );
   const orderedGroups =
     resetOrder || !largeRoster
       ? currentGroups
       : memberOrder.memberKey !== memberKey
-        ? memberOrder.groups.map((group) => {
-            const keys = [
-              ...group.keys.filter((key) => members.has(key)),
-              ...(
-                currentGroups.find((current) => current.name === group.name)
-                  ?.keys ?? []
-              ).filter((key) => !previousMembers.has(key)),
-            ];
-            return { ...group, keys, count: keys.length };
-          })
+        ? (() => {
+            const previousMembers = new Set(
+              memberOrder.groups.flatMap((group) => group.keys),
+            );
+            return memberOrder.groups.map((group) => {
+              const keys = [
+                ...group.keys.filter((key) => members.has(key)),
+                ...(
+                  currentGroups.find((current) => current.name === group.name)
+                    ?.keys ?? []
+                ).filter((key) => !previousMembers.has(key)),
+              ];
+              return { ...group, keys, count: keys.length };
+            });
+          })()
         : memberOrder.groups;
   if (resetOrder || memberOrder.memberKey !== memberKey)
     setMemberOrder({
@@ -1279,90 +1341,99 @@ export function ChannelMembersDialog({
       initialLoading,
       groups: orderedGroups,
     });
-  // Known-archived members leave People and Agents for an Archived group
-  // after them, each keeping the order above, so archives that arrive late or
-  // members who join later still list there.
   const isArchived = (key: string) =>
     archiveHides(session.archives, key, session.viewer);
   const baseGroups = largeRoster ? orderedGroups : currentGroups;
+  // Partition archived members once per roster/archive change rather than twice
+  // per filter keystroke.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: archives and viewer are the inputs of archiveHides.
+  const partitionedGroups = useMemo(() => {
+    const archived: string[] = [];
+    const active = baseGroups.map((group) => {
+      const keys: string[] = [];
+      for (const key of group.keys) {
+        if (archiveHides(session.archives, key, session.viewer))
+          archived.push(key);
+        else keys.push(key);
+      }
+      return { name: group.name, keys };
+    });
+    return [...active, { name: "Archived", keys: archived }];
+  }, [baseGroups, archives, session.viewer]);
   // Filters every member: redo it only when the roster, the query or an input
   // of the filters changes, not on each of the several renders effects cause
   // per keystroke. `matches` reads the query, `searchProfiles`, `profiles` and
-  // `searchVerified`; `memberLabel` reads `memberLabels` (every key here is a
-  // member); `isArchived` reads `archives`; `accessOf` reads `roles`.
+  // `searchVerified`; `memberLabelsLower` holds each member's lowercased label;
+  // `accessOf` reads `roles`.
   // biome-ignore lint/correctness/useExhaustiveDependencies: listed above.
   const groups = useMemo(
     () =>
-      [
-        ...baseGroups.map((group) => ({
-          name: group.name,
-          keys: group.keys.filter((key) => !isArchived(key)),
-        })),
-        {
-          name: "Archived",
-          keys: baseGroups.flatMap((group) => group.keys.filter(isArchived)),
-        },
-      ].map((group) => ({
+      partitionedGroups.map((group) => ({
         name: group.name,
         count: group.keys.length,
-        keys: group.keys.filter(
-          (key) =>
-            matches(key, memberLabel(key)) &&
-            (accessFilter === "All" || accessOf(key) === accessFilter),
-        ),
+        keys:
+          !text && accessFilter === "All"
+            ? group.keys
+            : group.keys.filter(
+                (key) =>
+                  matches(
+                    key,
+                    memberLabelsLower.get(key) ??
+                      memberLabel(key).toLowerCase(),
+                  ) &&
+                  (accessFilter === "All" || accessOf(key) === accessFilter),
+              ),
       })),
     [
-      baseGroups,
-      archives,
-      session.viewer,
+      partitionedGroups,
       query,
       searchProfiles,
       profiles,
       searchVerified,
-      memberLabels,
+      memberLabelsLower,
       accessFilter,
       roles,
     ],
   );
   const narrowed = text.length > 0 || accessFilter !== "All";
   const presentGroups = groups.filter((group) => group.count > 0);
-  const identityFilter =
-    query.length === 0 &&
-    presentGroups.length > 1 &&
-    presentGroups.some((group) => group.name === selectedIdentity)
-      ? selectedIdentity
-      : "All";
+  const memberGroup = presentGroups.some(
+    (group) => group.name === selectedGroup,
+  )
+    ? selectedGroup
+    : presentGroups[0]?.name;
   if (
     !initialLoading &&
     administration.status !== "loading" &&
-    selectedIdentity !== identityFilter
+    !agentChoices.pending &&
+    selectedGroup !== memberGroup
   )
-    setSelectedIdentity(identityFilter);
-  const identityChoices = presentGroups.length > 1;
+    setSelectedGroup(memberGroup);
+  const showTabs = !initialLoading && presentGroups.length > 1;
   const accessChoices = rolesSettled && accessGroups.length > 1;
-  const filterSummary =
-    [identityFilter, accessFilter]
-      .filter((name) => name !== "All")
-      .join(", ") || "All";
-  const filteredGroups = groups.filter(
-    (group) =>
-      (identityFilter === "All" || group.name === identityFilter) &&
-      group.keys.length > 0,
+  const filterSummary = accessFilter;
+  const filteredGroups = useMemo(
+    () =>
+      groups.filter(
+        (group) => group.name === memberGroup && group.keys.length > 0,
+      ),
+    [groups, memberGroup],
   );
-  const listedOrder = filteredGroups.flatMap((group) => group.keys).join("\n");
+  const panelGroups = showTabs ? presentGroups : filteredGroups;
+  const listedOrder = useMemo(
+    () => filteredGroups.flatMap((group) => group.keys),
+    [filteredGroups],
+  );
   useLayoutEffect(() => {
-    listedMembers.current = listedOrder ? listedOrder.split("\n") : [];
+    listedMembers.current = listedOrder;
   }, [listedOrder]);
   const [memberPages, setMemberPages] = useState({
     text,
-    identityFilter,
     accessFilter,
     pages: {} as Record<string, number>,
   });
   let pages =
-    memberPages.text === text &&
-    memberPages.identityFilter === identityFilter &&
-    memberPages.accessFilter === accessFilter
+    memberPages.text === text && memberPages.accessFilter === accessFilter
       ? memberPages.pages
       : {};
   for (const group of groups) {
@@ -1374,28 +1445,37 @@ export function ChannelMembersDialog({
       pages = { ...pages, [group.name]: lastPage };
   }
   if (pages !== memberPages.pages)
-    setMemberPages({ text, identityFilter, accessFilter, pages });
+    setMemberPages({ text, accessFilter, pages });
   const pendingMemberPage = useRef<string | null>(null);
   useLayoutEffect(() => {
     const group = pendingMemberPage.current;
-    pendingMemberPage.current = null;
     if (group === null) return;
-    const heading = document.getElementById(`${presenceId}-${group}-page`);
-    heading?.focus({ preventScroll: true });
-    heading?.parentElement?.scrollIntoView({ block: "start" });
+    pendingMemberPage.current = null;
+    const target = document.getElementById(`${presenceId}-${group}-page`);
+    target?.focus({ preventScroll: true });
+    if (!showTabs) {
+      target?.parentElement?.scrollIntoView({ block: "start" });
+      return;
+    }
+    const list = scrollport.current;
+    if (list && target)
+      list.scrollTop = Math.floor(
+        list.scrollTop +
+          target.getBoundingClientRect().top -
+          list.getBoundingClientRect().top,
+      );
   });
   const changeMemberPage = (group: string, page: number) => {
     pendingMemberPage.current = group;
     setMemberPages({
       text,
-      identityFilter,
       accessFilter,
       pages: { ...pages, [group]: page },
     });
   };
   const profileKey = !largeRoster
     ? memberKey
-    : filteredGroups
+    : groups
         .flatMap((group) => {
           const page = Math.min(
             pages[group.name] ?? 0,
@@ -1503,7 +1583,6 @@ export function ChannelMembersDialog({
   const offering =
     !initialLoading &&
     canAdd &&
-    identityFilter === "All" &&
     (!!text ||
       (members.size === 1 &&
         members.has(session.viewer ?? "") &&
@@ -1514,10 +1593,9 @@ export function ChannelMembersDialog({
     "Other agents",
     "Your other agents",
   ].map((name, index) => {
-    const people =
-      identityFilter === "All"
-        ? available.filter((person) => candidateGroup(person) === index)
-        : [];
+    const people = available.filter(
+      (person) => candidateGroup(person) === index,
+    );
     const ranked = rankPeople(
       people.map((person) => {
         const dm = relationships.dm(person.pubkey);
@@ -1685,7 +1763,7 @@ export function ChannelMembersDialog({
     const missing = team.members.filter(
       (key) => teamNames.has(key) && !members.has(key),
     );
-    return text && missing.length && matchPerson(team.name, query)
+    return text && missing.length && matchPerson(team.name, query, peopleSearch)
       ? [{ team, missing }]
       : [];
   });
@@ -1701,18 +1779,34 @@ export function ChannelMembersDialog({
     );
   };
   // Suffix search scans the whole roster; redo it only when the keys change.
-  const keyList = [...members, ...candidates.keys()].join(":");
+  const candidateKeyList = [...candidates.keys()].join(":");
   const keys = useMemo(
-    () => publicKeyLabels(keyList ? keyList.split(":") : []),
-    [keyList],
+    () =>
+      publicKeyLabels([
+        ...members,
+        ...(candidateKeyList ? candidateKeyList.split(":") : []),
+      ]),
+    [members, candidateKeyList],
   );
   // A naming plugin is optional: same-named rows still need a visible difference.
-  const shownNames = new Map<string, number>();
-  for (const name of [
-    ...currentMembers.map(memberLabel),
-    ...visibleCandidates.map((person) => label(person.pubkey, person.name)),
-  ])
-    shownNames.set(name, (shownNames.get(name) ?? 0) + 1);
+  const baseShownNames = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const key of currentMembers) {
+      const name = memberLabels.get(key);
+      if (name !== undefined) counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    return counts;
+  }, [currentMembers, memberLabels]);
+  const shownNames = visibleCandidates.length
+    ? (() => {
+        const counts = new Map(baseShownNames);
+        for (const person of visibleCandidates) {
+          const name = label(person.pubkey, person.name);
+          counts.set(name, (counts.get(name) ?? 0) + 1);
+        }
+        return counts;
+      })()
+    : baseShownNames;
   // A confirmation can replace its Add button or retire another pending row.
   // Native replacement may fall back to the body or the dialog's focus trap.
   // Restore focus only if it was not moved to another control.
@@ -1807,7 +1901,6 @@ export function ChannelMembersDialog({
           )
         ) {
           setQuery("");
-          setSelectedIdentity("All");
           setSelectedAccess("All");
           setNotice(`${name} added.`);
         }
@@ -1859,7 +1952,6 @@ export function ChannelMembersDialog({
               [key]: { pending: false },
             }));
             setQuery("");
-            setSelectedIdentity("All");
             setSelectedAccess("All");
           }
           // Without history, or into a DM these people already have: go there.
@@ -1957,8 +2049,15 @@ export function ChannelMembersDialog({
     (person) => person.pubkey === highlight.active,
   );
 
+  const fallbackLink = soloChatLink(channelId);
   const copyLink =
-    shareLink ?? (memberActions ? undefined : soloChatLink(channelId));
+    shareLink ??
+    (memberActions
+      ? undefined
+      : (buzzOpenUrl(
+          fallbackLink,
+          splitPartition(session.scope)?.communityOrigin,
+        ) ?? fallbackLink));
   const copy = async () => {
     if (!copyLink) return;
     try {
@@ -2128,6 +2227,13 @@ export function ChannelMembersDialog({
           administration.operation?.status !== "pending" &&
           administration.operation?.status !== "uncertain"
         }
+        canGrantWriter={
+          !memberActions &&
+          // A writer can't join a Huddle, and people added to its room are there to join it.
+          !channel?.huddle &&
+          administration.status === "ready" &&
+          administration.authority.canGrantWriter
+        }
         highlightId={adding ? highlight.rowId(key) : undefined}
         highlighted={adding && highlight.active === key}
         onHighlightMove={adding ? moveHighlight : undefined}
@@ -2221,7 +2327,6 @@ export function ChannelMembersDialog({
         onValueChange={(value) => {
           setQuery(value);
           if (value.length > 0) {
-            setSelectedIdentity("All");
             setSelectedAccess("All");
           }
         }}
@@ -2229,9 +2334,7 @@ export function ChannelMembersDialog({
           highlight.keyDown(event);
         }}
         trailing={
-          !initialLoading &&
-          query.length === 0 &&
-          (identityChoices || accessChoices) ? (
+          !initialLoading && query.length === 0 && accessChoices ? (
             <MenuRoot>
               <MenuTrigger
                 render={
@@ -2244,33 +2347,6 @@ export function ChannelMembersDialog({
                 }
               />
               <MenuPopup align="end">
-                {identityChoices && (
-                  <MenuGroup>
-                    <MenuGroupLabel>People and agents</MenuGroupLabel>
-                    <MenuRadioGroup
-                      value={identityFilter}
-                      onValueChange={(value) => {
-                        setSelectedIdentity(value);
-                        if (scrollport.current)
-                          scrollport.current.scrollTop = 0;
-                      }}
-                    >
-                      {[
-                        { name: "All", count: members.size },
-                        ...presentGroups,
-                      ].map((group) => (
-                        <MenuRadioItem
-                          key={group.name}
-                          value={group.name}
-                          closeOnClick
-                        >
-                          {`${group.name} · ${group.count}`}
-                        </MenuRadioItem>
-                      ))}
-                    </MenuRadioGroup>
-                  </MenuGroup>
-                )}
-                {identityChoices && accessChoices && <MenuSeparator />}
                 {accessChoices && (
                   <MenuGroup>
                     <MenuGroupLabel>Access</MenuGroupLabel>
@@ -2437,7 +2513,7 @@ export function ChannelMembersDialog({
             {selection.role === "owner"
               ? `${selectedName} becomes the owner of this ${place} and you'll become an admin. They can change your role, remove you or delete the ${place}. Only an owner can make you an owner again.`
               : (selectedAddition?.description ??
-                `Change access from ${memberAccessLabel(selection.expectedRole)} to ${memberAccessLabel(selection.role)}. ${selection.role === "admin" ? `Admins can manage this ${place} and its members.` : `This changes what they can do in this ${place}.`}`)}
+                `Change access from ${memberAccessLabel(selection.expectedRole)} to ${memberAccessLabel(selection.role)}. ${selection.role === "admin" ? `Admins can manage this ${place} and its members.` : selection.role === "writer" ? `They can post in this ${place} but can't read it.` : `This changes what they can do in this ${place}.`}`)}
           </p>
         )
       ) : (
@@ -2520,6 +2596,25 @@ export function ChannelMembersDialog({
               )}
             </div>
           )}
+          {showTabs && (
+            <div className={styles.memberTabs} ref={memberTabs}>
+              <Tabs
+                label="Member type"
+                variant="panel"
+                size="sm"
+                value={memberGroup ?? null}
+                items={presentGroups.map((group) => ({
+                  value: group.name,
+                  label: `${group.name} · ${narrowed ? group.keys.length : group.count}`,
+                  panelId: `${presenceId}-${group.name}-page`,
+                }))}
+                onValueChange={(group) => {
+                  if (scrollport.current) scrollport.current.scrollTop = 0;
+                  setSelectedGroup(group);
+                }}
+              />
+            </div>
+          )}
           <MemberMenus
             scrollport={scrollport}
             className={`${styles.memberList} buzz-thin-scrollbar`}
@@ -2570,86 +2665,126 @@ export function ChannelMembersDialog({
               )
             ) : (
               <>
-                {filteredGroups.map((group) => {
+                {panelGroups.map((group) => {
                   const pageCount = Math.ceil(
                     group.keys.length / MEMBER_PAGE_SIZE,
                   );
-                  const page = Math.min(pages[group.name] ?? 0, pageCount - 1);
+                  const page = Math.max(
+                    0,
+                    Math.min(pages[group.name] ?? 0, pageCount - 1),
+                  );
                   return (
-                    <section key={group.name} aria-label={group.name}>
-                      <h3
-                        id={`${presenceId}-${group.name}-page`}
-                        tabIndex={-1}
-                        className={`${styles.groupHeading} pb-2 text-caption text-subtle`}
-                      >
-                        {group.name} ·{" "}
-                        {narrowed ? group.keys.length : group.count}
-                      </h3>
-                      <ul
-                        aria-busy={refreshing}
-                        onFocus={(event) => {
-                          // Portaled menus bubble here too; keep only rows.
-                          if (
-                            event.currentTarget.contains(event.target) &&
-                            event.target instanceof HTMLElement
-                          )
-                            listFocus.current = {
-                              control: event.target,
-                              group: group.name,
-                            };
-                        }}
-                      >
-                        {group.keys
-                          .slice(
-                            page * MEMBER_PAGE_SIZE,
-                            (page + 1) * MEMBER_PAGE_SIZE,
-                          )
-                          .map((key) => row(key, memberLabel(key), false))}
-                      </ul>
-                      {pageCount > 1 && (
-                        <nav
-                          aria-label={`${group.name} member pages`}
-                          className="flex items-center justify-between gap-2 px-control-inset"
-                        >
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            disabled={page === 0}
-                            onClick={() =>
-                              changeMemberPage(group.name, page - 1)
-                            }
-                          >
-                            Previous
-                          </Button>
-                          <span
-                            className="text-caption text-subtle"
-                            aria-live="polite"
-                          >
-                            <span className="sr-only">Page </span>
-                            {page + 1} of {pageCount}
-                          </span>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            disabled={page + 1 === pageCount}
-                            onClick={() =>
-                              changeMemberPage(group.name, page + 1)
-                            }
-                          >
-                            Next
-                          </Button>
-                        </nav>
+                    <section
+                      key={group.name}
+                      hidden={showTabs && group.name !== memberGroup}
+                      role={showTabs ? "tabpanel" : undefined}
+                      id={
+                        showTabs
+                          ? `${presenceId}-${group.name}-page`
+                          : undefined
+                      }
+                      aria-labelledby={
+                        showTabs
+                          ? `${presenceId}-${group.name}-page-tab`
+                          : undefined
+                      }
+                      aria-label={showTabs ? undefined : group.name}
+                      tabIndex={showTabs ? -1 : undefined}
+                    >
+                      {(!showTabs || group.name === memberGroup) && (
+                        <>
+                          {!showTabs && (
+                            <h3
+                              id={`${presenceId}-${group.name}-page`}
+                              tabIndex={-1}
+                              className={`${styles.groupHeading} pb-2 text-caption text-subtle`}
+                            >
+                              {group.name} ·{" "}
+                              {narrowed ? group.keys.length : group.count}
+                            </h3>
+                          )}
+                          {group.keys.length === 0 && (
+                            <p
+                              className={`${query ? styles.listNote : "px-control-inset"} text-body-sm text-subtle`}
+                            >
+                              {query
+                                ? "No members match your search."
+                                : "No members match this filter."}
+                            </p>
+                          )}
+                          {group.keys.length > 0 && (
+                            <ul
+                              aria-busy={refreshing}
+                              onFocus={(event) => {
+                                // Portaled menus bubble here too; keep only rows.
+                                if (
+                                  event.currentTarget.contains(event.target) &&
+                                  event.target instanceof HTMLElement
+                                )
+                                  listFocus.current = {
+                                    control: event.target,
+                                    group: group.name,
+                                  };
+                              }}
+                            >
+                              {group.keys
+                                .slice(
+                                  page * MEMBER_PAGE_SIZE,
+                                  (page + 1) * MEMBER_PAGE_SIZE,
+                                )
+                                .map((key) =>
+                                  row(key, memberLabel(key), false),
+                                )}
+                            </ul>
+                          )}
+                          {pageCount > 1 && (
+                            <nav
+                              aria-label={`${group.name} member pages`}
+                              className="flex items-center justify-between gap-2 px-control-inset"
+                            >
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={page === 0}
+                                onClick={() =>
+                                  changeMemberPage(group.name, page - 1)
+                                }
+                              >
+                                Previous
+                              </Button>
+                              <span
+                                className="text-caption text-subtle"
+                                aria-live="polite"
+                              >
+                                <span className="sr-only">Page </span>
+                                {page + 1} of {pageCount}
+                              </span>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={page + 1 === pageCount}
+                                onClick={() =>
+                                  changeMemberPage(group.name, page + 1)
+                                }
+                              >
+                                Next
+                              </Button>
+                            </nav>
+                          )}
+                        </>
                       )}
                     </section>
                   );
                 })}
-                {!filteredGroups.length &&
+                {!panelGroups.length &&
                   !rosterBusy &&
                   !offering &&
                   !search.loading &&
                   !search.error &&
                   !search.more && (
-                    <p className="px-control-inset text-body-sm text-subtle">
+                    <p
+                      className={`${query ? styles.listNote : "px-control-inset"} text-body-sm text-subtle`}
+                    >
                       {query
                         ? "No members match your search."
                         : accessFilter !== "All"

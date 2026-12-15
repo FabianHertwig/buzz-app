@@ -1,6 +1,7 @@
 import {
   Children,
   cloneElement,
+  createContext,
   isValidElement,
   useState,
   useSyncExternalStore,
@@ -9,10 +10,11 @@ import {
 } from "react";
 import type { ExtraProps } from "react-markdown";
 import { labelText } from "../messages/label-text";
-import { CopyIcon } from "../../shared/design-system/icons/index";
+import { CheckIcon, CopyIcon } from "../../shared/design-system/icons/index";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import { writeClipboardText } from "../../shared/clipboard";
+import { useCopyFeedback } from "../../shared/CopyFeedback";
 import { resolveMatch } from "../../plugins/contributions";
 import type {
   CodeBlockRenderer,
@@ -35,6 +37,88 @@ const defaultClasses: CodeClasses = {
   actions: styles.codeActions,
 };
 
+/** True inside containers (`ThreadPanel`, `MarkdownDocument`) whose
+ * `useLayoutEffect` synchronously flushes queued table overflow checks on the
+ * same commit. Virtualized lists (`ChannelTimeline`) mount rows inside child
+ * renders without re-rendering the parent, so they keep synchronous table
+ * measurement to guarantee WebKit first-layout scrollbar containment. */
+export const OverflowBatchContext = createContext(false);
+
+const pendingTables = new Set<HTMLTableElement>();
+const pendingCodes = new Set<HTMLElement>();
+let overflowFlushScheduled = false;
+
+/** Flush any queued table/code overflow measurements in a single read-then-write
+ * pass. Message containers call this in `useLayoutEffect` so initial table
+ * overflow attributes land synchronously before `MutationObserver`/Virtua
+ * first-layout checks while still paying one layout pass across all mounted
+ * tables and code blocks. */
+export function flushOverflowChecks() {
+  overflowFlushScheduled = false;
+  if (!pendingTables.size && !pendingCodes.size) return;
+  // Phase 1: read all layout geometry before mutating any element so a batch
+  // of mounted tables/code blocks pays one layout pass instead of O(N) thrashes.
+  const tableUpdates: [HTMLTableElement, string][] = [];
+  for (const table of pendingTables) {
+    if (!table.isConnected) continue;
+    tableUpdates.push([table, String(table.scrollWidth > table.clientWidth)]);
+  }
+  pendingTables.clear();
+
+  const codeUpdates: [HTMLElement, number][] = [];
+  for (const code of pendingCodes) {
+    if (!code.isConnected) continue;
+    codeUpdates.push([code, code.scrollHeight > code.clientHeight ? 0 : -1]);
+  }
+  pendingCodes.clear();
+
+  // Phase 2: apply only changed attributes/properties.
+  for (const [table, overflow] of tableUpdates)
+    if (table.dataset.overflow !== overflow) table.dataset.overflow = overflow;
+  for (const [code, tabIndex] of codeUpdates)
+    if (code.tabIndex !== tabIndex) code.tabIndex = tabIndex;
+}
+
+function scheduleOverflowFlush() {
+  if (overflowFlushScheduled) return;
+  overflowFlushScheduled = true;
+  queueMicrotask(flushOverflowChecks);
+}
+
+function attachTableOverflow(table: HTMLTableElement | null, batched: boolean) {
+  if (!table || typeof ResizeObserver === "undefined") return;
+  const update = () => {
+    const overflow = String(table.scrollWidth > table.clientWidth);
+    if (table.dataset.overflow !== overflow) table.dataset.overflow = overflow;
+  };
+  if (batched) {
+    pendingTables.add(table);
+    scheduleOverflowFlush();
+  } else {
+    update();
+  }
+  const observer = new ResizeObserver(update);
+  observer.observe(table);
+  const contentObserver = new MutationObserver(
+    batched
+      ? () => {
+          pendingTables.add(table);
+          scheduleOverflowFlush();
+        }
+      : update,
+  );
+  contentObserver.observe(table, {
+    childList: true,
+    characterData: true,
+    subtree: true,
+  });
+  return () => {
+    pendingTables.delete(table);
+    observer.disconnect();
+    contentObserver.disconnect();
+  };
+}
+
 /** WebKit adds an `overflow-x: auto` scrollbar after flex and grid ancestors
  * have taken their heights, then lays out only the table again. A scrollbar
  * that takes space then overlaps the next row, or leaves a gap when removed.
@@ -43,24 +127,13 @@ const defaultClasses: CodeClasses = {
  * resizing a table at its width cap. Measure on mount because the resize
  * observer's first report arrives after the row's. */
 export function observeTableOverflow(table: HTMLTableElement | null) {
-  if (!table || typeof ResizeObserver === "undefined") return;
-  const update = () => {
-    const overflow = String(table.scrollWidth > table.clientWidth);
-    if (table.dataset.overflow !== overflow) table.dataset.overflow = overflow;
-  };
-  update();
-  const observer = new ResizeObserver(update);
-  observer.observe(table);
-  const contentObserver = new MutationObserver(update);
-  contentObserver.observe(table, {
-    childList: true,
-    characterData: true,
-    subtree: true,
-  });
-  return () => {
-    observer.disconnect();
-    contentObserver.disconnect();
-  };
+  return attachTableOverflow(table, false);
+}
+
+/** Batched variant of `observeTableOverflow` for containers that call
+ * `flushOverflowChecks()` synchronously in `useLayoutEffect` on every commit. */
+export function observeTableOverflowBatched(table: HTMLTableElement | null) {
+  return attachTableOverflow(table, true);
 }
 
 /** Only overflowing code needs a Tab stop. Recheck both layout and content:
@@ -68,19 +141,25 @@ export function observeTableOverflow(table: HTMLTableElement | null) {
 function observeCodeOverflow(code: HTMLElement | null) {
   if (!code) return;
   const update = () => {
-    code.tabIndex = code.scrollHeight > code.clientHeight ? 0 : -1;
+    const next = code.scrollHeight > code.clientHeight ? 0 : -1;
+    if (code.tabIndex !== next) code.tabIndex = next;
   };
-  update();
+  pendingCodes.add(code);
+  scheduleOverflowFlush();
   if (typeof ResizeObserver === "undefined") return;
   const observer = new ResizeObserver(update);
   observer.observe(code);
-  const contentObserver = new MutationObserver(update);
+  const contentObserver = new MutationObserver(() => {
+    pendingCodes.add(code);
+    scheduleOverflowFlush();
+  });
   contentObserver.observe(code, {
     childList: true,
     characterData: true,
     subtree: true,
   });
   return () => {
+    pendingCodes.delete(code);
     observer.disconnect();
     contentObserver.disconnect();
   };
@@ -198,6 +277,7 @@ export function CodeActions({
   className?: string | undefined;
 }) {
   const notify = useToastNotification();
+  const { copied, copy, status } = useCopyFeedback();
   const [copying, setCopying] = useState(false);
   return (
     <span className={className}>
@@ -208,18 +288,16 @@ export function CodeActions({
         title="Copy code block"
         disabled={copying}
         focusableWhenDisabled
-        icon={<CopyIcon />}
+        icon={copied ? <CheckIcon /> : <CopyIcon />}
         onClick={() => {
           setCopying(true);
-          void Promise.resolve()
-            .then(() => writeClipboardText(code))
-            .then(
-              () => notify("Copied code to clipboard", "success"),
-              () => notify("Failed to copy code", "error"),
-            )
-            .finally(() => setCopying(false));
+          void copy(() => writeClipboardText(code)).then((result) => {
+            if (result === "failed") notify("Failed to copy code", "error");
+            setCopying(false);
+          });
         }}
       />
+      {status}
     </span>
   );
 }

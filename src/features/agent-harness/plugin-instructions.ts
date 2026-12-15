@@ -46,6 +46,6 @@ export function ownerInstructions(
   const text = body(entry?.text ?? "");
   const content = text
     ? `Your owner's standing instructions for you in this conversation, as of this message. They replace any earlier <owner-instructions>. Your base instructions say how they rank.\n\n${text}`
-    : "Your owner has no standing instructions for you in this conversation now. Disregard any earlier <owner-instructions>.";
+    : "No owner instructions now. Disregard any earlier <owner-instructions>.";
   return `<owner-instructions${entry ? ` source="${attribute(entry.plugin)}"` : ""}>\n${content}\n</owner-instructions>`;
 }

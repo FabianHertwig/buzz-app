@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -62,7 +68,7 @@ function selected(
   inputs = {},
   ref = "refs/heads/main",
   repository = "block/buzz-app",
-  needs = { source: { result: "success" } },
+  needs = { source: { result: "success", outputs: {} } },
 ) {
   return new Function(
     "github",
@@ -74,13 +80,47 @@ function selected(
   )({ ref, repository }, inputs, format, needs, () => false);
 }
 
-test("previews build main daily and after each stable release, with one version per run", () => {
+// Evaluates a step condition, `${{ }}`-wrapped or not, with these contexts.
+function evaluate(expression, context) {
+  const names = Object.keys(context);
+  return new Function(
+    ...names,
+    `return (${expression.replace(/^\s*\$\{\{([\s\S]*)\}\}\s*$/, "$1")})`,
+  )(...names.map((name) => context[name]));
+}
+// A job output is its `${{ }}` expression's value as a string.
+const output = (template, context) => String(evaluate(template, context) ?? "");
+
+test("previews build main every two hours and after each stable release, with one version per run", () => {
   const caller = parse(read(".github/workflows/release.yml"));
-  // Daily, with Sunday's run on its own cron so only it refreshes caches.
-  const [daily, sunday] = caller.on.schedule.map(({ cron }) => cron);
-  assert.equal(caller.on.schedule.length, 2);
-  assert.match(daily, /^[1-9]\d? \d+ \* \* 1-6$/);
-  assert.equal(sunday, daily.replace(/1-6$/, "0"));
+  // Every two hours, with Sunday's 09:37 run on its own cron so only it
+  // refreshes caches.
+  const crons = caller.on.schedule.map(({ cron }) => cron);
+  const sunday = crons.find((cron) => cron.endsWith(" * * 0"));
+  assert.ok(sunday);
+  assert.equal(new Set(crons).size, crons.length);
+  for (let weekday = 0; weekday < 7; weekday++) {
+    const runs = crons.flatMap((cron) => {
+      const [minute, hours, day, month, weekdays] = cron.split(" ");
+      assert.match(minute, /^[1-9]\d?$/);
+      assert.equal(`${day} ${month}`, "* *");
+      const days =
+        weekdays === "*"
+          ? [0, 1, 2, 3, 4, 5, 6]
+          : weekdays === "1-6"
+            ? [1, 2, 3, 4, 5, 6]
+            : [Number(weekdays)];
+      return days.includes(weekday)
+        ? hours.split(",").map((hour) => Number(hour) * 60 + Number(minute))
+        : [];
+    });
+    runs.sort((a, b) => a - b);
+    assert.deepEqual(
+      runs,
+      Array.from({ length: 12 }, (_, index) => (runs[0] % 120) + index * 120),
+      `weekday ${weekday}`,
+    );
+  }
   assert.deepEqual(caller.on.workflow_run, {
     workflows: ["Desktop stable release"],
     types: ["completed"],
@@ -107,10 +147,46 @@ test("previews build main daily and after each stable release, with one version 
     /\$\{\{ !\(github\.event_name.*\) && format\('skipped-\{0\}', github\.run_id\) \|\| \(inputs\.candidates && github\.ref \|\| 'macos-prerelease'\) \}\}$/,
   );
   // The release only gates the run: main's head is built, with its own scripts.
-  const [checkout, derive] = source.steps;
+  const [checkout, derive, served] = source.steps;
   assert.equal(checkout.with.ref, undefined);
   assert.equal(checkout.with["fetch-depth"], 0);
+  assert.equal(checkout.with["fetch-tags"], true);
   assert.equal(derive.run, "node scripts/preview-version.mjs HEAD");
+  // Only ordinary scheduled runs may skip an unchanged main: the check runs
+  // for them alone, and its answer reaches the desktop job's guard.
+  const events = [
+    ...crons
+      .filter((cron) => cron !== sunday)
+      .map((schedule) => ["schedule", { schedule }, true]),
+    ["schedule", { schedule: sunday }, false],
+    ["workflow_dispatch", { inputs: {} }, false],
+    [
+      "workflow_run",
+      { workflow_run: { conclusion: "success", head_branch: "v1.0.2" } },
+      false,
+    ],
+  ];
+  for (const [event_name, event, skippable] of events) {
+    const github = { event_name, event, ref: "refs/heads/main" };
+    const ran = Boolean(evaluate(served.if, { github }));
+    assert.equal(ran, skippable, `${event_name} ${event.schedule ?? ""}`);
+    for (const unchanged of ["true", "", undefined]) {
+      const steps = { [served.id]: { outputs: ran ? { unchanged } : {} } };
+      assert.equal(
+        selected(desktop, {}, undefined, undefined, {
+          source: {
+            result: "success",
+            outputs: {
+              unchanged: output(source.outputs.unchanged, { github, steps }),
+            },
+          },
+          purge_caches: { result: "skipped" },
+        }),
+        !(skippable && unchanged === "true"),
+        `${event_name} ${event.schedule ?? ""} unchanged=${unchanged}`,
+      );
+    }
+  }
   // Sunday's purge runs before both rebuilds, which still run if it fails.
   const { purge_caches, refresh_ci } = caller.jobs;
   assert.ok(purge_caches.if.includes(`github.event.schedule == '${sunday}'`));
@@ -118,13 +194,13 @@ test("previews build main daily and after each stable release, with one version 
   for (const result of ["success", "failure", "skipped"])
     assert.equal(
       selected(desktop, {}, undefined, undefined, {
-        source: { result: "success" },
+        source: { result: "success", outputs: {} },
         purge_caches: { result },
       }),
       true,
     );
   assert.equal(refresh_ci.needs, "purge_caches");
-  assert.equal(refresh_ci.uses, "./.github/workflows/ci.yml");
+  assert.equal(refresh_ci.uses, "$/.github/workflows/ci.yml");
   assert.ok("workflow_call" in parse(read(".github/workflows/ci.yml")).on);
   assert.equal(
     desktop.with.preview_version,
@@ -135,13 +211,100 @@ test("previews build main daily and after each stable release, with one version 
   assert.equal(build.env.PREVIEW_VERSION, `\${{ inputs.preview_version }}`);
 });
 
+test("scheduled previews skip only when the feed's version tag is main's head", (t) => {
+  const served = parse(
+    read(".github/workflows/release.yml"),
+  ).jobs.source.steps.find(({ id }) => id === "served");
+  assert.equal(served.shell, "bash");
+  const directory = temporary(t);
+  const repository = join(directory, "repository");
+  mkdirSync(repository);
+  // A throwaway identity, without the caller's config or signing.
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
+  );
+  const git = (...args) => {
+    const result = spawnSync(
+      "git",
+      [
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "tag.gpgsign=false",
+        ...args,
+      ],
+      {
+        cwd: repository,
+        encoding: "utf8",
+        env: {
+          ...env,
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_CONFIG_NOSYSTEM: "1",
+        },
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git("init", "-q");
+  for (const message of ["old", "new"])
+    git("commit", "-q", "--allow-empty", "-m", message);
+  git("tag", "v1.0.1-preview.1", "HEAD~1");
+  git("tag", "-a", "-m", "annotated", "v1.0.1-preview.2", "HEAD");
+  mkdirSync(join(directory, "bin"));
+  // The fake gh prints $FEED as latest.json, or fails for "unreadable".
+  writeFileSync(
+    join(directory, "bin", "gh"),
+    '#!/bin/bash\n[[ "$*" == "release download preview-feed --pattern latest.json --output -" && "$FEED" != unreadable ]] || exit 1\nprintf %s "$FEED"\n',
+    { mode: 0o755 },
+  );
+  const run = (feed) => {
+    const output = join(directory, "output");
+    rmSync(output, { force: true });
+    writeFileSync(output, "");
+    const result = spawnSync(
+      "bash",
+      ["--noprofile", "--norc", "-eo", "pipefail", "-c", served.run],
+      {
+        cwd: repository,
+        encoding: "utf8",
+        env: {
+          ...env,
+          PATH: `${join(directory, "bin")}:${process.env.PATH}`,
+          GITHUB_OUTPUT: output,
+          FEED: feed,
+        },
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    return readFileSync(output, "utf8");
+  };
+  // Annotated or not, the tag's commit is compared with HEAD.
+  assert.equal(run('{"version":"1.0.1-preview.2"}'), "unchanged=true\n");
+  // Anything else builds: an older served commit, an unknown tag, an invalid
+  // or missing version, an unreadable feed.
+  for (const feed of [
+    '{"version":"1.0.1-preview.1"}',
+    '{"version":"1.0.1-preview.3"}',
+    '{"version":"HEAD"}',
+    "{}",
+    "not json",
+    "unreadable",
+  ])
+    assert.equal(run(feed), "", feed);
+});
+
 test("all-platform releases preserve candidate isolation and read-only installer jobs", () => {
   const caller = parse(read(".github/workflows/release.yml"));
   assert.equal(caller.on.workflow_dispatch.inputs.candidates.default, false);
   assert.equal(caller.permissions.contents, "read");
   // The preview caller builds main, or Windows/Linux candidates from any branch.
   const { desktop } = caller.jobs;
-  assert.equal(desktop.uses, "./.github/workflows/desktop-build.yml");
+  assert.equal(desktop.uses, "$/.github/workflows/desktop-build.yml");
   assert.equal(desktop.with.candidates, `\${{ inputs.candidates == true }}`);
   assert.equal(selected(desktop), true);
   assert.equal(
@@ -219,6 +382,16 @@ test("all-platform releases preserve candidate isolation and read-only installer
     assert.equal(
       value("BUZZ_UPDATER_ENDPOINT", { release_version }),
       feed("stable-feed"),
+    );
+  // Every updater build offers Stable and Beta (the preview feed).
+  assert.equal(value("BUZZ_UPDATER_CHANNELS", { candidates: true }), "");
+  for (const release_version of ["", "1.0.0"])
+    assert.deepEqual(
+      JSON.parse(value("BUZZ_UPDATER_CHANNELS", { release_version })),
+      [
+        { id: "stable", label: "Stable", endpoint: feed("stable-feed") },
+        { id: "beta", label: "Beta", endpoint: feed("preview-feed") },
+      ],
     );
   assert.equal(workflow.env.RELEASE_VERSION, `\${{ inputs.release_version }}`);
 

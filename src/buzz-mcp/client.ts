@@ -1,14 +1,21 @@
+import type { ArtifactSummaryReader } from "../features/relay/artifact-summaries";
+import type { VerifiedProfileAuthority } from "../features/relay/verified-profile";
 import type { ProtectionAction } from "../features/agent-protection/service";
 // What the Buzz tools need from whoever holds the agent's key: the app's native
 // custody in Buzz Desktop, or a key in the environment of a standalone server.
 // The tools never see the key itself.
 import type { GitAuth } from "../features/agents/native";
 import type {
+  WorkspaceInventory,
+  WorkspaceSummary,
+} from "../features/agents/workspace-lookup";
+import type {
   AgentAttention,
   WorkspaceAudience,
   WorkspaceChat,
   WorkspaceDefaults,
   WorkspacePlacement,
+  WorkspaceOrderEntry,
   AgentReadout,
   AgentUpdateInput,
   TeamReadout,
@@ -151,21 +158,60 @@ export interface BuzzClient {
    * cannot tell yet. Unless it says yes, a conversation with no thread is the
    * whole channel. */
   threadsApart?(channel: string): boolean | undefined;
-  /** An exact, saved task anchor for this agent. */
+  /** An exact, saved routed-subthread anchor for this agent. */
+  isRoutedSubthread?(channel: string, root: string): boolean;
+  /** @deprecated Use `isRoutedSubthread`; kept for plugins written against older hosts. */
   isTaskThread?(channel: string, root: string): boolean;
+  /** Whether a mention of the agent's owner in this conversation (`root`
+   * names its thread as the message's own tags do, or the message itself; a
+   * top-level post has none; the host resolves it further through the
+   * ancestry it holds) would stay quiet for the owner, because a plugin made
+   * agents quiet there, keeps their mentions quiet and classes this agent as
+   * an agent: then the plugin's hint, if it gave one. Undefined when the
+   * mention would count, or the host can't tell. */
+  quietOwnerMentions?(
+    channel: string,
+    root?: string,
+  ): Readonly<{ hint?: string }> | undefined;
   /** The agent's owner, as its host records it. */
   readonly owner?: string | undefined;
+  /** The community's normalized HTTPS origin, when known, for parsing
+   * same-community HTTPS `/open/` links. */
+  readonly communityOrigin?: string | undefined;
   /** Trusted connection authorities, never inferred from query results. */
   readonly relayAuthor?: string | undefined;
   /** Without `relayAuthor`: learns the relay's key when a people search first
    * needs it for verified names, so no other tool waits for it. `undefined`
    * when the relay has no key; rejects when the key cannot be learned. */
   readonly relayAuthorLookup?: () => Promise<string | undefined>;
+  /** The community's verified-profile authority (NIP-FI), apart from
+   * `relayAuthor`: undefined while it advertises none, so no verified names
+   * are read. Absent when the host can't tell; verified names are then read
+   * as signed by the relay's key. */
+  readonly verifiedProfileAuthority?: () =>
+    | VerifiedProfileAuthority
+    | undefined
+    | Promise<VerifiedProfileAuthority | undefined>;
   /** The relay's NIP-11 self key as the app host knows it: `null` when the
    * relay advertises none; absent when the host can't tell. */
   readonly signingAuthority?: string | null;
-  /** Reads the community as the agent. Every filter names its kinds. */
-  query(filters: readonly Filter[]): Promise<readonly BuzzEvent[]>;
+  /** Whether the relay advertises `buzz-search-from` (supporting `search_from`
+   * on search queries): `false` when known not supported, `true` when
+   * supported, `undefined` when unknown. */
+  readonly searchFrom?: boolean | undefined;
+  /** Without `searchFrom`: learns whether the relay advertises
+   * `buzz-search-from` from NIP-11 when a people-only search first needs it. */
+  readonly searchFromLookup?: (signal?: AbortSignal) => Promise<boolean>;
+  /** The posting session's context size: the tokens of its last model call;
+   * undefined when unknown. Each message it posts carries it. */
+  contextTokens?(): number | undefined;
+  artifactSummaries?: ArtifactSummaryReader;
+  /** Reads the community as the agent. Every filter names its kinds. A host
+   * may stop the read when `signal` aborts. */
+  query(
+    filters: readonly Filter[],
+    options?: { signal?: AbortSignal | undefined },
+  ): Promise<readonly BuzzEvent[]>;
   /** Latest live attachment state, read as this agent from a primary snapshot. */
   effectiveEdit?(id: string, channel: string): Promise<BuzzEvent>;
   /** Finds profiles whose `name` or `display_name` matches `query`, best
@@ -177,6 +223,15 @@ export interface BuzzClient {
   ): Promise<readonly BuzzEvent[] | undefined>;
   /** Signs `event` as the agent and posts it. */
   publish(event: Template, options?: PublishOptions): Promise<BuzzEvent>;
+  /** Adds a synchronous, repeatable veto before handing the event to the
+   * signer. Only literal true proceeds; a throw or any other result refuses.
+   * Callers requiring this check must refuse when this method is absent,
+   * never fall back to publish. It cannot withdraw an event after handoff. */
+  publishChecked?(
+    event: Template,
+    isCurrent: () => boolean,
+    options?: PublishOptions,
+  ): Promise<BuzzEvent>;
   /** Uploads a file; `mime` is a hint, and the community decides the type. */
   upload(data: Uint8Array, mime: string): Promise<Upload>;
   /** Uploads an image for an avatar, without its metadata, as the owner's
@@ -191,15 +246,20 @@ export interface BuzzClient {
   gitAuth?(owner: string, repo: string): Promise<GitAuth>;
   /** A local file's bytes, for tools that take a `path`. */
   read(path: string): Promise<Uint8Array>;
-  /** The agent's memory entries, decrypted; only entry `slug` when given. */
-  memories(slug?: string): Promise<Memories>;
+  /** The agent's memory entries, decrypted; only entry `slug` when given.
+   * `strong` reads from the writer, for a check before or after a write. */
+  memories(slug?: string, strong?: boolean): Promise<Memories>;
   /** Writes entry `slug`, newer than the one it replaces (`after`, or 0);
    * a `null` body deletes it. */
   remember(slug: string, body: string | null, after: number): Promise<void>;
-  /** The owner's sidebar workspaces, in a local run: their list, defaults,
-   * one-use placement of a newly published conversation, and moves. */
+  /** The owner's sidebar workspaces in a local run. */
   workspaces?: Readonly<{
     list(): Promise<readonly Readonly<{ id: string; name: string }>[]>;
+    conversations(
+      workspace: string,
+      includeArchived: boolean,
+    ): Promise<WorkspaceInventory>;
+    locate(channel: string): Promise<WorkspaceSummary | null>;
     defaults(
       workspace: string,
       chat: WorkspaceChat,
@@ -211,6 +271,12 @@ export interface BuzzClient {
     ): Promise<(id: string) => Promise<WorkspacePlacement>>;
     /** Files conversation `id` in `workspace`, or unfiles it without one. */
     move(id: string, workspace?: string): Promise<WorkspacePlacement>;
+    /** Creates an empty workspace; resolves its ID. */
+    create(name: string): Promise<string>;
+    rename(workspace: string, name: string): Promise<void>;
+    remove(workspace: string): Promise<void>;
+    /** The sidebar's section order; with `keys`, puts those first. */
+    order(keys?: readonly string[]): Promise<readonly WorkspaceOrderEntry[]>;
   }>;
   /** The owner's channel templates, where the host has them. */
   templates?(): Promise<readonly ChannelTemplate[]>;

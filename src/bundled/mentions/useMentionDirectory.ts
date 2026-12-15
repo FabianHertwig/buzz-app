@@ -2,8 +2,12 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ComposerSession } from "../../features/messages/composer-session";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import { matchPerson } from "../../features/search/person-match";
-import { verifiedName } from "../../features/profiles/useVerifiedNames";
-import { searchDebounce, searchable } from "../../shared/search-debounce";
+import { searchedNames } from "../../features/profiles/useVerifiedNames";
+import {
+  prefixSearchable,
+  searchDebounce,
+  searchable,
+} from "../../shared/search-debounce";
 import { typedPublicKey } from "../../shared/identity/public-key";
 
 type Person = Awaited<
@@ -15,6 +19,9 @@ const empty: readonly Person[] = [];
 const CACHE_LIMIT = 100;
 // An exact key is an author lookup, which name-prefix evidence cannot refute.
 const exactKey = (query: string) => typedPublicKey(query) !== undefined;
+// Below this the relay skips verified names, so a page leaves out people
+// found by verified name alone.
+const searchesVerified = prefixSearchable;
 
 // Successful non-empty first pages, per session (community/viewer) and query.
 // Session lifetime bounds staleness; errors are not cached, so Retry reads
@@ -40,8 +47,9 @@ function remember(session: ComposerSession, query: string, page: Page) {
  * matches names by prefix, so a page for `mira` that reported no more pages
  * already holds every match for `mira e`, `mira exam` and `mira example`;
  * `derive` filters it to the longer query. A truncated page may have left a
- * match out, and an exact key is an author lookup that no name prefix
- * answers, so neither derives. Nor does the listing read for an empty query:
+ * match out, as may a page whose last word is too short to search verified
+ * names, and an exact key is an author lookup that no name prefix
+ * answers, so none of these derives. Nor does the listing read for an empty query:
  * it is a plain profile read, not a name search, and once complete (a
  * community with fewer than 15 profiles) it is a prefix of every query, so it
  * would answer each name search for the session and hide a member who joins
@@ -53,7 +61,7 @@ function prefixPage(session: ComposerSession, query: string) {
   let best: [string, Page] | undefined;
   for (const [key, page] of queries)
     if (
-      key.trim().length > 0 &&
+      searchesVerified(key) &&
       !page.more &&
       key.length < query.length &&
       query.startsWith(key) &&
@@ -62,16 +70,15 @@ function prefixPage(session: ComposerSession, query: string) {
       best = [key, page];
   return best?.[1];
 }
-/** The page for `query` read out of a complete page for its prefix. A person
- * the community verified also matches by their verified names, so refining
- * `fake` to `fake n` keeps Fake Name. */
+/** The page for `query` read out of a complete page for its prefix: the
+ * people still matching it by a name the relay searches, so refining `fake`
+ * to `fake n` keeps someone verified as Fake Name. */
 const derive = (session: ComposerSession, page: Page, query: string): Page => ({
-  people: page.people.filter((person) => {
-    const verified = verifiedName(session.profiles, person.pubkey);
-    return [person.name, verified?.displayName, verified?.fullName].some(
-      (name) => name !== undefined && matchPerson(name, query),
-    );
-  }),
+  people: page.people.filter((person) =>
+    searchedNames(session.profiles, person).some((name) =>
+      matchPerson(name, query),
+    ),
+  ),
   more: false,
 });
 // The last settled page per chooser lifetime. Inline completion remounts its
@@ -122,7 +129,12 @@ export async function fetchMentionDirectoryPage(
   if (signal.aborted) return page;
   if (people.length) remember(session, query, page);
   // The relay ignores non-word text, so it only refutes word prefixes.
-  else if (!hasMore && !exactKey(query) && /[\p{L}\p{N}]/u.test(query))
+  else if (
+    !hasMore &&
+    !exactKey(query) &&
+    /[\p{L}\p{N}]/u.test(query) &&
+    searchesVerified(query)
+  )
     exhausted.set(session, query);
   return page;
 }

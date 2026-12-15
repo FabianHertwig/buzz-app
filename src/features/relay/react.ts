@@ -1,4 +1,4 @@
-import { rowProfileIds } from "./membership";
+import { rowsProfileKey } from "./membership";
 import {
   useCallback,
   useEffect,
@@ -14,6 +14,7 @@ import type {
   Profile,
 } from "./contracts";
 import type { ProfileQueries } from "./profile-directory";
+import { channelAt } from "./list-index";
 import { selectProfiles } from "./profile-selection";
 
 export function useChannelList(queries: ChannelQueries) {
@@ -68,6 +69,7 @@ export function useChannelRoster(
       previous.activityFilter === activityFilter &&
       previous.rank === rank &&
       previous.list.activityStatus === next.activityStatus &&
+      previous.list.activityTransient === next.activityTransient &&
       previous.list.error === next.error &&
       (sameRoster(previous.list, next, (channel) =>
         activityFilter?.(channel) ? ignoredWithActivity : ignored,
@@ -90,7 +92,15 @@ export function useChannelRoster(
     ignoredWithActivity,
     ignoredWithoutActivity,
   ]);
-  return useSyncExternalStore(queries.subscribeList, snapshot, snapshot);
+  const quiet = !preview && activity === false;
+  const subscribe = useCallback(
+    (listener: () => void) =>
+      quiet
+        ? queries.subscribeList(listener, { traffic: false })
+        : queries.subscribeList(listener),
+    [queries, quiet],
+  );
+  return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 type Rank = (channel: ChannelSummary) => number | undefined;
 type Select = ((channel: ChannelSummary) => boolean) | undefined;
@@ -125,15 +135,6 @@ function rankingOf(list: ChannelList, select: Select, rank: Rank) {
   }
   return key;
 }
-const listIndexes = new WeakMap<ChannelList, Map<string, ChannelSummary>>();
-function listEntry(list: ChannelList, id: string) {
-  let index = listIndexes.get(list);
-  if (!index) {
-    index = new Map(list.channels.map((channel) => [channel.id, channel]));
-    listIndexes.set(list, index);
-  }
-  return index.get(id);
-}
 /**
  * One row's live preview and activity, so a message re-renders that row only.
  * Everything else, including the host's resolved DM name, stays `channel`'s.
@@ -143,7 +144,7 @@ export function useLiveChannelSummary(
   channel: ChannelSummary,
 ) {
   const snapshot = useCallback(
-    () => listEntry(queries.list(), channel.id),
+    () => channelAt(queries.list().channels, channel.id),
     [queries, channel.id],
   );
   const live = useSyncExternalStore(queries.subscribeList, snapshot, snapshot);
@@ -198,8 +199,13 @@ function sameRosterEntry(
   ignored: ReadonlySet<string>,
 ) {
   if (!b) return false;
-  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
-  for (const key of keys)
+  for (const key in a)
+    if (
+      !ignored.has(key) &&
+      a[key as keyof ChannelSummary] !== b[key as keyof ChannelSummary]
+    )
+      return false;
+  for (const key in b)
     if (
       !ignored.has(key) &&
       a[key as keyof ChannelSummary] !== b[key as keyof ChannelSummary]
@@ -231,12 +237,15 @@ export function useRowProfiles(
   queries: ProfileQueries,
   rows: readonly ChannelMessage[],
 ) {
-  const ids = [...new Set(rows.flatMap(rowProfileIds))].sort().join(":");
+  const ids = rowsProfileKey(rows);
   // New rows usually add authors whose profiles are still loading. Keep the map
   // identity then, so memoized rows do not all re-render for each page.
   const last = useRef<ReadonlyMap<string, Profile>>(undefined);
   const selection = useMemo(
-    () => selectProfiles(queries, ids ? ids.split(":") : [], last.current),
+    () =>
+      selectProfiles(queries, ids ? ids.split(":") : [], {
+        previous: last.current,
+      }),
     [queries, ids],
   );
   const profiles = useSyncExternalStore(

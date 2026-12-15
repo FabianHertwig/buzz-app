@@ -3,12 +3,14 @@ import {
   useIdentityNames,
   useNamesRevision,
 } from "../../features/identity-names/react";
-import { npubEncode } from "nostr-tools/nip19";
 import { publicKeyLabels } from "../../shared/identity/public-key";
 import {
   type ReactNode,
   useEffect,
+  useEffectEvent,
+  useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
   useSyncExternalStore,
@@ -29,10 +31,7 @@ import {
   useUnreadThreadOnly,
 } from "../../bundled/channels/useSidebarFilters";
 import { useAgentChoices } from "../../features/agents/use-choices";
-import {
-  agentUnavailable,
-  canMessageAgent,
-} from "../../features/agents/choices";
+import { agentUnavailable } from "../../features/agents/choices";
 import { useMentionArchives } from "../../features/messages/use-mention-archives";
 import { archiveHides } from "../../features/relay/identity-archives";
 import { searchedProfiles } from "../../features/relay/profile-search";
@@ -64,6 +63,7 @@ import {
 } from "../../features/search/recent-searches";
 import { type PreviewCache, SearchPreview } from "./SearchPreview";
 import { formatItemTimestamp } from "../../shared/datetime";
+import { relativeTimestamp } from "../../shared/relative-timestamp";
 import { Badge } from "../../shared/design-system/ui/Badge";
 import { Button } from "../../shared/design-system/ui/Button";
 import { Calendar } from "../../shared/design-system/ui/Calendar";
@@ -85,10 +85,18 @@ import { type SearchChip, SearchChoices } from "./SearchChoices";
 import {
   FilterGuidePreview,
   FilterSyntax,
+  type GuideFilter,
   guideFilters,
+  operatorOf,
   syntaxOf,
 } from "./SearchFilterGuide";
+import { suggestFilters } from "./suggestFilters";
 import { MatchRank, matchName, matchRank } from "../../features/search/match";
+import {
+  type SupplementAnswer,
+  type SupplementSource,
+  useSearchSupplements,
+} from "./useSearchSupplements";
 import { useUnreadFirstPreference } from "../../features/search/unread-first-preference";
 import { messageSortPreference } from "../../features/search/message-sort-preference";
 import {
@@ -104,15 +112,40 @@ import {
   channelIconLabel,
 } from "../../features/channels/channel-icon";
 import { type SearchSort, useSearchMessages } from "./useSearchMessages";
-import type { Decisions } from "../../features/decisions/service";
-import { RERANK_PAGES, useCanRerank, useMessageRerank } from "./message-rerank";
 import {
-  MESSAGE_SEARCH_MIN_CHARS,
+  channelChip,
+  dateChip,
+  personChip,
+  useSearchChips,
+} from "./useSearchChips";
+import {
+  type DeviceIndex,
+  useDeviceMessages,
+} from "../../features/search/device-index";
+import {
+  type DeviceMerge,
+  mergedMessages,
+  nextDeviceMerge,
+} from "../../features/search/device-merge";
+import type { Decisions } from "../../features/decisions/service";
+import {
+  RERANK_PAGES,
+  RERANK_WAIT,
+  useCanRerank,
+  useMessageRerank,
+} from "./message-rerank";
+import {
+  PREFIX_SEARCH_MIN_CHARS,
   SEARCH_MIN_CHARS,
+  prefixSearchable,
   searchDebounce,
   searchable,
 } from "../../shared/search-debounce";
-import { matchPerson, normalizeName } from "../../features/search/person-match";
+import {
+  matchPerson,
+  normalizeName,
+  peopleSearch,
+} from "../../features/search/person-match";
 import {
   personKey,
   rankPeople,
@@ -128,8 +161,10 @@ import {
   isViewerHandle,
   normalizeFromHandle,
   normalizeInChannel,
+  parseAuthorKindFilter,
   operatorMatches,
   parseSearchOperators,
+  searchTextSyntax,
 } from "./parseSearchOperators";
 import { avatarMedia } from "../../shared/avatar-source";
 import {
@@ -146,6 +181,7 @@ import {
   verifiedLabel,
 } from "../../features/profiles/name-preference";
 import {
+  dmIdentity,
   dmNamedParticipants,
   sortParticipantNames,
 } from "../../features/identity-names/participant-order";
@@ -182,6 +218,9 @@ const confirmedMutes = (
 
 /** The most rows the People and Agents groups each show. */
 const PERSON_ROWS = 6;
+const AUTHOR_ROWS = 12;
+const NO_SUPPLEMENTS: SupplementSource["entries"] = [];
+const NO_SCOPE: SupplementSource["scope"] = { viewer: "", communityOrigin: "" };
 const noMembers: readonly string[] = [];
 
 /** "Show more messages" extends the search and "Ask" hands it to an agent;
@@ -193,6 +232,36 @@ const isSearchAction = (key: string) =>
  * one counts; a public channel read after leaving does not. */
 const joined = (channel: ChannelSummary) =>
   !channel.readOnly || !!channel.cached || channel.viewerRole === "guest";
+
+/** The filter tokens a space has finished in `query`, past the chip operands
+ * that end at `from`. A kind typed twice stays as typed: dates intersect and
+ * the parser reads the last `from:` or `in:`, so one chip can't stand for both. */
+function finishedFilters(query: string, from: number) {
+  const filters = operatorMatches(
+    query,
+    /(?:^|\s)(?:from|in|after|before|on|during):\S+/gi,
+  )
+    .map((match) => {
+      const token = match[0].trimStart();
+      const end = match.index + match[0].length;
+      const kind = token.slice(0, token.indexOf(":")).toLowerCase();
+      return { start: end - token.length, end, token, kind };
+    })
+    .filter(({ start }) => start >= from);
+  return filters.filter(
+    ({ end, kind }) =>
+      end < query.length &&
+      filters.filter((other) => other.kind === kind).length === 1,
+  );
+}
+
+/** The operand a named `in:` conversation chips as. A DM chips as its one
+ * person, as the `in:@` picker gives it; a group DM has no one person. */
+function inOperand(channel: ChannelSummary | undefined) {
+  if (channel?.channelType !== "dm") return channel && `in:${channel.id}`;
+  const people = channel.participants ?? [];
+  return people.length === 1 ? `in:@${people[0]}` : undefined;
+}
 
 function useDelayedSearch(pending: boolean) {
   const [slow, setSlow] = useState(false);
@@ -259,8 +328,15 @@ export function SearchResults({
   openAsk,
   decisions,
   community,
+  deviceIndex,
+  supplements,
 }: {
   session: RelaySession;
+  /** Plugin search supplements, each shown as its own ranked group. */
+  supplements?: SupplementSource | undefined;
+  /** Messages this device already received, matched on every key above
+   * the relay's hits. */
+  deviceIndex?: DeviceIndex | undefined;
   /** Reranks message hits by how well each answers the query. */
   decisions?: Decisions | undefined;
   /** The community (its relay URL) a decision call bills. */
@@ -297,92 +373,30 @@ export function SearchResults({
 } & SearchInputProps) {
   const resolveName = useIdentityNames(session.names);
   const list = useChannelList(session.channels);
-  // Chosen filters render as chips ahead of the typed text: the query holds
-  // their exact operands first, then whatever the input shows.
   const profiles = useSyncExternalStore(
     session.profiles.subscribe,
     session.profiles.snapshot,
   );
-  /**
-   * Reads chips back from a query's leading filter operands, as choosing them
-   * made them. A query remembered between openings, or searched again, keeps
-   * the exact operands but not the chips that show them by name.
-   */
-  const restoreChips = (text: string) => {
-    const restored: SearchChip[] = [];
-    const token = /(\S+)(?: |$)/y;
-    let end = 0;
-    for (let match = token.exec(text); match; match = token.exec(text)) {
-      const operand = match[1] ?? "";
-      const [, operator = "", value = ""] =
-        /^([a-z]+):(.*)$/i.exec(operand) ?? [];
-      const kind = operator.toLowerCase();
-      const pubkey = value.replace(/^@/, "");
-      const person =
-        (kind === "from" && isHexPubkey(value)) ||
-        (kind === "in" && value.startsWith("@") && isHexPubkey(pubkey));
-      const channel =
-        kind === "in" && !person
-          ? list.channels.find(({ id }) => id === value)
-          : undefined;
-      if (kind === "from" && isViewerHandle(value))
-        restored.push({
-          operand,
-          text: operand,
-          edit: operand,
-          label: "Remove author me",
-        });
-      else if (person) {
-        const name = resolveName(
-          pubkey,
-          profiles.get(pubkey)?.name ?? pubkey.slice(0, 10),
-        );
-        restored.push({
-          operand,
-          text: `${kind}:@${name}`,
-          edit: `${kind}:@${name.split(/\s/)[0]}`,
-          label: `Remove ${kind === "in" ? "conversation with" : "author"} ${name}`,
-          title: npubEncode(pubkey),
-        });
-      } else if (channel)
-        restored.push({
-          operand,
-          text: `in:#${channel.name}`,
-          edit: `in:#${channel.name}`,
-          label: `Remove channel ${channel.name}`,
-          title: channel.id,
-        });
-      // Only a date the parser reads; anything else is literal text.
-      else if (
-        /^(after|before|on|during)$/.test(kind) &&
-        !parseSearchOperators(operand).text
-      )
-        restored.push({
-          operand,
-          text: operand,
-          edit: operand,
-          label: `Remove date ${operand}`,
-        });
-      else break;
-      end = token.lastIndex;
-    }
-    return { chips: restored, visible: text.slice(end) };
-  };
-  const [chipState, setChipState] = useState<{
-    query: string;
-    chips: readonly SearchChip[];
-  }>();
-  const [openingQuery] = useState(query);
-  const chips =
-    chipState?.query === query
-      ? chipState.chips
-      : query === openingQuery
-        ? restoreChips(query).chips
-        : [];
-  const chipPrefix = chips.map(({ operand }) => `${operand} `).join("");
-  const displayQuery = chips.length
-    ? query.slice(chipPrefix.length)
-    : undefined;
+  const {
+    chips,
+    chipPrefix,
+    displayQuery,
+    restoreChips,
+    setChipQuery,
+    removeChip,
+    editLastChip,
+    selectChip,
+  } = useSearchChips({
+    query,
+    onQueryChange,
+    input,
+    channels: list.channels,
+    searchFrom: !!session.searchFrom,
+    viewer: session.viewer,
+    profileName: (pubkey) => profiles.get(pubkey)?.name,
+    personName: (pubkey) =>
+      resolveName(pubkey, profiles.get(pubkey)?.name ?? pubkey.slice(0, 10)),
+  });
   // `ask:` hands the question to the default agent instead of searching. It
   // follows any chosen filters, which stay in the question as they read.
   const visibleQuery = displayQuery ?? query;
@@ -407,11 +421,16 @@ export function SearchResults({
   const authorPrompt = asking
     ? undefined
     : operatorMatches(query, /(?:^|\s)(from:@?|in:@)([^\s]*)$/gi).at(-1);
-  // `me` is the viewer, never a name to pick.
+  // `me` is the viewer and `people`/`agents` are author-kind filters, never names to pick.
   const pickerPrompt =
     !!authorPrompt &&
     !isHexPubkey(authorPrompt[2] ?? "") &&
-    !isViewerHandle(authorPrompt[2] ?? "");
+    !isViewerHandle(authorPrompt[2] ?? "") &&
+    !(
+      authorPrompt[1]?.toLowerCase() === "from:" &&
+      session.searchFrom &&
+      parseAuthorKindFilter(authorPrompt[2] ?? "")
+    );
   const channels = useMemo(
     () =>
       list.channels.filter(
@@ -443,11 +462,6 @@ export function SearchResults({
   const sidebarHidden = (channel: ChannelSummary) =>
     channel.channelType === "dm" &&
     (savedHidden.has(channel.id) || dmVisibility.hidden.includes(channel.id));
-  const setChipQuery = (next: readonly SearchChip[], visible: string) => {
-    const nextQuery = `${next.map(({ operand }) => `${operand} `).join("")}${visible}`;
-    setChipState(next.length ? { query: nextQuery, chips: next } : undefined);
-    onQueryChange(nextQuery);
-  };
   const updateDisplayQuery = (value: string) => {
     // `?` typed alone opens the filter guide rather than searching for it.
     if (value.trim() === "?" && !visibleQuery.trim()) {
@@ -456,52 +470,6 @@ export function SearchResults({
     }
     if (chips.length) setChipQuery(chips, value.trimStart());
     else onQueryChange(value);
-  };
-  const removeChip = (chip: SearchChip) => {
-    setChipQuery(
-      chips.filter((other) => other !== chip),
-      displayQuery ?? "",
-    );
-    input.current?.focus();
-  };
-  /**
-   * Backspace before the text turns the last chip back into its text. It ends
-   * the query, where its picker opens again to choose an exact value.
-   */
-  const editLastChip = () => {
-    const last = chips.at(-1);
-    if (!last) return;
-    const text = displayQuery?.trimEnd();
-    setChipQuery(chips.slice(0, -1), text ? `${text} ${last.edit}` : last.edit);
-  };
-  /**
-   * Replace the operator token at `tokenStart` with a chip. A chip for the
-   * same operator is replaced; other operators are independent filters. The
-   * parser keeps the last `from:` or `in:`, so a typed one ahead of the chip
-   * would win: it goes too, outside quotes. Date bounds intersect instead.
-   */
-  const selectChip = (
-    tokenStart: number,
-    tokenEnd: number,
-    chip: SearchChip,
-  ) => {
-    const operator = (operand: string) =>
-      operand.slice(0, operand.indexOf(":")).toLowerCase();
-    const visible = `${query.slice(chipPrefix.length, tokenStart)}${query.slice(tokenEnd).trimStart()}`;
-    const kind = operator(chip.operand);
-    setChipQuery(
-      [...chips.filter((other) => operator(other.operand) !== kind), chip],
-      kind === "from" || kind === "in"
-        ? visible
-            .replace(
-              new RegExp(`"[^"]*"?|(^|\\s)${kind}:\\S*`, "gi"),
-              (token, lead?: string) =>
-                token.startsWith('"') ? token : (lead ?? ""),
-            )
-            .trimStart()
-        : visible,
-    );
-    input.current?.focus();
   };
   const [authorSuggestions, setAuthorSuggestions] = useState<{
     query: string;
@@ -524,12 +492,7 @@ export function SearchResults({
       (datePrompt?.index ?? query.length) +
         (datePrompt?.[0].match(/^\s*/)?.[0].length ?? 0),
       query.length,
-      {
-        operand,
-        text: operand,
-        edit: operand,
-        label: `Remove date ${operand}`,
-      },
+      dateChip(operand),
     );
   const localDate = (day: Date) =>
     `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`;
@@ -604,6 +567,40 @@ export function SearchResults({
         ]),
       ),
     [channels, profiles, resolveName],
+  );
+  // A group DM's name lists one name per person, often a handle, so it is
+  // also found by its people's other names: each typed word starts a word of
+  // some member's name, handle or verified names ("ann bo" finds
+  // "amoss, bkay" when they are Ann Moss and Bo Kay).
+  const memberNames = useMemo(
+    () =>
+      new Map(
+        channels.flatMap((channel) =>
+          channel.channelType === "dm" &&
+          (channel.participants?.length ?? 0) > 1
+            ? [
+                [
+                  channel.id,
+                  [
+                    ...new Set(
+                      (channel.participants ?? []).flatMap((pubkey) => {
+                        const profile = profiles.get(pubkey);
+                        return [
+                          profile?.name,
+                          profile?.username,
+                          profile?.verified?.displayName,
+                          profile?.verified?.username,
+                          profile?.verified?.fullName,
+                        ].filter((name): name is string => !!name);
+                      }),
+                    ),
+                  ],
+                ],
+              ]
+            : [],
+        ),
+      ),
+    [channels, profiles],
   );
   const operatorChannel = parsed.in ? normalizeInChannel(parsed.in) : "";
   // `in:@person` names your direct message with them, by key, `me` or name.
@@ -709,20 +706,12 @@ export function SearchResults({
             label: channel.name,
             detail: channel.archived ? "Archived channel" : "Channel",
             icon: ChatCircleIcon,
-            // The id keeps the choice exact past any namesake; the chip shows
-            // its name.
             run: () =>
               selectChip(
                 channelPrompt.index +
                   (channelPrompt[0].match(/^\s*/)?.[0].length ?? 0),
                 query.length,
-                {
-                  operand: `in:${channel.id}`,
-                  text: `in:#${channel.name}`,
-                  edit: `in:#${channel.name}`,
-                  label: `Remove channel ${channel.name}`,
-                  title: channel.id,
-                },
+                channelChip(channel),
               ),
           }))
       : [];
@@ -779,6 +768,74 @@ export function SearchResults({
     session.searchSort &&
     !!parsed.text;
   const order = search.newestFirst ? "Most recent" : "Most relevant";
+  // The search whose results the person has started moving through: a
+  // rerank that lands after that is dropped. Moving through one
+  // conversation's hits doesn't hold the next search's.
+  const [movedFor, setMovedFor] = useState<string>();
+  if (movedFor !== undefined && movedFor !== searchKey) setMovedFor(undefined);
+  // The search whose relay hits stopped waiting for a rerank.
+  const releasedRef = useRef<string>(undefined);
+  const [, release] = useReducer((count: number) => count + 1, 0);
+  // Where device rows first placed Messages among the sections, by search.
+  const messageStrengthRef = useRef<{
+    key: string;
+    strength: number;
+  }>(undefined);
+  // This device's matches show on every key, and the relay's join below them
+  // (device-merge.ts). An author or date filter, an `in:` that names no
+  // single conversation, or quotes and `-` exclusions, which the fuzzy match
+  // doesn't read, leave messages to the relay. Most recent is the relay's
+  // order alone: fuzzy-ranked device rows would sit above newer hits.
+  const deviceFirst = !!deviceIndex && !search.newestFirst;
+  const deviceText =
+    deviceFirst &&
+    !offline &&
+    !asking &&
+    parsed.from === null &&
+    parsed.since === null &&
+    parsed.until === null &&
+    (parsed.in === null || !!effectiveChannelId) &&
+    prefixSearchable(parsed.text) &&
+    !searchTextSyntax(parsed.text).fullText
+      ? parsed.text
+      : "";
+  const deviceMessages = useDeviceMessages(
+    deviceIndex,
+    deviceText,
+    effectiveChannelId,
+  );
+  // The relay is asked after the same pause in typing as useSearchMessages.
+  const [askedFor, setAskedFor] = useState<string>();
+  useEffect(
+    () =>
+      deviceIndex ? searchDebounce(() => setAskedFor(searchKey)) : undefined,
+    [deviceIndex, searchKey],
+  );
+  const mergeRef = useRef<DeviceMerge>(undefined);
+  // Without the device index, or when sorted newest first, there is no merge.
+  const nextMerge =
+    deviceFirst &&
+    nextDeviceMerge(mergeRef.current, {
+      key: searchKey,
+      device: deviceMessages,
+      asked: askedFor === searchKey || !search.loading,
+      moved: movedFor === searchKey,
+    });
+  useLayoutEffect(() => {
+    if (nextMerge) mergeRef.current = nextMerge;
+  });
+  const messageHits = nextMerge
+    ? mergedMessages(nextMerge, search.messages, (message) => {
+        if (offline) return false;
+        const channel = session.channels.get?.(message.channelId);
+        return (
+          !!deviceIndex?.has(message.id) &&
+          !!channel &&
+          !channel.huddle &&
+          !channel.metadataPending
+        );
+      })
+    : search.messages;
   const showAmbiguousPicker = !!search.ambiguousAuthor && !pickerPrompt;
   // Ambiguity is known only after a completed token. Keep its original span so
   // choosing a key does not discard free text or other operators after it.
@@ -790,6 +847,7 @@ export function SearchResults({
     .replace(/^@/, "")
     .toLowerCase();
   const showAuthorPicker = pickerPrompt || showAmbiguousPicker;
+  const blankAuthorPicker = pickerPrompt && !authorNeedle;
   const agents = useAgentChoices(session, showAuthorPicker && !offline);
   // People and agents are destinations for plain typed text outside a
   // conversation scope; an operator asks for messages. `@` asks for a person
@@ -801,6 +859,45 @@ export function SearchResults({
     parsed.in !== null ||
     parsed.since !== null ||
     parsed.until !== null;
+  const sampleChannel = channels.find(
+    (channel) =>
+      channel.channelType !== "dm" &&
+      channel.channelType !== "solo" &&
+      !channel.archived,
+  )?.name;
+  const guide = guideFilters({
+    channel: sampleChannel,
+    ask: !!openAsk && !offline,
+    agent: askAgent?.name,
+    scoped: !!scopedChannelId,
+    people: session.searchFrom,
+  });
+  // A filter name being typed, such as "fr", suggests its filter. A picker
+  // that replaces the results, as for an ambiguous `from:` before the word,
+  // keeps them and Tab to itself.
+  const typedFilter =
+    guideOpen || showAuthorPicker || showDateChoices || showChannelPicker
+      ? undefined
+      : suggestFilters(visibleQuery, guide);
+  // Plugin groups and inline settings answer plain text only, never a filter
+  // applied, being picked or being typed: a bare `from:`, or a filter's name
+  // of three or more letters. Shorter ones, such as "in", are common words.
+  const plainText =
+    !hasOperator &&
+    !asking &&
+    !guideOpen &&
+    !showAuthorPicker &&
+    !showDateChoices &&
+    !showChannelPicker &&
+    (typedFilter?.typed.length ?? 0) < 3 &&
+    !guide.some(
+      ({ syntax }) =>
+        syntax.endsWith(":") &&
+        peopleText
+          .toLowerCase()
+          .split(/\s+/)
+          .some((word) => word.startsWith(syntax)),
+    );
   const peopleActive =
     !offline &&
     !scopedChannelId &&
@@ -810,6 +907,28 @@ export function SearchResults({
     !showChannelPicker &&
     !!peopleNeedle &&
     !peopleText.startsWith("#");
+  // Plugin groups answer plain typed text, as people do.
+  const supplementQuery =
+    open !== false &&
+    !offline &&
+    !scopedChannelId &&
+    plainText &&
+    !peopleText.startsWith("#")
+      ? peopleText
+      : "";
+  // A plugin row chosen while its data refreshes, opened once the plugin
+  // answers that text again with the same row.
+  const [heldPick, setHeldPick] = useState<{
+    entry: SupplementAnswer["entry"];
+    key: string;
+    query: string;
+  }>();
+  const supplementAnswers = useSearchSupplements({
+    entries: supplements?.entries ?? NO_SUPPLEMENTS,
+    query: supplementQuery,
+    scope: supplements?.scope ?? NO_SCOPE,
+    hasPage: (target) => !!supplements?.pagePresentation(target),
+  });
   const personDirectory = usePersonDirectory(
     session,
     peopleNeedle,
@@ -820,7 +939,13 @@ export function SearchResults({
     key: peopleNeedle,
     settled: !personDirectory.loading,
   });
-  useMentionArchives(session, (showAuthorPicker && !offline) || peopleActive);
+  // Blank suggestions label DMs with archived people too.
+  useMentionArchives(
+    session,
+    open !== false &&
+      !offline &&
+      (showAuthorPicker || peopleActive || (!scopedChannelId && !query.trim())),
+  );
   // People labels come from one names scope built each render.
   useNamesRevision(session.names, peopleActive || showAuthorPicker);
   // The viewer's own agents open a new chat, not a direct message: the
@@ -902,253 +1027,20 @@ export function SearchResults({
   const members = effectiveChannelId
     ? (session.channels.get?.(effectiveChannelId)?.members ?? [])
     : [];
-  const knownAgents = new Set(agents.identities.map(({ pubkey }) => pubkey));
-  const selectableAgents = new Map(
-    agents.selectable.map((agent) => [agent.pubkey, agent]),
-  );
-  const remoteAuthors = searchedProfiles(
-    authorAnswer?.remote ?? [],
-    session.profiles.verifiedAuthority?.(),
-  );
-  const candidates = new Map([
-    ...members.map(
-      (pubkey) =>
-        [
-          pubkey,
-          profiles.get(pubkey) ?? {
-            name: pubkey.slice(0, 10),
-            nameIsFallback: true,
-          },
-        ] as const,
-    ),
-    ...agents.selectable.map(
-      (agent) =>
-        [
-          agent.pubkey,
-          profiles.get(agent.pubkey) ?? {
-            name: agent.name,
-            isAgent: true as const,
-            ...(agent.avatar ? { picture: agent.avatar } : {}),
-          },
-        ] as const,
-    ),
-    ...remoteAuthors,
-  ]);
-  const authorPeople = (showAuthorPicker ? [...candidates] : []).map(
-    ([pubkey, profile]) => ({
-      pubkey,
-      ...profile,
-    }),
-  );
-  const authorVerified = useVerifiedNames(
-    session,
-    [...candidates].map(([pubkey, profile]) => ({
-      pubkey,
-      isAgent: profile.isAgent || knownAgents.has(pubkey),
-    })),
-    {
-      key: query,
-      settled: showAuthorPicker && !!authorAnswer && !savedOnly,
-    },
-  );
-  const preference = useNamePreference();
-  const namedAuthors = withVerifiedNames(
-    authorPeople,
-    authorVerified,
-    profiles,
-    preference,
-  );
-  const authorNames = session.names.scope(
-    effectiveChannelId ? members : undefined,
-    namedAuthors.filter(
-      ({ pubkey }) =>
-        authorVerified.has(pubkey) && !profiles.get(pubkey)?.verified,
-    ),
-  );
-  // Match both verified names regardless of the display preference, retaining
-  // the profile and selectable-agent aliases the picker already accepted.
-  const originalAuthors = foldProfiles(
-    [...candidates.keys()].flatMap((pubkey) => {
-      const event = session.profiles.event?.(pubkey);
-      return event ? [event] : [];
-    }),
-  );
-  const rankedAuthors = namedAuthors.map((profile) => {
-    const { pubkey } = profile;
-    const original = originalAuthors.get(pubkey);
-    const found = authorNames(pubkey);
-    const verified =
-      profiles.get(pubkey)?.verified ?? authorVerified.get(pubkey);
-    const label =
-      (found?.source === "public-profile" && authorVerified.has(pubkey)
-        ? undefined
-        : found?.name) ?? profile.name;
-    const tier = Math.min(
-      ...[
-        label,
-        profile.name,
-        profile.username,
-        profile.fullName,
-        ...(profile.profileNames ?? []),
-        original?.name,
-        original?.username,
-        selectableAgents.get(pubkey)?.name,
-      ].map((alias) =>
-        alias === undefined
-          ? Infinity
-          : (matchPerson(alias, authorNeedle)?.tier ?? Infinity),
-      ),
-    );
-    return { pubkey, profile, label, verified, tier };
-  });
-  const authorChoices =
-    authorToken && showAuthorPicker && authorAnswer
-      ? rankedAuthors
-          .filter(({ tier }) => tier < 4)
-          .filter(
-            ({ pubkey }) =>
-              !archiveHides(session.archives, pubkey, session.viewer) &&
-              (!knownAgents.has(pubkey) || selectableAgents.has(pubkey)),
-          )
-          // Exact names survive the cap when the resolver reports ambiguity.
-          .sort(
-            (
-              { pubkey: left, profile: leftProfile, tier: leftTier },
-              { pubkey: right, profile: rightProfile, tier: rightTier },
-            ) =>
-              Number(rightTier === 0) - Number(leftTier === 0) ||
-              Number(!!leftProfile.isAgent || knownAgents.has(left)) -
-                Number(!!rightProfile.isAgent || knownAgents.has(right)) ||
-              Number(members.includes(right)) - Number(members.includes(left)),
-          )
-          .slice(0, 12)
-          .map(({ pubkey, profile, label, verified }) => ({
-            pubkey,
-            profile,
-            label,
-            // The name the label is not: a verified person's other verified
-            // name, else a handle that differs from the label.
-            name: verified
-              ? otherVerifiedName(verifiedLabel(verified, preference), verified)
-              : profile.username && profile.username !== label
-                ? `@${profile.username}`
-                : undefined,
-          }))
-          .map(({ pubkey, profile, label, name }, _, rows) => {
-            const agent = selectableAgents.get(pubkey);
-            const isAgent = !!agent || !!profile.isAgent;
-            // Rows that read alike name different people: a key label tells
-            // them apart, as in the recipient picker.
-            const alike = rows.filter(
-              (row) => row.label === label && row.name === name,
-            );
-            const detail = [
-              name,
-              alike.length > 1 &&
-                publicKeyLabels(alike.map((row) => row.pubkey)).get(
-                  pubkey.toLowerCase(),
-                ),
-            ]
-              .filter(Boolean)
-              .join(" · ");
-            return {
-              key: `author:${pubkey}`,
-              label,
-              ...(detail ? { detail } : {}),
-              icon: ChatCircleIcon,
-              avatar: {
-                src: avatarMedia(
-                  profile.picture ?? agent?.avatar,
-                  session.media,
-                ),
-                shape: isAgent ? ("squircle" as const) : ("circle" as const),
-              },
-              isAgent,
-              run: () => {
-                const conversation = /^in:/i.test(authorToken[0].trimStart());
-                const operator = conversation ? "in" : "from";
-                const tokenEnd = authorToken.index + authorToken[0].length;
-                selectChip(
-                  tokenEnd - authorToken[0].trimStart().length,
-                  tokenEnd,
-                  {
-                    operand: conversation ? `in:@${pubkey}` : `from:${pubkey}`,
-                    text: `${operator}:@${label}`,
-                    // Its first word reopens the picker on this person.
-                    edit: `${operator}:@${label.split(/\s/)[0]}`,
-                    label: `Remove ${conversation ? "conversation with" : "author"} ${label}`,
-                    title: npubEncode(pubkey),
-                  },
-                );
-              },
-            };
-          })
-      : [];
-  const publicChannels = usePublicChannelSearch(
-    session,
-    scopedChannelId || hasOperator || offline ? "" : parsed.text,
-    list.status === "ready",
-  );
-  // Scoped search passes no text, so the lookup is idle there.
-  const slowChannels = useDelayedSearch(publicChannels.loading);
-  const slowPeople = useDelayedSearch(peopleActive && personDirectory.loading);
-
-  const profileKey = withMentionedIds(
-    [
-      ...channels.flatMap((channel) =>
-        channel.channelType === "dm" ? (channel.participants ?? []) : [],
-      ),
-      ...search.messages.flatMap((message) => [
-        message.authorId,
-        ...(message.workflowOwnerId ? [message.workflowOwnerId] : []),
-      ]),
-      ...personDirectory.people.flatMap((person) =>
-        person.ownerPubkey ? [person.ownerPubkey] : [],
-      ),
-    ],
-    search.messages.map((message) => message.mentioned),
-  )
-    .sort()
-    .slice(0, 1024)
-    .join(":");
-  const profileGeneration = useProfileGeneration(session.profiles);
-  useEffect(() => {
-    void profileGeneration;
-    if (profileKey)
-      void session.profiles
-        .ensure(profileKey.split(":"), "background")
-        .catch(() => {});
-  }, [session, profileKey, profileGeneration]);
-  const needle = parsed.text.toLowerCase().replace(/^#/, "");
   // Read once per opening, so usage recorded while it is open cannot reorder it.
   const usage = useMemo(
     () => (usageScope ? readSearchUsage(usageScope) : noSearchUsage),
     [usageScope],
   );
-  const recentSearches = useMemo(
-    () => (usageScope ? readRecentSearches(usageScope) : []),
-    [usageScope],
-  );
-  const remember = () => {
-    if (usageScope && query.trim()) recordRecentSearch(usageScope, query);
-  };
-  const choose = (key: string, run: () => void) => () => {
-    if (usageScope) recordChoice(usageScope, needle, key);
-    remember();
-    cancelPersonOpen(key);
-    run();
-  };
   const messageableAgents = new Map(
-    agents.identities
-      .filter(canMessageAgent)
-      .map((agent) => [agent.pubkey, agent]),
+    agents.identities.map((agent) => [agent.pubkey, agent]),
+  );
+  const relationships = peopleRelationships(
+    list.channels,
+    new Set(messageableAgents.keys()),
   );
   const people: (PersonCandidate & { picture?: string | undefined })[] = [];
-  if (peopleActive) {
-    const relationships = peopleRelationships(
-      list.channels,
-      new Set(messageableAgents.keys()),
-    );
+  if (peopleActive || blankAuthorPicker) {
     const knownAgents = knownAgentPubkeys(profiles, {
       definitions: [],
       identities: agents.identities,
@@ -1269,25 +1161,441 @@ export function SearchResults({
       });
     }
   }
+  // An empty name lists the viewer, then the people they're closest to, in
+  // the order typed text lists People. `in:@` finds only a one-to-one DM, the
+  // viewer's own included, and a search inside one conversation only finds
+  // its members.
+  const conversationPicker = authorPrompt?.[1]?.toLowerCase() === "in:@";
+  const reachable = (pubkey: string) =>
+    !effectiveChannelId || members.includes(pubkey);
+  const selfDm = list.channels.some(
+    ({ channelType, huddle, participants }) =>
+      channelType === "dm" && !huddle && participants?.length === 0,
+  );
+  const closestAuthors = blankAuthorPicker
+    ? [
+        ...(session.viewer &&
+        reachable(session.viewer) &&
+        (!conversationPicker || selfDm)
+          ? [session.viewer]
+          : []),
+        ...rankPeople(
+          people.filter(
+            ({ pubkey, agent, relationship }) =>
+              !agent &&
+              reachable(pubkey) &&
+              (!conversationPicker || relationship === 0),
+          ),
+          "",
+          usage,
+          undefined,
+        )
+          .slice(0, AUTHOR_ROWS)
+          .map(({ person }) => person.pubkey),
+      ]
+    : [];
+  const knownAgents = new Set(agents.identities.map(({ pubkey }) => pubkey));
+  const selectableAgents = new Map(
+    agents.selectable.map((agent) => [agent.pubkey, agent]),
+  );
+  const remoteAuthors = searchedProfiles(
+    authorAnswer?.remote ?? [],
+    session.profiles.verifiedAuthority?.(),
+  );
+  const candidates = new Map([
+    ...[...closestAuthors, ...members].map(
+      (pubkey) =>
+        [
+          pubkey,
+          profiles.get(pubkey) ?? {
+            name: pubkey.slice(0, 10),
+            nameIsFallback: true,
+          },
+        ] as const,
+    ),
+    ...agents.selectable.map(
+      (agent) =>
+        [
+          agent.pubkey,
+          profiles.get(agent.pubkey) ?? {
+            name: agent.name,
+            isAgent: true as const,
+            ...(agent.avatar ? { picture: agent.avatar } : {}),
+          },
+        ] as const,
+    ),
+    ...remoteAuthors,
+  ]);
+  const authorPeople = (showAuthorPicker ? [...candidates] : []).map(
+    ([pubkey, profile]) => ({
+      pubkey,
+      ...profile,
+    }),
+  );
+  const authorVerified = useVerifiedNames(
+    session,
+    [...candidates].map(([pubkey, profile]) => ({
+      pubkey,
+      isAgent: profile.isAgent || knownAgents.has(pubkey),
+    })),
+    {
+      key: query,
+      settled: showAuthorPicker && !!authorAnswer && !savedOnly,
+    },
+  );
+  const preference = useNamePreference();
+  const namedAuthors = withVerifiedNames(
+    authorPeople,
+    authorVerified,
+    profiles,
+    preference,
+  );
+  const authorNames = session.names.scope(
+    effectiveChannelId ? members : undefined,
+    namedAuthors.filter(
+      ({ pubkey }) =>
+        authorVerified.has(pubkey) && !profiles.get(pubkey)?.verified,
+    ),
+  );
+  // Match both verified names regardless of the display preference, retaining
+  // the profile and selectable-agent aliases the picker already accepted.
+  const originalAuthors = foldProfiles(
+    [...candidates.keys()].flatMap((pubkey) => {
+      const event = session.profiles.event?.(pubkey);
+      return event ? [event] : [];
+    }),
+  );
+  const rankedAuthors = namedAuthors.map((profile) => {
+    const { pubkey } = profile;
+    const original = originalAuthors.get(pubkey);
+    const found = authorNames(pubkey);
+    const verified =
+      profiles.get(pubkey)?.verified ?? authorVerified.get(pubkey);
+    const label =
+      (found?.source === "public-profile" && authorVerified.has(pubkey)
+        ? undefined
+        : found?.name) ?? profile.name;
+    const tier = Math.min(
+      ...[
+        label,
+        profile.name,
+        profile.username,
+        profile.fullName,
+        ...(profile.profileNames ?? []),
+        original?.name,
+        original?.username,
+        selectableAgents.get(pubkey)?.name,
+      ].map((alias) =>
+        alias === undefined
+          ? Infinity
+          : (matchPerson(alias, authorNeedle)?.tier ?? Infinity),
+      ),
+    );
+    return { pubkey, profile, label, verified, tier };
+  });
+  const isAgentAuthor = (pubkey: string, profile: { isAgent?: boolean }) =>
+    !!profile.isAgent || knownAgents.has(pubkey);
+  const authorChoices =
+    authorToken && showAuthorPicker && authorAnswer
+      ? rankedAuthors
+          .filter(({ tier }) => tier < 4)
+          .filter(
+            ({ pubkey }) =>
+              !archiveHides(session.archives, pubkey, session.viewer) &&
+              (!knownAgents.has(pubkey) || selectableAgents.has(pubkey)) &&
+              (!blankAuthorPicker ||
+                !conversationPicker ||
+                closestAuthors.includes(pubkey) ||
+                !!relationships.dm(pubkey)),
+          )
+          // Exact names survive the cap when the resolver reports ambiguity.
+          .sort(
+            (
+              { pubkey: left, profile: leftProfile, tier: leftTier },
+              { pubkey: right, profile: rightProfile, tier: rightTier },
+            ) =>
+              Number(rightTier === 0) - Number(leftTier === 0) ||
+              Number(isAgentAuthor(left, leftProfile)) -
+                Number(isAgentAuthor(right, rightProfile)) ||
+              Number(members.includes(right)) - Number(members.includes(left)),
+          )
+          // An empty name fills People without crowding out Agents.
+          .filter(
+            ({ pubkey, profile }, index, rows) =>
+              index <
+              AUTHOR_ROWS +
+                (blankAuthorPicker && isAgentAuthor(pubkey, profile)
+                  ? rows.findIndex((row) =>
+                      isAgentAuthor(row.pubkey, row.profile),
+                    )
+                  : 0),
+          )
+          .map(({ pubkey, profile, label, verified }) => ({
+            pubkey,
+            profile,
+            label,
+            // The name the label is not: a verified person's other verified
+            // name, else a handle that differs from the label.
+            name: verified
+              ? otherVerifiedName(verifiedLabel(verified, preference), verified)
+              : profile.username && profile.username !== label
+                ? `@${profile.username}`
+                : undefined,
+          }))
+          .map(({ pubkey, profile, label, name }, _, rows) => {
+            const agent = selectableAgents.get(pubkey);
+            const isAgent = !!agent || !!profile.isAgent;
+            // Rows that read alike name different people: a key label tells
+            // them apart, as in the recipient picker.
+            const alike = rows.filter(
+              (row) => row.label === label && row.name === name,
+            );
+            const detail = [
+              name,
+              alike.length > 1 &&
+                publicKeyLabels(alike.map((row) => row.pubkey)).get(
+                  pubkey.toLowerCase(),
+                ),
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            const self = pubkey === session.viewer;
+            return {
+              key: `author:${pubkey}`,
+              label: self ? `${label} (you)` : label,
+              ...(detail ? { detail } : {}),
+              icon: ChatCircleIcon,
+              avatar: {
+                src: avatarMedia(
+                  profile.picture ?? agent?.avatar,
+                  session.media,
+                ),
+                shape: isAgent ? ("squircle" as const) : ("circle" as const),
+              },
+              isAgent,
+              run: () => {
+                const conversation = /^in:/i.test(authorToken[0].trimStart());
+                const tokenEnd = authorToken.index + authorToken[0].length;
+                selectChip(
+                  tokenEnd - authorToken[0].trimStart().length,
+                  tokenEnd,
+                  // The viewer chips as a typed `from:me` does.
+                  (self && !conversation
+                    ? restoreChips("from:me").chips[0]
+                    : undefined) ??
+                    personChip(conversation ? "in" : "from", pubkey, label),
+                );
+              },
+            };
+          })
+      : [];
+  const publicChannels = usePublicChannelSearch(
+    session,
+    scopedChannelId || hasOperator || offline ? "" : parsed.text,
+    list.status === "ready",
+  );
+  // Scoped search passes no text, so the lookup is idle there.
+  const slowChannels = useDelayedSearch(publicChannels.loading);
+  const slowPeople = useDelayedSearch(peopleActive && personDirectory.loading);
+
+  const profileKey = withMentionedIds(
+    [
+      ...channels.flatMap((channel) =>
+        channel.channelType === "dm" ? (channel.participants ?? []) : [],
+      ),
+      ...messageHits.flatMap((message) => [
+        message.authorId,
+        ...(message.workflowOwnerId ? [message.workflowOwnerId] : []),
+      ]),
+      ...personDirectory.people.flatMap((person) =>
+        person.ownerPubkey ? [person.ownerPubkey] : [],
+      ),
+      ...(search.namedAuthor ? [search.namedAuthor] : []),
+      ...[
+        isViewerHandle(parsed.from ?? "")
+          ? (session.viewer ?? "")
+          : (parsed.from ?? ""),
+        operatorPersonKey ?? "",
+      ].filter(isHexPubkey),
+    ],
+    messageHits.map((message) => message.mentioned),
+  )
+    .sort()
+    .slice(0, 1024)
+    .join(":");
+  const profileGeneration = useProfileGeneration(session.profiles);
+  useEffect(() => {
+    void profileGeneration;
+    if (profileKey)
+      void session.profiles
+        .ensure(profileKey.split(":"), "background")
+        .catch(() => {});
+  }, [session, profileKey, profileGeneration]);
+  // A finished filter that picking would chip shows as that chip. A name
+  // chips as the person or conversation search resolved it to, and a person's
+  // chip waits for their profile, which names it.
+  const namedIn = operatorChannelId && inOperand(inMatches[0]);
+  const namedAuthor =
+    profiles.get(search.namedAuthor ?? "") && `from:${search.namedAuthor}`;
+  const namedOperands: Record<string, string | undefined> = {
+    from: namedAuthor,
+    in: namedIn,
+  };
+  const resolvedFilters = asking
+    ? []
+    : finishedFilters(query, chipPrefix.length)
+        // Searching one conversation ignores `in:`.
+        .filter(({ kind }) => !scopedChannelId || kind !== "in")
+        .flatMap((filter) => {
+          // A key waits for the profile that names its chip.
+          const key = filter.token
+            .slice(filter.kind.length + 1)
+            .replace(/^@/, "");
+          if (isHexPubkey(key) && !profiles.get(key)) return [];
+          const chip =
+            restoreChips(filter.token).chips[0] ??
+            restoreChips(namedOperands[filter.kind] ?? "").chips[0];
+          return chip ? [{ ...filter, chip }] : [];
+        });
+  const resolvedKey =
+    resolvedFilters.length > 0 &&
+    `${query}\n${resolvedFilters.map(({ chip }) => chip.operand).join(" ")}`;
+  const chipCaret = useRef<{ value: string; at: number }>(undefined);
+  // Ahead of the chip's effect, so it reads the caret the chip computed only
+  // once the shortened text has rendered.
+  useLayoutEffect(() => {
+    const pending = chipCaret.current;
+    chipCaret.current = undefined;
+    const field = input.current;
+    if (
+      pending &&
+      field instanceof HTMLInputElement &&
+      field.value === pending.value
+    )
+      field.setSelectionRange(pending.at, pending.at);
+  });
+  // Choosing rewrites the query, so it waits for the render that resolved it,
+  // before paint, so a key typed in between isn't lost. A token at the caret
+  // may still be growing, like `from:me` on the way to `from:megan`, so it
+  // waits for a space typed after it. It can land after focus moved on, so it
+  // leaves focus where it is.
+  const chipResolvedFilter = useEffectEvent(() => {
+    const field = input.current;
+    const caret =
+      field instanceof HTMLInputElement && field === document.activeElement
+        ? chipPrefix.length + (field.selectionEnd ?? 0)
+        : undefined;
+    const filter = resolvedFilters.find(({ end }) => end !== caret);
+    if (!filter) return;
+    if (caret !== undefined) {
+      // The chip takes its token and the space after it out of the text, and
+      // a caret past them keeps its place in what's left.
+      const cut = query.length - query.slice(filter.end).trimStart().length;
+      const at =
+        caret <= filter.start
+          ? caret
+          : caret < cut
+            ? filter.start
+            : caret - (cut - filter.start);
+      chipCaret.current = {
+        value: query.slice(chipPrefix.length, filter.start) + query.slice(cut),
+        at: at - chipPrefix.length,
+      };
+    }
+    selectChip(filter.start, filter.end, filter.chip, false);
+  });
+  useLayoutEffect(() => {
+    if (resolvedKey) chipResolvedFilter();
+  }, [resolvedKey]);
+  const needle = parsed.text.toLowerCase().replace(/^#/, "");
+  const recentSearches = useMemo(
+    () => (usageScope ? readRecentSearches(usageScope) : []),
+    [usageScope],
+  );
+  const remember = () => {
+    if (usageScope && query.trim()) recordRecentSearch(usageScope, query);
+  };
+  const choose =
+    (key: string, run: () => void, record = true) =>
+    () => {
+      if (usageScope && record) recordChoice(usageScope, needle, key);
+      remember();
+      cancelPersonOpen(key);
+      run();
+    };
   // Several passes below rank the same names; rank each once per render.
   const ranks = new Map<string, MatchRank | undefined>();
   const rankName = (label: string) => {
     if (!ranks.has(label)) ranks.set(label, matchRank(label, needle));
     return ranks.get(label);
   };
+  // Typed words split as `matchName` splits them, so "bkay, rjord" (as a DM's
+  // name is written) and "@bkay" match a member's name too.
+  const typedWords = needle.split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean);
+  const conversationRanks = new Map<string, MatchRank | undefined>();
+  /** How a conversation's name matches, or for a group DM, its members'
+   * names: a looser match (`MatchRank.words`) than any word match on its
+   * name.
+   * Ranked once per conversation per render. */
+  const conversationRank = (channel: ChannelSummary) => {
+    if (conversationRanks.has(channel.id))
+      return conversationRanks.get(channel.id);
+    let rank = rankName(names.get(channel.id) ?? channel.name);
+    const aliases = memberNames.get(channel.id);
+    // Letters merely in order on the name are looser than words on members'.
+    if (
+      (rank === undefined || rank > MatchRank.words) &&
+      aliases &&
+      typedWords.length &&
+      typedWords.every((word) =>
+        aliases.some((alias) => {
+          const found = matchRank(alias, word);
+          return found !== undefined && found <= MatchRank.wordStart;
+        }),
+      )
+    )
+      rank = MatchRank.words;
+    conversationRanks.set(channel.id, rank);
+    return rank;
+  };
+  // A DM shown as one person (agents beside a person go unnamed) whose person
+  // is archived or being deleted stays findable, marked and after every live
+  // person.
+  const archivedDm = (channel: ChannelSummary) => {
+    if (channel.channelType !== "dm") return false;
+    const named = dmNamedParticipants(channel.participants ?? [], profiles);
+    return named.length === 1 && agentUnavailable(session, named[0] ?? "");
+  };
+  // Until the archive list is read, an archived person looks live, so a pick
+  // of a person or DM could replace a live pick. Offline the list is never
+  // read, even when the store reports unavailable.
+  const archiveStatus = session.archives?.snapshot().status;
+  const archivesSettled =
+    !offline &&
+    (!archiveStatus ||
+      archiveStatus === "ready" ||
+      archiveStatus === "unavailable");
   // What the viewer chose before for this typed text. Only candidates that
-  // match count, so a stale choice cannot add a row.
+  // match count, so a stale choice cannot add a row, and an archived DM's
+  // pick neither leads nor shadows an older live one.
   const picked = usage.pick(
     needle,
     new Set([
       ...channels
         .filter(
-          ({ id }) =>
-            parsed.text && rankName(names.get(id) ?? "") !== undefined,
+          (channel) =>
+            parsed.text &&
+            !archivedDm(channel) &&
+            conversationRank(channel) !== undefined,
         )
         .map(({ id }) => `channel:${id}`),
       ...publicChannels.channels.map(({ id }) => `channel:${id}`),
       ...pages.map(({ key }) => key),
+      ...supplementAnswers.flatMap(({ rows }) =>
+        rows
+          .filter((row) => supplements?.pagePresentation(row.target))
+          .map(({ key }) => key),
+      ),
       ...people.map(({ pubkey }) => personKey(pubkey)),
     ]),
   );
@@ -1295,10 +1603,27 @@ export function SearchResults({
   // The store matches public channels by the same rule (`matchRank`).
   // The shared search order, with archived channels half a step behind live
   // ones in the same place.
-  const rankOf = (label: string, key: string, archived?: boolean) => {
-    const rank = rankName(label) ?? MatchRank.words + 1;
-    return searchOrder(usage, picked, { key, rank }) + (archived ? 0.5 : 0);
+  const orderOf = (
+    rank: MatchRank | undefined,
+    key: string,
+    archived?: boolean,
+  ) => {
+    const order = searchOrder(usage, picked, {
+      key,
+      rank: rank ?? MatchRank.inOrder + 1,
+    });
+    // Usage lifts letters merely in order at most halfway to a word match,
+    // such as a group DM found by its members' names, keeping their usage
+    // order; an exact name or the viewer's own choice for this text (below 0)
+    // still leads.
+    const capped =
+      rank === MatchRank.inOrder && order >= 0
+        ? MatchRank.inOrder - (MatchRank.inOrder - order) / 2
+        : order;
+    return capped + (archived ? 0.5 : 0);
   };
+  const rankOf = (label: string, key: string, archived?: boolean) =>
+    orderOf(rankName(label), key, archived);
   /** Whether a search order is an exact name, live (-2) or archived (-1.5). */
   const exact = (rank: number) => rank < -1;
   const byMatch = <T,>(rows: readonly T[], rank: (row: T) => number) =>
@@ -1307,8 +1632,8 @@ export function SearchResults({
       .sort((a, b) => a.rank - b.rank)
       .map(({ row }) => row);
   const channelRank = (channel: ChannelSummary) =>
-    rankOf(
-      names.get(channel.id) ?? channel.name,
+    orderOf(
+      conversationRank(channel),
       `channel:${channel.id}`,
       channel.archived,
     );
@@ -1317,15 +1642,13 @@ export function SearchResults({
       (channel) =>
         parsed.text &&
         !sidebarHidden(channel) &&
-        rankName(names.get(channel.id) ?? "") !== undefined,
+        conversationRank(channel) !== undefined,
     ),
     channelRank,
   );
   // One of the viewer's own agents leads with its "New chat" row. Its
   // existing chats follow that row, and its DM comes after them: chats, not
-  // DMs, are where the viewer works with their agents. Removing DM-listed
-  // people below only lifts the rest, so a row shown here still shows in the
-  // Agents group.
+  // DMs, are where the viewer works with their agents.
   const bestieDmId = useBestieConversation(session);
   const newChats = new Map(
     rankPeople(
@@ -1357,24 +1680,47 @@ export function SearchResults({
       agent ? agent.score + 0.5 : -Infinity,
     );
   };
-  const directMessageResults = byMatch(
-    matchingAll.filter((channel) => channel.channelType === "dm"),
-    dmRank,
-  ).slice(0, 8);
-  // A person whose DM row already shows needs no second row to the same
-  // place. An agent's "New chat" row goes somewhere else, so it stays.
-  const listedDms = new Set(
-    directMessageResults.flatMap((channel) =>
-      channel.participants?.length === 1 && !dmAgent(channel)
-        ? channel.participants
-        : [],
-    ),
+  // A DM chosen before for this text is now reached through its person's
+  // row, which keeps the choice. An agent's DM keeps its own row and choice.
+  const pickedDm = channels.find(
+    (channel) =>
+      `channel:${channel.id}` === picked &&
+      channel.channelType === "dm" &&
+      channel.participants?.length === 1 &&
+      !dmAgent(channel),
   );
-  const rankedPeople = rankPeople(
-    people.filter(({ pubkey }) => !listedDms.has(pubkey)),
-    peopleNeedle,
-    usage,
-    picked,
+  const pickedPerson = pickedDm?.participants?.[0]
+    ? personKey(pickedDm.participants[0])
+    : picked;
+  const rankedPeople = rankPeople(people, peopleNeedle, usage, pickedPerson);
+  // Each person's live one-to-one DM, the one their row opens.
+  const liveDms = useMemo(() => {
+    const map = new Map<string, ChannelSummary>();
+    for (const channel of list.channels) {
+      const [only] = channel.participants ?? [];
+      if (
+        channel.channelType === "dm" &&
+        !channel.archived &&
+        channel.participants?.length === 1 &&
+        only &&
+        !map.has(only)
+      )
+        map.set(only, channel);
+    }
+    return map;
+  }, [list.channels]);
+  // A person's row opens your live DM with them, so that DM needs no row of
+  // its own. An agent's "New chat" row goes somewhere else, so its DM stays.
+  const listedPeople = new Set(rankedPeople.map(({ person }) => person.pubkey));
+  const directMessageResults = byMatch(
+    matchingAll.filter(
+      (channel) =>
+        channel.channelType === "dm" &&
+        (dmAgent(channel) ||
+          channel.participants?.length !== 1 ||
+          !listedPeople.has(channel.participants[0] ?? "")),
+    ),
+    dmRank,
   );
   // Solo chats, by name or by a shown agent among their members. A chat whose
   // name is the exact text comes first. Chats with that agent come next, in
@@ -1442,6 +1788,109 @@ export function SearchResults({
       ? `Chat with ${agent.label}`
       : "Chat";
   };
+  // A DM's or chat's own newest unread message, as the Inbox shows it.
+  const inbox = useSyncExternalStore(
+    session.unread.subscribeInbox,
+    session.unread.inbox,
+    session.unread.inbox,
+  );
+  const muted = useSyncExternalStore(
+    session.sidebarPreferences.subscribe,
+    () => confirmedMutes(session.sidebarPreferences.snapshot()),
+    () => confirmedMutes(session.sidebarPreferences.snapshot()),
+  );
+  const latestUnread = new Map<string, InboxItem>();
+  for (const item of inbox.items) {
+    const kept = latestUnread.get(item.channelId);
+    if (
+      item.id === `${item.channelId}:${item.channelId}` &&
+      (!kept || item.createdAt > kept.createdAt)
+    )
+      latestUnread.set(item.channelId, item);
+  }
+  const authorName = (
+    {
+      authorId,
+      workflowOwnerId,
+    }: { authorId: string; workflowOwnerId?: string | undefined },
+    channel: ChannelSummary,
+  ) => {
+    const displayId = workflowOwnerId ?? authorId;
+    const resolved = resolveName(
+      displayId,
+      profiles.get(displayId)?.name ?? displayId.slice(0, 10),
+      channel.members ?? noMembers,
+    );
+    return workflowOwnerId ? workflowLabel(resolved) : resolved;
+  };
+  // A DM you haven't read shows its newest message and says it is unread,
+  // wherever its row is. Muted DMs stay quiet, as in the sidebar.
+  const unreadDms = useUnreadChannelIds(
+    session.unread,
+    JSON.stringify(
+      list.channels.flatMap(({ id, channelType }) =>
+        channelType === "dm" && id !== currentChannelId ? [id] : [],
+      ),
+    ),
+  );
+  const unreadDm = (channel: ChannelSummary) =>
+    channel.channelType === "dm" &&
+    !channel.archived &&
+    unreadDms.has(channel.id) &&
+    !muted.includes(channel.id);
+  // An unread preview keeps a DM's archived mark.
+  const markArchived = (channel: ChannelSummary, preview: string) =>
+    archivedDm(channel) ? `Archived · ${preview}` : preview;
+  const unreadBadge = (channel: ChannelSummary | undefined) =>
+    channel && unreadDm(channel)
+      ? { trailing: <Badge size="xs">Unread</Badge> }
+      : {};
+  // A conversation with someone says when it was last active, or its newest
+  // message while unread; only a group conversation names who wrote it.
+  const lastMessage = (channel: ChannelSummary) => {
+    const latest = unreadDm(channel) ? latestUnread.get(channel.id) : undefined;
+    if (latest?.preview.trim())
+      return markArchived(
+        channel,
+        (channel.members?.length ?? 0) > 2
+          ? `${authorName(latest, channel)}: ${latest.preview}`
+          : latest.preview,
+      );
+    if (archivedDm(channel)) return "Archived";
+    return channel.lastActivityAt
+      ? `Last message ${relativeTimestamp(channel.lastActivityAt)}`
+      : "Direct message";
+  };
+  // A DM shows who it is with, as its sidebar row does: the avatar of its one
+  // other member (squircle for an agent), or the people icon when it has more,
+  // agents included.
+  const dmFace = (
+    channel: ChannelSummary,
+  ): Pick<SearchDestination, "icon" | "avatar"> => {
+    const identity =
+      channel.channelType === "dm" && dmIdentity(channel.participants ?? []);
+    if (!identity) return { icon: channelIcon(channel) };
+    if (!("face" in identity)) return { icon: UsersIcon };
+    const pubkey = identity.face;
+    const profile = profiles.get(pubkey);
+    const agent =
+      !!profile?.isAgent ||
+      knownAgents.has(pubkey) ||
+      messageableAgents.has(pubkey) ||
+      sessionAgents.has(pubkey);
+    return {
+      icon: ChatCircleIcon,
+      avatar: {
+        src: avatarMedia(
+          profile?.picture ??
+            messageableAgents.get(pubkey)?.avatar ??
+            sessionAgents.get(pubkey)?.avatar,
+          session.media,
+        ),
+        shape: agent ? "squircle" : "circle",
+      },
+    };
+  };
   const conversationDestination = (
     channel: ChannelSummary,
   ): SearchDestination => {
@@ -1463,11 +1912,11 @@ export function SearchResults({
               : "Public chat · not joined"
             : "Public channel · not joined"
           : channel.channelType === "dm"
-            ? "Direct message"
+            ? lastMessage(channel)
             : channel.channelType === "solo"
               ? soloDetail(channel)
               : "Conversation",
-      icon: channelIcon(channel),
+      ...dmFace(channel),
       kind:
         channel.channelType === "dm"
           ? "person"
@@ -1479,7 +1928,14 @@ export function SearchResults({
         channelId: channel.id,
         about: channel.description,
       },
-      run: choose(key, () => openConversation(channel.id)),
+      // A pick of an archived DM would replace a live pick for this text.
+      run: choose(
+        key,
+        () => openConversation(channel.id),
+        channel.channelType !== "dm" ||
+          (archivesSettled && !archivedDm(channel)),
+      ),
+      ...unreadBadge(channel),
     };
   };
   // Channel rows add how many members they have, when the roster is known.
@@ -1543,9 +1999,7 @@ export function SearchResults({
         (agent &&
           !session.agentChoices
             .snapshot()
-            .identities.some(
-              (item) => canMessageAgent(item) && item.pubkey === pubkey,
-            )))
+            .identities.some((item) => item.pubkey === pubkey)))
     ) {
       setPersonOpen({
         name,
@@ -1588,48 +2042,58 @@ export function SearchResults({
   }: (typeof rankedPeople)[number]): SearchDestination & {
     score: number;
   } => {
-    const matches = matchPerson(person.label, peopleNeedle)?.positions;
+    const matches = matchPerson(
+      person.label,
+      peopleNeedle,
+      peopleSearch,
+    )?.positions;
     const key = personKey(person.pubkey);
     const newSession = !!openAgentSession && sessionAgents.has(person.pubkey);
-    const dm = !!directMessageWith(list.channels, person.pubkey);
+    const dm = liveDms.get(person.pubkey);
+    const status = newSession
+      ? "New chat"
+      : dm
+        ? lastMessage(dm)
+        : "Start a direct message";
     return {
       key,
       label: person.label,
       ...(matches?.length ? { matches } : {}),
-      detail: [
-        person.fullName,
-        person.username && `@${person.username}`,
-        newSession
-          ? "New chat"
-          : dm
-            ? "Direct message"
-            : "Start a direct message",
-      ]
-        .filter(Boolean)
-        .join(" · "),
+      // An unread DM shows its newest message alone, as Unread rows do, so
+      // names don't truncate it.
+      detail:
+        !newSession && dm && unreadDm(dm)
+          ? status
+          : [person.fullName, person.username && `@${person.username}`, status]
+              .filter(Boolean)
+              .join(" · "),
       icon: ChatCircleIcon,
       avatar: {
         src: avatarMedia(person.picture, session.media),
         shape: person.agent ? "squircle" : "circle",
       },
       score,
-      peek: { kind: "person", pubkey: person.pubkey },
-      run: choose(key, () =>
-        newSession
-          ? openAgentSession(person.pubkey)
-          : void openPerson(person.pubkey, person.label, person.agent),
+      ...(!newSession && unreadBadge(dm)),
+      // A row that opens your DM previews that conversation.
+      peek:
+        dm && !newSession
+          ? { kind: "channel", channelId: dm.id, about: dm.description }
+          : { kind: "person", pubkey: person.pubkey },
+      run: choose(
+        key,
+        () =>
+          newSession
+            ? openAgentSession(person.pubkey)
+            : void openPerson(person.pubkey, person.label, person.agent),
+        archivesSettled,
       ),
     };
   };
-  const personResults = rankedPeople
-    .filter(({ person }) => !person.agent)
-    .slice(0, PERSON_ROWS)
-    .map(personDestination);
   // The viewer's Bestie is reached through its DM, so that DM follows its
   // "New chat" row directly rather than its chats; other agents keep #1471's
   // order. The row finds Bestie by any of its names (with or without "@"), so
   // its DM comes from the eligible channels, after the hidden-DM rule but
-  // before the label match and the Direct messages cap, and shows only beside
+  // before the label match and the People cap, and shows only beside
   // Bestie's shown "New chat" row. Top results keeps the two together where
   // it cuts the Agents group short.
   const bestieDm = channels.find(
@@ -1664,20 +2128,92 @@ export function SearchResults({
   const dmResults = directMessageResults.filter(
     (channel) => !bestieShown || channel.id !== bestieDm?.id,
   );
+  // People and the conversations you have with them are one list, in the
+  // People order: a one-to-one DM is the closest relationship (band 0) and a
+  // group DM the next (band 1), as the exact name and the earlier pick lead
+  // either way. A DM found only by a looser match than a later word (inside a
+  // word, initials, words in any order) follows every person, and a DM with
+  // an archived person follows those. Equal places put the most recent conversation first.
+  const recency = (channel: ChannelSummary | undefined) =>
+    channel ? (channel.lastActivityAt ?? channel.updatedAt ?? 0) : 0;
+  const dmOrder = (channel: ChannelSummary) => {
+    const rank = conversationRank(channel);
+    const band = archivedDm(channel)
+      ? 6
+      : rank === MatchRank.exact || `channel:${channel.id}` === picked
+        ? 0
+        : rank === undefined || rank > MatchRank.wordStart
+          ? 5
+          : (channel.participants?.length ?? 0) > 1
+            ? 1
+            : 0;
+    return band * 10 + dmRank(channel);
+  };
+  // People match by username and verified full name too, so the group grades
+  // by the best match among its shown rows, not the label of its first row: a
+  // person's own match, or a DM's match on its name. A name that starts with
+  // the text, a later word or the words in any order, or else part of a name.
+  const personTier = (rank: number) =>
+    rank <= MatchRank.prefix
+      ? rank
+      : rank <= 4
+        ? MatchRank.wordStart
+        : MatchRank.substring;
+  const shownPeople = [
+    ...rankedPeople
+      .filter(({ person }) => !person.agent)
+      .map((row) => ({
+        order: row.order,
+        recent: recency(liveDms.get(row.person.pubkey)),
+        archived: false,
+        tier: personTier(row.rank),
+        match: personTier(row.rank),
+        row: () => personDestination(row),
+      })),
+    // An archived DM never sets People's grade or lifts it above another
+    // group's match.
+    ...dmResults.map((channel) => ({
+      order: dmOrder(channel),
+      recent: recency(channel),
+      archived: archivedDm(channel),
+      match: conversationRank(channel) ?? MatchRank.substring,
+      tier: archivedDm(channel)
+        ? MatchRank.substring
+        : (conversationRank(channel) ?? MatchRank.substring),
+      row: () => ({
+        ...conversationDestination(channel),
+        score: archivedDm(channel) ? dmOrder(channel) : dmRank(channel),
+      }),
+    })),
+  ]
+    .sort((a, b) => a.order - b.order || b.recent - a.recent)
+    .slice(0, PERSON_ROWS);
+  const personResults = shownPeople.map(({ row }) => row());
+  const peopleTier = shownPeople.length
+    ? Math.min(...shownPeople.map(({ tier }) => tier))
+    : undefined;
+  // People of only archived DMs keep their weak grade but say how they match.
+  const peopleReason =
+    shownPeople.length > 0 && shownPeople.every(({ archived }) => archived)
+      ? Math.min(...shownPeople.map(({ match }) => match))
+      : undefined;
   const suggestions = channels
     .filter(
       (channel) =>
         joined(channel) && !channel.archived && !sidebarHidden(channel),
     )
+    // DMs with archived people follow live conversations.
     .sort(
       (a, b) =>
+        Number(archivedDm(a)) - Number(archivedDm(b)) ||
         (b.lastActivityAt ?? b.updatedAt ?? 0) -
-        (a.lastActivityAt ?? a.updatedAt ?? 0),
+          (a.lastActivityAt ?? a.updatedAt ?? 0),
     );
   // Other unread conversations lead an empty search, so Enter opens the
   // first, unless turned off: DMs, then mentions of you, then threads you're
   // in, then the rest, each most recent first. Muted ones stay quiet, as in
-  // the app's unread indicator, except for a mention of you.
+  // the app's unread indicator, except for a mention of you or a message
+  // marked unread, which keeps its own tier.
   const unreadFirst = useUnreadFirstPreference().enabled;
   const unreadIds = useUnreadChannelIds(
     session.unread,
@@ -1691,22 +2227,13 @@ export function SearchResults({
       ),
     ),
   );
-  // A DM's or chat's own newest unread message, as the Inbox shows it.
-  const inbox = useSyncExternalStore(
-    session.unread.subscribeInbox,
-    session.unread.inbox,
-    session.unread.inbox,
-  );
-  const muted = useSyncExternalStore(
-    session.sidebarPreferences.subscribe,
-    () => confirmedMutes(session.sidebarPreferences.snapshot()),
-    () => confirmedMutes(session.sidebarPreferences.snapshot()),
-  );
   const isUnread = ({ id }: ChannelSummary) =>
     unreadFirst &&
     id !== currentChannelId &&
     unreadIds.has(id) &&
-    (!muted.includes(id) || !!reasons.get(id)?.mention);
+    (!muted.includes(id) ||
+      !!reasons.get(id)?.mention ||
+      !!reasons.get(id)?.marked);
   const tier = ({ id, channelType }: ChannelSummary) =>
     channelType === "dm"
       ? 0
@@ -1726,15 +2253,6 @@ export function SearchResults({
       unreadChannels.map(({ id, channelType }) => [id, channelType === "dm"]),
     ),
   );
-  const latestUnread = new Map<string, InboxItem>();
-  for (const item of inbox.items) {
-    const kept = latestUnread.get(item.channelId);
-    if (
-      item.id === `${item.channelId}:${item.channelId}` &&
-      (!kept || item.createdAt > kept.createdAt)
-    )
-      latestUnread.set(item.channelId, item);
-  }
   const threadAuthors = [
     ...new Set(
       [
@@ -1756,21 +2274,6 @@ export function SearchResults({
         .ensure(threadAuthors.split(":"), "background")
         .catch(() => {});
   }, [session, threadAuthors, profileGeneration]);
-  const authorName = (
-    {
-      authorId,
-      workflowOwnerId,
-    }: { authorId: string; workflowOwnerId?: string | undefined },
-    channel: ChannelSummary,
-  ) => {
-    const displayId = workflowOwnerId ?? authorId;
-    const resolved = resolveName(
-      displayId,
-      profiles.get(displayId)?.name ?? displayId.slice(0, 10),
-      channel.members ?? noMembers,
-    );
-    return workflowOwnerId ? workflowLabel(resolved) : resolved;
-  };
   // The preview beside the row shows its latest messages, so the row names
   // its kind, as a search result does.
   const suggestion = (channel: ChannelSummary): SearchDestination => {
@@ -1782,9 +2285,12 @@ export function SearchResults({
       ...destination,
       detailIcon: ThreadIcon,
       detailIconLabel: "Thread reply",
-      detail: thread.preview.trim()
-        ? `${name}: ${thread.preview}`
-        : `${name} replied in a thread`,
+      detail: markArchived(
+        channel,
+        thread.preview.trim()
+          ? `${name}: ${thread.preview}`
+          : `${name} replied in a thread`,
+      ),
       run: choose(destination.key, () =>
         openConversation(channel.id, thread.rootId, thread.rootId),
       ),
@@ -1809,9 +2315,12 @@ export function SearchResults({
     // Only a group conversation names who wrote it.
     const shown =
       latest?.preview.trim() &&
-      ((channel.members?.length ?? 0) > 2
-        ? `${authorName(latest, channel)}: ${latest.preview}`
-        : latest.preview);
+      markArchived(
+        channel,
+        (channel.members?.length ?? 0) > 2
+          ? `${authorName(latest, channel)}: ${latest.preview}`
+          : latest.preview,
+      );
     const tag =
       channel.channelType === "dm"
         ? "DM"
@@ -1861,16 +2370,16 @@ export function SearchResults({
       : name;
   };
   const terms = useMemo(() => searchTerms(parsed.text), [parsed.text]);
-  // The search whose results the person has started moving through: a
-  // rerank that lands after that is dropped. Moving through one
-  // conversation's hits doesn't hold the next search's.
-  const [movedFor, setMovedFor] = useState<string>();
-  if (movedFor !== undefined && movedFor !== searchKey) setMovedFor(undefined);
+  const authorKind =
+    parsed.from && session.searchFrom
+      ? parseAuthorKindFilter(parsed.from)
+      : undefined;
   const rerank = useMessageRerank({
     decisions,
     community,
     query: parsed.text,
-    messages: search.messages,
+    authorKind,
+    messages: messageHits,
     enabled:
       rerankable && !!parsed.text && !search.newestFirst && !search.loading,
     facts: (message) => {
@@ -1896,17 +2405,41 @@ export function SearchResults({
         member: !!channel && joined(channel),
       };
     },
-    held: movedFor === searchKey,
+    held: movedFor === searchKey || releasedRef.current === searchKey,
   });
-  const messages: SearchDestination[] = rerank.messages.map((message) => {
+  // Under device rows, the relay's join once, already reranked. A rerank
+  // that runs past RERANK_WAIT lets them in as they came and is dropped.
+  // Once they join, the search is released: a later rerank, for hits that
+  // changed, can't take them away again.
+  const deviceIds = new Set(
+    nextMerge ? nextMerge.device.map(({ id }) => id) : [],
+  );
+  const deviceShown = rerank.messages.filter(({ id }) => deviceIds.has(id));
+  const joining =
+    releasedRef.current !== searchKey &&
+    deviceShown.length > 0 &&
+    deviceShown.length < rerank.messages.length;
+  const waiting = joining && rerank.pending;
+  useLayoutEffect(() => {
+    if (joining && !waiting) releasedRef.current = searchKey;
+  });
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setTimeout(() => {
+      releasedRef.current = searchKey;
+      release();
+    }, RERANK_WAIT);
+    return () => clearTimeout(timer);
+  }, [waiting, searchKey]);
+  const shownHits = waiting ? deviceShown : rerank.messages;
+  const messages: SearchDestination[] = shownHits.map((message) => {
     // Every listed hit's channel is readable here, with settled metadata.
     const channel = session.channels.get?.(message.channelId);
     const displayId = message.workflowOwnerId ?? message.authorId;
     const name = resolveName(
       displayId,
       profiles.get(displayId)?.name ?? displayId.slice(0, 10),
-      list.channels.find((channel) => channel.id === message.channelId)
-        ?.members ?? noMembers,
+      channel?.members ?? noMembers,
     );
     const text = message.text || message.preview;
     const shown = snippet(text, terms);
@@ -1990,49 +2523,22 @@ export function SearchResults({
           },
         })
       : undefined;
+  const filters = guideOpen ? guide : (typedFilter?.filters ?? []);
   /** Types `text` after what's typed: a filter for its picker to complete,
    * or a whole one to try, which ends with a space for typing to carry on.
-   * `ask:` leads instead, keeping the rest as the question. */
+   * `ask:` leads instead, keeping the rest as the question. A filter name
+   * being typed gives way to the filter. */
   const addFilter = (text: string, whole = false) => {
+    const typed = typedFilter
+      ? visibleQuery.slice(0, -typedFilter.typed.length)
+      : visibleQuery;
     if (text.startsWith("ask:"))
-      setChipQuery(
-        chips,
-        text === "ask:" ? `ask: ${visibleQuery.trim()}` : text,
-      );
+      setChipQuery(chips, text === "ask:" ? `ask: ${typed.trim()}` : text);
     else
       updateDisplayQuery(
-        `${visibleQuery.trimEnd()}${visibleQuery.trim() ? " " : ""}${text}${whole ? " " : ""}`,
+        `${typed.trimEnd()}${typed.trim() ? " " : ""}${text}${whole ? " " : ""}`,
       );
     input.current?.focus();
-  };
-  const sampleChannel = channels.find(
-    (channel) =>
-      channel.channelType !== "dm" &&
-      channel.channelType !== "solo" &&
-      !channel.archived,
-  )?.name;
-  const filters = guideOpen
-    ? guideFilters({
-        channel: sampleChannel,
-        ask: !!openAsk && !offline,
-        agent: askAgent?.name,
-        scoped: !!scopedChannelId,
-      })
-    : [];
-  const guideGroup: SearchGroup = {
-    label: "Filters",
-    why: "Type one, or press ↵ to add it",
-    destinations: filters.map((filter) => ({
-      key: `guide:${filter.key}`,
-      label: filter.label,
-      // A filter with no example here has no second line.
-      ...(filter.examples.length
-        ? { detail: filter.examples.map(([example]) => example).join(" · ") }
-        : {}),
-      icon: filter.icon,
-      trailing: <FilterSyntax operator={filter.key} text={syntaxOf(filter)} />,
-      run: () => addFilter(filter.syntax),
-    })),
   };
   /** A guide example as the chip choosing it would make, when it is one. */
   const exampleChip = (example: string): SearchChip | undefined => {
@@ -2042,27 +2548,58 @@ export function SearchResults({
     const found = channel
       ? channels.find(({ name }) => name === channel)
       : undefined;
-    return found
-      ? {
-          operand: `in:${found.id}`,
-          text: `in:#${found.name}`,
-          edit: `in:#${found.name}`,
-          label: `Remove channel ${found.name}`,
-          title: found.id,
-        }
-      : undefined;
+    return found ? channelChip(found) : undefined;
+  };
+  /** Adds a guide filter or example: as its chip, which replaces a typed
+   * filter of its kind as a picker would, or as text. */
+  const tryFilter = (text: string, whole = false) => {
+    setGuideQuery(undefined);
+    const chip = exampleChip(text);
+    if (chip)
+      selectChip(
+        query.length - (typedFilter?.typed.length ?? 0),
+        query.length,
+        chip,
+      );
+    else addFilter(text, whole);
+  };
+  const filterRow = (filter: GuideFilter): SearchDestination => {
+    const examples =
+      filter.key === "people"
+        ? []
+        : filter.examples.filter(([example]) => example !== filter.syntax);
+    return {
+      key: `guide:${filter.key}`,
+      label: filter.label,
+      // A filter with no distinct example here has no second line.
+      ...(examples.length
+        ? { detail: examples.map(([example]) => example).join(" · ") }
+        : {}),
+      icon: filter.icon,
+      trailing: (
+        <FilterSyntax operator={operatorOf(filter)} text={syntaxOf(filter)} />
+      ),
+      run: () => tryFilter(filter.syntax),
+    };
+  };
+  const guideGroup: SearchGroup = {
+    label: "Filters",
+    why: "Type one, or press ↵ to add it",
+    destinations: filters.map(filterRow),
+  };
+  const filterGroup: SearchGroup | undefined = typedFilter && {
+    label: "Filters",
+    why: "Tab to add",
+    icon: SlidersHorizontalIcon,
+    completes: { lead: typedFilter.lead },
+    destinations: filters.map(filterRow),
   };
   const guidePreview = (row: SearchDestination | undefined) => {
     const filter = filters.find(({ key }) => `guide:${key}` === row?.key);
     return filter ? (
       <FilterGuidePreview
         filter={filter}
-        onTry={(example) => {
-          const chip = exampleChip(example);
-          // As a picker would: it replaces a typed filter of its kind.
-          if (chip) selectChip(query.length, query.length, chip);
-          else addFilter(example, true);
-        }}
+        onTry={(example) => tryFilter(example, true)}
       />
     ) : null;
   };
@@ -2130,11 +2667,17 @@ export function SearchResults({
               ? undefined
               : search.tooShort
                 ? // Only the last word is matched as a prefix, so name it
-                  // once earlier words make the whole query long enough.
-                  `Type at least ${MESSAGE_SEARCH_MIN_CHARS} characters${/\s/.test(parsed.text.trim()) ? " in the last word" : ""} to search messages.`
+                  // once earlier words make the whole query long enough. A
+                  // quoted word is a whole-word search with no minimum; the
+                  // example uses straight quotes, the only ones search parses.
+                  `Type at least ${PREFIX_SEARCH_MIN_CHARS} characters${/\s/.test(parsed.text.trim()) ? " in the last word" : ""} to search messages, or put a short word in quotes: "${parsed.text.trim().split(/\s+/).at(-1)?.replaceAll('"', "")}".`
                 : search.onlyExclusions
                   ? "Add a word or “phrase” to search for alongside -exclusions."
-                  : "No matching messages in accessible conversations."
+                  : search.needsText
+                    ? authorKind === "agents"
+                      ? "Type words to search messages from agents."
+                      : "Type words to search messages from people."
+                    : "No matching messages in accessible conversations."
             : scopedChannelId
               ? "Type to search messages in this conversation."
               : "Type to search messages in this community.";
@@ -2153,7 +2696,138 @@ export function SearchResults({
   // follow. Messages then take their place among the rest by how strongly
   // they answer the text: a topic of three or more words, or many hits
   // against only weak name matches, puts them ahead.
-  const namedGroups = [
+  function supplementGroups() {
+    return supplementAnswers.flatMap((answer) => {
+      // The contribution key tells groups apart, so a plugin's title never
+      // hides another group, whatever it is called.
+      const title = answer.entry.title;
+      const group = {
+        label: answer.entry.key,
+        title,
+        tone: "plugin" as const,
+        icon: GearIcon,
+        exactName: undefined,
+        // Rows kept while the plugin answers again: choosing one waits for
+        // that answer.
+        headingStatus: answer.state === "pending" ? "Searching…" : undefined,
+        ...(answer.status
+          ? {
+              notice: (
+                <p className="text-body-sm text-subtle">{answer.status}</p>
+              ),
+            }
+          : {}),
+      };
+      if (answer.state === "failed")
+        return [
+          {
+            ...group,
+            destinations: [],
+            best: Infinity,
+            nameTier: undefined,
+            empty: `Could not load ${title}.`,
+          },
+        ];
+      // A row whose page has since unregistered could take Enter and then
+      // open nothing.
+      const ranked = answer.rows
+        .filter((row) => supplements?.pagePresentation(row.target))
+        .map((row) => ({
+          row,
+          rank: rankOf(row.label, row.key),
+          tier: rankName(row.label),
+        }));
+      if (!ranked.length) return [];
+      const tiers = ranked.flatMap(({ tier }) =>
+        tier === undefined ? [] : [tier],
+      );
+      // The row that ranks the group leads it, so Enter opens that row. The
+      // sort is stable: rows that tie keep the plugin's order.
+      const ordered = [...ranked].sort((a, b) => a.rank - b.rank);
+      return [
+        {
+          ...group,
+          destinations: ordered.map(({ row }): SearchDestination => {
+            const presentation = supplements?.pagePresentation(row.target);
+            const matches = needle
+              ? matchName(row.label, needle)?.positions
+              : undefined;
+            return {
+              key: row.key,
+              label: row.label,
+              ...(row.detail ? { detail: row.detail } : {}),
+              ...(matches ? { matches } : {}),
+              icon: presentation?.icon ?? GearIcon,
+              ...(presentation?.image ? { image: presentation.image } : {}),
+              action: `Open ${row.label}`,
+              run: () => {
+                if (answer.current())
+                  return choose(row.key, () =>
+                    supplements?.open(answer.entry, row.target),
+                  )();
+                // A row whose data is refreshing opens once the plugin's
+                // next answer still has it. A row from an earlier query,
+                // scope or registration opens nothing.
+                if (answer.state === "pending")
+                  setHeldPick({
+                    entry: answer.entry,
+                    key: row.key,
+                    query: supplementQuery,
+                  });
+              },
+            };
+          }),
+          best: Math.min(...ranked.map(({ rank }) => rank)),
+          // Messages weigh against the best name, not the first row's.
+          nameTier: tiers.length ? Math.min(...tiers) : undefined,
+        },
+      ];
+    });
+  }
+  // Ranking and the empty state count the same rows: only those shown.
+  const pluginGroups = supplementGroups();
+  // A plugin still answering this text may yet bring its group back, so a
+  // chosen group of it is held, by its key, until it does.
+  const pluginsPending = Object.fromEntries(
+    (supplements?.entries ?? NO_SUPPLEMENTS).flatMap((entry) => {
+      if (!supplementQuery.trim()) return [];
+      const answer = supplementAnswers.find((shown) => shown.entry === entry);
+      return answer && answer.state !== "pending"
+        ? []
+        : [[entry.key, `Searching ${entry.title}…`]];
+    }),
+  );
+  // Enter and Ask wait for a plugin's answer only for a bounded time, though
+  // its group keeps waiting for the answer itself.
+  const pluginPending = (supplements?.entries ?? NO_SUPPLEMENTS).some(
+    (entry) => {
+      if (!(entry.key in pluginsPending)) return false;
+      const answer = supplementAnswers.find((shown) => shown.entry === entry);
+      return !answer || answer.waiting;
+    },
+  );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `choose` and `supplements` are read when the answer lands.
+  useEffect(() => {
+    if (!heldPick) return;
+    const answer = supplementAnswers.find(
+      ({ entry }) => entry === heldPick.entry,
+    );
+    // Opening the Filters guide leaves the rows, so a pick held for one of
+    // them is dropped, not deferred.
+    if (guideOpen || supplementQuery !== heldPick.query || !answer)
+      return setHeldPick(undefined);
+    if (answer.state === "pending") return;
+    setHeldPick(undefined);
+    const row = answer.rows.find(({ key }) => key === heldPick.key);
+    if (
+      answer.state === "ready" &&
+      row &&
+      answer.current() &&
+      supplements?.pagePresentation(row.target)
+    )
+      choose(row.key, () => supplements?.open(answer.entry, row.target))();
+  }, [heldPick, supplementAnswers, supplementQuery, guideOpen]);
+  const markedGroups = [
     {
       label: "Agents",
       tone: "agent" as const,
@@ -2186,13 +2860,7 @@ export function SearchResults({
       destinations: personResults,
       headingStatus: slowPeople ? "Searching…" : undefined,
       best: Math.min(...personResults.map(({ score }) => score)),
-    },
-    {
-      label: "Direct messages",
-      tone: "person" as const,
-      icon: UsersIcon,
-      destinations: dmResults.map(conversationDestination),
-      best: Math.min(...dmResults.map(dmRank)),
+      nameTier: peopleTier,
     },
     {
       label: "Pages",
@@ -2209,60 +2877,108 @@ export function SearchResults({
       ),
       best: Math.min(...pages.map((page) => rankOf(page.label, page.key))),
     },
-  ]
-    .map(({ exactName, ...group }) => {
-      const named = exactName ?? exact(group.best);
-      return {
-        ...group,
-        named,
-        lead:
-          named ||
-          (newChats.size > 0 &&
-            (group.label === "Agents" || group.label === "Chats")),
-      };
-    })
+    ...pluginGroups,
+  ].map(({ exactName, ...group }, index) => {
+    const named = exactName ?? exact(group.best);
+    return {
+      ...group,
+      named,
+      index,
+      lead:
+        named ||
+        (newChats.size > 0 &&
+          (group.label === "Agents" || group.label === "Chats")),
+    };
+  });
+  // A plugin's exact row names one destination it vouches for, so it takes
+  // Enter ahead of a chat with the same exact name. This holds only when
+  // Chats is the sole exact built-in group: any other exact built-in group
+  // keeps the normal exact-group order. Both rows stay, and the host groups
+  // keep their order among themselves.
+  const [onlyExact, ...otherExact] = markedGroups.filter(
+    ({ tone, named }) => named && tone !== "plugin",
+  );
+  const exactChats =
+    onlyExact?.tone === "chat" && !otherExact.length ? onlyExact : undefined;
+  const namedGroups = markedGroups
+    .map((group) => ({
+      ...group,
+      tieOrder:
+        exactChats && group.named && group.tone === "plugin"
+          ? exactChats.index - 0.5 + group.index / (2 * markedGroups.length)
+          : group.index,
+    }))
     .sort(
       (a, b) =>
         Number(b.named) - Number(a.named) ||
         Number(b.lead) - Number(a.lead) ||
-        (a.lead ? 0 : a.best - b.best),
+        (a.lead ? a.tieOrder - b.tieOrder : a.best - b.best),
     )
-    .map(({ best, lead, named, ...group }) => {
-      const top = group.destinations[0];
-      const tier = top ? rankName(top.label) : undefined;
-      const remembered = !!top && top.key === picked;
-      const why = named
-        ? "Exact name"
-        : lead
-          ? "Your agent"
-          : remembered
-            ? "You picked this before"
+    .map(
+      ({ best, lead, named, nameTier, index: _, tieOrder: __, ...group }) => {
+        const top = group.destinations[0];
+        const tier = nameTier ?? (top ? rankName(top.label) : undefined);
+        // The grade ranks the group; the reason may say more than it.
+        const reason =
+          group.tone === "person" && peopleReason !== undefined
+            ? peopleReason
+            : tier;
+        const remembered =
+          !!top && (top.key === picked || top.key === pickedPerson);
+        const why =
+          named || reason === MatchRank.exact
+            ? "Exact name"
+            : lead
+              ? "Your agent"
+              : remembered
+                ? "You picked this before"
+                : reason === MatchRank.prefix
+                  ? "Name starts with it"
+                  : reason === MatchRank.wordStart
+                    ? "Words in the name"
+                    : "Part of a name";
+        const strength =
+          named || lead || remembered
+            ? 100
             : tier === MatchRank.prefix
-              ? "Name starts with it"
+              ? 85
               : tier === MatchRank.wordStart
-                ? "Words in the name"
-                : "Part of a name";
-      const strength =
-        named || lead || remembered
-          ? 100
-          : tier === MatchRank.prefix
-            ? 85
-            : tier === MatchRank.wordStart
-              ? 60
-              : 40;
-      // Inline settings slot in by rank, so they follow too.
-      return { ...group, why, strength, rank: lead ? -Infinity : best };
-    });
+                ? 60
+                : 40;
+        // Inline settings slot in by rank, so they follow too. A group with
+        // no rows, as a failed plugin's, has nothing to explain.
+        return {
+          ...group,
+          why: top ? why : undefined,
+          strength,
+          rank: lead ? -Infinity : best,
+        };
+      },
+    );
   const words = parsed.text.split(/\s+/).filter(Boolean).length;
   const hits = messages.length;
   // Messages stay below a name that starts with the text (85): a page of 20
   // tops out near 84, and later pages don't count. A topic of three or more
   // words takes that top score.
-  const messageStrength = !hits
+  const liveMessageStrength = !hits
     ? -1
     : words >= 3
       ? 84
       : 40 + 10 * Math.log2(1 + Math.min(hits, 20)) - (search.hasMore ? 0 : 5);
+  // Once device rows show, Messages keeps the place they gave it for this
+  // search: the relay's hits joining don't move it above a name someone is
+  // about to press Enter on.
+  const nextMessageStrength =
+    deviceShown.length > 0 && messageStrengthRef.current?.key !== searchKey
+      ? { key: searchKey, strength: liveMessageStrength }
+      : messageStrengthRef.current;
+  useLayoutEffect(() => {
+    messageStrengthRef.current = nextMessageStrength;
+  });
+  const messageStrength =
+    nextMessageStrength?.key === searchKey
+      ? nextMessageStrength.strength
+      : liveMessageStrength;
   const messageCount = search.hasMore ? `${hits}+` : undefined;
   const messageLead = namedGroups.findIndex(
     (group) => group.destinations.length && group.strength < messageStrength,
@@ -2291,7 +3007,8 @@ export function SearchResults({
             chatResults.length ||
             channelResults.length ||
             rankedPeople.length ||
-            pages.length
+            pages.length ||
+            pluginGroups.some(({ destinations }) => destinations.length)
           ? undefined
           : messageEmpty,
   };
@@ -2308,8 +3025,12 @@ export function SearchResults({
   const settledEmpty =
     !directoryPending &&
     !messagesPending &&
+    !pluginPending &&
     !rankedGroups.some((group) => group.destinations.length);
-  const offerAsk = !!parsed.text && (words >= 4 || settledEmpty);
+  // A plugin still answering may yet name the destination, so search offers
+  // no Ask until it does.
+  const offerAsk =
+    !!parsed.text && !pluginPending && (words >= 4 || settledEmpty);
   const resultGroups: readonly SearchGroup[] =
     pickerPrompt || showAmbiguousPicker
       ? [
@@ -2474,7 +3195,26 @@ export function SearchResults({
                   // nothing moves when it goes.
                   ...(hits ? [] : [messageGroup]),
                 ];
-  const groups = guideOpen ? [guideGroup] : resultGroups;
+  // Filters that lead take Enter. The rest follow the top result, ranked
+  // with it so inline settings never push the row Tab adds out of view.
+  const topGroup = resultGroups.findIndex(
+    ({ destinations }) => destinations.length,
+  );
+  const filtersAt = typedFilter?.lead ? 0 : topGroup + 1;
+  const groups = guideOpen
+    ? [guideGroup]
+    : filterGroup
+      ? [
+          ...resultGroups.slice(0, filtersAt),
+          {
+            ...filterGroup,
+            rank: typedFilter?.lead
+              ? -Infinity
+              : (resultGroups[topGroup]?.rank ?? Infinity),
+          },
+          ...resultGroups.slice(filtersAt),
+        ]
+      : resultGroups;
   const askReader =
     openAsk && !offline && (asking || guideOpen || !!parsed.text) ? (
       <DefaultAgent
@@ -2500,8 +3240,7 @@ export function SearchResults({
             ),
           );
         }}
-        // The guide is the only list while it shows.
-        inlineSettings={guideOpen ? undefined : inlineSettings}
+        inlineSettings={plainText ? inlineSettings : undefined}
         query={query}
         onQueryChange={onQueryChange}
         views={views}
@@ -2598,6 +3337,7 @@ export function SearchResults({
           (directoryPending ||
             operatorLookupPending ||
             search.loading ||
+            pluginPending ||
             (!scopedChannelId &&
               !!query.trim() &&
               list.status === "loading" &&
@@ -2608,6 +3348,10 @@ export function SearchResults({
               group.destinations.some(({ key }) => !isSearchAction(key)),
           )
         }
+        // While a plugin still answers, an exact chat that leads alone may
+        // yet give way to an exact plugin row, so an untouched Enter waits
+        // for the plugin. A row the user highlighted opens at once.
+        holdFirst={!asking && !guideOpen && pluginPending && !!exactChats}
         isAction={isSearchAction}
         // The guide's rows add filters; Tab doesn't complete into them.
         completing={
@@ -2640,25 +3384,30 @@ export function SearchResults({
             !!query.trim() &&
             (messagesPending || directoryPending),
           onMove: () => setMovedFor(searchKey),
-          unsearched:
-            !guideOpen && (search.tooShort || search.onlyExclusions)
-              ? { Messages: messageEmpty }
-              : undefined,
+          unsearched: guideOpen
+            ? undefined
+            : {
+                ...pluginsPending,
+                ...(search.tooShort || search.onlyExclusions || search.needsText
+                  ? { Messages: messageEmpty }
+                  : {}),
+              },
           preview: guideOpen
             ? guidePreview
             : previewed
-              ? (row, tone, follow) => (
-                  <SearchPreview
-                    session={session}
-                    cache={previews}
-                    row={row}
-                    tone={tone}
-                    follow={follow}
-                    terms={terms}
-                    nameOf={nameOf}
-                    whereOf={whereOf}
-                  />
-                )
+              ? (row, tone, follow) =>
+                  guidePreview(row) ?? (
+                    <SearchPreview
+                      session={session}
+                      cache={previews}
+                      row={row}
+                      tone={tone}
+                      follow={follow}
+                      terms={terms}
+                      nameOf={nameOf}
+                      whereOf={whereOf}
+                    />
+                  )
               : undefined,
         }}
       >

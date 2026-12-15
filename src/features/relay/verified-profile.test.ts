@@ -175,6 +175,7 @@ it("accepts a Relay-signed optional full name and validates it with the same nam
 function harness(
   refresh?: (signal: AbortSignal) => Promise<VerifiedProfileAuthority | null>,
   initial: VerifiedProfileAuthority | undefined = authority,
+  keep?: (subject: string) => boolean,
 ) {
   const subscriptions: {
     subjects: readonly string[];
@@ -201,6 +202,7 @@ function harness(
     },
     changed,
     refresh,
+    keep,
   );
   return { directory, subscriptions, changed };
 }
@@ -924,10 +926,17 @@ it("wires session profile demand, live updates, disconnection, and refreshed dis
     ).rejects.toThrow("budget");
     await Promise.resolve();
     expect(requests).toBe(0);
-    await owner.session.profiles.ensure([alice.pubkey]);
+    await owner.session.profiles.ensure([alice.pubkey, bob.pubkey]);
+    expect(owner.session.profiles.verifiedChecked?.().size).toBe(0);
     assert(sink);
-    sink.event(projection());
+    const before = owner.session.profiles.snapshot();
     sink.eose();
+    await tick();
+    expect(owner.session.profiles.snapshot()).toBe(before);
+    expect(owner.session.profiles.verifiedChecked?.()).toEqual(
+      new Set([alice.pubkey, bob.pubkey]),
+    );
+    sink.event(projection());
     await tick(); // Verified changes publish on the next macrotask.
     expect(owner.session.profiles.snapshot().get(alice.pubkey)?.name).toBe(
       "Alice",
@@ -940,6 +949,7 @@ it("wires session profile demand, live updates, disconnection, and refreshed dis
     expect(
       owner.session.profiles.snapshot().get(alice.pubkey)?.verified?.status,
     ).toBe("cached");
+    expect(owner.session.profiles.verifiedChecked?.().size).toBe(0);
     live.state({ status: "connected", routes: [] });
     await Promise.resolve();
     expect(refresh).toHaveBeenCalledTimes(1);
@@ -1111,6 +1121,72 @@ it("notifies when ensure evicts a subject, not when it only adds one", async () 
   }
 });
 
+it("keeps a subscribed verified name through unrelated reads without freezing revocation", async () => {
+  const { createProfileDirectory } = await import("./profile-directory");
+  const { selectProfiles } = await import("./profile-selection");
+  const { profile } = await import("./testing");
+  const subscriptions: {
+    subjects: readonly string[];
+    sink: VerifiedProfileSink;
+    stopped: boolean;
+  }[] = [];
+  const directory = createProfileDirectory(
+    { read: async () => [] },
+    undefined,
+    undefined,
+    {
+      authority,
+      subscribe(filter, sink) {
+        const entry = { subjects: filter["#d"], sink, stopped: false };
+        subscriptions.push(entry);
+        return () => {
+          entry.stopped = true;
+        };
+      },
+    },
+  );
+  const selection = selectProfiles(directory.queries, [alice.pubkey]);
+  const stop = selection.subscribe(() => {});
+  try {
+    directory.accept([
+      profile(alice, {
+        name: "Public Alice",
+        picture: "https://example.org/alice.png",
+      }),
+    ]);
+    await directory.ensure([alice.pubkey]);
+    const first = subscriptions[0];
+    assert(first);
+    first.sink.event(projection());
+    first.sink.eose();
+    await tick();
+    const shown = selection.snapshot().get(alice.pubkey);
+    expect(shown?.verified?.displayName).toBe("Alice");
+    await directory.ensure(
+      Array.from({ length: 1024 }, (_, i) => i.toString(16).padStart(64, "0")),
+      "background",
+    );
+    await tick();
+    expect(selection.snapshot().get(alice.pubkey)).toBe(shown);
+    expect(directory.queries.verifiedHeld?.(alice.pubkey)).toBe(true);
+    const active = subscriptions.find(
+      (entry) => !entry.stopped && entry.subjects.includes(alice.pubkey),
+    );
+    assert(active);
+    active.sink.event(retract(11));
+    active.sink.eose();
+    await tick();
+    expect(selection.snapshot().get(alice.pubkey)).toMatchObject({
+      name: "Public Alice",
+      picture: "https://example.org/alice.png",
+    });
+    expect(selection.snapshot().get(alice.pubkey)?.verified).toBeUndefined();
+  } finally {
+    stop();
+    directory.dispose();
+  }
+});
+
 it("keeps kind-0 enrichment retryable after a verified-only profile loads", async () => {
   const { createProfileDirectory } = await import("./profile-directory");
   let sink: VerifiedProfileSink | undefined;
@@ -1231,9 +1307,17 @@ it("re-sends a batch a replaced socket ended and keeps its check quiet while con
     await Promise.resolve();
     const third = active()[0];
     assert(third);
+    h.directory.takeAccepted();
+    expect(h.directory.hasUnpublishedHeads()).toBe(false);
     third.sink.event(projection(12));
+    expect(h.directory.hasUnpublishedHeads()).toBe(true);
+    h.directory.takeAccepted();
+    expect(h.directory.hasUnpublishedHeads()).toBe(true);
     third.sink.eose();
     expect(h.changed).toHaveBeenCalledTimes(1);
+    expect(h.directory.hasUnpublishedHeads()).toBe(true);
+    expect(h.directory.takeAccepted()).toEqual([bob.pubkey]);
+    expect(h.directory.hasUnpublishedHeads()).toBe(false);
     expect(h.directory.snapshot().get(alice.pubkey)?.verifiedAt).toBe(12);
     expect(h.directory.snapshot().has(bob.pubkey)).toBe(false);
     // Any other end still fails the batch without a retry.
@@ -1246,6 +1330,71 @@ it("re-sends a batch a replaced socket ended and keeps its check quiet while con
     h.directory.dispose();
   }
 });
+
+it.each(["removed alias", "unchanged profile"] as const)(
+  "publishes replay readiness to alias consumers after a %s",
+  async (outcome) => {
+    const { createProfileDirectory } = await import("./profile-directory");
+    let sink: VerifiedProfileSink | undefined;
+    const directory = createProfileDirectory(
+      { read: async () => [] },
+      undefined,
+      undefined,
+      {
+        authority,
+        subscribe(_filter, next) {
+          sink = next;
+          return () => {};
+        },
+      },
+    );
+    const { queries } = directory;
+    const removed = outcome === "removed alias";
+    try {
+      await directory.ensure([alice.pubkey]);
+      assert(sink);
+      const original = sink;
+      original.event(removed ? projection() : retract(10));
+      original.eose();
+      await tick();
+      expect(queries.verifiedEvidence?.()?.checked.has(alice.pubkey)).toBe(
+        true,
+      );
+      expect(queries.snapshot().get(alice.pubkey)?.verified?.username).toBe(
+        removed ? "alice" : undefined,
+      );
+      original.closed("disconnected: live connection lost");
+      await Promise.resolve();
+      assert(sink && sink !== original);
+      if (!removed) {
+        sink.event(retract(11));
+        directory.accept([
+          eventDto(
+            signed(bob, {
+              kind: 0,
+              tags: [],
+              content: JSON.stringify({ name: "Bob" }),
+            }),
+          ),
+        ]);
+      }
+      const before = queries.snapshot();
+      const readiness: boolean[] = [];
+      queries.subscribe(() => readiness.push(!!queries.verifiedEvidence?.()));
+      sink.eose();
+      expect(queries.verifiedEvidence?.()).toBeUndefined();
+      await tick();
+      expect(readiness).toEqual([true]);
+      expect(queries.verifiedEvidence?.()?.checked.has(alice.pubkey)).toBe(
+        true,
+      );
+      expect(queries.snapshot().get(alice.pubkey)?.verified).toBeUndefined();
+      if (!removed) expect(queries.snapshot()).toBe(before);
+    } finally {
+      directory.dispose();
+    }
+  },
+);
 
 it("publishes a pre-EOSE change after a second renewal", async () => {
   const h = harness();
@@ -1604,30 +1753,50 @@ it("restores nothing while discovery has no authority", async () => {
   }
 });
 
-it("restores only into room the limit leaves, never over a checked head", async () => {
-  const h = harness();
-  try {
-    h.directory.resize(3);
-    h.directory.ensure([alice.pubkey, bob.pubkey]);
-    await Promise.resolve();
-    const sink = h.subscriptions[0]?.sink;
-    assert(sink);
-    sink.event(projection(10));
-    sink.event(projection(10, bob.pubkey, [], "Bob"));
-    sink.eose();
+it.each(["entry", "byte"] as const)(
+  "restores only into spare %s budget, even for an observed subject",
+  async (budget) => {
     const [carol, dave] = [keypair(), keypair()];
-    h.directory.restore([
-      projection(10, carol.pubkey, [], "Carol"),
-      projection(10, dave.pubkey, [], "Dave"),
-    ]);
-    const shown = h.directory.snapshot();
-    expect(shown.get(alice.pubkey)?.status).toBe("checked");
-    expect(shown.get(bob.pubkey)?.status).toBe("checked");
-    expect(shown.size).toBe(3);
-  } finally {
-    h.directory.dispose();
-  }
-});
+    const h = harness(
+      undefined,
+      authority,
+      (id) => id === carol.pubkey || id === dave.pubkey,
+    );
+    try {
+      h.directory.resize(3);
+      h.directory.ensure([alice.pubkey, bob.pubkey]);
+      await Promise.resolve();
+      const sink = h.subscriptions[0]?.sink;
+      assert(sink);
+      sink.event(projection(10));
+      sink.event(projection(10, bob.pubkey, [], "Bob"));
+      sink.eose();
+      // Under entry pressure, the new subjects compete for the last slot.
+      // Under byte pressure, there is a free slot but Carol would evict a live head.
+      h.directory.restore(
+        budget === "entry"
+          ? [
+              projection(10, carol.pubkey, [], "Carol"),
+              projection(10, dave.pubkey, [], "Dave"),
+            ]
+          : [
+              projection(
+                10,
+                carol.pubkey,
+                [["extra", "x".repeat(5000)]],
+                "Carol",
+              ),
+            ],
+      );
+      const shown = h.directory.snapshot();
+      expect(shown.get(alice.pubkey)?.status).toBe("checked");
+      expect(shown.get(bob.pubkey)?.status).toBe("checked");
+      expect(shown.size).toBe(budget === "entry" ? 3 : 2);
+    } finally {
+      h.directory.dispose();
+    }
+  },
+);
 
 async function archivedNamesakes(archiveRead: () => Promise<unknown[]>) {
   const { createProfileDirectory } = await import("./profile-directory");

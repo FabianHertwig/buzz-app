@@ -8,6 +8,7 @@ import { createAgentLibrary } from "../agents/library";
 import { createRelaySession } from "../relay/session";
 import {
   bounds,
+  cachedRoster,
   flush,
   keypair,
   message,
@@ -34,6 +35,8 @@ vi.mock("./use-reading", () => ({
   readingPositioned: vi.fn(),
   readingDocumentActive: () => true,
 }));
+// Reply-hold release positioning has its own browser journey.
+vi.mock("./reply-hold", () => ({ useReplyHold: () => ({ held: false }) }));
 const hooks = vi.hoisted(() => ({
   refs: [] as { current: unknown }[],
   states: [] as unknown[],
@@ -230,6 +233,7 @@ function setup({
     clientHeight: 668,
     scrollHeight: 3706,
     scrollTop: 2388,
+    style: { getPropertyValue: () => "" },
     ownerDocument: Object.assign(new EventTarget(), {
       defaultView: new EventTarget(),
     }),
@@ -1632,16 +1636,10 @@ it("offline top-edge input reads nothing, and the connected session pages once i
     cachedOnly: true,
     persistence: {
       ...saved,
-      readStartup: async () => ({
-        discovery: {
-          savedAt: Date.now(),
-          relayAuthor: relay.pubkey,
-          events: [
-            roster(relay, "channel", [viewer.pubkey]),
-            metadata(relay, "channel", "Channel"),
-          ],
-        },
-      }),
+      roster: cachedRoster(relay.pubkey, [
+        roster(relay, "channel", [viewer.pubkey]),
+        metadata(relay, "channel", "Channel"),
+      ]),
     },
   });
   let online: ReturnType<typeof createRelaySession> | undefined;

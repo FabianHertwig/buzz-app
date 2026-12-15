@@ -1,3 +1,3 @@
-- **Work in the open.** Your tool calls and reasoning are invisible to humans — narrate progress as you go to the `agents` audience, and never go dark between "picked up" and "done." If you didn't post it, it didn't happen.
-- Use the `everyone` audience for milestones teammates must act on: picked up, blocked + need input, PR up, done.
-- For anything that will take a while, send one `everyone` message right away saying what you are about to do, then one final message when you're done: a `details` message when the result needs more than a few sentences, otherwise an `everyone` one. Send more than that only when it matters.
+- **Work in the open.** Your tool calls are invisible to people; narrate progress to `agents` as you go, and never go dark between pickup and done.
+- For work that takes a while, post one `everyone` message right away saying what you are doing, then one final message when done: `details` if it needs more than a few sentences, otherwise `everyone`.
+- Finish or say why: don't list your own half-done work as a to-do. Finish it, or say what is left and why it stopped.

@@ -1,12 +1,25 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useInsertionEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { focusWithKeyboard } from "../../shared/design-system/useKeyboardFocusVisibility";
 import { readView, subscribeView, writeView } from "../../shared/view-state";
+import {
+  conversationBottomInset,
+  conversationScrollport,
+} from "./conversation-rows";
 import { contributedSidebarSectionKey } from "./sidebar-sections";
 
 type SidebarView = {
   collapsed: string[];
   importedWorkspaceCollapse?: true;
   contributionOrder: string[];
+  /** Relative priority order of `solo-region:*` keys, independent of built-in moves. */
+  soloRegionOrder?: string[] | undefined;
   scrollTop: number;
   /** The destination whose sidebar entry the saved position shows. */
   location?: string | undefined;
@@ -31,11 +44,19 @@ function restore(scope: string): SidebarView {
     contributionOrder: Array.isArray(saved.contributionOrder)
       ? saved.contributionOrder
           .filter((key): key is string => typeof key === "string")
-          // Earlier orders saved raw `<plugin>/<id>` keys; section keys are prefixed.
+          // Earlier orders saved raw `<plugin>/<id>` keys; section keys are
+          // prefixed, and built-in keys like `dms` have neither.
           .map((key) =>
-            key.includes(":") ? key : contributedSidebarSectionKey(key),
+            key.includes(":") || !key.includes("/")
+              ? key
+              : contributedSidebarSectionKey(key),
           )
       : [],
+    soloRegionOrder: Array.isArray(saved.soloRegionOrder)
+      ? saved.soloRegionOrder.filter(
+          (key): key is string => typeof key === "string",
+        )
+      : undefined,
     scrollTop:
       typeof saved.scrollTop === "number" &&
       Number.isFinite(saved.scrollTop) &&
@@ -59,10 +80,23 @@ export function expandSidebarSection(scope: string, key: string) {
 /**
  * Show the current destination (`aria-current="page"`) in the sidebar
  * viewport. Rows hidden by a collapsed section or session list are shown
- * through the header or parent row that represents them. Wait for a current
- * entry with layout before choosing the target and its scroll offset.
+ * through the header or parent row that represents them, and rows past a
+ * resized card's edge through the card. Wait for a current entry with layout
+ * before choosing the target and its scroll offset.
  */
 function revealCurrent(viewport: HTMLElement, sectionKey?: string) {
+  const page = viewport.querySelector<HTMLElement>("[data-sidebar-page]");
+  if (page) {
+    const target =
+      page.querySelector<HTMLElement>('[aria-current="page"]:not([inert] *)') ??
+      page.querySelector<HTMLElement>("[data-sidebar-subnav-back]");
+    const rect = target?.getBoundingClientRect();
+    if (!target || !rect?.height) return;
+    const scrollport = conversationScrollport(target);
+    return scrollport && scrollport !== viewport
+      ? revealPosition(scrollport, [{ target, rect }])
+      : { target, viewport, top: viewport.scrollTop };
+  }
   const section = sectionKey
     ? viewport.querySelector<HTMLElement>(
         `[data-sidebar-section="${CSS.escape(sectionKey)}"]`,
@@ -91,6 +125,9 @@ function revealCurrent(viewport: HTMLElement, sectionKey?: string) {
         const proxy = heading ?? node.previousElementSibling;
         if (proxy instanceof HTMLElement) owner = proxy;
       }
+      // A row past a resized card's edge is shown through the card's rows.
+      else if (node.hasAttribute("data-card-clipped"))
+        owner = node.closest<HTMLElement>("[data-card-rows]") ?? owner;
       node = node.parentElement;
     }
     return { target: owner, rect: owner.getBoundingClientRect() };
@@ -101,24 +138,34 @@ function revealCurrent(viewport: HTMLElement, sectionKey?: string) {
     const rect = target?.getBoundingClientRect();
     if (target && rect?.height) laidOut.push({ target, rect });
   }
+  return revealPosition(viewport, laidOut);
+}
+
+function revealPosition(
+  viewport: HTMLElement,
+  laidOut: { target: HTMLElement; rect: DOMRect }[],
+) {
   const first = laidOut[0];
   if (!first) return;
   const top = viewport.getBoundingClientRect().top;
-  const bottom = top + viewport.clientHeight;
+  const height = viewport.clientHeight - conversationBottomInset(viewport);
+  const bottom = top + height;
   // A visible copy (for example, a starred channel) already shows it.
   const visible = laidOut.find(
     ({ rect }) => rect.top >= top && rect.bottom <= bottom,
   );
-  if (visible) return { target: visible.target, top: viewport.scrollTop };
+  if (visible)
+    return { target: visible.target, top: viewport.scrollTop, viewport };
   const { target, rect } = first;
   // Center an offscreen entry clear of the unread edge cues; nudge a clipped
   // one only as far as needed so the row under the pointer does not jump.
   return {
     target,
+    viewport,
     top:
       viewport.scrollTop +
       (rect.bottom <= top || rect.top >= bottom
-        ? rect.top - top - (viewport.clientHeight - rect.height) / 2
+        ? rect.top - top - (height - rect.height) / 2
         : rect.top < top
           ? rect.top - top
           : rect.bottom - bottom),
@@ -158,13 +205,16 @@ export function useSidebarView(
           JSON.stringify(saved.collapsed) ===
             JSON.stringify(intent.current.collapsed) &&
           JSON.stringify(saved.contributionOrder) ===
-            JSON.stringify(intent.current.contributionOrder)
+            JSON.stringify(intent.current.contributionOrder) &&
+          JSON.stringify(saved.soloRegionOrder) ===
+            JSON.stringify(intent.current.soloRegionOrder)
         )
           return;
         intent.current = {
           ...intent.current,
           collapsed: saved.collapsed,
           contributionOrder: saved.contributionOrder,
+          soloRegionOrder: saved.soloRegionOrder,
         };
         setView(intent.current);
       }, ["channel-sidebar", "solo:collapsed-projects"]),
@@ -244,15 +294,28 @@ export function useSidebarView(
     };
     attempt.current();
   }, []);
+  // Children retry from their layout effects, before this hook's layout
+  // effects clear an old reveal, so they compare with the committed location.
+  // A stable callback keeps navigation from rerendering every sidebar row.
+  const committed = useRef({ location, preserve });
+  useInsertionEffect(() => {
+    committed.current = { location, preserve };
+  });
   const retryReveal = useCallback(() => {
-    // Children can retry before this hook's layout effects clear an old reveal.
     const pending = reveal.current;
+    const { location, preserve } = committed.current;
     if (pending?.explicit ? pending.location === location : !preserve)
       attempt.current();
-  }, [preserve, location]);
+  }, []);
   const adjustScrollAnchor = useCallback((top: number) => {
     const viewport = list.current;
-    if (!viewport || pending.current || reveal.current) return;
+    if (
+      !viewport ||
+      pending.current ||
+      reveal.current ||
+      viewport.querySelector("[data-sidebar-page]")
+    )
+      return;
     moved.current = scroll(viewport, top) ?? moved.current;
   }, []);
   useLayoutEffect(() => {
@@ -263,9 +326,13 @@ export function useSidebarView(
         reveal.current.sectionKey,
       );
       if (!destination) return;
-      const { target, top } = destination;
+      const { target, top, viewport } = destination;
       const { explicit, location } = reveal.current;
-      moved.current = scroll(list.current, top) ?? moved.current;
+      if (viewport === list.current) {
+        moved.current = scroll(viewport, top) ?? moved.current;
+      } else {
+        scroll(viewport, top);
+      }
       // An already visible destination still establishes the new viewport.
       captureScrollAnchor.current?.();
       intent.current = { ...intent.current, location };
@@ -330,8 +397,17 @@ export function useSidebarView(
     [update],
   );
   const setContributionOrder = useCallback(
-    (contributionOrder: readonly string[]) => {
-      update({ ...intent.current, contributionOrder: [...contributionOrder] });
+    (
+      contributionOrder: readonly string[],
+      soloRegionOrder?: readonly string[],
+    ) => {
+      update({
+        ...intent.current,
+        contributionOrder: [...contributionOrder],
+        ...(soloRegionOrder !== undefined
+          ? { soloRegionOrder: [...soloRegionOrder] }
+          : {}),
+      });
     },
     [update],
   );
@@ -341,6 +417,7 @@ export function useSidebarView(
       savedLocation,
       collapsed: view.collapsed,
       contributionOrder: view.contributionOrder,
+      soloRegionOrder: view.soloRegionOrder,
       setContributionOrder,
       toggle,
       retryReveal,
@@ -352,6 +429,7 @@ export function useSidebarView(
       savedLocation,
       view.collapsed,
       view.contributionOrder,
+      view.soloRegionOrder,
       setContributionOrder,
       toggle,
       retryReveal,

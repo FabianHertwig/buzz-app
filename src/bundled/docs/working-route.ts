@@ -14,6 +14,7 @@ export type WorkingRoute = DocumentView & {
   draft?: string;
   query?: string;
   trash?: boolean;
+  shared?: boolean;
   community?: string;
 };
 export type OpenTarget = Parameters<Context["navigation"]["open"]>[0];
@@ -24,6 +25,7 @@ const keys = new Set([
   "draft",
   "query",
   "trash",
+  "shared",
   "edit",
   "dialog",
   "revision",
@@ -57,7 +59,7 @@ export function workingRoute(value: unknown): WorkingRoute | undefined {
     (typeof row.query !== "string" || row.query.length > 512)
   )
     return;
-  for (const key of ["edit", "trash"]) {
+  for (const key of ["edit", "trash", "shared"]) {
     if (row[key] === "true") row[key] = true;
     else if (row[key] === "false") row[key] = false;
     else if (row[key] !== undefined && typeof row[key] !== "boolean") return;

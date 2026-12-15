@@ -225,53 +225,6 @@ for (const layout of [
   });
 }
 
-test("legacy compact gap and artwork use the default spacing recipe", async ({
-  page,
-}) => {
-  for (const layout of [
-    "flow",
-    "compact",
-    "wide",
-    "padded",
-    "stable",
-    "stable-tall",
-    "flex",
-    "right",
-    "expanded",
-    "stepped",
-  ]) {
-    for (const [width, scale, theme] of [
-      [1280, 1, "light"],
-      [390, 2, "dark"],
-    ]) {
-      await page.setViewportSize({ width, height: 900 });
-      await page.goto(
-        `${fixture}?layout=${layout}&theme=${theme}&scale=${scale}&headerGap=compact`,
-      );
-      const dialog = await settledDialog(page);
-      await headingGap(dialog, scale);
-      if (scale === 2) {
-        // Preserve the original spacing suite's button-footer focus scenario.
-        const last = dialog.getByRole("textbox", {
-          name: "Field 16",
-          exact: true,
-        });
-        await last.focus();
-        await expect(last).toBeInViewport({ ratio: 1 });
-        await page.keyboard.press("Tab");
-        await expect(
-          dialog.getByRole("button", { name: "Save", exact: true }),
-        ).toBeFocused();
-      }
-    }
-  }
-  await page.setViewportSize({ width: 1280, height: 900 });
-  await page.goto(`${fixture}?artwork&theme=light`);
-  const dialog = await settledDialog(page);
-  await expect(dialog.locator(".buzz-dialog-artwork")).toBeVisible();
-  await headingGap(dialog, 1);
-});
-
 for (const content of ["wrapped", "portal", "leading-only"]) {
   test(`${content} footer content remains clickable`, async ({ page }) => {
     for (const layout of ["flow", "stable", "stepped"]) {

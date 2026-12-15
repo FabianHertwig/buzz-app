@@ -1,5 +1,6 @@
 import { Field as BaseField } from "@base-ui/react/field";
 import type { ComponentProps, ReactNode } from "react";
+import { bool, node, pluginProps } from "../plugin-props";
 
 export type FieldProps = Omit<
   ComponentProps<typeof BaseField.Root>,
@@ -68,3 +69,11 @@ export function Field({
     </BaseField.Root>
   );
 }
+
+export const plugin = pluginProps<FieldProps>()({
+  label: node,
+  description: node,
+  error: node,
+  optional: bool.or(false),
+  children: node,
+});

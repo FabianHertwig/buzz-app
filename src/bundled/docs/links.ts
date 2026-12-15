@@ -1,5 +1,8 @@
+import manifest from "./manifest.json";
+
 // Only this plugin's address grammar. General Buzz links belong to host Markdown.
-export const PLUGIN_ID = "com.squareup.docs";
+export const PLUGIN_ID = manifest.id;
+export const LEGACY_PLUGIN_ID = "com.squareup.docs";
 export const PAGE_ID = "docs";
 const UUID =
   /^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -35,6 +38,31 @@ export function docLink(
   return url.href;
 }
 
+/** An explicit working Doc address, distinct from the external plugin's routes. */
+export function docLinkAddress(params: Readonly<Record<string, string>>) {
+  const { id, channel, community, view } = params;
+  if (
+    Object.keys(params).sort().join() !== "channel,community,id,view" ||
+    view !== "doc" ||
+    !id ||
+    !UUID.test(id) ||
+    !channel ||
+    !UUID.test(channel) ||
+    !community
+  )
+    return;
+
+  try {
+    return {
+      id,
+      channel,
+      community: communityOrigin(community),
+    };
+  } catch {
+    return;
+  }
+}
+
 export function parseDocLink(
   value: string,
 ): { id: string; channel: string; community: string } | undefined {
@@ -51,19 +79,19 @@ export function parseDocLink(
       (url.pathname !== "" && url.pathname !== "/") ||
       [...url.searchParams.keys()].sort().join() !==
         "id,page,route.channel,route.community,route.id,route.view" ||
-      url.searchParams.get("id") !== PLUGIN_ID ||
-      url.searchParams.get("page") !== PAGE_ID ||
-      url.searchParams.get("route.view") !== "doc"
+      ![PLUGIN_ID, LEGACY_PLUGIN_ID].includes(
+        url.searchParams.get("id") ?? "",
+      ) ||
+      url.searchParams.get("page") !== PAGE_ID
     )
       return;
-    const id = url.searchParams.get("route.id") ?? "";
-    const channel = url.searchParams.get("route.channel") ?? "";
-    if (!UUID.test(id) || !UUID.test(channel)) return;
-    return {
-      id,
-      channel,
-      community: communityOrigin(url.searchParams.get("route.community") ?? ""),
-    };
+    return docLinkAddress(
+      Object.fromEntries(
+        [...url.searchParams]
+          .filter(([key]) => key.startsWith("route."))
+          .map(([key, value]) => [key.slice("route.".length), value]),
+      ),
+    );
   } catch {
     return;
   }

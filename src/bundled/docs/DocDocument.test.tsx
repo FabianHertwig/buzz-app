@@ -9,11 +9,12 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { StrictMode } from "react";
+import { StrictMode, useState } from "react";
 import { expect, it, vi, type MockInstance } from "vitest";
 import { composerDOMFixture } from "../../features/messages/composer-testing";
-import { docKey, docTemplate, docUrl } from "./model";
+import { MAX_DOC_BYTES, docKey, docTemplate, docUrl } from "./model";
 import type { RelaySession } from "../../features/relay/session";
+import { ArtifactFrameTooLarge } from "../../features/relay/artifact-event-limits";
 import { ReadError } from "../../features/relay/errors";
 import { eventDto } from "../../features/relay/events";
 import { docTools } from "./tools";
@@ -67,6 +68,22 @@ it.each([false, true])(
   },
 );
 
+it("keeps formatting when opening a large doc", async () => {
+  const f = await workspaceFixture();
+  const markdown = `## Survey overview\n\n${"Long paragraph. ".repeat(7_000)}\n\n## Field notes`;
+  const doc = f.seed("Long doc", markdown);
+  render(
+    <DocDocument address={doc} workspace={f.workspace} onOpen={vi.fn()} />,
+  );
+  const editor = await screen.findByRole("textbox", { name: "Doc body" });
+  expect(
+    within(editor).getByRole("heading", { name: "Survey overview" }),
+  ).toBeVisible();
+  expect(
+    within(editor).getByRole("heading", { name: "Field notes" }),
+  ).toBeVisible();
+});
+
 it("continues editing a just-created doc while its first refresh is pending", async () => {
   const f = await workspaceFixture();
   const doc = f.seed("Plan", "Saved body");
@@ -84,7 +101,7 @@ it("continues editing a just-created doc while its first refresh is pending", as
   render(
     <DocDocument
       address={doc}
-      created={{ doc, focus: undefined, source: false }}
+      created={{ doc, focus: undefined, source: false, imagesShown: false }}
       workspace={f.workspace}
       onOpen={vi.fn()}
     />,
@@ -173,6 +190,92 @@ async function saved(save: MockInstance<DocsWorkspace["save"]>) {
   });
 }
 
+it("warns before the save limit and saves again after an oversized draft is shortened", async () => {
+  const f = await workspaceFixture();
+  const doc = f.seed("Plan", "Saved body");
+  const save = vi.spyOn(f.workspace, "save");
+  function ProjectedDoc() {
+    const [header, setHeader] = useState<HTMLElement | null>(null);
+    return (
+      <>
+        <header ref={setHeader} />
+        <DocDocument
+          address={doc}
+          created={{ doc, focus: undefined, source: true, imagesShown: false }}
+          headerActionsTarget={header}
+          workspace={f.workspace}
+          onOpen={vi.fn()}
+        />
+      </>
+    );
+  }
+  render(<ProjectedDoc />);
+  const editor = await screen.findByRole("textbox", { name: "Markdown" });
+  await waitFor(() => expect(editor).toBeEnabled());
+  expect(screen.queryByRole("button", { name: /size limit/i })).toBeNull();
+  vi.useFakeTimers();
+  const warningBytes = Math.ceil(MAX_DOC_BYTES * 0.9);
+  const belowWarning = "é".repeat((warningBytes - 2) / 2);
+  fireEvent.change(editor, { target: { value: belowWarning } });
+  expect(screen.queryByRole("button", { name: /size limit/i })).toBeNull();
+  const atWarning = `${belowWarning}é`;
+  fireEvent.change(editor, { target: { value: atWarning } });
+  const header = within(screen.getByRole("banner"));
+  const sizeLimit = header.getByRole("button", { name: "Near size limit" });
+  expect(sizeLimit).toHaveAttribute("aria-description", "90% used");
+  expect(screen.queryByRole("meter")).toBeNull();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.click(sizeLimit);
+  expect(
+    screen.getByRole("dialog", { name: /nearly at its size limit/i }),
+  ).toHaveTextContent(/256 KiB/);
+  const meter = screen.getByRole("meter", { name: "Doc size" });
+  expect(meter).toHaveAttribute("aria-valuetext", "90% used");
+  const largerDraft = `${atWarning}${"é".repeat(MAX_DOC_BYTES / 32)}`;
+  fireEvent.change(editor, { target: { value: largerDraft } });
+  expect(sizeLimit).toHaveAttribute("aria-description", "96% used");
+  expect(meter).toHaveAttribute("aria-valuetext", "96% used");
+  fireEvent.click(sizeLimit);
+  await advance(1500);
+  await saved(save);
+  expect((await f.workspace.open(doc)).markdown).toBe(largerDraft);
+
+  const atLimit = "é".repeat(MAX_DOC_BYTES / 2);
+  fireEvent.change(editor, { target: { value: atLimit } });
+  const fullSizeLimit = header.getByRole("button", { name: "At size limit" });
+  fireEvent.click(fullSizeLimit);
+  expect(screen.getByRole("meter", { name: "Doc size" })).toHaveAttribute(
+    "aria-valuetext",
+    "100% used",
+  );
+  fireEvent.click(fullSizeLimit);
+  expect(header.queryByRole("button", { name: "Save paused" })).toBeNull();
+  await advance(1500);
+  await saved(save);
+  expect((await f.workspace.open(doc)).markdown).toBe(atLimit);
+  const overLimit = `${atLimit}é`;
+  fireEvent.change(editor, { target: { value: overLimit } });
+  expect(header.queryByRole("button", { name: /size limit/i })).toBeNull();
+  fireEvent.click(header.getByRole("button", { name: "Save paused" }));
+  expect(
+    screen.getByRole("dialog", { name: "Autosave paused" }),
+  ).toHaveTextContent(/reload or quit Buzz/);
+  expect(screen.queryByRole("meter")).toBeNull();
+  expect(editor).toHaveValue(overLimit);
+  await advance(1500);
+  expect(save).toHaveBeenCalledTimes(2);
+
+  fireEvent.change(editor, { target: { value: atWarning } });
+  expect(header.queryByRole("button", { name: "Save paused" })).toBeNull();
+  expect(header.getByRole("button", { name: "Near size limit" })).toBeVisible();
+  fireEvent.change(editor, { target: { value: belowWarning } });
+  expect(header.queryByRole("button", { name: /size limit/i })).toBeNull();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await advance(1500);
+  await saved(save);
+  expect((await f.workspace.open(doc)).markdown).toBe(belowWarning);
+});
+
 it("auto-saves after idle and skips unchanged content", async () => {
   const f = await fixture();
   await advance(10_000);
@@ -245,6 +348,22 @@ it("pauses after a failed save, retains the draft, and retries only on request",
   await saved(f.save);
   expect(f.save).toHaveBeenCalledTimes(2);
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("clears a rejected save when the user returns to the saved version", async () => {
+  const f = await fixture();
+  f.save.mockRejectedValueOnce(new ArtifactFrameTooLarge());
+  f.change("Unsaved plan");
+  await advance(1500);
+  await saved(f.save);
+  expect(screen.getByRole("button", { name: "Save paused" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Retry save" })).toBeEnabled();
+
+  f.change(f.doc.title);
+  await advance(1500);
+  expect(screen.queryByRole("button", { name: "Save paused" })).toBeNull();
+  expect(f.workspace.drafts.has(docKey(f.doc))).toBe(false);
+  expect(f.save).toHaveBeenCalledOnce();
 });
 
 it("keeps typing through a pending receipt and reconciles its live echo against the accepted base", async () => {
@@ -509,12 +628,12 @@ async function historyFixture(deleted = false) {
   else await waitFor(() => expect(f.title).toHaveValue("New plan"));
   return { ...f, current };
 }
-async function previewOriginal() {
+async function previewOriginal(name = /^Plan/) {
   fireEvent.click(screen.getByRole("button", { name: "Doc actions" }));
   fireEvent.click(
     await screen.findByRole("menuitem", { name: "Revision history" }),
   );
-  fireEvent.click(await screen.findByRole("menuitem", { name: /^Plan/ }));
+  fireEvent.click(await screen.findByRole("menuitem", { name }));
   const preview = await screen.findByRole("dialog", {
     name: "Revision preview",
   });
@@ -543,6 +662,32 @@ it("restores immediately as a new head and keeps history", async () => {
   expect(history.revisions[0]?.revision).not.toBe(f.doc.revision);
   expect(f.workspace.drafts.size).toBe(0);
 });
+it("keeps the size error visible when restoring a revision is rejected", async () => {
+  const f = await historyFixture();
+  const preview = await previewOriginal();
+  f.save.mockRejectedValueOnce(new ArtifactFrameTooLarge());
+  fireEvent.click(
+    within(preview).getByRole("button", { name: "Restore this version" }),
+  );
+  expect(await within(preview).findByRole("alert")).toHaveTextContent(
+    "This revision exceeds the community’s save limit.",
+  );
+  expect(f.title).toHaveValue("New plan");
+  fireEvent.click(within(preview).getByRole("button", { name: "Close" }));
+  await waitFor(() => expect(preview).not.toBeInTheDocument());
+  expect(screen.queryByRole("button", { name: "Save paused" })).toBeNull();
+  const reopened = await previewOriginal();
+  expect(within(reopened).queryByRole("alert")).not.toBeInTheDocument();
+  fireEvent.click(within(reopened).getByRole("button", { name: "Close" }));
+  await waitFor(() => expect(reopened).not.toBeInTheDocument());
+  vi.useFakeTimers();
+  f.change("Still editing");
+  await advance(1500);
+  await saved(f.save);
+  expect(f.save).toHaveBeenCalledTimes(2);
+  expect((await f.workspace.open(f.doc)).title).toBe("Still editing");
+});
+
 it("confirms pending edits, cancels without saving, and keeps the draft on restore failure", async () => {
   const f = await historyFixture();
   f.change("Keep my draft");
@@ -658,6 +803,34 @@ it("keeps a deleted doc hidden and restores a selected revision after a failed w
   expect(f.save.mock.calls[0]?.[1].restoreFrom?.revision).toBe(f.doc.revision);
 });
 
+it("shows a Trash restore error until the Doc is restored elsewhere", async () => {
+  const f = await historyFixture(true);
+  f.save.mockRejectedValueOnce(new ArtifactFrameTooLarge());
+  fireEvent.click(screen.getByRole("button", { name: /^Restore$/ }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "This revision exceeds the community’s save limit.",
+  );
+  expect(screen.getByText("This doc is in Trash.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Save paused" })).toBeNull();
+
+  const restored = await f.realSave(
+    f.current,
+    { title: f.doc.title, markdown: f.doc.markdown, restoreFrom: f.doc },
+    "restore",
+  );
+  await act(async () => f.echo(restored.event));
+  await waitFor(() =>
+    expect(screen.queryByText("This doc is in Trash.")).not.toBeInTheDocument(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Doc actions" }));
+  fireEvent.click(
+    await screen.findByRole("menuitem", { name: "Move to Trash" }),
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Move to Trash" }));
+  await screen.findByText("This doc is in Trash.");
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
 it("shows the retained title to a reader and keeps the body in revision history", async () => {
   const f = await workspaceFixture();
   const doc = f.seed("Plan", "# Earlier draft\n\nOriginal **body**");
@@ -717,6 +890,139 @@ it("keeps formatted Buzz conversation links and Page navigation through the shar
   } finally {
     view.unmount();
   }
+});
+
+it("shows HTTPS images and scopes relay media in every saved doc view", async () => {
+  const remote = "https://images.example/diagram.png";
+  const proxy = "https://media.example/authorized.png";
+  const mediaPath = `/media/${"a".repeat(64)}.png`;
+  const scopedProxy = (channel?: string | null) =>
+    channel ? `${proxy}?channel=${channel}` : proxy;
+  const f = await workspaceFixture(undefined, (session) => ({
+    ...session,
+    media: (url, _size, channel) =>
+      url.endsWith(mediaPath) ? scopedProxy(channel) : url,
+  }));
+  const media = `${f.origin}${mediaPath}`;
+  const report = "https://example.com/report";
+  const markdown = [
+    `[![Diagram](${remote})](${report})`,
+    `![Inline relay image](${media})`,
+    "![Relay image][relay]",
+    "![Unsafe](javascript:alert%281%29)",
+    "![Insecure](http://images.example/diagram.png)",
+    `[relay]: ${media}`,
+  ].join("\n\n");
+  const doc = f.seed("Images", markdown);
+  const props = { address: doc, workspace: f.workspace, onOpen: vi.fn() };
+  const view = render(<DocDocument {...props} view={{ edit: false }} />);
+
+  fireEvent.click(await screen.findByRole("button", { name: "Show images" }));
+  expect(await screen.findByRole("img", { name: "Diagram" })).toHaveAttribute(
+    "src",
+    remote,
+  );
+  expect(screen.getByRole("link", { name: "Diagram" })).toHaveAttribute(
+    "href",
+    report,
+  );
+  expect(screen.getByRole("img", { name: "Relay image" })).toHaveAttribute(
+    "src",
+    scopedProxy(doc.channel),
+  );
+  expect(screen.getByText("Unsafe")).toBeVisible();
+  expect(screen.queryByRole("img", { name: "Unsafe" })).toBeNull();
+  expect(screen.getByText("Insecure")).toBeVisible();
+  expect(screen.queryByRole("img", { name: "Insecure" })).toBeNull();
+
+  act(() => view.imagePreference.set(true));
+  view.rerender(<DocDocument {...props} />);
+  const editor = screen.getByRole("textbox", { name: "Doc body" });
+  expect(within(editor).getByRole("img", { name: "Diagram" })).toHaveAttribute(
+    "src",
+    remote,
+  );
+  expect(
+    within(editor).getByRole("img", { name: "Inline relay image" }),
+  ).toHaveAttribute("src", scopedProxy(doc.channel));
+
+  const preview = await previewOriginal(/^Images/);
+  expect(
+    within(preview).getByRole("img", { name: "Relay image" }),
+  ).toHaveAttribute("src", scopedProxy(doc.channel));
+});
+
+it("limits inline image previews when opening a doc in formatted Editing", async () => {
+  const f = await workspaceFixture(undefined, (session) => ({
+    ...session,
+    media: (url) => url,
+  }));
+  const images = Array.from(
+    { length: 50 },
+    (_, index) =>
+      `![Chart ${index + 1}](https://images.example/${index + 1}.png)`,
+  );
+  const overflow = "![Chart 51](https://images.example/51.png)";
+  const doc = f.seed("Images", [...images, overflow].join("\n\n"));
+  render(
+    <DocDocument address={doc} workspace={f.workspace} onOpen={vi.fn()} />,
+  );
+
+  fireEvent.click(await screen.findByRole("button", { name: "Show images" }));
+  const editor = await screen.findByRole("textbox", { name: "Doc body" });
+  expect(within(editor).getAllByRole("img")).toHaveLength(50);
+  expect(within(editor).getByRole("img", { name: "Chart 50" })).toBeVisible();
+  expect(within(editor).getByText(overflow)).toBeVisible();
+});
+
+it("blocks external images by default and allows them across views from a revision", async () => {
+  const external = "https://images.example/diagram.png";
+  const mediaPath = `/media/${"a".repeat(64)}.png`;
+  const authorized = "https://media.example/authorized.png";
+  const f = await workspaceFixture(undefined, (session) => ({
+    ...session,
+    media: (url, _size, channel) =>
+      url.endsWith(mediaPath) ? `${authorized}?channel=${channel}` : url,
+  }));
+  const doc = f.seed(
+    "Images",
+    `| Images |\n| - |\n| ![Reference][external] |\n\n[external]: ${external}\n\n![Relay](${f.origin}${mediaPath})`,
+  );
+  await f.edit(f.viewer, doc, {
+    title: "Current images",
+    markdown: `![Diagram](${external})\n\n![Relay](${f.origin}${mediaPath})`,
+  });
+  render(
+    <DocDocument address={doc} workspace={f.workspace} onOpen={vi.fn()} />,
+  );
+  await screen.findByRole("button", { name: "Show images" });
+  const editor = screen.getByRole("textbox", { name: "Doc body" });
+  expect(within(editor).queryByRole("img", { name: "Diagram" })).toBeNull();
+  expect(within(editor).getByRole("img", { name: "Relay" })).toHaveAttribute(
+    "src",
+    `${authorized}?channel=${doc.channel}`,
+  );
+  const preview = await previewOriginal(/^Images/);
+  expect(within(preview).queryByRole("img", { name: "Reference" })).toBeNull();
+  expect(within(preview).getByRole("img", { name: "Relay" })).toHaveAttribute(
+    "src",
+    `${authorized}?channel=${doc.channel}`,
+  );
+  fireEvent.click(within(preview).getByRole("button", { name: "Show images" }));
+  expect(
+    within(preview).getByRole("img", { name: "Reference" }),
+  ).toHaveAttribute("src", external);
+  expect(within(editor).queryByRole("img", { name: "Diagram" })).toBeNull();
+  fireEvent.click(
+    within(preview).getByRole("button", { name: "Always show images" }),
+  );
+  fireEvent.click(within(preview).getByRole("button", { name: "Close" }));
+  expect(
+    within(await screen.findByRole("textbox", { name: "Doc body" })).getByRole(
+      "img",
+      { name: "Diagram" },
+    ),
+  ).toHaveAttribute("src", external);
 });
 
 it("does not let an older head replace a newer one after a slow authority read", async () => {

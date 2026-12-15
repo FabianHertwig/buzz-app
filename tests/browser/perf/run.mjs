@@ -21,13 +21,19 @@ const cases = [
   "thread-open-rich",
   "thread-close-rich",
   "thread-reopen-rich",
+  "thread-hinted-warm",
+  "thread-hinted-cold",
   "thread-scroll-open",
   "thread-scroll-fling",
   "thread-scroll-reverse",
   "background-traffic",
   "background-traffic-large-sidebar",
+  "agent-traffic-50",
+  "agent-traffic-300",
   "thread-unread-open-60",
   "thread-unread-open-200",
+  "pull-changes-open",
+  "pull-changes-reopen",
 ];
 // A case name selects only that case; a group selects every case it prefixes.
 const groups = [
@@ -36,7 +42,10 @@ const groups = [
   "scroll-paging",
   "thread",
   "thread-scroll",
+  "thread-hinted",
   "background-traffic",
+  "agent-traffic",
+  "pull-changes",
 ];
 const scenarios = [...groups, ...cases];
 try {

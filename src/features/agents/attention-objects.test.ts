@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { EventWatch, TimerWatch } from "./attention";
+import type { EventWatch, IntervalTimer } from "./attention";
 import {
   AGENT_BYTES,
   ABSENT,
@@ -24,7 +24,7 @@ const watch = (patch: Partial<EventWatch> = {}): EventWatch => ({
   kinds: [9],
   ...patch,
 });
-const timer = (patch: Partial<TimerWatch> = {}): TimerWatch => ({
+const timer = (patch: Partial<IntervalTimer> = {}): IntervalTimer => ({
   type: "timer",
   interest_id: "triage",
   prompt: "check",
@@ -339,6 +339,39 @@ describe("summaries", () => {
       status: "armed",
       used: 0,
       next_due: now + 60,
+    });
+  });
+});
+
+describe("calendar time zones from an agent's tools", () => {
+  it("refuses a new non-IANA zone, but keeps a stored one editable", async () => {
+    const scheduled = (time_zone: string, enabled = true) =>
+      ({
+        ...timer(),
+        interval_secs: undefined,
+        schedule: { time: "09:00", time_zone },
+        enabled,
+      }) as unknown as IntervalTimer;
+    await expect(
+      write(record(), "watch/cal", scheduled("+05:30")),
+    ).rejects.toThrow(/IANA time zone name/);
+    // As Stable may have stored it locally.
+    const stored = setAttention(
+      record(),
+      "watch/cal",
+      scheduled("+05:30"),
+      now,
+    );
+    const paused = await write(stored, "watch/cal", scheduled("+05:30", false));
+    expect(paused.attention["watch/cal"]?.value).toMatchObject({
+      enabled: false,
+    });
+    await expect(
+      write(stored, "watch/cal", scheduled("america/new_york")),
+    ).rejects.toThrow(/IANA time zone name/);
+    const named = await write(stored, "watch/cal", scheduled("Asia/Kolkata"));
+    expect(named.attention["watch/cal"]?.value).toMatchObject({
+      schedule: { time_zone: "Asia/Kolkata" },
     });
   });
 });

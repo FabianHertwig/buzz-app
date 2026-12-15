@@ -15,3 +15,21 @@ it("sizes a list exactly as byteSize does, including after it changes", () => {
     byteSize([...items].reverse()),
   );
 });
+
+it("matches TextEncoder UTF-8 byte length across ASCII, multibyte, emoji, and lone surrogates", () => {
+  const encoder = new TextEncoder();
+  const samples = [
+    "",
+    "ascii-only event payload",
+    "café naïve résumé — 2-byte UTF-8",
+    "日本語と中文 — 3-byte BMP",
+    "🐝🚀👨‍👩‍👧‍👦 — 4-byte surrogate pairs",
+    "lone high \ud800 and lone low \udc00 surrogates",
+    { id: "x", content: "mix café 日本 🐝 \ud800", tags: [["p", "abc"]] },
+  ];
+  for (const sample of samples) {
+    expect(byteSize(sample)).toBe(
+      encoder.encode(JSON.stringify(sample)).byteLength,
+    );
+  }
+});

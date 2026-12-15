@@ -18,10 +18,13 @@ const driver = String.raw`import assert from 'node:assert/strict';
 import {PassThrough} from 'node:stream';
 import {createInterface} from 'node:readline';
 import {builtinModels} from '@earendil-works/pi-ai/providers/all';
+import {createProvider} from '@earendil-works/pi-ai';
+import {anthropicMessagesApi} from '@earendil-works/pi-ai/api/anthropic-messages.lazy';
+import {googleGenerativeAIApi} from '@earendil-works/pi-ai/api/google-generative-ai.lazy';
 import {fauxProvider,fauxAssistantMessage} from '@earendil-works/pi-ai/providers/faux';
 import {Harness,defineDoc} from '@earendil-works/pi-durable';
 import {BACKGROUND_CONTEXT as context,withTelemetry} from '@earendil-works/chord/context';
-import {serve,composeGateway,routeModels,gatewayModel,requestTelemetry,requestOf} from './host.mjs';
+import {serve,composeGateway,routeModels,gatewayModel,requestTelemetry,requestOf,databricksProvider} from './host.mjs';
 import {createHash} from 'node:crypto';
 import {bindSession,inferenceBundle,bindingAdmits} from './contract.ts';
 import {readFileSync} from 'node:fs';
@@ -38,7 +41,7 @@ const ORIGIN='https://gateway.test', ROOT=ORIGIN+BASE, result={};
 // Each family's model the gateway takes, and the path pi-ai's client sends it
 // to under the root: Anthropic Messages through the SDK's beta resource, which
 // adds its query, and OpenAI Responses.
-const CLAUDE={provider:'anthropic',model:'claude-sonnet-4-5'}, GPT={provider:'openai',model:'gpt-4o-mini'};
+const CLAUDE={provider:'anthropic',model:'claude-sonnet-4-6'}, GPT={provider:'openai',model:'gpt-4o-mini'};
 const PATHS=[[CLAUDE,'anthropic/v1/messages?beta=true'],[GPT,'openai/v1/responses']];
 /** The promise, or a failure naming what it is once 5s pass without it settling. */
 const within=(promise,what)=>{let timer;return Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('still waiting: '+what)),5000);})]).finally(()=>clearTimeout(timer));};
@@ -207,6 +210,110 @@ assert.deepEqual(gatewayModel(models.getModel(GPT.provider,GPT.model),ROOT),{...
  assert.deepEqual([claude.id,claude.api,claude.baseUrl,claude.compat.sendSessionAffinityHeaders],[CLAUDE.model,'anthropic-messages',ROOT+'/anthropic',true]);}
 for(const model of [models.getModel('faux','faux-1'),models.getModel('google','gemini-2.5-pro'),{...models.getModel(GPT.provider,GPT.model),api:'openai-completions'},undefined])
  assert.throws(()=>gatewayModel(model,ROOT),/isn't available through the model gateway/);
+// Databricks models (Gemini and Anthropic Messages) go through their provider's
+// protocol adapters under the gateway's Pi Databricks root, using gateway-owned
+// auth (the provider's resolver is never called, so its baseUrl/headers cannot
+// override the gateway, and model.headers are stripped). Both protocols carry
+// all eight context headers and report 401 refusals. Missing upstream or baseUrl
+// fails visibly with an actionable error, sending nothing.
+{const own=builtinModels(), DATABRICKS=ORIGIN+'/upstream/pi-databricks';
+ const carbon={...own.getModel('google','gemini-2.5-pro'),provider:'databricks',id:'system.ai.gemini-4-carbon',baseUrl:'https://workspace.test/ai-gateway/gemini/v1beta',headers:{[H.launcher_client]:'spoofed','x-provider-secret':'leak'}};
+ const claudeDb={...own.getModel(CLAUDE.provider,CLAUDE.model),provider:'databricks',id:'system.ai.claude-sonnet-4-6',baseUrl:'https://workspace.test/ai-gateway/anthropic',headers:{[H.human_pubkey]:'spoofed'}};
+ let resolverCalls=0;
+ own.setProvider(createProvider({id:'databricks',name:'Databricks',models:[carbon,claudeDb],api:{'google-generative-ai':googleGenerativeAIApi(),'anthropic-messages':anthropicMessagesApi()},auth:{apiKey:{name:'Databricks',resolve:async()=>{resolverCalls++;return {auth:{apiKey:'workspace-token',baseUrl:'https://workspace.test/hijack',headers:{'x-workspace-auth':'secret'}},source:'test'};}}}}));
+ const fullBundle={[H.launcher_client]:'buzz',[H.launcher_session]:'ls1',[H.human_pubkey]:'hp1',[H.agent_pubkey]:'ap1',[H.community_id]:'co1',[H.channel_id]:'ch1',[H.message_id]:'m1',[H.thread_id]:'t1'};
+ const admitted=(passThrough,revision=1)=>async()=>({bundle:fullBundle,profile:P,root:ROOT,passThrough,revision});
+ const ask=(routed,model)=>routed.stream(model,{messages:[{role:'user',content:'hi',timestamp:0}]},{telemetry:requestTelemetry('r'),sessionId:'s1'}).result();
+ const from=requests.length;
+ const refusals=[];
+ // 1. Gemini pass-through: URL, gateway key, all 8 context headers, no leaked headers.
+ replies.push(()=>new Response('data: '+JSON.stringify({candidates:[{content:{role:'model',parts:[{text:'carbon'}]},finishReason:'STOP'}]})+'\n\n',{headers:{'content-type':'text/event-stream'}}));
+ const gemAnswer=await ask(routeModels(own,admitted({databricks:DATABRICKS},7),r=>refusals.push(r)),carbon);
+ assert.equal(gemAnswer.stopReason,'stop',gemAnswer.errorMessage);
+ const [gemSent]=requests.slice(from);
+ assert.equal(gemSent.url,DATABRICKS+'/ai-gateway/gemini/v1beta/models/system.ai.gemini-4-carbon:streamGenerateContent?alt=sse');
+ assert.equal(gemSent.headers['x-goog-api-key'],'buzz-gateway');
+ assert.equal(gemSent.headers['x-session-affinity'],'s1');
+ assert.equal(gemSent.headers['x-provider-secret'],undefined);
+ assert.equal(gemSent.headers['x-workspace-auth'],undefined);
+ for(const [k,v] of Object.entries(fullBundle))assert.equal(gemSent.headers[k],v,'gemini '+k);
+ // 2. Gemini 401 refusal invokes denied(revision).
+ replies.push(()=>new Response('{"error":{"message":"denied"}}',{status:401,headers:{'content-type':'application/json'}}));
+ const gemDenied=await ask(routeModels(own,admitted({databricks:DATABRICKS},7),r=>refusals.push(r)),carbon);
+ assert.equal(gemDenied.stopReason,'error');
+ assert.deepEqual(refusals,[7]);
+ // 3. Non-Gemini (Anthropic Messages on Databricks): URL, gateway key, all 8 context headers, and 401 refusal.
+ replies.push(()=>messages({type:'text',text:''},{type:'text_delta',text:'db-claude'},'end_turn'));
+ const claudeAnswer=await ask(routeModels(own,admitted({databricks:DATABRICKS},9),r=>refusals.push(r)),claudeDb);
+ assert.equal(claudeAnswer.stopReason,'stop',claudeAnswer.errorMessage);
+ const [claudeSent]=requests.slice(from+2);
+ assert.ok(claudeSent.url.startsWith(DATABRICKS+'/ai-gateway/anthropic/v1/messages'),claudeSent.url);
+ assert.equal(claudeSent.headers['x-api-key'],'buzz-gateway');
+ assert.equal(claudeSent.headers['x-workspace-auth'],undefined);
+ for(const [k,v] of Object.entries(fullBundle))assert.equal(claudeSent.headers[k],v,'claude '+k);
+ replies.push(()=>new Response('{"error":{"message":"denied"}}',{status:401,headers:{'content-type':'application/json'}}));
+ const claudeDenied=await ask(routeModels(own,admitted({databricks:DATABRICKS},9),r=>refusals.push(r)),claudeDb);
+ assert.equal(claudeDenied.stopReason,'error');
+ assert.deepEqual(refusals,[7,9]);
+ assert.equal(resolverCalls,0,'provider auth resolver must not run in gateway mode');
+ // 4. Missing pi-databricks upstream and invalid baseUrl fail visibly, sending nothing.
+ assert.match((await ask(routeModels(own,admitted(undefined),()=>{}),carbon)).errorMessage,/does not serve databricks models.*Anthropic or OpenAI/);
+ assert.match((await ask(routeModels(own,admitted({databricks:DATABRICKS}),()=>{}),{...carbon,baseUrl:''})).errorMessage,/has no valid base URL/);
+ assert.equal(requests.length,from+4);
+ requests.length=from;}
+// The signed-in picker lists accessible models across pages, including a
+// newly supported Pi model. A successful empty workspace stays empty.
+{
+ const credential={type:'oauth',host:'https://workspace.example.org',access:'test',refresh:'fixture',expires:Date.now()+3600000};
+ const own=builtinModels({credentials:{read:async()=>credential,modify:async(_,change)=>change(credential)}});
+ own.setProvider(databricksProvider());
+ const picker=start(undefined,{models:own});
+ const list=async()=> (await picker.rpc('models',{provider:'databricks'})).map(model=>model.id);
+ const previous=globalThis.fetch;
+ const endpoint={name:'databricks-gpt-5-5',endpoint_type:'FOUNDATION_MODEL_API',task:'llm/v1/chat',state:{ready:'READY'},permission_level:'CAN_QUERY'};
+ let endpoints=[endpoint,{...endpoint,name:'databricks-gpt-5',permission_level:'CAN_VIEW'},
+  {...endpoint,name:'databricks-gpt-5-4',config:{served_entities:[{foundation_model:{api_types:['openai/v1/chat/completions']}}]}},
+  {...endpoint,name:'databricks-gpt-5-mini',state:{ready:'NOT_READY'}},
+  {...endpoint,name:'databricks-gpt-5-nano',capabilities:{function_calling:false}}];
+ globalThis.fetch=async(url,init)=>{
+  if (String(url)===credential.host+'/api/2.0/serving-endpoints?page_token=more')
+    return Response.json({endpoints:[{...endpoint,name:'databricks-gpt-5-4-pro',permission_level:'CAN_MANAGE'}]});
+  assert.equal(String(url),credential.host+'/api/2.0/serving-endpoints');
+  assert.equal(new Headers(init.headers).get('authorization'),'Bearer test');
+  return Response.json({endpoints,next_page_token:endpoints.length?"more":undefined});
+ };
+ try {
+  assert.deepEqual((await list()).sort(),['databricks-gpt-5-4-pro',endpoint.name]);
+  endpoints=[];
+  assert.deepEqual(await list(),[]);
+  globalThis.fetch=async()=>new Response(null,{status:503});
+  assert.ok((await list()).includes(endpoint.name));
+ } finally {globalThis.fetch=previous;await picker.stop();}
+}
+ // 5. The bundled Databricks provider's own models take the same pass-through:
+ // each protocol's workspace path once under the root, the gateway's key in
+ // place of its sign-in, no 'store' on Responses and no eager tool streaming
+ // on Messages.
+{const own=builtinModels();own.setProvider(databricksProvider());
+ const routed=routeModels(own,async()=>({bundle:{},profile:P,root:ROOT,passThrough:{databricks:ORIGIN+'/upstream/pi-databricks'},revision:1}),()=>{});
+ const tool={name:'t',description:'t',parameters:{type:'object',properties:{}}};
+ const ask=model=>routed.stream(model,{messages:[{role:'user',content:'hi',timestamp:0}],tools:[tool]},{telemetry:requestTelemetry('r'),sessionId:'s1'}).result();
+ const from=requests.length;
+ for(const [id,path,key] of [['databricks-claude-sonnet-4-6','/ai-gateway/anthropic/v1/messages','x-api-key'],['databricks-gpt-5-5','/ai-gateway/codex/v1/responses','authorization']]){
+  const model=own.getModel('databricks',id);
+  assert.ok(model,id);
+  const answer=await ask(model);
+  assert.equal(answer.stopReason,'stop',id+': '+answer.errorMessage);
+  const sent=requests.at(-1);
+  assert.equal(sent.url.split('?')[0],ORIGIN+'/upstream/pi-databricks'+path,id);
+  assert.match(sent.headers[key],/buzz-gateway/,id);
+  assert.equal('store' in sent.body,false,id);
+  assert.equal(sent.body.tools.some(t=>'eager_input_streaming' in t),false,id);}
+ assert.equal(requests.length,from+2);
+ // Its Claude endpoint takes one effort a request and no inline tool additions (#4415).
+ for(const model of own.getModels('databricks').filter(m=>m.api==='anthropic-messages'))
+  assert.deepEqual([model.compat.supportsMidConvoEffort,model.compat.supportsMidConvoToolChanges,model.compat.allowedFallbackModels?.length??0],[false,false,0],model.id);
+ requests.length=from;}
 result.composition=true;// The shared gateway vectors, through this copy of its composer.
 {const bare=h=>{const {'x-session-affinity':a,...rest}=h;assert.equal(a,'s1');return rest;};
  for(const c of V.COMPOSE_VECTORS)assert.deepEqual(bare(composeGateway(P,c.assembled,c.bundle,'s1')),c.composed,c.name);
@@ -571,6 +678,51 @@ const refusal=()=>new Response('{"error":{"message":"denied"}}',{status:401,head
   }
   assert.equal(elsewhere.length,0);assert.deepEqual(told,[]);
  }
+ // Use a built-in model that would send both Anthropic betas without the gateway overrides.
+ {const model=models.getModel('anthropic','claude-opus-5-5');
+  assert.equal(model.compat.supportsMidConvoEffort,true);
+  assert.equal(model.compat.supportsMidConvoToolChanges,true);
+  assert.equal(model.compat.supportsMidConvoSystemMessages,true);
+  const options={sessionId:'anthropic-compat',telemetry:requestTelemetry('r')};
+  const searchTool={name:'tool_search',description:'Find a deferred tool',parameters:{type:'object',properties:{}}};
+  const deferredTool={name:'buzz_lookup',description:'Look up a Buzz record',parameters:{type:'object',properties:{id:{type:'string'}},required:['id']}};
+  const initial={role:'system',content:'Use tools when needed.',toolsAdded:[searchTool],timestamp:0};
+  const firstUser={role:'user',content:'Hi',timestamp:1};
+  replies.push(say('hello'));
+  const prior=await routed.completeSimple(model,{messages:[initial,firstUser]},{...options,reasoning:'low'});
+  assert.equal(prior.stopReason,'stop',prior.errorMessage);
+  // An existing transcript can still record the effort from before the override.
+  const history=[initial,firstUser,{...prior,providerThinkingLevel:'low'}];
+  const nextUser={role:'user',content:'Look up a record',timestamp:prior.timestamp+2};
+
+  const effortFrom=requests.length;
+  replies.push(say('effort'));
+  const effortReply=await routed.completeSimple(model,{messages:[...history,nextUser]},{...options,reasoning:'xhigh'});
+  assert.equal(effortReply.stopReason,'stop',effortReply.errorMessage);
+  assert.equal(requests.length,effortFrom+1);
+  const effortRequest=requests[effortFrom];
+  assert.deepEqual(effortRequest.body.output_config,{effort:'xhigh'});
+  assert.ok(effortRequest.body.messages.every(m=>!('output_config' in m)),JSON.stringify(effortRequest.body.messages));
+  assert.doesNotMatch(effortRequest.headers['anthropic-beta']??'',/mid-conversation-output-config-/);
+  assert.ok(!('block_binding' in effortRequest.body.thinking),JSON.stringify(effortRequest.body.thinking));
+
+  // Pi durable represents a deferred tool activation as a system-message delta.
+  const toolUpdate={role:'system',content:'',toolsAdded:[deferredTool],timestamp:prior.timestamp+1};
+  const toolsFrom=requests.length;
+  replies.push(say('tools'));
+  const toolReply=await routed.completeSimple(model,{messages:[...history,toolUpdate,nextUser]},{...options,reasoning:'low'});
+  assert.equal(toolReply.stopReason,'stop',toolReply.errorMessage);
+  assert.equal(requests.length,toolsFrom+1);
+  const toolRequest=requests[toolsFrom];
+  const blocks=toolRequest.body.messages.flatMap(m=>Array.isArray(m.content)?m.content:[]);
+  assert.ok(blocks.every(block=>block.type!=='tool_addition'),JSON.stringify(blocks));
+  assert.doesNotMatch(toolRequest.headers['anthropic-beta']??'',/inline-tools-/);
+  assert.deepEqual(toolRequest.body.tools.map(tool=>tool.name),[searchTool.name,deferredTool.name]);
+  assert.deepEqual(toolRequest.body.tools.find(tool=>tool.name===deferredTool.name).input_schema,deferredTool.parameters);
+
+  const claude=gatewayModel(models.getModel(CLAUDE.provider,CLAUDE.model),ROOT);
+  assert.equal(claude.compat.supportsMidConvoEffort,false);
+  assert.equal(claude.compat.supportsMidConvoToolChanges,false);}
  result.methods=true;}
 // A turn in the host on each: a tool call and its continuation carry the run's context and native
 // affinity, and a refusal stops the run visibly, told at the binding's revision, sending nothing more.

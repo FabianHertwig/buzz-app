@@ -12,9 +12,11 @@ pub(super) type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 // Other app clients enable a second Rustls provider. Choose ours per connection,
 // rather than relying on process-global feature inference or changing other clients.
 pub(super) fn tls_connector() -> Result<tokio_tungstenite::Connector, String> {
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut roots =
+        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|_| "Couldn’t initialize the secure pairing connection.")?
@@ -26,6 +28,7 @@ pub(super) fn tls_connector() -> Result<tokio_tungstenite::Connector, String> {
 }
 
 pub(super) fn community(input: &str) -> Result<Url, String> {
+    crate::relay_policy::allowed(input)?;
     let mut url = Url::parse(input).map_err(|_| "Enter a secure community URL.")?;
     if input.len() > 2048
         || !matches!(url.scheme(), "https" | "wss")

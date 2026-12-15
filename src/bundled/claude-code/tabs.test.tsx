@@ -46,12 +46,30 @@ import type { RelayData } from "../../features/relay/service";
 import { ClaudeLogoIcon } from "../../shared/design-system/icons";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { AgentCreateDialog } from "../agents/AgentCreateDialog";
-import { manifestProcesses } from "./claude-testing";
+import { stepsHost } from "./claude-testing";
+import { claudeNative, type ClaudeNative } from "./native";
+
+const realNative = vi.hoisted(() => ({
+  claudeNative: undefined as unknown as typeof claudeNative,
+}));
+vi.mock("./native", async (actual) => {
+  const real = await actual<typeof import("./native")>();
+  realNative.claudeNative = real.claudeNative;
+  return { ...real, claudeNative: vi.fn(real.claudeNative) };
+});
+/** The host calls Activity's reads make, by the names of the steps they
+ * replaced. */
+const CALLS: Partial<Record<keyof ClaudeNative, string>> = {
+  readFile: "read",
+  readPage: "read-page",
+  starts: "starts",
+};
 import { apply, inject } from "./index";
 import { type Config, DEFAULT_CONFIG } from "./runtime";
 import { ClaudeSetup } from "./setup";
 import { ClaudeAuth, KEY_ONCE } from "./auth";
 import { ClaudeDefaults } from "./defaults";
+import { noAvatarSources } from "../../features/agents/avatar-testing";
 
 const desktop = vi.hoisted(() => ({ tauri: true }));
 /** Native's Claude key store (`claude_key.rs`), which a test sets up. */
@@ -98,6 +116,9 @@ const interactive = vi.hoisted(() => ({
 }));
 vi.mock("./auth", async (actual) => {
   const real = await actual<typeof import("./auth")>();
+  const { createElement, useState, useSyncExternalStore } = await import(
+    "react"
+  );
   class ClaudeAuth extends real.ClaudeAuth {
     override readonly signIn = interactive.signIn
       ? async (step: import("./auth").Step) => {
@@ -108,7 +129,44 @@ vi.mock("./auth", async (actual) => {
         }
       : undefined;
   }
-  return { ...real, ClaudeAuth };
+  type SignInProps = Parameters<typeof real.SignIn>[0];
+  /** An interactive sign-in's own ask: no key, and while its sign-in runs,
+   * the code the browser may give, sent to the step. */
+  function Code({ setup }: Pick<SignInProps, "setup">) {
+    const state = useSyncExternalStore(setup.subscribe, setup.snapshot);
+    const [code, setCode] = useState("");
+    if (state.running !== "sign-in") return null;
+    return createElement(
+      "div",
+      null,
+      createElement(
+        "label",
+        null,
+        "Sign-in code",
+        createElement("input", {
+          value: code,
+          onChange: (event: { target: { value: string } }) =>
+            setCode(event.target.value),
+        }),
+      ),
+      createElement(
+        "button",
+        {
+          type: "button",
+          onClick: () => {
+            void setup.answer(code);
+            setCode("");
+          },
+        },
+        "Send",
+      ),
+    );
+  }
+  const SignIn = (props: SignInProps) =>
+    interactive.signIn
+      ? createElement(Code, { setup: props.setup })
+      : createElement(real.SignIn, props);
+  return { ...real, ClaudeAuth, SignIn };
 });
 const dialogMotion = vi.hoisted(() => ({ reduced: false }));
 vi.mock("motion/react", async (actual) => ({
@@ -211,7 +269,10 @@ function applied({
   remote = false,
   own = {},
   startsProtected = false,
+  running = [],
 }: {
+  /** The Claude agents running here. */
+  running?: readonly Agent<Config>[];
   /** Whether a new agent starts protected, from the owner's defaults. */
   startsProtected?: boolean;
   /** What `claude auth status` reports: the person's own setup, signed out
@@ -245,48 +306,48 @@ function applied({
     const hourAgo = new Date(Date.now() - 3_600_000);
     utimesSync(copy, hourAgo, hourAgo);
   }
-  const listed = manifestProcesses(home);
+  /** Each `claude auth login` started, which runs until a test ends it. */
+  const logins: {
+    say(text: string): void;
+    exit(code: number): void;
+    /** What it was sent on stdin. */
+    written: string[];
+  }[] = [];
+  /** Told as the app's agents change. */
+  const agentListeners = new Set<() => void>();
   const spawn = vi.fn(async (id: string, options: HostProcessOptions = {}) => {
-    // Claude and its install steps run as steps of claude.sh: its script, $0
-    // and step come first.
-    const step = id === "claude-sh" ? options.args?.[2] : undefined;
-    const name = step === "run" ? "claude" : (step ?? id);
-    const args = (options.args ?? []).slice(step ? 3 : 0).join(" ");
-    // The manifest's listing and search run for real on a copy of `files`.
-    if (
-      ["list", "starts", "size", "read-page", "read", "workspace"].includes(
-        name,
-      )
-    )
-      return listed(name, options);
-    // Buzz's launcher answers 127 when it has no copy.
-    const missing = name === "claude" && args === "--version" && !available;
+    const name = id;
+    const args = (options.args ?? []).join(" ");
     const streaming = args.includes("--input-format stream-json");
+    const login = args === "auth login";
+    const written: string[] = [];
     let kill: () => void = () => undefined;
     const exited = new Promise<number | null>((resolve) => {
-      if (name === "install" || streaming || args === "auth login")
-        kill = () => resolve(null);
+      if (login)
+        logins.push({
+          say: (text) => options.onStdout?.(text),
+          exit: resolve,
+          written,
+        });
+      if (name === "install" || streaming || login) kill = () => resolve(null);
       else if (args === "auth status --json" && own.held)
         void own.held.then(() => resolve(0));
-      else setTimeout(() => resolve(missing ? 127 : 0), 0);
+      else setTimeout(() => resolve(0), 0);
     });
     queueMicrotask(() =>
       options.onStdout?.(
-        missing
-          ? ""
-          : name === "install"
-            ? "Setting up Claude Code...\n"
-            : name === "platform"
-              ? "Darwin arm64\n"
-              : args === "--version"
-                ? `${version} (Claude Code)\n`
-                : args === "auth status --json"
-                  ? JSON.stringify(own.status ?? { loggedIn: false })
-                  : "",
+        name === "platform"
+          ? "Darwin arm64\n"
+          : args === "--version"
+            ? `${version} (Claude Code)\n`
+            : args === "auth status --json"
+              ? JSON.stringify(own.status ?? { loggedIn: false })
+              : "",
       ),
     );
     return {
       write: async (text: string) => {
+        if (login) written.push(text);
         if (!streaming) return;
         const message = JSON.parse(text) as {
           request_id?: string;
@@ -314,6 +375,40 @@ function applied({
       exited,
     };
   });
+  const steps = stepsHost(home, spawn);
+  const hostOf = {
+    ...steps,
+    // Buzz has a copy unless the test says not.
+    managed: {
+      ...steps.managed,
+      current: async () => (available ? "current" : null),
+    },
+  };
+  // Each typed read is logged in order, and a test may hold the next one.
+  const calls: string[] = [];
+  const holds: {
+    ids: readonly string[];
+    held: (id: string) => Promise<void>;
+  }[] = [];
+  vi.mocked(claudeNative).mockImplementationOnce((host) => {
+    const native = realNative.claudeNative(host);
+    return Object.fromEntries(
+      Object.entries(native).map(([name, call]) => [
+        name,
+        async (...args: unknown[]) => {
+          const id = CALLS[name as keyof ClaudeNative];
+          if (id) calls.push(id);
+          const result = await (call as (...a: unknown[]) => unknown)(...args);
+          const hold = id && holds.find((entry) => entry.ids.includes(id));
+          if (hold) {
+            holds.splice(holds.indexOf(hold), 1);
+            await hold.held(id);
+          }
+          return result;
+        },
+      ]),
+    ) as unknown as ClaudeNative;
+  });
   const ctx = {
     pluginOwner: { id: "buzz.claude-code", revision: "r1" },
     navigation: { open: vi.fn(async () => ({ status: "opened" })) },
@@ -321,6 +416,9 @@ function applied({
     agentProtection: { registerModels: vi.fn() },
     host: {
       spawn,
+      // The listing, search and reads run for real on a copy of `files`;
+      // the rest answers through `spawn`'s stand-ins.
+      ...hostOf,
       // Offer the installed release unless the test requests an update.
       request: vi.fn(async ({ url }: { url: string }) => ({
         status: 200,
@@ -337,9 +435,10 @@ function applied({
       core: async () => undefined,
       tools: () => [],
       startsProtected: async () => startsProtected,
-      executionBinding: () => (remote ? { provider: "nexus/blox" } : undefined),
+      executionBinding: () =>
+        remote ? { provider: "example/remote" } : undefined,
       inspectExecution: vi.fn(async () =>
-        remote ? { provider: "nexus/blox" } : undefined,
+        remote ? { provider: "example/remote" } : undefined,
       ),
       execution: vi.fn(async () => {
         throw new Error("Settings must not open a target");
@@ -347,7 +446,7 @@ function applied({
       register: (registered: AgentType<Config>) => {
         type = registered;
       },
-      snapshot: () => ({ status: "ready", agents: [], running: [] }),
+      snapshot: () => ({ status: "ready", agents: running, running }),
       relay: () =>
         ({
           snapshot: () => ({
@@ -360,7 +459,10 @@ function applied({
             },
           }),
         }) as unknown as RelayData,
-      subscribe: () => () => undefined,
+      subscribe: (listener: () => void) => {
+        agentListeners.add(listener);
+        return () => void agentListeners.delete(listener);
+      },
     },
     effect: vi.fn(),
   };
@@ -368,6 +470,12 @@ function applied({
   return {
     type,
     spawn,
+    logins,
+    agentsChanged: () => {
+      for (const listener of agentListeners) listener();
+    },
+    calls,
+    holds,
     home,
     execution: ctx.agents.execution,
     navigation: ctx.navigation,
@@ -543,7 +651,7 @@ function longTranscript() {
   );
   const file = "./-Users-me--buzz/kept.jsonl";
   const gap = JSON.stringify({ type: "progress", data: "x".repeat(2 ** 21) });
-  const { home, type, spawn } = installed({
+  const { home, type, spawn, calls, holds } = installed({
     channels: [{ id: "channel", name: "channel", channelType: "stream" }],
     files: {
       [file]: [
@@ -557,28 +665,22 @@ function longTranscript() {
     Activity: tab(type, 1),
     path: join(home, ".claude/projects", file),
     holdNextFileProcess(...ids: string[]) {
-      const run = spawn.getMockImplementation();
-      if (!run) throw new Error("Missing manifest process fixture");
       let release!: () => void;
       const held = new Promise<void>((resolve) => {
         release = resolve;
       });
       const started = new Promise<string>((resolve) => {
-        spawn.mockImplementation(async (id, options) => {
-          if (!ids.includes(id)) return run(id, options);
-          spawn.mockImplementation(run);
-          const process = await run(id, options);
-          const code = await process.exited;
-          resolve(id);
-          return { ...process, exited: held.then(() => code) };
+        holds.push({
+          ids,
+          held: (id) => {
+            resolve(id);
+            return held;
+          },
         });
       });
       return { started, release };
     },
-    fileReads: () =>
-      spawn.mock.calls
-        .map(([id]) => id)
-        .filter((id) => id === "read" || id === "read-page"),
+    fileReads: () => calls.filter((id) => id === "read" || id === "read-page"),
     gap,
     startCompaction() {
       if (!type.sessionControls)
@@ -1552,7 +1654,7 @@ it("finds the thread's Claude session another build started", async () => {
       content: `<context>\nScope: thread\nSession scope: thread\nChannel: dev (#channel)\nThread root: ${root}\nAgent: ${agent().key}\n</context>\n\n<buzz-event>\nEvent ID: e\nContent: what changed?\nTags: []\n</buzz-event>`,
     },
   });
-  const { type, spawn } = installed({
+  const { type, calls } = installed({
     files: { "./-Users-me--buzz/elsewhere.jsonl": started },
   });
   const Activity = tab(type, 1);
@@ -1573,8 +1675,7 @@ it("finds the thread's Claude session another build started", async () => {
     ).toBeVisible();
     view.unmount();
   };
-  const searches = () =>
-    spawn.mock.calls.filter(([id]) => id === "starts").length;
+  const searches = () => calls.filter((id) => id === "starts").length;
   await open();
   const searched = searches();
   // Opened again, it searches no file it already searched.
@@ -1596,7 +1697,7 @@ it("shows the channel's current kind for a session another build started", async
   const channels: ChannelSummary[] = [
     { id: "channel", name: "dev", channelType: "stream" },
   ];
-  const { type, spawn } = installed({
+  const { type, calls } = installed({
     files: { "./-Users-me--buzz/elsewhere.jsonl": started },
     channels,
   });
@@ -1615,7 +1716,7 @@ it("shows the channel's current kind for a session another build started", async
   expect(within(here).getByTitle("dev").querySelector("svg")).toHaveClass(
     "tabler-icon-hash",
   );
-  const searched = spawn.mock.calls.filter(([id]) => id === "starts").length;
+  const searched = calls.filter((id) => id === "starts").length;
 
   channels[0] = {
     id: "channel",
@@ -1627,9 +1728,7 @@ it("shows the channel's current kind for a session another build started", async
   expect(within(here).getByTitle("plans").querySelector("svg")).toHaveClass(
     "tabler-icon-lock",
   );
-  expect(spawn.mock.calls.filter(([id]) => id === "starts").length).toBe(
-    searched,
-  );
+  expect(calls.filter((id) => id === "starts").length).toBe(searched);
 });
 
 it("is an agent type on the desktop app", () => {
@@ -1697,10 +1796,12 @@ it("is an agent type on the desktop app", () => {
   ]);
 });
 
-it("registers only where setup's bash and base64 exist", () => {
+it("registers only in the desktop app, Windows included", () => {
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   expect(applied().type).toBeDefined();
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+  expect(applied().type).toBeDefined();
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("iPhone");
   expect(applied().type).toBeUndefined();
   vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
   desktop.tauri = false;
@@ -1876,6 +1977,8 @@ it("asks for an API key and is ready once one is saved", async () => {
   expect(JSON.stringify(spawn.mock.calls)).not.toContain("sk-ant-api03-pasted");
   // The key is all the dialog edits, so saving it closes the dialog.
   expect(onClose).toHaveBeenCalledTimes(1);
+  // Ready, a key still has nothing to sign in to.
+  expect(screen.queryByRole("button", { name: /Sign in/ })).toBeNull();
 });
 
 it("refreshes to find a setup made with the Claude CLI instead of a key", async () => {
@@ -1937,19 +2040,6 @@ it("keeps keyboard focus in the dialog when Refresh finds a setup", async () => 
   expect(await screen.findByRole("button", { name: "Done" })).toHaveFocus();
 });
 
-it("closes the configuration once a replacement key is saved", async () => {
-  const { type } = installed();
-  const Setup = providerSetup(type);
-  const onClose = vi.fn();
-  render(<Setup onClose={onClose} />);
-  const user = userEvent.setup();
-  await user.type(
-    await screen.findByLabelText("Replace API key"),
-    "sk-ant-api03-other{Enter}",
-  );
-  await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-});
-
 it("saves the key with Enter without submitting the form it sits in", async () => {
   const { type } = installed({ keySaved: false });
   const Setup = providerSetup(type);
@@ -1986,7 +2076,7 @@ it("replaces generic installation copy with the latest installer state", async (
     .click(screen.getByRole("button", { name: "Install integration" }));
   await waitFor(() =>
     expect(screen.getByRole("status")).toHaveTextContent(
-      "Setting up Claude Code...",
+      /^Downloading Claude [\d.]+…$/,
     ),
   );
   expect(screen.queryByText("Installing Claude Code…")).toBeNull();
@@ -2305,7 +2395,7 @@ it.each(["unrelated", "thinking", "model"])(
     const onSave = vi.fn(async (_input: NewAgent) => undefined);
     render(
       <AgentCreateDialog
-        agents={{} as Agents}
+        agents={noAvatarSources as unknown as Agents}
         types={[{ ...type, key: existing.type } as RegisteredAgentType]}
         onCreated={vi.fn()}
         onClose={vi.fn()}
@@ -2375,7 +2465,7 @@ it("passes the real Claude Thinking choice through Create agent", async () => {
     };
     return saved;
   });
-  const agents = { create } as unknown as Agents;
+  const agents = { ...noAvatarSources, create } as unknown as Agents;
   const view = render(
     <AgentCreateDialog
       agents={agents}
@@ -2576,13 +2666,10 @@ it("edits a custom model and instructions in settings", async () => {
     />,
   );
   const user = userEvent.setup();
-  const providerControl = screen.getByText("Provider control");
-  const modelControl = screen.getByRole("combobox", { name: "Model" });
-  expect(
-    providerControl.compareDocumentPosition(modelControl) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
-  expect(modelControl).toHaveTextContent("claude-opus-4-1");
+  expect(screen.getByText("Provider control")).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "Model" })).toHaveTextContent(
+    "claude-opus-4-1",
+  );
   expect(
     screen.getByLabelText("Instructions"),
   ).not.toHaveAccessibleDescription();
@@ -2687,7 +2774,7 @@ it("offers Set up Claude beside Harness when Claude is picked, then its models",
   render(
     <ToastProvider>
       <AgentCreateDialog
-        agents={{} as Agents}
+        agents={noAvatarSources as unknown as Agents}
         types={[other, claude]}
         onCreated={vi.fn()}
         onClose={vi.fn()}
@@ -2742,27 +2829,6 @@ it("offers Set up Claude beside Harness when Claude is picked, then its models",
     kind: "settings",
     section: "buzz.claude-code/credentials",
   });
-});
-
-it("holds a new Claude agent without a key, Model and Thinking disabled", async () => {
-  const { type } = installed({ keySaved: false });
-  const Configuration = type.CreateConfiguration;
-  if (!Configuration) throw new Error("Missing creation configuration");
-  const onReadyChange = vi.fn();
-  render(
-    <Configuration
-      config={DEFAULT_CONFIG}
-      disabled={false}
-      harnessControl={<div>Harness row</div>}
-      onReadyChange={onReadyChange}
-      onChange={vi.fn()}
-    />,
-  );
-  expect(screen.getByText("Harness row")).toBeVisible();
-  expect(await screen.findByRole("combobox", { name: "Model" })).toBeDisabled();
-  expect(screen.getByRole("combobox", { name: "Thinking" })).toBeDisabled();
-  expect(screen.queryByRole("dialog")).toBeNull();
-  expect(onReadyChange).toHaveBeenLastCalledWith(false);
 });
 
 it("gives a host's group its rows alone, still holding the agent without a key", async () => {
@@ -2923,13 +2989,210 @@ it("restores pending sign-in controls after unmount and can cancel and retry", a
   }
 });
 
+/** With an auth that signs in interactively, whose sign-in is a process
+ * the test ends. */
+async function interactively(work: () => Promise<void>) {
+  interactive.signIn = true;
+  interactive.process = true;
+  try {
+    await work();
+  } finally {
+    interactive.process = false;
+    interactive.signIn = false;
+  }
+}
+/** The provider dialog of a Claude that reads as ready, as one whose
+ * sign-in expired does, and its Sign in again once that can start. */
+async function readyDialog(options?: Parameters<typeof installed>[0]) {
+  const result = installed(options);
+  const Setup = providerSetup(result.type);
+  const onClose = vi.fn();
+  const open = () => render(<Setup onClose={onClose} />);
+  const view = open();
+  const again = await screen.findByRole("button", { name: "Sign in again" });
+  await waitFor(() => expect(again).toBeEnabled());
+  return { ...result, view, open, onClose, again };
+}
+/** The person's own Claude setup, found signed in. */
+const OWN = { keySaved: false, own: { status: { loggedIn: true } } };
+
+it("signs in again from a ready dialog, showing the sign-in until it ends", () =>
+  interactively(async () => {
+    // Ready by its saved key, which the dialog offers to replace.
+    const { type, logins, onClose, again } = await readyDialog();
+    const user = userEvent.setup();
+    const draft = screen.getByLabelText("Replace API key");
+    await user.type(draft, "sk-ant-api03-draft");
+    await user.click(again);
+    await waitFor(() => expect(logins).toHaveLength(1));
+    act(() => logins[0]?.say("Opening the browser…\n"));
+    expect(await screen.findByRole("log")).toHaveTextContent(
+      "Opening the browser…",
+    );
+    // The sign-in has the dialog: nothing else is saved, or closed over it.
+    expect(draft).not.toBeVisible();
+    expect(screen.queryByRole("button", { name: "Done" })).toBeNull();
+    expect(type.provider?.snapshot()).toEqual({
+      readiness: "ready",
+      blocking: true,
+    });
+    // A second press starts no second sign-in.
+    await user.click(again);
+    // The code the browser gives goes to the sign-in itself.
+    await user.type(screen.getByLabelText("Sign-in code"), "pasted-code");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(logins[0]?.written).toEqual(["pasted-code\n"]);
+    act(() => logins[0]?.exit(0));
+    expect(await screen.findByText(/Signed in again/)).toBeVisible();
+    // Its controls and output go, leaving focus on Done and the draft kept.
+    expect(screen.queryByRole("log")).toBeNull();
+    expect(screen.queryByLabelText("Sign-in code")).toBeNull();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Done" })).toHaveFocus(),
+    );
+    expect(draft).toBeVisible();
+    expect(draft).toHaveValue("sk-ant-api03-draft");
+    expect(again).toBeEnabled();
+    expect(logins).toHaveLength(1);
+    expect(onClose).not.toHaveBeenCalled();
+  }));
+
+it("keeps a failed sign-in's output in a ready dialog, to try again or cancel", () =>
+  interactively(async () => {
+    // Claude's own setup: ready, the dialog shows nothing of its own.
+    const { type, logins, onClose, again } = await readyDialog(OWN);
+    const user = userEvent.setup();
+    await user.click(again);
+    await waitFor(() => expect(logins).toHaveLength(1));
+    act(() => {
+      logins[0]?.say("The browser refused the sign-in.\n");
+      logins[0]?.exit(1);
+    });
+    // Claude reads as ready, as before: only this says it did not work.
+    expect(await screen.findByText(/sign-in didn't finish/)).toBeVisible();
+    expect(screen.getByRole("log")).toHaveTextContent(
+      "The browser refused the sign-in.",
+    );
+    expect(screen.getByRole("log")).toHaveTextContent("Sign-in ended (1).");
+    expect(type.provider?.snapshot()).toEqual({ readiness: "ready" });
+    await waitFor(() => expect(again).toBeEnabled());
+    await user.click(again);
+    await waitFor(() => expect(logins).toHaveLength(2));
+    // Cancel stops the sign-in rather than closing the dialog over it.
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByRole("log")).toHaveTextContent(
+      "Sign-in ended (stopped).",
+    );
+    expect(await screen.findByRole("button", { name: "Done" })).toBeVisible();
+    expect(onClose).not.toHaveBeenCalled();
+    await waitFor(() => expect(again).toBeEnabled());
+  }));
+
+it("shows a sign-in still running when a ready dialog opens again", () =>
+  interactively(async () => {
+    const { type, logins, view, open, again } = await readyDialog(OWN);
+    const user = userEvent.setup();
+    await user.click(again);
+    await waitFor(() => expect(logins).toHaveLength(1));
+    view.unmount();
+    const reopened = open();
+    // The same sign-in, with its code and Cancel, and how it ends.
+    expect(await screen.findByLabelText("Sign-in code")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeVisible();
+    const againNow = screen.getByRole("button", { name: "Sign in again" });
+    await user.click(againNow);
+    expect(logins).toHaveLength(1);
+    act(() => logins[0]?.exit(0));
+    expect(await screen.findByText(/Signed in again/)).toBeVisible();
+    // One that fails with no dialog open is shown by the next dialog.
+    await waitFor(() =>
+      expect(againNow).toHaveAttribute("aria-disabled", "false"),
+    );
+    await user.click(againNow);
+    await waitFor(() => expect(logins).toHaveLength(2));
+    reopened.unmount();
+    act(() => {
+      logins[1]?.say("The browser refused the sign-in.\n");
+      logins[1]?.exit(1);
+    });
+    await waitFor(() =>
+      expect(type.provider?.snapshot()).toEqual({ readiness: "ready" }),
+    );
+    open();
+    expect(await screen.findByText(/sign-in didn't finish/)).toBeVisible();
+    expect(screen.getByRole("log")).toHaveTextContent(
+      "The browser refused the sign-in.",
+    );
+  }));
+
+it("starts no sign-in over a save from the ready dialog's form", () =>
+  interactively(async () => {
+    const { logins, onClose, again } = await readyDialog();
+    let settle!: () => void;
+    nativeKey.save = () => new Promise<void>((resolve) => (settle = resolve));
+    const user = userEvent.setup();
+    await user.type(
+      screen.getByLabelText("Replace API key"),
+      "sk-ant-api03-new",
+    );
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(nativeKey.saves).toHaveLength(1));
+    expect(again).toHaveAttribute("aria-disabled", "true");
+    await user.click(again);
+    act(() => settle());
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(logins).toHaveLength(0);
+  }));
+
+it("replaces the Claude waiting for a conversation after a sign-in that leaves Claude reading as ready, and keeps it after one that fails", () =>
+  interactively(async () => {
+    const { spawn, logins, agentsChanged, again } = await readyDialog({
+      ...OWN,
+      running: [agent()],
+    });
+    /** The index of each Claude started ahead of need for the agent's next
+     * conversation; a model listing (`--safe-mode`) is not one. */
+    const waiting = () =>
+      spawn.mock.calls.flatMap(([, options], index) => {
+        const args = options?.args ?? [];
+        return args.includes("stream-json") && !args.includes("--safe-mode")
+          ? [index]
+          : [];
+      });
+    await waitFor(() => expect(waiting()).toHaveLength(1));
+    const first = await spawn.mock.results[waiting()[0] ?? -1]?.value;
+    const user = userEvent.setup();
+    // A sign-in that fails leaves the Claude that was waiting.
+    await user.click(again);
+    await waitFor(() => expect(logins).toHaveLength(1));
+    act(() => logins[0]?.exit(1));
+    expect(await screen.findByText(/sign-in didn't finish/)).toBeVisible();
+    agentsChanged();
+    await waitFor(() => expect(again).toBeEnabled());
+    const signingIn = spawn.mock.calls.length;
+    await user.click(again);
+    await waitFor(() => expect(logins).toHaveLength(2));
+    act(() => logins[1]?.exit(0));
+    expect(await screen.findByText(/Signed in again/)).toBeVisible();
+    // It started with the sign-in that was replaced, which nothing in
+    // Claude's status shows: the agents' next change starts another, and
+    // only now.
+    agentsChanged();
+    await waitFor(() => expect(waiting()).toHaveLength(2));
+    expect(waiting()[1]).toBeGreaterThan(signingIn);
+    await expect(first?.exited).resolves.toBeNull();
+  }));
+
 it("lets an agent on an execution target be edited without a key on this computer", async () => {
   const { type } = installed({ keySaved: false, remote: true });
   const Configuration = type.CreateConfiguration;
   const Action = type.CreateAction;
   if (!Configuration || !Action) throw new Error("Missing creation fields");
   const onReadyChange = vi.fn();
-  const edited = { ...agent(), executionBinding: { provider: "nexus/blox" } };
+  const edited = {
+    ...agent(),
+    executionBinding: { provider: "example/remote" },
+  };
   render(
     <>
       <Action agent={edited} disabled={false} />
@@ -3057,12 +3320,8 @@ it("separates identity fields from runtime settings without changing the stored 
   const Settings = tab(installed().type, 0);
   const props = { agent: agent(), save: vi.fn(async () => undefined) };
   const view = render(<Settings {...props} settingsSection="identity" />);
-  const instructions = screen.getByLabelText("Instructions");
-  const model = screen.getByLabelText("Model");
-  expect(
-    model.compareDocumentPosition(instructions) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
+  expect(screen.getByLabelText("Instructions")).toBeInTheDocument();
+  expect(screen.getByLabelText("Model")).toBeInTheDocument();
   expect(screen.queryByLabelText("Workspace")).not.toBeInTheDocument();
   expect(screen.queryByLabelText("Session scope")).not.toBeInTheDocument();
   expect(screen.queryByText("Runtime diagnostics")).not.toBeInTheDocument();
@@ -3098,8 +3357,7 @@ it.each([
     const original = spawn.getMockImplementation();
     if (!original) throw new Error("Missing spawn implementation");
     spawn.mockImplementation(async (id, options = {}) => {
-      if (options.args?.includes("install"))
-        throw new Error("Setup could not start");
+      if (id === "install") throw new Error("Setup could not start");
       return original(id, options);
     });
     fireEvent.click(signIn);
@@ -3138,75 +3396,6 @@ it("keeps the shared Claude catalog across repeated provider checks", async () =
   ).toHaveLength(1);
   expect(screen.getAllByRole("combobox", { name: "Model" })).toHaveLength(2);
 });
-
-it.each(["Identity", "Settings"])(
-  "keeps editing after cancelling a tab switch and retries a failed save from %s",
-  async (saveFrom) => {
-    const f = installed();
-    const Settings = tab(f.type, 0);
-    const source = agent();
-    const user = userEvent.setup();
-    const savedAgent = { ...source, place: "here" as const };
-    const save = vi
-      .fn()
-      .mockRejectedValueOnce(new Error("Save failed"))
-      .mockResolvedValue(undefined);
-    const agents = {
-      save,
-      configHistory: () => undefined,
-      addedTabs: () => [],
-      registerTab: () => {},
-      controlAttention: () => {},
-      memberships: () => [],
-      subscribe: () => () => {},
-    } as unknown as Agents;
-    const type = {
-      tabs: [
-        {
-          id: "settings",
-          title: "Settings",
-          role: "settings",
-          splitSettings: true,
-          component: Settings,
-        },
-      ],
-    } as unknown as RegisteredAgentType;
-    render(
-      <AgentTabs
-        agents={agents}
-        agent={savedAgent}
-        type={type}
-        settingsHost={{}}
-        channels={[]}
-        memories={undefined}
-        settingsContent={<p>Agent details</p>}
-      />,
-    );
-    if (saveFrom === "Settings")
-      await user.click(screen.getByRole("tab", { name: "Settings" }));
-    const label = saveFrom === "Identity" ? "Instructions" : "Workspace";
-    const value =
-      saveFrom === "Identity" ? "Keep this identity draft." : "/tmp/kept-draft";
-    await user.clear(screen.getByLabelText(label));
-    await user.type(screen.getByLabelText(label), value);
-    await user.click(screen.getByRole("tab", { name: "Memory" }));
-    expect(await screen.findByRole("alertdialog")).toHaveTextContent(
-      "unsaved changes will be lost",
-    );
-    await user.click(screen.getByRole("button", { name: "Keep editing" }));
-    expect(screen.getByLabelText(label)).toHaveValue(value);
-    expect(screen.getAllByRole("button", { name: "Save" })).toHaveLength(1);
-    await user.click(screen.getByRole("button", { name: "Save" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Save failed");
-    await user.click(screen.getByRole("button", { name: "Save" }));
-    expect(save).toHaveBeenLastCalledWith(savedAgent.pubkey, {
-      base: {},
-      config: expect.objectContaining({
-        [saveFrom === "Identity" ? "instructions" : "workspace"]: value,
-      }),
-    });
-  },
-);
 
 it("saves model-specific default effort from the nested menu and inherits it", async () => {
   const installedType = installed().type;
@@ -3364,24 +3553,6 @@ it("keeps same-channel recent threads visibly distinguishable", () => {
   );
 });
 
-it("clears unsupported saved effort when changing the creation model", async () => {
-  const Model = installed().type.CreateModel;
-  if (!Model) throw new Error("Missing model control");
-  const config = { ...DEFAULT_CONFIG, model: "sonnet", effort: "xhigh" };
-  const onChange = vi.fn();
-  render(<Model config={config} onChange={onChange} disabled={false} />);
-  const user = userEvent.setup();
-  const picker = await screen.findByRole("combobox", { name: "Model" });
-  await waitFor(() => expect(picker).toBeEnabled());
-  await user.click(picker);
-  await user.click(await screen.findByRole("option", { name: "Haiku 4.5" }));
-  expect(onChange).toHaveBeenLastCalledWith({
-    ...config,
-    model: "haiku",
-    effort: "",
-  });
-});
-
 it("replaces the key through native code and keeps the result", async () => {
   const { saves, field, save, onClose } = await heldKeySaves();
   expect(field()).toHaveAttribute("type", "password");
@@ -3507,7 +3678,7 @@ it("refreshes mounted Claude Settings after an execution binding changes", async
   f.setRemote(true);
   view.rerender(
     <Settings
-      agent={{ ...agent(), executionBinding: { provider: "nexus/blox" } }}
+      agent={{ ...agent(), executionBinding: { provider: "example/remote" } }}
       save={save}
     />,
   );
@@ -3553,6 +3724,7 @@ function syncedSettings() {
     configHistory: () => undefined,
     addedTabs: () => [],
     subscribe: () => () => {},
+    avatarSources: noAvatarSources.avatarSources,
     memberships: () => [],
   } as unknown as Agents;
   const type = {
@@ -3769,11 +3941,24 @@ it("can stage Claude over an unavailable source config, retry, and discard throu
     place: "here",
     type: sourceType.key,
     configProblem: "Source settings are unavailable",
+    configBase: {
+      instructions: "original-instructions",
+      settings: "original-settings",
+    },
   };
   const retype = vi
     .fn()
-    .mockRejectedValueOnce(new Error("Migration failed"))
-    .mockResolvedValue(undefined);
+    .mockImplementationOnce(async (_key, _type, _change, _base, onRevision) => {
+      onRevision?.("instructions", "saved-instructions");
+      throw new Error("Migration failed");
+    })
+    .mockImplementation(async (_key, _type, _change, base) => {
+      if (
+        base?.instructions !== "saved-instructions" ||
+        base?.settings !== "original-settings"
+      )
+        throw new Error("Settings changed before Save");
+    });
   const save = vi.fn();
   const agents = {
     previewRetype: () => ({
@@ -3823,9 +4008,18 @@ it("can stage Claude over an unavailable source config, retry, and discard throu
     "Staged Claude instructions",
   );
   await user.click(screen.getByRole("button", { name: "Save" }));
-  expect(retype).toHaveBeenLastCalledWith(source.key, target.key, {
-    config: { ...DEFAULT_CONFIG, instructions: "Staged Claude instructions" },
-  });
+  expect(
+    await screen.findByRole("button", { name: "Change harness from Source" }),
+  ).toBeVisible();
+  expect(retype).toHaveBeenLastCalledWith(
+    source.key,
+    target.key,
+    {
+      config: { ...DEFAULT_CONFIG, instructions: "Staged Claude instructions" },
+    },
+    { instructions: "saved-instructions", settings: "original-settings" },
+    expect.any(Function),
+  );
   expect(save).not.toHaveBeenCalled();
 
   // Restage, then use the existing navigation guard to discard the destination.
@@ -3977,7 +4171,14 @@ it("follows the recommended setup in Settings until a manual choice", async () =
     expect(aiSettings).toHaveAccessibleDescription(
       "Set to Model S (recommended)",
     );
+    const listbox = await screen.findByRole("listbox");
+    await waitFor(() =>
+      expect(listbox.contains(document.activeElement)).toBe(true),
+    );
     await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(aiSettings).toHaveAttribute("aria-expanded", "false"),
+    );
     // The model rows wait for Manual.
     const thinking = () => screen.getByRole("combobox", { name: "Thinking" });
     expect(

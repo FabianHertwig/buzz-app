@@ -18,6 +18,29 @@ export function draftCoordinates(key: string) {
       }
     : undefined;
 }
+const newMessageDraftKey =
+  /^direct-message:draft:([0-9a-f]{64}(?:\.[0-9a-f]{64}){0,7})$/;
+/** Earlier builds' single New message draft, to whoever To held; now only
+ * a draft to nobody yet, which those builds could leave. */
+export const NEW_MESSAGE_DRAFT = "direct-message:new-draft";
+/** Whom the New message page's shown draft is for, which names where it is
+ * kept: its To, or while To is emptied to replace someone, the recipients
+ * it last had. */
+export const NEW_MESSAGE_DRAFT_FOR = "direct-message:draft-for";
+/** Where a new direct message's draft is kept: under its recipients, since
+ * it has no channel until its first send. */
+export const newMessageDraftKeyFor = (
+  pubkeys: readonly [string, ...string[]],
+) => `direct-message:draft:${[...new Set(pubkeys)].sort().join(".")}`;
+/** The recipients of a new direct message's waiting draft. */
+export function newMessageDraftRecipients(key: string) {
+  return newMessageDraftKey.exec(key)?.[1]?.split(".");
+}
+/** Drafts that Drafts & sent lists: a conversation's, or a new message's. */
+export const listedDraftKey = (key: string) =>
+  key === NEW_MESSAGE_DRAFT ||
+  !!draftCoordinates(key) ||
+  !!newMessageDraftRecipients(key);
 // `key` names the one key that changed; undefined means any key may have.
 const changed = (
   scope: string,
@@ -224,6 +247,34 @@ export function parseDraftView(
   }
 }
 
+/** The scopes, one per community and viewer, that keep a composer draft key
+ * on this device; `listDraftViews` says which of them hold real drafts. */
+export function listDraftScopes(): readonly string[] {
+  const prefix = "buzz-view.v1:";
+  const scopes = new Set<string>();
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const storageKey = localStorage.key(i);
+      if (!storageKey?.startsWith(prefix)) continue;
+      try {
+        const pair: unknown = JSON.parse(storageKey.slice(prefix.length));
+        if (
+          Array.isArray(pair) &&
+          typeof pair[0] === "string" &&
+          typeof pair[1] === "string" &&
+          listedDraftKey(pair[1])
+        )
+          scopes.add(pair[0]);
+      } catch {
+        /* Not a view key. */
+      }
+    }
+  } catch {
+    /* Storage unavailable. */
+  }
+  return [...scopes];
+}
+
 /** Snapshot of a viewer's existing composer drafts, never other view coordinates. */
 export function listDraftViews(
   scope: string,
@@ -253,7 +304,7 @@ export function listDraftViews(
         pair.length !== 2 ||
         pair[0] !== scope ||
         typeof pair[1] !== "string" ||
-        !draftCoordinates(pair[1])
+        !listedDraftKey(pair[1])
       )
         continue;
       const draft = parseDraftView(localStorage.getItem(storageKey));

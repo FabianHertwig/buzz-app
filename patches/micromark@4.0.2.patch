@@ -1,0 +1,133 @@
+diff --git a/dev/lib/initialize/document.js b/dev/lib/initialize/document.js
+index bca159ead63c2ccb5910d09076ef63b94c307e90..6c6c5ae106332ba49e05abb417bee21945943fb2 100644
+--- a/dev/lib/initialize/document.js
++++ b/dev/lib/initialize/document.js
+@@ -46,6 +46,10 @@ function initializeDocument(effects) {
+   let childToken
+   /** @type {number} */
+   let lineStartOffset
++  /** @type {number | undefined} */
++  let lazyIndex
++  /** @type {Event | undefined} */
++  let lazyEvent
+ 
+   return start
+ 
+@@ -320,19 +324,26 @@ function initializeDocument(effects) {
+     // whether the lazy line started a new flow block.
+     // If it did, we exit the current containers between the two flow blocks.
+     if (self.parser.lazy[token.start.line]) {
++      // Patched: this search asks only whether some event spans the line
++      // start. In a long lazy paragraph it went back through the whole
++      // paragraph for each line. Check the event that answered it last time
++      // first, while it is still at the same index.
++      if (
++        lazyIndex !== undefined &&
++        childFlow.events[lazyIndex] === lazyEvent &&
++        spansLineStart(lazyEvent)
++      ) {
++        return
++      }
++
+       let index = childFlow.events.length
+ 
+       while (index--) {
+-        if (
+-          // The token starts before the line ending…
+-          childFlow.events[index][1].start.offset < lineStartOffset &&
+-          // …and either is not ended yet…
+-          (!childFlow.events[index][1].end ||
+-            // …or ends after it.
+-            childFlow.events[index][1].end.offset > lineStartOffset)
+-        ) {
++        if (spansLineStart(childFlow.events[index])) {
+           // Exit: there’s still something open, which means it’s a lazy line
+           // part of something.
++          lazyIndex = index
++          lazyEvent = childFlow.events[index]
+           return
+         }
+       }
+@@ -386,6 +397,19 @@ function initializeDocument(effects) {
+     }
+   }
+ 
++  /**
++   * @param {Event | undefined} event
++   * @returns {boolean}
++   */
++  function spansLineStart(event) {
++    // The token starts before the line ending…
++    return Boolean(event) && event[1].start.offset < lineStartOffset && (
++    // …and either is not ended yet…
++    !event[1].end ||
++    // …or ends after it.
++    event[1].end.offset > lineStartOffset)
++  }
++
+   /**
+    * @param {number} size
+    *   Size.
+diff --git a/lib/initialize/document.js b/lib/initialize/document.js
+index 75e47495681f63306f98a1146f15b9ff4682a063..6d4ac7bee49a5aa166da9195b645ed1ee78526c9 100644
+--- a/lib/initialize/document.js
++++ b/lib/initialize/document.js
+@@ -47,6 +47,10 @@ function initializeDocument(effects) {
+   let childToken;
+   /** @type {number} */
+   let lineStartOffset;
++  /** @type {number | undefined} */
++  let lazyIndex;
++  /** @type {Event | undefined} */
++  let lazyEvent;
+   return start;
+ 
+   /** @type {State} */
+@@ -271,17 +275,20 @@ function initializeDocument(effects) {
+     // whether the lazy line started a new flow block.
+     // If it did, we exit the current containers between the two flow blocks.
+     if (self.parser.lazy[token.start.line]) {
++      // Patched: this search asks only whether some event spans the line
++      // start. In a long lazy paragraph it went back through the whole
++      // paragraph for each line. Check the event that answered it last time
++      // first, while it is still at the same index.
++      if (lazyIndex !== undefined && childFlow.events[lazyIndex] === lazyEvent && spansLineStart(lazyEvent)) {
++        return;
++      }
+       let index = childFlow.events.length;
+       while (index--) {
+-        if (
+-        // The token starts before the line ending…
+-        childFlow.events[index][1].start.offset < lineStartOffset && (
+-        // …and either is not ended yet…
+-        !childFlow.events[index][1].end ||
+-        // …or ends after it.
+-        childFlow.events[index][1].end.offset > lineStartOffset)) {
++        if (spansLineStart(childFlow.events[index])) {
+           // Exit: there’s still something open, which means it’s a lazy line
+           // part of something.
++          lazyIndex = index;
++          lazyEvent = childFlow.events[index];
+           return;
+         }
+       }
+@@ -324,6 +331,19 @@ function initializeDocument(effects) {
+     }
+   }
+ 
++  /**
++   * @param {Event | undefined} event
++   * @returns {boolean}
++   */
++  function spansLineStart(event) {
++    // The token starts before the line ending…
++    return Boolean(event) && event[1].start.offset < lineStartOffset && (
++    // …and either is not ended yet…
++    !event[1].end ||
++    // …or ends after it.
++    event[1].end.offset > lineStartOffset);
++  }
++
+   /**
+    * @param {number} size
+    *   Size.

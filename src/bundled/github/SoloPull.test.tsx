@@ -1,9 +1,24 @@
 import { MenuRoot, MenuPopup } from "../../shared/design-system/ui/Menu";
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
+import type { EventData } from "../../features/relay/events";
+import type { ChannelMessage } from "../../features/relay/contracts";
+import {
+  ChatPullMessageAction,
+  hasChatPullAction,
+} from "./ChatPullMessageAction";
+import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
@@ -113,7 +128,11 @@ function relayWith(
     pubkey: viewer,
     sig: "",
   }));
-  const publish = vi.fn(async () => "");
+  let head: EventData | undefined;
+  const publish = vi.fn(async (event: EventData) => {
+    head = event;
+    return "";
+  });
   const list = {
     status: "ready" as const,
     channels: channels.map((channel) => ({
@@ -124,7 +143,7 @@ function relayWith(
   };
   const session = {
     viewer,
-    snapshotRead: vi.fn(async () => []),
+    snapshotRead: vi.fn(async () => (head ? [head] : [])),
     configArtifactWriter: { sign, publish },
     channels: {
       ensureList: () => () => {},
@@ -195,7 +214,9 @@ it("gives agents a github_link_pr tool for the Solo chat they work in", async ()
     conversation: {
       registerChatIcon: () => {},
       registerChatMenu: () => {},
+      registerMessageAction: () => {},
       registerLink: () => {},
+      registerLinkPreview: () => {},
     },
     relay,
     agents: {
@@ -246,7 +267,9 @@ it("lets github_link_pr link a Solo chat its agent started for the owner", async
     conversation: {
       registerChatIcon: () => {},
       registerChatMenu: () => {},
+      registerMessageAction: () => {},
       registerLink: () => {},
+      registerLinkPreview: () => {},
     },
     relay,
     agents: {
@@ -497,4 +520,206 @@ it("only mounts the PR shortcut for a Solo in the current community", () => {
   expect(
     screen.getByRole("button", { name: "Open linked pull request" }),
   ).toBeVisible();
+});
+
+function pullMessage(content = pull): ChannelMessage {
+  return { id: "message", channelId: chat, content } as ChannelMessage;
+}
+
+function messagePullMenu(
+  value: ReturnType<typeof relayWith>,
+  pulls: SoloPulls,
+  message = pullMessage(),
+) {
+  return (
+    <ToastProvider>
+      <MenuRoot open>
+        <MenuPopup>
+          <ChatPullMessageAction {...value} message={message} pulls={pulls} />
+        </MenuPopup>
+      </MenuRoot>
+    </ToastProvider>
+  );
+}
+
+async function openMessagePulls() {
+  const trigger = screen.getByRole("menuitem", { name: "Pull requests" });
+  await waitFor(() =>
+    expect(trigger).not.toHaveAttribute("aria-disabled", "true"),
+  );
+  await userEvent.click(trigger);
+  return screen.findByRole("menu", { name: "Pull requests" });
+}
+
+it("keeps a large message's distinct PRs in a submenu and replaces or unlinks the chat's association with browser opening selected", async () => {
+  setOpenGitHubLinksInBuzz(false);
+  const value = relayWith([{ id: chat, channelType: "solo" }]);
+  const pulls = fakePulls();
+  const other = "https://github.com/block/buzz-app/pull/8";
+  const urls = Array.from(
+    { length: 100 },
+    (_, i) => `https://github.com/block/buzz-app/pull/${i + 7}`,
+  );
+  render(
+    messagePullMenu(
+      value,
+      pulls,
+      pullMessage(`${urls.join("\n")}\n[review](${pull}#discussion_r1)`),
+    ),
+  );
+  expect(screen.getAllByRole("menuitem")).toHaveLength(1);
+  const submenu = await openMessagePulls();
+  expect(within(submenu).getAllByRole("menuitem")).toHaveLength(100);
+  await userEvent.click(
+    screen.getByRole("menuitem", { name: "Link buzz-app#7 to chat" }),
+  );
+  await waitFor(() => expect(pulls.get(chat)?.url).toBe(pull));
+  expect(value.publish).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      content: JSON.stringify({ version: 1, url: pull }),
+    }),
+    expect.anything(),
+  );
+  await openMessagePulls();
+  expect(
+    screen.getByRole("menuitem", { name: "Unlink buzz-app#7 from chat" }),
+  ).toBeEnabled();
+  await userEvent.click(
+    screen.getByRole("menuitem", { name: "Link buzz-app#8 to chat" }),
+  );
+  await waitFor(() => expect(pulls.get(chat)?.url).toBe(other));
+  await openMessagePulls();
+  expect(
+    screen.getByRole("menuitem", { name: "Link buzz-app#7 to chat" }),
+  ).toBeEnabled();
+  await userEvent.click(
+    screen.getByRole("menuitem", { name: "Unlink buzz-app#8 from chat" }),
+  );
+  await waitFor(() => expect(pulls.get(chat)).toBeUndefined());
+  expect(value.publish).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      content: JSON.stringify({ version: 1, url: null }),
+    }),
+    expect.anything(),
+  );
+});
+
+it("links and unlinks one distinct PR directly and keeps failed saves retryable", async () => {
+  const value = relayWith([{ id: chat, channelType: "solo" }]);
+  const pulls = fakePulls();
+  value.publish.mockRejectedValueOnce(new Error("Save refused"));
+  render(
+    messagePullMenu(
+      value,
+      pulls,
+      pullMessage(`${pull}\n${pull}/files\n[review](${pull}#discussion_r1)`),
+    ),
+  );
+  expect(screen.getAllByRole("menuitem")).toHaveLength(1);
+  expect(
+    screen.queryByRole("menuitem", { name: "Pull requests" }),
+  ).not.toBeInTheDocument();
+  await userEvent.click(
+    screen.getByRole("menuitem", { name: "Link PR to chat" }),
+  );
+  expect(await screen.findByText("Save refused")).toBeVisible();
+  expect(pulls.get(chat)).toBeUndefined();
+  await userEvent.click(
+    screen.getByRole("menuitem", { name: "Link PR to chat" }),
+  );
+  await waitFor(() => expect(pulls.get(chat)?.url).toBe(pull));
+  await userEvent.click(
+    screen.getByRole("menuitem", { name: "Unlink PR from chat" }),
+  );
+  await waitFor(() => expect(pulls.get(chat)).toBeUndefined());
+  expect(value.publish).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      content: JSON.stringify({ version: 1, url: null }),
+    }),
+    expect.anything(),
+  );
+});
+
+it("prevents a second message-menu save while publication is pending", async () => {
+  const value = relayWith([{ id: chat, channelType: "solo" }]);
+  const pulls = fakePulls();
+  let complete!: () => void;
+  const gate = new Promise<string>((resolve) => {
+    complete = () => resolve("");
+  });
+  value.publish.mockImplementationOnce(() => gate);
+  render(messagePullMenu(value, pulls));
+  try {
+    await userEvent.click(
+      screen.getByRole("menuitem", { name: "Link PR to chat" }),
+    );
+    const action = screen.getByRole("menuitem", { name: "Link PR to chat" });
+    expect(action).toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(action);
+    expect(value.publish).toHaveBeenCalledOnce();
+    expect(pulls.get(chat)).toBeUndefined();
+    await act(async () => {
+      complete();
+      await gate;
+    });
+    expect(
+      screen.getByRole("menuitem", { name: "Unlink PR from chat" }),
+    ).toBeEnabled();
+  } finally {
+    complete();
+  }
+});
+
+it("rejects stale, disconnected and cached message-menu clicks before signing", async () => {
+  for (const change of [
+    { cached: true },
+    { status: "disconnected" },
+    { session: {} },
+  ]) {
+    const value = relayWith([{ id: chat, channelType: "solo" }]);
+    const view = render(messagePullMenu(value, fakePulls()));
+    const action = screen.getByRole("menuitem", { name: "Link PR to chat" });
+    Object.assign(value.relay.snapshot(), change);
+    fireEvent.click(action);
+    expect(value.sign).not.toHaveBeenCalled();
+    expect(value.publish).not.toHaveBeenCalled();
+    view.unmount();
+  }
+});
+
+it("offers message-menu PR actions only for owned writable Solo chats with link storage", () => {
+  for (const change of [
+    { channelType: "stream" },
+    { channelType: "forum" },
+    { channelType: "dm" },
+    { creator: "another-viewer" },
+    { archived: true },
+    { readOnly: true },
+  ]) {
+    const value = relayWith([{ id: chat, channelType: "solo" }]);
+    const channel = value.session.channels.list().channels[0];
+    if (!channel) throw new Error("Missing test chat");
+    Object.assign(channel, change);
+    expect(hasChatPullAction(pullMessage(), value.session)).toBe(false);
+    const view = render(messagePullMenu(value, fakePulls()));
+    expect(screen.queryByRole("menuitem")).not.toBeInTheDocument();
+    view.unmount();
+  }
+  const { session } = relayWith([{ id: chat, channelType: "solo" }]);
+  expect(hasChatPullAction(pullMessage(), session)).toBe(true);
+  expect(
+    hasChatPullAction(
+      pullMessage("https://github.com/block/buzz-app/issues/7"),
+      session,
+    ),
+  ).toBe(false);
+  expect(
+    hasChatPullAction(pullMessage(), {
+      ...session,
+      configArtifactWriter: undefined,
+    }),
+  ).toBe(false);
+  expect(
+    hasChatPullAction(pullMessage(), { ...session, snapshotRead: undefined }),
+  ).toBe(false);
 });

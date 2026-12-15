@@ -25,6 +25,9 @@ function firstRow(events: EventData[]) {
   return row;
 }
 const profiles = new Map([[person, { id: person, name: "Sam" }]]);
+/** A GFM table of `columns × (rows + 1)` cells once rows are padded. */
+const table = (columns: number, rows: number) =>
+  `|${"h|".repeat(columns)}\n|${"-|".repeat(columns)}\n${"|x|\n".repeat(rows)}`;
 
 describe("message edit round trips", () => {
   it("retains attachment Markdown and binds existing exact mention identities", () => {
@@ -48,6 +51,40 @@ describe("message edit round trips", () => {
     expect(edited.attachments).toEqual(row.attachments);
     expect(edited.mentions).toEqual([person]);
     expect(messageEditText(edited, profiles)).toBe(edit.content);
+  });
+  it("keeps the source of a body past the parse limits", () => {
+    // Chat shows such a body as its text, and the scan has no tree to find
+    // code, comments or definitions in.
+    const content = `${"- ".repeat(51)}x\n\n>     @Sam\n\n<!-- @Sam -->\n\n[ref]: <https://example.com/a @Sam>`;
+    const row = firstRow([
+      {
+        ...original,
+        content,
+        tags: [
+          ["h", "room"],
+          ["p", person],
+        ],
+      },
+    ]);
+    expect(messageEditText(row, profiles)).toBe(content);
+  });
+  it.each([
+    // 73 × 137 = 10,001 cells, one over the budget.
+    ["tables over the cell budget", table(73, 136), false],
+    ["tables at the cell budget", table(100, 99), true],
+  ])("links names only where chat shows chips: %s", (_, rest, links) => {
+    const content = `Hello @Sam\n\n${rest}`;
+    const tags = [
+      ["h", "room"],
+      ["p", person],
+    ];
+    expect(
+      messageEditText(firstRow([{ ...original, content, tags }]), profiles),
+    ).toBe(
+      links
+        ? content.replace("@Sam", `[@Sam](${profileTarget(person)})`)
+        : content,
+    );
   });
   it("starts from the latest edit rather than the original body", () => {
     const edit = {

@@ -491,9 +491,16 @@ async fn fetch_snapshot(git: &Git, url: &str, read: &GitRead) -> Read<Value> {
             return Err(404);
         }
         return Ok(json!({
-            "head": null, "commits": [], "files": [], "readme": null, "file": null, "diff": null
+            "head": null, "branch": null, "commits": [], "files": [], "readme": null, "file": null, "diff": null
         }));
     }
+    let branch = refs
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("ref: refs/heads/")?
+                .strip_suffix("\tHEAD")
+        })
+        .map(str::to_owned);
     let sha256 = read.commit.as_ref().is_some_and(|c| c.len() == 64)
         || refs.lines().any(|line| {
             line.split_once('\t')
@@ -518,7 +525,7 @@ async fn fetch_snapshot(git: &Git, url: &str, read: &GitRead) -> Read<Value> {
         }
         (Err(status), _) => return Err(status),
     };
-    snapshot(git, read, tip).await
+    snapshot(git, read, tip, branch).await
 }
 
 struct File {
@@ -528,7 +535,7 @@ struct File {
 }
 
 /// Git plumbing uses NUL record boundaries; filenames never become arguments.
-async fn snapshot(git: &Git, read: &GitRead, tip: &str) -> Read<Value> {
+async fn snapshot(git: &Git, read: &GitRead, tip: &str, branch: Option<String>) -> Read<Value> {
     let head = String::from_utf8_lossy(
         &git.run(&["rev-parse", "--verify", &format!("{tip}^{{commit}}")])
             .await?,
@@ -620,6 +627,7 @@ async fn snapshot(git: &Git, read: &GitRead, tip: &str) -> Read<Value> {
     };
     let snapshot = json!({
         "head": head,
+        "branch": branch,
         "commits": commits,
         "files": files.iter().map(|f| json!({ "path": f.path, "hash": f.hash, "size": f.size })).collect::<Vec<_>>(),
         "readme": content(git, readme).await?,

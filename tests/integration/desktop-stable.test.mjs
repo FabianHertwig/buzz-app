@@ -60,7 +60,7 @@ test("stable tags build from main history with the tag's version, never preview 
   const { on, jobs } = workflow("desktop-stable.yml");
   assert.deepEqual(on, { push: { tags: ["v[0-9]*", "!v*-preview.*"] } });
   assert.equal(jobs.source.if, "github.repository == 'block/buzz-app'");
-  assert.equal(jobs.desktop.uses, "./.github/workflows/desktop-build.yml");
+  assert.equal(jobs.desktop.uses, "$/.github/workflows/desktop-build.yml");
   assert.deepEqual(jobs.desktop.needs, "source");
   assert.equal(
     jobs.desktop.with.release_version,
@@ -387,5 +387,58 @@ test("macOS builds run only from main for previews and from the version's own ta
     const result = guard("refs/tags/v1.0.0", "1.0.0", { [missing]: "" });
     assert.notEqual(result.status, 0, missing);
     assert.match(result.stdout, /::error::Set /, missing);
+  }
+});
+
+test("feed promotion marks the release only when its tag contains calendar timers", (t) => {
+  const timers = "50e5d47032569d481bbfdf96ab8f12f6a5485693";
+  const promote = (mergeBase) => {
+    const dir = temp(t);
+    mkdirSync(join(dir, "Buzz.app/Contents/MacOS"), { recursive: true });
+    writeFileSync(join(dir, "Buzz.app/Contents/MacOS/Buzz"), "binary");
+    spawnSync("tar", ["-czf", join(dir, "app.tar.gz"), "-C", dir, "Buzz.app"]);
+    // A fake node records the manifest calls instead of verifying signatures.
+    fakeGh(
+      dir,
+      `echo "$*" >> "$DIR/calls"
+case "$1 $2" in
+  "release view") [ "$3" = "v1.0.14" ] && { ${jq({ isDraft: false, isPrerelease: false })}; exit 0; }; exit 1 ;;
+  "release download")
+    for asset in "$5" "$7"; do
+      case "$asset" in *.app.tar.gz) cp "$DIR/app.tar.gz" "$9/$asset" ;; *) echo x > "$9/$asset" ;; esac
+    done ;;
+  "api repos/block/buzz-app/compare/${timers}...refs/tags/v1.0.14?per_page=1")
+    [ -n "$MERGE_BASE" ] || exit 1; echo "$MERGE_BASE" ;;
+  *) exit 1 ;;
+esac
+`,
+    );
+    writeFileSync(
+      join(dir, "bin", "node"),
+      `#!/bin/bash\necho "node $2 $3 $4" >> "$DIR/calls"\n[ "$2" = verify ] && exit 1\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    return run(dir, "scripts/promote-updater-feed.sh stable-feed 1.0.14", {
+      RUNNER_TEMP: dir,
+      GITHUB_SHA: sha,
+      MERGE_BASE: mergeBase,
+    });
+  };
+  const manifestCalls = ({ calls }) =>
+    calls.filter((c) => c.startsWith("node"));
+  assert.deepEqual(manifestCalls(promote(timers)), [
+    "node generate 1.0.14 true",
+    "node verify 1.0.14 true",
+  ]);
+  assert.deepEqual(manifestCalls(promote("b".repeat(40))), [
+    "node generate 1.0.14 false",
+    "node verify 1.0.14 false",
+  ]);
+  // A failed or malformed comparison stops before any manifest is written.
+  for (const mergeBase of ["", "not-a-sha"]) {
+    const result = promote(mergeBase);
+    assert.notEqual(result.status, 0);
+    assert.match(result.calls.at(-1), /^api repos\/block\/buzz-app\/compare/);
+    assert.deepEqual(manifestCalls(result), []);
   }
 });

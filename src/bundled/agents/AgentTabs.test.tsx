@@ -23,7 +23,6 @@ function DraftSettings({
   save,
   settingsSection,
   settingsHost,
-  settingsContent,
 }: AgentViewProps<{ reply: string }>) {
   const form = useId();
   const [value, setValue] = useState(agent.config.reply);
@@ -55,7 +54,6 @@ function DraftSettings({
         />
       </label>
       {error && <p role="alert">{error}</p>}
-      {settingsSection !== "identity" && settingsContent}
       <AgentSaveButton
         form={form}
         disabled={
@@ -101,6 +99,7 @@ function editingFixture(split: boolean, save = vi.fn(async () => {})) {
       classifier: () => "unavailable",
       memberships: () => [],
       configHistory: () => undefined,
+      memoryEditable: () => false,
       addedTabs: () => [],
       registerTab: () => {},
       controlAttention: () => {},
@@ -410,6 +409,7 @@ it.each(["here", "hosted"] as const)(
             subscribe: () => () => {},
             memberships: () => [],
             configHistory: () => undefined,
+            memoryEditable: () => false,
             addedTabs: () => [],
             registerTab: () => {},
             controlAttention: () => {},
@@ -459,49 +459,6 @@ it.each(["here", "hosted"] as const)(
   },
 );
 
-it("leaves History out of the agent page tabs", () => {
-  const agent: Agent = {
-    key: "a".repeat(64),
-    pubkey: "a".repeat(64),
-    name: "Ada",
-    place: "here",
-    type: "test",
-    owner: "c".repeat(64),
-    relay: "wss://example.com",
-    config: {},
-    attention: {},
-    skipped: {},
-    timers: {},
-    attentionEnabled: true,
-  };
-  const history = { read: async () => [], sides: [], revise: vi.fn() };
-  render(
-    <AgentTabs
-      agents={
-        {
-          save: vi.fn(),
-          configHistory: () => history,
-          addedTabs: () => [],
-          registerTab: () => {},
-          controlAttention: () => {},
-          snapshot: () => ({ agents: [agent] }),
-          subscribe: () => () => {},
-        } as unknown as Agents
-      }
-      agent={agent}
-      type={undefined}
-      channels={[]}
-      memories={undefined}
-      settingsHost={{ typeControl: () => <p>Provider</p> }}
-      settingsContent={<p>Agent settings</p>}
-    />,
-    { wrapper: ToastProvider },
-  );
-  expect(
-    screen.queryByRole("tab", { name: "History" }),
-  ).not.toBeInTheDocument();
-});
-
 it("places plugin tabs after Activity and before Settings", () => {
   const { props } = editingFixture(true);
   const Page = () => <p />;
@@ -524,6 +481,7 @@ it("places plugin tabs after Activity and before Settings", () => {
       agents={
         {
           ...props.agents,
+          memoryEditable: () => false,
           addedTabs: () => [
             {
               id: "watching",
@@ -545,6 +503,40 @@ it("places plugin tabs after Activity and before Settings", () => {
     "Watching",
     "Settings",
   ]);
+});
+
+it("keeps the section shown instead of a tab that went away, and its draft, when the tab returns", async () => {
+  const { props } = editingFixture(true);
+  let visible = true;
+  const Page = () => <p>Watching page</p>;
+  const agents = {
+    ...props.agents,
+    addedTabs: () => [
+      {
+        id: "watching",
+        key: "buzz.watching/watching",
+        pluginId: "buzz.watching",
+        revision: "1",
+        title: "Watching",
+        component: Page,
+        when: () => visible,
+      },
+    ],
+  } as unknown as Agents;
+  const view = render(<AgentTabs {...props} agents={agents} />);
+  await userEvent.click(screen.getByRole("tab", { name: "Watching" }));
+  expect(screen.getByText("Watching page")).toBeInTheDocument();
+  visible = false;
+  view.rerender(<AgentTabs {...props} agents={agents} />);
+  await userEvent.type(screen.getByLabelText("Instructions"), " edited");
+  visible = true;
+  view.rerender(<AgentTabs {...props} agents={agents} />);
+  expect(screen.getByRole("tab", { name: "Identity" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(screen.getByLabelText("Instructions")).toHaveValue("Saved edited");
+  expect(screen.queryByText("Watching page")).toBeNull();
 });
 
 it("restores Settings on the first commit without briefly selecting Identity", () => {
@@ -684,3 +676,12 @@ it.each([false, true])(
     ).toBeEnabled();
   },
 );
+
+it("shows the host's rows once, on Settings, for a type without split settings", async () => {
+  const user = userEvent.setup();
+  const { props } = editingFixture(false);
+  render(<AgentTabs {...props} />);
+  expect(screen.queryByText("Agent settings")).toBeNull();
+  await user.click(screen.getByRole("tab", { name: "Settings" }));
+  expect(screen.getAllByText("Agent settings")).toHaveLength(1);
+});

@@ -9,11 +9,13 @@ import { LinkLabel } from "../../bundled/links/InlineLink";
 import {
   LinkAccessibleNameContext,
   LinkChannelKindContext,
+  LinkCommunityOriginContext,
   LinkContentContext,
 } from "../conversation/LinkLabelContext";
 import { useChannelIdentityNames } from "../identity-names/react";
 import { buzzLinkKind, parseBuzzLink } from "../navigation/buzz-links";
-import { spoilerText } from "../notifications/content";
+import { splitPartition } from "../relay/partition";
+import { spoilerText } from "../markdown/plain-text";
 import { profileKey } from "../profiles/target";
 import { PROFILE_CACHE_BASE } from "../relay/budget";
 import type { ChannelMessage, Profile } from "../relay/contracts";
@@ -21,10 +23,18 @@ import type { RelaySession } from "../relay/session";
 import { MatchedLabel } from "../search/MatchedLabel";
 import { linkedSoloChatName } from "../solo/labels";
 import { preparedMarkdown, recentResults } from "./markdown-preparation";
-import { placeholderPattern, protectInlineContent } from "./MessageMarkdown";
+import {
+  fitsMessageBudget,
+  placeholderPattern,
+  protectInlineContent,
+} from "./MessageMarkdown";
 import { placeholder } from "./placeholder-characters";
 import type { AgentLibrary } from "../agents/library";
-import { profileMentionNames } from "./profile-mentions";
+import {
+  checkedHandle,
+  checkedNames,
+  profileMentionNames,
+} from "./profile-mentions";
 import {
   channelForLink,
   channelLinkLabel,
@@ -63,7 +73,12 @@ export const withMentionedIds = (
 
 /** Each signed identity and the names it binds by, as the binder lists
  * them from profiles and agents. */
-type Labels = { id: string; names: string[] }[];
+type Labels = {
+  id: string;
+  names: string[];
+  handle?: string | undefined;
+  verified: string[];
+}[];
 
 function mentionLabels(
   ids: readonly string[],
@@ -72,6 +87,8 @@ function mentionLabels(
 ): Labels {
   return [...new Set(ids)].map((id) => ({
     id,
+    handle: checkedHandle(profiles.get(id)),
+    verified: checkedNames(profiles.get(id)),
     names: [
       ...profileMentionNames(profiles.get(id)),
       ...agents
@@ -93,7 +110,8 @@ const flatChip = (text: string) => {
 
 /** A link that names a channel or a message in one, which previews show by
  * the channel's name as the conversation does. */
-const channelLink = (url: string) => parseBuzzLink(url)?.format === "legacy";
+const channelLink = (url: string, communityOrigin?: string) =>
+  parseBuzzLink(url, communityOrigin)?.format === "legacy";
 
 const unsubscribed = () => () => {};
 
@@ -106,24 +124,27 @@ function ChannelName({
   url,
   channel,
   session,
+  communityOrigin,
 }: {
   url: string;
   channel: ReferenceChannel;
   session: RelaySession | undefined;
+  communityOrigin?: string | undefined;
 }) {
   const channels = session?.channels;
   // A string, so channel activity that changes no title renders nothing.
   const chat = useSyncExternalStore(
     channels?.subscribeList ?? unsubscribed,
     () => {
-      const link = parseBuzzLink(url);
+      const link = parseBuzzLink(url, communityOrigin);
       return link?.format === "legacy"
         ? linkedSoloChatName(link, channels?.list().channels)
         : "";
     },
     () => "",
   );
-  const label = chat || channelLinkLabel(url, [channel]) || channel.name;
+  const label =
+    chat || channelLinkLabel(url, [channel], communityOrigin) || channel.name;
   const kind =
     chat || channel.channelType === "solo"
       ? "chat"
@@ -136,12 +157,14 @@ function ChannelName({
     <LinkAccessibleNameContext value={undefined}>
       <LinkContentContext value={undefined}>
         <LinkChannelKindContext value={kind}>
-          {/* The label shows a channel's "#" as its icon, which is hidden
-            from readers, so they still hear the "#" once. */}
-          {kind !== "chat" &&
-            buzzLinkKind(url) === "channel" &&
-            label.startsWith("#") && <span className="sr-only">#</span>}
-          <LinkLabel href={url} label={label} />
+          <LinkCommunityOriginContext value={communityOrigin}>
+            {/* The label shows a channel's "#" as its icon, which is hidden
+              from readers, so they still hear the "#" once. */}
+            {kind !== "chat" &&
+              buzzLinkKind(url, communityOrigin) === "channel" &&
+              label.startsWith("#") && <span className="sr-only">#</span>}
+            <LinkLabel href={url} label={label} />
+          </LinkCommunityOriginContext>
         </LinkChannelKindContext>
       </LinkContentContext>
     </LinkAccessibleNameContext>
@@ -149,11 +172,13 @@ function ChannelName({
 }
 
 /** Whether `text` can show a chip for `labels`: one reads as its name, or
- * with a namesake qualifier, which may differ in case. */
+ * with a namesake qualifier or as a verified handle, which may differ in case. */
 const mayName = (text: string, labels: Labels) =>
   / \([a-f0-9]{64}\)/i.test(text) ||
-  labels.some(({ names }) =>
-    names.some((name) => text.includes(flatChip(`@${name}`))),
+  labels.some(
+    ({ names, handle }) =>
+      names.some((name) => text.includes(flatChip(`@${name}`))) ||
+      (!!handle && text.toLowerCase().includes(`@${handle}`)),
   );
 
 // The longest body a preview binds; longer ones show as plain text.
@@ -166,7 +191,8 @@ const mayName = (text: string, labels: Labels) =>
 // therefore off the table; this size cap is the one perf trade-off, and past
 // it a preview loses chips rather than risking wrong ones. The cost is about
 // one extra parse of the body, cached per preview and shared with the
-// conversation's prepared Markdown.
+// conversation's prepared Markdown. When the bound body has GFM syntax, the
+// conversation's budget adds a GFM parse; its verdict is cached by that body.
 const LONGEST_BODY = 16_384;
 
 /**
@@ -181,6 +207,7 @@ function flatParts(
   content: string,
   seams: readonly number[] | undefined,
   labels: Labels,
+  communityOrigin?: string,
 ): Part[] | undefined {
   if (content.length > LONGEST_BODY) return undefined;
   const prepared = preparedMarkdown(content);
@@ -197,6 +224,8 @@ function flatParts(
     [],
     prepared.spoilerDelimiters,
   );
+  // Over its budget, the conversation shows the body as text, with no chips.
+  if (!fitsMessageBudget(protectedContent.content)) return undefined;
   const flat = spoilerText(
     protectedContent.content,
     `<${protectedContent.prefix}spoiler${placeholder.end}>`,
@@ -204,7 +233,7 @@ function flatParts(
       limit: Number.POSITIVE_INFINITY,
       // The part reads as the URL, as the surface's own flattened text does.
       link: (url) => {
-        if (!channelLink(url)) return undefined;
+        if (!channelLink(url, communityOrigin)) return undefined;
         protectedContent.parts.push({ text: url, target: url });
         return `${protectedContent.prefix}${protectedContent.parts.length - 1}${placeholder.end}`;
       },
@@ -302,13 +331,29 @@ export function PreviewText({
 }) {
   const directory = useReferenceDirectory(session);
   const resolveName = useChannelIdentityNames(session, channelId);
-  const shown = useNearScreen();
+  const communityOrigin = splitPartition(session?.scope ?? "")?.communityOrigin;
   const { content, edited, attachmentSeams: seams } = mentions;
+  const hasMentions =
+    !edited &&
+    (mentions.mentions.length > 0 ||
+      (mentions.mentionReferences?.length ?? 0) > 0);
+  const hasBuzzLink =
+    /buzz:\/\//i.test(text) || (!!communityOrigin && text.includes("/open/"));
+  const mayBind = hasMentions || hasBuzzLink;
+  // Plain previews without mentions or Buzz links never parse Markdown, so
+  // skip scroll-pane geometry reads, IntersectionObserver, and the sync 2nd render.
+  const shown = useNearScreen(mayBind);
   // Binding reruns only when what it reads changes: the body and the names
   // its identities bind by, not every profile the directory loads.
-  const labels = JSON.stringify(
-    mentionLabels(mentionedIds(mentions), directory.profiles, directory.agents),
-  );
+  const labels = hasMentions
+    ? JSON.stringify(
+        mentionLabels(
+          mentionedIds(mentions),
+          directory.profiles,
+          directory.agents,
+        ),
+      )
+    : "[]";
   // Binding parses the body's Markdown, and only for previews on or near the
   // screen whose text can show a name or a channel link. Channel links come
   // from the body's text, not its signed tags, so an edited body keeps them.
@@ -316,14 +361,33 @@ export function PreviewText({
     if (!shown.near) return [{ text }];
     const parsed: Labels = edited ? [] : JSON.parse(labels);
     const named = parsed.length > 0 && mayName(text, parsed);
-    if (!named && !/buzz:\/\//i.test(text)) return [{ text }];
+    if (!named && !hasBuzzLink) return [{ text }];
     const bound = named ? parsed : [];
-    const key = JSON.stringify([bound, seams, content, full, text, start]);
+    const key = JSON.stringify([
+      bound,
+      seams,
+      content,
+      full,
+      text,
+      start,
+      communityOrigin ?? "",
+    ]);
     return recentParts(key, () => {
-      const flat = flatParts(content, seams, bound);
+      const flat = flatParts(content, seams, bound, communityOrigin);
       return (flat && previewParts(flat, full, text, start)) ?? [{ text }];
     });
-  }, [shown.near, edited, labels, content, seams, full, text, start]);
+  }, [
+    shown.near,
+    edited,
+    labels,
+    hasBuzzLink,
+    content,
+    seams,
+    full,
+    text,
+    start,
+    communityOrigin,
+  ]);
   // Code points before each part, as `matches` count them.
   let point = 0;
   const shownParts = parts.map((part) => {
@@ -335,7 +399,7 @@ export function PreviewText({
       .map((at) => at - start);
     const channel =
       part.target && !profileKey(part.target)
-        ? channelForLink(part.target, directory.channels)
+        ? channelForLink(part.target, directory.channels, communityOrigin)
         : undefined;
     if (!part.target || (!profileKey(part.target) && !channel))
       return (
@@ -349,6 +413,7 @@ export function PreviewText({
         url={part.target}
         channel={channel}
         session={session}
+        communityOrigin={communityOrigin}
       />
     ) : (
       <ProfileMention
@@ -359,6 +424,8 @@ export function PreviewText({
         agents={directory.agents}
         viewer={session?.viewer}
         resolveName={resolveName}
+        signed
+        media={session?.media}
       />
     );
     return positions?.length ? (
@@ -387,6 +454,10 @@ const NEAR = 0.5;
 
 /** The nearest ancestor that scrolls `element`, or none for the window. */
 function scrollPane(element: Element) {
+  const known = element.parentElement?.closest(
+    ".search-palette-scroll, .search-peek-preview",
+  );
+  if (known) return known;
   for (let node = element.parentElement; node; node = node.parentElement)
     if (/auto|scroll|overlay/.test(getComputedStyle(node).overflowY))
       return node;
@@ -396,14 +467,14 @@ function scrollPane(element: Element) {
 /** Whether this preview has been on or near its scroll pane's view. A
  * preview there on its first layout is bound before it paints; the rest bind
  * as they near. */
-function useNearScreen() {
+function useNearScreen(enabled: boolean) {
   const ref = useRef<HTMLSpanElement>(null);
   const [near, setNear] = useState(
     () => typeof IntersectionObserver === "undefined",
   );
   useLayoutEffect(() => {
     const element = ref.current;
-    if (near || !element) return;
+    if (!enabled || near || !element) return;
     const pane = scrollPane(element);
     const view = pane?.getBoundingClientRect() ?? {
       top: 0,
@@ -445,6 +516,6 @@ function useNearScreen() {
     previews.add(element);
     observer.observe(element);
     return release;
-  }, [near]);
+  }, [enabled, near]);
   return { ref, near };
 }

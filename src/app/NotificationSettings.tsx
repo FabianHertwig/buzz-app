@@ -7,7 +7,13 @@ import { PreferenceRow } from "../shared/design-system/ui/PreferenceRow";
 import { Select } from "../shared/design-system/ui/Select";
 import { UnreadIndicatorSettings } from "./UnreadIndicatorSettings";
 import { usePermissionCheck } from "./usePermissionCheck";
-import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 import type { NotificationsService } from "../features/notifications/service";
 import type { NotificationCategory } from "../features/notifications/preferences";
 import {
@@ -136,12 +142,28 @@ export function NotificationSettings({
     : state.requesting
       ? "Waiting for system permission…"
       : permission === "denied"
-        ? "Notifications are off. Turn them on in your browser or system settings."
+        ? state.opensSettings
+          ? "Notifications for Buzz are off in System Settings."
+          : "Notifications are off. Turn them on in your browser or system settings."
         : permission === "unsupported"
           ? "This build can’t show system notifications."
           : permission === "default"
             ? "Allow notifications to receive alerts."
             : null;
+  const showPermission =
+    (desktopAlertsEnabled || state.developmentPaused) && !!permissionStatus;
+  // Granting removes the box and the button that had focus with it.
+  const desktopAlertsSwitch = useRef<HTMLElement>(null);
+  const shownPermission = useRef(showPermission);
+  useLayoutEffect(() => {
+    const hidden = shownPermission.current && !showPermission;
+    shownPermission.current = showPermission;
+    if (
+      hidden &&
+      (!document.activeElement || document.activeElement === document.body)
+    )
+      desktopAlertsSwitch.current?.focus();
+  }, [showPermission]);
   return (
     <section
       className={styles.root}
@@ -173,6 +195,7 @@ export function NotificationSettings({
           <InlineHeader title="Delivery" />
           <SettingsGroup>
             <SwitchPreferenceRow
+              ref={desktopAlertsSwitch}
               label="Desktop alerts"
               checked={desktopAlertsEnabled}
               disabled={state.developmentPaused}
@@ -180,25 +203,13 @@ export function NotificationSettings({
                 notifications.updatePreferences({ enabled })
               }
             />
-            {(desktopAlertsEnabled || state.developmentPaused) &&
-              (permissionStatus ||
-                (!state.systemManaged && !state.developmentPaused)) && (
-                <div
-                  className={styles.permission}
-                  data-warning={
-                    state.developmentPaused ||
-                    permission === "denied" ||
-                    permission === "default" ||
-                    permission === "unsupported" ||
-                    undefined
-                  }
-                >
-                  {permissionStatus && (
-                    <p role="status" className="text-body-sm">
-                      {permissionStatus}
-                    </p>
-                  )}
-                  {!state.systemManaged && !state.developmentPaused && (
+            {showPermission && (
+              <div className={styles.permission}>
+                <p role="status" className="text-body-sm">
+                  {permissionStatus}
+                </p>
+                {!state.developmentPaused &&
+                  (permission === "default" || permission === "denied") && (
                     <div className={styles.actions}>
                       {permission === "default" && (
                         <Button
@@ -211,20 +222,35 @@ export function NotificationSettings({
                           Allow notifications
                         </Button>
                       )}
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="link"
-                        disabled={state.requesting}
-                        loading={checking}
-                        onClick={checkPermission}
-                      >
-                        Check permission
-                      </Button>
+                      {state.opensSettings ? (
+                        permission === "denied" && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="link"
+                            onClick={() => notifications.openSettings()}
+                          >
+                            Open System Settings
+                          </Button>
+                        )
+                      ) : (
+                        // A browser can change site permission without the
+                        // window losing focus, so the focus re-read can miss it.
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="link"
+                          disabled={state.requesting}
+                          loading={checking}
+                          onClick={checkPermission}
+                        >
+                          Check permission
+                        </Button>
+                      )}
                     </div>
                   )}
-                </div>
-              )}
+              </div>
+            )}
             {desktopAlertsEnabled && (
               <div className={styles.nestedPreferences}>
                 <SwitchPreferenceRow

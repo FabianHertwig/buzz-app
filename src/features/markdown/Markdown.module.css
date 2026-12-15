@@ -50,6 +50,12 @@
 .document ol {
   list-style: decimal;
 }
+.document ol ol {
+  list-style: lower-alpha;
+}
+.document ol ol ol {
+  list-style: lower-roman;
+}
 .document ul {
   list-style: disc;
 }
@@ -95,8 +101,7 @@
 .document blockquote > :last-child {
   margin-bottom: 0;
 }
-.document code,
-.inline code {
+.document code {
   border-radius: var(--radius-chip);
   background: var(--affordance-subtle);
   padding: var(--space-half) var(--space-1h);
@@ -106,7 +111,6 @@
   letter-spacing: var(--text-mono-sm--letter-spacing);
 }
 /* Inline snippets keep their filled, rounded ends on every wrapped fragment. */
-.inline code,
 .document :not(pre) > code {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -228,16 +232,54 @@ html[data-keyboard-navigation] .document pre code:focus-visible {
   vertical-align: middle;
   accent-color: var(--affordance-prominent);
 }
-.document a,
-.inline a {
+.document a {
   color: var(--text-link);
   text-decoration: underline;
   text-decoration-thickness: 1px;
   text-underline-offset: 2px;
 }
-.document a:not([aria-disabled="true"]):hover,
-.inline a:not([aria-disabled="true"]):hover {
+.document a:not([aria-disabled="true"]):hover {
   text-decoration-thickness: 2px;
+}
+.image {
+  display: inline-block;
+  max-inline-size: 100%;
+  block-size: auto;
+  border-radius: var(--radius-row);
+  vertical-align: middle;
+}
+.imagePlaceholder {
+  display: inline-grid;
+  grid-template-columns: minmax(0, 1fr);
+  inline-size: min(100%, 36ch);
+  border: 1px solid var(--border-standard);
+  border-radius: var(--radius-row);
+  color: var(--text-subtle);
+  text-align: center;
+  overflow-wrap: anywhere;
+  vertical-align: middle;
+}
+.imagePlaceholder::before {
+  /* Reserve a wide shape while allowing wrapped content to set a taller row. */
+  content: "";
+  grid-area: 1 / 1;
+  aspect-ratio: 2 / 1;
+}
+.imagePlaceholderContent {
+  grid-area: 1 / 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 0;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+}
+.imagePlaceholderDetails {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-half);
+  max-inline-size: 100%;
 }
 .imageAlt {
   color: var(--text-subtle);

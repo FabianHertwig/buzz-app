@@ -332,6 +332,7 @@ mod tests {
     fn built_in_rules() -> Vec<Rule> {
         rules_from_build(BUILD)
     }
+    #[cfg(unix)]
     fn built_in() -> AccessRules {
         AccessRules {
             rules: built_in_rules(),
@@ -369,6 +370,7 @@ mod tests {
             rule: None,
         }
     }
+    #[cfg(unix)]
     const ORG_SOCKET: &str = "Library/Application Support/example-ssh-agent/agent.sock";
     #[cfg(unix)]
     fn agent(path: &Path) -> std::os::unix::net::UnixListener {
@@ -636,11 +638,16 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join(FILE_NAME);
-        let built_in_line = "  github.com/example-org/ as org-1, agent ~/Library/Application Support/example-ssh-agent/agent.sock, HTTPS read over SSH, macos (built in)";
+        // Windows drops the build's rule, which names an agent socket.
+        let built_in_line = if cfg!(windows) {
+            ""
+        } else {
+            "  github.com/example-org/ as org-1, agent ~/Library/Application Support/example-ssh-agent/agent.sock, HTTPS read over SSH, macos (built in)\n"
+        };
         assert_eq!(
             load(root.path(), None).describe(None, home.path()).unwrap(),
             format!(
-                "File: {} (absent)\nRules, in the order they are tried:\n{built_in_line}\n",
+                "File: {} (absent)\nRules, in the order they are tried:\n{built_in_line}",
                 path.display()
             )
         );
@@ -648,11 +655,11 @@ mod tests {
         fs::write(&path, r#"{"version": 2}"#).unwrap();
         assert_eq!(
             load(root.path(), None).describe(None, home.path()).unwrap(),
-            format!("File: {} (unusable: Unsupported version; this Buzz reads version 1)\nRules, in the order they are tried:\n{built_in_line}\n", path.display())
+            format!("File: {} (unusable: Unsupported version; this Buzz reads version 1)\nRules, in the order they are tried:\n{built_in_line}", path.display())
         );
         assert_eq!(
             load(root.path(), Some("relative.json".into())).describe(None, home.path()).unwrap(),
-            format!("File: none (unusable: {PATH_ENV} must be an absolute path)\nRules, in the order they are tried:\n{built_in_line}\n")
+            format!("File: none (unusable: {PATH_ENV} must be an absolute path)\nRules, in the order they are tried:\n{built_in_line}")
         );
 
         fs::write(
@@ -667,7 +674,7 @@ mod tests {
         assert_eq!(
             ready.describe(None, home.path()).unwrap(),
             format!(
-                "File: {} (ready)\nProblem: Rule 2: sshUser is required and must be a string\nRules, in the order they are tried:\n  github.com/example-org/ as git, inherited agent, SSH only, linux, windows\n{built_in_line}\n",
+                "File: {} (ready)\nProblem: Rule 2: sshUser is required and must be a string\nRules, in the order they are tried:\n  github.com/example-org/ as git, inherited agent, SSH only, linux, windows\n{built_in_line}",
                 path.display()
             )
         );
@@ -723,6 +730,8 @@ mod tests {
         assert!(rules_from_build("").is_empty());
     }
 
+    // Windows drops rules with agent sockets.
+    #[cfg(unix)]
     #[test]
     fn build_rules_are_marked_built_in() {
         let access = built_in();

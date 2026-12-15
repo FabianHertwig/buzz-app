@@ -2,6 +2,7 @@ import {
   COMMUNITY_SESSION,
   sessionScope,
 } from "../../features/agent-harness/session-scope";
+import { VoiceSettings } from "./VoiceSettings";
 import { ModelDiscoveryRecovery } from "../../features/agents/ModelDiscoveryRecovery";
 // goose's New agent choices and agent settings. Providers, their keys and
 // their models are goose's own: listed from it, and saved into its config.
@@ -108,20 +109,29 @@ type Read<T> = (
   | { status: "error"; error: string; value?: T }
 ) & { scope?: string };
 
-/** `read()` as it settles, read again when `key` changes or on `retry`. A
- * value already shown stays while it is read again, even when that read
- * fails, but only for the same `scope`; another scope's value is never shown. */
+/** Read again when `key` changes or on request. Keep the prior value in the
+ * same scope, even if the read fails. A background reload keeps it ready. */
 function useRead<T>(read: () => Promise<T>, key: string, scope = key) {
   const [state, setState] = useState<Read<T>>({ status: "loading" });
-  const [round, setRound] = useState(0);
+  const [reload, requestReload] = useState<{ background: boolean }>();
+  const last = useRef({ key, reload });
   // biome-ignore lint/correctness/useExhaustiveDependencies: `read` follows `key`.
   useEffect(() => {
     let current = true;
+    const background =
+      !!reload?.background &&
+      reload !== last.current.reload &&
+      key === last.current.key;
+    last.current = { key, reload };
     const kept = (prior: Read<T>) =>
       prior.value === undefined || prior.scope !== scope
         ? {}
         : { value: prior.value, scope };
-    setState((prior) => ({ status: "loading", ...kept(prior) }));
+    setState((prior) =>
+      background && prior.status === "ready" && prior.scope === scope
+        ? prior
+        : { status: "loading", ...kept(prior) },
+    );
     read().then(
       (value) => current && setState({ status: "ready", value, scope }),
       (error: unknown) =>
@@ -135,8 +145,12 @@ function useRead<T>(read: () => Promise<T>, key: string, scope = key) {
     return () => {
       current = false;
     };
-  }, [key, round]);
-  return [state, () => setRound((value) => value + 1)] as const;
+  }, [key, reload]);
+  return [
+    state,
+    () => requestReload({ background: false }),
+    () => requestReload({ background: true }),
+  ] as const;
 }
 
 /** A session the profile can show: one found for a place, or one goose
@@ -273,6 +287,23 @@ export function createTabs({
     return resolved;
   }
 
+  function useModelRefresh(provider: string, reloadInBackground: () => void) {
+    // biome-ignore lint/correctness/useExhaustiveDependencies: refresh when the provider changes.
+    useEffect(() => {
+      if (!provider) return;
+      let current = true;
+      void setup.refreshModels(provider).then(
+        (refreshed) => {
+          if (current && refreshed) reloadInBackground();
+        },
+        () => undefined,
+      );
+      return () => {
+        current = false;
+      };
+    }, [provider]);
+  }
+
   function DefaultControl({ onConfigure }: { onConfigure(): void }) {
     const state = useSyncExternalStore(setup.subscribe, setup.snapshot);
     const [listing, reload] = useRead(
@@ -282,11 +313,12 @@ export function createTabs({
     );
     const current = listing.value?.defaults;
     const id = current?.provider ?? "";
-    const [models, reloadModels] = useRead(
+    const [models, reloadModels, reloadModelsInBackground] = useRead(
       () => (id ? setup.models(id) : Promise.resolve([] as ModelChoice[])),
       `${id}:${state.readiness}:${!!state.blocking}`,
       id,
     );
+    useModelRefresh(id, reloadModelsInBackground);
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState("");
     return (
@@ -335,6 +367,9 @@ export function createTabs({
             }}
           />
         </ModelDiscoveryRecovery>
+        <Button size="sm" onClick={onConfigure}>
+          Voice settings
+        </Button>
         {error && <span role="alert">{error}</span>}
       </>
     );
@@ -381,6 +416,7 @@ export function createTabs({
         ) : (
           <p role="status">Loading Goose defaults…</p>
         )}
+        <VoiceSettings settings={runtime.voiceSettings} />
         {error && <p role="alert">{error}</p>}
         <ProviderDialogActions>
           <Button disabled={!!state.blocking || saving} onClick={onClose}>
@@ -450,13 +486,17 @@ export function createTabs({
     const fallback = providers?.defaults.provider;
     const id = value.provider || (deviceDefaults ? "" : fallback) || "";
     const provider = providers?.providers.find((item) => item.id === id);
-    const [models] = useRead(
+    const [models, , reloadModelsInBackground] = useRead(
       () =>
         provider?.configured
           ? setup.models(id)
           : Promise.resolve([] as ModelChoice[]),
       `${id}:${provider?.configured ?? false}:${saves}:${revision}`,
       id,
+    );
+    useModelRefresh(
+      !hideModel && provider?.configured ? id : "",
+      reloadModelsInBackground,
     );
     const named = (key: string | undefined) =>
       providers?.providers.find((item) => item.id === key)?.name ?? key;
@@ -1260,10 +1300,11 @@ export function createTabs({
     const [open, setOpen] = useState(false);
     const [listing, reload] = useRead(() => setup.providers(), "providers");
     const provider = current.provider || listing.value?.defaults.provider || "";
-    const [models, reloadModels] = useRead(
+    const [models, reloadModels, reloadModelsInBackground] = useRead(
       () => (provider ? setup.models(provider) : Promise.resolve([])),
       provider,
     );
+    useModelRefresh(provider, reloadModelsInBackground);
     const refresh = () => {
       reload();
       reloadModels();
@@ -1415,7 +1456,6 @@ export function createTabs({
     save,
     settingsHost,
     settingsSection,
-    settingsContent,
   }: AgentViewProps<Config>) {
     const form = useId();
     const [providerRevision, setProviderRevision] = useState(0);
@@ -1615,7 +1655,6 @@ export function createTabs({
             />
           )}
         <AgentSaveButton form={form} saving={saving} disabled={!changed} />
-        {settingsSection !== "identity" && settingsContent}
       </form>
     );
   }

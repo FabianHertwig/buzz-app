@@ -1,4 +1,5 @@
 import { sourceCompleted, sourceSignature } from "./attention";
+import { sameSchedule } from "./calendar";
 // Device-local settings for agents: the attention objects of each agent's
 // membership in a community, in the `agent-attention/v1` shape, with its
 // timers' run state, and one JSON blob the agent's plugin type owns. Which
@@ -7,6 +8,7 @@ import { sourceCompleted, sourceSignature } from "./attention";
 // relay-backed store can replace this later without changing the record shape.
 import {
   OBJECT_LIMIT,
+  nextOccurrence,
   timerState,
   validateObject,
   type AttentionObject,
@@ -34,7 +36,26 @@ export type AgentStore = Readonly<{
   /** Saves `value` only if no program saved a value under `key`. Resolves
    * with the value then kept: `value`, or what another program saved first. */
   add(key: string, value: string): Promise<string>;
+  /** Counts changes to this program's copy. A store without it can change
+   * unseen, as localStorage does from another window. */
+  revision?(): number;
 }>;
+
+/** A reader that keeps `compute`'s result for each key while `store` is
+ * unchanged. A store without a revision is read on every call. `compute`
+ * must read only `store`, and callers must not change what it returns. */
+export function storeMemo<T>(store: AgentStore) {
+  const kept = new Map<string, { revision: number; value: T }>();
+  return (key: string, compute: () => T): T => {
+    const revision = store.revision?.();
+    if (revision === undefined) return compute();
+    const hit = kept.get(key);
+    if (hit?.revision === revision) return hit.value;
+    const value = compute();
+    kept.set(key, { revision, value });
+    return value;
+  };
+}
 
 /** `storage` as agent storage. Its writes save as they are made, so each
  * settles at once, or rejects when `storage` refused it. */
@@ -163,6 +184,9 @@ export type AgentRecord = Readonly<{
   /** Terminal source runs, matched to the exact registration. */
   sourceRuns?: Readonly<Record<string, string>>;
   attentionHistory?: Readonly<Record<string, AttentionHistory>>;
+  /** Where its attention is stored: absent for this record, "relay" for its
+   * attention channel, whose set `attention` and `skipped` then mirror. */
+  attentionStorage?: "relay";
 }>;
 type Stored = { version: 1; agents: Record<string, AgentRecord> };
 
@@ -283,6 +307,15 @@ function readRecord(
       };
       object = { ...stored, value: watch };
     }
+    // A scheduled timer carries its run state, which an older writer keeps
+    // with the timer it cannot read while dropping the record's timers.
+    if (object?.value?.type === "timer" && "timer_state" in object.value) {
+      const { timer_state, ...timer } = object.value as typeof object.value & {
+        timer_state: TimerState;
+      };
+      record = { ...record, timers: { [slug]: timer_state, ...record.timers } };
+      object = { ...object, value: timer };
+    }
     const modifiedAt = Number.isSafeInteger(object?.modifiedAt)
       ? object.modifiedAt
       : 0;
@@ -290,6 +323,14 @@ function readRecord(
       object?.slug === slug
         ? validateObject(slug, object.value)
         : "Stored under another slug";
+    // As a relay reader rules (Interests sort first): a skipped Interest
+    // could be paused, so its watches do not run either.
+    const parent =
+      !problem && object.value.type !== "interest"
+        ? `interest/${object.value.interest_id}`
+        : undefined;
+    if (parent && skipped[parent])
+      problem = `Its Interest ${parent} is skipped`;
     if (!problem) {
       const kind = group(object.value);
       if (++counts[kind] > OBJECT_LIMIT)
@@ -370,6 +411,9 @@ function readRecord(
       : {}),
     timers,
     ...(record.attentionEnabled === true ? { attentionEnabled: true } : {}),
+    ...(record.attentionStorage === "relay"
+      ? { attentionStorage: "relay" as const }
+      : {}),
   };
 }
 
@@ -451,13 +495,18 @@ export function recordText({ skipped, ...record }: AgentRecord) {
             const { paused, ...interest } = value;
             return [slug, paused ? object : { ...object, value: interest }];
           }
+          const state = record.timers?.[slug];
+          const carried =
+            value.type === "timer" && value.schedule && state
+              ? { ...value, timer_state: state }
+              : value;
           return [
             slug,
             enveloped.has(slug)
               ? {
                   ...object,
                   value: {
-                    ...value,
+                    ...carried,
                     interest_paused: {
                       ...(record.timers?.[slug] && {
                         timer: record.timers[slug],
@@ -471,7 +520,7 @@ export function recordText({ skipped, ...record }: AgentRecord) {
                     },
                   },
                 }
-              : object,
+              : { ...object, value: carried },
           ];
         }),
       ),
@@ -544,7 +593,7 @@ export function setAttention(
           ...timers,
           [slug]:
             state && prior?.type === "timer"
-              ? rearmed(value, state, schedule)
+              ? rearmed(value, state, now, schedule, prior)
               : timerState(value, undefined, now),
         }
       : timers;
@@ -701,16 +750,31 @@ export function writeUnfinished(
   return storage.set(UNFINISHED_KEY, JSON.stringify({ version: 1, agents }));
 }
 
-/** `state` for the edited `timer`: unchanged unless it was rearmed. */
+/** `state` for the edited `timer`: unchanged unless it was rearmed, or its
+ * calendar schedule changed, which moves the next run to the new schedule's
+ * first time after `now`, or after a future `armed_at`, and keeps the
+ * occurrences already used. */
 function rearmed(
   timer: TimerWatch,
   state: TimerState,
+  now: number,
   schedule?: "rearm" | "restart",
+  prior?: TimerWatch,
 ): TimerState {
+  if (
+    !schedule &&
+    state.armedAt === timer.armed_at &&
+    prior &&
+    !sameSchedule(prior.schedule, timer.schedule)
+  )
+    return {
+      ...state,
+      nextDue: nextOccurrence(timer, Math.max(now, timer.armed_at)),
+    };
   if (!schedule && state.armedAt === timer.armed_at) return state;
   return {
     armedAt: timer.armed_at,
-    nextDue: timer.armed_at + timer.interval_secs,
+    nextDue: nextOccurrence(timer, timer.armed_at),
     used: schedule === "restart" ? 0 : state.used,
   };
 }

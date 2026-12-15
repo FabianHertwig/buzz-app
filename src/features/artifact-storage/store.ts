@@ -7,6 +7,7 @@ import type {
   ArtifactEntry,
   ArtifactImport,
   ArtifactIndex,
+  ArtifactMatchingPageQuery,
   ArtifactPage,
   ArtifactPageQuery,
   HostArtifactCollection,
@@ -23,10 +24,22 @@ type Row = {
   id: string;
 };
 type StoredPreference = { value: JsonValue };
+type PageRow = { id: string; order: string };
+type IndexKey = [
+  scope: string,
+  collection: string,
+  index: string,
+  value: string,
+  order: string,
+  id: string,
+];
+const INDEX_BATCH_SIZE = 256;
 
 // Bound both transaction hints and queued delivery, including unusually long IDs.
 const MAX_CHANGE_IDS = 512;
 const MAX_CHANGE_CHARACTERS = 16_384;
+// Bound one read transaction like a page.
+const MAX_LOOKUP_IDS = 1000;
 function changeBuffer() {
   let ids = new Set<string>();
   let characters = 0;
@@ -566,6 +579,156 @@ export function createArtifactStore(viewer: string, relay: string) {
         items[at++]?.();
       };
     }
+    // Chooses only how a page reads its preferences. Every read still
+    // fetches them all in its own transaction.
+    let densePreferences = false;
+    function hydratePage(
+      tx: IDBTransaction,
+      then: Then,
+      rows: PageRow[],
+      limit: number,
+      done: (page: ArtifactPage) => void,
+    ) {
+      const hasMore = rows.length > limit;
+      if (hasMore) rows.pop();
+      const last = rows.at(-1);
+      if (!last) {
+        done({ entries: [] });
+        return;
+      }
+      const next = { id: last.id, order: last.order };
+      const records = tx.objectStore("records");
+      const preferences = tx.objectStore("preferences");
+      // Requests in one transaction return in queue order, so every record
+      // result is ready when a later preference callback runs.
+      const saved = rows.map(
+        (row): IDBRequest<Row | undefined> => records.get(key(row.id)),
+      );
+      const values = new Map<string, JsonValue>();
+      const finish = () => {
+        const shown = new Set<string>();
+        done({
+          entries: rows.map((row, at) => {
+            const entry = saved[at]?.result;
+            if (!entry) throw new Error("Artifact index has no record");
+            if (!values.has(row.id)) return { record: entry.record };
+            const value = values.get(row.id) as JsonValue;
+            // An entry listed twice still gets its own copy, as from a get.
+            const preference = shown.has(row.id)
+              ? structuredClone(value)
+              : value;
+            shown.add(row.id);
+            return { record: entry.record, preference };
+          }),
+          ...(hasMore ? { next } : {}),
+        });
+      };
+      const ids = [...new Set(rows.map((row) => row.id))].sort((left, right) =>
+        indexedDB.cmp(left, right),
+      );
+      const readEach = (rest: string[]) => {
+        if (!rest.length) {
+          finish();
+          return;
+        }
+        let remaining = rest.length;
+        for (const id of rest)
+          then(
+            preferences.get(key(id)),
+            (pref: StoredPreference | undefined) => {
+              if (pref) values.set(id, pref.value);
+              if (--remaining === 0) finish();
+            },
+          );
+      };
+      if (densePreferences) {
+        readEach(ids);
+        return;
+      }
+      // Most entries have no preference. One bounded read of the preferences
+      // between the page's lowest and highest ID usually finds all of them.
+      const lowest = ids[0] as string;
+      const highest = ids.at(-1) as string;
+      // A full batch includes at least one unselected ID. Bound the values
+      // we decode by the page size even when the selected IDs are far apart.
+      const batch = ids.length + 1;
+      then(
+        preferences.getAll(IDBKeyRange.bound(key(lowest), key(highest)), batch),
+        (found: (StoredPreference & { id: string })[]) => {
+          for (const pref of found) values.set(pref.id, pref.value);
+          const end = found.at(-1)?.id;
+          if (found.length < batch || end === undefined) {
+            finish();
+            return;
+          }
+          // A full batch proves presence only up to its last ID. Decoding
+          // full batches costs more than it saves, so later pages read
+          // each preference.
+          densePreferences = true;
+          readEach(ids.filter((id) => indexedDB.cmp(id, end) > 0));
+        },
+      );
+    }
+    function readPage(
+      query: ArtifactPageQuery,
+      membership?: ArtifactMatchingPageQuery["membership"],
+    ) {
+      const limit = query.limit ?? 100;
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000)
+        return Promise.reject(
+          new Error("Artifact page limit must be 1 to 1000"),
+        );
+      return run<ArtifactPage>("readonly", STORES, (tx, then, done) => {
+        const pagePrefix = [...prefix, query.index, query.value];
+        const pageRange = (after?: PageRow) =>
+          IDBKeyRange.bound(
+            after ? [...pagePrefix, after.order, after.id] : pagePrefix,
+            [...pagePrefix, []],
+            !!after,
+          );
+        const entries = tx.objectStore("entries");
+        const firstRange = pageRange(query.after);
+        const hydrate = (rows: PageRow[]) =>
+          hydratePage(tx, then, rows, limit, done);
+        if (!membership) {
+          then(entries.getAll(firstRange, limit + 1), hydrate);
+          return;
+        }
+        then(
+          entries.getAllKeys(
+            range([...prefix, membership.index, membership.value]),
+          ),
+          (keys) => {
+            if (!keys.length) {
+              hydrate([]);
+              return;
+            }
+            const memberIds = new Set(
+              (keys as IndexKey[]).map((key) => key[5]),
+            );
+            const matches: PageRow[] = [];
+            // Fetch ordered index rows in batches. Stop at the first extra
+            // match so only the requested page needs records and preferences.
+            const scan = (bounds: IDBKeyRange, size: number) => {
+              then(entries.getAll(bounds, size), (rows: PageRow[]) => {
+                for (const row of rows) {
+                  if (!memberIds.has(row.id)) continue;
+                  matches.push(row);
+                  if (matches.length > limit) {
+                    hydrate(matches);
+                    return;
+                  }
+                }
+                if (rows.length < size) hydrate(matches);
+                else scan(pageRange(rows.at(-1)), INDEX_BATCH_SIZE);
+              });
+            };
+            // Leave room for nonmembers in the first batch.
+            scan(firstRange, Math.min((limit + 1) * 2, INDEX_BATCH_SIZE));
+          },
+        );
+      });
+    }
     const handle: HostArtifactCollection = {
       scope: Object.freeze({ viewer, relay, partition: scope }),
       get: (id) =>
@@ -574,38 +737,41 @@ export function createArtifactStore(viewer: string, relay: string) {
           ["metadata", "records", "preferences"],
           (tx, then, done) => readEntry(tx, then, id, done),
         ),
-      page(query: ArtifactPageQuery) {
-        const limit = query.limit ?? 100;
-        if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000)
+      getMany(ids) {
+        if (!Array.isArray(ids) || ids.length > MAX_LOOKUP_IDS)
           return Promise.reject(
-            new Error("Artifact page limit must be 1 to 1000"),
+            new Error(`Artifact lookup takes at most ${MAX_LOOKUP_IDS} IDs`),
           );
-        return run<ArtifactPage>("readonly", STORES, (tx, then, done) => {
-          const pagePrefix = [...prefix, query.index, query.value];
-          const lower = query.after
-            ? [...pagePrefix, query.after.order, query.after.id]
-            : pagePrefix;
-          const request = tx
-            .objectStore("entries")
-            .openCursor(
-              IDBKeyRange.bound(lower, [...pagePrefix, []], !!query.after),
-            );
-          const entries: ArtifactEntry[] = [];
-          let last: { order: string; id: string } | undefined;
-          then(request, function visit(cursor) {
-            if (!cursor || entries.length === limit) {
-              done({ entries, ...(cursor && last ? { next: last } : {}) });
-              return;
-            }
-            const { id, order } = cursor.value;
-            readEntry(tx, then, id, (entry) => {
-              if (!entry) throw new Error("Artifact index has no record");
-              entries.push(entry);
-              last = { id, order };
-              cursor.continue();
-            });
-          });
-        });
+        // The read starts after the collection is ready; keep the caller's IDs.
+        const lookup = [...ids];
+        return run<(ArtifactEntry | undefined)[]>(
+          "readonly",
+          ["metadata", "records", "preferences"],
+          (tx, then, done) => {
+            const entries: (ArtifactEntry | undefined)[] = [];
+            let remaining = lookup.length;
+            if (!remaining) done(entries);
+            for (const [index, id] of lookup.entries())
+              readEntry(tx, then, id, (entry) => {
+                entries[index] = entry;
+                if (--remaining === 0) done(entries);
+              });
+          },
+        );
+      },
+      page(query: ArtifactPageQuery) {
+        return readPage(query);
+      },
+      pageMatching(query) {
+        const membership = query.membership;
+        if (
+          typeof membership?.index !== "string" ||
+          typeof membership.value !== "string"
+        )
+          return Promise.reject(
+            new Error("Artifact membership index and value are required"),
+          );
+        return readPage(query, membership);
       },
       subscribe(listener) {
         if (disposed) throw new Error("Artifact collection closed");

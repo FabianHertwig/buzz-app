@@ -25,6 +25,18 @@ pub(crate) enum Provider {
     Builderlab,
 }
 
+/// How long the model may wait for more speech before it writes a word,
+/// shortest first; longer is more accurate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Delay {
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+}
+
 /// Why a hosted call did not connect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,6 +87,10 @@ pub(crate) struct ConnectRequest {
     /// provider uses its default, as voice commands do.
     #[serde(default)]
     max_seconds: Option<u32>,
+    /// The delay the caller asks for. Without one the provider uses its
+    /// default.
+    #[serde(default)]
+    delay: Option<Delay>,
 }
 
 /// The development broker's public session, as decisions take it.
@@ -106,11 +122,13 @@ fn federated_sign_in(
 
 /// The sign-in server of the community (its relay URL) a call bills: a
 /// Builderlab customer's community has its own, and any other the build's.
+/// A community the build's relay policy blocks has none.
 pub(crate) fn community_server(
     fi: &FederatedIdentity,
     community: &str,
 ) -> Option<FederatedIdentity> {
     let relay = crate::federated_identity::config::canonical_relay(community).ok()?;
+    crate::relay_policy::allowed(&relay).ok()?;
     fi.server_for(&relay).ok()
 }
 
@@ -152,6 +170,9 @@ pub(crate) async fn speech_connect(
                 reason: Failure::InvalidRequest,
             });
         };
+        if server.device_bound(&revision) {
+            return Err("Voice is not available with device-bound sign-in".into());
+        }
         let Some((cancel, endpoint, sign_in)) = federated_sign_in(&server, &revision) else {
             return Ok(missing);
         };
@@ -161,7 +182,7 @@ pub(crate) async fn speech_connect(
         let connected = tokio::select! {
             biased;
             () = cancel.cancelled() => return Ok(missing),
-            connected = builderlab::connect(&endpoint, &sign_in, &request.offer, Some(community), request.max_seconds, timeout) => connected,
+            connected = builderlab::connect(&endpoint, &sign_in, &request.offer, Some(community), request.max_seconds, request.delay, timeout) => connected,
         };
         if cancel.is_cancelled() {
             return Ok(missing);
@@ -195,6 +216,7 @@ pub(crate) async fn speech_connect(
                 &request.offer,
                 request.community.as_deref(),
                 request.max_seconds,
+                request.delay,
                 timeout,
             )
             .await;

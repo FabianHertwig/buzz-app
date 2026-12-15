@@ -46,6 +46,7 @@ test("a tab's Close other tabs keeps only that tab", async ({
   // The popup can paint before its animation-frame focus handoff completes.
   await expect(menu).toBeFocused();
   await expect(menu.getByRole("menuitem")).toHaveText([
+    "Move inline",
     "Rename tab",
     "Close other tabs",
     "Close all tabs",

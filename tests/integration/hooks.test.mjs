@@ -70,6 +70,7 @@ function fixture(t, { install = true } = {}) {
     "biome.json",
     "package.json",
     "lefthook.yml",
+    ".lefthook",
     "justfile",
     // rustup selects the pinned toolchain from the working directory.
     "rust-toolchain.toml",

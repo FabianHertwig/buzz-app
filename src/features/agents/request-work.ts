@@ -1,3 +1,4 @@
+import { isStableArray } from "../../shared/freeze-array.ts";
 import type { WorkStep } from "./local-activity";
 import type { LocalWorkState } from "./local-activity";
 import type { RelaySession } from "../relay/session";
@@ -12,9 +13,13 @@ export type RequestWork = {
   agent: string;
   state: LocalWorkState | ReturnType<typeof requestActivityState>;
   reason: string | undefined;
+  /** The whole error behind a cut `reason`, on this device only. */
+  detail?: string;
   /** Latest live local step, such as a tool name. */
   step?: WorkStep;
   lifecycle: boolean;
+  /** Exact session root once a request has been routed inside a thread. */
+  invocationRootId?: string;
   /** A settled error the owner dismissed on this device. */
   dismissed?: boolean;
   /** Its harness can stop the turn this local request is in. */
@@ -32,16 +37,17 @@ export function isSettledWork(entry: Pick<RequestWork, "state">): boolean {
   return ["done", "ended", "superseded", "stopped"].includes(entry.state);
 }
 
-// Snapshot record arrays are frozen and replaced on change, and every mounted
-// row asks about the same channels: index each array's agents once.
+// Snapshot record arrays are published through publishStable (immutable by
+// contract, not engine-frozen in production) and replaced on change, and every
+// mounted row asks about the same channels: index each array's agents once.
 const recordAgents = new WeakMap<object, Map<string, string[]>>();
 function channelAgents(records: Snapshot["records"], channelId: string) {
-  if (!Object.isFrozen(records))
-    return records
-      .filter((record) => record.channelIds.includes(channelId))
-      .map((record) => record.agent);
   let byChannel = recordAgents.get(records);
   if (!byChannel) {
+    if (!isStableArray(records))
+      return records
+        .filter((record) => record.channelIds.includes(channelId))
+        .map((record) => record.agent);
     byChannel = new Map();
     for (const record of records)
       for (const id of record.channelIds) {
@@ -54,6 +60,44 @@ function channelAgents(records: Snapshot["records"], channelId: string) {
   return byChannel.get(channelId) ?? [];
 }
 
+// Local work arrays are published whole and replaced on change, and a busy
+// channel asks about the same array once per activity run and participant:
+// index each array by triggering message once it is asked about again. A
+// single ask is cheaper as a plain filter than as an index build.
+type LocalWorkEntry = NonNullable<Snapshot["local"]>[number];
+type LocalHit = { entry: LocalWorkEntry; index: number };
+const localByMessage = new WeakMap<object, Map<string, LocalHit[]> | null>();
+function localRequests(
+  local: NonNullable<Snapshot["local"]>,
+  channelId: string,
+  ids: ReadonlySet<string>,
+) {
+  let byMessage = localByMessage.get(local);
+  if (byMessage === undefined) {
+    if (isStableArray(local)) localByMessage.set(local, null);
+    return local.filter(
+      (request) =>
+        request.channelId === channelId && ids.has(request.messageId),
+    );
+  }
+  if (byMessage === null) {
+    byMessage = new Map();
+    for (const [index, entry] of local.entries()) {
+      const hits = byMessage.get(entry.messageId);
+      if (hits) hits.push({ entry, index });
+      else byMessage.set(entry.messageId, [{ entry, index }]);
+    }
+    localByMessage.set(local, byMessage);
+  }
+  const hits: LocalHit[] = [];
+  for (const id of ids)
+    for (const hit of byMessage.get(id) ?? [])
+      if (hit.entry.channelId === channelId) hits.push(hit);
+  // Several IDs can match: keep the snapshot's own order.
+  if (ids.size > 1) hits.sort((a, b) => a.index - b.index);
+  return hits.map((hit) => hit.entry);
+}
+
 /** Only explicit triggering IDs associate work with a message. Typing is not
  * message evidence, and a sibling request must never inherit the same bubble. */
 export function requestWork(
@@ -63,9 +107,7 @@ export function requestWork(
 ) {
   const { records } = snapshot;
   const ids = new Set(typeof messageId === "string" ? [messageId] : messageId);
-  const requests = (snapshot.local ?? []).filter(
-    (request) => request.channelId === channelId && ids.has(request.messageId),
-  );
+  const requests = localRequests(snapshot.local ?? [], channelId, ids);
   const agents = new Set([
     ...channelAgents(records, channelId),
     ...requests.map((request) => request.agent),
@@ -87,6 +129,7 @@ export function requestWork(
           agent,
           state: chosen.state,
           reason: chosen.error,
+          ...(chosen.detail ? { detail: chosen.detail } : {}),
           ...(chosen.step ? { step: chosen.step } : {}),
           turns: [],
           selected: {
@@ -97,6 +140,9 @@ export function requestWork(
           },
           working: chosen.state === "working",
           lifecycle: true,
+          ...(chosen.physicalThreadRootId
+            ? { invocationRootId: chosen.threadRootId }
+            : {}),
           ...(chosen.dismissed ? { dismissed: true } : {}),
           ...(chosen.stoppable ? { stoppable: true } : {}),
           ...(chosen.retryable ? { retryable: true } : {}),

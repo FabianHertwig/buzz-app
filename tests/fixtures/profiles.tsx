@@ -37,6 +37,7 @@ import {
   roster,
   signed,
   summary,
+  threadWindowQuery,
 } from "../../src/features/relay/testing";
 import {
   profileTarget,
@@ -67,6 +68,9 @@ const memberMessageProbe = new URLSearchParams(location.search).has(
 // With existing-dm, the viewer already has the DM with Mic, so Message opens
 // it; without, Message drafts one and the DM appears only once opened.
 const existingDmProbe = new URLSearchParams(location.search).has("existing-dm");
+// With archived, the relay's archive snapshot lists Mic; archived=replaced
+// also names Pinky as Mic's replacement.
+const archiveProbe = new URLSearchParams(location.search).get("archived");
 let dmOpened = existingDmProbe;
 const dmOpens: string[][] = [];
 const dmEvents = () => [
@@ -147,7 +151,7 @@ function session() {
   return createRelaySession(
     {
       viewer: viewer.pubkey,
-      ...(localAgentProbe ? { scope: fixtureOrigin } : {}),
+      scope: fixtureOrigin,
       ...(memberMessageProbe
         ? {
             openDirectMessage: async (keys: readonly string[]) => {
@@ -175,6 +179,7 @@ function session() {
           }
         : {}),
       relayAuthor: authority.pubkey,
+      ...(archiveProbe === null ? {} : { archiveAuthority: authority.pubkey }),
       subscribe(callbacks) {
         callbacks.state({ status: "connected", routes: [] });
         return {
@@ -223,6 +228,12 @@ function session() {
           replyPending = true;
           await replyGate;
         }
+        const window = threadWindowQuery(
+          { relay: authority, scope: fixtureOrigin, viewer: viewer.pubkey },
+          filters,
+          [root, unknown, reply],
+        );
+        if (window) return window;
         return filters.flatMap((filter) => {
           // Only a lookup of the DM alone; a batched one also names channels.
           if (
@@ -305,6 +316,21 @@ function session() {
                   }),
                 ]
               : [];
+          if (filter.kinds?.includes(13535))
+            return archiveProbe === null
+              ? []
+              : [
+                  signed(authority, {
+                    kind: 13535,
+                    content: "",
+                    tags: [
+                      ["-"],
+                      archiveProbe === "replaced"
+                        ? ["p", mic.pubkey, pinky.pubkey]
+                        : ["p", mic.pubkey],
+                    ],
+                  }),
+                ];
           if (filter.kinds?.includes(0)) {
             report.profileReads.push([...(filter.authors ?? [])]);
             if (
@@ -321,7 +347,6 @@ function session() {
             return [root, unknown, reply].filter((event) =>
               filter.ids?.includes(event.id),
             );
-          if (filter.depth_limit) return [reply];
           if (filter.kinds?.includes(9))
             return filter["#h"]?.includes("two")
               ? [

@@ -8,8 +8,8 @@ import {
   TrashIcon,
   DotsThreeIcon,
   GearIcon,
-  NotificationIcon,
-  NotificationFilledIcon,
+  PinIcon,
+  PinFilledIcon,
 } from "../../../../src/shared/design-system/icons";
 import { Avatar } from "../../../../src/shared/design-system/ui/Avatar";
 import {
@@ -424,7 +424,7 @@ export function ButtonSpecimen() {
 }
 
 export function IconButtonSpecimen() {
-  const [unread, setUnread] = useState(false);
+  const [pinned, setPinned] = useState(false);
   return (
     <div className="component-specimen-stack">
       <p className="text-body-sm text-subtle">
@@ -459,21 +459,21 @@ export function IconButtonSpecimen() {
       <ExamplePreview
         label="Glyph-state toggle"
         code={
-          '<IconButton variant="bare" size="sm" aria-pressed={unread} aria-label="Unread only" icon={unread ? <NotificationFilledIcon size="1.25rem" /> : <NotificationIcon size="1.25rem" />} />'
+          '<IconButton variant="bare" size="sm" aria-pressed={pinned} aria-label="Pin item" icon={pinned ? <PinFilledIcon size="1.25rem" /> : <PinIcon size="1.25rem" />} />'
         }
       >
         <IconButton
           variant="bare"
           size="sm"
-          aria-label="Unread only"
-          aria-pressed={unread}
-          title="Show unread only"
-          onClick={() => setUnread(!unread)}
+          aria-label="Pin item"
+          aria-pressed={pinned}
+          title="Pin item"
+          onClick={() => setPinned(!pinned)}
           icon={
-            unread ? (
-              <NotificationFilledIcon size="1.25rem" />
+            pinned ? (
+              <PinFilledIcon size="1.25rem" />
             ) : (
-              <NotificationIcon size="1.25rem" />
+              <PinIcon size="1.25rem" />
             )
           }
         />

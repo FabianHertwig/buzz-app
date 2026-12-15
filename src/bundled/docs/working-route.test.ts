@@ -10,7 +10,7 @@ const channel = "22222222-2222-4222-8222-222222222222";
 const target = {
   version: 1,
   kind: "page",
-  pluginId: "com.squareup.docs",
+  pluginId: "buzz.docs",
   pageId: "docs",
 } as const;
 it("round-trips browser, editor, dialog, revision and new-draft addresses without content", () => {

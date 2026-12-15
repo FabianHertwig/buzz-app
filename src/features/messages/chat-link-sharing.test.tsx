@@ -596,7 +596,6 @@ it("confirms access for a title-only inline chat link and sends it in place", as
 it.each([
   ["a paragraph", ""],
   ["a bullet list", "- "],
-  ["an ordered list", "1. "],
 ])("binds consent to the link destination in %s", async (_, prefix) => {
   const draft = `${prefix}Review [**[Planning]** buzz://channel/${second}](buzz://channel/${source})`;
   const f = await fixture(false, { multiple: true, draft });

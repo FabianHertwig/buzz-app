@@ -10,6 +10,43 @@
   scrollbar-color: var(--scrollbar-thumb-quiet) transparent;
 }
 
+/* ScrollRow: one row of items that scrolls sideways and stops on an item's
+   start. The next item peeks past the edge to show there is more, so the row
+   draws no scrollbar. Lives here so it beats the global thumb above. */
+.buzz-scroll-row {
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x mandatory;
+  scrollbar-width: none;
+}
+.buzz-scroll-row::-webkit-scrollbar {
+  display: none;
+}
+.buzz-scroll-row > * {
+  flex: 0 0 auto;
+  max-width: 100%;
+  scroll-snap-align: start;
+}
+/* Beside another shown item, each stops short so the next one peeks in. */
+.buzz-scroll-row:has(> :not([hidden]) ~ :not([hidden])) > * {
+  max-width: calc(100% - var(--space-8));
+}
+/* Until someone moves the row it rests at its start: snapping would carry it
+   off to keep its item in place when items draw in ahead of that one. */
+.buzz-scroll-row:not([data-moved]) {
+  scroll-snap-type: none;
+}
+/* A drag, and the glide after it, place the row themselves. */
+.buzz-scroll-row:is([data-dragging], [data-settling]) {
+  scroll-snap-type: none;
+}
+.buzz-scroll-row[data-dragging] {
+  cursor: grabbing;
+  user-select: none;
+}
+
 /* Match the sidebar's quiet thumb without changing geometry on hover.
    Keep this with the defaults: picker imports also load outside the base layer. */
 .buzz-tabs[data-variant="navigation"] .buzz-tabs-list {

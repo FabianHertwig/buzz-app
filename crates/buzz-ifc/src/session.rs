@@ -112,8 +112,7 @@ impl AuthorizedPublication {
 /// The broker calls [`read`](Self::read) before delivering data to the agent,
 /// [`call`](Self::call) before executing operations that cannot publish, and
 /// [`publish`](Self::publish) before handing an exact outbound payload to a
-/// sink. The audience checks follow the flow ordering in
-/// [Appendix G of the design paper](../../../docs/practical-information-flow-for-buzz-agents.md#appendix-g-security-labels-as-a-lattice).
+/// sink. The audience checks order security labels as a lattice.
 ///
 /// The broker keeps this value for as long as it keeps the agent's history,
 /// files, or other state. Domain equality permits reuse under the same policy;

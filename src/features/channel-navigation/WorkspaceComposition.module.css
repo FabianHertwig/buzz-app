@@ -30,8 +30,10 @@
     padding-inline-start: 0;
   }
 
-  [class~="navigation-section-heading"]:has(
-      > [class~="navigation-section-heading-trailing"][data-has-metadata]
+  /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoid [class~=] with :has() in Chromium. */
+  :global(.navigation-section-heading):has(
+      /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoid [class~=] with :has() in Chromium. */
+        > :global(.navigation-section-heading-trailing)[data-has-metadata]
     )
     .heading
     > [data-solo-workspace-id] {

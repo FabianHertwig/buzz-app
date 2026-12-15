@@ -1008,7 +1008,13 @@ fn reload_from_exact_folder(name: &str, with_trimmed_sibling: bool) {
 }
 #[test]
 fn reload_reads_the_exact_recorded_folder_name() {
-    for name in [" plugin", "plugin ", " plugin "] {
+    // Windows strips trailing spaces from folder names.
+    let names: &[&str] = if cfg!(windows) {
+        &[" plugin"]
+    } else {
+        &[" plugin", "plugin ", " plugin "]
+    };
+    for &name in names {
         reload_from_exact_folder(name, true);
         reload_from_exact_folder(name, false);
     }
@@ -1422,18 +1428,22 @@ fn bundled_defaults_preserve_saved_choices_and_only_channels_is_required() {
         let id = plugin.manifest.id.as_str();
         let default = !matches!(
             id,
-            "com.squareup.docs"
+            "buzz.acp"
+                | "buzz.docs"
                 | "buzz.pi"
                 | "buzz.usage"
                 | "buzz.reminders"
                 | "buzz.workflows"
                 | "buzz.mesh-compute"
                 | "buzz.focus"
-                | "buzz.finder"
+                | "buzz.community-marketplace"
+                | "buzz.voice-jump"
                 | "buzz.drafts-and-sent"
                 | "buzz.changesets"
                 | "buzz.charts"
                 | "buzz.performance-diagnostics"
+                | "buzz.smart-routing"
+                | "buzz.bitties"
         );
         assert_eq!(plugin.enabled, default, "{id}");
         if id == "buzz.channels" {
@@ -1460,10 +1470,11 @@ fn bundled_defaults_preserve_saved_choices_and_only_channels_is_required() {
     }
     // Saved choices override current defaults even across process restarts.
     for id in [
-        "com.squareup.docs",
+        "buzz.docs",
         "buzz.bestie",
         "buzz.reminders",
         "buzz.workflows",
+        "buzz.bitties",
     ] {
         for enabled in [true, false] {
             manager
@@ -1486,8 +1497,14 @@ fn bundled_defaults_preserve_saved_choices_and_only_channels_is_required() {
     }
 }
 
+fn saved_overrides(root: &std::path::Path) -> serde_json::Value {
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("registry.json")).unwrap()).unwrap();
+    saved["bundledOverrides"].clone()
+}
+
 #[test]
-fn bundled_defaults_are_pinned_for_fresh_and_untouched_existing_profiles() {
+fn bundled_plugins_without_a_choice_follow_current_defaults() {
     for existing in [false, true] {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("profiles/test");
@@ -1496,70 +1513,92 @@ fn bundled_defaults_are_pinned_for_fresh_and_untouched_existing_profiles() {
             fs::create_dir_all(&root).unwrap();
             fs::write(root.join("registry.lock"), "").unwrap();
         }
-        for _launch in 0..2 {
-            let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
-            let catalog = manager.catalog().unwrap();
-            for (id, expected) in [
-                ("buzz.reminders", existing),
-                ("buzz.workflows", existing),
-                ("buzz.bestie", !existing),
-                ("com.squareup.docs", false),
-            ] {
-                assert_eq!(
-                    catalog
-                        .plugins
-                        .iter()
-                        .find(|p| p.manifest.id == id)
-                        .unwrap()
-                        .enabled,
-                    expected,
-                    "{id}, existing={existing}"
-                );
-            }
-            let saved: serde_json::Value =
-                serde_json::from_slice(&fs::read(root.join("registry.json")).unwrap()).unwrap();
-            for plugin in &catalog.plugins {
-                assert_eq!(
-                    saved["bundledOverrides"][&plugin.manifest.id],
-                    plugin.enabled
-                );
-            }
-        }
-        let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
-        manager.change("disable", "buzz.workflows").unwrap();
-        assert!(
-            !manager
+        let enabled = |manager: &Manager, id: &str| {
+            manager
                 .catalog()
                 .unwrap()
                 .plugins
                 .iter()
-                .find(|p| p.manifest.id == "buzz.workflows")
+                .find(|p| p.manifest.id == id)
                 .unwrap()
                 .enabled
-        );
-        manager.change("enable", "com.squareup.docs").unwrap();
+        };
+        for _launch in 0..2 {
+            let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
+            for (id, expected) in [
+                ("buzz.reminders", existing),
+                ("buzz.workflows", existing),
+                ("buzz.bestie", !existing),
+                ("buzz.docs", false),
+            ] {
+                assert_eq!(enabled(&manager, id), expected, "{id}, existing={existing}");
+            }
+            // Only the defaults older profiles already had are saved.
+            let expected = if existing {
+                serde_json::json!({
+                    "buzz.bestie": false, "buzz.reminders": true, "buzz.workflows": true
+                })
+            } else {
+                serde_json::json!({})
+            };
+            assert_eq!(saved_overrides(&root), expected);
+        }
+        let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
+        // A choice that matches the default is still a choice.
+        manager.change("disable", "buzz.docs").unwrap();
+        manager.change("enable", "buzz.bestie").unwrap();
+        let reopened = Manager::open(Some(home.path().into()), "test", false).unwrap();
+        assert!(!enabled(&reopened, "buzz.docs"));
+        assert_eq!(saved_overrides(&root)["buzz.docs"], false);
+        assert_eq!(saved_overrides(&root)["buzz.bestie"], true);
         manager.recover().unwrap();
         let reopened = Manager::open(Some(home.path().into()), "test", false).unwrap();
         for (id, expected) in [
             ("buzz.reminders", false),
             ("buzz.workflows", false),
             ("buzz.bestie", true),
-            ("com.squareup.docs", false),
+            ("buzz.docs", false),
         ] {
-            assert_eq!(
-                reopened
-                    .catalog()
-                    .unwrap()
-                    .plugins
-                    .iter()
-                    .find(|p| p.manifest.id == id)
-                    .unwrap()
-                    .enabled,
-                expected,
-                "reset {id}"
-            );
+            assert_eq!(enabled(&reopened, id), expected, "reset {id}");
         }
+        assert_eq!(saved_overrides(&root), serde_json::json!({}));
     }
+}
+
+#[test]
+fn saved_states_matching_the_current_default_become_unset_once() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("profiles/test");
+    fs::create_dir_all(&root).unwrap();
+    // Releases before choices-only settings saved every plugin's state.
+    fs::write(
+        root.join("registry.json"),
+        serde_json::json!({
+            "version": 2, "bundledEnabled": true, "installed": {},
+            "bundledOverrides": {
+                "buzz.channels": true, "buzz.github": false, "buzz.docs": false,
+                "buzz.usage": true, "buzz.bestie": false, "example.unknown": true
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
+    manager.catalog().unwrap();
+    assert_eq!(
+        saved_overrides(&root),
+        serde_json::json!({
+            "buzz.github": false, "buzz.usage": true, "buzz.bestie": false,
+            "buzz.reminders": true, "buzz.workflows": true, "example.unknown": true
+        })
+    );
+    // Later choices that match a default are kept rather than cleared again.
+    manager.change("disable", "buzz.usage").unwrap();
+    Manager::open(Some(home.path().into()), "test", false)
+        .unwrap()
+        .catalog()
+        .unwrap();
+    assert_eq!(saved_overrides(&root)["buzz.usage"], false);
 }
 
 #[test]
@@ -1612,15 +1651,13 @@ fn failed_default_snapshot_does_not_block_untouched_upgrades() {
             }
         }
         // Once storage is writable, a later read must save the same decisions.
+        // A saved Off for Workflows matches its default, so it is left unset.
         manager.catalog().unwrap();
-        let saved: serde_json::Value =
-            serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
-        assert_eq!(saved["bundledOverrides"]["buzz.reminders"], true);
-        assert_eq!(saved["bundledOverrides"]["buzz.bestie"], false);
-        assert_eq!(
-            saved["bundledOverrides"]["buzz.workflows"],
-            saved_workflows.unwrap_or(true)
-        );
+        let mut expected = serde_json::json!({ "buzz.reminders": true, "buzz.bestie": false });
+        if saved_workflows.is_none() {
+            expected["buzz.workflows"] = true.into();
+        }
+        assert_eq!(saved_overrides(&root), expected);
     }
 }
 
@@ -1975,4 +2012,80 @@ fn explicit_trust_path_fails_closed_when_its_file_is_missing() {
     assert!(!ok && output.contains("does not exist"), "{output}");
     let (_, output) = cli(&["list"], false);
     assert!(output.contains("does not exist"), "{output}");
+}
+
+#[test]
+fn bundled_docs_upgrade_preserves_the_signed_external_install_and_bundled_choice() {
+    for (external_enabled, bundled_enabled, new_override) in [
+        (true, false, None),
+        (false, true, None),
+        (true, true, Some(false)),
+    ] {
+        let (home, manager, source) = fixture();
+        fs::write(
+            source.join("manifest.json"),
+            r#"{"id":"com.squareup.docs","name":"External Docs","apiVersion":1}"#,
+        )
+        .unwrap();
+        sign(&source);
+        let external = manager
+            .install(&source)
+            .unwrap()
+            .plugins
+            .into_iter()
+            .find(|p| p.manifest.id == "com.squareup.docs")
+            .unwrap();
+        if external.enabled != external_enabled {
+            manager
+                .change(
+                    if external_enabled {
+                        "enable"
+                    } else {
+                        "disable"
+                    },
+                    "com.squareup.docs",
+                )
+                .unwrap();
+        }
+
+        let path = home.path().join("profiles/test/registry.json");
+        let mut registry: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let overrides = registry["bundledOverrides"].as_object_mut().unwrap();
+        overrides.remove("buzz.docs");
+        if let Some(enabled) = new_override {
+            overrides.insert("buzz.docs".into(), enabled.into());
+        }
+        overrides.insert("com.squareup.docs".into(), bundled_enabled.into());
+        let installed = registry["installed"].clone();
+        fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
+
+        for _ in 0..2 {
+            let reopened = Manager::open(Some(home.path().into()), "test", false).unwrap();
+            let catalog = reopened.catalog().unwrap();
+            let bundled = catalog
+                .plugins
+                .iter()
+                .find(|p| p.manifest.id == "buzz.docs")
+                .unwrap();
+            assert_eq!(bundled.source, "bundled");
+            assert_eq!(bundled.enabled, new_override.unwrap_or(bundled_enabled));
+            let current = catalog
+                .plugins
+                .iter()
+                .find(|p| p.manifest.id == "com.squareup.docs")
+                .unwrap();
+            assert_eq!(current.source, "external");
+            assert_eq!(current.enabled, external_enabled);
+            assert_eq!(current.revision, external.revision);
+            assert_eq!(current.publisher, external.publisher);
+            assert!(current.has_signature);
+
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["installed"], installed);
+            assert_eq!(saved["bundledOverrides"]["buzz.docs"], bundled.enabled);
+            assert!(saved["bundledOverrides"].get("com.squareup.docs").is_none());
+        }
+    }
 }

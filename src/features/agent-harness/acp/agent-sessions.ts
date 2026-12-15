@@ -9,17 +9,35 @@
 // one is saved, so its sessions stay listed after they close.
 import { absoluteWorkspace } from "../../../bundled/codex/config";
 import type { SessionAction } from "../../agents/service";
+import { offers } from "./options";
 import type { AcpProcess } from "./process";
-import type { AcpSession, TurnRoute } from "./session";
-import { codeOf, errorMessage } from "./steps";
-import type {
-  ActivityReceipt,
-  Choice,
-  ResolveDirectory,
-  ServeMcp,
-  Settled,
-  ToolServer,
+import type { AcpSession, Parity, Turn, TurnRoute } from "./session";
+import { AUTH_REQUIRED, codeOf, errorMessage, HintedError } from "./steps";
+import {
+  type AcpMcp,
+  type ActivityReceipt,
+  type BuildPrompt,
+  type Choice,
+  FRESH,
+  type Generation,
+  type Mark,
+  type OptionState,
+  type Overridden,
+  type Pick,
+  type Pinned,
+  type ResolveDirectory,
+  type RouteMatch,
+  type ServeMcp,
+  type Settled,
+  type Source,
+  type ToolServer,
 } from "./types";
+
+/** `result`, naming `generation` when its process needs signing in again. */
+const signedOut = (result: Settled, generation?: Generation): Settled =>
+  generation && result.code === AUTH_REQUIRED
+    ? { ...result, generation }
+    : result;
 
 /** A conversation's session closes after this long without a message. */
 export const IDLE_MS = 15 * 60_000;
@@ -31,10 +49,18 @@ export const POOL_LIMIT = 48;
 export const SAVED_SESSIONS = 10;
 
 /** What is saved for one conversation: when its session last took in a
- * message or ended a turn, and the ids of its sessions, newest first. */
+ * message or ended a turn, the ids of its sessions, newest first, and, once a
+ * prompt in it succeeded, how to resume it. */
 export type SavedConversation = Readonly<{
   at: number;
   sessions?: readonly string[];
+  /** The harness's session id. */
+  id?: string;
+  /** What the harness definitely received; a number from older records. */
+  covered?: Mark | number;
+  /** The pinned `context` it was opened with. */
+  context?: string;
+  overridden?: Overridden;
   /** What held work saved with its session (`keep`), as stored: read only
    * through `association`, so damage is never taken for none. */
   binding?: unknown;
@@ -78,12 +104,11 @@ export function savedConversation(
   return { ...kept, sessions: [...new Set(ids)].slice(0, SAVED_SESSIONS) };
 }
 
-/** The value held work saved with the conversation's newest session:
- * none when nothing was saved or what was is another session's, and
- * "malformed" when what is stored can't be read. */
-export function association(
+/** The session id and value held work saved on `saved`, or `"malformed"`
+ * when what is stored can't be read. */
+export function boundSession(
   saved: SavedConversation | undefined,
-): Readonly<{ value: unknown }> | "malformed" | undefined {
+): Readonly<{ session: string; value: unknown }> | "malformed" | undefined {
   if (!saved || !("binding" in saved)) return undefined;
   const { binding } = saved;
   if (!binding || typeof binding !== "object" || Array.isArray(binding))
@@ -91,19 +116,67 @@ export function association(
   const keys = Object.keys(binding);
   if (keys.length !== 2 || !("session" in binding) || !("value" in binding))
     return "malformed";
-  const { session, value } = binding;
+  const { session, value } = binding as {
+    session: unknown;
+    value: unknown;
+  };
   if (
     typeof session !== "string" ||
     !session ||
     session.length > SESSION_ID_LIMIT
   )
     return "malformed";
-  return session === saved.sessions?.[0] ? { value } : undefined;
+  return { session, value };
 }
+
+/** The value held work saved with the conversation's newest session:
+ * none when nothing was saved or what was is another session's, and
+ * "malformed" when what is stored can't be read. */
+export function association(
+  saved: SavedConversation | undefined,
+): Readonly<{ value: unknown }> | "malformed" | undefined {
+  const bound = boundSession(saved);
+  if (!bound || bound === "malformed") return bound;
+  return bound.session === saved?.sessions?.[0]
+    ? { value: bound.value }
+    : undefined;
+}
+/** A saved `covered`; an older record's bare second covers no ids. */
+function markOf(covered: Mark | number | undefined): Mark {
+  if (typeof covered === "number") return { at: covered, ids: [] };
+  return covered ?? FRESH;
+}
+
 export type SessionStore = {
   get(key: string): SavedConversation | undefined;
   set(key: string, saved: SavedConversation): void;
+  load?(key: string): SavedConversation | undefined;
+  /** Updates `at` only, keeping the rest. Used instead of `set` when given. */
+  touch?(key: string, at: number): void;
+  /** A prompt succeeded: the first writes every field, later ones `covered`. */
+  advance?(
+    key: string,
+    commit: Readonly<{
+      id: string;
+      covered: Mark;
+      context: string;
+      overridden: Overridden;
+    }>,
+  ): void;
+  drop?(key: string): void;
 };
+
+/** Where a session's process comes from. */
+export type ProcessSource = Readonly<{
+  /** The process sessions open in now. One that would replace a process
+   * `drained` says no session needs stops it first. */
+  get(drained?: (process: AcpProcess) => boolean): Promise<AcpProcess>;
+  /** A process started from exactly that generation's launch. */
+  at?(generation: Generation): Promise<AcpProcess>;
+  /** Keeps a generation's process alive until released; release is
+   * idempotent. A process stops only once no hold on it remains. */
+  hold?(generation: Generation): Readonly<{ release(): void }>;
+}>;
 
 /** A session's hold on one MCP server in the pool. */
 export type Slot = {
@@ -122,11 +195,12 @@ export class ServerPool {
     return this.slots.size;
   }
   /** Holds a server for `slot`, first closing idle sessions to keep below the
-   * limit. Busy ones are never closed, so it can go over. Resolves once the
-   * closed sessions' servers have stopped: the host counts them until then. */
-  take(slot: Slot) {
+   * limit unless `evict` is false. Busy ones are never closed, so it can go
+   * over. Resolves once the closed sessions' servers have stopped: the host
+   * counts them until then. */
+  take(slot: Slot, evict = true) {
     const evicted: Promise<unknown>[] = [];
-    while (this.slots.size >= this.limit) {
+    while (evict && this.slots.size >= this.limit) {
       const stopped = this.evict();
       if (!stopped) break;
       evicted.push(stopped);
@@ -161,20 +235,23 @@ export type Launch = Readonly<{
   /** The agent's working directory, absolute or `~/…`. */
   workspace: string;
   systemPrompt: string;
+  mcp?: AcpMcp;
+  subagents?: boolean;
+  /** Fingerprint for the settings this launch captured; when set, `start`
+   * reopens if either the pre-launch or captured fingerprint disagrees with
+   * the current one. */
+  fingerprint?: string;
 }>;
 
-export type SessionsOptions = Readonly<{
+export type SessionsOptions<S = unknown> = Readonly<{
   /** Names the harness in errors. */
   label: string;
   /** The host's, for the workspace's absolute path. */
   resolveDirectory: ResolveDirectory;
   /** Answers the agent's Buzz tools. */
   tools: ToolServer;
-  /** The process its sessions open in, started when needed. One that would
-   * replace a process `drained` says no session needs stops it first. */
-  process: Readonly<{
-    get(drained?: (process: AcpProcess) => boolean): Promise<AcpProcess>;
-  }>;
+  /** The process its sessions open in, started when needed. */
+  process: ProcessSource;
   /** The servers its sessions hold: the shared pool unless given. */
   pool?: ServerPool;
   /** The agent's current settings, for a new session or a session's next
@@ -191,13 +268,19 @@ export type SessionsOptions = Readonly<{
   store?: SessionStore;
   /** Told of each session opened, with the prompt and title it was opened
    * with, and the conversation it opened for: none for a one-off turn. A
-   * one-off turn's also gets its label, as `runOnce` was given it. */
+   * one-off turn's also gets its label, as `runOnce` was given it.
+   * `resumed`: a saved session reopened, which today's prompt never started. */
   started?(
     sessionId: string,
     systemPrompt: string,
     title?: string,
     conversation?: string,
     wake?: string,
+    resumed?: boolean,
+    /** The process it opened in. */
+    process?: AcpProcess,
+    /** The launch values the session opened with. */
+    launch?: Launch,
   ): void;
   /** The tags a session opens with, for the conversation it opens for:
    * none for a one-off turn. */
@@ -205,6 +288,26 @@ export type SessionsOptions = Readonly<{
   /** Called when a conversation's session opens, is sent a message, or
    * closes. */
   onChange?(): void;
+  /** Opt-in: an opening conversation resumes its saved record, through
+   * `store.load`, when its `context` matches the pinned one. */
+  resume?: true;
+  /** Opt-in: picks go through ACP `session/set_config_option`, in place of
+   * `hooks.select`, and a field Buzz set reopens fresh for the default. */
+  configOptions?: true;
+  /** Opt-in: each session pins its settings once, which then replace
+   * `fingerprint`, `launch` and `choice` for it. Both are given the
+   * conversation the session is for: none for a one-off turn. */
+  pin?(conversation?: string): Pinned<S>;
+  launchFor?(pinned: S, conversation?: string): Promise<Launch>;
+  /** A turn's pick from the pinned snapshot and the message's own. */
+  pickFor?(
+    pinned: S,
+    override: Pick | undefined,
+  ): Readonly<{ pick: Pick; source: Source }>;
+  /** Why a turn may not run on `pick`, checked before its prompt. */
+  refuse?(state: OptionState, pick: Pick, source: Source): string | undefined;
+  /** Every live option-state replacement for a launch, never during replay. */
+  onState?(state: OptionState, pinned: S): void;
 }>;
 
 /** A conversation `exclusive` holds. */
@@ -242,6 +345,14 @@ type Outliving = {
   failed: boolean;
 };
 
+/** A conversation's current owner, with `pin`: the live or opening session
+ * that alone may write its record. A retired one is no longer in `claims`. */
+type Claim<S> = Readonly<{ epoch: number; pinned: Pinned<S> }> & {
+  /** The digest of the system prompt its session runs on. */
+  prompt?: string;
+};
+type Lease = Readonly<{ release(): void }>;
+
 type Live = {
   session: AcpSession;
   process: AcpProcess;
@@ -249,13 +360,18 @@ type Live = {
   /** The system prompt it runs on. */
   systemPrompt: string;
   slot: Slot;
+  claim?: Claim<unknown>;
+  /** Its hold on its generation's process, released when it closes. */
+  lease?: Lease;
   /** When it last took in a message or ended a turn. */
   at: number;
   timer?: ReturnType<typeof setTimeout>;
+  retained?: boolean;
 };
+type Opened = Promise<{ live: Live; settled?: Promise<Settled> }>;
 
-export class AgentSessions {
-  /** The latest process its sessions opened in, whose exit drops them. */
+export class AgentSessions<S = unknown> {
+  /** The latest process its unpinned sessions opened in. */
   private process: AcpProcess | undefined;
   /** Earlier processes a newer one replaced, each stopped once no session is
    * in it. */
@@ -266,6 +382,9 @@ export class AgentSessions {
    * answered: a start can finish after a later one. */
   private asked = 0;
   private promoted = 0;
+  /** With `pin`: each conversation's current owner. */
+  private readonly claims = new Map<string, Claim<S>>();
+  private epochs = 0;
   private readonly live = new Map<string, Live>();
   /** One-off turns running or starting, by label. */
   private readonly once = new Map<string, Live | undefined>();
@@ -274,18 +393,24 @@ export class AgentSessions {
   private onceCount = 0;
   /** Sessions opening, which `shutdown` waits for. */
   private readonly opens = new Set<Promise<Live>>();
-  /** Sessions closed or closing, until a close of each is acknowledged. */
+  /** Sessions whose close is in flight. */
   private readonly closing = new Set<Live>();
+  /** Each live process a close failed in, with its latest failure; no
+   * session is kept, so a harness that can't close holds none in memory. */
+  private readonly unclosed = new Map<AcpProcess, unknown>();
+  /** Each conversation a close failed in, while its process runs: held
+   * work refuses it. */
+  private readonly unended = new Map<string, Map<AcpProcess, unknown>>();
   /** Conversations whose session is opening, and the turn it opened for. */
-  private readonly opening = new Map<
+  /** Messages waiting, in arrival order, for a turn ahead to free their
+   * conversation's session. Stop clears them. */
+  private readonly lines = new Map<
     string,
-    Promise<{ settled?: Promise<Settled> }>
+    { tail: Promise<void>; stop: AbortController; waiting: number }
   >();
+  private readonly opening = new Map<string, Opened>();
   /** Conversations `exclusive` holds, which messages wait for. */
   private readonly held = new Map<string, Held>();
-  /** Conversations whose idle session a message keeps while its model route
-   * chooses, so one that comes meanwhile does not go first. */
-  private readonly choosing = new Map<string, Promise<void>>();
   /** Conversations whose last held work left a session not yet retired. */
   private readonly outliving = new Map<string, Outliving>();
   /** Holds waiting their turn, by conversation, which `interrupt` ends. */
@@ -295,6 +420,9 @@ export class AgentSessions {
   private stop!: () => void;
   /** created_at of the newest event each conversation's session was shown. */
   private readonly shown = new Map<string, number>();
+  /** With `pin`: retired sessions still opening or mid-turn, by conversation,
+   * which Stop still reaches until they close. */
+  private readonly retired = new Map<string, Set<Opened | Live>>();
   /** Conversations that have had a session, whose next new one may have been
    * prompted for the old one. */
   private readonly had = new Set<string>();
@@ -306,7 +434,7 @@ export class AgentSessions {
     return `${this.options.label} could not confirm this conversation's session ended`;
   }
 
-  constructor(private readonly options: SessionsOptions) {
+  constructor(private readonly options: SessionsOptions<S>) {
     this.stopping = new Promise((resolve) => (this.stop = resolve));
     this.stopped = { ok: false, error: `${options.label} was stopped` };
     this.late = {
@@ -318,6 +446,8 @@ export class AgentSessions {
 
   /** What this conversation's session has been shown. */
   seen(key: string) {
+    const live = this.live.get(key);
+    if (live?.claim) return live.session.covered.at;
     return this.shown.get(key) ?? 0;
   }
   active(key: string) {
@@ -326,6 +456,17 @@ export class AgentSessions {
       this.held.has(key) ||
       this.outliving.has(key) ||
       !!this.live.get(key)?.session.working
+    );
+  }
+  /** Includes admission in progress and retained voice sessions, not only turns. */
+  get quiescent() {
+    return (
+      !this.opens.size &&
+      !this.opening.size &&
+      !this.once.size &&
+      ![...this.live.values()].some(
+        (live) => live.retained || live.session.working,
+      )
     );
   }
   /** Whether the work conversation or one-off turn `key`'s session runs now
@@ -341,6 +482,108 @@ export class AgentSessions {
   serving(key: string) {
     const live = this.live.get(key) ?? this.once.get(key);
     return live && { sessionId: live.session.id, process: live.process };
+  }
+  /** Retains the room's ordinary session while a harness voice interaction owns it. */
+  async retain(key: string, signal: AbortSignal, title?: string) {
+    for (;;) {
+      signal.throwIfAborted();
+      if (this.disposed) throw new Error(`${this.options.label} was stopped`);
+      const pending = this.opening.get(key);
+      if (pending) {
+        await pending;
+        continue;
+      }
+      let live = this.live.get(key);
+      if (
+        live &&
+        (!live.session.open || (!live.session.busy && this.stale(live, key)))
+      ) {
+        this.drop(key, live);
+        live = undefined;
+      }
+      if (!live) {
+        // Untimed, as one that ran late would stop the process and every
+        // conversation in it: `signal` bounds this caller's wait instead.
+        // Once it gives up, messages stop waiting for it and open their own;
+        // one that opens after all is the conversation's only if none has.
+        let reserved!: Opened;
+        const opening = this.open(
+          key,
+          title,
+          (opened) => {
+            if (this.disposed) return;
+            const other = this.opening.get(key);
+            if (this.live.has(key) || (other && other !== reserved))
+              void this.close(opened);
+            else this.adopt(key, opened);
+          },
+          undefined,
+          undefined,
+          true,
+        );
+        reserved = opening.then((live) => ({ live }));
+        // Its failure is this caller's; one waiting behind it only retries.
+        reserved.catch(noop);
+        this.opening.set(key, reserved);
+        try {
+          await abortable(opening, signal);
+        } catch (error) {
+          // Given up on, it is still opening: say so once it is not.
+          const settled = () => this.options.onChange?.();
+          opening.then(settled, settled);
+          throw error;
+        } finally {
+          if (this.opening.get(key) === reserved) {
+            this.opening.delete(key);
+            // A failed opening leaves no session to say it is quiescent.
+            this.options.onChange?.();
+          }
+        }
+        continue;
+      }
+      if (live.retained)
+        throw new Error("This conversation already has a voice seat");
+      live.retained = true;
+      live.session.observeExternalRuns(true);
+      this.touch(key, live);
+      const held = live;
+      let released = false;
+      return {
+        sessionId: live.session.id,
+        process: live.process,
+        idle: () => held.session.idle(),
+        reserve: () => held.session.reserveExternal(),
+        select: () => held.session.select(),
+        /** Puts the session on the agent's current instructions, as a
+         * typed turn does, for the work voice delegates. Untimed: voice
+         * bounds it, and owes the wait if it runs late. */
+        prepare: async () => {
+          await held.session.beforeTurn?.(true);
+        },
+        externalIdle: () => held.session.externalIdle(),
+        interrupt: () => held.session.interruptExternalRun(),
+        /** With `owed`, cleanup voice could not finish: the session's next
+         * turn runs it first, and fails undelivered while it fails. */
+        release: (owed?: () => Promise<void>) => {
+          if (released) return;
+          released = true;
+          held.retained = false;
+          if (owed) {
+            const before = held.session.beforeTurn;
+            held.session.beforeTurn = async (untimed) => {
+              await owed();
+              held.session.beforeTurn = before;
+              await before?.(untimed);
+            };
+          }
+          held.session.observeExternalRuns(false);
+          if (this.live.get(key) === held) {
+            this.touch(key, held);
+            if (this.stale(held, key)) this.dropWhenIdle(key, held);
+          }
+        },
+      };
+    }
   }
   /** Conversations with a session, whether each is working, and when each
    * last took in a message or ended a turn. */
@@ -388,9 +631,13 @@ export class AgentSessions {
       model,
       effort,
       kept,
+      build,
       route,
       ...activity
     }: Readonly<{
+      /** With `pin`: builds the turn's prompt when it is sent, from the
+       * session's boundary, in place of `text`. */
+      build?: BuildPrompt<S>;
       current?: () => boolean;
       fresh?: () => Promise<string>;
       title?: string;
@@ -403,21 +650,29 @@ export class AgentSessions {
     }> &
       ActivityReceipt = {},
   ): Promise<Settled> {
-    // This message's hold on an idle session while its route chooses: kept
-    // until it sends the turn, opens a session or gives up.
-    let release: (() => void) | undefined;
+    // Once taken, this message's place in line, left as it is admitted.
+    let place: ReturnType<typeof this.join> | undefined;
+    // The launch last read for an idle session, while it is still that one.
+    let read: { live: Live; systemPrompt: string } | undefined;
     try {
       for (;;) {
         if (current && !current()) return { ok: true, undelivered: true };
         if (this.disposed) return { ...this.stopped, undelivered: true };
+        // Cancelled during a read, whatever admission does next.
+        if (read && place?.stop.aborted)
+          return { ok: true, stopped: true, undelivered: true };
+        if (read && signal?.aborted) return this.late;
+        if (!place && this.lines.has(key)) {
+          place = this.join(key);
+          const left = await this.wait(place.ahead, place.stop, signal);
+          if (left) return left;
+          continue;
+        }
         // One that arrives while `exclusive` holds the conversation waits.
         const held = this.held.get(key);
         if (held) {
-          try {
-            await abortable(held.done, signal);
-          } catch {
-            return this.late;
-          }
+          const left = await this.wait(held.done, place?.stop, signal);
+          if (left) return left;
           continue;
         }
         // Or while a session held work left running has yet to exit.
@@ -425,75 +680,96 @@ export class AgentSessions {
         if (outliving) {
           if (outliving.failed)
             return { ok: false, error: this.unconfirmed, undelivered: true };
-          try {
-            await abortable(
-              Promise.race([outliving.settled, this.stopping]),
-              signal,
-            );
-          } catch {
-            return this.late;
-          }
+          const left = await this.wait(
+            Promise.race([outliving.settled, this.stopping]),
+            place?.stop,
+            signal,
+          );
+          if (left) return left;
           continue;
         }
         // A message that arrives while its conversation's session opens uses it.
         const opening = this.opening.get(key);
         if (opening) {
-          // The session stays shared; only this message gives up on it.
-          try {
-            await abortable(
-              opening.catch(() => undefined),
-              signal,
-            );
-          } catch {
-            return this.late;
-          }
-          continue;
-        }
-        // Or while another message chooses its model for the idle session.
-        const choosing = this.choosing.get(key);
-        if (choosing && !release) {
-          try {
-            await abortable(choosing, signal);
-          } catch {
-            return this.late;
-          }
+          // The session stays shared; only this message gives up on it. A
+          // pinned session's message takes its place in line, so Stop reaches
+          // it meanwhile. An unpinned (goose) session's waits as on main.
+          if (this.options.pin) place ??= this.join(key);
+          const left = await this.wait(
+            opening.catch(() => undefined),
+            place?.stop,
+            signal,
+          );
+          if (left) return left;
           continue;
         }
         const live = this.live.get(key);
         if (!live) break;
+        // A pinned session opened before a local save takes no new message.
+        if (live.claim && this.stale(live, key)) {
+          this.retire(key);
+          break;
+        }
         // A turn on an idle session is chosen now, so its level is checked as
         // a picked one is; a busy session's queue asks once the turn starts.
+        // Its place in line keeps a message that comes meanwhile behind it.
         if (route && live.session.open && !live.session.busy) {
-          if (!release) {
-            let done!: () => void;
-            const held = new Promise<void>((resolve) => {
-              done = resolve;
-            });
-            this.choosing.set(key, held);
-            release = () => {
-              if (this.choosing.get(key) === held) this.choosing.delete(key);
-              done();
-            };
-          }
+          place ??= this.join(key);
           const chosen = await route();
+          if (place.stop.aborted)
+            return { ok: true, stopped: true, undelivered: true };
           if (!chosen) return { ok: true, undelivered: true };
           ({ model, effort } = chosen);
           route = undefined;
           continue;
         }
+        const turn = this.turn(live.claim, model, effort, build, route);
+        // A turn on a harness default runs only on a session Buzz never moved
+        // off it, which a turn still ahead of it may yet do: decide when it can
+        // run.
+        if (live.session.busy && this.waits(live.session, turn)) {
+          place ??= this.join(key);
+          const left = await this.wait(live.session.idle(), place.stop, signal);
+          if (left) return left;
+          continue;
+        }
         if (
           !live.session.open ||
-          (!live.session.busy &&
-            (this.stale(live) || this.leveled(live, effort)))
+          (!live.retained &&
+            !live.session.busy &&
+            (this.stale(live, key) ||
+              this.leveled(live, effort) ||
+              !this.fits(live.session, turn)))
         ) {
+          if (live.session.open && live.claim) this.forget(key, live.claim);
           this.drop(key, live);
           break;
         }
         // A harness that cannot take a new prompt in place needs a new session.
+        // The read holds this message's place, so Stop reaches it and what
+        // arrives meanwhile waits; admission is then checked again.
         if (!live.session.busy && !live.process.repromptable) {
-          const { systemPrompt } = await this.options.launch(key);
-          if (this.live.get(key) !== live) continue;
-          if (systemPrompt !== live.systemPrompt) {
+          if (read?.live !== live) {
+            place ??= this.join(key);
+            const { stop } = place;
+            try {
+              read = {
+                live,
+                ...(await abortable(
+                  abortable(this.launchOf(live.claim, key), signal),
+                  stop,
+                )),
+              };
+            } catch (error) {
+              if (stop.aborted)
+                return { ok: true, stopped: true, undelivered: true };
+              if (signal?.aborted) return this.late;
+              throw error;
+            }
+            continue;
+          }
+          if (read.systemPrompt !== live.systemPrompt) {
+            if (live.claim) this.forget(key, live.claim);
             this.drop(key, live);
             continue;
           }
@@ -504,18 +780,23 @@ export class AgentSessions {
           seen,
           text,
           { ...activity, ...(current ? { current } : {}) },
-          model,
-          effort,
+          turn.model,
+          turn.effort,
           kept,
-          route,
+          turn,
         );
       }
     } finally {
-      // Sending made the session busy, so a message waiting now queues
-      // behind this one. One that goes on to open a session reserves it
-      // below before a waiting one resumes.
-      release?.();
+      // Admitted, or gone: what arrived behind it may go on. Nothing is
+      // awaited before a session opening for it is reserved.
+      place?.leave();
     }
+    // Pinned, owned and leased before anything is awaited.
+    const pinned = this.options.pin?.(key);
+    const claim = pinned && { epoch: ++this.epochs, pinned };
+    if (claim) this.claims.set(key, claim);
+    const lease = pinned && this.options.process.hold?.(pinned.generation);
+    const turn = this.turn(claim, model, effort, build, route);
     // Reserved before anything is awaited, so a message that comes meanwhile
     // waits for this session instead of opening another.
     const starting = (async () => {
@@ -524,44 +805,76 @@ export class AgentSessions {
       if (!first && fresh) text = await fresh();
       // Naming costs a model call: the harness names only the conversation's start.
       const naming = first ? named : undefined;
-      const live = await this.open(
-        key,
-        title,
-        (live) => this.disposed || this.adopt(key, live),
-        naming,
-      );
-      if (this.disposed) throw new Error(`${this.options.label} was stopped`);
-      if (signal?.aborted) return {};
-      if (current && !current())
+      let live: Live;
+      try {
+        live = await this.open(
+          key,
+          title,
+          (live) => this.disposed || this.adopt(key, live),
+          naming,
+          claim && { claim, fits: (session) => this.fits(session, turn) },
+        );
+      } catch (error) {
+        lease?.release();
+        if (claim && this.claims.get(key) === claim) this.claims.delete(key);
+        throw error;
+      }
+      if (lease) live.lease = lease;
+      // `start` has closed it; its lease was not yet the session's.
+      if (this.disposed) {
+        lease?.release();
+        throw new Error(`${this.options.label} was stopped`);
+      }
+      // Retired while it opened: it serves only its own message, then closes.
+      const orphan = !!claim && this.live.get(key) !== live;
+      const closeOrphan = () => {
+        if (orphan)
+          this.hold(
+            key,
+            live,
+            live.session.idle().then(() => this.close(live)),
+          );
+      };
+      if (signal?.aborted) {
+        closeOrphan();
+        return { live };
+      }
+      if (current && !current()) {
+        closeOrphan();
         return {
           settled: Promise.resolve({ ok: true, undelivered: true } as Settled),
-        };
-      const refresh = activity.refresh;
-      return {
-        settled: this.answer(
-          key,
           live,
-          seen,
-          text,
-          {
-            ...activity,
-            ...(current ? { current } : {}),
-            ...(refresh
-              ? {
-                  refresh: () => refresh(!first),
-                }
-              : {}),
-          },
-          model,
-          effort,
-          kept,
-          route,
-        ),
-      };
+        };
+      }
+      const refresh = activity.refresh;
+      const settled = this.answer(
+        key,
+        live,
+        seen,
+        text,
+        {
+          ...activity,
+          ...(current ? { current } : {}),
+          ...(refresh
+            ? {
+                refresh: () => refresh(!first),
+              }
+            : {}),
+        },
+        turn.model,
+        turn.effort,
+        kept,
+        turn,
+      );
+      closeOrphan();
+      return { settled, live };
     })();
     this.opening.set(key, starting);
     const opened = () => {
-      if (this.opening.get(key) === starting) this.opening.delete(key);
+      if (this.opening.get(key) !== starting) return;
+      this.opening.delete(key);
+      // A failed opening leaves no turn to say it is quiescent.
+      this.options.onChange?.();
     };
     starting.then(opened, opened);
     // Every failure here comes before a turn takes the message in.
@@ -573,12 +886,16 @@ export class AgentSessions {
       if (signal?.aborted) return this.late;
       console.warn(`${this.options.label} could not start`, error);
       const code = codeOf(error);
-      return {
-        ok: false,
-        error: `${this.options.label} could not start: ${message(error)}`,
-        ...(code === undefined ? {} : { code }),
-        undelivered: true,
-      };
+      return signedOut(
+        {
+          ok: false,
+          error: `${this.options.label} could not start: ${message(error)}`,
+          ...(code === undefined ? {} : { code }),
+          undelivered: true,
+          ...(error instanceof HintedError ? { hint: error.hint } : {}),
+        },
+        pinned?.generation,
+      );
     }
     return started.settled ?? this.late;
   }
@@ -591,16 +908,28 @@ export class AgentSessions {
   /** Stops the turn running in conversation `key`, if any, once a session
    * opening for it has taken its message. */
   async interrupt(key: string) {
+    this.lines.get(key)?.stop.abort();
+    this.lines.delete(key);
     // Held work is told at once, never waited for, as is work waiting to be.
     for (const waiting of this.waiting.get(key) ?? []) waiting.abort();
-    const held = this.held.get(key);
-    if (held) {
-      held.controller.abort();
-      this.live.get(key)?.session.interrupt();
-      return;
-    }
-    await this.opening.get(key)?.catch(() => undefined);
-    this.live.get(key)?.session.interrupt();
+    this.held.get(key)?.controller.abort();
+    const stopped = new Set<Live>();
+    const stop = (item?: Promise<unknown> | Live) => {
+      if (item && !(item instanceof Promise) && !stopped.has(item)) {
+        stopped.add(item);
+        item.session.interrupt();
+      }
+    };
+    const retired = [...(this.retired.get(key) ?? [])];
+    for (const item of [this.live.get(key), ...retired]) stop(item);
+    // An opening stops only the session it produced, never a later one.
+    await Promise.all(
+      [this.opening.get(key), ...retired].map((item) =>
+        item instanceof Promise
+          ? item.catch(() => null).then((o) => stop(o?.live))
+          : item,
+      ),
+    );
   }
   /** Includes the model call after a final send has answered the turn. */
   async idle(key: string) {
@@ -719,6 +1048,8 @@ export class AgentSessions {
         .filter((closing) => closing.session.conversation === key)
         .map((closing) => this.strict(closing)),
     );
+    for (const [process, error] of this.unended.get(key) ?? [])
+      if (process.running) throw error;
     if (controller.signal.aborted || this.disposed)
       throw new Error(`${label} was stopped`);
     const saved = savedConversation(store?.get(key));
@@ -843,6 +1174,13 @@ export class AgentSessions {
         if (read?.next !== "new" || read.sessions?.[0] !== saved.sessions[0])
           return { ok: false, error: `${label} could not save New session` };
       }
+      if (!live?.session.open) {
+        // Or the next message would resume the saved session.
+        if (this.options.resume) store?.drop?.(key);
+      } else if (this.live.get(key) === live) {
+        // Or the next message would resume the session the owner just left.
+        if (live.claim && this.options.resume) this.forget(key, live.claim);
+      }
       if (live && this.live.get(key) === live) this.drop(key, live);
       return { ok: true };
     } catch (error) {
@@ -885,7 +1223,8 @@ export class AgentSessions {
    * that should no longer run by then returns undefined and sends nothing. */
   async runOnce(
     label: string,
-    prompt: () => string | undefined | Promise<string | undefined>,
+    /** Given the session's pinned snapshot, when it has one. */
+    prompt: (pinned?: S) => string | undefined | Promise<string | undefined>,
     {
       signal,
       title,
@@ -903,26 +1242,44 @@ export class AgentSessions {
     this.once.set(key, undefined);
     this.onceLabels.set(key, label);
     this.options.onChange?.();
+    // Pinned like a conversation's, but never an owner: it saves nothing.
+    const pinned = this.options.pin?.();
+    const claim = pinned && { epoch: 0, pinned };
+    const turn = this.turn(claim, undefined, undefined, undefined, undefined);
+    const lease = pinned && this.options.process.hold?.(pinned.generation);
     const opening = this.open(
       key,
       title,
-      (live) => this.once.has(key) && this.once.set(key, live),
+      (live) => {
+        if (lease) live.lease = lease;
+        return this.once.has(key) && this.once.set(key, live);
+      },
+      undefined,
+      claim && { claim, fits: () => true },
     );
+    opening.catch(() => lease?.release());
     let live: Live | undefined;
     try {
       live = await abortable(opening, signal);
       if (this.disposed) return this.stopped;
-      const text = await abortable(Promise.resolve(prompt()), signal);
-      if (text === undefined || this.disposed) return { ok: true };
-      return await abortable(
-        live.session.send(
-          text,
-          { ...(current ? { current } : {}) },
-          undefined,
-          undefined,
-          kept,
-        ),
+      const text = await abortable(
+        Promise.resolve(prompt(pinned?.snapshot)),
         signal,
+      );
+      if (text === undefined || this.disposed) return { ok: true };
+      return signedOut(
+        await abortable(
+          live.session.send(
+            text,
+            { ...(current ? { current } : {}) },
+            turn.model,
+            turn.effort,
+            kept,
+            turn,
+          ),
+          signal,
+        ),
+        pinned?.generation,
       );
     } catch (error) {
       if (signal?.aborted) return { ok: false, error: message(signal.reason) };
@@ -930,10 +1287,17 @@ export class AgentSessions {
         `${this.options.label} could not start a one-off session`,
         error,
       );
-      return {
-        ok: false,
-        error: `${this.options.label} could not start: ${message(error)}`,
-      };
+      // A pinned session's caller retires a signed-out process from these;
+      // an unpinned (goose) one's result stays as on main.
+      const code = this.options.pin ? codeOf(error) : undefined;
+      return signedOut(
+        {
+          ok: false,
+          error: `${this.options.label} could not start: ${message(error)}`,
+          ...(code === undefined ? {} : { code }),
+        },
+        pinned?.generation,
+      );
     } finally {
       this.once.delete(key);
       this.onceLabels.delete(key);
@@ -945,10 +1309,39 @@ export class AgentSessions {
   }
 
   /** Closes idle sessions opened with old settings; busy ones close when they
-   * next fall idle. */
-  reconfigure() {
+   * next fall idle. With `pin`, every session pinned before a local save is
+   * retired at once, opening and busy ones included. A process environment
+   * refresh also retires every idle session, even with an unchanged
+   * fingerprint. */
+  reconfigure(all = false) {
+    const { pin } = this.options;
+    if (pin) {
+      for (const [key, claim] of [...this.claims])
+        if (claim.pinned.localKey !== pin(key).localKey) this.retire(key);
+      if (!all) return;
+    }
     for (const [key, live] of this.live)
-      if (!live.session.busy && this.stale(live)) this.drop(key, live);
+      if (!live.retained && (all || this.stale(live, key)))
+        this.dropWhenIdle(key, live, all);
+  }
+
+  /** Drops `live` now if it is quiet, or once its current work finishes
+   * (including any post-final-send tail) if it is still live, unretained, and
+   * stale. */
+  private dropWhenIdle(key: string, live: Live, all = false) {
+    if (!live.session.working) {
+      this.drop(key, live);
+      return;
+    }
+    void live.session.idle().then(() => {
+      if (
+        this.live.get(key) === live &&
+        !live.retained &&
+        !live.session.working &&
+        (all || this.stale(live, key))
+      )
+        this.drop(key, live);
+    });
   }
 
   /** Like `dispose()`, then resolves once every session it opened, or was
@@ -965,15 +1358,48 @@ export class AgentSessions {
     this.options.onChange?.();
     const failed = closed.find((result) => result.status === "rejected");
     if (failed) throw failed.reason;
+    const [unclosed] = this.unclosed.values();
+    if (this.unclosed.size) throw unclosed;
   }
+  /** With `pin`: the live or opening route a message belongs to, under each
+   * route's own pinned scope. Retired routes never match, an exact thread
+   * route beats a channel route, and the newest wins a tie. */
+  route(
+    match: (pinned: S) => RouteMatch | undefined,
+  ): Readonly<{ key: string; pinned: Pinned<S> }> | undefined {
+    let best: { key: string; exact: boolean; claim: Claim<S> } | undefined;
+    for (const [key, claim] of this.claims) {
+      const found = match(claim.pinned.snapshot);
+      // A route answers only for its own conversation.
+      if (found?.key !== key) continue;
+      if (
+        !best ||
+        (found.exact && !best.exact) ||
+        (found.exact === best.exact && claim.epoch > best.claim.epoch)
+      )
+        best = { key, exact: found.exact, claim };
+    }
+    return best && { key: best.key, pinned: best.claim.pinned };
+  }
+  /** With `pin`: retires every session, even when the settings are unchanged;
+   * the next message opens on the plugin's current generation. Busy and
+   * opening ones finish their own turn first. */
+  restart(): void {
+    for (const key of [...this.claims.keys()]) this.retire(key);
+  }
+
   /** Closes its sessions, ending their turns; the process keeps serving other
    * agents. */
   dispose() {
     this.disposed = true;
     this.stop();
     for (const held of this.held.values()) held.controller.abort();
+    this.claims.clear();
     for (const [key, live] of this.live) this.drop(key, live);
     for (const live of this.once.values()) if (live) void this.close(live);
+    // Retired mid-turn: its turn ends now, so `shutdown` waits for its close.
+    for (const held of this.retired.values())
+      for (const item of held) if ("session" in item) void this.close(item);
   }
 
   private get pool() {
@@ -983,13 +1409,15 @@ export class AgentSessions {
    * server it starts holds a busy slot in the pool, taken before it starts,
    * making room as a session's does, until it has closed. */
   pooled(serve: ServeMcp): ServeMcp {
-    return async (handler) => {
+    return async (handler, options) => {
       const { pool } = this;
       const slot: Slot = { idle: () => false, evict: async () => undefined };
       const released = () => pool.release(slot);
       try {
         await pool.take(slot);
-        const server = await serve(handler);
+        const server = options
+          ? await serve(handler, options)
+          : await serve(handler);
         void server.closed.then(released, released);
         return server;
       } catch (error) {
@@ -1000,14 +1428,150 @@ export class AgentSessions {
   }
 
   /** Opened with old settings, which only a new session runs on. */
-  private stale(live: Live) {
+  /** The launch a session runs on now: its claim's snapshot, read afresh. */
+  private launchOf(claim: Claim<unknown> | undefined, conversation?: string) {
+    const { launchFor } = this.options;
+    return claim && launchFor
+      ? launchFor(claim.pinned.snapshot as S, conversation)
+      : this.options.launch(conversation);
+  }
+  private stale(live: Live, key: string) {
+    const { pin } = this.options;
+    if (live.claim && pin)
+      return live.claim.pinned.localKey !== pin(key).localKey;
     return live.fingerprint !== this.options.fingerprint();
+  }
+  /** A turn's model, effort and their sources: from its session's pinned
+   * snapshot and the message's own pick when it pins. */
+  private turn(
+    claim: Claim<unknown> | undefined,
+    model: string | undefined,
+    effort: string | undefined,
+    build: BuildPrompt<S> | undefined,
+    route: TurnRoute | undefined,
+  ): Turn & Pick {
+    const own = { ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+    const { pickFor } = this.options;
+    const picked =
+      claim && pickFor
+        ? pickFor(claim.pinned.snapshot as S, model || effort ? own : undefined)
+        : { pick: own, source: {} };
+    return {
+      ...picked.pick,
+      source: picked.source,
+      ...(build ? { build: build as BuildPrompt<never> } : {}),
+      ...(route ? { route } : {}),
+    };
+  }
+  /** Whether a session can take a turn on `pick`, with `configOptions`: only
+   * a new session goes back to a default Buzz overrode, and a resumed one
+   * reopens new when the pick is no longer offered. */
+  private fits(session: AcpSession, pick: Pick) {
+    if (!this.options.configOptions) return true;
+    return (["model", "effort"] as const).every((field) => {
+      const value = pick[field];
+      if (!value) return !session.overridden[field];
+      const control = session.state[field];
+      return !session.resumed || !control || offers(control, value);
+    });
+  }
+  /** With `configOptions`, whether `pick` leaves a field on its default that
+   * the session is on, or a turn ahead of it moves, off its default. */
+  /** Takes the last place in `key`'s line: `ahead` resolves at its head. */
+  private join(key: string) {
+    let line = this.lines.get(key);
+    if (!line) {
+      line = {
+        tail: Promise.resolve(),
+        stop: new AbortController(),
+        waiting: 0,
+      };
+      this.lines.set(key, line);
+    }
+    const joined = line;
+    const ahead = joined.tail;
+    let pass!: () => void;
+    joined.tail = new Promise<void>((resolve) => (pass = resolve));
+    joined.waiting++;
+    let left = false;
+    return {
+      ahead,
+      stop: joined.stop.signal,
+      leave: () => {
+        if (left) return;
+        left = true;
+        // One that leaves early lets those behind it go only after those
+        // ahead of it.
+        void ahead.then(pass);
+        // Stop reaches the line while anyone is still in it.
+        if (--joined.waiting === 0 && this.lines.get(key) === joined)
+          this.lines.delete(key);
+      },
+    };
+  }
+
+  /** Waits in line for `work`: a result once Stop or `signal` ends it. */
+  private async wait(
+    work: Promise<unknown>,
+    stop: AbortSignal | undefined,
+    signal?: AbortSignal,
+  ): Promise<Settled | undefined> {
+    try {
+      await abortable(abortable(work, signal), stop);
+    } catch {
+      return stop?.aborted
+        ? { ok: true, stopped: true, undelivered: true }
+        : this.late;
+    }
+  }
+
+  private waits(session: AcpSession, pick: Pick) {
+    if (!this.options.configOptions) return false;
+    return (["model", "effort"] as const).some(
+      (field) =>
+        !pick[field] && (session.overridden[field] || session.sets(field)),
+    );
+  }
+  /** Drops `key`'s saved record, only while `claim` owns it. */
+  private forget(key: string, claim: Claim<unknown>) {
+    if (this.claims.get(key) === claim) this.options.store?.drop?.(key);
+  }
+  /** Takes `key` from its owner: it takes no new message and writes nothing.
+   * Its record stays only when its session is open and idle; one still
+   * opening or mid-turn may yet use it, so the next owner must not. */
+  private retire(key: string) {
+    const live = this.live.get(key);
+    const opening = this.opening.get(key);
+    this.claims.delete(key);
+    if (opening) this.hold(key, opening, opening);
+    if (this.opening.delete(key) || live?.session.working)
+      this.options.store?.drop?.(key);
+    if (!live) return;
+    clearTimeout(live.timer);
+    this.live.delete(key);
+    this.shown.delete(key);
+    this.options.onChange?.();
+    const closed = live.session.idle().then(() => this.close(live));
+    this.hold(key, live, closed);
+  }
+  /** Keeps `item` reachable by Stop for `key` until `done` settles. */
+  private hold(key: string, item: Opened | Live, done: Promise<unknown>) {
+    const held = this.retired.get(key) ?? new Set();
+    this.retired.set(key, held.add(item));
+    void done
+      .catch(() => undefined)
+      .finally(() => {
+        held.delete(item);
+        if (!held.size && this.retired.get(key) === held)
+          this.retired.delete(key);
+      });
   }
   /** On a thinking level, when a turn with neither a pick nor a saved level
    * wants the harness's own. goose names no value for its own, so only a new
    * session runs on it; checked as that turn comes, so a session put on a
    * picked level keeps its conversation until then. */
   private leveled(live: Live, effort?: string) {
+    if (this.options.configOptions) return false;
     return Boolean(
       live.session.effort && !effort && !this.options.choice().effort,
     );
@@ -1015,17 +1579,25 @@ export class AgentSessions {
 
   /** Opens a session for `key` in the agent's workspace, which `use` records
    * as its user's. */
+  /** With `pinned`, its launch and process come from that claim's snapshot
+   * and generation alone, and it resumes the saved record while the claim
+   * owns `key`. */
   private open(
     key: string,
     title: string | undefined,
     use: (live: Live) => unknown,
     named?: (title: string) => void,
+    pinned?: Readonly<{
+      claim: Claim<S>;
+      fits(session: AcpSession): boolean;
+    }>,
+    untimed?: boolean,
   ) {
-    const opening = this.start(key, title, use, named);
+    const opening = this.start(key, title, use, named, pinned, untimed);
     this.opens.add(opening);
     const done = () => {
       this.opens.delete(opening);
-      this.retire();
+      this.stopReplaced();
     };
     opening.then(done, done);
     return opening;
@@ -1035,48 +1607,92 @@ export class AgentSessions {
     title: string | undefined,
     use: (live: Live) => unknown,
     named?: (title: string) => void,
+    pinned?: Readonly<{
+      claim: Claim<S>;
+      fits(session: AcpSession): boolean;
+    }>,
+    untimed?: boolean,
   ): Promise<Live> {
     const { resolveDirectory } = this.options;
     const { pool } = this;
+    const claim = pinned?.claim;
     // Read before `launch` reads the settings, so it never describes newer ones.
-    const fingerprint = this.options.fingerprint();
+    const fingerprint = claim ? "" : this.options.fingerprint();
     const conversation = this.once.has(key) ? undefined : key;
-    const launch = await this.options.launch(conversation);
+    const launch = await this.launchOf(claim, conversation);
+    if (claim) claim.prompt = digest(launch.systemPrompt);
     // Removed meanwhile: a process started now would outlive it.
     if (this.disposed) throw new Error(`${this.options.label} was stopped`);
     const asked = ++this.asked;
-    const [process, cwd] = await Promise.all([
-      // Only this open is opening: no other can be in it.
-      this.options.process.get(
-        (process) => this.opens.size === 1 && !this.used(process),
-      ),
-      absolute(resolveDirectory, launch.workspace),
-    ]);
-    this.promote(process, asked);
+    const process = await (claim && this.options.process.at
+      ? this.options.process.at(claim.pinned.generation)
+      : // Only this open is opening: no other can be in it.
+        this.options.process.get(
+          (process) => this.opens.size === 1 && !this.used(process),
+        ));
+    // Only once the launch has passed, so a refused one creates nothing.
+    const cwd = await absolute(resolveDirectory, launch.workspace);
+    // A pinned session's process is its generation's, never the current one.
+    if (claim) this.watch(process);
+    else this.promote(process, asked);
     // Busy until it is adopted as a conversation's.
     const slot: Slot = { idle: () => false, evict: async () => undefined };
-    const room = pool.take(slot);
+    // Untimed, it closes no session to make room, going over the limit if it
+    // must: that close, timed, could stop the process and every turn in it.
+    const room = pool.take(slot, !untimed);
     let opened: AcpSession | undefined;
     const tags = this.options.tags?.(conversation);
-    const start = () =>
+    const open = (resume?: string) =>
       process.open({
         ...(tags ? { tags } : {}),
         onSession: (session) => (opened = session),
         cwd,
         systemPrompt: launch.systemPrompt,
         ...(title ? { title } : {}),
-        ...(named ? { named } : {}),
+        ...(named && !resume ? { named } : {}),
         tools: this.options.tools,
         choice: this.options.choice,
+        ...(resume ? { resume } : {}),
+        ...(untimed ? { untimed } : {}),
+        ...(launch.mcp ? { mcp: launch.mcp } : {}),
+        ...(launch.subagents ? { subagents: true } : {}),
       });
-    let session: AcpSession;
+    // A resumed session not kept: its close is retired like any other.
+    const discard = () => {
+      if (opened)
+        void this.close({
+          session: opened,
+          process,
+          fingerprint,
+          systemPrompt: launch.systemPrompt,
+          slot,
+          at: 0,
+        });
+      opened = undefined;
+    };
+    // Untimed, it may never answer, and `shutdown` waits for it: stopping
+    // gives up on it instead, as the process stopping next ends it.
+    const start = (resume?: string) => {
+      const opening = open(resume);
+      if (!untimed) return opening;
+      return Promise.race([
+        opening,
+        this.stopping.then(() => {
+          throw new Error(`${this.options.label} was stopped`);
+        }),
+      ]);
+    };
+    let session: AcpSession | undefined;
     try {
       await room;
-      session = await start().catch(async (error: unknown) => {
+      if (pinned)
+        session = await this.resume(key, pinned, start, discard, process);
+      session ??= await start().catch(async (error: unknown) => {
         // Other plugins hold servers too: make room once, and try again.
-        const room = /too many mcp servers/i.test(message(error))
-          ? pool.evict()
-          : undefined;
+        const room =
+          !untimed && /too many mcp servers/i.test(message(error))
+            ? pool.evict()
+            : undefined;
         if (!room) throw error;
         await room;
         return start();
@@ -1111,22 +1727,37 @@ export class AgentSessions {
     // that turn undelivered, as a rule it no longer has would not hold for it,
     // and keeps the session to try again at the next turn.
     if (process.repromptable)
-      session.beforeTurn = async () => {
-        const { systemPrompt } = await this.options.launch(conversation);
+      session.beforeTurn = async (untimed) => {
+        const { systemPrompt } = await this.launchOf(claim, conversation);
         if (systemPrompt === live.systemPrompt) return;
         try {
-          await process.reprompt(session, systemPrompt);
+          await process.reprompt(session, systemPrompt, untimed);
         } catch (error) {
           throw new Error(
             `${this.options.label} could not update its instructions: ${errorMessage(error)}`,
           );
         }
         live.systemPrompt = systemPrompt;
+        if (claim) {
+          claim.prompt = digest(systemPrompt);
+          // Its saved record resumes only on the prompt it now runs on.
+          session.parity?.commit(session.covered);
+        }
       };
-    if (fingerprint !== this.options.fingerprint() && !this.disposed) {
-      // Settings saved while it opened: it would work with the old ones.
-      void this.close(live);
-      return this.open(key, title, use, named);
+    if (claim) {
+      live.claim = claim;
+      session.parity = this.parity(key, claim, session);
+      session.parity.onState?.(session.state);
+    } else if (!this.disposed) {
+      const current = this.options.fingerprint();
+      if (
+        fingerprint !== current ||
+        (launch.fingerprint !== undefined && launch.fingerprint !== current)
+      ) {
+        // Settings saved while it opened: it would work with the old ones.
+        void this.close(live);
+        return this.open(key, title, use, named, pinned, untimed);
+      }
     }
     this.options.started?.(
       session.id,
@@ -1134,6 +1765,9 @@ export class AgentSessions {
       title,
       this.once.has(key) ? undefined : key,
       this.onceLabels.get(key),
+      session.resumed,
+      live.process,
+      launch,
     );
     // Removed meanwhile: the callers are gone, and `shutdown` waits for this.
     if (this.disposed) void this.close(live);
@@ -1141,11 +1775,83 @@ export class AgentSessions {
     return live;
   }
 
+  /** The saved session for `key`, reopened, when its record matches the
+   * claim's pinned context and the turn can run on it; otherwise the record
+   * is dropped and undefined means open a new one. */
+  private async resume(
+    key: string,
+    {
+      claim,
+      fits,
+    }: Readonly<{ claim: Claim<S>; fits(session: AcpSession): boolean }>,
+    start: (resume: string) => Promise<AcpSession>,
+    discard: () => void,
+    process: AcpProcess,
+  ) {
+    const { store } = this.options;
+    // A retired opening must never read its successor's record.
+    if (!this.options.resume || this.claims.get(key) !== claim) return;
+    const saved = store?.load?.(key);
+    if (!saved) return;
+    if (!saved.id || saved.context !== savedContext(claim)) {
+      this.forget(key, claim);
+      return;
+    }
+    // Its late close would unload the session resumed now: open a new one.
+    if (this.closes(saved.id, process)) return;
+    let session: AcpSession | undefined;
+    try {
+      session = await start(saved.id);
+      session.covered = markOf(saved.covered);
+      session.overridden = saved.overridden ?? { model: false, effort: false };
+      if (fits(session)) return session;
+    } catch (error) {
+      // Signed out, it keeps the session to resume once signed in again.
+      if (codeOf(error) === AUTH_REQUIRED) {
+        discard();
+        throw error;
+      }
+      console.warn(`${this.options.label} could not resume a session`, error);
+    }
+    discard();
+    this.forget(key, claim);
+    return undefined;
+  }
+  /** What a pinned session does for its owner: every write checks that the
+   * claim still owns `key`. */
+  private parity(key: string, claim: Claim<S>, session: AcpSession): Parity {
+    const { store, refuse, onState } = this.options;
+    return {
+      pinned: claim.pinned.snapshot,
+      configOptions: !!this.options.configOptions,
+      setting: () => this.forget(key, claim),
+      commit: (covered) => {
+        if (this.claims.get(key) === claim)
+          store?.advance?.(key, {
+            id: session.id,
+            covered,
+            context: savedContext(claim),
+            overridden: session.overridden,
+          });
+      },
+      lost: () => this.forget(key, claim),
+      ...(refuse ? { refuse } : {}),
+      ...(onState
+        ? { onState: (state) => onState(state, claim.pinned.snapshot) }
+        : {}),
+    };
+  }
+
   private adopt(key: string, live: Live) {
+    // Retired while it opened: it serves its message unadopted.
+    if (live.claim && this.claims.get(key) !== live.claim) return;
+    // The conversation's now: its close is waited for, as any other's.
+    live.session.untimed = false;
     this.had.add(key);
     this.live.set(key, live);
     // Not idle while the message it opened for is still on its way to it.
     live.slot.idle = () =>
+      !live.retained &&
       !live.session.busy &&
       this.live.get(key) === live &&
       !this.opening.has(key);
@@ -1166,7 +1872,7 @@ export class AgentSessions {
     model: string | undefined,
     effort?: string,
     kept?: string,
-    route?: TurnRoute,
+    turn?: Turn,
   ) {
     const sent = live.session.send(
       text,
@@ -1180,7 +1886,7 @@ export class AgentSessions {
       model,
       effort,
       kept,
-      route,
+      turn,
     );
     // A final Buzz send can answer before the harness finishes its model work.
     void live.session.idle().then(() => {
@@ -1191,15 +1897,18 @@ export class AgentSessions {
     const settled = await sent;
     if (this.live.get(key) === live) {
       this.touch(key, live);
-      if (!live.session.busy && this.stale(live)) this.drop(key, live);
+      if (!live.retained && !live.session.busy && this.stale(live, key))
+        this.drop(key, live);
     }
-    return settled;
+    return signedOut(settled, live.claim?.pinned.generation);
   }
   /** Notes that the session took in a message or ended a turn, and what it
    * has been shown, and restarts its idle countdown. */
   private touch(key: string, live: Live, seen?: number) {
     live.at = Date.now();
-    this.save(key, live.session.id, live.at);
+    const { store } = this.options;
+    if (store?.touch) store.touch(key, live.at);
+    else this.save(key, live.session.id, live.at);
     this.countdown(key, live);
     if (seen !== undefined)
       this.shown.set(key, Math.max(seen, this.shown.get(key) ?? 0));
@@ -1229,7 +1938,7 @@ export class AgentSessions {
     this.pool.touch(live.slot);
     clearTimeout(live.timer);
     live.timer = setTimeout(() => {
-      if (live.session.busy) this.countdown(key, live);
+      if (live.retained || live.session.busy) this.countdown(key, live);
       else if (this.live.get(key) === live) this.drop(key, live);
     }, IDLE_MS);
   }
@@ -1240,16 +1949,33 @@ export class AgentSessions {
       this.shown.delete(key);
       this.options.onChange?.();
     }
+    if (live.claim && this.claims.get(key) === live.claim)
+      this.claims.delete(key);
     void this.close(live);
   }
   /** Closes the session, failing only for a caller that needs the harness to
    * have acknowledged it. */
   private strict(live: Live) {
     this.closing.add(live);
-    return live.process.close(live.session, true).then(() => {
-      this.closing.delete(live);
-      this.retire();
-    });
+    return live.process.close(live.session, true).then(
+      () => {
+        this.closing.delete(live);
+        this.stopReplaced();
+      },
+      (error: unknown) => {
+        // No close is coming now, so it no longer blocks resuming it.
+        this.closing.delete(live);
+        if (live.process.running) {
+          this.unclosed.set(live.process, error);
+          const { conversation } = live.session;
+          if (conversation !== undefined) {
+            const failed = this.unended.get(conversation) ?? new Map();
+            this.unended.set(conversation, failed.set(live.process, error));
+          }
+        }
+        throw error;
+      },
+    );
   }
   /** Makes the latest ask's `process` the current one; an earlier ask's
    * that finished late is replaced, and stops once no session is in it. */
@@ -1260,23 +1986,45 @@ export class AgentSessions {
         this.replaced.add(this.process);
       this.process = process;
     } else if (process !== this.process) this.replaced.add(process);
+    this.watch(process);
+  }
+  /** Drops `process`'s sessions once it exits. */
+  private watch(process: AcpProcess) {
     if (this.known.has(process)) return;
     this.known.add(process);
     void process.exited.then(() => {
       this.replaced.delete(process);
       if (this.process === process) this.process = undefined;
+      this.unclosed.delete(process);
+      for (const [key, failed] of this.unended)
+        if (failed.delete(process) && !failed.size) this.unended.delete(key);
+      for (const live of this.closing)
+        if (live.process === process) this.closing.delete(live);
       for (const [key, live] of this.live)
         if (live.process === process) this.drop(key, live);
     });
   }
+  /** Whether session `id` is retired in `process`, or its close is in
+   * flight there. */
+  private closes(id: string, process: AcpProcess) {
+    const held = [...this.retired.values()].flatMap((set) => [...set]);
+    return [...held, ...this.closing].some(
+      (item) =>
+        !(item instanceof Promise) &&
+        item.session.id === id &&
+        item.process === process,
+    );
+  }
   /** Whether a session is in `process`, or closing in it. */
   private used(process: AcpProcess) {
-    return [...this.live.values(), ...this.once.values(), ...this.closing].some(
-      (live) => live?.process === process,
+    return (
+      [...this.live.values(), ...this.once.values(), ...this.closing].some(
+        (live) => live?.process === process,
+      ) || this.unclosed.has(process)
     );
   }
   /** Stops each replaced process that no session is in or opening in. */
-  private retire() {
+  private stopReplaced() {
     if (this.opens.size) return;
     for (const process of this.replaced)
       if (!this.used(process)) {
@@ -1284,8 +2032,23 @@ export class AgentSessions {
         void process.kill().catch(() => undefined);
       }
   }
-  private close(live: Live) {
-    return this.strict(live).catch(() => undefined);
+  /** Closes the session, then releases its process lease once: the process
+   * may stop once no session holds it. One opened untimed that no
+   * conversation had is closed untimed, and nothing waits for its answer:
+   * until it comes the harness cannot load it, and the process stopping ends
+   * it. */
+  private async close(live: Live) {
+    const { lease } = live;
+    delete live.lease;
+    if (live.session.untimed)
+      void live.process
+        .close(live.session)
+        .catch(() => undefined)
+        .finally(() => lease?.release());
+    else
+      await this.strict(live)
+        .catch(() => undefined)
+        .finally(() => lease?.release());
   }
 }
 
@@ -1297,6 +2060,11 @@ export async function absolute(
 ) {
   return absoluteWorkspace(workspace) ? workspace : resolveDirectory(workspace);
 }
+
+/** What a saved session must match to resume: its pinned context and the
+ * prompt it ran on, which also holds core memory. */
+const savedContext = (claim: Claim<unknown>) =>
+  `${claim.pinned.context}.${claim.prompt ?? ""}`;
 
 /** `work`, or a rejection with `signal`'s reason once it aborts. */
 export function abortable<T>(
@@ -1318,4 +2086,23 @@ const noop = () => {};
 
 function message(error: unknown) {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** A short, stable digest of `text`, so a saved record holds no
+ * instructions or launch details (53-bit cyrb53). */
+export function digest(text: string) {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 2654435761);
+    h2 = Math.imul(h2 ^ c, 1597334677);
+  }
+  h1 =
+    Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^
+    Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 =
+    Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^
+    Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
 }

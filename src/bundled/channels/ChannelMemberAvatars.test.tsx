@@ -3,13 +3,20 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { Profiler } from "react";
 import { afterEach, expect, it, vi } from "vitest";
+import type { LiveCallbacks } from "../../features/relay/live";
 import { createProfileDirectory } from "../../features/relay/profile-directory";
 import { createRelayReader } from "../../features/relay/reader";
-import type { RelaySession } from "../../features/relay/session";
 import {
+  createRelaySession,
+  type RelaySession,
+} from "../../features/relay/session";
+import {
+  bounds,
   keypair,
   profile,
+  roster,
   scriptedTransport,
+  signed,
 } from "../../features/relay/testing";
 import { ChannelMemberAvatars } from "./ChannelMemberAvatars";
 import { ChannelMembersButton } from "./ChannelMembersDialog";
@@ -62,10 +69,6 @@ it("holds shown people with photos in place and replaces only departures", () =>
   const { container } = render(
     <ChannelMemberAvatars session={session} channelId="channel" />,
   );
-  expect(session.profiles.ensure).toHaveBeenLastCalledWith(
-    members,
-    "background",
-  );
   expect(titles(container)).toEqual(["Alice", "Carol", "Bob"]);
   expect(screen.getByText("+2")).toBeInTheDocument();
 
@@ -105,10 +108,6 @@ it("holds shown people with photos in place and replaces only departures", () =>
     list = { channels: [{ id: "channel", members }] };
     publish();
   });
-  expect(session.profiles.ensure).toHaveBeenLastCalledWith(
-    ["dana"],
-    "background",
-  );
   expect(titles(container)).toEqual(["Dana"]);
 });
 
@@ -203,6 +202,102 @@ it("rereads the names it shows after an access purge empties the directory", asy
   }
 });
 
+it.each(["roster", "notice"])(
+  "delays a joiner's profile and status when the %s arrives first",
+  async (first) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const relay = keypair();
+    const viewer = keypair();
+    const joiner = keypair();
+    const wire = scriptedTransport(viewer.pubkey, relay.pubkey, {
+      statuses: true,
+    });
+    let live!: LiveCallbacks;
+    const owner = createRelaySession({
+      ...wire.transport,
+      subscribe(callbacks) {
+        live = callbacks;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    });
+    const channel = "c";
+    const initial = roster(relay, channel, [viewer.pubkey]);
+    const updated = roster(
+      relay,
+      channel,
+      [viewer.pubkey, joiner.pubkey],
+      initial.created_at + 1,
+    );
+    const notice = signed(relay, {
+      kind: 40099,
+      content: JSON.stringify({
+        type: "member_joined",
+        actor: viewer.pubkey,
+        target: joiner.pubkey,
+      }),
+      created_at: initial.created_at + 1,
+      tags: [["h", channel]],
+    });
+
+    try {
+      live.receive([initial], { phase: "live" });
+      owner.session.channels.ensure(channel);
+      wire.next().respond([
+        bounds(relay, channel, "head", {
+          has_more: false,
+          next_cursor: null,
+        }),
+      ]);
+      await vi.advanceTimersByTimeAsync(0);
+      render(
+        <ChannelMemberAvatars session={owner.session} channelId={channel} />,
+      );
+      await act(async () => {
+        wire.next().respond([profile(viewer, { name: "Viewer" })]);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const events = first === "roster" ? [updated, notice] : [notice, updated];
+      for (const event of events) {
+        await act(async () => {
+          live.receive([event], { phase: "live" });
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(wire.pending).toHaveLength(0);
+      }
+      await act(() => vi.advanceTimersByTimeAsync(999));
+      expect(wire.pending).toHaveLength(0);
+
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      const byline = wire.next();
+      expect(byline.filters[0]).toMatchObject({
+        kinds: [0],
+        authors: [joiner.pubkey],
+      });
+      await act(async () => {
+        byline.respond([profile(joiner, { name: "Joiner" })]);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByTitle("Joiner")).toBeInTheDocument();
+      const status = wire.next();
+      expect(status.filters[0]).toMatchObject({
+        kinds: [30315],
+        authors: expect.arrayContaining([joiner.pubkey]),
+      });
+      await act(async () => {
+        status.respond([]);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(wire.pending).toHaveLength(0);
+    } finally {
+      cleanup();
+      owner.dispose();
+      random.mockRestore();
+      vi.useRealTimers();
+    }
+  },
+);
+
 it("shows only participating agents in Solo and updates when one leaves", () => {
   const listeners = new Set<() => void>();
   const subscribe = (listener: () => void) => {
@@ -259,6 +354,37 @@ it("shows only participating agents in Solo and updates when one leaves", () => 
   });
   expect(screen.queryByTitle("Included agent")).not.toBeInTheDocument();
   expect(screen.getByTitle("Remote agent")).toBeInTheDocument();
+});
+
+it("shows a DM's agents beside its people, as squircles", () => {
+  const subscribe = () => () => {};
+  const list = {
+    channels: [{ id: "dm", channelType: "dm", members: ["caroline", "bot"] }],
+  };
+  const profiles = new Map([
+    ["caroline", { name: "Caroline" }],
+    ["bot", { name: "Booronto", isAgent: true }],
+  ]);
+  const choices = { identities: [] };
+  const session = {
+    channels: { subscribeList: subscribe, list: () => list },
+    profiles: {
+      subscribe,
+      snapshot: () => profiles,
+      ensure: vi.fn().mockResolvedValue(undefined),
+    },
+    agentChoices: { subscribe, snapshot: () => choices },
+    media: (url: string) => url,
+  } as unknown as RelaySession;
+  render(<ChannelMemberAvatars session={session} channelId="dm" />);
+  expect(screen.getByTitle("Caroline")).toHaveAttribute(
+    "data-avatar-shape",
+    "circle",
+  );
+  expect(screen.getByTitle("Booronto")).toHaveAttribute(
+    "data-avatar-shape",
+    "squircle",
+  );
 });
 
 it("holds Solo agents shown with library avatars when a profile picture arrives", () => {

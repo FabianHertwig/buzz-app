@@ -554,7 +554,6 @@ it.each(["blur", "scroll", "unmount"] as const)(
     expect(h.leases[0]?.view).toHaveBeenLastCalledWith(
       [],
       expect.any(Function),
-      false,
     );
     expect(h.leases[0]?.view.mock.lastCall?.[1]("visible", true)).toBe(false);
     // A view-only replacement still reports the row, with no timer of its own.
@@ -838,23 +837,18 @@ it.each(["transitionend", "animationend"])(
     expect(h.leases[0]?.observe).toHaveBeenCalledExactlyOnceWith(["visible"]);
   },
 );
-it("one visit spans dwell renewal and reflow handoffs, whose empty views are not measurements", async () => {
+it("one visit spans dwell renewal and reflow handoffs", async () => {
   const h = setup();
   await vi.advanceTimersByTimeAsync(300);
   const visit = h.reading.mock.calls[0]?.[2];
   expect(visit).toBeDefined();
-  // Dwell renewal: the observed lease's empty view is a handoff.
-  expect(h.dwelled()?.view).toHaveBeenLastCalledWith(
-    [],
-    expect.any(Function),
-    false,
-  );
+  // Dwell renewal hands off to a new lease in the same visit.
+  expect(h.dwelled()?.view).toHaveBeenLastCalledWith([], expect.any(Function));
   // Scroll reflow: the old lease goes, and the deferred one starts empty.
   h.element.dispatchEvent(new Event("scroll"));
   expect(h.leases.at(-1)?.view).toHaveBeenLastCalledWith(
     [],
     expect.any(Function),
-    false,
   );
   await vi.advanceTimersByTimeAsync(16);
   expect(h.leases.at(-1)?.view).toHaveBeenLastCalledWith(

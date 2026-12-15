@@ -1,5 +1,5 @@
 import { test, expect } from "./fixture.mjs";
-import { newChat } from "./navigation.mjs";
+import { newChat, openPage } from "./navigation.mjs";
 
 const alpha = "33333333-3333-4333-8333-333333333333";
 const beta = "44444444-4444-4444-8444-444444444444";
@@ -41,7 +41,30 @@ async function pull(page, from, to) {
   if (!start || !end) throw new Error("Missing workspace header");
   await page.mouse.move(start.x + 12, start.y + start.height / 2);
   await page.mouse.down();
-  await page.mouse.move(end.x + 12, end.y + end.height / 2, { steps: 8 });
+  // The target header's middle is the tie between its two sides: aim at the
+  // half facing the way the card moves.
+  const toward = end.y < start.y ? 0.25 : 0.75;
+  await page.mouse.move(end.x + 12, end.y + end.height * toward, {
+    steps: 8,
+  });
+}
+
+function moveOrder(order, active, target, edge) {
+  const activeIndex = order.indexOf(active);
+  const targetIndex = order.indexOf(target);
+  if (activeIndex < 0 || targetIndex < 0 || active === target)
+    throw new Error(`Cannot calculate section move: ${active} -> ${target}`);
+  const next = order.filter((_, index) => index !== activeIndex);
+  next.splice(next.indexOf(target) + (edge === "after" ? 1 : 0), 0, active);
+  return next;
+}
+
+async function sectionOrder(sidebar) {
+  return sidebar
+    .locator("[data-sidebar-section]")
+    .evaluateAll((sections) =>
+      sections.map((section) => section.getAttribute("data-sidebar-section")),
+    );
 }
 
 // Pointer activation, collision geometry, click suppression and the signed
@@ -74,6 +97,10 @@ test("ordinary and composed workspace headers reorder, cancel and restore", asyn
     const sidebar = page.getByRole("navigation", {
       name: "Subscribed channels",
     });
+    const sidebarPanel = page.getByRole("complementary", {
+      name: "Sidebar",
+      exact: true,
+    });
     const heading = (name) =>
       composed
         ? sidebar.getByRole("button", { name, exact: true })
@@ -94,7 +121,7 @@ test("ordinary and composed workspace headers reorder, cancel and restore", asyn
         .evaluateAll((nodes) => nodes.map((node) => node.textContent.trim()));
     await expect.poll(order).toEqual(["Work", "Home"]);
     const disclosure = composed
-      ? home.getByRole("button", { name: /tasks and chats in Home/ })
+      ? home.getByRole("button", { name: /docs and chats in Home/ })
       : heading("Home");
     const isOpen = () =>
       composed
@@ -109,7 +136,7 @@ test("ordinary and composed workspace headers reorder, cancel and restore", asyn
     await disclosure.click();
     const expanded = () =>
       composed
-        ? home.getByRole("button", { name: "Show tasks and chats in Home" })
+        ? home.getByRole("button", { name: "Show docs and chats in Home" })
         : heading("Home");
     const expectClosed = async () => {
       if (composed)
@@ -166,12 +193,19 @@ test("ordinary and composed workspace headers reorder, cancel and restore", asyn
     }
 
     await page.reload();
+    // The restored headings can appear while sidebar actions are still settling.
+    await expect(sidebarPanel).not.toHaveAttribute("aria-busy", "true");
     await expect.poll(order).toEqual(["Home", "Work"]);
     await expectClosed();
     await expect(
       work.locator(`[data-solo-destination-id="${alpha}"]`),
     ).toBeVisible();
     await expect(sidebar.getByRole("alert")).toHaveCount(0);
+    // The reloaded New chat composer claims focus late; let it settle so it
+    // can't take focus back from the header's actions button before Enter.
+    await expect(
+      page.getByRole("textbox", { name: "Message your agents" }),
+    ).toBeFocused();
 
     await sidebar
       .getByRole("button", {
@@ -188,4 +222,100 @@ test("ordinary and composed workspace headers reorder, cancel and restore", asyn
     await published(baseline + 2);
     await expectClosed();
   }
+});
+
+test("independent Solo sections drag among native cards and keep their local order", async ({
+  page,
+  app,
+}) => {
+  await page.goto(`${app.origin}/?solo-region-fixture&independent-workspaces`);
+  await openPage(page, "Messages");
+  await page.evaluate(() => window.fixtureSoloRegion.createWorkspace());
+  const sidebar = page.getByRole("navigation", {
+    name: "Subscribed channels",
+  });
+  const itemKey = "solo-region:fixture.solo-region/work";
+  const items = sidebar.locator(`[data-sidebar-section="${itemKey}"]`);
+  const itemsHeading = items.locator('summary[aria-label="Items"]');
+  const favorites = sidebar.locator('[data-sidebar-section="starred"]');
+  const favoritesHeading = favorites.locator('summary[aria-label="Favorites"]');
+  const solo = sidebar.locator('[data-sidebar-section="solo"]');
+  const soloHeading = solo.locator('summary[aria-label="Solo"]');
+  const publications = app.report.sidebarPublications?.length ?? 0;
+  const order = () => sectionOrder(sidebar);
+
+  await expect(items).toHaveCount(1);
+  await expect(
+    items.locator('[data-solo-workspace="fixture-workspace"]'),
+  ).toBeVisible();
+  await expect(
+    solo.getByRole("button", { name: "Alpha", exact: true }),
+  ).toBeVisible();
+
+  const beforeFavorites = await order();
+  expect(beforeFavorites.indexOf(itemKey)).toBeGreaterThan(
+    beforeFavorites.indexOf("starred"),
+  );
+  const afterFavoritesMove = moveOrder(
+    beforeFavorites,
+    itemKey,
+    "starred",
+    "before",
+  );
+  await pull(page, itemsHeading, favoritesHeading);
+  await expect(items).toHaveAttribute("data-section-dragging");
+  await expect(favorites).toHaveAttribute("data-drop-edge", "before");
+  await page.mouse.up();
+  await expect.poll(order).toEqual(afterFavoritesMove);
+  expect(app.report.sidebarPublications?.length ?? 0).toBe(publications);
+
+  await page.reload();
+  await expect.poll(order).toEqual(afterFavoritesMove);
+  await expect(
+    items.locator('[data-solo-workspace="fixture-workspace"]'),
+  ).toBeVisible();
+  await expect(
+    solo.getByRole("button", { name: "Alpha", exact: true }),
+  ).toBeVisible();
+
+  const beforeSoloSetup = await order();
+  expect(beforeSoloSetup.indexOf(itemKey)).toBeGreaterThan(
+    beforeSoloSetup.indexOf("solo"),
+  );
+  const beforeSoloOrder = moveOrder(beforeSoloSetup, itemKey, "solo", "before");
+  await pull(page, itemsHeading, soloHeading);
+  await expect(items).toHaveAttribute("data-section-dragging");
+  await expect(solo).toHaveAttribute("data-drop-edge", "before");
+  await page.mouse.up();
+  await expect.poll(order).toEqual(beforeSoloOrder);
+  expect(app.report.sidebarPublications?.length ?? 0).toBe(publications);
+
+  await page.reload();
+  await expect.poll(order).toEqual(beforeSoloOrder);
+  await expect(
+    items.locator('[data-solo-workspace="fixture-workspace"]'),
+  ).toBeVisible();
+  await expect(
+    solo.getByRole("button", { name: "Alpha", exact: true }),
+  ).toBeVisible();
+
+  const beforeSolo = await order();
+  expect(beforeSolo.indexOf(itemKey)).toBeLessThan(beforeSolo.indexOf("solo"));
+  const afterSoloMove = moveOrder(beforeSolo, itemKey, "solo", "after");
+  expect(afterSoloMove).not.toEqual(beforeSolo);
+  await pull(page, itemsHeading, soloHeading);
+  await expect(items).toHaveAttribute("data-section-dragging");
+  await expect(solo).toHaveAttribute("data-drop-edge", "after");
+  await page.mouse.up();
+  await expect.poll(order).toEqual(afterSoloMove);
+  expect(app.report.sidebarPublications?.length ?? 0).toBe(publications);
+
+  await page.reload();
+  await expect.poll(order).toEqual(afterSoloMove);
+  await expect(
+    items.locator('[data-solo-workspace="fixture-workspace"]'),
+  ).toBeVisible();
+  await expect(
+    solo.getByRole("button", { name: "Alpha", exact: true }),
+  ).toBeVisible();
 });

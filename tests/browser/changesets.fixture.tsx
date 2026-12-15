@@ -20,7 +20,6 @@ document.documentElement.classList.toggle(
 if (params.has("large")) document.documentElement.style.fontSize = "150%";
 
 const LOCAL = "a".repeat(64);
-const REMOTE = "b".repeat(64);
 const now = Date.now();
 const checkout = {
   dir: "/Users/me/app",
@@ -77,10 +76,7 @@ const PATCHES: Record<string, string> = {
     "",
   ].join("\n"),
 };
-const calls: string[][] = [];
-(window as unknown as { gitCalls: string[][] }).gitCalls = calls;
 const git: Git = async (args) => {
-  calls.push([...args]);
   if (args.includes("--name-status"))
     return "M\0src/app.ts\0A\0src/new.ts\0M\0logo.png\0";
   if (args.includes("--numstat"))
@@ -92,52 +88,23 @@ const git: Git = async (args) => {
   throw new Error("This fixture's git only reads diffs.");
 };
 
-const listeners = new Set<() => void>();
-let local: LocalWork[] = [];
+const local: LocalWork[] = [];
 const session = {
   viewer: "me",
   canvas: {},
   agentChoices: {
     snapshot: () => ({
-      identities: [
-        { pubkey: LOCAL, execution: "local" },
-        { pubkey: REMOTE, execution: "remote" },
-      ],
+      identities: [{ pubkey: LOCAL, execution: "local" }],
     }),
   },
   agentActivity: {
     activate: () => () => {},
     snapshot: () => ({ local }),
-    subscribe: (listener: () => void) => {
-      listeners.add(listener);
-      return () => void listeners.delete(listener);
-    },
+    subscribe: () => () => {},
   },
 } as unknown as RelaySession;
 const turns = createTurns(git, storage);
 turns.watch(session, "https://relay.example");
-
-const remoteTurn = (state: LocalWork["state"]) => {
-  local = [
-    {
-      scope: "s",
-      agent: REMOTE,
-      channelId: "chat",
-      messageId: "req",
-      threadRootId: "",
-      state,
-      startedAt: now,
-    },
-  ];
-  for (const listener of listeners) listener();
-};
-Object.assign(window, {
-  async runRemoteTurn() {
-    remoteTurn("working");
-    remoteTurn("done");
-    await new Promise((settle) => setTimeout(settle, 0));
-  },
-});
 
 const message = (id: string, authorId: string) =>
   ({
@@ -185,7 +152,6 @@ function Fixture() {
     <div className="layout">
       <main>
         <Row id="reply" author={LOCAL} name="Local agent" />
-        <Row id="remote-reply" author={REMOTE} name="Remote agent" />
       </main>
       {target && (
         <aside aria-label="Changes">

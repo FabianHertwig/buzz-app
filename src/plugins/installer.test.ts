@@ -9,6 +9,7 @@ import {
   type PluginInstallOrigin,
   type PluginReleaseCandidate,
 } from "./installer";
+import { issuedOwner } from "./provenance";
 import type { ConfigurationState, PluginInfo } from "./types";
 import { createPluginUpdates } from "./updates";
 
@@ -303,10 +304,11 @@ function setup({
     manager,
     open,
     managerListenerCount: () => managerListeners.size,
-    as(id: string) {
+    as(id: string, issued = true) {
       let installer: PluginInstaller | undefined;
+      const owner = { id, revision: "one" };
       const fiber = root
-        .extend({ pluginOwner: { id, revision: "one" } })
+        .extend({ pluginOwner: issued ? issuedOwner(owner) : owner })
         .plugin((ctx) => {
           installer = ctx.reflect.get("pluginInstaller");
         });
@@ -346,6 +348,61 @@ it("checks installed ids even when disabled, source-backed, or contribution-free
   );
   expect(installer.getInstallationStatus("example.missing")).toBe("absent");
 });
+
+it("lets independent callers read one known plugin's catalog-recorded artifact hash", async () => {
+  const digest = "a".repeat(64);
+  const target = info("example.target");
+  target.revision = digest;
+  const { as, fibers } = setup({ plugins: [target] });
+  const first = await as("example.first-caller");
+  const second = await as("example.second-caller");
+  const expected = { status: "available", sha256: digest };
+
+  expect(first.getInstallationArtifactHash?.("example.target")).toEqual(
+    expected,
+  );
+  expect(second.getInstallationArtifactHash?.("example.target")).toEqual(
+    expected,
+  );
+  await fibers[0]?.dispose();
+  expect(second.getInstallationArtifactHash?.("example.target")).toEqual(
+    expected,
+  );
+});
+
+it.each([
+  {
+    kind: "folder",
+    source: { root: "/plugins/example-target", path: "." },
+  },
+  {
+    kind: "Git",
+    source: { ...base, path: "example-target", commit: "b".repeat(40) },
+  },
+  {
+    kind: "URL",
+    source: {
+      url: "https://artifacts.example.com/plugins/example-target.zip",
+      sha256: "c".repeat(64),
+    },
+  },
+])(
+  "returns the catalog-recorded artifact hash for a disabled external $kind install",
+  async ({ source }) => {
+    const digest = "d".repeat(64);
+    const installed = info("example.target");
+    installed.enabled = false;
+    installed.revision = digest;
+    installed.updateSource = source;
+    const { as } = setup({ plugins: [installed] });
+    const installer = await as("example.caller");
+
+    expect(installer.getInstallationArtifactHash?.("example.target")).toEqual({
+      status: "available",
+      sha256: digest,
+    });
+  },
+);
 
 it.each([
   {
@@ -810,6 +867,22 @@ it("isolates request identities by plugin and replays after that caller remounts
   }
 });
 
+it("gives a scope that claims another plugin's id no update queue and no install requests", async () => {
+  const f = await setupUpdates();
+  try {
+    const forged = await f.as("example.market", false);
+    expect(forged.updates).toBeUndefined();
+    await expect(forged.requestInstall(base)).rejects.toThrow(
+      "Plugin installs must be requested by an installed plugin",
+    );
+    expect(f.requests.snapshot()).toBeUndefined();
+  } finally {
+    f.unregister();
+    f.updates.dispose();
+    await Promise.all(f.fibers.map((fiber) => fiber.dispose()));
+  }
+});
+
 it("reports an old provider retired to plugins only after its confirmed update releases the shared review", async () => {
   const f = await setupUpdates();
   const replacement = createPluginUpdates(f.manager as never, async () => null);
@@ -1200,8 +1273,10 @@ it("keeps unknown or malformed source metadata unavailable without side effects"
 
 it("returns unavailable when a ready catalog has duplicate manifest IDs", async () => {
   const first = info("example.duplicate");
+  first.revision = "a".repeat(64);
   first.updateSource = { ...base, path: "." };
   const second = info("example.duplicate");
+  second.revision = "b".repeat(64);
   second.updateSource = { root: "/plugins/duplicate", path: "." };
   const { as, core } = setup({ plugins: [first, second] });
   const installer = await as("example.market");
@@ -1210,6 +1285,37 @@ it("returns unavailable when a ready catalog has duplicate manifest IDs", async 
     "unavailable",
   );
   expect(core.getInstallationSource("example.duplicate")).toBe("unavailable");
+  expect(installer.getInstallationArtifactHash?.("example.duplicate")).toEqual({
+    status: "unavailable",
+  });
+});
+
+it("does not invent hashes for bundled, unsupported, or invalid entries", async () => {
+  const bundled = info("example.bundled");
+  bundled.source = "bundled";
+  bundled.revision = "bundled";
+  const unsupported = info("example.unsupported");
+  unsupported.source = "future" as never;
+  unsupported.revision = "a".repeat(64);
+  const malformed = info("example.invalid-revision");
+  malformed.revision = "not-a-sha256";
+  const errored = info("example.unavailable-artifact");
+  errored.revision = "c".repeat(64);
+  errored.error = "Artifact unavailable";
+  const { as } = setup({
+    plugins: [bundled, unsupported, malformed, errored],
+  });
+  const installer = await as("example.market");
+
+  for (const id of [
+    "example.bundled",
+    "example.unsupported",
+    "example.invalid-revision",
+    "example.unavailable-artifact",
+  ])
+    expect(installer.getInstallationArtifactHash?.(id)).toEqual({
+      status: "unavailable",
+    });
 });
 
 it("keeps unavailable configuration distinct from absence and emits presence changes", async () => {
@@ -1224,23 +1330,67 @@ it("keeps unavailable configuration distinct from absence and emits presence cha
   );
 
   expect(installer.getInstallationStatus("example.plugin")).toBe("absent");
+  expect(installer.getInstallationArtifactHash?.("example.plugin")).toEqual({
+    status: "absent",
+  });
   set({ status: "loading" });
   expect(installer.getInstallationStatus("example.plugin")).toBe("unavailable");
+  expect(installer.getInstallationArtifactHash?.("example.plugin")).toEqual({
+    status: "unavailable",
+  });
   set({
     status: "recovery",
     reason: "settings need recovery",
     canReset: false,
   });
   expect(installer.getInstallationStatus("example.plugin")).toBe("unavailable");
+  expect(installer.getInstallationArtifactHash?.("example.plugin")).toEqual({
+    status: "unavailable",
+  });
 
   const installed = info("example.plugin");
   installed.enabled = false;
+  installed.revision = "a".repeat(64);
   set(ready([installed]));
   expect(installer.getInstallationStatus("example.plugin")).toBe("installed");
+  expect(installer.getInstallationArtifactHash?.("example.plugin")).toEqual({
+    status: "available",
+    sha256: installed.revision,
+  });
   set(ready([]));
   expect(installer.getInstallationStatus("example.plugin")).toBe("absent");
+  expect(installer.getInstallationArtifactHash?.("example.plugin")).toEqual({
+    status: "absent",
+  });
   expect(changes).toEqual(["unavailable", "installed", "absent"]);
   stop();
+});
+
+it("invalidates the installed hash after a same-ID replacement", async () => {
+  const id = "example.plugin";
+  const original = info(id);
+  original.revision = "a".repeat(64);
+  const { as, set, managerListenerCount } = setup({ plugins: [original] });
+  const installer = await as("example.caller");
+  const listener = vi.fn();
+  const stop = installer.subscribeInstallationStatus(id, listener);
+
+  expect(installer.getInstallationArtifactHash?.(id)).toEqual({
+    status: "available",
+    sha256: original.revision,
+  });
+
+  const replacement = { ...original, revision: "b".repeat(64) };
+  set(ready([replacement]));
+  expect(listener).toHaveBeenCalledOnce();
+  expect(listener).toHaveBeenCalledWith("installed");
+  expect(installer.getInstallationArtifactHash?.(id)).toEqual({
+    status: "available",
+    sha256: replacement.revision,
+  });
+
+  stop();
+  expect(managerListenerCount()).toBe(0);
 });
 
 it("stops notifying when a status subscription is explicitly removed", async () => {
@@ -1522,4 +1672,23 @@ it("advertises URL sources and admits a URL request for review", async () => {
   expect(open).toHaveBeenCalledOnce();
   settleRequest(requests, "cancelled");
   await expect(outcome).resolves.toBe("cancelled");
+});
+
+it("returns from the Settings visit it opened after an install, not a cancel", async () => {
+  for (const [outcome, leaves] of [
+    ["installed", true],
+    ["updated", true],
+    ["cancelled", false],
+  ] as const) {
+    const leave = vi.fn();
+    const { requests, as } = setup({
+      open: vi.fn(async () => ({ status: "opened", leave })),
+    });
+    const result = (await as("example.market")).requestInstall(base);
+    await vi.waitFor(() => expect(requests.snapshot()).toBeDefined());
+    settleRequest(requests, outcome);
+    await expect(result).resolves.toBe(outcome);
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(leave).toHaveBeenCalledTimes(leaves ? 1 : 0);
+  }
 });

@@ -383,6 +383,22 @@ export function copyDocument(
     paragraph.textContent = "***";
     rule.replaceWith(paragraph);
   }
+  if (mode === "document") {
+    for (const item of container.querySelectorAll("li")) {
+      const checkbox = item.querySelector<HTMLInputElement>(
+        ':scope > input[type="checkbox"]:first-child, :scope > p:first-child > input[type="checkbox"]:first-child',
+      );
+      if (!checkbox) continue;
+      item.setAttribute("data-buzz-checked", String(checkbox.checked));
+      const next = checkbox.nextSibling;
+      if (
+        next?.nodeType === Node.TEXT_NODE &&
+        next.textContent?.startsWith(" ")
+      )
+        (next as Text).deleteData(0, 1);
+      checkbox.remove();
+    }
+  }
   for (const input of container.querySelectorAll("input"))
     input.replaceWith(
       input.type === "checkbox" ? `[${input.checked ? "x" : " "}]` : "",
@@ -420,6 +436,9 @@ export function copyDocument(
             node: "list_item",
             getAttrs: (element) => ({
               spread: element.getAttribute("data-buzz-spread") === "true",
+              checked: element.hasAttribute("data-buzz-checked")
+                ? element.getAttribute("data-buzz-checked") === "true"
+                : null,
             }),
           },
         ]

@@ -4,13 +4,14 @@ import type {
   HostProcessOptions,
 } from "../../features/host/service";
 import type { Spawn } from "./claude";
-import { fakeSpawn, MODELS, sessionState } from "./claude-testing";
-import script from "./claude.sh?raw";
+import { tmpdir } from "node:os";
+import { fakeSpawn, MODELS, sessionState, stepsHost } from "./claude-testing";
+import { claudeNative, NOT_INSTALLED } from "./native";
 import manifest from "./manifest.json";
 import { PROTECTED_CLAUDE_ROOT, PROTECTED_CLAUDE_VERSION } from "./security";
 import { PROCESS_LIMIT } from "./sessions";
 import { ClaudeAuth, type Step } from "./auth";
-import { checkClaude, ClaudeSetup, MIN_VERSION, withScript } from "./setup";
+import { checkClaude, ClaudeSetup, MIN_VERSION } from "./setup";
 
 /** Native's Claude key store (`claude_key.rs`): whether a key is saved. */
 const nativeKey = vi.hoisted(() => ({ saved: true }));
@@ -38,10 +39,23 @@ it("declares protected file reads through the bundled helper with a positional p
   });
 });
 
+/** Setup on a host whose typed calls `spawn`'s step stand-ins answer. */
+const setupFor = (
+  spawn: Spawn | undefined,
+  request?: ConstructorParameters<typeof ClaudeSetup>[1],
+  auth?: ClaudeAuth,
+) =>
+  new ClaudeSetup(
+    spawn,
+    request,
+    spawn && claudeNative(stepsHost(tmpdir(), spawn)),
+    auth,
+  );
+
 const REVIEW_HOME =
   "/Users/me/Library/Application Support/Buzz/claude-code-review-home";
 const KEY = "sk-ant-api03-saved";
-/** `spawn` where `claude.sh review` prints the review folder, with a key
+/** `spawn` where the review step prints the review folder, with a key
  * saved natively unless `saved` is false. */
 function signedIn(spawn: Spawn, saved = true): Spawn {
   nativeKey.saved = saved;
@@ -68,7 +82,7 @@ function reviewWorker() {
     fake.hold = true;
     return child;
   };
-  const setup = new ClaudeSetup(signedIn(spawn), vi.fn());
+  const setup = setupFor(signedIn(spawn), vi.fn());
   return { f, setup };
 }
 
@@ -128,7 +142,7 @@ it.each([true, false])(
 
 it("fails a review closed before any model without an API key", async () => {
   const spawned: string[] = [];
-  const setup = new ClaudeSetup(
+  const setup = setupFor(
     signedIn(async (id) => {
       spawned.push(id);
       throw new Error(`${id} started`);
@@ -147,18 +161,15 @@ it("fails a review closed before any model without an API key", async () => {
 
 it("fails a review with the reader's own refusal, as off macOS", async () => {
   const spawned: string[] = [];
-  const setup = new ClaudeSetup(async (id, options) => {
+  const spawn = signedIn(async (id) => {
     spawned.push(id);
-    if (id === "review")
-      options?.onStderr?.("Claude security reviews need macOS\n");
-    else throw new Error(`${id} started`);
-    return {
-      write: async () => undefined,
-      end: async () => undefined,
-      kill: async () => undefined,
-      exited: Promise.resolve(2),
-    };
-  }, vi.fn());
+    throw new Error(`${id} started`);
+  });
+  const native = claudeNative({
+    ...stepsHost(tmpdir(), spawn),
+    platform: async () => ({ os: "linux", arch: "x86_64" }),
+  });
+  const setup = new ClaudeSetup(spawn, vi.fn(), native);
   await expect(
     setup.review(
       { id: "opus" },
@@ -166,7 +177,7 @@ it("fails a review with the reader's own refusal, as off macOS", async () => {
       new AbortController().signal,
     ),
   ).rejects.toThrow(/^Claude security reviews need macOS$/);
-  expect(spawned).toEqual(["review"]);
+  expect(spawned).toEqual([]);
 });
 
 it("authenticates a review with its own folder and the key, over other credentials", async () => {
@@ -276,11 +287,11 @@ function scripted(
 }
 
 it("finds Claude missing when Buzz has no copy", async () => {
-  const { spawn } = scripted({ "claude --version": { code: 127 } });
+  const { spawn } = scripted({ "claude --version": new Error(NOT_INSTALLED) });
   await expect(checkClaude(spawn, new ClaudeAuth(spawn))).resolves.toEqual({
     state: "missing",
   });
-  const setup = new ClaudeSetup(spawn);
+  const setup = setupFor(spawn);
   await setup.check();
   expect(setup.providerSnapshot()).toEqual({
     readiness: "attention",
@@ -306,7 +317,7 @@ it("reports the version and whether an API key is saved", async () => {
   await expect(
     checkClaude(signedOut.spawn, new ClaudeAuth(signedOut.spawn)),
   ).resolves.toEqual({ state: "signed-out", version: "2.1.280" });
-  const signedOutSetup = new ClaudeSetup(signedOut.spawn);
+  const signedOutSetup = setupFor(signedOut.spawn);
   await signedOutSetup.check();
   expect(signedOutSetup.providerSnapshot()).toEqual({
     readiness: "attention",
@@ -319,7 +330,7 @@ it("reports the version and whether an API key is saved", async () => {
   await expect(
     checkClaude(ready.spawn, new ClaudeAuth(ready.spawn)),
   ).resolves.toEqual({ state: "ready", version: "2.1.280" });
-  const setup = new ClaudeSetup(ready.spawn);
+  const setup = setupFor(ready.spawn);
   await setup.check();
   const refreshing = setup.check();
   expect(setup.providerSnapshot()).toEqual({ readiness: "ready" });
@@ -343,7 +354,7 @@ it("runs an interactive sign-in, shows its output, and checks again after", asyn
     "claude auth login": { stdout: "Opening browser…\n" },
     "claude --version": { stdout: "2.1.280\n" },
   });
-  const setup = new ClaudeSetup(spawn, undefined, new InteractiveAuth(spawn));
+  const setup = setupFor(spawn, undefined, new InteractiveAuth(spawn));
   const run = setup.run("sign-in");
   expect(setup.snapshot().running).toBe("sign-in");
   await run;
@@ -379,7 +390,7 @@ it("stops a step cancelled before its process was returned", async () => {
           resolveSpawn = resolve;
         })
       : check(id, options);
-  const setup = new ClaudeSetup(spawn, undefined, new InteractiveAuth(spawn));
+  const setup = setupFor(spawn, undefined, new InteractiveAuth(spawn));
   const run = setup.run("sign-in");
   expect(setup.snapshot().running).toBe("sign-in");
   await setup.cancel();
@@ -394,7 +405,7 @@ it("stops a step cancelled before its process was returned", async () => {
 });
 
 it("explains that it needs the desktop app", async () => {
-  const setup = new ClaudeSetup(undefined);
+  const setup = setupFor(undefined);
   await setup.check();
   expect(setup.snapshot().status).toEqual({
     state: "error",
@@ -415,7 +426,7 @@ it("caches failed model discovery until retry and closes a late probe on disposa
     release = resolve;
   });
   const spawn = vi.fn<Spawn>(checks.spawn);
-  const setup = new ClaudeSetup(spawn);
+  const setup = setupFor(spawn);
   await setup.check();
   spawn.mockRejectedValueOnce(new Error("probe failed"));
   await setup.loadModels();
@@ -455,7 +466,7 @@ function discoverable() {
 
 it("discovers models with the device's environment variables, as an ordinary agent", async () => {
   const { spawn } = discoverable();
-  await new ClaudeSetup(spawn).catalog();
+  await setupFor(spawn).catalog();
   const discovery = spawn.mock.calls.filter(
     ([id, options]) =>
       id === "claude" && options?.args?.includes("--safe-mode"),
@@ -469,7 +480,7 @@ it("discovers models with the device's environment variables, as an ordinary age
 
 it("offers the model catalog without the picker, discovering it once for concurrent callers", async () => {
   const { spawn, sessions } = discoverable();
-  const setup = new ClaudeSetup(spawn);
+  const setup = setupFor(spawn);
   // Nothing has checked Claude or opened the picker yet.
   expect(setup.snapshot().models).toEqual([]);
   const [first, second] = await Promise.all([setup.catalog(), setup.catalog()]);
@@ -484,7 +495,7 @@ it("offers the model catalog without the picker, discovering it once for concurr
 
 it("looks for the catalog again after a discovery that listed nothing", async () => {
   const { spawn, sessions } = discoverable();
-  const setup = new ClaudeSetup(spawn);
+  const setup = setupFor(spawn);
   await setup.check();
   spawn.mockRejectedValueOnce(new Error("probe failed"));
   await expect(setup.catalog()).resolves.toEqual([]);
@@ -495,7 +506,7 @@ it("looks for the catalog again after a discovery that listed nothing", async ()
 
 it("looks for a stale catalog again, keeping the listed one meanwhile", async () => {
   const { spawn, sessions } = discoverable();
-  const setup = new ClaudeSetup(spawn);
+  const setup = setupFor(spawn);
   vi.useFakeTimers({ toFake: ["Date"] });
   try {
     await setup.catalog();
@@ -577,7 +588,7 @@ it("bounds a stalled discovery and releases it for an explicit retry", async () 
     exit(null);
   });
   const spawn = vi.fn<Spawn>(checks.spawn);
-  const setup = new ClaudeSetup(spawn);
+  const setup = setupFor(spawn);
   await setup.check();
   spawn.mockResolvedValueOnce({
     write: async () => undefined,
@@ -629,7 +640,7 @@ function releases(
   const claude = fakeSpawn();
   const spawn = async (id: string, options: HostProcessOptions = {}) => {
     const args = options.args ?? [];
-    const version = options.env?.BUZZ_CLAUDE_VERSION ?? state.current;
+    const version = options.version ?? state.current;
     if (id === "claude" && args.includes("stream-json")) {
       if (!quits || version !== quits.version) return claude.spawn(id, options);
       queueMicrotask(() => options.onStderr?.(quits.stderr));
@@ -642,6 +653,9 @@ function releases(
         ),
       };
     }
+    // As Buzz's launcher refuses with no copy.
+    if (id === "claude" && args[0] === "--version" && !version)
+      throw new Error(NOT_INSTALLED);
     let result: { stdout?: string; stderr?: string; code: number } = {
       code: 0,
     };
@@ -653,9 +667,8 @@ function releases(
       if (state.offline) result = { code: 1 };
     } else if (id === "use") state.current = args[0];
     else if (args[0] === "--version")
-      result = !version
-        ? { code: 127 }
-        : version === broken
+      result =
+        version === broken
           ? { stderr: "Killed: 9", code: 137 }
           : { stdout: `${version} (Claude Code)\n`, code: 0 };
     if (id === "use") state.used.push(args.join(" "));
@@ -694,11 +707,11 @@ function releases(
 
 it("installs the latest release once it passes its test", async () => {
   const { spawn, request, state, claude } = releases("2.1.300");
-  const setup = new ClaudeSetup(spawn, request);
+  const setup = setupFor(spawn, request);
   await setup.run("install");
   expect(state.fetched).toEqual([`2.1.300 darwin-arm64 ${CHECKSUM}`]);
   // The test ran the new release, not the copy in use.
-  expect(claude.processes[0]?.options.env?.BUZZ_CLAUDE_VERSION).toBe("2.1.300");
+  expect(claude.processes[0]?.options.version).toBe("2.1.300");
   expect(claude.processes[0]?.killed).toBe(true);
   expect(state.used).toEqual(["2.1.300"]);
   expect(setup.snapshot()).toMatchObject({
@@ -713,7 +726,7 @@ it("keeps the copy in use when a new release fails its test", async () => {
     current: "2.1.280",
     broken: "2.1.300",
   });
-  const setup = new ClaudeSetup(spawn, request);
+  const setup = setupFor(spawn, request);
   await setup.update(false);
   expect(state.fetched).toHaveLength(1);
   expect(state.used).toEqual([]);
@@ -737,7 +750,7 @@ it("says why a new release quit during its test", async () => {
       stderr: "Starting Claude\nError: bypassPermissions is disabled\n",
     },
   });
-  const setup = new ClaudeSetup(spawn, request);
+  const setup = setupFor(spawn, request);
   await setup.update(false);
   expect(state.used).toEqual([]);
   expect(setup.snapshot()).toMatchObject({
@@ -749,13 +762,13 @@ it("says why a new release quit during its test", async () => {
 
 it("does nothing when the copy is already the latest", async () => {
   const { spawn, request, state } = releases("2.1.300", { current: "2.1.300" });
-  await new ClaudeSetup(spawn, request).update(true);
+  await setupFor(spawn, request).update(true);
   expect(state.fetched).toEqual([]);
 });
 
 it("refuses a release older than Buzz needs", async () => {
   const { spawn, request, state } = releases("2.1.100");
-  const setup = new ClaudeSetup(spawn, request);
+  const setup = setupFor(spawn, request);
   await setup.run("install");
   expect(state.fetched).toEqual([]);
   expect(setup.snapshot().output).toContain(
@@ -765,26 +778,11 @@ it("refuses a release older than Buzz needs", async () => {
 
 it("waits for a Claude agent before the first download", async () => {
   const { spawn, request, requests } = releases("2.1.300");
-  const setup = new ClaudeSetup(spawn, request);
+  const setup = setupFor(spawn, request);
   await setup.update(false);
   expect(requests).toEqual([]);
   await setup.update(true);
   expect(requests).toHaveLength(2);
-});
-
-it("starts Claude and its install steps as steps of claude.sh", async () => {
-  const { spawn, calls } = scripted({});
-  const run = withScript(spawn);
-  await run("claude", { args: ["--version"] });
-  await run("use", { args: ["2.1.300"] });
-  await run("platform");
-  await run("claude-protected-arm64", { args: ["--version"] });
-  expect(calls).toEqual([
-    { id: "claude-sh", args: [script, "claude.sh", "run", "--version"] },
-    { id: "claude-sh", args: [script, "claude.sh", "use", "2.1.300"] },
-    { id: "platform", args: [] },
-    { id: "claude-protected-arm64", args: ["--version"] },
-  ]);
 });
 
 /** A Mac on which the host starts the pinned protected copy once
@@ -838,17 +836,13 @@ function pinnedRelease(state: {
 it("installs the pinned protected release only when the host refuses its copy", async () => {
   const signal = new AbortController().signal;
   const present = pinnedRelease({ installed: true });
-  await new ClaudeSetup(present.spawn, present.request).protectedInstalled(
-    signal,
-  );
+  await setupFor(present.spawn, present.request).protectedInstalled(signal);
   expect(present.calls).toEqual([
     "platform",
     "claude-protected-arm64 --version",
   ]);
   const missing = pinnedRelease({ installed: false });
-  await new ClaudeSetup(missing.spawn, missing.request).protectedInstalled(
-    signal,
-  );
+  await setupFor(missing.spawn, missing.request).protectedInstalled(signal);
   expect(missing.calls).toEqual([
     "platform",
     "claude-protected-arm64 --version",
@@ -861,7 +855,7 @@ it("installs the pinned protected release only when the host refuses its copy", 
 it("makes room for the protected check when the host runs all it allows", async () => {
   const { spawn, request, calls } = pinnedRelease({ installed: true, full: 1 });
   const room = vi.fn(async () => true);
-  await new ClaudeSetup(spawn, request).protectedInstalled(
+  await setupFor(spawn, request).protectedInstalled(
     new AbortController().signal,
     room,
   );
@@ -873,35 +867,11 @@ it("makes room for the protected check when the host runs all it allows", async 
   ]);
 });
 
-it("reclaims capacity before the protected check's platform probe", async () => {
-  const fake = pinnedRelease({ installed: true });
-  let full = true;
-  const calls: string[] = [];
-  const spawn: typeof fake.spawn = async (id, options) => {
-    calls.push(id);
-    // The native cap applies to every declared process, including uname.
-    if (full) throw PROCESS_LIMIT;
-    return fake.spawn(id, options);
-  };
-  const room = vi.fn(async () => {
-    full = false;
-    return true;
-  });
-  await expect(
-    new ClaudeSetup(spawn, fake.request).protectedInstalled(
-      new AbortController().signal,
-      room,
-    ),
-  ).resolves.toBeUndefined();
-  expect(room).toHaveBeenCalledTimes(1);
-  expect(calls).toEqual(["platform", "platform", "claude-protected-arm64"]);
-});
-
 it("fails a protected check the full host refuses, without installing", async () => {
   const { spawn, request, calls } = pinnedRelease({ installed: true, full: 2 });
   const room = vi.fn(async () => false);
   await expect(
-    new ClaudeSetup(spawn, request).protectedInstalled(
+    setupFor(spawn, request).protectedInstalled(
       new AbortController().signal,
       room,
     ),
@@ -911,7 +881,7 @@ it("fails a protected check the full host refuses, without installing", async ()
 
 it("checks the pinned copy contained, never the download folder's file", async () => {
   const { spawn, request, pinned } = pinnedRelease({ installed: false });
-  await new ClaudeSetup(spawn, request).protectedInstalled(
+  await setupFor(spawn, request).protectedInstalled(
     new AbortController().signal,
   );
   const protection = {
@@ -928,9 +898,7 @@ it("checks the pinned copy contained, never the download folder's file", async (
 it("fails a protected install whose copy the host still refuses", async () => {
   const { spawn, request } = pinnedRelease({ installed: false, broken: true });
   await expect(
-    new ClaudeSetup(spawn, request).protectedInstalled(
-      new AbortController().signal,
-    ),
+    setupFor(spawn, request).protectedInstalled(new AbortController().signal),
   ).rejects.toThrow("Artifact is unreadable");
 });
 
@@ -940,9 +908,7 @@ it("reports a failed install step without checking the pinned copy again", async
     failed: true,
   });
   await expect(
-    new ClaudeSetup(spawn, request).protectedInstalled(
-      new AbortController().signal,
-    ),
+    setupFor(spawn, request).protectedInstalled(new AbortController().signal),
   ).rejects.toThrow("The protected Claude runtime could not be installed");
   expect(calls).toEqual([
     "platform",
@@ -971,7 +937,7 @@ it("ends a wait cancelled during the pinned copy's preflight", async () => {
   };
   try {
     const caller = new AbortController();
-    const cancelled = new ClaudeSetup(spawn, disk.request).protectedInstalled(
+    const cancelled = setupFor(spawn, disk.request).protectedInstalled(
       caller.signal,
     );
     await checking;
@@ -989,7 +955,7 @@ it("installs the pinned release before a review that needs it", async () => {
     broken: true,
   });
   await expect(
-    new ClaudeSetup(signedIn(spawn), request).review(
+    setupFor(signedIn(spawn), request).review(
       { id: "opus" },
       { system: "Assess.", input: "{}" },
       new AbortController().signal,
@@ -1024,7 +990,7 @@ function heldManifest(disk: ReturnType<typeof pinnedRelease>) {
 it("ends a cancelled wait for the pinned copy while its download continues", async () => {
   const disk = pinnedRelease({ installed: false });
   const manifest = heldManifest(disk);
-  const setup = new ClaudeSetup(disk.spawn, manifest.request);
+  const setup = setupFor(disk.spawn, manifest.request);
   try {
     const first = new AbortController();
     const cancelled = setup.protectedInstalled(first.signal);
@@ -1058,7 +1024,7 @@ it("counts the protected install wait in a review's 60 s budget", async () => {
   const timeout = vi
     .spyOn(AbortSignal, "timeout")
     .mockReturnValue(deadline.signal);
-  const setup = new ClaudeSetup(signedIn(disk.spawn), manifest.request);
+  const setup = setupFor(signedIn(disk.spawn), manifest.request);
   try {
     const reviewing = setup.review(
       { id: "opus" },
@@ -1080,7 +1046,7 @@ it("counts the protected install wait in a review's 60 s budget", async () => {
   );
 });
 
-it("pins the protected release where claude.sh installs it", () => {
+it("pins the protected release where Buzz installs its managed copy", () => {
   const path = `${PROTECTED_CLAUDE_ROOT}/${PROTECTED_CLAUDE_VERSION}/claude`;
   const artifact = { path, sha256: expect.stringMatching(/^[0-9a-f]{64}$/) };
   expect(
@@ -1118,7 +1084,7 @@ function held(disk: ReturnType<typeof releases>, id: string) {
 it("holds a delivery while it downloads the first copy", async () => {
   const disk = releases("2.1.300");
   const { spawn, waiting, release } = held(disk, "install");
-  const setup = new ClaudeSetup(spawn, disk.request);
+  const setup = setupFor(spawn, disk.request);
   const update = setup.update(true);
   await waiting;
   let delivered = false;
@@ -1134,10 +1100,36 @@ it("holds a delivery while it downloads the first copy", async () => {
   expect(setup.snapshot().status).toMatchObject({ version: "2.1.300" });
 });
 
+it("ends a download that is cancelled, without waiting on the host", async () => {
+  const disk = releases("2.1.300");
+  const { spawn, waiting } = held(disk, "install");
+  const setup = setupFor(spawn, disk.request);
+  const update = setup.run("install");
+  await waiting;
+  await setup.cancel();
+  await update;
+  expect(setup.snapshot().output).toContain("Download ended (stopped).");
+  expect(disk.state.used).toEqual([]);
+});
+
+it("says a release is already downloaded when the host has it", async () => {
+  const disk = releases("2.1.300");
+  const native = claudeNative(stepsHost(tmpdir(), disk.spawn));
+  const setup = new ClaudeSetup(disk.spawn, disk.request, {
+    ...native,
+    install: async () => "already-installed",
+  });
+  await setup.run("install");
+  expect(setup.snapshot().output).toContain(
+    "Claude 2.1.300 is already downloaded.\n",
+  );
+  expect(disk.state.used).toEqual(["2.1.300"]);
+});
+
 it("stops holding a delivery when its deadline passes", async () => {
   const disk = releases("2.1.300");
   const { spawn, waiting, release } = held(disk, "install");
-  const setup = new ClaudeSetup(spawn, disk.request);
+  const setup = setupFor(spawn, disk.request);
   const update = setup.update(true);
   await waiting;
   const deadline = new AbortController();
@@ -1151,7 +1143,7 @@ it("stops holding a delivery when its deadline passes", async () => {
 it("does not hold deliveries while it updates a copy in use", async () => {
   const disk = releases("2.1.300", { current: "2.1.280" });
   const { spawn, waiting, release } = held(disk, "install");
-  const setup = new ClaudeSetup(spawn, disk.request);
+  const setup = setupFor(spawn, disk.request);
   const update = setup.update(false);
   await waiting;
   await setup.installed(new AbortController().signal);
@@ -1162,7 +1154,7 @@ it("does not hold deliveries while it updates a copy in use", async () => {
 it("holds a delivery that arrives while it first looks for its copy", async () => {
   const disk = releases("2.1.300");
   const { spawn, waiting, release } = held(disk, "claude");
-  const setup = new ClaudeSetup(spawn, disk.request);
+  const setup = setupFor(spawn, disk.request);
   const update = setup.update(true);
   await waiting;
   let used: string[] | undefined;
@@ -1177,7 +1169,7 @@ it("holds a delivery that arrives while it first looks for its copy", async () =
 
 it("tries the first download again when a mention finds no copy", async () => {
   const disk = releases("2.1.300");
-  const setup = new ClaudeSetup(disk.spawn, disk.request);
+  const setup = setupFor(disk.spawn, disk.request);
   disk.state.offline = true;
   await setup.update(true);
   expect(setup.snapshot().status).toEqual({ state: "missing" });
@@ -1190,7 +1182,7 @@ it("tries the first download again when a mention finds no copy", async () => {
 it("holds a delivery while it updates a copy too old for Buzz", async () => {
   const disk = releases("2.1.300", { current: "2.1.177" });
   const { spawn, waiting, release } = held(disk, "install");
-  const setup = new ClaudeSetup(spawn, disk.request);
+  const setup = setupFor(spawn, disk.request);
   const update = setup.update(false);
   await waiting;
   let delivered = false;
@@ -1207,7 +1199,7 @@ it("holds a delivery while it updates a copy too old for Buzz", async () => {
 it("refuses a delivery when a copy too old for Buzz could not be updated", async () => {
   const disk = releases("2.1.300", { current: "2.1.177" });
   disk.state.offline = true;
-  const setup = new ClaudeSetup(disk.spawn, disk.request);
+  const setup = setupFor(disk.spawn, disk.request);
   await setup.update(false);
   expect(setup.snapshot().status).toEqual({
     state: "outdated",
@@ -1227,13 +1219,11 @@ it("asks for no agent environment variables to install, use or sign in", async (
       return spawn(id, options);
     };
   const { spawn, request, state } = releases("2.1.300");
-  await new ClaudeSetup(watched(spawn), request).run("install");
+  await setupFor(watched(spawn), request).run("install");
   expect(state.used).toEqual(["2.1.300"]);
   const signIn = scripted({ "claude --version": { stdout: "2.1.280\n" } });
   const login = watched(signIn.spawn);
-  await new ClaudeSetup(login, undefined, new InteractiveAuth(login)).run(
-    "sign-in",
-  );
+  await setupFor(login, undefined, new InteractiveAuth(login)).run("sign-in");
   expect(signIn.calls.map((call) => call.args.join(" "))).toContain(
     "auth login",
   );

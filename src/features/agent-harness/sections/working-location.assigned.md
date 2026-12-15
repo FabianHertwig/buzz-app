@@ -1,1 +1,1 @@
-This conversation has its own folder, and it is your working directory. Make changes there. Do not create another worktree, unless a `<workspace-canvas>` states worktree rules that its owner wrote. Other folders that a turn names are for reading.
+This conversation has its own folder, and it is your working directory. Change files there, and create no other worktree unless an owner-written `<workspace-canvas>` says to. Other named folders are for reading.

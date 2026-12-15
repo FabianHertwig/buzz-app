@@ -22,12 +22,27 @@ import {
   updateFailure,
   updateSourceKey,
 } from "../plugins/updates";
+import {
+  recordUpdateNotice,
+  saveShownUpdateTargets,
+  shownUpdateTargets,
+  setUpdateNoticeInterval,
+  updateNoticeWait,
+  useUpdateNoticeInterval,
+  useUpdateNoticeSchedule,
+  type UpdateNoticeInterval,
+} from "../plugins/update-notice-preference";
 import type { AppServices } from "./services";
 import { Button } from "../shared/design-system/ui/Button";
 import { LoadingRegion } from "../shared/design-system/ui/LoadingRegion";
+import { Select } from "../shared/design-system/ui/Select";
+import { SettingsGroup } from "../shared/design-system/ui/SettingsGroup";
 import { ToastNotice } from "../shared/design-system/ui/Toast";
 import {
   MenuItem,
+  MenuPopup,
+  MenuRoot,
+  MenuTrigger,
   MenuSubmenu,
   MenuSubmenuTrigger,
   MenuSubmenuPopup,
@@ -35,17 +50,38 @@ import {
   MenuSeparator,
   MenuTrailing,
 } from "../shared/design-system/ui/Menu";
-import { SquaresFourIcon } from "../shared/design-system/icons";
+import {
+  DownloadIcon,
+  SquaresFourIcon,
+  XIcon,
+} from "../shared/design-system/icons";
+import { IconButton } from "../shared/design-system/ui/IconButton";
+import styles from "./PluginUpdates.module.css";
 import { RecommendationCount } from "./RecommendationCount";
 import { PluginImport } from "./PluginImport";
+import { PluginUpdateBatchReview } from "./PluginUpdateBatchReview";
 import { pluginAccessIncreases } from "./PluginAccessReview";
 import { PluginMenu } from "./PluginMenu";
 
+/** An update the top bar offers, under its installed plugin's name. */
+type AvailableUpdate = {
+  update: PluginUpdate;
+  name: string;
+  /** Its permissions or publisher changed, so the review asks about them. */
+  review: boolean;
+};
 const Context = createContext<{
   updates: readonly PluginUpdate[];
+  available: readonly AvailableUpdate[];
+  /** The update whose click is being prepared into a review. */
+  preparing: string | undefined;
   recommended: readonly string[];
   busy: boolean;
   open(update: PluginUpdate, returnFocus?: () => HTMLElement | null): void;
+  /** Hides updates from the top bar until Buzz restarts or a newer release
+   * arrives. */
+  dismiss(updates: readonly PluginUpdate[]): void;
+  manage(): void;
   /** Plugins the owner asked to check again, while that check runs. */
   checking: readonly string[];
   checkAgain(id: string): Promise<void>;
@@ -129,7 +165,11 @@ export function PluginUpdates({
     // forced check follows its failure.
     let reconnect = false;
     let running = 0;
-    const failed = () => updates.snapshot().some((update) => update.error);
+    // Only a Git check can fail from the connection; a folder error stays.
+    const failed = () =>
+      updates
+        .snapshot()
+        .some((update) => update.error && "repository" in update.source);
     const check = async (force = false) => {
       clearTimeout(timer);
       if (!ready()) return;
@@ -195,6 +235,7 @@ export function PluginUpdates({
     try {
       const checking = store.capability.getSnapshot().status === "checking";
       await store.check(!checking);
+      await store.folderReads();
       if (pendingAction.current !== intent) return;
       const current = store
         .snapshot()
@@ -248,13 +289,13 @@ export function PluginUpdates({
     }
     void continueNotificationAction(intent);
   };
-  const dismiss = (update: PluginUpdate) => {
+  const dismiss = (dismissed: readonly PluginUpdate[]) => {
     const intent = pendingAction.current;
-    if (intent?.update.id === update.id) {
+    if (intent && dismissed.some((update) => update.id === intent.update.id)) {
       clearPendingAction(intent);
       if (intent.queueId) intent.store.capability.cancelQueue(intent.queueId);
     }
-    store?.later(update);
+    for (const update of dismissed) store?.later(update);
   };
   useEffect(() => {
     if (
@@ -427,28 +468,152 @@ export function PluginUpdates({
     setChecking((ids) => (ids.includes(id) ? ids : [...ids, id]));
     try {
       await store.check(true);
+      await store.folderReads();
     } finally {
       setChecking((ids) => ids.filter((item) => item !== id));
     }
   };
+  // New updates reach the top bar at most once per interval; the Profile
+  // menu and Settings list every update.
+  const schedule = useUpdateNoticeSchedule();
+  const [admitted, setAdmitted] = useState<Admissions>(() => new Map());
+  // Notices shown before this start. × in this session ends the restore.
+  const [restored] = useState(() => new Set(Object.keys(shownUpdateTargets())));
+  const [due, setDue] = useState(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a changed interval, another window's notice, the end of the wait or the end of a check admits again.
+  useEffect(() => {
+    if (!store) return;
+    const status = store.capability.getSnapshot().status;
+    // Folder reads stay out of the shared status, but a check isn't done for
+    // notices until its folder results are in.
+    const checking = status === "checking" || store.folderReading();
+    const configured =
+      plugins.snapshot().configuration.status === "ready" &&
+      status !== "unavailable";
+    const next = new Map<string, PluginUpdate>();
+    for (const [id, shown] of admitted) {
+      const current = updates.find((update) => update.id === id);
+      // While configuration recovers in place, the store lists no updates.
+      // A shown notice stays admitted, unseen, until the target can be
+      // checked again.
+      if (!configured) {
+        if (!store.hidden(shown)) next.set(id, shown);
+      }
+      // A notice the person acts on follows the candidate its refresh found.
+      else if (
+        current?.candidate &&
+        !store.hidden(current) &&
+        (pendingUpdate?.id === id || action?.id === id)
+      )
+        next.set(id, current);
+      // A check, a new store, a failed check or a refused review can drop the
+      // candidate until the next check. The notice stays only while the
+      // plugin keeps the same target; a check that finds no release ends it.
+      else if (
+        !current?.candidate &&
+        (current?.error || checking || status === "stale") &&
+        !store.hidden(shown) &&
+        sameTarget(shown, installedTarget(plugins, id))
+      )
+        next.set(id, shown);
+    }
+    // Shown notices are saved so they survive a restart; × hides one only
+    // until then. The same rules end a saved notice: a changed target, or a
+    // check that finds no release.
+    const saved = shownUpdateTargets();
+    const shown: Record<string, string> = {};
+    for (const [id, key] of Object.entries(saved)) {
+      const target = configured ? installedTarget(plugins, id) : undefined;
+      const current = updates.find((update) => update.id === id);
+      if (
+        !configured ||
+        (target &&
+          targetKey(target) === key &&
+          (current?.candidate ||
+            current?.error ||
+            checking ||
+            status === "stale"))
+      )
+        shown[id] = key;
+      else restored.delete(id);
+    }
+    const waiting: PluginUpdate[] = [];
+    for (const update of updates) {
+      if (update.candidate && store.hidden(update)) restored.delete(update.id);
+      if (!update.candidate || store.hidden(update) || next.has(update.id))
+        continue;
+      if (
+        onScreen(admitted, store, update) ||
+        (restored.has(update.id) && shown[update.id] === targetKey(update))
+      )
+        next.set(update.id, update);
+      else waiting.push(update);
+    }
+    const wait = waiting.length ? updateNoticeWait() : 0;
+    // A check publishes each plugin's result as it arrives. Admit them as one
+    // batch when the check ends, so the first doesn't hold back the rest.
+    if (waiting.length && !wait && !checking) {
+      for (const update of waiting) next.set(update.id, update);
+      recordUpdateNotice();
+    }
+    for (const [id, update] of next) shown[id] = targetKey(update);
+    if (JSON.stringify(shown) !== JSON.stringify(saved))
+      saveShownUpdateTargets(shown);
+    if (!sameAdmissions(admitted, next)) setAdmitted(next);
+    if (!wait) return;
+    const timer = setTimeout(() => setDue((count) => count + 1), wait);
+    return () => clearTimeout(timer);
+  }, [
+    store,
+    updates,
+    state,
+    queueRevision,
+    pendingUpdate,
+    action,
+    admitted,
+    schedule,
+    due,
+  ]);
+  // A failed check stays on its Settings row. A dismissed update stays in the
+  // Profile menu and Settings. An update under review stays listed, so the
+  // top-bar action keeps its shape and can take focus back.
   const visibleUpdates = updates.filter(
     (update) =>
-      // A failed check stays on its Settings row.
       update.candidate &&
-      (!store?.hidden(update) || pendingUpdate?.id === update.id) &&
-      update.id !== action?.id,
+      ((!!store &&
+        !store.hidden(update) &&
+        onScreen(admitted, store, update)) ||
+        update.id === pendingUpdate?.id ||
+        update.id === action?.id),
   );
-  const notices =
+  // A clicked update stays offered while it is prepared, even if a check
+  // retires its candidate meanwhile.
+  const offered =
     pendingUpdate &&
-    pendingUpdate.id !== action?.id &&
     !visibleUpdates.some((update) => update.id === pendingUpdate.id)
       ? [...visibleUpdates, pendingUpdate]
       : visibleUpdates;
+  const available = offered.map((update) => ({
+    update,
+    name:
+      catalog?.plugins.find((p) => p.manifest.id === update.id)?.manifest
+        .name ?? update.id,
+    review: needsReview(update),
+  }));
   return (
     <Context
       value={{
         updates,
+        available,
+        preparing: pendingUpdate?.id,
         open,
+        dismiss,
+        manage: () =>
+          void navigation.open({
+            version: 1,
+            kind: "settings",
+            section: "plugins",
+          }),
         checking,
         checkAgain,
         busy: state.busy || !!action || !!pendingUpdate,
@@ -486,44 +651,15 @@ export function PluginUpdates({
           }}
         />
       )}
-      {notices.map((update) => {
-        const plugin = catalog?.plugins.find(
-          (p) => p.manifest.id === update.id,
-        );
-        const name = plugin?.manifest.name ?? update.id;
-        const manage = {
-          label: `Manage ${name} update checks`,
-          open: () => openPluginSettings(update.id),
-        };
-        const review = needsReview(update);
-        return (
-          <ToastNotice
-            key={update.id}
-            title={`Update ${name}`}
-            description="Save unfinished forms and stop active plugin workers first. Updating an enabled plugin reloads it immediately."
-            tone="info"
-            onDismiss={() => dismiss(update)}
-            closeLabel="Dismiss plugin update notice"
-            navigation={manage}
-          >
-            <Button
-              size="sm"
-              disabled={state.busy || !!action || !!pendingUpdate}
-              focusableWhenDisabled={pendingUpdate?.id === update.id}
-              onClick={() => open(update)}
-            >
-              {pendingUpdate?.id === update.id
-                ? "Preparing update…"
-                : review
-                  ? "Review permissions"
-                  : "Update and reload"}
-            </Button>
-            <Button size="sm" onClick={() => dismiss(update)}>
-              Later
-            </Button>
-          </ToastNotice>
-        );
-      })}
+      {plugins.imports && (
+        <PluginUpdateBatchReview
+          batch={installRequests.urlUpdates}
+          state={state}
+          onUpdated={(updated) =>
+            setRecovering((ids) => [...new Set([...ids, ...updated])])
+          }
+        />
+      )}
       {validAction && catalog && (
         <PluginImport
           key={`${action.id}:${updateSourceKey(action.source)}:${action.token}`}
@@ -594,6 +730,64 @@ export function PluginUpdates({
   );
 }
 
+type Admissions = ReadonlyMap<string, PluginUpdate>;
+const noticeKey = (update: PluginUpdate) =>
+  JSON.stringify([
+    updateSourceKey(update.source),
+    update.candidate?.revision,
+    update.candidate?.publisher ?? null,
+  ]);
+type Target = Pick<
+  PluginUpdate,
+  "installedRevision" | "installedPublisher" | "source" | "updateChoice"
+>;
+/** What the plugin runs and where it checks, from the catalog. */
+const installedTarget = (
+  plugins: PluginManager,
+  id: string,
+): Target | undefined => {
+  const { configuration } = plugins.snapshot();
+  const plugin =
+    configuration.status === "ready"
+      ? configuration.catalog.plugins.find((item) => item.manifest.id === id)
+      : undefined;
+  const source = pluginUpdateSource(plugins, id);
+  return plugin && source
+    ? {
+        installedRevision: plugin.revision,
+        installedPublisher: plugin.publisher ?? null,
+        source,
+        updateChoice: plugin.updateChecks ?? null,
+      }
+    : undefined;
+};
+const targetKey = (target: Target) =>
+  JSON.stringify([
+    target.installedRevision,
+    target.installedPublisher,
+    updateSourceKey(target.source),
+    target.updateChoice,
+  ]);
+const sameTarget = (a: Target, b: Target | undefined) =>
+  !!b && targetKey(a) === targetKey(b);
+/** A plugin's notice, once shown, takes its newer releases in place until
+ * Later hides it. A release for a changed target (installed release, source
+ * or check choice) waits for the next interval. */
+const onScreen = (
+  admitted: Admissions,
+  store: Updates,
+  update: PluginUpdate,
+) => {
+  const shown = admitted.get(update.id);
+  return (
+    !!shown &&
+    sameTarget(shown, update) &&
+    (noticeKey(shown) === noticeKey(update) || !store.hidden(shown))
+  );
+};
+const sameAdmissions = (a: Admissions, b: Admissions) =>
+  a.size === b.size && [...b].every(([id, update]) => a.get(id) === update);
+
 const automaticKey = (change: ManagedChange) =>
   `${change.id}:${change.revision}`;
 
@@ -658,6 +852,158 @@ export function PluginUpdatesMenu({
   );
 }
 
+/** Top-bar update action, beside Buzz's own, while plugin updates are
+ * available. One update opens its review; several share a menu so the top
+ * bar stays compact. Hover or focus reveals a dismiss button that hides the
+ * offered updates until Buzz restarts or a newer release; they stay in the
+ * Profile menu and Settings. */
+export function PluginUpdateAction() {
+  const context = useContext(Context);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const root = useRef<HTMLSpanElement>(null);
+  const returnFocus = () => trigger.current;
+  const available = context?.available ?? [];
+  if (!context || !available.length) return null;
+  const { busy, preparing, open } = context;
+  const [only] = available;
+  // The dismiss half follows the action half: inert while Buzz is busy with
+  // something else, and still offered while a click is being prepared.
+  const dismissButton = (label: string, pending: boolean) => (
+    <IconButton
+      data-dismiss-action=""
+      size="sm"
+      variant="prominent"
+      aria-label={label}
+      title={label}
+      disabled={busy && !pending}
+      icon={<XIcon size={16} />}
+      onClick={() => {
+        // The action unmounts once dismissed, so hand focus to a neighbour.
+        focusNextTopBarControl(root.current);
+        context.dismiss(available.map(({ update }) => update));
+      }}
+    />
+  );
+  if (available.length === 1 && only) {
+    const pending = preparing === only.update.id;
+    const label = pending
+      ? `Preparing ${only.name} update`
+      : only.review
+        ? `Review permissions to update ${only.name}`
+        : only.update.installedEnabled
+          ? `Update ${only.name}. ${only.name} reloads after you confirm.`
+          : `Update ${only.name}. You confirm before it installs.`;
+    return (
+      <span
+        ref={root}
+        data-buzz-ui=""
+        className={`buzz-split-button ${styles.action}`}
+        data-variant="prominent"
+        data-joined="reveal"
+      >
+        <Button
+          ref={trigger}
+          size="sm"
+          variant="prominent"
+          aria-label={label}
+          title={label}
+          disabled={busy}
+          loading={pending}
+          focusableWhenDisabled={pending}
+          onClick={() => open(only.update, returnFocus)}
+        >
+          <DownloadIcon size={16} />
+          <ActionLabel text={`Update ${only.name}`} />
+        </Button>
+        {dismissButton(`Dismiss ${only.name} update`, pending)}
+      </span>
+    );
+  }
+  const pending = available.find(({ update }) => update.id === preparing);
+  const action = `Update ${available.length} plugins`;
+  const label = pending ? `Preparing ${pending.name} update` : action;
+  return (
+    <span
+      ref={root}
+      data-buzz-ui=""
+      className={`buzz-split-button ${styles.action}`}
+      data-variant="prominent"
+      data-joined="reveal"
+    >
+      <MenuRoot>
+        <MenuTrigger
+          ref={trigger}
+          disabled={busy}
+          render={(props) => (
+            <Button
+              {...props}
+              size="sm"
+              variant="prominent"
+              aria-label={label}
+              title={label}
+              disabled={busy}
+              loading={!!pending}
+              focusableWhenDisabled={!!pending}
+            >
+              <DownloadIcon size={16} />
+              <ActionLabel text={action} />
+            </Button>
+          )}
+        />
+        <MenuPopup align="end">
+          {available.map(({ update, name }) => (
+            <MenuItem
+              key={update.id}
+              disabled={busy}
+              onClick={() => open(update, returnFocus)}
+            >
+              Update {name}
+            </MenuItem>
+          ))}
+          <MenuSeparator />
+          <MenuItem onClick={context.manage}>Manage plugins</MenuItem>
+        </MenuPopup>
+      </MenuRoot>
+      {dismissButton("Dismiss plugin updates", !!pending)}
+    </span>
+  );
+}
+
+/** The action's text. Its resting width is held by a hidden copy, so the
+ * revealed dismiss takes space from the text, which truncates, instead of
+ * widening the action. */
+function ActionLabel({ text }: { text: string }) {
+  return (
+    <span className={styles.label} data-text={text}>
+      <span>{text}</span>
+    </span>
+  );
+}
+
+/** Focuses the first control after `action` in the top bar that takes
+ * focus, or else the nearest one before it. */
+function focusNextTopBarControl(action: HTMLElement | null) {
+  const bar = action?.parentElement;
+  if (!action || !bar) return;
+  const controls = [
+    ...bar.querySelectorAll<HTMLElement>(
+      "button:not(:disabled), a[href], [tabindex]",
+    ),
+  ].filter((control) => !action.contains(control) && control.tabIndex >= 0);
+  const following = controls.filter(
+    (control) =>
+      action.compareDocumentPosition(control) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+  const preceding = controls
+    .filter((control) => !following.includes(control))
+    .reverse();
+  for (const control of [...following, ...preceding]) {
+    control.focus();
+    if (document.activeElement === control) return;
+  }
+}
+
 /** A failed check, on its plugin's row in Settings → Plugins: what happened,
  * Check again, and Git's text behind Details. Check again clears it while
  * the check runs. Nothing shows outside `PluginUpdates`. */
@@ -720,5 +1066,35 @@ export function PluginUpdateFailure({
         </details>
       )}
     </div>
+  );
+}
+
+const noticeChoices: readonly {
+  value: UpdateNoticeInterval;
+  label: string;
+}[] = [
+  { value: "1h", label: "Every hour" },
+  { value: "2h", label: "Every 2 hours" },
+  { value: "4h", label: "Every 4 hours" },
+  { value: "1d", label: "Once a day" },
+];
+
+/** How often automatic plugin update notices may appear on this device. */
+export function PluginUpdateNoticeSetting() {
+  const interval = useUpdateNoticeInterval();
+  return (
+    <SettingsGroup>
+      <Select
+        variant="preference"
+        label="Update notices"
+        description="A new plugin update shows in the top bar at most this often. The Plugins menu lists every available update."
+        value={interval}
+        groups={[{ label: "", options: noticeChoices }]}
+        onValueChange={(value) => {
+          const choice = noticeChoices.find((item) => item.value === value);
+          if (choice) setUpdateNoticeInterval(choice.value);
+        }}
+      />
+    </SettingsGroup>
   );
 }

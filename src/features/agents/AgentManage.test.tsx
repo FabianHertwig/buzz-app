@@ -54,6 +54,49 @@ it("deletes after confirming, and keeps the dialog open with the error when Dele
   expect(remove).toHaveBeenCalledWith(agent.key);
 });
 
+it("offers Remove from Buzz anyway with the provider's error once its provider can't remove it", async () => {
+  const user = userEvent.setup();
+  const stranded =
+    "Ada was hidden in this community, but couldn't be shut down: Agent not found.";
+  const removeFromBuzz = vi.fn<Agents["removeFromBuzz"]>(async () => {});
+  const onRemoved = vi.fn();
+  render(
+    <AgentDelete
+      agents={{ removeFromBuzz, memberships: () => [] } as unknown as Agents}
+      agent={{ ...agent, place: "hosted", strandedError: stranded }}
+      onRemoved={onRemoved}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "Delete agent" }));
+  expect(screen.getByRole("alert")).toHaveTextContent(stranded);
+  expect(screen.getByText(/without deleting it remotely/)).toBeVisible();
+  await user.click(
+    screen.getByRole("button", { name: "Remove from Buzz anyway" }),
+  );
+  await vi.waitFor(() => expect(onRemoved).toHaveBeenCalledOnce());
+  expect(removeFromBuzz).toHaveBeenCalledWith(agent.key);
+});
+
+it("forgets a failed Delete's error when its dialog closes", async () => {
+  const user = userEvent.setup();
+  const remove = vi
+    .fn<Agents["remove"]>()
+    .mockRejectedValueOnce(new Error("Credential store refused"));
+  render(
+    <AgentDelete
+      agents={{ remove, memberships: () => [] } as unknown as Agents}
+      agent={agent}
+      onRemoved={vi.fn()}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "Delete agent" }));
+  await user.click(screen.getByRole("button", { name: "Delete" }));
+  expect(await screen.findByRole("alert")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  await user.click(screen.getByRole("button", { name: "Delete agent" }));
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
 it("retries an unchecked archive state and shows what is left", async () => {
   const user = userEvent.setup();
   const unarchive = vi

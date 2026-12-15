@@ -1,18 +1,30 @@
 // Installed fixture code only; app composition, manager, contributions and UI remain production.
+import { newChatFixture } from "./new-chat-fixture";
 import { soloRegionFixture } from "./solo-region-fixture";
 import { companionPlugins } from "./companion-fixture";
 import { trailingBrief, trailingCard } from "./trailing-fixture";
 import { AsideWidget, type AsideSize } from "./aside-fixture";
 import * as shortcutCounter from "../../examples/plugins/shortcut-counter/plugin.js";
 import shortcutManifest from "../../examples/plugins/shortcut-counter/manifest.json";
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { flushSync } from "react-dom";
 import type { BundledPlugin } from "../../src/plugins/manager";
 import type { Navigation } from "../../src/features/navigation/controller";
 import type { PageProps } from "../../src/features/pages/service";
 import type { PageNavigation } from "../../src/features/navigation/service";
-import type { PageTabTarget } from "../../src/features/conversation/contracts";
+import type {
+  ConversationWorkspaceHandle,
+  PageTabTarget,
+  WorkspaceMessageTarget,
+} from "../../src/features/conversation/contracts";
 import type { RelayData } from "../../src/features/relay/service";
+import { ModelPicker } from "../../src/features/agents/ModelPicker";
 import { PanelSubview } from "../../src/features/panels/PanelSubview";
 import { FolderOpenIcon } from "../../src/shared/design-system/icons";
 import type { PanelProps } from "../../src/features/panels/service";
@@ -20,9 +32,26 @@ import type { NotificationInput } from "../../src/features/notifications/service
 
 function DrillInFixture({ target, context }: PanelProps) {
   const [log, setLog] = useState(false);
+  const [model, setModel] = useState("");
   return (
     <>
       <p>Wrong match</p>
+      {target.endsWith("/model-settings") && (
+        <div style={{ padding: "14rem 0 20rem" }}>
+          <ModelPicker
+            models={Array.from({ length: 9 }, (_, i) => ({
+              id: `gpt-6.${i}`,
+              label: `GPT-6.${i} Codex`,
+              description:
+                "Fast, go-to model for coding and everyday work, with extra context.",
+            }))}
+            value={model}
+            defaultModel="gpt-6.2"
+            defaultLabel="Codex default"
+            onChange={setModel}
+          />
+        </div>
+      )}
       <input aria-label="Panel draft" defaultValue="" />
       <button
         type="button"
@@ -63,17 +92,31 @@ declare global {
     fixtureNotify?: (input: NotificationInput) => Promise<boolean>;
     /** Adds or removes the reader's aside in place; undefined follows the route. */
     fixtureAside?: (size: AsideSize | null | undefined) => void;
+    fixtureReplyHold?: (held: boolean) => void;
+    /** Set when the workspace refused the card's Open source message. */
+    fixtureOpenSourceRefused?: true;
     fixturePageBroken?: boolean;
     fixtureSidebarWorkIconThrows?: boolean;
     fixtureSidebarRecovery?: boolean;
+    /** Adds a tall sidebar card registered without a header. */
+    fixtureHeaderlessCard?: boolean;
+    /** Adds headerless and titled sidebar cards registered with `padding: false`. */
+    fixtureUnpaddedCards?: boolean;
     delayFixture?: { started: boolean; release?: () => void };
     stopFixtureDependency?: () => Promise<void>;
     startFixtureDependency?: () => void;
     capturedPendingRequest?: PageNavigation | undefined;
     pendingMounted?: boolean;
     fixtureRelay?: RelayData;
+    fixtureReload?: { commands: number; mounts: number };
     revocationProbe?: "complete" | "resolve";
     revocationAccepted?: boolean;
+    fixtureMessageLinks?: {
+      mode: "match" | "decline" | "fail" | "invalid" | "hold";
+      seen: unknown[];
+      signal?: AbortSignal;
+      release?: () => void;
+    };
   }
 }
 declare module "@deepseek-ai/cordis" {
@@ -138,13 +181,152 @@ function SidebarWorkIcon() {
   return <FolderOpenIcon aria-hidden="true" />;
 }
 
-// Full-window paint, so any pixel the shell leaves uncovered shows which wins.
-const fill = (background: string, zIndex?: number) => () => (
-  <div style={{ position: "absolute", inset: 0, background, zIndex }} />
-);
+function MessageDestinationDraft({ companion }: Pick<PageProps, "companion">) {
+  const [note, setNote] = useState("");
+  return (
+    <>
+      <p>Contributed message destination</p>
+      <input
+        aria-label="Destination draft"
+        value={note}
+        onChange={(event) => setNote(event.currentTarget.value)}
+      />
+      {companion}
+    </>
+  );
+}
+
+// A page that claims message links; with offerThreadOpens it is also offered
+// the threads the reader opens.
+function messageLinkFixture(
+  id: string,
+  name: string,
+  offerThreadOpens: boolean,
+): BundledPlugin {
+  return {
+    manifest: {
+      id,
+      name,
+      apiVersion: 1,
+    },
+    enabledByDefault: false,
+    module: {
+      inject: ["pages"],
+      apply(ctx) {
+        const control: NonNullable<Window["fixtureMessageLinks"]> = {
+          mode: "match",
+          seen: [],
+        };
+        window.fixtureMessageLinks = control;
+        ctx.pages.register({
+          id: "message",
+          title: "Message link fixture",
+          companion: true,
+          component: function MessageDestination({ companion, navigation }) {
+            const target = navigation?.target;
+            const messageId = target?.kind === "page" && target.route?.params;
+            if (typeof messageId !== "string")
+              return <p role="alert">This message address is invalid.</p>;
+            return (
+              <MessageDestinationDraft key={messageId} companion={companion} />
+            );
+          },
+          route: {
+            version: 1,
+            validate: (params) => typeof params === "string",
+            ...(offerThreadOpens && { offerThreadOpens }),
+            async resolveMessageLink(link, signal) {
+              control.seen.push(link);
+              control.signal = signal;
+              if (control.mode === "decline") return undefined;
+              if (control.mode === "fail")
+                throw new Error("Fixture declined with error");
+              if (control.mode === "invalid") return { scope: null };
+              if (control.mode === "hold")
+                await new Promise<void>((release) => {
+                  control.release = release;
+                });
+              return link.messageId;
+            },
+          },
+        });
+      },
+    },
+  };
+}
 
 export const fixturePlugins: readonly BundledPlugin[] = [
+  messageLinkFixture("fixture.message-link", "Message link fixture", true),
+  messageLinkFixture(
+    "fixture.message-link-only",
+    "Message link only fixture",
+    false,
+  ),
   soloRegionFixture,
+  newChatFixture,
+  {
+    manifest: {
+      id: "fixture.details-policy",
+      name: "Details policy fixture",
+      apiVersion: 1,
+    },
+    module: {
+      inject: ["conversation"],
+      apply(ctx) {
+        // Opens only messages written for it, so other journeys are unchanged:
+        // each kind of conversation opens its own prefix.
+        const prefixes = {
+          channel: "Policy brief",
+          solo: "Solo policy brief",
+          dm: "DM policy brief",
+        };
+        ctx.conversation.registerDetailsPolicy({
+          id: "policy-brief",
+          title: "Policy briefs",
+          opensByDefault: (message, { conversationKind }) =>
+            message.content.startsWith(prefixes[conversationKind])
+              ? true
+              : undefined,
+        });
+      },
+    },
+  },
+  {
+    manifest: {
+      id: "fixture.row-button",
+      name: "Row button fixture",
+      apiVersion: 1,
+    },
+    module: {
+      inject: ["panels"],
+      apply(ctx) {
+        const params = new URL(location.href).searchParams;
+        if (!params.has("channel-row-button")) return;
+        // The menu item and the row button have their own eligibility:
+        // channels in row-button-off keep the item but lose the button.
+        const off = params.getAll("row-button-off");
+        ctx.panels.register({
+          id: "row-button-panel",
+          title: "New sketch",
+          matches: () => false,
+          channelPlacement: "side",
+          channelMenu: {
+            label: "New sketch",
+            eligible: () => !params.has("row-button-ineligible"),
+            rowButton: {
+              text: "Sketch",
+              eligible: (channel) => !off.includes(channel.id),
+            },
+          },
+          component: ({ target }) => (
+            <p data-fixture-row-button-panel={target}>
+              New sketch for {target}
+            </p>
+          ),
+        });
+      },
+    },
+  },
   {
     manifest: {
       id: "fixture.notices",
@@ -167,25 +349,6 @@ export const fixturePlugins: readonly BundledPlugin[] = [
             notices.show({ title: `Answered ${answer ?? "nothing"}` }),
           );
         void notices?.show({ title: "Fixture is waiting" });
-      },
-    },
-  },
-  {
-    manifest: {
-      id: "fixture.backdrops",
-      name: "Backdrop fixture",
-      apiVersion: 1,
-    },
-    enabledByDefault: false,
-    module: {
-      apply(ctx) {
-        const backdrops = ctx.reflect.get("backdrops");
-        // The earlier layer raises its content; the later one must still win.
-        backdrops?.register({
-          id: "under",
-          component: fill("rgb(255 0 0)", 1),
-        });
-        backdrops?.register({ id: "over", component: fill("rgb(0 0 255)") });
       },
     },
   },
@@ -243,6 +406,14 @@ export const fixturePlugins: readonly BundledPlugin[] = [
               id: "reverse",
               label: "Reverse name",
               compare: (a, b) => b.label.localeCompare(a.label),
+            },
+          ],
+          sortModifiers: [
+            {
+              id: "beta-first",
+              label: "Beta first",
+              compare: (a, b) =>
+                Number(b.id === "beta") - Number(a.id === "beta"),
             },
           ],
         });
@@ -303,6 +474,52 @@ export const fixturePlugins: readonly BundledPlugin[] = [
             pageId: "channels",
           }),
         });
+        if (window.fixtureHeaderlessCard)
+          ctx.reflect.get("sidebarSections")?.registerCard?.({
+            id: "agenda",
+            title: "Agenda",
+            header: false,
+            component: AgendaCardFixture,
+          });
+        if (window.fixtureUnpaddedCards) {
+          ctx.reflect.get("sidebarSections")?.registerCard?.({
+            id: "bleed-scene",
+            title: "Scene",
+            header: false,
+            padding: false,
+            component: () => (
+              <div
+                data-bleed-body="headerless"
+                style={{
+                  minHeight: "7rem",
+                  background: "var(--surface-sidebar-selected)",
+                  color: "var(--text-sidebar-selected)",
+                  padding: "var(--space-3)",
+                }}
+              >
+                Headerless bleed
+              </div>
+            ),
+          });
+          ctx.reflect.get("sidebarSections")?.registerCard?.({
+            id: "bleed-titled",
+            title: "Live preview",
+            padding: false,
+            component: () => (
+              <div
+                data-bleed-body="titled"
+                style={{
+                  minHeight: "6rem",
+                  background: "var(--surface-sidebar-selected)",
+                  color: "var(--text-sidebar-selected)",
+                  padding: "var(--space-3)",
+                }}
+              >
+                Titled bleed
+              </div>
+            ),
+          });
+        }
       },
     },
   },
@@ -505,8 +722,24 @@ export const fixturePlugins: readonly BundledPlugin[] = [
               ? (route.route?.params as PageTabTarget & {
                   trailing?: "none" | "short" | "long";
                   aside?: AsideSize;
+                  hold?: boolean;
+                  /** The message the trailing card is about. */
+                  source?: WorkspaceMessageTarget;
+                  /** Each item gets its own workspace, as an item page does. */
+                  item?: string;
                 })
               : undefined;
+          // A page confirming its target holds replies until it releases them.
+          const [replyHold, setReplyHold] = useState<boolean>();
+          useEffect(() => {
+            window.fixtureReplyHold = setReplyHold;
+            return () => {
+              delete window.fixtureReplyHold;
+            };
+          }, []);
+          const held =
+            ctx.conversation.workspaceSlots?.replyHold === true &&
+            (replyHold ?? !!params?.hold);
           const trailing = params?.trailing;
           // A plugin adds or removes its aside in place, as its content arrives.
           const [shownAside, setShownAside] = useState<AsideSize | null>();
@@ -526,19 +759,34 @@ export const fixturePlugins: readonly BundledPlugin[] = [
           // The route's own target, kept stable across renders.
           const target = useMemo(() => {
             if (!params) return undefined;
-            const { trailing: _, aside: __, ...target } = params;
+            const {
+              trailing: _,
+              aside: __,
+              hold: ___,
+              item: ____,
+              source: _____,
+              ...target
+            } = params;
             return target;
           }, [params]);
-          // Approving removes the card in place, as a plugin's decision does.
+          // Approving removes the card in place, as a plugin's own card does.
           const [approved, setApproved] = useState<string>();
+          const workspace = useRef<ConversationWorkspaceHandle>(null);
+          const source = params?.source;
           const card = useMemo(
             () =>
               trailing &&
               trailing !== approved &&
-              trailingCard(trailingBrief(trailing), () =>
-                setApproved(trailing),
+              trailingCard(
+                trailingBrief(trailing),
+                () => setApproved(trailing),
+                source &&
+                  (() => {
+                    if (!workspace.current?.openMessage(source))
+                      window.fixtureOpenSourceRefused = true;
+                  }),
               ),
-            [trailing, approved],
+            [trailing, approved, source],
           );
           useEffect(() => {
             if (connection.status === "ready" && Workspace && params)
@@ -579,11 +827,17 @@ export const fixturePlugins: readonly BundledPlugin[] = [
               )}
               <div style={{ flex: 1, minHeight: 0 }}>
                 <Workspace
-                  id="reader-fixture"
+                  id={
+                    params.item
+                      ? `reader-fixture:${params.item}`
+                      : "reader-fixture"
+                  }
                   session={connection.session}
                   scope={connection.scope}
                   label="Transcript fixture"
                   target={target as PageTabTarget}
+                  ref={workspace}
+                  {...(held ? { replyHold: true } : {})}
                   {...(card ? { trailing: card } : {})}
                   {...(asideSize
                     ? {
@@ -777,8 +1031,40 @@ export const fixturePlugins: readonly BundledPlugin[] = [
             return () => listeners.delete(listener);
           },
           settings: "setup",
-          component: ({ url }) => (
-            <p data-tracker-card>Tracker issue {new URL(url).pathname}</p>
+          component: ({ url, dismiss }) => (
+            <p data-tracker-card>
+              Tracker issue {new URL(url).pathname}
+              {dismiss ? (
+                <button
+                  type="button"
+                  aria-label="Remove preview"
+                  onClick={() => void dismiss()}
+                >
+                  Remove
+                </button>
+              ) : null}
+            </p>
+          ),
+        });
+        // A web-card stand-in the composer draws for a draft, as tall as one.
+        ctx.conversation.registerLinkPreview({
+          id: "pages",
+          title: "Pages",
+          matches: (url) => new URL(url).host === "pages.example",
+          drafts: true,
+          component: ({ url, dismiss }) => (
+            <p data-page-card style={{ width: "24rem", height: "98px" }}>
+              <a href={url}>Page {new URL(url).pathname}</a>
+              {dismiss ? (
+                <button
+                  type="button"
+                  aria-label="Remove preview"
+                  onClick={() => void dismiss()}
+                >
+                  Remove
+                </button>
+              ) : null}
+            </p>
           ),
         });
         function TrackerSetup() {
@@ -806,5 +1092,131 @@ export const fixturePlugins: readonly BundledPlugin[] = [
       },
     },
   },
+  {
+    manifest: {
+      id: "fixture.surface-reload",
+      name: "Reload fixture",
+      apiVersion: 1,
+    },
+    enabledByDefault: false,
+    module: {
+      inject: ["pages", "shortcuts"],
+      apply(ctx) {
+        const observed = { commands: 0, mounts: 0 };
+        window.fixtureReload = observed;
+        ctx.shortcuts.onReload?.(() => {
+          observed.commands++;
+        });
+        let counts = { first: 0, second: 0 };
+        const listeners = new Set<() => void>();
+        const subscribe = (listener: () => void) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        };
+        const bump = (which: keyof typeof counts) => {
+          counts = { ...counts, [which]: counts[which] + 1 };
+          for (const listener of [...listeners]) listener();
+        };
+        function ReloadSurface({
+          which,
+          title,
+          navigation,
+        }: {
+          which: keyof typeof counts;
+          title: string;
+          navigation?: PageNavigation;
+        }) {
+          useEffect(() => {
+            observed.mounts++;
+          }, []);
+          const snapshot = useSyncExternalStore(subscribe, () => counts);
+          const [consume, setConsume] = useState(true);
+          const [draft, setDraft] = useState("");
+          const consumeRef = useRef(consume);
+          consumeRef.current = consume;
+          useEffect(
+            () =>
+              navigation?.onReload?.(() => {
+                if (!consumeRef.current) return false;
+                bump(which);
+                return true;
+              }),
+            [navigation, which],
+          );
+          return (
+            <section>
+              <h1>{title}</h1>
+              <output>
+                {`First reloads: ${snapshot.first}; Second reloads: ${snapshot.second}`}
+              </output>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={consume}
+                  onChange={(event) => setConsume(event.target.checked)}
+                />
+                Handle reload
+              </label>
+              <label>
+                {`${title} draft`}
+                <input
+                  aria-label={`${title} draft`}
+                  value={draft}
+                  onChange={(event) => setDraft(event.target.value)}
+                />
+              </label>
+            </section>
+          );
+        }
+        ctx.pages.register({
+          id: "first",
+          title: "Reload surface A",
+          primary: true,
+          component: ({ navigation }) => (
+            <ReloadSurface
+              which="first"
+              title="Reload surface A"
+              navigation={navigation}
+            />
+          ),
+        });
+        ctx.pages.register({
+          id: "second",
+          title: "Reload surface B",
+          primary: true,
+          component: ({ navigation }) => (
+            <ReloadSurface
+              which="second"
+              title="Reload surface B"
+              navigation={navigation}
+            />
+          ),
+        });
+      },
+    },
+  },
   ...companionPlugins,
 ];
+
+/** A card body tall enough that a preview sized to it would show. */
+function AgendaCardFixture() {
+  const [prepared, setPrepared] = useState(false);
+  return (
+    <div className="grid gap-2 py-2">
+      {["Standup", "Design review", "Planning", "Retro", "Demo"].map((item) => (
+        <p key={item} className="m-0">
+          {item}
+        </p>
+      ))}
+      <label>
+        <input
+          type="checkbox"
+          checked={prepared}
+          onChange={(event) => setPrepared(event.currentTarget.checked)}
+        />{" "}
+        Prepared
+      </label>
+      <input aria-label="Agenda note" />
+    </div>
+  );
+}

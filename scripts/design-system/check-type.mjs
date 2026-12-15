@@ -41,6 +41,7 @@ const VIEWER = fileURLToPath(
 const SIZE_ROLES = [
   "label",
   "label-sm",
+  "card-title",
   "caption",
   "display",
   "title",

@@ -4,6 +4,7 @@ import {
   threadBody,
   THREAD_CHANNEL,
   THREAD_REPLIES,
+  threadHistory,
 } from "./thread-corpus.mjs";
 
 const names = Array.from({ length: 40 }, (_, i) => `Person ${i + 1}`);
@@ -38,4 +39,16 @@ test("mixes plain prose, Markdown, mentions, links and quotes", () => {
   expect(share(/https:\/\/example\.com\//)).toBeGreaterThan(0.8);
   expect(share(/^> /m)).toBeGreaterThan(0.15);
   expect(share(/`retry\(\)`/)).toBeGreaterThan(0.8);
+});
+
+test("history is complete once a served page reaches the oldest reply", () => {
+  const replies = Array.from({ length: 70 }, (_, i) => ({ created_at: i }));
+  const page = (limit, until) => ({
+    filter: { thread_window: true, "#e": ["root"], limit, until },
+  });
+  const app = { report: { queries: [page(10), page(50, 60)] } };
+  const pages = () => threadHistory(app, { id: "root" }, replies);
+  expect(pages()).toEqual({ pages: 2, complete: false });
+  app.report.queries.push(page(50, 10));
+  expect(pages()).toEqual({ pages: 3, complete: true });
 });

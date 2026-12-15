@@ -24,7 +24,7 @@ Plugins run on Cordis (`@deepseek-ai/cordis`), a small library for services and
 lifetimes. Each plugin gets a Cordis context, `ctx`:
 
 - **Services.** The app provides everything through named services: `pages`,
-  `react`, `shortcuts`, `notifications`, and so on. A plugin lists the ones it
+  `react`, `shortcuts`, `commands`, `uiContext`, `notifications`, and so on. A plugin lists the ones it
   needs in `inject`, and its `apply(ctx)` runs only once all of them are
   available.
 - **Lifetimes.** Everything a plugin registers through `ctx` belongs to it. When
@@ -43,6 +43,10 @@ version, nothing is promised across versions, and the author types are versioned
 [`src/plugins/author.ts`](../src/plugins/author.ts) and the bundled plugins in
 `src/bundled/`.
 
+A plugin that needs a newer host can say so: a manifest's `minBuzzVersion` stops
+an older Buzz from installing it, updating to it or running it (see the
+[authoring guide](plugin-authoring-guide.md#contract-rules)).
+
 Some parts change less often than others:
 
 - **Steadier:** the envelope (manifest, `inject`/`apply`, `ctx.effect`), owning a
@@ -51,7 +55,8 @@ Some parts change less often than others:
   Home and Settings.
 - **In between:** decisions, and renderers for links and code blocks.
 - **Expect breakage:** the relay session read model, conversation contributions,
-  sidebar sections and rows, the Solo region and backdrops, agent hooks and the
+  sidebar sections and rows, the conversation in view (`conversationFocus`),
+  the Solo region and backdrops, agent hooks and the
   harness kit, artifact storage, the plugin installer, federated identity, the
   browser view, and where pages and panels are placed.
 
@@ -80,3 +85,6 @@ infinite loop or undo a side effect. If a plugin freezes startup, launch with
 Start with the [plugin authoring guide](plugin-authoring-guide.md). Agents also
 get it as a tool inside Buzz. For a quick start without the app, see
 [`examples/plugins`](../examples/plugins/README.md).
+
+To add to the plugin API itself, or to decide whether a feature belongs in the
+app or in a plugin, read [designing plugin APIs](plugin-api-design.md).

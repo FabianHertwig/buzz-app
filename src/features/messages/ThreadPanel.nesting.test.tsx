@@ -413,28 +413,13 @@ it("retains expansion and parent identity through live zero-to-one child transit
   ).not.toBeInTheDocument();
 });
 it.each([
-  { childDay: 20, peerDay: 20, closedDays: [], openDays: [] },
-  {
-    childDay: 20,
-    peerDay: 21,
-    closedDays: ["2026-10-21"],
-    openDays: ["2026-10-21"],
-  },
-  {
-    childDay: 21,
-    peerDay: 20,
-    closedDays: [],
-    openDays: ["2026-10-21", "2026-10-20"],
-  },
-  {
-    childDay: 21,
-    peerDay: 21,
-    closedDays: ["2026-10-21"],
-    openDays: ["2026-10-21"],
-  },
+  { childDay: 20, peerDay: 20, days: [] },
+  { childDay: 20, peerDay: 21, days: ["2026-10-21"] },
+  { childDay: 21, peerDay: 20, days: [] },
+  { childDay: 21, peerDay: 21, days: ["2026-10-21"] },
 ])(
-  "uses visible message dates around a reply branch (child $childDay, peer $peerDay)",
-  async ({ childDay, peerDay, closedDays, openDays }) => {
+  "marks days only between top-level replies (child $childDay, peer $peerDay)",
+  async ({ childDay, peerDay, days }) => {
     const h = setup();
     const at = (day: number, minute: number) =>
       new Date(2026, 9, day, 13, minute).getTime() / 1000;
@@ -444,12 +429,12 @@ it.each([
       { ...row("child", "parent"), createdAt: at(childDay, 29) },
       { ...row("peer", "root"), createdAt: at(peerDay, 30) },
     ]);
-    const days = () =>
+    const shown = () =>
       Array.from(document.querySelectorAll("[data-day]"), (divider) =>
         divider.getAttribute("data-day"),
       );
     expect(screen.queryByText("child")).not.toBeInTheDocument();
-    expect(days()).toEqual(closedDays);
+    expect(shown()).toEqual(days);
     // A reply summary still separates bubble groups, even within the same day.
     expect(screen.getByText("peer").closest("article")).toHaveAttribute(
       "data-layout",
@@ -459,7 +444,8 @@ it.each([
     expand.focus();
     await userEvent.setup().keyboard("{Enter}");
     expect(screen.getByText("child").closest("article")).toHaveFocus();
-    expect(days()).toEqual(openDays);
+    // Opening the branch neither adds a divider inside it nor moves one.
+    expect(shown()).toEqual(days);
   },
 );
 it("targets a child, cancels on repeated Reply, resets after send and reveals the own branch", () => {

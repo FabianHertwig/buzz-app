@@ -1,13 +1,16 @@
 import {
-  AlarmIcon,
   BellIcon,
+  BookmarkIcon,
   BrowserIcon,
   ChatsCircleIcon,
+  ClockIcon,
   NoteIcon,
   GearIcon,
   LightningIcon,
   RobotIcon,
   SendIcon,
+  StorefrontIcon,
+  WebhooksLogoIcon,
 } from "../../shared/design-system/icons/index";
 import type { RegisteredPage } from "../../features/pages/service";
 
@@ -24,22 +27,14 @@ const bundledOrder = [
   "buzz.channels/channels",
   "buzz.inbox/inbox",
   "buzz.drafts-and-sent/drafts-sent",
+  "buzz.scheduled/scheduled",
   "buzz.reminders/reminders",
   "buzz.bestie/bestie",
 ];
-const dockOrder = [
-  "buzz.bestie/bestie",
-  "buzz.channels/channels",
-  "buzz.reminders/reminders",
-];
-export function orderPages(
-  pages: readonly RegisteredPage[],
-  location: "default" | "dock" = "default",
-) {
-  const order = location === "dock" ? dockOrder : bundledOrder;
+export function orderPages(pages: readonly RegisteredPage[]) {
   const rank = (page: RegisteredPage) => {
-    const slot = order.indexOf(page.key);
-    return slot === -1 ? order.length : slot;
+    const slot = bundledOrder.indexOf(page.key);
+    return slot === -1 ? bundledOrder.length : slot;
   };
   return [...pages].sort(
     (a, b) =>
@@ -55,35 +50,111 @@ export function orderPages(
 const bundledIcons = new Map<string, typeof BrowserIcon>([
   ["buzz.inbox/inbox", BellIcon],
   ["buzz.drafts-and-sent/drafts-sent", SendIcon],
-  ["buzz.reminders/reminders", AlarmIcon],
+  ["buzz.scheduled/scheduled", ClockIcon],
+  ["buzz.reminders/reminders", BookmarkIcon],
   ["buzz.agents/agents", RobotIcon],
   ["buzz.workflows/workflows", LightningIcon],
   ["buzz.relay-notes/notes", NoteIcon],
-  ["com.squareup.docs/docs", NoteIcon],
+  ["buzz.docs/docs", NoteIcon],
+  ["buzz.community-marketplace/marketplace", StorefrontIcon],
+  ["buzz.webhooks/webhooks", WebhooksLogoIcon],
 ]);
-/** Resolve host navigation policy once, independently of icons and registrations. */
-export function pagePlacement(page: RegisteredPage) {
-  if (!page.primary) return undefined;
-  switch (page.key) {
-    // Activity is a row at the top of the Messages sidebar.
-    case "buzz.inbox/inbox":
-      return "sidebar";
-    case "buzz.channels/channels":
-    case "buzz.bestie/bestie":
-    case "buzz.reminders/reminders":
-    case "buzz.agents/agents":
-    case "buzz.workflows/workflows":
-      return "dock";
-    default:
-      // `topbar` and `toolbar` predate the dock; both mean it.
-      return page.placement === undefined || page.placement === "sidebar"
-        ? "sidebar"
-        : "dock";
-  }
+/** The plugins pinned to the sidebar's Plugins card, in the person's order.
+ * Before they ever choose, every built-in plugin that's on is a pin, A–Z,
+ * whether or not its page has arrived yet; undefined while it isn't known
+ * which plugins are built in. */
+export function resolvePluginPins(
+  saved: readonly string[] | undefined,
+  builtInOn: readonly string[] | undefined,
+  pages: readonly RegisteredPage[],
+): readonly string[] | undefined {
+  if (saved) return saved;
+  if (!builtInOn) return undefined;
+  return sortPinsByLabel([...new Set(builtInOn)], pages);
 }
 
-/** The app whose navigation lists a destination: the dock selects it and the
- * shell shows its sidebar unless the page supplies its own. Pages listed in
+function pinLabels(pages: readonly RegisteredPage[]) {
+  const labels = new Map<string, string>();
+  for (const page of pages)
+    if (!labels.has(page.pluginId))
+      labels.set(page.pluginId, pagePresentation(page).label);
+  return labels;
+}
+
+const byLabel =
+  (labels: ReadonlyMap<string, string>) => (a: string, b: string) =>
+    (labels.get(a) ?? "").localeCompare(labels.get(b) ?? "", "en", {
+      sensitivity: "base",
+    }) || a.localeCompare(b, "en");
+
+/** Pins A–Z by their page's label; pins without a page here (off or not
+ * installed) keep their saved order after them. */
+export function sortPinsByLabel(
+  pins: readonly string[],
+  pages: readonly RegisteredPage[],
+): readonly string[] {
+  const labels = pinLabels(pages);
+  const shown = pins.filter((id) => labels.has(id)).sort(byLabel(labels));
+  return [...shown, ...pins.filter((id) => !labels.has(id))];
+}
+
+/** Adds pins where they fall A–Z: before the first shown pin that sorts after
+ * each one, else after the last shown pin; pins without a page go last. Pins
+ * people have dragged keep their order; an untouched list stays A–Z. */
+export function addPinsByLabel(
+  pins: readonly string[],
+  ids: readonly string[],
+  pages: readonly RegisteredPage[],
+): readonly string[] {
+  const labels = pinLabels(pages);
+  const compare = byLabel(labels);
+  const next = [...pins];
+  for (const id of ids) {
+    if (next.includes(id)) continue;
+    // Without a page there is no label to place it by.
+    if (!labels.has(id)) {
+      next.push(id);
+      continue;
+    }
+    const after = next.findIndex(
+      (pin) => labels.has(pin) && compare(pin, id) > 0,
+    );
+    let end = next.length;
+    while (end > 0 && !labels.has(next[end - 1] ?? "")) end -= 1;
+    next.splice(after === -1 ? end : after, 0, id);
+  }
+  return next;
+}
+
+/** The card's rows: pinned plugins' pages in pin order, then the open page
+ * while it isn't pinned, so the open destination always shows. Without pins,
+ * every page. */
+export function pinnedPages(
+  pages: readonly RegisteredPage[],
+  pins: readonly string[] | undefined,
+  selected: string,
+) {
+  const ordered = orderPages(pages);
+  if (!pins) return ordered;
+  const rank = new Map(pins.map((id, index) => [id, index]));
+  const pinned = ordered
+    .filter((page) => rank.has(page.pluginId))
+    .sort((a, b) => (rank.get(a.pluginId) ?? 0) - (rank.get(b.pluginId) ?? 0));
+  const open = ordered.find(
+    (page) => page.key === selected && !rank.has(page.pluginId),
+  );
+  return open ? [...pinned, open] : pinned;
+}
+
+/** Every primary app is a row in the Messages sidebar's Plugins card,
+ * whatever placement it registered. Messages itself is the sidebar, so it
+ * needs no row. */
+export function listsInSidebar(page: RegisteredPage) {
+  return Boolean(page.primary) && page.key !== "buzz.channels/channels";
+}
+
+/** The app whose navigation lists a destination: the shell shows that app's
+ * sidebar unless the page supplies its own. Pages listed in
  * the Messages sidebar belong to Messages while it is registered;
  * conversations already select the Messages page. Every other destination,
  * including Settings and unlisted pages, owns itself. */
@@ -94,7 +165,7 @@ export function navigationOwner(
   const messages = "buzz.channels/channels";
   const page = pages.find((page) => page.key === selected);
   return page &&
-    (page.conversationNavigation || pagePlacement(page) === "sidebar") &&
+    (page.conversationNavigation || listsInSidebar(page)) &&
     pages.some((page) => page.key === messages)
     ? messages
     : selected;

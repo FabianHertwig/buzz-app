@@ -17,6 +17,7 @@ import {
   promptEventIds,
   sentEventIds,
   sectionTitle,
+  buzzToolTitle,
   type PromptSection,
   type ToolDiff,
   type ToolItem,
@@ -24,7 +25,7 @@ import {
   type TranscriptItem,
   type TranscriptTurn,
 } from "./activity-transcript";
-import { MAX_MARKDOWN_LENGTH, scanMarkdown } from "../relay/message-content";
+import { fitsDocumentRenderBudget } from "../markdown/document-profile";
 import {
   MarkdownDocument,
   sharedComponents,
@@ -189,7 +190,7 @@ const ACTIONS: Record<string, string> = {
 function toolLabel(item: ToolItem) {
   const title = toolName(item);
   const action = ACTIONS[item.kind];
-  if (!action) return { action: title, detail: "" };
+  if (!action) return { action: buzzToolTitle(item) ?? title, detail: "" };
   const prefix = new RegExp(`^${action}(?:\\s+|$)`, "i");
   return { action, detail: title.replace(prefix, "") };
 }
@@ -861,7 +862,7 @@ const CAPABILITIES = { copy: true };
 /** Agent replies are Markdown; remote images stay unloaded. */
 function Reply({ text }: { text: string }) {
   const bounded = useMemo(
-    () => text.length <= MAX_MARKDOWN_LENGTH && !scanMarkdown(text).tooDeep,
+    () => fitsDocumentRenderBudget(text, PROFILE),
     [text],
   );
   if (!bounded) return <div className={styles.plain}>{text}</div>;
@@ -985,7 +986,8 @@ function Tool({ item, agentName }: { item: ToolItem; agentName: string }) {
         )
       }
     >
-      {item.title.includes("\n") && (
+      {/* The title as sent: all of a long one, or a Buzz tool's own name. */}
+      {(item.title.includes("\n") || buzzToolTitle(item)) && (
         <pre className={styles.pre}>{item.title}</pre>
       )}
       {item.input && (
@@ -1011,7 +1013,7 @@ function Tool({ item, agentName }: { item: ToolItem; agentName: string }) {
       {item.children?.length ? (
         <div className={styles.section}>
           <p className="text-body text-secondary">
-            Calls recorded during this script
+            {item.childrenLabel || "Calls recorded during this script"}
           </p>
           {item.children.map((child) => (
             <Entry key={child.id} item={child} agentName={agentName} />

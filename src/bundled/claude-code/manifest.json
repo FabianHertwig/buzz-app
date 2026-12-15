@@ -10,6 +10,7 @@
   "host": {
     "networkOrigins": ["https://downloads.claude.ai"],
     "files": true,
+    "fileWrites": true,
     "processes": [
       {
         "id": "read-protected",
@@ -32,58 +33,14 @@
         ]
       },
       {
-        "id": "claude-sh",
+        "id": "claude",
         "agentEnv": true,
-        "program": "bash",
-        "args": ["-c"]
-      },
-      {
-        "id": "platform",
-        "program": "uname",
-        "args": ["-sm"]
-      },
-      {
-        "id": "read",
-        "program": "base64",
-        "args": ["-i"]
-      },
-      { "id": "size", "program": "wc", "args": ["-c"] },
-      {
-        "id": "read-page",
-        "program": "bash",
-        "args": [
-          "-c",
-          "set -o pipefail; dd if=\"$1\" bs=1048576 skip=\"$2\" count=\"$3\" | base64",
-          "buzz-read-page"
-        ]
-      },
-      {
-        "id": "workspace",
-        "program": "pwd"
-      },
-      {
-        "id": "starts",
-        "program": "grep",
-        "args": [
-          "-rHEo",
-          "-m1",
-          "--include=*.jsonl",
-          "-e",
-          "Session scope: [a-z ]+",
-          "-e",
-          "Channel: ([^\\\\]|\\\\[^n])*",
-          "-e",
-          "Thread root: [0-9a-f]{64}",
-          "-e",
-          "Agent: [0-9a-f]{64}(@[A-Za-z0-9._~%-]+)?",
-          "-e",
-          "</?(thread|conversation)-context>"
-        ]
-      },
-      {
-        "id": "list",
-        "program": "find",
-        "args": [".", "-type", "f", "-name", "*.jsonl"]
+        "program": "claude",
+        "managed": {
+          "dir": "claude-code",
+          "envPresence": ["ANTHROPIC_CUSTOM_HEADERS"],
+          "envFolders": ["CLAUDE_CONFIG_DIR"]
+        }
       },
       {
         "id": "claude-protected-arm64",

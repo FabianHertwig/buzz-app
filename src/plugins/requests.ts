@@ -3,6 +3,7 @@
 // Buzz confirms on a card in the agent's conversation, or in Settings, since
 // plugins are not sandboxed.
 import { gitScope } from "./git-scope";
+import { installOnly } from "./managed";
 import { samePluginRelease } from "./same-release";
 import type {
   Catalog,
@@ -134,12 +135,15 @@ export function createPluginRequests({
     if (!imports) throw new Error("Plugin installs require the desktop app");
     return imports;
   };
-  // A recommended plugin installs and updates only at the commit its policy
-  // pins, from Settings.
+  // An install-only recommendation stops governing after any copy is installed.
   const conflict = (id: string) => {
     const policy = managed();
     return policy?.status === "ready" &&
-      policy.plugins.some((item) => item.id === id)
+      policy.plugins.some(
+        (item) =>
+          item.id === id &&
+          (item.state === "missing" || !installOnly(policy.source, item)),
+      )
       ? `${id} follows ${policy.source}'s recommendation; install or update it from the recommendation in Settings`
       : undefined;
   };

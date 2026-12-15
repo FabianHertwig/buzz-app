@@ -7,23 +7,27 @@
   margin-inline-end: 0;
 }
 
-/* Keep the resize grip on the joined sidebar/conversation boundary. */
+/* Extend the old handle toward the sidebar while keeping the painted grip
+   on its original transform and the tooltip at its original end. */
 .handle[aria-orientation="vertical"] {
+  --resize-target-overlap: var(--space-3);
   --resize-grip-opacity: 0.5;
-  /* Keep the target inside the conversation’s leading inset, clear of both
-     sidebar actions and the header identity artwork. */
+  box-sizing: content-box;
   width: var(--space-2);
-  margin-inline: calc(-1 * var(--space-1));
-  translate: 50% 0;
+  padding-inline-start: var(--resize-target-overlap);
+  margin-inline: calc(-1 * (var(--space-1) + var(--resize-target-overlap)))
+    calc(-1 * var(--space-1));
+  translate: var(--space-1) 0;
 }
 .handle[aria-orientation="vertical"]::after {
-  left: 0;
+  left: var(--resize-target-overlap);
 }
 /* AppShell uses the same physical breakpoint for navigation and resizing. */
 @media (max-width: 650px) {
   .handle[aria-orientation="vertical"] {
     width: 0.25rem;
     margin: 0;
+    padding: 0;
     visibility: hidden;
     pointer-events: none;
   }

@@ -1,12 +1,13 @@
 import { test as appTest } from "./fixture.mjs";
 import { expect } from "./playwright-test.mjs";
 import {
-  clickSidebarHeadingAction,
   openPage,
   openSettings,
   closeSettings,
   selectSettingsSection,
   settleShellToggle,
+  openSortMenu,
+  closeMenus,
 } from "./navigation.mjs";
 import { setPluginEnabled } from "./plugin-settings.mjs";
 import { animationsSettled } from "./animations.mjs";
@@ -46,28 +47,36 @@ appTest(
     await expect(
       section.locator('[data-plugin-row="decorated"] [data-channel-id="beta"]'),
     ).toBeVisible();
-    await clickSidebarHeadingAction(
-      section.getByRole("button", { name: "More actions for Team" }),
-    );
-    await page.getByRole("menuitem", { name: "Sort", exact: true }).click();
+    const options = await openSortMenu(page, "Team");
     await expect(
-      page.getByRole("menuitemradio", { name: "Reverse name" }),
+      options.getByRole("menuitemradio", { name: "Reverse name" }),
     ).toBeVisible();
-    await animationsSettled(
-      page.getByRole("menu", { name: "Sort Team", exact: true }),
-      { subtree: true },
-    );
+    await expect(
+      options.getByRole("menuitemcheckbox", { name: "Beta first" }),
+    ).toBeVisible();
+    await animationsSettled(options, { subtree: true });
     await page.screenshot({
       path: testInfo.outputPath("sidebar-rows-sort-menu.png"),
     });
     const saved = page.waitForResponse("**/sidebar-sort");
-    await page.getByRole("menuitemradio", { name: "Reverse name" }).click();
+    await options.getByRole("menuitemradio", { name: "Reverse name" }).click();
     const response = await saved;
     expect(response.ok()).toBe(true);
     await response.finished();
     await expectOrder(["gamma", "beta", "alpha"]);
+    const betaFirst = options.getByRole("menuitemcheckbox", {
+      name: "Beta first",
+    });
+    await betaFirst.click();
+    await expect(betaFirst).toHaveAttribute("aria-checked", "true");
+    await expectOrder(["beta", "gamma", "alpha"]);
+    await animationsSettled(options, { subtree: true });
+    await page.screenshot({
+      path: testInfo.outputPath("sidebar-rows-sort-menu-stacked.png"),
+    });
+    await closeMenus(page);
     await page.reload();
-    await expectOrder(["gamma", "beta", "alpha"]);
+    await expectOrder(["beta", "gamma", "alpha"]);
     for (const [width, mode, fontSize] of [
       [1440, "light", "16px"],
       [1440, "dark", "20px"],

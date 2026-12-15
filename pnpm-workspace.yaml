@@ -1,5 +1,7 @@
 patchedDependencies:
   '@base-ui/react@1.9.0': patches/@base-ui__react@1.9.0.patch
+  '@deepseek-ai/cordis@4.0.2': patches/@deepseek-ai__cordis@4.0.2.patch
   '@dnd-kit/core@6.3.1': patches/@dnd-kit__core@6.3.1.patch
+  micromark@4.0.2: patches/micromark@4.0.2.patch
   sonner@2.0.8: patches/sonner@2.0.8.patch
-  virtua@0.54.2: patches/virtua@0.54.2.patch
+  virtua@0.56.0: patches/virtua@0.56.0.patch

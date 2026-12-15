@@ -5,6 +5,7 @@ import type { IdentityNames } from "../identity-names/service";
 import type { PresenceActivity } from "../presence/activity";
 import type { Context } from "@deepseek-ai/cordis";
 import { createRelaySession, type RelaySession } from "./session";
+import type { QuietAgentRegistry } from "./quiet-agents";
 import { createHeadPersistence } from "./persistence";
 import { nativeChannelMedia, nativeMediaUrl } from "./native";
 import { purgeRelayCache } from "./partition-purge";
@@ -116,6 +117,8 @@ export function provideRelay(
   verifyStored?: ReadTransport["verifyStored"],
   /** Forgets the sign-in server's cached refusals for a community. */
   askAgain?: (relay: string) => Promise<void>,
+  /** Conversations plugins made quiet for agents, read per session. */
+  quietAgents?: QuietAgentRegistry,
 ) {
   let disposed = false;
   let generation = 0;
@@ -193,11 +196,11 @@ export function provideRelay(
     let cached: ReturnType<typeof createRelaySession> | undefined;
     let handedOff = false;
     try {
+      const relayAuthor = await persistence.roster?.author();
       const startup = await persistence.readStartup?.();
-      const saved = startup?.discovery;
       if (
-        !saved ||
-        !/^[0-9a-f]{64}$/.test(saved.relayAuthor) ||
+        !relayAuthor ||
+        !/^[0-9a-f]{64}$/.test(relayAuthor) ||
         disposed ||
         current !== generation ||
         signal.aborted
@@ -207,7 +210,7 @@ export function provideRelay(
         {
           viewer: resume.viewer,
           scope: resume.scope,
-          relayAuthor: saved.relayAuthor,
+          relayAuthor,
           verifiedProfiles: savedVerifiedProfileAuthority(
             startup?.verifiedProfiles,
           ),
@@ -220,17 +223,19 @@ export function provideRelay(
             ),
           // The same URLs the connection will use, so restored avatars show
           // their saved images at once instead of after it connects.
-          media: (url, size) =>
+          media: (url, size, channel) =>
             mediaUrl(
               url,
               nativeIdentityEnabled() ? nativeMediaUrl : undefined,
               resume.scope,
               size,
+              channel,
             ),
           ...(verifyStored ? { verifyStored } : {}),
         },
         {
           identityNames,
+          ...(quietAgents ? { quietAgents } : {}),
           prepared: true,
           cachedOnly: true,
           persistence,
@@ -422,6 +427,7 @@ export function provideRelay(
           }
           const successor = createRelaySession(transport, {
             identityNames,
+            ...(quietAgents ? { quietAgents } : {}),
             agentChoices,
             localAgents,
             ...(ownerMentionStore ? { ownerMentionStore } : {}),
@@ -429,6 +435,7 @@ export function provideRelay(
             prepared: true,
             // Keep intent preparation, but do not fetch every unopened channel.
             warm: false,
+            backgroundLane: true,
             ...(reloading ? { revalidate: true } : {}),
             initialChannelId: readView<string | undefined>(
               transportPartition(transport),

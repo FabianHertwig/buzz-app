@@ -43,7 +43,7 @@ import { readView, writeView } from "../../shared/view-state";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { rememberFirstAgent } from "./FirstAgentWelcome";
 import { PinnedBestie } from "./PinnedBestie";
-import { bestieRoute } from "./routes";
+import { bestieInlineTarget, bestieRoute, bestieThreadTarget } from "./routes";
 import { BestieNavigationProvider } from "../../app/shell/BestieNavigation";
 import { useBestieConversation } from "../../app/shell/bestie-context";
 import type { RegisteredPage } from "../../features/pages/service";
@@ -54,7 +54,13 @@ vi.mock("virtua", async () => {
   const { forwardRef, useImperativeHandle } = await import("react");
   return {
     Virtualizer: forwardRef(function Virtualizer(
-      { children }: { children: ReactNode },
+      {
+        children,
+        data = [],
+      }: {
+        children: ReactNode | ((row: unknown, index: number) => ReactNode);
+        data?: readonly unknown[];
+      },
       ref,
     ) {
       useImperativeHandle(ref, () => ({
@@ -67,7 +73,11 @@ vi.mock("virtua", async () => {
         scrollTo() {},
         scrollToIndex() {},
       }));
-      return <div>{children}</div>;
+      return (
+        <div>
+          {typeof children === "function" ? data.map(children) : children}
+        </div>
+      );
     }),
   };
 });
@@ -710,7 +720,7 @@ it("keeps a failed DM retry focused and announces another failure", async () => 
   expect(retry).toHaveFocus();
 });
 
-async function threadHistoryFixture() {
+async function threadHistoryFixture({ resolves = false } = {}) {
   const f = await fixture({ existing: true, withReply: true });
   f.choose(pollen);
   const previous = {
@@ -733,6 +743,7 @@ async function threadHistoryFixture() {
     const { entry, attempt } = navigator.snapshot();
     const request: PageNavigation = {
       entryId: entry.id,
+      openingId: entry.id,
       target: entry.target,
       signal: attempt.signal,
       ...(attempt.focus ? { focus: attempt.focus } : {}),
@@ -740,7 +751,8 @@ async function threadHistoryFixture() {
       savePosition() {},
       passThrough: () => () => {},
       forSession: () => request,
-      resolve: () => false,
+      // A page that hasn't settled its visit can still resolve it in place.
+      resolve: (target) => resolves && controller.resolve(attempt, target),
       complete: () => true,
     };
     return request;
@@ -813,6 +825,71 @@ it("restores Bestie threads with Back and Forward and retires every explicitly c
   expect(navigator.snapshot().entry.target).toEqual(other);
   act(() => navigator.forward());
   expect(navigator.snapshot().entry.target).toEqual(bestie);
+});
+
+it("reads a Bestie thread's address inline under Inline after the page settled its visit", async () => {
+  const f = await threadHistoryFixture();
+  const { navigator, rerender, bestie } = f;
+  // The address names a reply; the thread opens inline at it.
+  const reply = "c".repeat(64);
+  void navigator.open(
+    bestieThreadTarget(bestie, {
+      channelId: pollenDM,
+      messageId: reply,
+      threadRootId: f.rootId,
+    }),
+  );
+  rerender();
+  await waitFor(() =>
+    expect(navigator.snapshot().entry.target).toEqual(
+      bestieInlineTarget(bestie, {
+        channelId: pollenDM,
+        inline: f.rootId,
+        inlineMessage: reply,
+      }),
+    ),
+  );
+  expect(
+    screen.queryByRole("tab", { name: "Are you there?" }),
+  ).not.toBeInTheDocument();
+});
+
+it("brings the conversation forward when a Bestie thread's address resolves inline in place", async () => {
+  setThreadPlacementPreference("main");
+  const f = await threadHistoryFixture({ resolves: true });
+  const { navigator, rerender, bestie } = f;
+  await userEvent.click(
+    await screen.findByRole("button", { name: "View thread: 1 reply" }),
+  );
+  rerender();
+  await waitFor(() =>
+    expect(
+      document.querySelector('[role="tab"][data-tab-value="conversation"]'),
+    ).toHaveAttribute("aria-selected", "false"),
+  );
+  // Another thread's address reads inline over the conversation, so the
+  // thread tab selected in the main pane gives way to it.
+  setThreadPlacementPreference("inline");
+  const other = "d".repeat(64);
+  void navigator.open(
+    bestieThreadTarget(bestie, {
+      channelId: pollenDM,
+      messageId: other,
+      threadRootId: other,
+    }),
+  );
+  rerender();
+  await waitFor(() =>
+    expect(navigator.snapshot().entry.target).toEqual(
+      bestieInlineTarget(bestie, { channelId: pollenDM, inline: other }),
+    ),
+  );
+  rerender();
+  await waitFor(() =>
+    expect(
+      document.querySelector('[role="tab"][data-tab-value="conversation"]'),
+    ).toHaveAttribute("aria-selected", "true"),
+  );
 });
 
 it("retires an old Bestie's thread visits instead of reading them in the replacement DM", async () => {

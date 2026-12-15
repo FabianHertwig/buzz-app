@@ -34,6 +34,7 @@ import { PluginRuntime } from "../../plugins/runtime";
 import type { PluginInfo } from "../../plugins/types";
 import manifest from "./manifest.json";
 import { deferred } from "./test-helpers";
+import { LINK_REFUSAL_GUIDANCE } from "./link-outcomes";
 import { communityFixture } from "./agents/community-testing";
 import { stubAvatarBrowserApis } from "../../features/agents/avatar-testing";
 import { federatedFixture } from "../../features/federated-identity/testing";
@@ -666,6 +667,107 @@ it.each([true, false])(
   },
 );
 
+it("offers the selected community's own server sign-in for its communities", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ error: "missing" }, { status: 404 })),
+  );
+  const viewer = "01".repeat(32);
+  native.invoke.mockImplementation(async (command) => {
+    if (command === "nsec_backup_session" || command === "nsec_backup_retry")
+      return;
+    if (command === "identity_restore") return viewer;
+    throw new Error(`Unexpected command ${command}`);
+  });
+  const build = fiBuild(async (url) => {
+    let result: unknown;
+    if (url.endsWith("/me"))
+      result = {
+        subject: "build-account",
+        expires_at: "2030",
+        capabilities: {},
+      };
+    else if (url.endsWith("/v1/buzz/known-communities/list"))
+      result = { communities: [] };
+    else if (url.endsWith("/nostr-identities/current"))
+      result = { identity: { pubkey_hex: viewer } };
+    else throw new Error(`Unexpected request ${url}`);
+    return reply(result);
+  });
+  const peer = federatedFixture("peer");
+  const authority = peer.service.snapshot().authority;
+  if (!authority) throw new Error("Missing fixture authority");
+  peer.publish({
+    authority: {
+      ...authority,
+      id: "peer",
+      identityOrigin: "https://peer.example",
+      communityHosts: ["*.peer.example"],
+    },
+  });
+  build.publish({ status: "signed-in", revision: "build:1" });
+  const root = new Context();
+  const runtime = new PluginRuntime(root, fiPlugin);
+  new HostService(root);
+  provideApps(root);
+  const cards = new SettingsCardsService(root);
+  new DecisionsService(root, localStorage);
+  new SpeechService(root, localStorage);
+  const community = communityFixture(null);
+  root.provide("relay", {
+    ...community.relay,
+    selected: () => "wss://team.peer.example",
+  } as never);
+  root.provide("navigation", { open: vi.fn() } as never);
+  root.provide("federatedIdentity", {
+    ...build.service,
+    forCommunity: (origin: string) =>
+      origin === "wss://team.peer.example" ? peer.service : build.service,
+  });
+  provideKnownCommunities(root, community.viewer);
+  provideAgents(root, community);
+  try {
+    runtime.reconcile([
+      {
+        manifest: { ...manifest, apiVersion: 1 },
+        source: "bundled",
+        revision: "bundled",
+        enabled: true,
+        previous: null,
+        reloadable: false,
+        error: null,
+      },
+    ]);
+    await waitFor(() => expect(cards.snapshot()).toHaveLength(1));
+    const Card = cards.snapshot()[0]?.component;
+    if (!Card) throw new Error("Missing Builderlab login card");
+    render(<Card active={() => true} />);
+    const user = userEvent.setup();
+    await user.click(
+      within(
+        await screen.findByRole("region", { name: "Communities" }),
+      ).getByRole("button", { name: /^Open / }),
+    );
+    // Signed in to the build's server, the peer community's server still asks.
+    expect(
+      await screen.findByText(
+        "Sign in to peer.example to manage its communities.",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Sign in with peer.example" }),
+    ).toBeEnabled();
+    expect(build.forwarded().map(({ path }) => path)).not.toContain(
+      "/api/goose/v1/buzz/communities/list",
+    );
+  } finally {
+    cleanup();
+    await runtime.dispose();
+    await root.fiber.dispose();
+    await community.dispose();
+  }
+});
+
 it("signs in through the native NIP-FI session in an FI build, with no OAuth or token in the renderer", async () => {
   vi.stubEnv("VITE_BUZZ_FEDERATED_IDENTITY", "1");
   vi.stubEnv("VITE_BUZZ_LIVE", "0");
@@ -971,6 +1073,8 @@ it.for([
       result = { communities: [] };
     } else if (url.endsWith("/v1/buzz/communities/list")) {
       result = { communities: [], can_create: true };
+    } else if (url.endsWith("/list-oauth-extensions")) {
+      result = { extensions: [] };
     } else {
       throw new Error(`Unexpected Builderlab request ${url}`);
     }
@@ -1083,7 +1187,8 @@ it.for([
       // Sign-in also checks the account's linked Buzz identity, and the
       // account's community list follows through the same native session:
       // the complete list is read once. The card's Communities section reads
-      // the account's identity and its hosted communities.
+      // the account's identity and its hosted communities, and its connections
+      // are read once: opening Settings right after sign-in reuses that read.
       await userEvent.click(
         screen.getByRole("button", { name: "Back to Builderlab" }),
       );
@@ -1106,6 +1211,7 @@ it.for([
           "list",
           "list",
           "list-agents",
+          "list-oauth-extensions",
           "me",
           "me",
         ]),
@@ -1900,4 +2006,229 @@ it("uses one development-server login for the Settings account, hosting and remo
     await community.dispose();
   }
   expect(close).toHaveBeenCalled();
+});
+
+it("explains a refused sign-in link in Settings until a later link succeeds", async () => {
+  const viewer = "01".repeat(32);
+  native.invoke.mockImplementation(async (command) => {
+    if (command === "identity_restore") return viewer;
+    if (command === "identity_sign_builderlab_binding") return {};
+    if (command.startsWith("nsec_backup_")) return;
+    throw new Error(`Unexpected command ${command}`);
+  });
+  const refused = deferred<HostResponse>();
+  let attempts = 0;
+  const identity = fiBuild(async (url) => {
+    if (url.endsWith("/me"))
+      return reply({ subject: "account", expires_at: "2999-01-01T00:00:00Z" });
+    const unlinked = { error: { code: "missing_mapping", setup_needed: true } };
+    if (url.endsWith("/nostr-identities/current"))
+      return ++attempts === 1 ? refused.promise : reply(unlinked);
+    // The retry is the communities card's Connect, which now links.
+    // A challenge for another site is never signed.
+    if (url.endsWith("/nostr-identities/challenge"))
+      return reply({ challenge_id: "c", origin: "https://builderlab.example" });
+    if (url.endsWith("/nostr-identities/verify"))
+      return reply({ identity: { pubkey_hex: viewer } });
+    if (url.endsWith("/known-communities/list"))
+      return reply({ communities: [] });
+    if (url.endsWith("/communities/list")) return reply(unlinked);
+    throw new Error(`Unexpected request ${url}`);
+  });
+  const root = new Context();
+  const runtime = new PluginRuntime(root, fiPlugin);
+  new HostService(root);
+  provideApps(root);
+  const cards = new SettingsCardsService(root);
+  new DecisionsService(root, localStorage);
+  new SpeechService(root, localStorage);
+  const community = communityFixture(null);
+  const open = vi.fn();
+  root.provide("relay", community.relay as never);
+  root.provide("navigation", { open } as never);
+  root.provide("federatedIdentity", identity.service);
+  provideKnownCommunities(root, community.viewer);
+  provideAgents(root, community);
+  try {
+    runtime.reconcile([
+      {
+        manifest: { ...manifest, apiVersion: 1 },
+        source: "bundled",
+        revision: "bundled",
+        enabled: true,
+        previous: null,
+        reloadable: false,
+        error: null,
+      },
+    ]);
+    await waitFor(() => expect(cards.snapshot()).toHaveLength(1));
+    const card = cards.snapshot()[0];
+    if (!card) throw new Error("Missing Builderlab settings card");
+    const Card = card.component;
+    const mounted = render(<Card active={() => true} />);
+    await userEvent.click(
+      screen.getByRole("button", { name: "Sign in with builderlab.example" }),
+    );
+    await screen.findByRole("button", { name: "Manage account" });
+    // The settings view need not be open when the sign-in link fails.
+    mounted.unmount();
+    await act(async () =>
+      refused.resolve({
+        ...reply({ error: { code: "pubkey_already_bound" } }),
+        status: 409,
+      }),
+    );
+    render(<Card active={() => true} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      LINK_REFUSAL_GUIDANCE,
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: "Open Communities" }),
+    );
+    // Recovery stays reachable inside a management section, and ends the
+    // shared sign-in where Identity confirms it.
+    await userEvent.click(
+      screen.getByRole("button", { name: "Sign out in Identity" }),
+    );
+    expect(open).toHaveBeenCalledWith(
+      expect.objectContaining({ section: "identity" }),
+    );
+    expect(identity.service.snapshot().status).toBe("signed-in");
+
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Connect Buzz identity" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText(LINK_REFUSAL_GUIDANCE)).not.toBeInTheDocument(),
+    );
+    expect(
+      screen.queryByRole("button", { name: "Sign out in Identity" }),
+    ).not.toBeInTheDocument();
+  } finally {
+    refused.resolve(reply({}));
+    cleanup();
+    await runtime.dispose();
+    await root.fiber.dispose();
+    await community.dispose();
+  }
+});
+
+it("alerts on an expired connection and opens Connections from the alert", async () => {
+  vi.stubEnv("VITE_BUZZ_LIVE", "1");
+  vi.stubEnv("VITE_BUZZ_FEDERATED_IDENTITY", "0");
+  let receive: ((event: { data: string }) => void) | undefined;
+  vi.stubGlobal(
+    "EventSource",
+    class {
+      close = vi.fn();
+      set onmessage(value: typeof receive) {
+        receive = value;
+        queueMicrotask(() =>
+          receive?.({
+            data: JSON.stringify({
+              revision: "server-one",
+              pending: false,
+              auth: {
+                subject: "server-account",
+                email: "dev@example.com",
+                expiresAt: "2030",
+                capabilities: {},
+              },
+            }),
+          }),
+        );
+      }
+    },
+  );
+  const viewer = "01".repeat(32);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "/api/relay/identity") return Response.json({ viewer });
+      if (url === "/api/builderlab/auth")
+        return Response.json({ auth: { expiresAt: "2030" } });
+      if (url.endsWith("/identity"))
+        return Response.json({ identity: { pubkey_hex: viewer } });
+      if (url.endsWith("/list"))
+        return Response.json({ communities: [], can_create: true });
+      if (url.endsWith("/request")) {
+        const { path } = JSON.parse(String(init?.body ?? "{}"));
+        return Response.json({
+          status: 200,
+          headers: {},
+          body: JSON.stringify(
+            path === "/list-oauth-extensions"
+              ? { extensions: [{ name: "jira", previously_connected: true }] }
+              : path.endsWith("/list-agents")
+                ? { status: 1, agents: [] }
+                : { communities: [] },
+          ),
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    }),
+  );
+  const root = new Context();
+  const runtime = new PluginRuntime(root, async () => builderlab);
+  new HostService(root);
+  provideRecordedApps(root);
+  const cards = new SettingsCardsService(root);
+  new DecisionsService(root, localStorage);
+  new SpeechService(root, localStorage);
+  const community = communityFixture(null);
+  root.provide("relay", community.relay as never);
+  root.provide("navigation", { open: vi.fn() } as never);
+  const submit = vi.fn(async () => true);
+  root.provide("notifications", {
+    register: () => ({ submit }),
+    gate: () => () => {},
+    notifyWhileViewing: () => false,
+  } as never);
+  provideKnownCommunities(root, community.viewer);
+  provideAgents(root, community);
+  try {
+    runtime.reconcile([
+      {
+        manifest: { ...manifest, apiVersion: 1 },
+        source: "bundled",
+        revision: "bundled",
+        enabled: true,
+        previous: null,
+        reloadable: false,
+        error: null,
+      },
+    ]);
+    await waitFor(() => expect(submit).toHaveBeenCalled());
+    const [alert] = submit.mock.calls[0] as unknown as [
+      { title: string; target: unknown },
+    ];
+    expect(alert.title).toBe("Jira connection expired");
+    const card = cards.snapshot()[0];
+    if (!card) throw new Error("Missing Builderlab settings card");
+    const Card = card.component;
+    render(
+      <Card
+        active={() => true}
+        navigation={
+          {
+            entryId: "alert",
+            position: () => undefined,
+            savePosition: () => {},
+            target: alert.target,
+          } as never
+        }
+      />,
+    );
+    expect(
+      await screen.findByRole("button", { name: "Reconnect Jira" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Back to Builderlab" }),
+    ).toBeVisible();
+  } finally {
+    cleanup();
+    await runtime.dispose();
+    await root.fiber.dispose();
+    await community.dispose();
+  }
 });

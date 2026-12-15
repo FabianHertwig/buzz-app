@@ -6,9 +6,21 @@ export const isThreadContent = (event: { kind: number }) =>
 export function threadReference(event: {
   readonly tags: readonly (readonly string[])[];
 }) {
+  if (references.has(event.tags)) return references.get(event.tags);
+  const found = readReference(event.tags);
+  references.set(event.tags, found);
+  return found;
+}
+
+const references = new WeakMap<
+  readonly (readonly string[])[],
+  { rootId: string; parentId: string } | undefined
+>();
+
+function readReference(tags: readonly (readonly string[])[]) {
   let root: string | undefined;
   let reply: string | undefined;
-  for (const [name, value, , marker] of event.tags) {
+  for (const [name, value, , marker] of tags) {
     if (name !== "e" || !value || !/^[0-9a-f]{64}$/i.test(value)) continue;
     if (marker === "root") root = value.toLowerCase();
     if (marker === "reply") reply = value.toLowerCase();

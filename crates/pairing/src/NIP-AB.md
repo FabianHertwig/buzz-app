@@ -6,6 +6,8 @@ Device Pairing
 
 `draft` `optional`
 
+> This is a copy for the pairing crate. The source of truth is [block/buzz's NIP-AB](https://github.com/block/buzz/blob/main/crates/buzz-core/src/pairing/NIP-AB.md); change it there first.
+
 ## Versions
 
 This NIP is versioned to allow future algorithm upgrades without breaking existing implementations.

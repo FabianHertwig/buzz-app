@@ -1,3 +1,4 @@
+import { setThreadTitlePresentation } from "./thread-title-preference";
 import { cloneElement, type ReactNode } from "react";
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
@@ -13,6 +14,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { stubAvatarBrowserApis } from "../agents/avatar-testing";
 stubAvatarBrowserApis();
 import { ChannelTimeline } from "./ChannelTimeline";
+import { TypingIndicator } from "./TypingIndicator";
 import styles from "./Messages.module.css";
 import { createRelaySession } from "../relay/session";
 import { writeView } from "../../shared/view-state";
@@ -35,7 +37,13 @@ function RecordedTyping({ session }: { session: RelaySession }) {
   return null;
 }
 /** A message's live bubble registers presence in the conversation's store. */
-function LiveBubble({ session }: { session: RelaySession }) {
+function LiveBubble({
+  session,
+  messageId,
+}: {
+  session: RelaySession;
+  messageId: string;
+}) {
   useActivityTypingReplacement(
     {
       session,
@@ -43,6 +51,9 @@ function LiveBubble({ session }: { session: RelaySession }) {
       threadRootId: undefined,
       pubkey: "agent",
       presence: true,
+      messageId,
+      requestId: messageId,
+      liveBubble: true,
     },
     true,
   );
@@ -63,10 +74,14 @@ vi.mock("virtua", async () => {
     Virtualizer: forwardRef(function Virtualizer(
       {
         children,
+        data = [],
         shift,
         cache,
       }: {
-        children: import("react").ReactNode;
+        children:
+          | import("react").ReactNode
+          | ((row: unknown, index: number) => import("react").ReactNode);
+        data?: readonly unknown[];
         shift: boolean;
         cache?: unknown;
       },
@@ -89,7 +104,7 @@ vi.mock("virtua", async () => {
       );
       return (
         <ol aria-label="Virtualized messages" data-shift={shift}>
-          {children}
+          {typeof children === "function" ? data.map(children) : children}
         </ol>
       );
     }),
@@ -173,6 +188,7 @@ function activityFixture() {
     inlineTarget?: { messageId: string; signal: AbortSignal },
     chatPresentation = true,
     queries = owner.session,
+    withThreads = false,
   ) => (
     <ChannelTimeline
       channelId="alpha"
@@ -190,10 +206,109 @@ function activityFixture() {
         error: undefined,
       }}
       onOpenLink={() => false}
+      {...(withThreads ? { onOpenThread() {} } : {})}
     />
   );
   return { owner, updates, content };
 }
+
+it.each([
+  ["added to the conversation", "member_joined"],
+  ["removed from the conversation", "member_removed"],
+] as const)(
+  "keeps a live bubble on the request as the only working cue when a note about someone %s lands mid-turn",
+  (_case, type) => {
+    const { owner, content } = activityFixture();
+    try {
+      const request: ChannelMessage = {
+        id: "request",
+        channelId: "alpha",
+        authorId: "person",
+        createdAt: 100,
+        content: "Is there an update all option?",
+        mentions: ["agent"],
+        attachments: [],
+        reactions: [],
+        participants: [],
+        replyCount: 0,
+      };
+      const note: ChannelMessage = {
+        id: "note",
+        channelId: "alpha",
+        authorId: "person",
+        createdAt: 101,
+        content: "",
+        membership: { type, actor: "person", target: "agent" },
+        mentions: [],
+        attachments: [],
+        reactions: [],
+        participants: [],
+        replyCount: 0,
+      };
+      const activity = owner.session.agentActivity.snapshot();
+      const snapshot = {
+        ...activity,
+        local: [
+          {
+            scope: "test",
+            agent: "agent",
+            channelId: "alpha",
+            messageId: "request",
+            threadRootId: "request",
+            state: "working" as const,
+            startedAt: 1,
+            step: { tool: "Read", target: "notes.txt" },
+          },
+        ],
+      };
+      const queries = {
+        ...owner.session,
+        agentActivity: {
+          ...owner.session.agentActivity,
+          snapshot: () => snapshot,
+        },
+      };
+      const ui = (rows: ChannelMessage[]) => (
+        <ActivityIndicatorPresentation>
+          <TypingPresentation active>
+            <LiveBubble session={queries} messageId="request" />
+            {content(rows, undefined, true, queries)}
+            <TypingIndicator
+              audience="humans"
+              session={queries}
+              channelId="alpha"
+            />
+          </TypingPresentation>
+        </ActivityIndicatorPresentation>
+      );
+      const cue = () =>
+        screen.queryByRole("button", {
+          name: /^(Activity: .*working|Reading notes\.txt)$/,
+        });
+      const status = () =>
+        screen.getByRole("status", { name: "Conversation activity" });
+      const view = render(ui([request]));
+      expect(cue()).toBeNull();
+      expect(status()).toBeEmptyDOMElement();
+      // A membership note is not a newer message that hides the bubble, so the
+      // end of the conversation does not show the same work a second time.
+      view.rerender(ui([request, note]));
+      expect(cue()).toBeNull();
+      expect(status()).toBeEmptyDOMElement();
+      // A real newer message still brings the cue to the end.
+      view.rerender(
+        ui([
+          request,
+          note,
+          { ...request, id: "follow-up", createdAt: 102, content: "Also…" },
+        ]),
+      );
+      expect(cue()).toBeVisible();
+    } finally {
+      owner.dispose();
+    }
+  },
+);
 
 it("shows one latest-agent preview, retains expanded history through appends, and folds back", () => {
   const { owner, updates, content } = activityFixture();
@@ -351,12 +466,20 @@ it.each([1, 4])(
 );
 
 it.each([
-  [false, false],
-  [true, false],
-  [true, true],
+  ["no row showing the agent", false, undefined, "Reading notes.txt"],
+  // A row that names no message keeps the cue's step to itself, even once the
+  // conversation names its latest message.
+  [
+    "a recorded row showing its steps",
+    true,
+    undefined,
+    "Activity: agent working",
+  ],
+  ["a live bubble on the request", true, "request", "Reading notes.txt"],
+  ["a live bubble on the reply", true, "reply", undefined],
 ])(
-  "keeps ongoing typing in the reply group after completed history (replaced=%s, presented=%s)",
-  (replaced, presented) => {
+  "keeps ongoing typing in the reply group after completed history (%s)",
+  (_case, replaced, presented, cue) => {
     const { owner, updates, content } = activityFixture();
     try {
       const history = updates(2);
@@ -371,10 +494,11 @@ it.each([
             scope: "test",
             agent: reply.authorId,
             channelId: "alpha",
-            messageId: "request",
+            messageId: presented ?? "request",
             threadRootId: "request",
             state: "working" as const,
             startedAt: 1,
+            step: { tool: "Read", target: "notes.txt" },
           },
         ],
       };
@@ -389,31 +513,46 @@ it.each([
         <ActivityIndicatorPresentation>
           <TypingPresentation active>
             {replaced && !presented && <RecordedTyping session={queries} />}
-            {presented && <LiveBubble session={queries} />}
+            {presented && (
+              <LiveBubble session={queries} messageId={presented} />
+            )}
             {content(
               [...history, { ...reply, id: "reply", content: "Main reply" }],
               undefined,
               true,
               queries,
             )}
+            {/* What the composer mounts for its screen-reader status. */}
+            <TypingIndicator
+              audience="humans"
+              session={queries}
+              channelId="alpha"
+            />
           </TypingPresentation>
         </ActivityIndicatorPresentation>,
       );
       expect(screen.queryByText("2 completed steps")).toBeNull();
-      if (presented) {
-        // A live bubble elsewhere shows the agent: no conversation cue, and
-        // the reply does not join one.
+      // The composer's status says what the end of the conversation shows.
+      const status = screen.getByRole("status", {
+        name: "Conversation activity",
+      });
+      if (!cue) {
+        // The latest message's live bubble shows the agent: no conversation
+        // cue, and the reply does not join one. A bubble on an earlier
+        // message leaves the cue at the end, like no bubble at all.
         expect(
-          screen.queryByRole("button", { name: /Activity: .*working/ }),
+          screen.queryByRole("button", {
+            name: /^(Activity: .*working|Reading notes\.txt)$/,
+          }),
         ).toBeNull();
+        expect(status).toBeEmptyDOMElement();
         expect(
           screen.getByText("Main reply").closest("li"),
         ).not.toHaveAttribute("data-stack-next", "true");
         return;
       }
-      expect(
-        screen.getByRole("button", { name: /Activity: .*working/ }),
-      ).toBeVisible();
+      expect(screen.getByRole("button", { name: cue })).toBeVisible();
+      expect(status).toHaveTextContent(/^agent is working$/);
       expect(
         view.container.querySelector(
           "[data-conversation-activity] [data-agent-response-preview]",
@@ -1728,6 +1867,86 @@ it("folds a run of relayed messages into one line that opens to each message", (
     expect(
       screen.queryByRole("button", { name: "Retain activity-0" }),
     ).toBeNull();
+  } finally {
+    owner.dispose();
+  }
+});
+
+it("keeps verified relayed titles in their own disclosure next to a gutter mark", () => {
+  const { owner, updates, content } = activityFixture();
+  setThreadTitlePresentation("activity-folding", "alpha", "gutter");
+  const rows = updates(4).map(({ audience: _audience, ...row }, index) => ({
+    ...row,
+    threadTitle: true as const,
+    ...(index > 0 && { relayedFrom: { agent: "zerk", verified: true } }),
+    replyCount: index === 3 ? 1 : 0,
+  }));
+  try {
+    render(content(rows, undefined, false, owner.session, true));
+    expect(
+      screen.getByRole("button", { name: /thread: Update 3/ }),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: /thread: Update 0/ }));
+    expect(screen.getByRole("region", { name: "1 update" })).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Retain activity-1" }),
+    ).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", { name: /^Show 2 messages by zerk/ }),
+    );
+    expect(
+      screen.getByRole("button", { name: "Retain activity-1" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Retain activity-2" }),
+    ).toBeVisible();
+  } finally {
+    owner.dispose();
+  }
+});
+
+it("restores the exact title's offset inside a measured gutter run", () => {
+  const { owner, updates, content } = activityFixture();
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+    frames.push(callback);
+    return frames.length;
+  });
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      return {
+        top: this.dataset.messageId === "activity-4" ? 240 : 0,
+        left: 0,
+        right: 800,
+        bottom: 0,
+        width: 800,
+        height: 0,
+        x: 0,
+        y: 0,
+        toJSON() {},
+      };
+    },
+  );
+  setThreadTitlePresentation("activity-folding", "alpha", "gutter");
+  writeView("activity-folding", "scroll:alpha", {
+    bottom: false,
+    anchor: { id: "activity-4", y: 20 },
+  });
+  const rows = updates(6).map(({ audience: _audience, ...row }) => ({
+    ...row,
+    threadTitle: true as const,
+  }));
+  try {
+    render(content(rows, undefined, false, owner.session, true));
+    expect(screen.getByText("Update 4")).toBeVisible();
+    viewport.scrollToIndex.mockClear();
+    act(() => {
+      for (const callback of frames.splice(0)) callback(0);
+    });
+    expect(viewport.scrollToIndex).toHaveBeenCalledWith(0, {
+      align: "start",
+      offset: 220,
+    });
   } finally {
     owner.dispose();
   }

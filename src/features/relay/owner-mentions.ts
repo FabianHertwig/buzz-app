@@ -2,6 +2,7 @@ import type { EventData } from "./events";
 import { eventMs } from "./message-order";
 import type { Outbox } from "./outbox";
 import { threadReference } from "./thread-reference";
+import { freezeArray } from "../../shared/freeze-array.ts";
 
 type Source = Readonly<{ channelId: string; rootId: string | null }>;
 type Evidence = Readonly<{
@@ -110,7 +111,7 @@ export function createOwnerMentionStore(viewer: string) {
               evidence: Object.freeze({
                 eventId: event.id,
                 createdAtMs: eventMs(event),
-                recipientIds: Object.freeze(recipientIds),
+                recipientIds: freezeArray(recipientIds),
               }),
               invocation,
             },
@@ -142,7 +143,7 @@ export function createOwnerMentionStore(viewer: string) {
             !canRead(source.channelId)
           )
             return [];
-          return Object.freeze(
+          return freezeArray(
             eventIds.filter((id) => {
               const receipt = confirmed.get(id);
               return (
@@ -168,7 +169,7 @@ export function createOwnerMentionStore(viewer: string) {
           if (!newest) return null;
           return Object.freeze({
             ...newest,
-            recipientIds: Object.freeze(
+            recipientIds: freezeArray(
               newest.recipientIds.filter((id) => eligible.has(id)),
             ),
           });

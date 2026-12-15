@@ -35,12 +35,18 @@ const entries = [
 const noSubscribe = () => () => {};
 const noSnapshot = () => null;
 
-/** A section opens Settings on Enter, so letters merely in order do not match
- * it: "wes" would find Software updates before a person Wes is found. Word
- * runs still do, as in channel completion. */
+/** A section opens Settings on Enter, so typed words in any order (the last
+ * rank) do not match it. Word runs still do, as in channel completion. */
 function matchSection(label: string, needle: string) {
   const found = matchName(label, needle);
   return found && found.rank <= MatchRank.wordRuns ? found : undefined;
+}
+
+/** A match rank that leaves out letters merely in order, for text that is not
+ * the row's own name (a section, category, keywords or description). */
+function wordRank(label: string, needle: string) {
+  const rank = matchRank(label, needle);
+  return rank !== undefined && rank <= MatchRank.words ? rank : undefined;
 }
 
 function controlDestination(
@@ -154,8 +160,8 @@ export function useSearchSettings({
     if (!(entry.id === "mode" ? appearance : notifications)) return [];
     const rank = Math.min(
       matchRank(entry.label, needle) ?? Infinity,
-      matchRank(entry.section, needle) ?? Infinity,
-      (matchRank(entry.keywords + " settings", needle) ?? Infinity) + 1,
+      wordRank(entry.section, needle) ?? Infinity,
+      (wordRank(entry.keywords + " settings", needle) ?? Infinity) + 1,
     );
     if (!Number.isFinite(rank)) return [];
     const key = "search-setting-" + entry.id;
@@ -223,8 +229,8 @@ export function useSearchSettings({
               )?.label ?? "Other";
             const rank = Math.min(
               matchRank(plugin.manifest.name, needle) ?? Infinity,
-              (matchRank(category, needle) ?? Infinity) + 1,
-              (matchRank("plugins " + plugin.manifest.description, needle) ??
+              (wordRank(category, needle) ?? Infinity) + 1,
+              (wordRank("plugins " + plugin.manifest.description, needle) ??
                 Infinity) + 2,
             );
             if (!Number.isFinite(rank)) return [];

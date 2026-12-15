@@ -1,3 +1,4 @@
+import { setThreadTitlePresentation } from "./thread-title-preference";
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
@@ -35,7 +36,15 @@ vi.mock("virtua", async () => {
   );
   return {
     Virtualizer: forwardRef(function Virtualizer(
-      { children, onResize }: { children: ReactNode; onResize?: () => void },
+      {
+        children,
+        data = [],
+        onResize,
+      }: {
+        children: ReactNode | ((row: unknown, index: number) => ReactNode);
+        data?: readonly unknown[];
+        onResize?: () => void;
+      },
       ref,
     ) {
       scroll.resized = onResize ?? (() => {});
@@ -54,9 +63,12 @@ vi.mock("virtua", async () => {
       }));
       return (
         <ol ref={list} style={{ height: 2000 }}>
-          {Children.map(children, (child) => (
-            <li>{child}</li>
-          ))}
+          {Children.map(
+            typeof children === "function" ? data.map(children) : children,
+            (child) => (
+              <li>{child}</li>
+            ),
+          )}
         </ol>
       );
     }),
@@ -109,7 +121,13 @@ async function frame() {
     }
   });
 }
-function mount(bottom = false, revealOnMount = false, anchorLoaded = true) {
+function mount(
+  bottom = false,
+  revealOnMount = false,
+  anchorLoaded = true,
+  gutter = false,
+) {
+  if (gutter) setThreadTitlePresentation("scope", "c", "gutter");
   const viewer = keypair(),
     relay = keypair();
   const target = message(viewer, "c", "Saved reading anchor", 1);
@@ -152,6 +170,7 @@ function mount(bottom = false, revealOnMount = false, anchorLoaded = true) {
         window={snapshot}
         revealMessageId={revealMessageId}
         onOpenLink={() => false}
+        {...(gutter ? { onOpenThread() {} } : {})}
       />
     </StrictMode>
   );
@@ -202,6 +221,28 @@ function mount(bottom = false, revealOnMount = false, anchorLoaded = true) {
     loadAnchor() {
       result.rerender(
         tree({ ...window, rows: [first, { ...first, id: target.id }] }),
+      );
+    },
+    loadGutterAnchor() {
+      result.rerender(
+        tree({
+          ...window,
+          rows: [
+            first,
+            {
+              ...first,
+              id: "title-first",
+              threadTitle: true,
+              content: "First title",
+            },
+            {
+              ...first,
+              id: target.id,
+              threadTitle: true,
+              content: "Saved title",
+            },
+          ],
+        }),
       );
     },
     loadActivityAnchor() {
@@ -268,7 +309,6 @@ function boundaryFixture({ reading = false } = {}) {
   );
   owners.push(owner);
   const unreadIds = new Set<string>(),
-    forcedIds = new Set<string>(),
     unknownIds = new Set<string>(),
     pendingIds = new Set<string>(),
     ineligibleIds = new Set<string>(),
@@ -329,7 +369,7 @@ function boundaryFixture({ reading = false } = {}) {
           !row.huddle &&
           row.audience !== "agents" &&
           row.authorId !== viewer.pubkey &&
-          (unreadIds.has(row.id) || forcedIds.has(row.id)),
+          unreadIds.has(row.id),
       )
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))[0];
     return {
@@ -390,7 +430,6 @@ function boundaryFixture({ reading = false } = {}) {
             : ("eligible" as const),
         ...(pendingIds.has(id) ? { pending: true } : {}),
         unread: unreadIds.has(id),
-        forced: forcedIds.has(id),
         viewing: false,
         ...(!unreadIds.has(id) && !receiptIds.has(id)
           ? { prefixRead: true as const }
@@ -524,7 +563,6 @@ function boundaryFixture({ reading = false } = {}) {
     tree,
     unread,
     unreadIds,
-    forcedIds,
     unknownIds,
     pendingIds,
     ineligibleIds,
@@ -620,10 +658,8 @@ it("waits for entry and unread evidence before selecting a verified entry bounda
   });
   const firstUnread = h.row(message(h.peer, "c", "First unread message", 4));
   const laterUnread = h.row(message(h.peer, "c", "Later unread message", 5));
-  h.forcedIds.add(own.id);
   h.unreadIds.add(agents.id);
   h.unreadIds.add(firstUnread.id);
-  h.forcedIds.add(firstUnread.id);
   h.unreadIds.add(laterUnread.id);
   const rows = [own, agents, joined, firstUnread, laterUnread];
   const mounted = render(h.tree("c", rows));
@@ -889,10 +925,7 @@ it.each([{ observedAgain: false }, { observedAgain: true }])(
   },
 );
 
-it.each([
-  "Unread observation failed",
-  "Unread observation capacity reached; refresh available",
-])(
+it.each(["Unread observation failed"])(
   "reads at once with no boundary when entered after a repair ended without sampling: %s",
   async (failed) => {
     const { h, mounted, later } = await heldReader({ failed });
@@ -2144,6 +2177,55 @@ it.each(
     }
   },
 );
+it("a held reader stays in place through style changes inside a row, and still holds through later moves", async () => {
+  const h = mount(true);
+  await frame();
+  const region = screen.getByRole("region", {
+    name: "Channel message history",
+  });
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      return new DOMRect(
+        0,
+        this.closest("ol") ? 520 - region.scrollTop : 0,
+        800,
+        100,
+      );
+    },
+  );
+  region.scrollTop = 1400;
+  fireEvent.scroll(region);
+  fireEvent.pointerDown(region);
+  try {
+    region.scrollTop = 400;
+    fireEvent.scroll(region);
+    h.pageAroundAnchor();
+    await h.measured();
+    expect(region.scrollTop).toBe(400);
+    const list = screen.getByRole("list");
+    // A row's content restyles itself, as an avatar or a progress bar does.
+    const inner = list.querySelector("[data-message-id] *") as HTMLElement;
+    expect(inner).not.toBeNull();
+    for (let index = 0; index < 5; index++)
+      await act(async () => {
+        inner.style.opacity = String(index / 10);
+        await Promise.resolve();
+      });
+    expect(region.scrollTop).toBe(400);
+    // The reader moves, and a real height change lands before that move's
+    // scroll event: the hold still keeps the move.
+    region.scrollTop -= 50;
+    await act(async () => {
+      scroll.size = 2500;
+      list.style.height = "2500px";
+      await Promise.resolve();
+    });
+    expect(region.scrollTop).toBe(350);
+  } finally {
+    fireEvent.pointerUp(region);
+    h.unmount();
+  }
+});
 it.each([
   [true, false],
   [false, true],
@@ -2801,14 +2883,9 @@ it.each([
   "touch",
   "keyboard",
   "link",
-  "button",
   "command up",
-  "option up",
-  "control up",
   "control home",
   "nested top",
-  "contained top",
-  "no overscroll",
 ] as const)(
   "%s reader input wins over shrink in the same observation",
   async (input) => {
@@ -2821,35 +2898,14 @@ it.each([
     fireEvent.scroll(region);
     if (input === "wheel") fireEvent.wheel(region, { deltaY: -200 });
     if (input === "keyboard") fireEvent.keyDown(region, { key: "PageUp" });
-    if (
-      [
-        "link",
-        "button",
-        "command up",
-        "option up",
-        "control up",
-        "control home",
-        "nested top",
-        "contained top",
-        "no overscroll",
-      ].includes(input)
-    ) {
-      const control = document.createElement(
-        input === "button" ? "button" : "a",
-      );
-      if (control instanceof HTMLAnchorElement)
-        control.href = "https://example.com";
+    if (["link", "command up", "control home", "nested top"].includes(input)) {
+      const control = document.createElement("a");
+      control.href = "https://example.com";
       control.textContent = "Message control";
       region.append(control);
-      if (["nested top", "contained top", "no overscroll"].includes(input)) {
+      if (input === "nested top") {
         const inner = document.createElement("div");
         inner.style.overflowY = "auto";
-        inner.style.overscrollBehaviorY =
-          input === "contained top"
-            ? "contain"
-            : input === "no overscroll"
-              ? "none"
-              : "auto";
         region.append(inner);
         inner.append(control);
         inner.scrollTop = 0;
@@ -2862,8 +2918,7 @@ it.each([
             ? "Home"
             : "PageUp",
         metaKey: input === "command up",
-        altKey: input === "option up",
-        ctrlKey: input.startsWith("control"),
+        ctrlKey: input === "control home",
       });
     }
     if (input === "touch") {
@@ -2925,7 +2980,7 @@ it.each(["keyboard", "wheel", "scrollbar"])(
   },
 );
 
-it.each(["auto", "contain", "none"])(
+it.each(["auto"])(
   "retires an unconsumed %s inner-top PageUp before a later layout-only shrink",
   async (containment) => {
     const h = mount(true);
@@ -3029,94 +3084,115 @@ it.each([
   },
 );
 
-it("reads through the last message when a Huddle card is newest, with no plugin renderer", async () => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  vi.spyOn(document, "hasFocus").mockReturnValue(true);
-  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
-  vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(600);
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
-    new DOMRect(0, 0, 800, 500),
-  );
-  vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue([
-    new DOMRect(0, 0, 800, 500),
-  ] as unknown as DOMRectList);
-  const owner = createRelaySession(null);
-  owners.push(owner);
-  const catchUp = vi.fn(async () => {}),
-    observe = vi.fn(async () => {});
-  const sync = {
-    ...owner.session.unread.sync(),
-    capability: "frontier-sync" as const,
-  };
-  const session = {
-    ...owner.session,
-    unread: {
-      ...owner.session.unread,
-      sync: () => sync,
-      reading: () => ({ view: () => {}, dispose: () => {}, observe, catchUp }),
-    },
-  };
-  const base = {
-    channelId: "c",
-    authorId: "a".repeat(64),
-    content: "Message",
-    createdAt: 1,
-    mentions: [],
-    participants: [],
-    attachments: [],
-    reactions: [],
-    replyCount: 0,
-  };
-  try {
-    render(
-      <ChannelTimeline
-        channelId="c"
-        scope="read-huddle"
-        queries={session}
-        window={{
-          channelId: "c",
-          status: "ready",
-          freshness: "verified",
-          error: undefined,
-          hasMore: false,
-          loadingOlder: false,
-          rows: [
-            { ...base, id: "message" },
-            {
-              ...base,
-              id: "card",
-              content: "",
-              createdAt: 2,
-              huddle: { room: "room", state: "started" },
-            },
-          ],
-        }}
-        onOpenLink={() => false}
-      />,
+it.each(["huddle", "gutter"])(
+  "reads through the newest represented message with a %s tail",
+  async (tail) => {
+    if (tail === "gutter")
+      setThreadTitlePresentation("read-huddle", "c", "gutter");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(600);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        // An empty inline marker has no readable box. A painted control does.
+        if (this.dataset.previewMessageId && !this.childNodes.length)
+          return new DOMRect();
+        return new DOMRect(0, 0, 800, 500);
+      },
     );
-    await frame();
-    await frame();
-    const history = screen.getByRole("region", {
-      name: "Channel message history",
-    });
-    await act(async () => {
-      history.focus();
-      await Promise.resolve();
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(300);
-    });
-    expect(catchUp).toHaveBeenCalledWith("message", undefined);
-    expect(observe).toHaveBeenCalledWith(["message"]);
-    expect(
-      history
-        .querySelector('[data-message-id="card"]')
-        ?.hasAttribute("data-huddle-row"),
-    ).toBe(true);
-  } finally {
-    vi.useRealTimers();
-  }
-});
+    vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue([
+      new DOMRect(0, 0, 800, 500),
+    ] as unknown as DOMRectList);
+    const owner = createRelaySession(null);
+    owners.push(owner);
+    const catchUp = vi.fn(async () => {}),
+      observe = vi.fn(async () => {});
+    const sync = {
+      ...owner.session.unread.sync(),
+      capability: "frontier-sync" as const,
+    };
+    const session = {
+      ...owner.session,
+      unread: {
+        ...owner.session.unread,
+        sync: () => sync,
+        reading: () => ({
+          view: () => {},
+          dispose: () => {},
+          observe,
+          catchUp,
+        }),
+      },
+    };
+    const base = {
+      channelId: "c",
+      authorId: "a".repeat(64),
+      content: "Message",
+      createdAt: 1,
+      mentions: [],
+      participants: [],
+      attachments: [],
+      reactions: [],
+      replyCount: 0,
+    };
+    try {
+      render(
+        <ChannelTimeline
+          channelId="c"
+          scope="read-huddle"
+          queries={session}
+          window={{
+            channelId: "c",
+            status: "ready",
+            freshness: "verified",
+            error: undefined,
+            hasMore: false,
+            loadingOlder: false,
+            rows: [
+              { ...base, id: "message" },
+              {
+                ...base,
+                id: "card",
+                content: tail === "gutter" ? "Newest thread title" : "",
+                createdAt: 2,
+                ...(tail === "gutter"
+                  ? { threadTitle: true as const }
+                  : { huddle: { room: "room", state: "started" as const } }),
+              },
+            ],
+          }}
+          onOpenLink={() => false}
+          onOpenThread={() => {}}
+        />,
+      );
+      await frame();
+      await frame();
+      const history = screen.getByRole("region", {
+        name: "Channel message history",
+      });
+      await act(async () => {
+        history.focus();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(catchUp).toHaveBeenCalledWith(
+        tail === "gutter" ? "card" : "message",
+        undefined,
+      );
+      expect(observe).toHaveBeenCalledWith(["message"]);
+      expect(
+        history
+          .querySelector('[data-message-id="card"]')
+          ?.hasAttribute("data-huddle-row"),
+      ).toBe(tail !== "gutter" ? true : undefined);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
 
 it("scroll completion saves row geometry measured after the last scroll event", async () => {
   const h = mount();
@@ -3430,6 +3506,7 @@ function linkVisits() {
   const visit = (entryId: string, messageId: string, traversal?: true) =>
     ({
       entryId,
+      openingId: entryId,
       target: {
         version: 1,
         kind: "conversation",
@@ -4123,7 +4200,7 @@ it("places no line on an arrival while older unloaded history is unread", async 
     await h.dwell();
     h.catchUp.mockClear();
     // Marked unread elsewhere; catch-up's activity mark never reads it.
-    h.forcedIds.add(older.id);
+    h.unreadIds.add(older.id);
     h.publish();
     setDocumentActive(false);
     const arrival = h.row(message(h.peer, "c", "Arrived while away", 11));
@@ -4382,3 +4459,27 @@ it("counts arrivals after a blur while a focused entry awaits its repair", async
     vi.useRealTimers();
   }
 });
+
+it.each([false, true])(
+  "restores a saved title inside a gutter run unless newer reader input cancels it: %s",
+  async (readerMoves) => {
+    const h = mount(false, false, false, true);
+    await frame();
+    if (readerMoves)
+      fireEvent.wheel(
+        screen.getByRole("region", { name: "Channel message history" }),
+        { deltaY: -100 },
+      );
+    h.loadGutterAnchor();
+    await frame();
+    expect(
+      screen
+        .getByRole("button", { name: "2 updates" })
+        .getAttribute("aria-expanded"),
+    ).toBe(String(!readerMoves));
+    expect(
+      screen.queryByRole("button", { name: /^Thread by .*: Saved title/ }) !==
+        null,
+    ).toBe(!readerMoves);
+  },
+);

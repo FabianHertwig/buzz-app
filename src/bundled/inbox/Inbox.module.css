@@ -41,6 +41,23 @@
   margin-inline: calc(var(--space-1) * -1);
 }
 
+/* A button cannot shrink away like text, so it takes its width and wraps
+   to the next line instead of clipping past the panel edge. */
+.refreshSlot:has(.refreshIndicator) {
+  flex: 0 0 auto;
+  width: auto;
+}
+
+.refreshIndicator {
+  padding-inline-start: var(--space-3);
+}
+
+@media (hover: none) {
+  .refreshSlot:has([role="alert"]) {
+    max-width: 100%;
+  }
+}
+
 .refreshStatus {
   min-width: 0;
   padding-inline-start: var(--space-3);
@@ -155,7 +172,6 @@
 }
 
 .reactionPreview {
-  max-inline-size: 64ch;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

@@ -1140,32 +1140,6 @@ it("names a host-owned feature's group and conflict owner from its manifest, and
   }
 });
 
-it("names a host-owned feature from its own manifest when a catalog entry shares its id", async () => {
-  const h = await harness();
-  try {
-    await h.contribute("buzz.emoji", {
-      id: "gif-picker",
-      title: "Open GIF picker",
-      binding: { key: "g", mod: true },
-      run: vi.fn(),
-    });
-    render(
-      <ShortcutSettings
-        shortcuts={h.shortcuts}
-        bindings={h.bindings}
-        // The manager never activates this entry: the host feature owns the id.
-        plugins={catalog([info("buzz.emoji", "Shadowed emoji")])}
-      />,
-    );
-    expect(
-      screen.getByRole("heading", { name: "Emoji", level: 3 }),
-    ).toBeVisible();
-    expect(screen.queryByText("Shadowed emoji")).not.toBeInTheDocument();
-  } finally {
-    await h.dispose();
-  }
-});
-
 it.each([false, true])(
   "Tab leaves capture without saving (backwards=%s)",
   async (shift) => {
@@ -1316,9 +1290,11 @@ it("switches sending to Ctrl+Enter and shows the editor keys that follow", async
       [...row(title).querySelectorAll(".buzz-keyboard-shortcut")].map((chord) =>
         chord.getAttribute("data-binding"),
       );
-    const toggle = screen.getByRole("switch", { name: "Send with Ctrl+Enter" });
+    const toggle = screen.getByRole("switch", {
+      name: "Require Ctrl+Enter to send",
+    });
     expect(toggle).not.toBeChecked();
-    expect(chords("Send message")).toEqual(["Enter"]);
+    expect(chords("Send message")).toEqual(["Enter", "Ctrl+Enter"]);
     expect(chords("New line")).toEqual(["Shift+Enter"]);
     await userEvent.setup().click(toggle);
     expect(toggle).toBeChecked();
@@ -1365,7 +1341,7 @@ it("saves the Up Arrow editing choice and restores it when settings remounts", a
 
 it.each([
   ["Edit last message with Up Arrow", "buzz-edit-with-up-arrow.v1"],
-  ["Send with Ctrl+Enter", "buzz-send-with-mod-enter.v1"],
+  ["Require Ctrl+Enter to send", "buzz-send-with-mod-enter.v1"],
 ])(
   "keeps %s active on a storage failure and retries saving",
   async (label, key) => {

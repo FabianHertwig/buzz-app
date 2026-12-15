@@ -52,6 +52,9 @@ export function createIdentity() {
   let state: IdentitySnapshot = { status: "loading" };
   let disposed = false;
   let busy = false;
+  // The key `identity_create` made in this run: someone new to Buzz, not a
+  // returning person whose key was restored, imported or recovered.
+  let created: string | undefined;
   let recoveryGeneration = 0;
   let recoveryAttempt: Promise<{ attempt: string }> | undefined;
   const listeners = new Set<() => void>();
@@ -192,9 +195,10 @@ export function createIdentity() {
       // Restore finds no key; an expected old Buzz import finds another one.
       if (viewer === null && (restoring || "expected" in args))
         update({ status: "missing", busy: false });
-      else if (typeof viewer === "string" && /^[a-f0-9]{64}$/.test(viewer))
+      else if (typeof viewer === "string" && /^[a-f0-9]{64}$/.test(viewer)) {
+        if (command === "identity_create") created = viewer;
         update({ status: "ready", viewer });
-      else
+      } else
         throw new Error(
           "The saved identity could not be verified. Restart the app.",
         );
@@ -222,6 +226,9 @@ export function createIdentity() {
     retry: () => run("identity_restore"),
     importKey: (nsec: string) => run("identity_import", { nsec }),
     create: () => run("identity_create"),
+    /** The key this run created on this device, if it did: the person setting
+     * up is new to Buzz. A restored, imported or recovered key is not. */
+    created: () => created,
     /** Whether installed old Buzz left data here; never opens secure storage. */
     legacyAvailable: () => invoke<boolean>("identity_legacy_available"),
     /**

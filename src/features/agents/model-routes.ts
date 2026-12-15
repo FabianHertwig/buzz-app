@@ -19,6 +19,7 @@
 // - A saved route whose plugin is off runs on the harness's default.
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import type { Model, Models } from "./service";
+import { freezeArray } from "../../shared/freeze-array.ts";
 
 export const ROUTE_PREFIX = "route:";
 /** The longest a turn waits for a router before it runs the fallback. */
@@ -240,7 +241,7 @@ function resolved(harness: string) {
   }
   const result: HarnessRoutes = routes.length
     ? Object.freeze({
-        routes: Object.freeze(routes),
+        routes: freezeArray(routes),
         ...(initial && { initial }),
         ...(automatic && { automatic }),
         ...(exclusive && { exclusive }),

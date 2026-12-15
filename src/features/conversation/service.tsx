@@ -1,18 +1,33 @@
 // FOUNDATION: Shared conversation UI and plugin-owned tools/renderers; never another data owner.
-import type { ComponentType, ReactNode } from "react";
+import type {
+  ComponentType,
+  ForwardRefExoticComponent,
+  ReactNode,
+} from "react";
+import { SubtaskIcon } from "../../shared/design-system/icons";
+import type { IconProps } from "../../shared/design-system/icons/createDecorativeIcon";
 import {
   EmbeddedConversation,
   EmbeddedThread,
   type EmbeddedConversationProps,
   type EmbeddedThreadProps,
 } from "./EmbeddedThread";
+import { EmbeddedNewChat } from "../solo/EmbeddedNewChat";
 import { Service, type Context } from "@deepseek-ai/cordis";
 import { createContributions } from "../../plugins/contributions";
+import {
+  isBundledOwner,
+  isHostOnlyContribution,
+} from "../../plugins/provenance";
 import {
   MessageComposer,
   type MessageComposerProps,
 } from "../messages/MessageComposer";
 import { MessageRow, type MessageRowProps } from "../messages/MessageRow";
+import {
+  PluginMessageBody,
+  type MessageBodyProps,
+} from "../messages/PluginMessageBody";
 import { ReplyBranch } from "../messages/ReplyBranch";
 import { ReplySummary } from "../messages/ReplySummary";
 import {
@@ -32,16 +47,21 @@ import type {
   LinkRenderer,
   LinkPreviewRenderer,
   LinkPreviewSettings,
+  GutterMark,
   MessageRenderer,
   IdentityMark,
+  DetailsPolicy,
+  ComposerDefault,
   MessageAction,
   ContributionReader,
   PageTabsProps,
   ConversationWorkspaceProps,
+  NewChatProps,
   SendGate,
   WorkspaceSlots,
 } from "./contracts";
 import { PluginMarkdown, type MarkdownProps } from "../messages/PluginMarkdown";
+import { SmallCard, type SmallCardProps } from "../messages/SmallCard";
 import {
   publishOutgoing,
   type OutgoingMessage,
@@ -92,6 +112,9 @@ export type Conversation = {
   registerAttachment(renderer: AttachmentRenderer): void;
   messages: ContributionReader<MessageRenderer>;
   registerMessage(renderer: MessageRenderer): void;
+  gutterMarks?: ContributionReader<GutterMark>;
+  /** Optional on older hosts: plugins feature-detect before registering. */
+  registerGutterMark?(mark: GutterMark): void;
   accessories: ContributionReader<ComposerAccessory>;
   registerAccessory(accessory: ComposerAccessory): void;
   tools: ContributionReader<ComposerTool>;
@@ -115,15 +138,34 @@ export type Conversation = {
   registerCodeBlock(renderer: CodeBlockRenderer): void;
   actions: ContributionReader<MessageAction>;
   registerMessageAction(action: MessageAction): void;
+  /** `registerMessageAction` accepts `placement: "open"`. Absent on older
+   * hosts, which list such an action in the message menu instead. */
+  readonly messageOpenActions?: true;
+  /** `registerAccessory` accepts `placement: "summary"`. Absent on older
+   * hosts, which refuse that placement. */
+  readonly summaryAccessories?: true;
   identityMarks: ContributionReader<IdentityMark>;
   registerIdentityMark(mark: IdentityMark): void;
   /** Lets a plugin keep messages a composer is about to publish; see `SendGate`. */
   registerSendGate(gate: SendGate): void;
+  detailsPolicies: ContributionReader<DetailsPolicy>;
+  /** Opens details messages in full where they first show; see `DetailsPolicy`. */
+  registerDetailsPolicy(policy: DetailsPolicy): void;
+  composerDefaults: ContributionReader<ComposerDefault>;
+  /** Names who a top-level composer starts addressed to; see `ComposerDefault`. */
+  registerComposerDefault(value: ComposerDefault): void;
   /** Publishes a message a send gate kept, as the same event the composer
    * would have sent, and resolves to its event id. It doesn't repeat the
    * composer's checks. Rejects when the session can't send it. */
   publish(session: RelaySession, message: OutgoingMessage): Promise<string>;
   ui: {
+    /**
+     * @deprecated Pass your own artwork as a gutter mark's `badge` or a
+     * message action's `icon`. Kept so plugins built against it keep their
+     * badge; it was never a general icon set. Absent on hosts from before
+     * gutter contributions.
+     */
+    readonly SubtaskIcon?: ForwardRefExoticComponent<IconProps> | undefined;
     /** Host member picker, with optional plugin-owned actions, settings and link. */
     MembersDialog: ComponentType<ChannelMembersDialogProps>;
     /** Signed General access editor with optional resource wording and policy. */
@@ -139,7 +181,21 @@ export type Conversation = {
      * own `Message` rows and `Composer`, without visiting the channel. */
     Conversation: (props: EmbeddedConversationProps) => ReactNode;
     Composer: (props: Omit<MessageComposerProps, "extensions">) => ReactNode;
-    Message: (props: Omit<MessageRowProps, "extensions">) => ReactNode;
+    Message: ((props: Omit<MessageRowProps, "extensions">) => ReactNode) & {
+      /** `actionHeaderRef` keeps floating message actions below a caller-owned
+       * pinned heading in the same scroll container. Absent on older hosts,
+       * which ignore the prop and retain their existing placement. */
+      readonly supportsActionHeaderRef?: true;
+    };
+    /** A message's body without its row: the plugin renderer that claims it,
+     * or host Markdown with inline, link and code block renderers. */
+    MessageBody: (props: MessageBodyProps) => ReactNode;
+    /** The host's card for a preview rail's small slot: an optional tile, a
+     * title, a caption, an optional status pill with `statusTone` and one
+     * action. A link preview renderer
+     * that sets `rail` can draw it to look like the host's own cards.
+     * Buzz 1.0.16 and later; set `minBuzzVersion` rather than checking. */
+    SmallCard: (props: SmallCardProps) => ReactNode;
     /** Controlled native reply grouping for caller-owned retained readers. */
     ReplyBranch: typeof ReplyBranch;
     /** Native reply summary from the caller's count and participant facts. */
@@ -147,6 +203,8 @@ export type Conversation = {
     /** The page's content as the first tab, beside conversations it opens;
      * absent until a plugin provides the tab workspace, as Channels does. */
     readonly Tabs?: ((props: PageTabsProps) => ReactNode) | undefined;
+    /** Native ordinary Solo New chat, when the host provides it. */
+    readonly NewChat?: ((props: NewChatProps) => ReactNode) | undefined;
     /** A permanent conversation with a side pane; supplied by Channels. */
     readonly Workspace?:
       | ((props: ConversationWorkspaceProps) => ReactNode)
@@ -218,10 +276,16 @@ function validate(
 const settingsCardId = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 
 export class ConversationService extends Service implements Conversation {
+  readonly messageOpenActions = true as const;
+  readonly summaryAccessories = true as const;
   readonly attachments;
   private readonly attachmentEntries;
-  readonly messages;
+  // An accessor defined in the constructor: it reads its caller's context, and
+  // no field holds the full list.
+  declare readonly messages: ContributionReader<MessageRenderer>;
   private readonly messageEntries;
+  readonly gutterMarks;
+  private readonly gutterMarkEntries;
   readonly tools;
   readonly accessories;
   private readonly accessoryEntries;
@@ -244,6 +308,10 @@ export class ConversationService extends Service implements Conversation {
   private readonly identityMarkEntries;
   readonly sendGates;
   private readonly sendGateEntries;
+  readonly detailsPolicies;
+  private readonly detailsPolicyEntries;
+  readonly composerDefaults;
+  private readonly composerDefaultEntries;
   private readonly tabEntries;
   private readonly workspaceEntries;
   readonly chatMenus;
@@ -260,10 +328,43 @@ export class ConversationService extends Service implements Conversation {
       subscribe: attachments.subscribe,
     };
     const messages = createContributions<MessageRenderer>(ctx);
-    this.messageEntries = messages;
-    this.messages = {
+    this.messageEntries = { register: messages.register };
+    const allMessages: ContributionReader<MessageRenderer> = {
       snapshot: messages.snapshot,
       subscribe: messages.subscribe,
+    };
+    let shown: ReturnType<typeof messages.snapshot> | undefined;
+    let visible: ReturnType<typeof messages.snapshot> = [];
+    const pluginMessages: ContributionReader<MessageRenderer> = {
+      snapshot: () => {
+        const next = messages.snapshot();
+        if (next !== shown) {
+          shown = next;
+          visible = Object.freeze(
+            next.filter((entry) => !isHostOnlyContribution(entry)),
+          );
+        }
+        return visible;
+      },
+      subscribe: messages.subscribe,
+    };
+    // Bundled features, which draw Buzz's conversations, see every renderer.
+    // Any other caller, including the views `ui` itself draws for plugins and
+    // the unwrapped service, sees all but host-only ones. `ui.Tabs` and
+    // `ui.Workspace` are Channels' own and read as Channels does. A plugin that
+    // gets hold of a bundled feature's `ctx` or `ctx.conversation`, such as
+    // from a page's element props, reads it as that feature does.
+    Object.defineProperty(this, "messages", {
+      get(this: { ctx: Context }) {
+        const owner = this.ctx.pluginOwner;
+        return owner && isBundledOwner(owner) ? allMessages : pluginMessages;
+      },
+    });
+    const gutterMarks = createContributions<GutterMark>(ctx);
+    this.gutterMarkEntries = gutterMarks;
+    this.gutterMarks = {
+      snapshot: gutterMarks.snapshot,
+      subscribe: gutterMarks.subscribe,
     };
     const accessories = createContributions<ComposerAccessory>(ctx);
     this.accessoryEntries = accessories;
@@ -319,6 +420,18 @@ export class ConversationService extends Service implements Conversation {
       snapshot: sendGates.snapshot,
       subscribe: sendGates.subscribe,
     };
+    const detailsPolicies = createContributions<DetailsPolicy>(ctx);
+    this.detailsPolicyEntries = detailsPolicies;
+    this.detailsPolicies = {
+      snapshot: detailsPolicies.snapshot,
+      subscribe: detailsPolicies.subscribe,
+    };
+    const composerDefaults = createContributions<ComposerDefault>(ctx);
+    this.composerDefaultEntries = composerDefaults;
+    this.composerDefaults = {
+      snapshot: composerDefaults.snapshot,
+      subscribe: composerDefaults.subscribe,
+    };
     const tabs = createContributions<{
       id: string;
       component: ComponentType<PageTabsProps>;
@@ -350,7 +463,14 @@ export class ConversationService extends Service implements Conversation {
       const Provided = workspaces.snapshot()[0]?.component;
       return Provided ? <Provided {...props} /> : null;
     };
+    const Message: Conversation["ui"]["Message"] = Object.assign(
+      (props: Omit<MessageRowProps, "extensions">) => (
+        <MessageRow {...props} extensions={this} />
+      ),
+      { supportsActionHeaderRef: true as const },
+    );
     this.ui = {
+      SubtaskIcon,
       MembersDialog: ChannelMembersDialog,
       GeneralAccess: ChannelGeneralAccess,
       DocumentEditor,
@@ -372,11 +492,21 @@ export class ConversationService extends Service implements Conversation {
       Composer: (props: Omit<MessageComposerProps, "extensions">) => (
         <MessageComposer {...props} extensions={this} />
       ),
-      Message: (props: Omit<MessageRowProps, "extensions">) => (
-        <MessageRow {...props} extensions={this} />
+      Message,
+      MessageBody: (props: MessageBodyProps) => (
+        <PluginMessageBody {...props} extensions={this} />
       ),
+      SmallCard,
       ReplyBranch,
       ReplySummary,
+      NewChat: (props: NewChatProps) => (
+        <EmbeddedNewChat
+          {...props}
+          relay={this.ctx.relay}
+          navigation={this.ctx.navigation}
+          extensions={this}
+        />
+      ),
       get Tabs() {
         return tabs.snapshot().length ? Tabs : undefined;
       },
@@ -420,10 +550,16 @@ export class ConversationService extends Service implements Conversation {
     validate(value);
     if (
       typeof value.matches !== "function" ||
+      (value.subscribe !== undefined &&
+        typeof value.subscribe !== "function") ||
       (value.icon !== undefined && typeof value.icon !== "function") ||
-      (value.marker !== undefined && typeof value.marker !== "function")
+      (value.marker !== undefined && typeof value.marker !== "function") ||
+      (value.pressed !== undefined && typeof value.pressed !== "function")
     )
       throw new Error("A message action needs a matcher");
+    // An unknown group is not an error: an older host files it under `more`.
+    if (value.order !== undefined && typeof value.order !== "number")
+      throw new Error("A message action order must be a number");
     this.actionEntries.register(this.ctx, value);
   }
   registerIdentityMark(value: IdentityMark) {
@@ -438,6 +574,29 @@ export class ConversationService extends Service implements Conversation {
     )
       throw new Error("A send gate needs an id and hold function");
     this.sendGateEntries.register(this.ctx, value);
+  }
+  registerDetailsPolicy(value: DetailsPolicy) {
+    if (
+      !value ||
+      !/^[a-z0-9][a-z0-9._-]*$/.test(value.id) ||
+      typeof value.title !== "string" ||
+      !value.title.trim() ||
+      typeof value.opensByDefault !== "function"
+    )
+      throw new Error("A details policy needs an id, title and opensByDefault");
+    this.detailsPolicyEntries.register(this.ctx, value);
+  }
+  registerComposerDefault(value: ComposerDefault) {
+    if (
+      !value ||
+      !/^[a-z0-9][a-z0-9._-]*$/.test(value.id) ||
+      typeof value.recipient !== "function" ||
+      typeof value.subscribe !== "function"
+    )
+      throw new Error(
+        "A composer default needs an id, recipient and subscribe functions",
+      );
+    this.composerDefaultEntries.register(this.ctx, value);
   }
   publish(session: RelaySession, message: OutgoingMessage) {
     return publishOutgoing(session, message);
@@ -465,13 +624,34 @@ export class ConversationService extends Service implements Conversation {
       typeof value.ownsAttachment !== "function"
     )
       throw new Error("A message renderer's ownsAttachment must be a function");
+    if (
+      value.ownsSurface !== undefined &&
+      typeof value.ownsSurface !== "boolean"
+    )
+      throw new Error("A message renderer's ownsSurface must be a boolean");
     this.messageEntries.register(this.ctx, value);
+  }
+  registerGutterMark(value: GutterMark) {
+    if (
+      !value ||
+      typeof value.id !== "string" ||
+      !/^[a-z0-9][a-z0-9._-]*$/.test(value.id) ||
+      typeof value.title !== "string" ||
+      !value.title.trim() ||
+      typeof value.matches !== "function" ||
+      !gutterComponent(value.badge) ||
+      (value.open !== undefined && typeof value.open !== "function")
+    )
+      throw new Error(
+        "A gutter mark needs an id, title, matcher and badge, with an optional open handler",
+      );
+    this.gutterMarkEntries.register(this.ctx, value);
   }
   registerAccessory(value: ComposerAccessory) {
     validate(value);
     if (
       value.placement !== undefined &&
-      !["composer", "message", "response"].includes(value.placement)
+      !["composer", "message", "response", "summary"].includes(value.placement)
     )
       throw new Error("Invalid accessory placement");
     this.accessoryEntries.register(this.ctx, value);
@@ -535,6 +715,8 @@ export class ConversationService extends Service implements Conversation {
       throw new Error(
         "A link preview renderer order must be a number or function",
       );
+    if (value.drafts !== undefined && typeof value.drafts !== "boolean")
+      throw new Error("A link preview renderer's drafts must be a boolean");
     if (value.status !== undefined || value.subscribe !== undefined) {
       if (
         typeof value.status !== "function" ||
@@ -569,6 +751,16 @@ export class ConversationService extends Service implements Conversation {
         ?.open({ version: 1, kind: "settings", section });
     },
   });
+  get linkPanels() {
+    const panels = this.ctx.reflect.get("panels");
+    return (
+      panels &&
+      Object.freeze({
+        resolve: panels.resolve,
+        subscribe: panels.subscribe,
+      })
+    );
+  }
   registerCodeBlock(value: CodeBlockRenderer) {
     validate(value);
     if (typeof value.matches !== "function")
@@ -583,4 +775,16 @@ export class ConversationService extends Service implements Conversation {
     fullTimestamp: formatFullTimestamp,
     relativeTimestamp,
   });
+}
+
+// Host icons are forwardRef components; plugins may also memoize their badge.
+function gutterComponent(value: unknown) {
+  return (
+    typeof value === "function" ||
+    (typeof value === "object" &&
+      value !== null &&
+      "$$typeof" in value &&
+      (value.$$typeof === Symbol.for("react.forward_ref") ||
+        value.$$typeof === Symbol.for("react.memo")))
+  );
 }

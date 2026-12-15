@@ -1,3 +1,4 @@
+import { cachedRoster } from "./testing";
 // @vitest-environment jsdom
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { useLayoutEffect } from "react";
@@ -297,13 +298,10 @@ async function restored(cachedOnly = false) {
       prepared: true,
       cachedOnly,
       persistence: {
-        readStartup: async () => ({
-          discovery: {
-            savedAt: Date.now(),
-            relayAuthor: relay.pubkey,
-            events: [roster(relay, MINE, [viewer.pubkey]), open(MINE, "mine")],
-          },
-        }),
+        roster: cachedRoster(relay.pubkey, [
+          roster(relay, MINE, [viewer.pubkey]),
+          open(MINE, "mine"),
+        ]),
         writeStartup: async () => {},
         read: async () => [],
         write: async () => {},

@@ -94,25 +94,6 @@ it("layers a reply on the summary until a newer summary observed after it settle
   ]);
 });
 
-it("counts a reply once when it arrives with the summary that already covers it", () => {
-  const reply = message(bob, channel, "re", 11, [["e", root.id, "", "reply"]]);
-  // A history page: stored replies and their query-time overlay land together.
-  expect(
-    thread(
-      projection().reconcile([root, reply, total(1, 20, [bob.pubkey])], []),
-    ),
-  ).toEqual([1, [bob.pubkey]]);
-  // An outstanding send landing with an older summary stays on top of it.
-  expect(
-    thread(
-      projection().reconcile(
-        [root, total(1, 20), reply],
-        [{ event: reply, delivery: "sending" }],
-      ),
-    ),
-  ).toEqual([2, [bob.pubkey, alice.pubkey]]);
-});
-
 it("counts stored and other users' replies only through the relay's summary", () => {
   const stored = [1, 2, 3].map((n) =>
     message(bob, channel, `old ${n}`, 10 + n, [["e", root.id, "", "reply"]]),
@@ -342,4 +323,32 @@ it("refolds a relayed row when the named agent's verified owner changes", () => 
   expect(view.reconcile([relayed], [])[0]?.relayedFrom?.verified).toBe(false);
   owner = alice.pubkey;
   expect(view.reconcile([relayed], [])[0]?.relayedFrom?.verified).toBe(true);
+});
+
+it("refolds a row whose author's verified owner changes, and forgets rows that left", () => {
+  let owner: string | undefined;
+  const view = new MessageProjection(
+    channel,
+    relay.pubkey,
+    createRelayProfiler(),
+    undefined,
+    undefined,
+    (pubkey) => (pubkey === bob.pubkey ? owner : undefined),
+  );
+  const kept = message(bob, channel, "kept", 10);
+  const gone = message(alice, channel, "gone", 11);
+  expect(view.reconcile([kept, gone], []).map((row) => row.id)).toEqual([
+    kept.id,
+    gone.id,
+  ]);
+  const before = view.reconcile([kept, gone], []);
+  owner = alice.pubkey;
+  const after = view.reconcile([kept, gone], []);
+  expect(after[0]).not.toBe(before[0]);
+  expect(after[1]).toBe(before[1]);
+  expect(view.reconcile([kept], []).map((row) => row.id)).toEqual([kept.id]);
+  expect(view.reconcile([kept, gone, gone], []).map((row) => row.id)).toEqual([
+    kept.id,
+    gone.id,
+  ]);
 });

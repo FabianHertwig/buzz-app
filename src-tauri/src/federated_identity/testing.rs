@@ -44,6 +44,7 @@ fn undiscovered(adapter_base: String, relay: &str) -> FederatedIdentity {
 
 /// Signed in as a@example.com, through a loopback adapter that renews the
 /// session once, into b@example.com (see `renew_for_test`).
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) async fn renewing_into_another_account() -> FederatedIdentity {
     let (base, _server) = tests::adapter(vec![
         serde_json::json!({"session_token":"other-session-token","expires_at":"2099-02-01T00:00:00Z"}),
@@ -60,6 +61,7 @@ pub(crate) struct Gate {
     pub(crate) resume: Arc<tokio::sync::Notify>,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl FederatedIdentity {
     /// Pauses the next renewal after its retirement is recorded, before it installs.
     pub(crate) fn gate_install_for_test(&self) -> Gate {
@@ -398,12 +400,14 @@ pub(crate) fn reply(status: &str, body: &str) -> String {
 }
 
 /// A configured session still restoring, as at launch; [`FederatedIdentity::finish_restore_for_test`] signs it in.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn restoring() -> FederatedIdentity {
     tests::at_adapter(
         Arc::new(tests::Memory::default()),
         "http://127.0.0.1:9".into(),
     )
 }
+#[cfg_attr(not(unix), allow(dead_code))]
 impl FederatedIdentity {
     /// The restore found the saved session, as `restore` does: signed in.
     pub(crate) fn finish_restore_for_test(&self) {

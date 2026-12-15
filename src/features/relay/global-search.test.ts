@@ -11,6 +11,7 @@ import {
   roster,
   scriptedTransport,
   signed,
+  threadWindowPage,
   type Key,
 } from "./testing";
 import type { RelayEvent } from "./events";
@@ -101,7 +102,8 @@ it("preserves one server ranking above 128 joined channels and opens a public ex
     ["e", root.id, "", "reply"],
   ]);
   const other = message(viewer, "joined-0", "crew joined", 1700000002);
-  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const scope = "https://relay.example";
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey, { scope });
   const owner = createRelaySession({
     ...wire.transport,
     query(filters, signal) {
@@ -166,14 +168,21 @@ it("preserves one server ranking above 128 joined channels and opens a public ex
           ? [reply]
           : filter?.ids?.includes(root.id)
             ? [root]
-            : filter?.depth_limit
-              ? [reply]
+            : filter?.thread_window
+              ? await threadWindowPage(
+                  { relay, scope, viewer: viewer.pubkey },
+                  filter,
+                  [root, reply],
+                )
               : [],
       );
     }
     await opening;
-    expect(thread.snapshot().target?.id).toBe(reply.id);
-    expect(thread.snapshot().root?.id).toBe(root.id);
+    expect(thread.snapshot()).toMatchObject({
+      status: "ready",
+      target: { id: reply.id },
+      root: { id: root.id },
+    });
     thread.dispose();
   } finally {
     owner.dispose();

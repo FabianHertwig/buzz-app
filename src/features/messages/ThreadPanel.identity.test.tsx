@@ -19,6 +19,7 @@ import {
   profile,
   scriptedTransport,
   signed,
+  threadWindowPage,
 } from "../relay/testing";
 import { ThreadPanel } from "./ThreadPanel";
 import { createAgentActivity } from "../agents/activity";
@@ -62,7 +63,8 @@ it.each([false, true])(
     const viewer = keypair();
     const aliceKey = keypair();
     const bobKey = keypair();
-    const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+    const scope = "https://relay.example";
+    const wire = scriptedTransport(viewer.pubkey, relay.pubkey, { scope });
     let traffic!: LiveCallbacks;
     const owner = createRelaySession({
       ...wire.transport,
@@ -106,28 +108,31 @@ it.each([false, true])(
       </StrictMode>,
     );
 
-    await waitFor(() =>
-      expect(wire.pending.some((request) => !request.signal?.aborted)).toBe(
-        true,
-      ),
+    // The thread reads its root, then its newest window.
+    const read = (window: boolean) =>
+      waitFor(() => {
+        const request = wire.pending.find(
+          ({ signal, filters: [filter] }) =>
+            !signal?.aborted && !!filter?.thread_window === window,
+        );
+        if (!request) throw new Error("The thread read was not requested");
+        return request;
+      });
+    (await read(false)).respond([root]);
+    const page = await read(true);
+    const [window] = page.filters;
+    if (!window) throw new Error("The thread window was not requested");
+    page.respond(
+      await threadWindowPage({ relay, scope, viewer: viewer.pubkey }, window, [
+        root,
+        reply,
+      ]),
     );
-    const initial = wire.pending.find((request) => !request.signal?.aborted);
-    if (!initial) throw new Error("Initial thread page was not requested");
-    initial.respond([root, reply]);
     expect(await screen.findByText("Alice")).toBeInTheDocument();
     expect(screen.getByText("Bob")).toBeInTheDocument();
     await waitFor(() =>
-      expect(
-        wire.pending.filter(
-          (request) => request !== initial && !request.signal?.aborted,
-        ),
-      ).toHaveLength(1),
+      expect(screen.queryByText("Loading thread…")).not.toBeInTheDocument(),
     );
-    const page = wire.pending.find(
-      (request) => request !== initial && !request.signal?.aborted,
-    );
-    if (!page) throw new Error("Deferred thread page was not requested");
-    expect(screen.queryByText("Loading thread…")).not.toBeInTheDocument();
 
     await act(async () => {
       traffic.receive([profile(keypair(), { name: "Other" })]);
@@ -139,7 +144,7 @@ it.each([false, true])(
       ["e", root.id, "", "root"],
       ["e", root.id, "", "reply"],
     ]);
-    await act(async () => page.respond([root, appended]));
+    await act(async () => traffic.receive([appended]));
     expect(await screen.findByText("Appended reply body")).toBeInTheDocument();
     // The previous last bubble joins the new same-author reply while its
     // mounted content stays intact.

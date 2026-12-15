@@ -11,6 +11,8 @@ test("ordinary thread reveals its first content already positioned at the bottom
   page,
   app,
 }) => {
+  // Ten replies must overflow on the first paint to exercise positioning.
+  await page.setViewportSize({ width: 1440, height: 400 });
   await open(page, app);
   await page.locator('button[data-channel-id="beta"]').click();
   let release, intercepted;
@@ -25,7 +27,7 @@ test("ordinary thread reveals its first content already positioned at the bottom
       !route
         .request()
         .postDataJSON()
-        .some((filter) => filter.depth_limit)
+        .some((filter) => filter.thread_window)
     )
       return route.continue();
     intercepted();
@@ -94,7 +96,9 @@ test("ordinary thread reveals its first content already positioned at the bottom
   await expect(history.locator("[data-thread-rows]")).not.toHaveAttribute(
     "inert",
   );
-  await expect(history.locator("[data-message-id]")).toHaveCount(81);
+  await expect(
+    history.locator(`[data-message-id="${app.exact.target.id}"]`),
+  ).toBeInViewport();
   await expect
     .poll(() => page.evaluate(() => window.firstThreadFrame))
     .toBeTruthy();

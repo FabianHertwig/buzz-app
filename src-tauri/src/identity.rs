@@ -11,7 +11,7 @@ use nostr::{
     key::{Keys, SecretKey as NostrSecretKey},
     nips::nip44,
 };
-use secp256k1::{Keypair, PublicKey, Secp256k1, SecretKey};
+use secp256k1::{schnorr, Keypair, PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -84,7 +84,7 @@ impl Key {
         let hash = Sha256::digest(serialized);
         let signature = self.schnorr(&hash).ok_or("Could not sign relay event")?;
         Ok(serde_json::json!({
-            "id": format!("{hash:x}"), "pubkey": pubkey,
+            "id": hex::encode(hash), "pubkey": pubkey,
             "created_at": event.created_at, "kind": event.kind,
             "tags": event.tags, "content": event.content, "sig": signature
         }))
@@ -103,16 +103,15 @@ impl Key {
         ])
     }
     fn schnorr(&self, digest: &[u8]) -> Option<String> {
-        let secp = Secp256k1::signing_only();
-        let mut secret = SecretKey::from_byte_array(*self.0).ok()?;
-        let mut pair = Keypair::from_secret_key(&secp, &secret);
+        let mut secret = SecretKey::from_secret_bytes(*self.0).ok()?;
+        let mut pair = Keypair::from_secret_key(&secret);
         secret.non_secure_erase();
         let mut random = Zeroizing::new([0; 32]);
         if getrandom::fill(random.as_mut()).is_err() {
             pair.non_secure_erase();
             return None;
         }
-        let signature = secp.sign_schnorr_with_aux_rand(digest, &pair, &random);
+        let signature = schnorr::sign_with_aux_rand(digest, &pair, &random);
         pair.non_secure_erase();
         Some(signature.to_string())
     }
@@ -151,8 +150,8 @@ impl Key {
         if let Some(public) = self.1.get() {
             return Ok(public.clone());
         }
-        let mut key = SecretKey::from_byte_array(*self.0).map_err(|_| INVALID)?;
-        let public = PublicKey::from_secret_key(&Secp256k1::signing_only(), &key)
+        let mut key = SecretKey::from_secret_bytes(*self.0).map_err(|_| INVALID)?;
+        let public = PublicKey::from_secret_key(&key)
             .x_only_public_key()
             .0
             .to_string();
@@ -731,7 +730,11 @@ fn validate_sidebar_payload(coordinate: &str, value: &serde_json::Value) -> Resu
                 .and_then(|v| v.as_object())
                 .ok_or_else(invalid)?;
             if coordinate == "channel-filter" {
-                if let Some(windows) = data.get("activeWindowSeconds") {
+                // Active's and Unreads' windows share one shape.
+                for windows in ["activeWindowSeconds", "unreadsWindowSeconds"]
+                    .iter()
+                    .filter_map(|field| data.get(*field))
+                {
                     let windows = windows.as_object().ok_or_else(invalid)?;
                     if windows.len() > choice_limit
                         || windows.iter().any(|(group, value)| {
@@ -1085,6 +1088,27 @@ impl IdentityHost {
             store: Box::new(OsStore),
             legacy: None,
         })))
+    }
+
+    /// Holds this identity's lock on another thread until the returned
+    /// sender sends or drops, so a test can stop `viewer()` partway.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> std::sync::mpsc::Sender<()> {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (held, holding) = std::sync::mpsc::channel();
+        let identity = self.0.clone();
+        std::thread::spawn(move || {
+            let _held = identity.lock().unwrap();
+            held.send(()).unwrap();
+            let _ = released.recv();
+        });
+        holding.recv().unwrap();
+        release
+    }
+    /// How many handles share this identity: `viewer()` takes one while it waits.
+    #[cfg(test)]
+    pub(crate) fn handles(&self) -> usize {
+        Arc::strong_count(&self.0)
     }
 
     /// The saved key's public key, or `None` when secure storage confirms none.

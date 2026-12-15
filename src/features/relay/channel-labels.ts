@@ -1,4 +1,5 @@
 import { tag, type RelayEvent } from "./events.ts";
+import { freezeArray } from "../../shared/freeze-array.ts";
 
 /** NIP-CL channel labels: grouping hints any channel admin can set. Never trust. */
 export const MAX_CHANNEL_LABELS = 8;
@@ -53,7 +54,7 @@ export function channelIdentity(event: RelayEvent): Readonly<{
       : undefined;
   return Object.freeze({
     ...(type ? { type } : {}),
-    labels: Object.freeze(labels.filter(validChannelLabel)),
+    labels: freezeArray(labels.filter(validChannelLabel)),
     ...(creator && /^[0-9a-f]{64}$/.test(creator) ? { creator } : {}),
     ...(createdAt !== undefined && Number.isSafeInteger(createdAt)
       ? { createdAt }

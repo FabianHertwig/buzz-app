@@ -1,4 +1,5 @@
 const rowSelector = '[data-variant="row"], summary, [data-solo-disclosure]';
+const candidateSelector = `[data-solo-destination-root], ${rowSelector}`;
 
 function layoutTop(row: Element, rect: DOMRect) {
   const slide = row.closest("[data-moving]");
@@ -7,6 +8,117 @@ function layoutTop(row: Element, rect: DOMRect) {
   return (
     rect.top - new DOMMatrixReadOnly(getComputedStyle(slide).transform).m42
   );
+}
+
+/**
+ * Find the first laid-out candidate at or after `startLo` whose bottom exceeds
+ * `threshold`. Hidden/collapsed rows (height 0) or `[inert]` rows are skipped.
+ */
+function findFirstVisible(
+  candidates: readonly Element[],
+  startLo: number,
+  threshold: number,
+  rectOf: (el: Element | undefined) => DOMRect | undefined,
+): number {
+  let lo = startLo;
+  let hi = candidates.length - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    let probe = mid;
+    let rect = rectOf(candidates[probe]);
+    while (!rect && probe < hi) {
+      probe++;
+      rect = rectOf(candidates[probe]);
+    }
+    if (!rect) {
+      hi = mid - 1;
+      continue;
+    }
+    if (rect.bottom <= threshold) {
+      lo = probe + 1;
+    } else {
+      found = probe;
+      hi = mid - 1;
+    }
+  }
+  return found;
+}
+
+/**
+ * Sample visible rows in `viewport` without full-document `elementsFromPoint`
+ * hit-testing when no animated slide overlaps rows. Uses binary search over
+ * candidate elements to find the top strip (up to 3 rows) and one fallback
+ * row near the bottom edge.
+ */
+function captureWithoutHitTest(
+  viewport: HTMLElement,
+  x: number,
+  top: number,
+  bottom: number,
+  primaryBottom: number,
+): { row: Element; offset: number; fallback: boolean }[] | undefined {
+  const raw = viewport.querySelectorAll(candidateSelector);
+  if (!raw.length) return [];
+  const candidates: Element[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const el = raw[i];
+    if (!el) continue;
+    if (
+      !el.hasAttribute("data-solo-destination-root") &&
+      el.closest("[data-solo-destination-root]")
+    )
+      continue;
+    candidates.push(el);
+  }
+  if (!candidates.length) return [];
+  const rectOf = (el: Element | undefined) => {
+    if (!el || el.closest("[inert]")) return undefined;
+    const rect = el.getBoundingClientRect();
+    return rect.height > 0 && rect.left <= x && rect.right > x
+      ? rect
+      : undefined;
+  };
+  const anchors: { row: Element; offset: number; fallback: boolean }[] = [];
+  const firstIdx = findFirstVisible(candidates, 0, top + 1, rectOf);
+  let primaryEnd = primaryBottom;
+  if (firstIdx >= 0) {
+    for (let i = firstIdx; i < candidates.length && anchors.length < 3; i++) {
+      const row = candidates[i];
+      const rect = rectOf(row);
+      if (!row || !rect) continue;
+      if (rect.top >= primaryBottom) break;
+      const offset = rect.top - top;
+      if (offset >= 0 && offset + rect.height <= primaryBottom - top) {
+        anchors.push({ row, offset, fallback: false });
+        primaryEnd = rect.bottom + 1;
+      }
+    }
+  }
+  const fallbackTop = Math.max(
+    anchors.length === 3 ? primaryEnd : primaryBottom,
+    bottom - 80,
+  );
+  const fbIdx = findFirstVisible(
+    candidates,
+    firstIdx >= 0 ? firstIdx : 0,
+    fallbackTop,
+    rectOf,
+  );
+  if (fbIdx >= 0) {
+    for (let i = fbIdx; i < candidates.length; i++) {
+      const row = candidates[i];
+      const rect = rectOf(row);
+      if (!row || !rect) continue;
+      if (rect.top >= bottom) break;
+      const offset = rect.top - top;
+      if (offset >= 0 && offset + rect.height <= bottom - top) {
+        anchors.push({ row, offset, fallback: true });
+        break;
+      }
+    }
+  }
+  return anchors.length ? anchors : undefined;
 }
 
 /**
@@ -71,6 +183,19 @@ export function sidebarScrollAnchor(
     const bottom = top + viewport.clientHeight;
     const primaryBottom = Math.min(top + 160, bottom);
     const x = left + width / 2;
+    if (!viewport.querySelector("[data-moving]")) {
+      const sampled = captureWithoutHitTest(
+        viewport,
+        x,
+        top,
+        bottom,
+        primaryBottom,
+      );
+      if (sampled) {
+        anchors = sampled;
+        return;
+      }
+    }
     // Sample two bounded strips. The lower row can survive a batch promotion
     // that moves all three top samples.
     let fallback = false;
@@ -108,6 +233,10 @@ export function sidebarScrollAnchor(
   }
 
   function refresh(slideSettled = false) {
+    // At scrollTop === 0 with no captured anchors, DOM mutations cannot drift
+    // content above the viewport; reading viewport.scrollTop synchronously
+    // inside MutationObserver would force a full sidebar style+layout flush.
+    if (!anchors.length && scrollTop <= 0) return;
     const current = viewport.scrollTop;
     // A browser can move the scrollport during the DOM commit. Treat that
     // move as drift only when layout changed and no input is in flight.

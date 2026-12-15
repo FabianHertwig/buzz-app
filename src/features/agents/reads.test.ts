@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { publishStable } from "../../shared/freeze-array";
 import type { RelayData, RelaySnapshot } from "../relay/service";
-import { readyOwnerReads } from "./reads";
+import { ownerReads, readyOwnerReads } from "./reads";
 
 const owner = "a".repeat(64);
 const agent = { relay: "wss://relay.example", owner, pubkey: "b".repeat(64) };
@@ -39,12 +40,13 @@ function community(first: RelaySnapshot) {
 
 /** A session listing `channels`, which the test relists. */
 function session(
-  channels: { id: string; channelType?: string }[] = [],
+  channels: readonly { id: string; channelType?: string }[] = [],
   status = "ready",
 ) {
   const listeners = new Set<() => void>();
   return {
     workflowAuthority: "c".repeat(64),
+    searchFrom: true,
     listeners,
     channels: {
       list: () => ({ status, channels }),
@@ -86,6 +88,7 @@ describe("readyOwnerReads", () => {
       replacement.relist();
       expect((await reads).connection).toBe(replacement);
       expect((await reads).workflowAuthority()).toBe("c".repeat(64));
+      expect((await reads).searchFrom?.()).toBe(true);
       expect(replacement.listeners.size).toBe(0);
       expect(c.listeners.size).toBe(0);
     },
@@ -265,4 +268,41 @@ describe("readyOwnerReads", () => {
     expect((await reads).connection).toBe(live);
     expect(get).toHaveBeenCalledWith("dm");
   });
+});
+
+afterEach(() => vi.unstubAllEnvs());
+
+it("reads each channel id once per published list in a production build", () => {
+  vi.stubEnv("DEV", false);
+  let idReads = 0;
+  const channel = (id: string, name: string) => ({
+    get id() {
+      idReads++;
+      return id;
+    },
+    name,
+  });
+  const source = session(
+    publishStable([
+      channel("a", "first"),
+      channel("b", "second"),
+      channel("a", "repeated"),
+    ]),
+  );
+  const reads = ownerReads(
+    { snapshot: () => ready(source) } as unknown as RelayData,
+    agent.pubkey,
+  );
+  expect(reads?.ownerReadable("b")).toBe(true);
+  expect(reads?.ownerReadable("c")).toBe(false);
+  // As a scan: the first of a repeated id.
+  expect(reads?.channelLabel("a")).toEqual({ name: "first" });
+  expect(idReads).toBe(3);
+  source.relist(
+    publishStable([channel("a", "renamed"), channel("c", "third")]),
+  );
+  expect(reads?.ownerReadable("b")).toBe(false);
+  expect(reads?.channelLabel("a")).toEqual({ name: "renamed" });
+  expect(reads?.channelLabel("c")).toEqual({ name: "third" });
+  expect(idReads).toBe(5);
 });

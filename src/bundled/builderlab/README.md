@@ -245,6 +245,23 @@ agents are not migrated into this type.
   as sent. A list this client cannot read halts sync until the next sign-in,
   as does a 404 on any route (not yet deployed); a listed address the device
   could never save is dropped and counted, never a halt.
+- `connections/` lists the account's OAuth connections behind a Settings card.
+  Only an ended connection asks for action (Reconnect, and one alert per
+  account, kept across restarts once the host accepts it and dropped if the
+  account changes before it shows): the web connections page signs in again
+  only after an end, so an end within seven days is a note. It reads
+  `list-oauth-extensions` (`{}` → `{ extensions: [{ name,
+  expires_at_epoch_s?, previously_connected? }] }`, where
+  `previously_connected` marks one the service dropped) at sign-in, then on
+  its own when Settings opens, on window focus and hourly, at most every 30
+  seconds and backing off from 5 minutes after a failure. Try again and a
+  disconnect (`delete-oauth-extension`, `{ extension }`) read at once. After
+  Reconnect it checks at 3, 5, 10, 15 and then every 30 seconds for up to 3
+  minutes, while the window is visible, until that connection is connected;
+  a failed check there leaves the background backoff alone unless it is a
+  429. A 403 or 404 marks the routes unavailable for the account until the
+  next sign-in or Try again. Connecting happens on the account's web
+  connections page in the system browser.
 
 The plugin's server is the build's Builderlab: its first
 [sign-in server](../../../docs/configuration.md#federated-identity-build-input),

@@ -72,11 +72,17 @@ it("round-trips an inline thread address that no other route reads", () => {
   expect(bestieBaseTarget(target)).toEqual(page);
   expect(bestieRoute(target.route?.params)).toBeUndefined();
   expect(bestieDetailRoute(target.route?.params)).toBeUndefined();
+  // A reply the address named stays with it.
+  const atReply = { ...inline, inlineMessage: route.messageId };
+  expect(
+    bestieInlineRoute(bestieInlineTarget(page, atReply).route?.params),
+  ).toEqual(atReply);
   for (const invalid of [
     undefined,
     { channelId: route.channelId },
     { ...inline, channelId: "../other" },
     { ...inline, inline: "invalid" },
+    { ...inline, inlineMessage: "invalid" },
     { ...inline, extra: true },
   ]) {
     expect(bestieInlineRoute(invalid)).toBeUndefined();

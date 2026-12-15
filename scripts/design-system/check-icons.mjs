@@ -23,6 +23,8 @@ const nonIconDependencies = new Set([
   "@fontsource/jetbrains-mono",
   "@hypothesi/tauri-mcp-server", // Native MCP client.
   "@jsquash/webp", // Lossless media encoder, not an icon catalog.
+  "@marcbachmann/cel-js", // Evaluates webhook expressions for local previews.
+  "@modelcontextprotocol/client", // The Pi host's client for agents' MCP servers.
   "@modelcontextprotocol/server", // The standalone Buzz MCP server.
   "@noble/curves",
   "@noble/hashes",
@@ -60,12 +62,16 @@ const nonIconDependencies = new Set([
   "mdast", // Type-only module supplied by @types/mdast.
   "mdast-util-from-markdown",
   "mdast-util-gfm",
+  "mdast-util-gfm-footnote",
   "mdast-util-gfm-strikethrough",
   "mdast-util-gfm-table",
+  "mdast-util-gfm-task-list-item",
   "mdast-util-to-markdown",
   "micromark-extension-gfm",
+  "micromark-extension-gfm-footnote",
   "micromark-extension-gfm-strikethrough",
   "micromark-extension-gfm-table",
+  "micromark-extension-gfm-task-list-item",
   "motion",
   "nostr-tools",
   "pele",

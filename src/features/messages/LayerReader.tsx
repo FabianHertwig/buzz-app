@@ -1,4 +1,5 @@
 import { useContext, useRef } from "react";
+import { behindModal } from "../../shared/design-system/overlayLayer";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
 import {
   useComposerExpected,
@@ -23,8 +24,9 @@ export function LayerReader({ channelId }: { channelId: string }) {
   const open = address?.open;
   if (!address || !view || !open || !layerInView(open, channelId, view))
     return null;
-  // Each layer is its own reader: a replacement mounts fresh.
-  return <Layer key={open.messageId ?? open.target} open={open} />;
+  // Details keep their own readers. Panels in the same dock share the sheet
+  // while replacing its contents.
+  return <Layer key={open.messageId} open={open} />;
 }
 
 function Layer({ open }: { open: OpenLayer }) {
@@ -39,6 +41,7 @@ function Layer({ open }: { open: OpenLayer }) {
       ? document.activeElement
       : null,
   );
+  const scroll = useRef<HTMLElement>(null);
   if (!address || !view) return null;
   // The layer reads at once, and draws once its thread's reply box is there.
   const waiting = !host && expected;
@@ -58,6 +61,7 @@ function Layer({ open }: { open: OpenLayer }) {
               leading={avatar}
               description={time}
               finalFocus={opener}
+              scrollBehind={view.rootId === undefined}
             >
               {body}
             </ComposerSheet>
@@ -70,8 +74,11 @@ function Layer({ open }: { open: OpenLayer }) {
               bodyLayout="flex"
               visit
               finalFocus={opener}
+              // Media opened from the message is over it, and closes first.
+              onEscape={() => behindModal(scroll.current)}
             >
               <section
+                ref={scroll}
                 className={styles.detailsDialogScroll}
                 aria-label="Message"
                 // biome-ignore lint/a11y/noNoninteractiveTabindex: The scroll owner must support keyboard scrolling.
@@ -92,13 +99,16 @@ function Layer({ open }: { open: OpenLayer }) {
       onOpenChange={onOpenChange}
       host={host}
       title={drawn.title}
+      readerKey={open.target}
+      openingTrigger={drawn.openingTrigger}
       readerOnly
-      onOpenAsTab={drawn.openAsTab}
+      onMoveToTab={drawn.moveToSidePanel}
     >
       {drawn.content}
     </ComposerSheet>
   ) : (
     <Dialog
+      key={open.target}
       open
       onOpenChange={onOpenChange}
       title={drawn.title}

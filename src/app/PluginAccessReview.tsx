@@ -9,6 +9,7 @@ import { Button } from "../shared/design-system/ui/Button";
 import {
   GlobeIcon,
   FolderOpenIcon,
+  GearIcon,
   PlugIcon,
   TerminalWindowIcon,
   MonitorIcon,
@@ -48,6 +49,34 @@ function ProgramDetails({
         </ol>
       )}
     </>
+  );
+}
+
+type CommandArtifact = NonNullable<
+  NonNullable<
+    NonNullable<PluginManifest["host"]>["commands"]
+  >[number]["artifact"]
+>;
+
+function ExecutableArtifactDetails({
+  artifact,
+}: {
+  artifact: CommandArtifact;
+}) {
+  return (
+    <div className="mt-2 break-all">
+      <p className="m-0">
+        Executable artifact: <code>{artifact.path}</code>
+      </p>
+      <p className="m-0">
+        SHA-256: <code>{artifact.sha256}</code>
+      </p>
+      {artifact.siblings?.map((sibling) => (
+        <p className="m-0" key={sibling.name}>
+          Sibling <code>{sibling.name}</code>: <code>{sibling.sha256}</code>
+        </p>
+      ))}
+    </div>
   );
 }
 
@@ -100,7 +129,7 @@ function hostDeclarations(
     }),
     ...(manifest.host?.commands ?? []).map((command) => ({
       key: `command:${command.id}`,
-      signature: `Command ${command.id}: ${JSON.stringify([command.program, ...command.args])} · input: ${command.maxInputBytes === undefined ? "none" : `up to ${command.maxInputBytes} bytes`} · output: up to ${command.maxOutputBytes ?? 4096} bytes`,
+      signature: `Command ${command.id}: ${JSON.stringify([command.program, ...command.args])} · artifact: ${JSON.stringify(command.artifact ?? null)} · input: ${command.maxInputBytes === undefined ? "none" : `up to ${command.maxInputBytes} bytes`} · output: up to ${command.maxOutputBytes ?? 4096} bytes`,
       title: `Command ${command.id}:`,
       label: `Run ${command.program}`,
       hint: "Run a program on your computer.",
@@ -108,6 +137,13 @@ function hostDeclarations(
       details: (
         <>
           <ProgramDetails program={command.program} args={command.args} />
+          {command.artifact ? (
+            <ExecutableArtifactDetails artifact={command.artifact} />
+          ) : (
+            <p className="mb-0 mt-2">
+              Buzz resolves the program without an executable hash pin.
+            </p>
+          )}
           <p className="mb-0 mt-2">
             Input:{" "}
             {command.maxInputBytes === undefined
@@ -179,6 +215,48 @@ function hostDeclarations(
           },
         ]
       : []),
+    ...(manifest.host?.webhookGateway
+      ? [
+          {
+            key: "webhookGateway",
+            signature:
+              "Webhook gateway: the gateway a community advertises · create, update, list and delete your webhooks · signed as you",
+            title: "Webhook gateway:",
+            label: "Create, list and delete your webhooks in a community",
+            hint: "Buzz can create, update, list and delete your webhooks at the webhook gateway a community advertises, signed as you.",
+            icon: GlobeIcon,
+            details: (
+              <p className="m-0">
+                The plugin names one of your communities rather than an address,
+                and Buzz checks that it is one. A plugin that gets around that
+                check could name another relay. Buzz reads the relay's info for
+                its webhook gateway, then creates, updates, lists and deletes
+                your webhooks there, signing each request with your identity.
+                Settings the plugin sends, including a provider's secret, go to
+                the gateway.
+              </p>
+            ),
+          },
+        ]
+      : []),
+    ...(manifest.host?.deviceSettingWrites
+      ? [
+          {
+            key: "deviceSettingWrites",
+            signature: "Device settings: change Buzz's own preferences",
+            title: "Buzz settings:",
+            label: "Change Buzz settings on this device",
+            hint: "Can change Buzz's appearance, clock, name and conversation preferences, as if you changed them in Settings.",
+            icon: GearIcon,
+            details: (
+              <p className="m-0">
+                These are the settings your agents can change for you. Every
+                plugin can read them; this lets the plugin change them too.
+              </p>
+            ),
+          },
+        ]
+      : []),
     ...(manifest.host?.federatedIdentity?.operations ?? []).map(
       (operation) => ({
         key: `federated:${operation.method} ${operation.path}`,
@@ -192,35 +270,71 @@ function hostDeclarations(
     ),
     ...(manifest.host?.processes ?? []).map((process) => ({
       key: `process:${process.id}`,
-      signature: `Process ${process.id}: ${JSON.stringify([process.program, ...(process.args ?? [])])}${process.bundled ? " (bundled with Buzz)" : ""} · artifact: ${JSON.stringify(process.artifact ?? null)} and any further arguments · stdin, full user access`,
+      signature: `Process ${process.id}: ${JSON.stringify([process.program, ...(process.args ?? [])])}${process.bundled ? " (bundled with Buzz)" : ""}${process.chosen ? " (any program the plugin names)" : ""} · artifact: ${JSON.stringify(process.artifact ?? null)} · managed: ${JSON.stringify(process.managed ? { ...process.managed, origins: manifest.host?.networkOrigins ?? [] } : null)} and any further arguments · stdin, full user access`,
       title: `Process ${process.id}:`,
-      label: `Start ${process.program}`,
+      label: process.chosen
+        ? "Start any program the plugin names"
+        : `Start ${process.program}`,
       hint: "Can start a background process with additional arguments, using your account’s full access.",
       icon: TerminalWindowIcon,
       details: (
         <>
-          <ProgramDetails program={process.program} args={process.args ?? []} />
+          {process.chosen ? (
+            <p className="mb-0 mt-1">
+              Starts a program the plugin names, by name on PATH or by its path,
+              with any arguments and standard input, using your account’s full
+              access.
+            </p>
+          ) : (
+            <ProgramDetails
+              program={process.program}
+              args={process.args ?? []}
+            />
+          )}
           {process.bundled && <p className="mb-0 mt-2">Bundled with Buzz.</p>}
           {process.artifact && (
+            <ExecutableArtifactDetails artifact={process.artifact} />
+          )}
+          {process.managed && (
             <div className="mt-2 break-all">
               <p className="m-0">
-                Executable artifact: <code>{process.artifact.path}</code>
+                Copy Buzz installs per version:{" "}
+                <code>
+                  {process.managed.dir}/&lt;version&gt;/
+                  {process.managed.entry ?? process.program}
+                </code>
               </p>
               <p className="m-0">
-                SHA-256: <code>{process.artifact.sha256}</code>
+                Downloaded only from:{" "}
+                {manifest.host?.networkOrigins?.length
+                  ? manifest.host.networkOrigins.map((origin, index) => (
+                      <span key={origin}>
+                        {index > 0 && ", "}
+                        <code>{origin}</code>
+                      </span>
+                    ))
+                  : "none"}
               </p>
-              {process.artifact.siblings?.map((sibling) => (
-                <p className="m-0" key={sibling.name}>
-                  Sibling <code>{sibling.name}</code>:{" "}
-                  <code>{sibling.sha256}</code>
+              {!!process.managed.envFolders?.length && (
+                <p className="m-0">
+                  May read the folder these variables name:{" "}
+                  <code>{process.managed.envFolders.join(", ")}</code>
                 </p>
-              ))}
+              )}
+              {!!process.managed.envPresence?.length && (
+                <p className="m-0">
+                  May check whether these variables are set:{" "}
+                  <code>{process.managed.envPresence.join(", ")}</code>
+                </p>
+              )}
             </div>
           )}
-          <p className="mb-0 mt-2">
-            Allows further arguments and standard input, with your account’s
-            full access.
-          </p>
+          {!process.chosen && (
+            <p className="mb-0 mt-2">
+              Allows further arguments and standard input, with your account’s
+              full access.
+            </p>
+          )}
         </>
       ),
     })),
@@ -284,6 +398,33 @@ function hostDeclarations(
           },
         ]
       : []),
+    ...(manifest.host?.fileWrites
+      ? [
+          {
+            key: "fileWrites",
+            signature: `File writes: write, copy, link and remove any file · private folders: ${JSON.stringify(manifest.host.privateFolders ?? [])} · full user access`,
+            title: "File writes:",
+            label: "Change your files",
+            hint: "Can write, copy, link and remove any file your account can, never through a link.",
+            icon: FolderOpenIcon,
+            details: (
+              <>
+                <p className="m-0">
+                  Writes, copies, links and removes files with your account’s
+                  full access. It never writes through a link.
+                </p>
+                {!!manifest.host.privateFolders?.length && (
+                  <p className="m-0">
+                    Fully manages, and may delete anything in, Buzz’s private
+                    folders{" "}
+                    <code>{manifest.host.privateFolders.join(", ")}</code>.
+                  </p>
+                )}
+              </>
+            ),
+          },
+        ]
+      : []),
   ];
 }
 
@@ -299,16 +440,90 @@ export function pluginAccessIncreases(
   );
 }
 
+function ComputerAccessAccordion({ accordionKey }: { accordionKey: string }) {
+  return (
+    <Accordion
+      animate
+      key={accordionKey}
+      items={[
+        {
+          value: "computer-access",
+          title: (
+            <span className="flex items-start gap-3 text-left text-body-sm">
+              <MonitorIcon
+                size={20}
+                className="shrink-0 text-muted"
+                aria-hidden="true"
+              />
+              <span>
+                <span className="block font-medium">Computer access</span>
+                <span className="block text-muted">
+                  Can access files and run programs on your computer.
+                </span>
+              </span>
+            </span>
+          ),
+          content: (
+            <section
+              aria-label="Plugin safety"
+              className="max-w-prose pl-8 text-body"
+            >
+              <h4 className="mb-2 mt-0 text-label">Access beyond this list</h4>
+              <p className="m-0">
+                Plugins aren’t sandboxed. They can access your computer beyond
+                these declarations, even when no additional capabilities are
+                listed.
+              </p>
+              <p className="mb-0 mt-3 text-muted">
+                These declarations describe what the plugin asks Buzz to do.
+                They don’t limit what its code can do.
+              </p>
+            </section>
+          ),
+        },
+      ]}
+    />
+  );
+}
+
+export function PluginBatchAccessReview({
+  manifests,
+}: {
+  manifests: readonly PluginManifest[];
+}) {
+  return (
+    <section aria-label="Computer access" className="text-body-sm">
+      <ComputerAccessAccordion accordionKey="computer-batch" />
+      <div className="mt-4 flex flex-col gap-4">
+        {manifests.map((manifest) => (
+          <section key={manifest.id} aria-label={manifest.name}>
+            <h3 className="mb-2 mt-0 text-label">{manifest.name}</h3>
+            <PluginAccessReview
+              manifest={manifest}
+              declarationsOnly
+              declarationsLabel={`${manifest.name} declared scopes`}
+            />
+          </section>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 export function PluginAccessReview({
   manifest,
   previousManifest,
   unchangedOnly = false,
+  declarationsOnly = false,
+  declarationsLabel,
   unchangedTrigger,
   onShowUnchanged,
 }: {
   manifest: PluginManifest;
   previousManifest?: PluginManifest | undefined;
   unchangedOnly?: boolean;
+  declarationsOnly?: boolean;
+  declarationsLabel?: string;
   unchangedTrigger?: Ref<HTMLButtonElement>;
   onShowUnchanged?: () => void;
 }) {
@@ -395,7 +610,7 @@ export function PluginAccessReview({
     };
   }
   const allDeclarations = (
-    <section aria-label="Declared scopes">
+    <section aria-label={declarationsLabel ?? "Declared scopes"}>
       {(updating ? unchangedDetails : declaredDetails).length ? (
         <Accordion
           animate
@@ -410,7 +625,7 @@ export function PluginAccessReview({
     </section>
   );
 
-  if (unchangedOnly) return allDeclarations;
+  if (unchangedOnly || declarationsOnly) return allDeclarations;
   return (
     <section aria-label="Computer access" className="text-body-sm">
       {updating && (
@@ -453,49 +668,7 @@ export function PluginAccessReview({
           update code you trust.
         </p>
       ) : (
-        <Accordion
-          animate
-          key={`computer-${manifest.id}`}
-          items={[
-            {
-              value: "computer-access",
-              title: (
-                <span className="flex items-start gap-3 text-left text-body-sm">
-                  <MonitorIcon
-                    size={20}
-                    className="shrink-0 text-muted"
-                    aria-hidden="true"
-                  />
-                  <span>
-                    <span className="block font-medium">Computer access</span>
-                    <span className="block text-muted">
-                      Can access files and run programs on your computer.
-                    </span>
-                  </span>
-                </span>
-              ),
-              content: (
-                <section
-                  aria-label="Plugin safety"
-                  className="max-w-prose pl-8 text-body"
-                >
-                  <h4 className="mb-2 mt-0 text-label">
-                    Access beyond this list
-                  </h4>
-                  <p className="m-0">
-                    Plugins aren’t sandboxed. They can access your computer
-                    beyond these declarations, even when no additional
-                    capabilities are listed.
-                  </p>
-                  <p className="mb-0 mt-3 text-muted">
-                    These declarations describe what the plugin asks Buzz to do.
-                    They don’t limit what its code can do.
-                  </p>
-                </section>
-              ),
-            },
-          ]}
-        />
+        <ComputerAccessAccordion accordionKey={`computer-${manifest.id}`} />
       )}
       {updating
         ? unchangedDetails.length > 0 && (

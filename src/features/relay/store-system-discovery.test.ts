@@ -1,3 +1,4 @@
+import { cachedRoster } from "./testing";
 import { expect, it, vi } from "vitest";
 import { tag, type RelayEvent } from "./events";
 import type { HeadPersistence } from "./persistence";
@@ -98,13 +99,7 @@ it("clears a restored system channel the first full pass does not return", async
   const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
   const persistence: HeadPersistence = {
     read: async () => [],
-    readStartup: async () => ({
-      discovery: {
-        savedAt: Date.now(),
-        relayAuthor: relay.pubkey,
-        events: [systemRoster(), systemMetadata],
-      },
-    }),
+    roster: cachedRoster(relay.pubkey, [systemRoster(), systemMetadata]),
     writeStartup: async () => {},
     write: async () => {},
     remove: async () => {},
@@ -135,13 +130,7 @@ it("keeps a restored system channel the first full pass returns", async () => {
   const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
   const persistence: HeadPersistence = {
     read: async () => [],
-    readStartup: async () => ({
-      discovery: {
-        savedAt: Date.now(),
-        relayAuthor: relay.pubkey,
-        events: [systemRoster(), systemMetadata],
-      },
-    }),
+    roster: cachedRoster(relay.pubkey, [systemRoster(), systemMetadata]),
     writeStartup: async () => {},
     write: async () => {},
     remove: async () => {},
@@ -188,13 +177,7 @@ it("confirms a scan-start system membership that moved ahead of a paged system c
   const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
   const persistence: HeadPersistence = {
     read: async () => [],
-    readStartup: async () => ({
-      discovery: {
-        savedAt: Date.now(),
-        relayAuthor: relay.pubkey,
-        events: [systemRoster(), systemMetadata],
-      },
-    }),
+    roster: cachedRoster(relay.pubkey, [systemRoster(), systemMetadata]),
     writeStartup: async () => {},
     write: async () => {},
     remove: async () => {},

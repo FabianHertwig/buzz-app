@@ -5,6 +5,7 @@
 // read; a standalone host reads as the agent. Both give a type the same
 // answers, so the type runs the same code in either.
 import type { Memories } from "../../buzz-mcp/client";
+import { isStableArray } from "../../shared/freeze-array";
 import type { Profile } from "../relay/contracts";
 import { validVerifiedName } from "../relay/verified-profile";
 import type { AuthorNames } from "../agent-harness/turn-records";
@@ -66,9 +67,15 @@ export type AgentReads = Readonly<{
   workflowAuthority(): string | undefined;
   /** The connected relay signing its channel metadata. */
   relayAuthor?(): string | undefined;
+  /** Whether the relay advertises `buzz-search-from`. */
+  searchFrom?(): boolean;
   /** The agent's memory, or only entry `slug` when given; `partial` when the
    * entries may be incomplete. `signal` stops the read. */
-  memoryListing(signal: AbortSignal, slug?: string): Promise<MemoryListing>;
+  memoryListing(
+    signal: AbortSignal,
+    slug?: string,
+    strong?: boolean,
+  ): Promise<MemoryListing>;
   /** The channel's current Canvas text when `owner`, or an agent they
    * attest, wrote it; undefined when it has none, someone else wrote it, or
    * the reader cannot read Canvas. */
@@ -81,6 +88,31 @@ export type AgentReads = Readonly<{
     signal: AbortSignal,
   ): Promise<boolean>;
 }>;
+
+/** Each listed channel by id, kept until the session replaces its stable list. */
+const listedById = new WeakMap<
+  readonly { id: string }[],
+  ReadonlyMap<string, { id: string }>
+>();
+function listedChannel<T extends { id: string }>(
+  channels: readonly T[],
+  id: string,
+): T | undefined {
+  if (!isStableArray(channels))
+    return channels.find((channel) => channel.id === id);
+  let byId = listedById.get(channels);
+  if (!byId) {
+    const first = new Map<string, T>();
+    // As `find`: the first of any repeated id.
+    for (const channel of channels) {
+      const { id } = channel;
+      if (!first.has(id)) first.set(id, channel);
+    }
+    byId = first;
+    listedById.set(channels, byId);
+  }
+  return byId.get(id) as T | undefined;
+}
 
 /** The reads of the owner's connection to the agent's community, while it is
  * ready; undefined otherwise. Memory is encrypted to the owner, so the owner's
@@ -97,7 +129,7 @@ export function ownerReads(
     scope: snapshot.scope ?? "",
     channel: async (id: string) => {
       const summary =
-        session.channels.list().channels.find((item) => item.id === id) ??
+        listedChannel(session.channels.list().channels, id) ??
         session.channels.get?.(id);
       return summary
         ? {
@@ -122,9 +154,7 @@ export function ownerReads(
       profileNames(session.profiles.snapshot().get(person), person),
     profile: (person: string) => session.profiles.event?.(person),
     channelLabel: (id: string) => {
-      const summary = session.channels
-        .list()
-        .channels.find((item) => item.id === id);
+      const summary = listedChannel(session.channels.list().channels, id);
       return (
         summary && {
           name: summary.name,
@@ -134,12 +164,13 @@ export function ownerReads(
       );
     },
     ownerReadable: (id: string) =>
-      session.channels.list().channels.some((item) => item.id === id) ||
+      !!listedChannel(session.channels.list().channels, id) ||
       !!session.channels.get?.(id),
     subscribeChannels: (listener: () => void) =>
       session.channels.subscribeList(listener),
     workflowAuthority: () => session.workflowAuthority,
     relayAuthor: () => session.relayAuthor,
+    searchFrom: () => session.searchFrom,
     soloChat: (owner: string, channelId: string, signal: AbortSignal) =>
       soloChat(() => relay, owner, channelId, signal),
     canvas: (channelId: string, owner: string) =>
@@ -149,8 +180,8 @@ export function ownerReads(
         channelId,
         session.channelWrites.startingCanvas(channelId),
       ),
-    memoryListing: (signal: AbortSignal, slug?: string) =>
-      session.agentMemories.read(pubkey, signal, slug),
+    memoryListing: (signal: AbortSignal, slug?: string, strong?: boolean) =>
+      session.agentMemories.read(pubkey, signal, slug, strong),
   });
 }
 

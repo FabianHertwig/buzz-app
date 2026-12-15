@@ -23,12 +23,16 @@ import {
   recommendedRun,
 } from "../../features/agents/recommended";
 import { activeRoute, routeLabel } from "../../features/agents/model-routes";
-import { REQUEST_TIMEOUT_MS } from "./goose";
+import { GOOSE_RESERVED, REQUEST_TIMEOUT_MS } from "./goose";
+import { printOn } from "./mcp-print";
+import { startList } from "../../features/agents/mcp-servers";
 import { gooseRun } from "./run";
 import { readModelSettings } from "../../features/agents/model-settings";
-import { explainTurn, GooseSetup, readNoProxy, REVIEW_REFUSED } from "./setup";
+import { explainTurn, GooseSetup, REVIEW_REFUSED } from "./setup";
 import { createTabs } from "./tabs";
+import { SubagentsSetting } from "./SubagentsSetting";
 import { GooseHistory } from "./transcript";
+import { usageCache } from "../../features/agents/session-usage";
 import { readUsage } from "./usage";
 
 export const TYPE_ID = "goose";
@@ -61,9 +65,9 @@ export const apply: PluginModule["apply"] = (ctx) => {
           async () => {
             // Without a host to read them, a forwarded goose could send its
             // loopback requests to a proxy, so nothing opens.
-            if (!host.spawn)
+            if (!host.proxyEnvironment)
               throw new Error("No host to read proxy exceptions");
-            return readNoProxy(host.spawn.bind(host));
+            return host.proxyEnvironment("goose");
           },
         )
       : undefined,
@@ -148,10 +152,22 @@ export const apply: PluginModule["apply"] = (ctx) => {
     // Declares its harness to the gateway, which forwards its agents' turns
     // where their membership routes through it.
     gateway: { harness: HARNESS },
+    voice: async (seat) => {
+      if (typeof RTCPeerConnection !== "function")
+        throw new Error("Voice is unsupported on this device");
+      if (seat.agent.protection)
+        throw new Error("Voice is unavailable for protected agents");
+      const handle = agents.handle(seat.agent.key);
+      if (!handle) throw new Error("The Goose agent is not running");
+      return runtime.voice(seat, handle);
+    },
+    // Voice is off until the owner turns it on for this device.
+    voiceReady: () => runtime.voiceSettings.enabled,
     retire: (pubkey) => runtime.retire(pubkey),
     protection: true,
     conversationFolders: true,
     conversationSections: true,
+    conversationAddsAttention: true,
     skillFolders: ["~/.agents/skills"],
     notes: true,
     title: "Goose",
@@ -188,6 +204,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
       DialogBody: ProviderDialogBody,
       DefaultControl,
     },
+    Behavior: SubagentsSetting,
     adopt: (carry, saved) => ({
       ...saved,
       instructions: carry.instructions ?? saved.instructions,
@@ -252,15 +269,19 @@ export const apply: PluginModule["apply"] = (ctx) => {
     },
     ...(desktop && {
       usage: async (agent, { since, signal }) =>
-        runtime.withWakes(
+        runtime.withLauncherSessionIds(
           agent.key,
-          await readUsage(
-            history,
+          await runtime.withWakes(
             agent.key,
-            config(agent.config).workspace,
-            since,
-            signal,
-            [...new Set(runtime.folders(agent.key).values())],
+            await readUsage(
+              history,
+              agent.key,
+              config(agent.config).workspace,
+              since,
+              signal,
+              [...new Set(runtime.folders(agent.key).values())],
+              usageCache(agent),
+            ),
           ),
         ),
     }),
@@ -279,8 +300,36 @@ export const apply: PluginModule["apply"] = (ctx) => {
         component: ActivityTab,
       },
     ],
-    models: (agent) => setup.picks(config(agent.config)),
+    models: async (agent) =>
+      setup.picks(
+        running(
+          agent.config,
+          onRecommended(agent.config) ? await recommended.find() : undefined,
+        ),
+      ),
     recommends: offered,
     ...gooseRun(runtime),
+    mcpServers: {
+      transports: ["stdio", "http"],
+      reserved: GOOSE_RESERVED,
+      label: "goose",
+      inherited: async (agent) => {
+        if (agent.protection) return { servers: [] };
+        const [{ servers, definitions }, started] = await Promise.all([
+          setup.inheritedMcp(),
+          Promise.all(runtime.nativeMcp(agent.key)),
+        ]);
+        // Only the extensions the agent turned on count; a process whose
+        // start couldn't be listed counts as unchanged.
+        const on = startList(agent.config).enabledInherited;
+        const now = printOn(definitions, on);
+        return {
+          servers,
+          changed: started.some(
+            (then) => then !== undefined && printOn(then, on) !== now,
+          ),
+        };
+      },
+    },
   });
 };

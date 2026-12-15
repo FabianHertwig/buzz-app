@@ -12,6 +12,9 @@ import {
   useSyncExternalStore,
 } from "react";
 
+/** Extra scroll range under a conversation's Show more sheet. */
+export const detailsSheetOverlap = "--details-sheet-overlap";
+
 /** One view's composer dock, as the rows above it see it: the slot its form
  * sits in, which a sheet opened from a row is drawn inside, around it. */
 export type ComposerHandle = Readonly<{

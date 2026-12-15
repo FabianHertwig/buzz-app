@@ -1,8 +1,22 @@
 import { describe, expect, it, vi } from "vitest";
 import { appClient } from "../../buzz-mcp/app-client";
 import { callSessionTool, type AddedTool } from "../../buzz-mcp/session-tools";
+import {
+  createLocalAgentActivity,
+  stepText,
+} from "../../features/agents/local-activity";
+import { mcpFailureNote, mcpFailures } from "../../features/agents/mcp-servers";
 import type { AgentHandle } from "../../features/agents/service";
 import { ClaudeProcess, stepLabel } from "./claude";
+vi.mock("../../features/agents/mcp-servers", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("../../features/agents/mcp-servers")
+  >()),
+  // The value of `docs`'s Authorization, in slot 00…a1.
+  mcpValues: async () => ({
+    BUZZMCP_00000000000000A1_417574686F72697A6174696F6E: "Bearer s3cret",
+  }),
+}));
 import {
   backgroundTasks,
   type FakeClaude,
@@ -10,6 +24,9 @@ import {
   flush,
   sessionState,
 } from "./claude-testing";
+
+// A variable reference as Claude's config writes it, which it expands.
+const REF = `$${"{TOKEN}"}`;
 
 const launch = {
   cwd: "~/.buzz",
@@ -36,6 +53,7 @@ it("starts Claude as the SDK does and initializes it with the system prompt", as
     "off",
     "--thinking-display",
     "summarized",
+    "--strict-mcp-config",
     "--permission-mode",
     "bypassPermissions",
     "--model",
@@ -287,7 +305,7 @@ it("moves activity only when the exact follow-up is acknowledged, without ending
   const b = fake.received.filter((m) => m.type === "user").at(-1);
   if (!b) throw new Error("Expected follow-up");
   emit(tool("Read"));
-  expect(first.step).toHaveBeenLastCalledWith("Read", undefined);
+  expect(first.step).toHaveBeenLastCalledWith("Read", undefined, undefined);
   expect(second.step).not.toHaveBeenCalled();
   // Neither a tool result nor a same-text echo with an unknown id admits work.
   emit({ type: "user", uuid: b.uuid, message: { content: "tool result" } });
@@ -302,8 +320,8 @@ it("moves activity only when the exact follow-up is acknowledged, without ending
   const watch = fake.received.filter((m) => m.type === "user").at(-1);
   emit({ ...watch, isReplay: true });
   emit(tool("Bash"));
-  expect(first.step).not.toHaveBeenCalledWith("Bash", undefined);
-  expect(second.step).toHaveBeenLastCalledWith("Bash", undefined);
+  expect(first.step).not.toHaveBeenCalledWith("Bash", undefined, undefined);
+  expect(second.step).toHaveBeenLastCalledWith("Bash", undefined, undefined);
   expect(first.superseded).toHaveBeenCalledOnce();
   const other = {
     step: vi.fn(),
@@ -315,8 +333,8 @@ it("moves activity only when the exact follow-up is acknowledged, without ending
   emit({ ...third, isReplay: true });
   emit(tool("Grep"));
   expect(second.superseded).not.toHaveBeenCalled();
-  expect(second.step).toHaveBeenLastCalledWith("Grep", undefined);
-  expect(other.step).toHaveBeenLastCalledWith("Grep", undefined);
+  expect(second.step).toHaveBeenLastCalledWith("Grep", undefined, undefined);
+  expect(other.step).toHaveBeenLastCalledWith("Grep", undefined, undefined);
   expect(claude.busy).toBe(true);
   fake.finish();
   await watched;
@@ -324,7 +342,7 @@ it("moves activity only when the exact follow-up is acknowledged, without ending
   await expect(sent).resolves.toEqual({ ok: true });
   await expect(steered).resolves.toEqual({ ok: true });
   emit(tool("Edit"));
-  expect(second.step).not.toHaveBeenCalledWith("Edit", undefined);
+  expect(second.step).not.toHaveBeenCalledWith("Edit", undefined, undefined);
 });
 
 it("settles on each result when Claude does not report idle", async () => {
@@ -957,6 +975,67 @@ it("cancels a Buzz tool still running when its turn settles, failed or not, and 
   expect(signals[1]?.aborted).toBe(true);
 });
 
+it("gives each Buzz tool call its session's context size, from its last model call", async () => {
+  const { spawn, processes } = fakeSpawn();
+  const sizes: unknown[] = [];
+  const tools = vi.fn(
+    async (
+      _conversation: unknown,
+      message: unknown,
+      _signal: AbortSignal,
+      _check?: () => void,
+      tokens?: number,
+    ) => {
+      sizes.push(tokens);
+      return { jsonrpc: "2.0", id: (message as { id: number }).id, result: {} };
+    },
+  );
+  await ClaudeProcess.start(spawn, { ...launch, sessionId: "s1", tools });
+  const fake = processes[0];
+  if (!fake) throw new Error("no process");
+  let id = 0;
+  const call = async () => {
+    const before = sizes.length;
+    fake.emit({
+      type: "control_request",
+      request_id: `r${++id}`,
+      request: {
+        subtype: "mcp_message",
+        server_name: "buzz",
+        message: { jsonrpc: "2.0", id, method: "tools/call" },
+      },
+    });
+    await vi.waitFor(() => expect(sizes).toHaveLength(before + 1));
+  };
+  const assistant = (
+    usage: Record<string, number>,
+    more: Record<string, unknown> = {},
+  ) =>
+    fake.emit({
+      type: "assistant",
+      session_id: "s1",
+      parent_tool_use_id: null,
+      message: { role: "assistant", content: [], usage },
+      ...more,
+    });
+  // No model call yet.
+  await call();
+  assistant({
+    input_tokens: 3,
+    cache_creation_input_tokens: 120,
+    cache_read_input_tokens: 435_000,
+    output_tokens: 200,
+  });
+  // A subagent's call has its own context, and a synthetic one no usage.
+  assistant({ input_tokens: 9_000 }, { parent_tool_use_id: "toolu_1" });
+  assistant({ input_tokens: 0, output_tokens: 0 });
+  await call();
+  // Another session says nothing of this one's size.
+  fake.emit({ type: "system", subtype: "status", session_id: "s2" });
+  await call();
+  expect(sizes).toEqual([undefined, 435_323, undefined]);
+});
+
 it.each([
   [
     "reports its state",
@@ -1044,6 +1123,151 @@ it("cancels a Buzz tool that is still running when its process stops", async () 
   expect(signals[0]?.aborted).toBe(true);
 });
 
+it("tells a new turn which of the agent's servers failed to start, waiting while one starts", async () => {
+  const { spawn, processes } = fakeSpawn();
+  const agent = { pubkey: "ef".repeat(32), relay: "wss://relay" };
+  const mcp = {
+    servers: [
+      {
+        name: "docs",
+        enabled: true,
+        slot: "00000000000000a1",
+        transport: "http" as const,
+        url: "https://docs.test/mcp",
+        headers: ["Authorization"],
+      },
+    ],
+    enabledInherited: [],
+  };
+  const claude = await ClaudeProcess.start(spawn, {
+    ...launch,
+    tools: vi.fn(),
+    mcp,
+    agent,
+  });
+  const fake = processes[0];
+  if (!fake) throw new Error("no process");
+  const config = { headers: { Authorization: "Bearer s3cret" } };
+  fake.mcpServers = [{ name: "docs", status: "pending", config }];
+  setTimeout(() => {
+    fake.mcpServers = [
+      {
+        name: "docs",
+        status: "failed",
+        error: "401 Bearer s3cret: ECONNREFUSED",
+        config,
+      },
+      { name: "github", status: "failed", error: "the user's own" },
+    ];
+  }, 200);
+  const failed = { docs: "401 [redacted]: ECONNREFUSED" };
+  expect(await claude.mcpNote()).toBe(mcpFailureNote(failed));
+  expect(mcpFailures(agent.pubkey)).toEqual(failed);
+});
+
+it("asks again when its init says a server did not connect", async () => {
+  const { spawn, processes } = fakeSpawn();
+  const agent = { pubkey: "ab".repeat(32), relay: "wss://relay" };
+  const mcp = {
+    servers: [
+      {
+        name: "docs",
+        enabled: true,
+        slot: "00000000000000a1",
+        transport: "http" as const,
+        url: "https://docs.test/mcp",
+        headers: [],
+      },
+    ],
+    enabledInherited: [],
+  };
+  await ClaudeProcess.start(spawn, { ...launch, tools: vi.fn(), mcp, agent });
+  const fake = processes[0];
+  if (!fake) throw new Error("no process");
+  fake.mcpServers = [{ name: "docs", status: "failed", error: "late" }];
+  fake.emit({
+    type: "system",
+    subtype: "init",
+    session_id: "s",
+    mcp_servers: [{ name: "docs", status: "failed" }],
+  });
+  await vi.waitFor(() =>
+    expect(mcpFailures(agent.pubkey)).toEqual({ docs: "late" }),
+  );
+});
+
+it("asks for the values of only the servers in its config that have some", async () => {
+  const { spawn, processes } = fakeSpawn();
+  const server = (name: string, slot: string, headers: string[]) => ({
+    name,
+    enabled: true,
+    slot,
+    transport: "http" as const,
+    url: `https://${name}.test/mcp`,
+    headers,
+  });
+  const mcp = {
+    servers: [
+      server("docs", "00000000000000a1", ["TOKEN"]),
+      server("open", "00000000000000b2", []),
+    ],
+    enabledInherited: [],
+  };
+  const tools = vi.fn();
+  await ClaudeProcess.start(spawn, { ...launch, tools, mcp });
+  // Without the Buzz tools it takes no `--mcp-config`, so no values.
+  await ClaudeProcess.start(spawn, { ...launch, mcp });
+  expect(processes[0]?.options.mcpSlots).toEqual(["00000000000000A1"]);
+  expect(processes[1]?.options).not.toHaveProperty("mcpSlots");
+});
+
+it("starts none of Claude's own MCP servers but those the agent turned on, from a file only the user reads", async () => {
+  const { spawn, processes } = fakeSpawn();
+  const written: Record<string, unknown>[] = [];
+  const removed: string[] = [];
+  const github = {
+    command: "gh-mcp",
+    env: { GITHUB_TOKEN: REF, PLAIN: "s3cret" },
+  };
+  const started = (enabledInherited: string[]) =>
+    ClaudeProcess.start(spawn, {
+      ...launch,
+      tools: vi.fn(),
+      mcp: { servers: [], enabledInherited },
+      nativeMcp: async () => ({
+        servers: [],
+        definitions: {
+          github,
+          other: { command: "other" },
+          "plugin:tools:db": { command: "/plugins/tools/db" },
+        },
+        print: () => "",
+      }),
+      mcpFile: async (config) => {
+        written.push(config);
+        return {
+          path: "/private/mcp.json",
+          remove: async () => void removed.push("/private/mcp.json"),
+        };
+      },
+    });
+  await started([]);
+  await started(["github"]);
+  const [none, one] = processes.map((p) => p.options.args ?? []);
+  expect(none).toContain("--strict-mcp-config");
+  expect(none).not.toContain("/private/mcp.json");
+  expect(one).toContain("--strict-mcp-config");
+  expect(one?.[one.indexOf("/private/mcp.json") - 1]).toBe("--mcp-config");
+  // Copied as the config has it; no value reaches the command line. A
+  // plugin's server, which strict mode keeps from starting itself, too.
+  expect(written).toEqual([{ mcpServers: { github } }]);
+  expect(one?.join(" ")).not.toContain("/plugins/tools/db");
+  expect(one?.join(" ")).not.toContain("s3cret");
+  expect(one).not.toContain("--disallowedTools");
+  processes[1]?.exit(0);
+  await vi.waitFor(() => expect(removed).toEqual(["/private/mcp.json"]));
+});
+
 it("serves the Buzz tools over the pipe and ends a turn on a final send or subthread reply", async () => {
   const { spawn, processes } = fakeSpawn();
   const tools = vi.fn(async (_conversation: unknown, message: unknown) => ({
@@ -1109,6 +1333,8 @@ it("serves the Buzz tools over the pipe and ends a turn on a final send or subth
     call,
     expect.any(AbortSignal),
     expect.any(Function),
+    // It has made no model call yet.
+    undefined,
   );
   const responses = fake.received
     .filter((message) => message.type === "control_response")
@@ -1191,7 +1417,26 @@ describe("stepLabel", () => {
     ).toEqual({ tool: "Bash", target: "List files" });
     expect(
       stepLabel(msg([{ type: "tool_use", name: "mcp__buzz__send_message" }])),
-    ).toEqual({ tool: "send_message" });
+    ).toEqual({ tool: "send_message", origin: "buzz" });
+    // A Buzz tool is reported by its bare name and its origin, which the
+    // step text titles.
+    const buzz = stepLabel(
+      msg([{ type: "tool_use", name: "mcp__buzz__search" }]),
+    );
+    expect(buzz).toEqual({ tool: "search", origin: "buzz" });
+    expect(buzz && stepText(buzz)).toBe("Search messages");
+    // Another server's tool of the same name is not Buzz's.
+    const docs = stepLabel(
+      msg([
+        {
+          type: "tool_use",
+          name: "mcp__docs__search",
+          input: { query: "release notes" },
+        },
+      ]),
+    );
+    expect(docs).toEqual({ tool: "search", target: "release notes" });
+    expect(docs && stepText(docs)).toBe("search · release notes");
     expect(stepLabel(msg([{ type: "thinking" }]))).toEqual({
       tool: "Thinking",
     });
@@ -1377,6 +1622,103 @@ it("releases result-only background continuations and their idle waiters", async
     expect(claude.active).toBe(false);
     await expect(claude.send("next request")).resolves.toEqual({ ok: true });
   } finally {
+    await claude.kill();
+  }
+});
+
+it("reports identified assistant actions only once to the acknowledged request", async () => {
+  const { spawn, processes } = fakeSpawn();
+  const claude = await ClaudeProcess.start(spawn, {
+    ...launch,
+    sessionId: "actions",
+  });
+  const fake = processes[0];
+  if (!fake) throw new Error("Expected process");
+  fake.hold = true;
+  const local = createLocalAgentActivity();
+  const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+  const send = (messageId: string) => {
+    const work = local.begin({
+      scope: "s",
+      agent: "a",
+      channelId: "c",
+      messageId,
+      threadRootId: messageId,
+    });
+    const done = claude.send(messageId, {
+      step: work.step,
+      action: work.action,
+      acknowledged: work.started,
+      superseded: work.supersede,
+    });
+    void done.then(work.finish);
+    return done;
+  };
+  const row = (id: string) =>
+    local.reader.work().find((work) => work.messageId === id);
+  const tool = (
+    id: string,
+    isReplay = false,
+    parentToolUseId: string | null = null,
+  ) =>
+    fake.emit({
+      type: "assistant",
+      uuid: `message-${id}`,
+      isReplay,
+      parent_tool_use_id: parentToolUseId,
+      message: {
+        content: [
+          {
+            type: "tool_use",
+            id,
+            name: "Read",
+            input: { file_path: "private.txt" },
+          },
+        ],
+      },
+    });
+  try {
+    const first = send("first");
+    await flush();
+    tool("one");
+    expect(row("first")?.lastAction?.sequence).toBe(1);
+    now.mockReturnValue(1_001_000);
+    tool("two");
+    const action = row("first")?.lastAction;
+    expect(action).toEqual({
+      turnId: expect.any(String),
+      sequence: 2,
+      occurredAt: 1_001_000,
+    });
+    now.mockReturnValue(4_661_000);
+    tool("two");
+    tool("history", true);
+    fake.emit({ type: "keep_alive" });
+    expect(row("first")?.lastAction).toBe(action);
+    fake.finish();
+    await first;
+    expect(row("first")?.state).toBe("done");
+    const second = send("second");
+    await flush();
+    tool("two");
+    tool("late-child", false, "one");
+    expect(row("second")?.lastAction).toBeUndefined();
+    now.mockReturnValue(4_662_000);
+    tool("three");
+    expect(row("second")?.lastAction).toEqual({
+      turnId: expect.any(String),
+      sequence: 1,
+      occurredAt: 4_662_000,
+    });
+    expect(row("first")?.lastAction).toBe(action);
+    fake.finish();
+    await second;
+    const settled = row("second")?.lastAction;
+    tool("late");
+    expect(row("second")?.state).toBe("done");
+    expect(row("second")?.lastAction).toBe(settled);
+  } finally {
+    now.mockRestore();
     await claude.kill();
   }
 });

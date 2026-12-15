@@ -41,6 +41,7 @@ const visibleMembership = (change: MembershipChange) =>
 export function membershipRows(
   rows: readonly ChannelMessage[],
 ): readonly TimelineRow[] {
+  if (!rows.some((row) => row.membership)) return rows;
   rows = rows.filter(
     ({ membership }) => !membership || visibleMembership(membership),
   );

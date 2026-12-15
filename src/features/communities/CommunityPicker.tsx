@@ -23,6 +23,7 @@ import { IconButton } from "../../shared/design-system/ui/IconButton";
 import {
   GlobeIcon,
   PlusIcon,
+  UserCircleIcon,
   UsersPlusIcon,
 } from "../../shared/design-system/icons/index";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
@@ -460,6 +461,27 @@ export function CommunityPicker({
                 document.body,
               )}
             </DndContext>
+            {client.memberships.length === 0 && onOpenTarget && (
+              <>
+                <p className="m-0 px-3 py-2 text-caption text-subtle">
+                  Don’t see your communities? You might be signed in with a
+                  different identity.
+                </p>
+                <NavigationItem
+                  label="Check your identity"
+                  icon={<UserCircleIcon size={20} />}
+                  onClick={() => {
+                    navigated.current = true;
+                    setSwitcherOpen(false);
+                    onOpenTarget({
+                      version: 1,
+                      kind: "settings",
+                      section: "identity",
+                    });
+                  }}
+                />
+              </>
+            )}
             <NavigationItem
               label="Join a community"
               icon={<UsersPlusIcon size={20} />}
@@ -498,6 +520,20 @@ export function CommunityPicker({
           {...joinReports}
           submittedDestination={invite?.submitted === true}
           onJoined={(id) => select(id)}
+          onIdentity={
+            onOpenTarget
+              ? () => {
+                  setJoining(false);
+                  const visit = invite?.requestId ?? joinVisit;
+                  if (visit) onInviteClose?.(visit);
+                  onOpenTarget({
+                    version: 1,
+                    kind: "settings",
+                    section: "identity",
+                  });
+                }
+              : undefined
+          }
           close={() => {
             setJoining(false);
             const visit = invite?.requestId ?? joinVisit;

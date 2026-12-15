@@ -29,7 +29,11 @@ test("channel context menus retain keyboard focus without write capabilities", a
 // open Base UI portal while ChannelsPage stays mounted. Transition permutations
 // belong in useChannelRowMenu.test.tsx; this checks the actual page/portal seam.
 test.describe("menu placement lifetime", () => {
-  test.use({ productionBroker: true, savedSidebar: true });
+  test.use({
+    productionBroker: true,
+    savedSidebar: true,
+    reducedMotion: "no-preference",
+  });
   test("does not resurrect a menu after a preference refresh moves its row away and back", async ({
     page,
     app,

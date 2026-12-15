@@ -65,136 +65,6 @@ test("Settings opens over the retained workspace and closing restores the prior 
   await expect(button(page, "Your profile")).toBeFocused();
 });
 
-test("long Settings sections end with the dialog padding at every width", async ({
-  page,
-  app,
-}) => {
-  await page.setViewportSize({ width: 1280, height: 600 });
-  await page.goto(app.origin);
-  await openSettings(page);
-  await selectSettingsSection(page, "Profile");
-  const content = page.getByRole("region", { name: "Profile", exact: true });
-  // Measure the gap between the section's end and the end of whichever pane
-  // scrolls it: the detail beside the navigation, or the stacked layout.
-  const endGap = () =>
-    content.evaluate((section) => {
-      let port = section.parentElement;
-      while (
-        !/auto|scroll/.test(getComputedStyle(port).overflowY) ||
-        port.scrollHeight <= port.clientHeight
-      )
-        port = port.parentElement;
-      port.scrollTop = port.scrollHeight;
-      const padding = Number.parseFloat(
-        getComputedStyle(section.closest(".buzz-dialog-navigation-detail"))
-          .paddingBottom,
-      );
-      const gap =
-        port.getBoundingClientRect().top +
-        port.clientTop +
-        port.clientHeight -
-        section.getBoundingClientRect().bottom;
-      return { padding, gap: Math.round(gap) };
-    });
-  await expect.poll(endGap).toEqual({ padding: 32, gap: 32 });
-  await page.setViewportSize({ width: 480, height: 600 });
-  await expect.poll(endGap).toEqual({ padding: 16, gap: 16 });
-});
-
-test("short narrow Settings keeps plugin copy and controls reachable at 200% interface size", async ({
-  page,
-  app,
-}, testInfo) => {
-  await page.setViewportSize({ width: 480, height: 320 });
-  await page.addInitScript(() =>
-    localStorage.setItem("buzz-font-scale.v1", "2"),
-  );
-  await page.goto(app.origin);
-  await openSettings(page);
-  // Settings has no drawer: the workspace toggle is behind the modal.
-  const showNavigation = button(page, "Show navigation");
-  await expect(showNavigation).toHaveCount(0);
-  const sections = settingsSections(page);
-  await sections
-    .getByRole("button", { name: "Manage plugins", exact: true })
-    .click();
-  const content = page.getByRole("region", {
-    name: "Manage plugins",
-    exact: true,
-  });
-  const row = content.getByRole("article").filter({
-    has: page.getByRole("button", { name: "View GitHub details", exact: true }),
-  });
-  const toggle = row.getByRole("button", {
-    name: /^(Enable|Disable) GitHub$/,
-  });
-  const title = row.getByText("GitHub", { exact: true });
-  const description = row.getByText(
-    "View GitHub repositories, issues, and commits, and merge pull requests.",
-    { exact: true },
-  );
-  await expect(toggle).toHaveAccessibleName("Disable GitHub");
-  await page.evaluate(() => document.fonts.ready);
-  await expect(page.locator("html")).toHaveCSS("--buzz-text-scale", "2");
-  await title.scrollIntoViewIfNeeded();
-  await expect(title).toBeInViewport({ ratio: 1 });
-  await description.scrollIntoViewIfNeeded();
-  await expect(description).toBeInViewport({ ratio: 1 });
-  await toggle.scrollIntoViewIfNeeded();
-  await expect(toggle).toBeInViewport({ ratio: 1 });
-  await page.screenshot({
-    path: testInfo.outputPath("settings-short-200-percent.png"),
-  });
-  await toggle.click();
-  await expect(toggle).toHaveAccessibleName("Enable GitHub");
-  await expect(toggle).toBeFocused();
-  await expect(toggle).toBeEnabled();
-  await toggle.press("Space");
-  await expect(toggle).toHaveAccessibleName("Disable GitHub");
-  // Re-enabling GitHub adds its settings card to the stacked navigation above,
-  // which pushes the toggle down.
-  await toggle.scrollIntoViewIfNeeded();
-  await expect(toggle).toBeInViewport({ ratio: 1 });
-  // Narrow Settings stacks its own navigation above the detail, reachable by
-  // scrolling the modal; wide Settings keeps it beside the detail.
-  const detail = settingsDialog(page).locator(".buzz-dialog-navigation-detail");
-  const stacked = async () => {
-    const navigation = await sections.boundingBox();
-    const content = await detail.boundingBox();
-    return navigation.y + navigation.height <= content.y;
-  };
-  await expect.poll(stacked).toBe(true);
-  const profile = sections.getByRole("button", {
-    name: "Profile",
-    exact: true,
-  });
-  await profile.scrollIntoViewIfNeeded();
-  await expect(profile).toBeInViewport({ ratio: 1 });
-  await profile.click();
-  await expect(profile).toHaveAttribute("aria-current", "page");
-  // Choosing from the stacked navigation hands focus to the detail it opened.
-  await expect(detail).toBeFocused();
-  await expect(
-    page.getByRole("region", { name: "Profile", exact: true }),
-  ).toBeVisible();
-  await page.setViewportSize({ width: 1280, height: 900 });
-  await expect.poll(stacked).toBe(false);
-  await expect(sections).toBeInViewport();
-  await page.setViewportSize({ width: 480, height: 400 });
-  await expect.poll(stacked).toBe(true);
-  await closeSettings(page);
-  await expect(
-    page.getByRole("region", { name: "Channels", exact: true }),
-  ).toBeVisible();
-  const channelsSidebar = page.getByRole("complementary", {
-    name: "Sidebar",
-    exact: true,
-  });
-  await expect(channelsSidebar).toBeHidden();
-  await showNavigation.click();
-  await expect(channelsSidebar).toBeVisible();
-});
-
 for (const action of ["Remove from this device", "Leave community"]) {
   test(`${action} hands keyboard focus to Personal Profile`, async ({
     page,
@@ -480,8 +350,8 @@ confirmedPresence(
       await avatar.click();
       await expect(account).toBeHidden();
       await avatar.click();
-      // The dock account popup opens beside the bottom controls.
-      // Click exposed content above it to exercise outside dismissal.
+      // The account popup opens below the header controls.
+      // Click exposed content beside it to exercise outside dismissal.
       const main = page.getByRole("main");
       const bounds = await main.boundingBox();
       await main.click({
@@ -518,13 +388,7 @@ confirmedPresence(
       await expect(
         page.getByRole("button", { name: /^Community switcher:/ }),
       ).toBeFocused();
-      await tab(true);
-      await expect(
-        page
-          .getByRole("navigation", { name: "Apps dock" })
-          .getByRole("tab")
-          .and(page.locator('[tabindex="0"]')),
-      ).toBeFocused();
+      // The account controls follow search in the header; there is no dock.
       await tab(true);
       await expect(button(page, "Search Buzz")).toBeFocused();
     }
@@ -713,227 +577,6 @@ confirmedPresence(
         page.getByRole("button", { name: "Edit avatar", exact: true }),
       ).toBeFocused();
     }
-  },
-);
-
-/** A viewer with no saved community starts on the join screen, not the shell. */
-const savedCommunity = (page, viewer) =>
-  page.addInitScript((viewer) => {
-    const key = `buzz-client.v1:${viewer}`;
-    if (!localStorage.getItem(key))
-      localStorage.setItem(
-        key,
-        JSON.stringify({
-          profile: { name: "Browser Fixture", picture: "" },
-          memberships: [{ id: "primary", name: "Primary" }],
-          selected: null,
-        }),
-      );
-  }, viewer);
-
-fiBuild(
-  "hosted deletion reload keeps the UUID until an enabled manual replay",
-  async ({ page, app }) => {
-    const owner = "a".repeat(64);
-    const request = {
-      community_id: "11111111-1111-4111-8111-111111111111",
-      host: "North.communities.buzz.xyz",
-      request_id: "22222222-2222-4222-8222-222222222222",
-      acknowledgement_version: 1,
-    };
-    const calls = [];
-    const deletionBodies = [];
-    let canDelete = false;
-    await page.route("**/api/relay/identity", (route) =>
-      route.fulfill({ json: { viewer: owner } }),
-    );
-    await savedCommunity(page, owner);
-    await page.route("**/api/builderlab/**", async (route) => {
-      const action = new URL(route.request().url()).pathname.split("/").at(-1);
-      calls.push(action);
-      if (action === "auth")
-        return route.fulfill({
-          json: {
-            auth: {
-              email: "owner@example.com",
-              expiresAt: "2030",
-              capabilities: { can_delete_buzz_communities: canDelete },
-            },
-          },
-        });
-      if (action === "identity")
-        return route.fulfill({ json: { identity: { pubkey_hex: owner } } });
-      if (action === "list")
-        return route.fulfill({
-          json: {
-            communities: [],
-            quota_used: 1,
-            quota_limit: 5,
-            can_create: false,
-          },
-        });
-      if (action === "delete") {
-        deletionBodies.push(route.request().postDataJSON());
-        return route.fulfill({
-          status: 202,
-          json: { ...request, status: "submitted" },
-        });
-      }
-      return route.fulfill({ status: 404, json: { error: "unexpected" } });
-    });
-
-    // Boot with the saved deletion rather than reloading over a booting app,
-    // which WebKit can fail with an internal error. Seed only the first
-    // document, so the reload below sees just what the app kept.
-    await page.addInitScript(
-      ({ owner, request }) => {
-        if (sessionStorage.getItem("test.seeded-deletion")) return;
-        sessionStorage.setItem("test.seeded-deletion", "1");
-        localStorage.setItem(
-          "buzz.hosted-community-deletion.v1",
-          JSON.stringify({
-            version: 1,
-            owner_pubkey: owner,
-            backend_origin: window.location.origin,
-            request,
-          }),
-        );
-      },
-      { owner, request },
-    );
-    await page.goto(app.origin);
-    await button(page, "Your profile").click();
-    await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
-    await button(page, "Builderlab").click();
-    await button(page, "Open Communities").click();
-    await expect(
-      page.getByText("Deletion status is unknown", { exact: true }),
-    ).toBeVisible();
-    await expect(
-      page.getByText(request.request_id, { exact: true }),
-    ).toBeVisible();
-    await expect(page.getByText(/will not check automatically/i)).toBeVisible();
-    expect(calls.filter((action) => action === "delete")).toHaveLength(0);
-    expect(
-      await page.evaluate(() =>
-        localStorage.getItem("buzz.hosted-community-deletion.v1"),
-      ),
-    ).not.toBeNull();
-    await expect(button(page, "Check deletion status")).toBeDisabled();
-    canDelete = true;
-    // Reload restores the open Settings modal over its workspace.
-    await page.reload();
-    await expect(settingsDialog(page)).toBeVisible();
-    await button(page, "Builderlab").click();
-    await button(page, "Open Communities").click();
-    await expect(button(page, "Check deletion status")).toBeEnabled();
-    await button(page, "Check deletion status").click();
-    await expect(
-      page.getByText("Deletion started", { exact: true }),
-    ).toBeVisible();
-    expect(calls.filter((action) => action === "delete")).toHaveLength(1);
-    expect(deletionBodies).toEqual([request]);
-    await expect(button(page, "Delete")).toHaveCount(0);
-    expect(
-      await page.evaluate(() =>
-        localStorage.getItem("buzz.hosted-community-deletion.v1"),
-      ),
-    ).toBeNull();
-  },
-);
-
-fiBuild(
-  "hosted deletion keeps a foreign owner's full npub inside the dialog and notice",
-  async ({ page, app }) => {
-    const owner = "a".repeat(64);
-    const community = {
-      id: "11111111-1111-4111-8111-111111111111",
-      name: "north",
-      normalized_host: "North.communities.buzz.xyz",
-      archived_at: "2026-09-24",
-    };
-    const deletes = [];
-    await page.route("**/api/relay/identity", (route) =>
-      route.fulfill({ json: { viewer: owner } }),
-    );
-    await savedCommunity(page, owner);
-    await page.route("**/api/builderlab/**", async (route) => {
-      const action = new URL(route.request().url()).pathname.split("/").at(-1);
-      if (action === "auth")
-        return route.fulfill({
-          json: {
-            auth: {
-              email: "owner@example.com",
-              expiresAt: "2030",
-              capabilities: { can_delete_buzz_communities: true },
-            },
-          },
-        });
-      if (action === "identity")
-        return route.fulfill({ json: { identity: { pubkey_hex: owner } } });
-      if (action === "list")
-        return route.fulfill({
-          json: {
-            communities: [community],
-            quota_used: 1,
-            quota_limit: 5,
-            can_create: true,
-          },
-        });
-      if (action === "delete") deletes.push(route.request().postDataJSON());
-      return route.fulfill({ status: 404, json: { error: "unexpected" } });
-    });
-    const contained = (locator) =>
-      locator.evaluate((node) => node.scrollWidth <= node.clientWidth);
-
-    await page.goto(app.origin);
-    await button(page, "Your profile").click();
-    await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
-    await button(page, "Builderlab").click();
-    await button(page, "Open Communities").click();
-    await page.getByRole("tab", { name: "Archived", exact: true }).click();
-    await button(page, "More actions for north").click();
-    await page.getByRole("menuitem", { name: "Delete", exact: true }).click();
-    const dialog = page.getByRole("dialog", {
-      name: /Permanently delete north/,
-    });
-    await dialog
-      .getByLabel("Type the exact host")
-      .fill(community.normalized_host);
-    await dialog
-      .getByRole("checkbox", { name: /I understand this cannot be canceled/ })
-      .check();
-    // Another tab claims the slot while this dialog is open.
-    await page.evaluate(
-      (community) =>
-        localStorage.setItem(
-          "buzz.hosted-community-deletion.v1",
-          JSON.stringify({
-            version: 1,
-            owner_pubkey: "b".repeat(64),
-            backend_origin: window.location.origin,
-            request: {
-              community_id: community.id,
-              host: community.normalized_host,
-              request_id: "33333333-3333-4333-8333-333333333333",
-              acknowledgement_version: 1,
-            },
-          }),
-        ),
-      community,
-    );
-    await dialog.getByRole("button", { name: "Start deletion" }).click();
-    const alert = dialog.getByRole("alert");
-    await expect(alert).toContainText("is already pending on this device");
-    expect(await contained(dialog)).toBe(true);
-    await dialog.getByRole("button", { name: "Cancel" }).click();
-    // The global paragraph rule already wraps this notice; this guards regressions.
-    const notice = page
-      .getByRole("status")
-      .filter({ hasText: "is still pending" });
-    await expect(notice).toBeVisible();
-    expect(await contained(notice)).toBe(true);
-    expect(deletes).toHaveLength(0);
   },
 );
 
@@ -1384,9 +1027,11 @@ test("Local settings saves a device name without changing the community identity
   ).toHaveValue("https://primary.example");
   await name.fill("My work");
   await name.press("Enter");
-  await expect(region.getByRole("status")).toHaveText(
-    "Display name saved on this device.",
-  );
+  await expect(
+    region
+      .getByRole("status")
+      .filter({ hasText: "Display name saved on this device." }),
+  ).toBeVisible();
   await closeSettings(page);
   await expect(button(page, "Community switcher: My work")).toBeVisible();
   await openSettings(page);

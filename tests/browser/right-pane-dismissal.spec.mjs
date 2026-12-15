@@ -3,6 +3,7 @@ import { activate, open } from "./timeline.mjs";
 import { openChannelDetails } from "./channel-details.mjs";
 
 test.use({
+  video: "on",
   productionBroker: true,
   readState: true,
   threadUnread: true,
@@ -132,14 +133,39 @@ test("GitHub visits restore through native history and reload; X skips their ret
   await expect(panel).toBeHidden();
   await page.goForward();
   await expect(panel).toBeVisible();
+  // The saved panel is usable before the live session replaces its owner.
+  // Hold that handoff so it happens during the close gesture, not by chance.
+  let releaseSession;
+  const heldSession = new Promise((resolve) => {
+    releaseSession = resolve;
+  });
+  await page.route("**/api/relay/primary/session", async (route) => {
+    await heldSession;
+    await route.continue().catch(() => {});
+  });
   await page.reload();
   await expect(
     panel.getByRole("heading", { name: "Fixture change #42", exact: true }),
   ).toBeVisible();
-  await tabs
-    .locator("..")
-    .getByRole("button", { name: /^Close / })
-    .click();
+  const close = tabs.locator("..").getByRole("button", { name: /^Close / });
+  await page.exposeFunction("releaseSession", () => releaseSession());
+  await close.evaluate((element) => {
+    element.addEventListener(
+      "pointerdown",
+      () => {
+        void window.releaseSession();
+      },
+      { once: true },
+    );
+  });
+  try {
+    // CI's failed native click spanned about 194 ms. A held press lets the
+    // live handoff land between down/up; this is gesture duration, not a
+    // readiness sleep or retry. All history assertions below stay intact.
+    await close.click({ delay: 150 });
+  } finally {
+    releaseSession();
+  }
   await expect.poll(async () => (await address()).entry.id).toBe(channelVisit);
   await page.goBack();
   await expect(
@@ -341,6 +367,50 @@ test("a cold thread closes to its own channel in place", async ({
   expect((await address()).canGoBack).toBe(false);
 });
 
+test("X after a reload skips the thread's visits from before it", async ({
+  page,
+  app,
+}) => {
+  const { tabs, openThread, address } = await start(page, app);
+  const alphaVisit = (await address()).entry.id;
+  await openThread(0);
+  const showChannel = async (channel, name) => {
+    await page.locator(`button[data-channel-id="${channel}"]`).click();
+    await expect(
+      page.getByRole("textbox", { name: `Message #${name}`, exact: true }),
+    ).toBeVisible();
+    return (await address()).entry.id;
+  };
+  const betaVisit = await showChannel("beta", "Beta");
+  const laterAlphaVisit = await showChannel("alpha", "Alpha");
+  await openThread(0);
+  await page.reload();
+  await expect(
+    page.getByRole("textbox", { name: "Reply to thread", exact: true }),
+  ).toBeVisible();
+  await tabs
+    .locator("xpath=..")
+    .getByRole("button", { name: /^Close / })
+    .click();
+  await expect(tabs).toHaveCount(0);
+  await expect
+    .poll(async () => (await address()).entry.id)
+    .toBe(laterAlphaVisit);
+  await page.goBack();
+  await expect.poll(async () => (await address()).entry.id).toBe(betaVisit);
+  // The thread's visit before the reload is retired with the one closed.
+  await page.goBack();
+  await expect.poll(async () => (await address()).entry.id).toBe(alphaVisit);
+  await expect(tabs).toHaveCount(0);
+  await page.goForward();
+  await expect.poll(async () => (await address()).entry.id).toBe(betaVisit);
+  await page.goForward();
+  await expect
+    .poll(async () => (await address()).entry.id)
+    .toBe(laterAlphaVisit);
+  expect((await address()).canGoForward).toBe(false);
+});
+
 test("closing the selected thread returns to its surviving neighbour and Back leaves that thread", async ({
   page,
   app,
@@ -439,16 +509,12 @@ test("Close all retires mixed active and inactive content visits", async ({
       JSON.stringify({ version: 2, enabled: { "fixture.notes": false } }),
     ),
   );
-  const { openThread, address } = await start(page, app);
+  const { tabs, openThread, address } = await start(page, app);
   const channelVisit = (await address()).entry.id;
   await openThread(0);
   await openThread(1);
   await openGitHub(page, app);
-  const channel = page.getByRole("button", {
-    name: "Manage members of Alpha",
-    exact: true,
-  });
-  await channel.click({ button: "right" });
+  await tabs.first().click({ button: "right" });
   await page
     .getByRole("menuitem", { name: "Close all tabs", exact: true })
     .click();

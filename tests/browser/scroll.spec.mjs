@@ -383,9 +383,11 @@ test("cursor paging preserves visible anchors and keeps a large history virtuali
     );
     pending.release();
     loaded += pending.events.length;
+    // Pages are sized to the reader's pace, so the last one can hold only a
+    // few rows; each returned row adds at least one line of height.
     await expect
       .poll(() => history(page).evaluate((element) => element.scrollHeight))
-      .toBeGreaterThan(height + 500);
+      .toBeGreaterThan(height + Math.min(500, pending.events.length * 40));
     await settle(page);
     await expectAnchor(page, before);
     expect(

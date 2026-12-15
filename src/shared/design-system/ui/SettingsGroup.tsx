@@ -1,4 +1,5 @@
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useState, type ComponentProps } from "react";
+import { bool, node, oneOf, pluginProps } from "../plugin-props";
 
 /** A quiet boundary for related settings; children own controls and state. */
 export function SettingsGroup({
@@ -45,3 +46,13 @@ export function SettingsGroupExpand({
     </div>
   );
 }
+
+export const plugin = {
+  SettingsGroup: pluginProps<ComponentProps<typeof SettingsGroup>>()({
+    children: node,
+    layout: oneOf("rows", "form", "cards").or("rows"),
+  }),
+  SettingsGroupExpand: pluginProps<
+    ComponentProps<typeof SettingsGroupExpand>
+  >()({ open: bool.or(false), children: node }),
+};

@@ -176,6 +176,26 @@ export function verifiedName(profiles: ProfileQueries, pubkey: string) {
     : undefined;
 }
 
+/**
+ * The names the relay's people search finds `person` by: their profile name
+ * and handle and, once their verified profile is known here, its names. A
+ * local filter over searched people matches these, so it keeps whoever the
+ * relay would return.
+ */
+export function searchedNames(
+  profiles: ProfileQueries,
+  person: { pubkey: string; name: string; username?: string | undefined },
+) {
+  const verified = verifiedName(profiles, person.pubkey);
+  return [
+    person.name,
+    person.username,
+    verified?.displayName,
+    verified?.fullName,
+    verified?.username,
+  ].filter((name): name is string => !!name);
+}
+
 /** A searched person as its community verified them, when it has. */
 export type VerifiedPerson<T> = T & {
   /** The verified full name, shown beside the row's detail. */

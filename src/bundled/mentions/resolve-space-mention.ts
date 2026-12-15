@@ -4,6 +4,7 @@ import {
 } from "../../features/messages/composer-session";
 import {
   allowsOutsideMentions,
+  directMessageAddsAgents,
   mentionChannel,
   outsideMentionReferences,
 } from "../../features/messages/mention-admission";
@@ -36,6 +37,8 @@ export type SpaceMentionScope = {
   teamNames?: (() => readonly string[]) | undefined;
   /** The owner's agents in their other communities, as the chooser offers them. */
   elsewhere?: readonly Pick<Agent, "pubkey" | "name" | "relay">[] | undefined;
+  /** The page's `FixedDirectMessage`, where a tag adds no one. */
+  fixed?: string | undefined;
 };
 
 /**
@@ -44,8 +47,8 @@ export type SpaceMentionScope = {
  * text to prose; or, when only longer known names continue the name over the
  * complete choice set, those names, each resolvable under the same rule
  * (`continued`). The words typed after the chip may complete one of them, and
- * the host asks that one. A truncated page, a namesake, a team block, a DM
- * outsider, any failure, the caller's abort or the timeout is null.
+ * the host asks that one. A truncated page, a namesake, a team block, a
+ * person outside a DM, any failure, the caller's abort or the timeout is null.
  */
 export type SpaceMentionResolution =
   | MentionRecipient
@@ -98,6 +101,7 @@ async function resolve(
     selected,
     elsewhere,
     teamNames,
+    fixed,
   }: SpaceMentionScope,
   name: string,
   signal: AbortSignal,
@@ -154,6 +158,7 @@ async function resolve(
       roster,
       undefined,
       elsewhere,
+      fixed,
     ).map((c) => c.recipient.pubkey),
   );
   const profiles = session.profiles.snapshot();
@@ -178,6 +183,7 @@ async function resolve(
       selected,
       people,
       elsewhere,
+      fixed,
     );
     const pubkey = spaceMention(choices, local, query, {
       pending: false,
@@ -186,11 +192,12 @@ async function resolve(
     });
     const choice = choices.find((c) => c.recipient.pubkey === pubkey);
     if (choice) {
-      // A DM adds nobody and a Solo chat only the viewer's agents, and the
-      // chooser row that says "Will not be notified" was never shown: a chip
-      // must not promise a notification.
+      // A DM adds only agents and a Solo chat only the viewer's agents, and
+      // the chooser row that says "Will not be notified" was never shown: a
+      // chip must not promise a notification.
       if (
         !members.includes(choice.recipient.pubkey) &&
+        !(choice.agent && directMessageAddsAgents(session, channel, fixed)) &&
         outsideMentionReferences(
           channel,
           session.agentChoices.snapshot().identities,
@@ -198,7 +205,9 @@ async function resolve(
         )
       )
         return null;
-      return choice.recipient;
+      return choice.agent
+        ? { ...choice.recipient, agent: true }
+        : choice.recipient;
     }
     if (!complete) return null;
     // Over the complete set a longer name is the first thing the rule checks,

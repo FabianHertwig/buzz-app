@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import * as pierre from "@pierre/diffs";
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DiffViewer } from "./DiffViewer";
 import { parsePatch } from "./parse";
@@ -110,8 +110,19 @@ it("leaves only a line over the length budget unhighlighted", async () => {
       shadow(container)?.querySelector(`pre [data-line="1"] ${tokens}`),
     ).toBeTruthy(),
   );
-  const long = shadow(container)?.querySelector('pre [data-line="2"]');
-  expect(long?.textContent).toContain("x".repeat(2001));
-  expect(long?.querySelector(tokens)).toBeNull();
+  const line = () => shadow(container)?.querySelector('pre [data-line="2"]');
+  // The long line shows its first 2,000 characters, plain, with a control
+  // that reveals the rest.
+  expect(line()?.textContent).toHaveLength(2_000);
+  expect(line()?.querySelector(tokens)).toBeNull();
   expect(screen.queryByRole("region", { name: "Raw diff" })).toBeNull();
+  act(() =>
+    line()
+      ?.querySelector<HTMLButtonElement>('[aria-label="Show full line"]')
+      ?.click(),
+  );
+  await vi.waitFor(() =>
+    expect(line()?.textContent).toContain("x".repeat(2001)),
+  );
+  expect(line()?.querySelector(tokens)).toBeNull();
 });

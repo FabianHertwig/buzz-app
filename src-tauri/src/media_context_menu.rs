@@ -496,17 +496,43 @@ fn hidden_items(items: &[Item], saves: bool) -> Vec<usize> {
     hidden
 }
 
+/// What the page's `encodeURIComponent` escapes in a `buzz-media` path.
+const PAGE_COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'!')
+    .remove(b'~')
+    .remove(b'*')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')');
+
 /// The loopback URL that serves the relay media `source` names, if it is the
 /// `buzz-media` URL an image shows: the listener's base URL, `stream`, then
-/// the source's path, as the page builds a `<video>`'s. Any other source has
-/// none. Neither has one whose loopback URL a URL parser would rewrite (dot
+/// the source's path without preview cache directives, as the page builds
+/// a `<video>`'s. Reject a loopback URL a URL parser would rewrite (dot
 /// segments, `\`, dropped or escaped characters): WebKit would then request
 /// a different path from the one checked here.
 fn loopback_source(source: &str, stream: &str) -> Option<String> {
-    let path = source.strip_prefix("buzz-media://localhost/")?;
-    crate::relay::download_target(source)?;
+    let mut path = source.strip_prefix("buzz-media://localhost/")?.to_owned();
+    let target = crate::relay::download_target(source)?;
+    // A variant downloads as the original it names, as `download_target`
+    // resolves it, in the page's encoding.
+    if Url::parse(source)
+        .ok()?
+        .query_pairs()
+        .any(|(key, _)| key == "original")
+    {
+        path = percent_encoding::utf8_percent_encode(target.as_str(), PAGE_COMPONENT).to_string();
+    }
     let loopback = format!("{stream}{path}");
-    (Url::parse(&loopback).ok()?.as_str() == loopback).then_some(loopback)
+    let mut url = Url::parse(&loopback).ok()?;
+    if url.as_str() != loopback {
+        return None;
+    }
+    url.set_query(None);
+    Some(url.to_string())
 }
 
 /// The Downloads name for a menu download of relay media: the loopback URL
@@ -527,18 +553,21 @@ fn media_name(source: &str, stream: Option<&str>, dev: Option<&Url>) -> Option<S
 }
 
 /// The encoded relay URL a media URL of the `dev` server's relay broker,
-/// `/api/relay[/<community>]/media?url=<target>`, loads.
+/// `/api/relay[/<community>]/media?url=<target>`, loads, with an optional
+/// no-store directive for a draft preview.
 fn broker_target(source: &str, dev: &Url) -> Option<String> {
     let url = Url::parse(source).ok()?;
     let segments: Vec<&str> = url.path_segments()?.collect();
     let mut query = url.query_pairs();
     let (key, target) = query.next()?;
+    let cache = query.next();
     (url.origin() == dev.origin()
         && matches!(
             segments[..],
             ["api", "relay", "media"] | ["api", "relay", _, "media"]
         )
         && key == "url"
+        && cache.is_none_or(|(key, value)| key == "cache" && value == "no-store")
         && query.next().is_none()
         && url.fragment().is_none())
     .then(|| {
@@ -634,19 +663,8 @@ mod tests {
         percent_encoding::utf8_percent_encode(url, percent_encoding::NON_ALPHANUMERIC).to_string()
     }
 
-    /// As the page's `encodeURIComponent` encodes a `buzz-media` path.
     fn page_encode(url: &str) -> String {
-        const COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-            .remove(b'-')
-            .remove(b'_')
-            .remove(b'.')
-            .remove(b'!')
-            .remove(b'~')
-            .remove(b'*')
-            .remove(b'\'')
-            .remove(b'(')
-            .remove(b')');
-        percent_encoding::utf8_percent_encode(url, COMPONENT).to_string()
+        percent_encoding::utf8_percent_encode(url, PAGE_COMPONENT).to_string()
     }
 
     #[test]
@@ -662,10 +680,16 @@ mod tests {
                 media_name(&format!("{base}{video}"), Some(base), dev),
                 Some(format!("{hash}.mp4"))
             );
-            assert_eq!(
-                media_name(&format!("buzz-media://localhost/{image}"), Some(base), dev),
-                Some(format!("{hash}.png"))
-            );
+            for query in ["", "?channel=c", "?cache=no-store"] {
+                assert_eq!(
+                    media_name(
+                        &format!("buzz-media://localhost/{image}{query}"),
+                        Some(base),
+                        dev
+                    ),
+                    Some(format!("{hash}.png"))
+                );
+            }
             for source in [
                 format!("{base}{video}?download"),
                 format!("{base}{}", encode("https://relay.test/other.mp4")),
@@ -686,10 +710,33 @@ mod tests {
         let image = encode(&format!("https://relay.test/media/{hash}.png"));
         let loopback = loopback_source(&format!("buzz-media://localhost/{image}"), base).unwrap();
         assert_eq!(loopback, format!("{base}{image}"));
+        for query in ["?channel=c", "?cache=no-store"] {
+            assert_eq!(
+                loopback_source(&format!("buzz-media://localhost/{image}{query}"), base),
+                Some(format!("{base}{image}")),
+            );
+        }
         // The restarted download is named as the image's own URL was.
         assert_eq!(
             media_name(&loopback, Some(base), None),
             Some(format!("{hash}.png"))
+        );
+        // A variant downloads the original it names, as Save image does.
+        let emoji = encode(&format!("https://relay.test/media/{hash}.emoji.webp"));
+        let original = format!("https://relay.test/media/{hash}.gif");
+        let variant = format!(
+            "buzz-media://localhost/{emoji}?original={}",
+            encode(&original)
+        );
+        let loopback = loopback_source(&variant, base).unwrap();
+        assert_eq!(loopback, format!("{base}{}", page_encode(&original)));
+        assert_eq!(
+            media_name(&loopback, Some(base), None),
+            Some(format!("{hash}.gif"))
+        );
+        assert_eq!(
+            media_name(&variant, Some(base), None),
+            Some(format!("{hash}.gif"))
         );
         // The page's own encoding, which leaves `.` as it is.
         let page = format!("https%3A%2F%2Frelay.test%2Fmedia%2F{hash}.png");
@@ -737,6 +784,7 @@ mod tests {
             format!("buzz-media://user@localhost/{image}"),
             // A query or fragment.
             format!("buzz-media://localhost/{image}?download"),
+            format!("buzz-media://localhost/{image}?cache=reload"),
             format!("buzz-media://localhost/{image}#t=1"),
             // A target that is not relay media.
             format!(
@@ -769,6 +817,7 @@ mod tests {
         );
         for source in [
             format!("{community}/media?url={video}"),
+            format!("{community}/media?url={video}&cache=no-store"),
             format!("http://localhost:10175/api/relay/media?url={video}"),
         ] {
             assert_eq!(
@@ -788,6 +837,7 @@ mod tests {
             format!("{community}/media"),
             format!("{community}/media?target={video}"),
             format!("{community}/media?url={video}&download"),
+            format!("{community}/media?url={video}&cache=reload"),
             format!("{community}/media?url={video}#t=1"),
             // Another route.
             format!("{community}/upload?url={video}"),

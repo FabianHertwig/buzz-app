@@ -21,7 +21,6 @@ import repoConventions from "./repo-conventions.md?raw";
 import routing from "./routing.md?raw";
 import sessionModelChannel from "./session-model.channel.md?raw";
 import sessionModelCommunity from "./session-model.community.md?raw";
-import sessionModelInChannel from "./session-model.in-channel.md?raw";
 import sessionModelInConversation from "./session-model.in-conversation.md?raw";
 import sessionModelInThread from "./session-model.in-thread.md?raw";
 import sessionModelStandalone from "./session-model.standalone.md?raw";
@@ -148,12 +147,10 @@ export const SECTIONS: readonly Section[] = [
         ? sessionModelCommunity
         : place === "standalone"
           ? sessionModelStandalone
-          : !place
-            ? scope === "thread"
+          : scope === "channel"
+            ? sessionModelChannel
+            : !place
               ? sessionModelThread
-              : sessionModelChannel
-            : scope === "channel"
-              ? sessionModelInChannel
               : place === "thread"
                 ? sessionModelInThread
                 : sessionModelInConversation,

@@ -84,7 +84,7 @@ it("unavailable real thread pane rejects files without attaching to the main com
     </StrictMode>,
   );
   const pane = screen.getByRole("complementary", { name: "Thread" });
-  expect(screen.getByText("This thread didn’t load.")).toBeInTheDocument();
+  expect(screen.getByRole("alert")).toHaveTextContent("Thread unavailable");
   expect(pane.querySelector("form")).toBeNull();
   const over = drag(pane, "dragOver");
   expect(over.event.defaultPrevented).toBe(true);
@@ -282,6 +282,26 @@ it("a drag crossing into a nested pane leaves the outer pane's hint", () => {
   drag(screen.getByRole("complementary"), "dragEnter");
   drag(input, "dragLeave");
   expect(screen.queryByText("Drop files")).not.toBeInTheDocument();
+});
+
+it("a drop on content that takes its own drops reaches it, not the composer", () => {
+  const attach = vi.fn();
+  const own = vi.fn();
+  render(
+    <Composer enabled attach={attach}>
+      <div data-own-drops="">
+        <button type="button" onDrop={own}>
+          Plugin target
+        </button>
+      </div>
+    </Composer>,
+  );
+  const target = screen.getByRole("button", { name: "Plugin target" });
+  drag(target, "dragEnter");
+  expect(screen.queryByText("Drop files")).not.toBeInTheDocument();
+  drag(target, "drop");
+  expect(attach).not.toHaveBeenCalled();
+  expect(own).toHaveBeenCalledTimes(1);
 });
 
 function ThreadSummary({ open }: { open(): void }) {

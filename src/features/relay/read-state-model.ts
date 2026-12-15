@@ -186,7 +186,7 @@ export function parseReadBlob(raw: unknown, journal = false): ParsedReadBlob {
     const contexts = raw.contexts;
     frontiers.clear();
     for (const key of [...overrides.keys()]) {
-      const frontier = contexts[escapeContext(key)];
+      const frontier = ownValue(contexts, escapeContext(key));
       if (channelContext(key) && uint32(frontier)) frontiers.set(key, frontier);
       else overrides.delete(key);
     }
@@ -229,6 +229,12 @@ export function mergeReadStates(...states: readonly ReadState[]): ReadState {
     throw new Error("Read-state capacity reached; saved intent retained");
   return freezeState(frontiers, overrides);
 }
+/** Channel and event IDs come from the relay, so `toString` must not resolve to Object.prototype. */
+export const ownValue = <T>(
+  record: Readonly<Record<string, T>> | undefined,
+  key: string,
+): T | undefined =>
+  record && Object.hasOwn(record, key) ? record[key] : undefined;
 /** The graph-supplied parent/root is never read from encrypted caller ancestry. */
 export function effectiveFrontier(
   state: ReadState,
@@ -237,9 +243,11 @@ export function effectiveFrontier(
   rootId?: string,
 ): number | undefined {
   const values = [
-    state.frontiers[key],
-    channelId === undefined ? undefined : state.frontiers[channelId],
-    rootId === undefined ? undefined : state.frontiers[`thread:${rootId}`],
+    ownValue(state.frontiers, key),
+    channelId === undefined ? undefined : ownValue(state.frontiers, channelId),
+    rootId === undefined
+      ? undefined
+      : ownValue(state.frontiers, `thread:${rootId}`),
   ].filter((v): v is number => v !== undefined);
   return values.length ? Math.max(...values) : undefined;
 }
@@ -340,7 +348,7 @@ export function packReadState(
       if (!key.startsWith("ov_")) {
         const id = unescapeContext(key);
         pinned.add(id);
-        first.frontiers[id] = Math.max(value, frontiers[id] ?? 0);
+        first.frontiers[id] = Math.max(value, ownValue(frontiers, id) ?? 0);
       }
   }
   const home = new Map<string, number>();

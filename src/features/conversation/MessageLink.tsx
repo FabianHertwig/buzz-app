@@ -10,8 +10,14 @@ import {
   type MouseEvent,
 } from "react";
 import { resolveMatch, type Contribution } from "../../plugins/contributions";
-import type { ContributionReader, LinkRenderer } from "./contracts";
+import type {
+  ContributionReader,
+  LinkRenderer,
+  LinkWritten,
+} from "./contracts";
 import { ContributionBoundary, contributionKey } from "./ContributionBoundary";
+import { LinkPanelMenuItem } from "./LinkPanelMenuItem";
+import type { Panels, RegisteredPanel } from "../panels/service";
 import {
   ContextMenuRoot,
   ContextMenuTrigger,
@@ -32,16 +38,25 @@ import {
   fullSession,
   type ComposerSession,
 } from "../messages/composer-session";
-import { parseBuzzLink, isBuzzLink } from "../navigation/buzz-links";
+import {
+  canonicalBuzzLink,
+  parseBuzzLink,
+  isBuzzLink,
+} from "../navigation/buzz-links";
+import { splitPartition } from "../relay/partition";
 import { safeLinkUrl } from "../relay/message-content";
 import { canonicalDetailsName } from "../relay/channel-details-protocol";
 import {
   LinkChannelKindContext,
   LinkDescriptionContext,
   LinkAccessibleNameContext,
+  LinkDismissContext,
   LinkInteractiveContext,
   LinkLabelContext,
   LinkContentContext,
+  LinkSessionContext,
+  LinkCommunityOriginContext,
+  LinkMessageIdContext,
   LinkPreviewContext,
   LinkThreadTabContext,
   type LinkPreview,
@@ -89,19 +104,24 @@ export function MessageLink({
   url,
   children,
   registry,
+  panels,
   onOpenLink,
   canOpenLink,
   label,
   directoryLabel,
   session,
   scope,
+  communityOrigin: explicitCommunityOrigin,
   interactive = true,
   channelPrivate = false,
   channelSolo = false,
+  written = "bare",
+  source,
 }: {
   url: string;
   children?: ReactNode;
   registry: ContributionReader<LinkRenderer> | undefined;
+  panels?: Pick<Panels, "resolve" | "subscribe"> | undefined;
   onOpenLink(url: string): boolean;
   canOpenLink?: ((url: string) => boolean) | undefined;
   label?: string | undefined;
@@ -110,10 +130,17 @@ export function MessageLink({
   directoryLabel?: string | undefined;
   session?: RelaySession | ComposerSession | undefined;
   scope?: string | undefined;
+  /** Community HTTPS origin when rendered without a session or partition scope
+   * (e.g. the Huddle companion window). */
+  communityOrigin?: string | undefined;
   interactive?: boolean;
   channelPrivate?: boolean;
   /** The joined list holds the destination as a Solo chat, confirmed or not. */
   channelSolo?: boolean;
+  written?: LinkWritten;
+  /** The link's address as written in the message and its position among links
+   * written that way; present only where `dismiss` may rewrite it. */
+  source?: Readonly<{ url: string; occurrence: number }> | undefined;
 }) {
   const active = useConversationPresentation();
   const renderers = useSyncExternalStore(
@@ -121,7 +148,14 @@ export function MessageLink({
     registry?.snapshot ?? snapshot,
     registry?.snapshot ?? snapshot,
   );
-  const renderer = resolveLink(url, renderers);
+  const contextCommunityOrigin = useContext(LinkCommunityOriginContext);
+  const communityOrigin =
+    explicitCommunityOrigin ??
+    splitPartition(scope ?? session?.scope ?? "")?.communityOrigin ??
+    contextCommunityOrigin;
+  const buzz = isBuzzLink(url, communityOrigin);
+  const canonical = buzz ? canonicalBuzzLink(url, communityOrigin) : null;
+  const renderer = resolveLink(canonical ?? url, renderers);
   const [unavailable, setUnavailable] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [description, setDescription] = useState<string>();
@@ -133,9 +167,10 @@ export function MessageLink({
   const trigger = useRef<HTMLAnchorElement>(null);
   // Entering the card hides the row's actions; keep its lift while it's open.
   const lift = useRef(previewGap);
-  const panelTarget = !safeLinkUrl(url) && !isBuzzLink(url) && !!canOpenLink;
-  const internal = isBuzzLink(url) || panelTarget;
-  const parsed = internal ? parseBuzzLink(url) : null;
+  const web = safeLinkUrl(url);
+  const panelTarget = !web && !buzz && !!canOpenLink;
+  const internal = buzz || panelTarget;
+  const parsed = internal ? parseBuzzLink(url, communityOrigin) : null;
   const destination = parsed?.format === "legacy" ? parsed : undefined;
   const host = fullSession(session);
   // Any Buzz link names a channel the reader may not have joined. A composer
@@ -198,7 +233,7 @@ export function MessageLink({
   // a Solo chat's title is not a channel name. The length is checked first:
   // it keeps the canonical-name scan, quadratic in whitespace, off an
   // arbitrary label.
-  const written =
+  const typedName =
     !channelSolo &&
     channelName?.startsWith("#") &&
     channelName !== `#${destination?.channelId.slice(0, 8)}` &&
@@ -207,9 +242,9 @@ export function MessageLink({
       ? children.slice(1)
       : "";
   const current =
-    written &&
-    [...written].length <= 120 &&
-    written === canonicalDetailsName(written)
+    typedName &&
+    [...typedName].length <= 120 &&
+    typedName === canonicalDetailsName(typedName)
       ? channelName
       : undefined;
   // Any other authored label is message text, so it stays; the lock marks it.
@@ -234,12 +269,25 @@ export function MessageLink({
       : (byline ?? (chatName || undefined) ?? channelName));
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuAnchor, setMenuAnchor] = useState<HTMLAnchorElement>();
+  const openingPanel = useRef<{ url: string; panel: RegisteredPanel }>(
+    undefined,
+  );
+  const changeMenuOpen = (next: boolean) => {
+    if (next) openingPanel.current = undefined;
+    setMenuOpen(next);
+  };
   const [copying, setCopying] = useState(false);
   const busy = useRef(false);
   const [notice, setNotice] = useState<{ text: string; error: boolean }>();
   if (!active && menuOpen) setMenuOpen(false);
   if (!active && notice) setNotice(undefined);
-  const external = /^https?:\/\//i.test(url);
+  const external = !internal && /^https?:\/\//i.test(url);
+  const dismissLink = useContext(LinkDismissContext);
+  const messageId = useContext(LinkMessageIdContext);
+  const dismiss =
+    interactive && dismissLink && source
+      ? () => dismissLink({ ...source, written })
+      : undefined;
   const openThreadTab = useContext(LinkThreadTabContext);
   const thread =
     openThreadTab && destination?.messageId
@@ -329,7 +377,17 @@ export function MessageLink({
   };
   const anchor = (entry?: Contribution<LinkRenderer>) => {
     const Content = entry?.component;
-    const content = Content ? <Content url={url} /> : (shown ?? display ?? url);
+    const content = Content ? (
+      <Content
+        url={url}
+        written={written}
+        messageId={messageId}
+        interactive={interactive}
+        dismiss={dismiss}
+      />
+    ) : (
+      (shown ?? display ?? url)
+    );
     // Selection copy reads the authored label; empty marks a raw destination.
     const element = interactive ? (
       <a
@@ -374,7 +432,7 @@ export function MessageLink({
           ) {
             event.preventDefault();
             setMenuAnchor(trigger.current ?? undefined);
-            setMenuOpen(true);
+            changeMenuOpen(true);
           }
         }}
       />
@@ -478,7 +536,23 @@ export function MessageLink({
     );
     if (!menu) return linked;
     return (
-      <ContextMenuRoot open={menuOpen} onOpenChange={setMenuOpen}>
+      <ContextMenuRoot
+        open={menuOpen}
+        onOpenChange={changeMenuOpen}
+        onOpenChangeComplete={(next) => {
+          if (next) return;
+          // Open after dismissal so the panel can take focus from the link.
+          const requested = openingPanel.current;
+          openingPanel.current = undefined;
+          if (
+            requested?.url === url &&
+            trigger.current?.isConnected &&
+            panels?.resolve(url) === requested.panel &&
+            canOpenLink?.(url)
+          )
+            openInternal();
+        }}
+      >
         {linked}
         <MenuPopup size="compact" anchor={menuAnchor} finalFocus={trigger}>
           {thread ? (
@@ -525,6 +599,16 @@ export function MessageLink({
             </MenuIcon>
             Copy link
           </MenuItem>
+          {external && web && panels && (
+            <LinkPanelMenuItem
+              panels={panels}
+              url={url}
+              canOpenLink={canOpenLink}
+              onOpen={(requested) => {
+                openingPanel.current = { url, panel: requested };
+              }}
+            />
+          )}
         </MenuPopup>
       </ContextMenuRoot>
     );
@@ -569,7 +653,13 @@ export function MessageLink({
                 <LinkAccessibleNameContext
                   value={interactive ? setAccessibleName : undefined}
                 >
-                  {result}
+                  <LinkSessionContext
+                    value={active && interactive ? host : undefined}
+                  >
+                    <LinkCommunityOriginContext value={communityOrigin}>
+                      {result}
+                    </LinkCommunityOriginContext>
+                  </LinkSessionContext>
                 </LinkAccessibleNameContext>
               </LinkPreviewContext>
             </LinkDescriptionContext>

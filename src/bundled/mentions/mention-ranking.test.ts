@@ -6,10 +6,15 @@ import {
   exactMention,
   matchingMentions,
   rankMentions,
+  withTeams,
   type MentionChoice,
 } from "./mention-ranking";
 import { fixtureChoice, mentionConformance } from "./mention-rules.conformance";
-import { matchPerson, nameStarts } from "../../features/search/person-match";
+import {
+  matchPerson,
+  nameStarts,
+  peopleSearch,
+} from "../../features/search/person-match";
 const choice = (
   key: string,
   name: string,
@@ -94,19 +99,62 @@ it("matches a complete key only to its owner, never partial keys or key text in 
   expect(rankMentions([row], "jan")).toEqual([row]);
 });
 
-it("ranks outside humans and agents in one relevance group", () => {
+it("ranks outside humans and other people's agents in one relevance group", () => {
   const human = choice("a", "Honey", { member: false });
-  const agent = choice("b", "Honey Bee", {
-    member: false,
-    agent: true,
-    owned: true,
-  });
+  const agent = choice("b", "Honey Bee", { member: false, agent: true });
   const member = choice("c", "A Honey");
   expect(rankMentions([agent, human, member], "honey")).toEqual([
     member,
     human,
     agent,
   ]);
+});
+it("places saved teams by match, ahead of your own agents on an equal match", () => {
+  const placed = (
+    rows: readonly MentionChoice[],
+    teams: string[],
+    query: string,
+  ) =>
+    withTeams(rankMentions(rows, query), teams, (team) => team, query).map(
+      (row) => ("team" in row ? row.team : row.choice.label),
+    );
+  const rows = [
+    choice("1", "Art", { member: false, agent: true, owned: true }),
+    choice("2", "Zed", { agent: true, owned: true }),
+    choice("3", "Amy"),
+    choice("4", "Review Bot", { agent: true }),
+    choice("5", "Abe", { member: false }),
+    choice("6", "Aaron", {
+      member: false,
+      agent: true,
+      owned: true,
+      elsewhere: "other.example.org",
+    }),
+  ];
+  // A bare `@`: teams, your agents here (members first), the other members,
+  // outside choices, then your agents from other communities.
+  expect(placed(rows, ["art-crew", "review-crew"], "")).toEqual([
+    "art-crew",
+    "review-crew",
+    "Zed",
+    "Art",
+    "Amy",
+    "Review Bot",
+    "Abe",
+    "Aaron",
+  ]);
+  // An exact name still beats a team that only starts with the query.
+  expect(placed(rows, ["art-crew"], "art")).toEqual(["Art", "art-crew"]);
+  expect(
+    placed([choice("7", "ART"), choice("8", "Arthur")], ["art-crew"], "art"),
+  ).toEqual(["ART", "art-crew", "Arthur"]);
+  // A team leads like your own agent: before someone else's agent.
+  expect(placed(rows, ["review-crew"], "review")).toEqual([
+    "review-crew",
+    "Review Bot",
+  ]);
+  // A shown team the query no longer matches stays, last.
+  expect(placed(rows, ["Old name"], "amy")).toEqual(["Amy", "Old name"]);
 });
 const permutations = <T>(items: readonly T[]): T[][] =>
   items.length < 2
@@ -257,7 +305,7 @@ it("only another member's longer name keeps a member's exact name from selecting
   );
 });
 it("validates the portable mention fixture version and case lists", () => {
-  expect(mentionConformance.version).toBe(4);
+  expect(mentionConformance.version).toBe(6);
   expect(mentionConformance.matching.length).toBeGreaterThan(0);
   expect(mentionConformance.ranking.length).toBeGreaterThan(0);
   expect(mentionConformance.space.length).toBeGreaterThan(0);
@@ -267,6 +315,18 @@ it.each(mentionConformance.matching)(
   (fixture) => {
     expect(matchPerson(fixture.label, fixture.query)?.tier ?? null).toBe(
       fixture.expected,
+    );
+  },
+);
+it.each(mentionConformance.peopleSearch)(
+  "conforms to the portable people search contract: $name",
+  ({ label, query, expected }) => {
+    expect(matchPerson(label, query, peopleSearch)?.tier ?? null).toBe(
+      expected,
+    );
+    // Mentions never match in any order: only tiers 0 to 3 are theirs.
+    expect(matchPerson(label, query)?.tier ?? null).toBe(
+      expected === 4 ? null : expected,
     );
   },
 );
@@ -320,6 +380,12 @@ it("returns index matches in list order and skips names that cannot match", () =
   expect(matchingMentions(rows, "jane")).toEqual([rows[0], rows[2], rows[3]]);
   expect(matchingMentions(rows, "oney")).toEqual([]);
   expect(matchingMentions(rows, "jane d")).toEqual([rows[2]]);
+  // A multi-word mention query still means the start of a name: `mary j`
+  // lists Mary Jane, not Jay Mary Jane, though people search finds both.
+  const marys = [choice("5", "Mary Jane"), choice("6", "Jay Mary Jane")];
+  expect(rankMentions(matchingMentions(marys, "mary j"), "mary j")).toEqual([
+    marys[0],
+  ]);
   expect(matchingMentions(rows, "")).toBe(rows);
   // A repeated query reuses its matches; another query is matched afresh.
   const jane = matchingMentions(rows, "Jane");

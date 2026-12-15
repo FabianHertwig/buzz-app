@@ -1,4 +1,5 @@
 import { setTimeout as hold } from "node:timers/promises";
+import { readAhead } from "../timeline.mjs";
 import { test, expect, repeats, timeline } from "./runner.mjs";
 
 const others = Array.from(
@@ -67,6 +68,9 @@ for (const [name, options] of [
           );
 
         await perf.setup("alpha");
+        // The fixture holds older pages. A held read-ahead times out inside
+        // the idle window, so land it first.
+        await readAhead(page, app);
         await hold(SETTLE_MS);
         const startHeap = await collected();
         const sent = [];

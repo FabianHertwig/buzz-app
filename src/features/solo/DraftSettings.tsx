@@ -9,6 +9,7 @@ import type { RelaySession } from "../relay/session";
 import type { Dialog } from "../../shared/design-system/ui/Dialog";
 import { Button } from "../../shared/design-system/ui/Button";
 import { Field } from "../../shared/design-system/ui/Field";
+import { Header } from "../../shared/design-system/ui/Header";
 import { Input } from "../../shared/design-system/ui/Input";
 import {
   emptyWorkspace,
@@ -32,6 +33,7 @@ export function DraftSettings({
   close,
   ttlSeconds,
   finalFocus,
+  location,
 }: {
   session: RelaySession;
   projectId?: string | undefined;
@@ -39,6 +41,7 @@ export function DraftSettings({
   name?: string | undefined;
   ttlSeconds?: number | undefined;
   finalFocus?: ComponentProps<typeof Dialog>["finalFocus"];
+  location?: string | undefined;
   save(canvas: string, ttlSeconds?: number, name?: string): void;
   close(): void;
 }) {
@@ -139,6 +142,15 @@ export function DraftSettings({
         }
       }}
     >
+      {location && (
+        <Header
+          level={3}
+          title="Draft location"
+          subtitle={
+            <span style={{ overflowWrap: "anywhere" }}>{location}</span>
+          }
+        />
+      )}
       <Field label="Chat name" optional error={nameError}>
         <Input
           value={value}

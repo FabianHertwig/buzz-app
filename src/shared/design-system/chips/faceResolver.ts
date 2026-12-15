@@ -24,11 +24,6 @@ export type ChipFace = {
   resolved: boolean;
 };
 
-/** The face shown before anything is known, and if a lookup finds nothing. */
-export function unresolvedFace(address: ChipAddress): ChipFace {
-  return { label: fallbackLabel(address), loading: false, resolved: false };
-}
-
 /**
  * A readable stand-in when an identity cannot be resolved.
  *

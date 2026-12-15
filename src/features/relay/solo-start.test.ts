@@ -4,7 +4,13 @@ import { PublishNotSent, PublishRejected } from "./outbox";
 import { ChatNotStarted } from "./channel-writes";
 import { ReadError } from "./errors";
 import { subscribeRelayTraffic } from "./live";
-import { keypair, metadata, roster, signed } from "./testing";
+import {
+  keypair,
+  metadata,
+  roster,
+  signed,
+  verifyTestSignatures,
+} from "./testing";
 import { matchesEvent } from "./projection";
 import { SOLO_LABEL } from "../solo/labels";
 import { ownerCanvas } from "../agent-harness/project";
@@ -120,6 +126,7 @@ function setup(id: string, deliveryTimeoutMs?: number) {
           async (t) => signed(viewer, t),
           viewer.pubkey,
           callbacks,
+          verifyTestSignatures,
           () => {
             const socket = new Socket();
             sockets.push(socket);
@@ -337,6 +344,9 @@ it("messages held while their chat starts keep their whole deadline for after it
   const id = "88888888-8888-4888-8888-888888888888";
   const h = setup(id, 2_000);
   await h.established();
+  const observed = h.session.observe([{ kinds: [9], "#h": [id], limit: 20 }], {
+    passive: true,
+  });
   const { ready } = h.session.channelWrites.start(id, "Start", [
     h.agent.pubkey,
   ]);
@@ -346,6 +356,9 @@ it("messages held while their chat starts keep their whole deadline for after it
     h.session.messages.send(id, `@Agent ${text}`, [h.agent.pubkey]),
   );
   await vi.advanceTimersByTimeAsync(2_500);
+  expect(new Set(observed.snapshot().events.map((event) => event.id))).toEqual(
+    new Set(messages),
+  );
   for (const message of messages)
     expect(
       h.session.outbox?.snapshot().find((item) => item.event.id === message)
@@ -575,6 +588,38 @@ it("lists a labeled region start only with the same labels as its single create"
   await start.ready;
 });
 
+it("a waiting message withdrawn while its chat starts never reaches the chat's local agents", async () => {
+  const id = "abababab-abab-4bab-8bab-abababababab";
+  const h = setup(id);
+  await h.established();
+  const heard: RelayEvent[] = [];
+  h.session.subscribeLive((batch) => heard.push(...batch.events), {
+    replay: true,
+  });
+  const { ready } = h.session.channelWrites.start(id, "Start", [
+    h.agent.pubkey,
+  ]);
+  const recovery = { key: "prompt:1", value: "request-1" };
+  assert.exists(h.session.outbox?.sendWaiting);
+  const message = h.session.outbox.sendWaiting(
+    {
+      kind: 9,
+      content: "@Agent go",
+      tags: [
+        ["h", id],
+        ["p", h.agent.pubkey],
+      ],
+    },
+    recovery,
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  await h.session.outbox.dismiss(message, recovery);
+  h.release();
+  await settle(ready);
+  await vi.advanceTimersByTimeAsync(40_000);
+  expect(heard).toEqual([]);
+  expect(h.publish.mock.calls.map(([event]) => event.kind)).not.toContain(9);
+});
 it("a held first message reaches a starting chat's local agents only after its hold", async () => {
   const id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
   const h = setup(id);

@@ -1,5 +1,13 @@
-import { expect, it } from "vitest";
-import { directoryChanges, mentionCandidates } from "./mention-candidates";
+import { expect, it, vi } from "vitest";
+import {
+  directoryChanges,
+  mentionCandidates,
+  outsideMentionDetail,
+} from "./mention-candidates";
+import {
+  mentionAdmission,
+  reserveDirectMessageMentions,
+} from "../../features/messages/mention-admission";
 import type { ComposerSession } from "../../features/messages/composer-session";
 import {
   type NamePreference,
@@ -46,6 +54,7 @@ function fresh() {
     profiles: { snapshot: () => profiles },
     archives: { snapshot: () => archives },
     outbox: { supports: () => true },
+    directMessages: {},
   } as unknown as ComposerSession;
 }
 
@@ -101,6 +110,26 @@ it("marks a roster's choices outside the saved chat's member list as offered", (
       [key(3), true, false],
       [key(6), true, false],
     ]);
+});
+
+it("offers directory people beside a New message's recipients, as in a DM", () => {
+  const session = fresh();
+  const release = reserveDirectMessageMentions("draft");
+  try {
+    const roster = [{ pubkey: key(4), name: "Cy" }];
+    const offered = mentionCandidates(session, "draft", false, roster, [
+      { pubkey: key(8), name: "Dee" },
+    ]).map((row) => [row.recipient.pubkey, row.member]);
+    expect(offered).toEqual([
+      [key(4), true],
+      [key(8), false],
+    ]);
+    expect(mentionAdmission(session, "draft", false, roster)(key(8))).toBe(
+      true,
+    );
+  } finally {
+    release();
+  }
 });
 
 it("carries known execution into recipient choices without classifying directory-only agents", () => {
@@ -252,7 +281,81 @@ it("offers the viewer's agents in a DM, where they are named but never added", (
     row.member,
     row.owned,
   ]);
-  // Another community's agent (7) could only join, which a DM cannot do.
+  // Another community's agent (7) could only join, which this DM cannot do.
   expect(offered).toContainEqual([key(6), false, true]);
   expect(offered.map(([pubkey]) => pubkey)).not.toContain(key(7));
+});
+
+it("offers the owner's agents from other communities in a DM that adds agents", () => {
+  const session = fresh();
+  Object.assign(session, {
+    channels: {
+      list: () => ({
+        status: "ready",
+        channels: [{ id: "c", name: "C", channelType: "dm", members }],
+      }),
+    },
+    directMessages: { available: true, agentsInPlace: true, add: vi.fn() },
+  });
+  const far = rows(undefined, session).find(
+    (row) => row.recipient.pubkey === key(7),
+  );
+  expect(far).toMatchObject({ elsewhere: "other.example", agent: true });
+});
+
+it("offers no other community's agent in Bestie's DM, where a tag adds no one", () => {
+  const session = fresh();
+  // Stable snapshots, so the rows cache can answer a second read.
+  const list = {
+    status: "ready",
+    channels: [{ id: "c", name: "C", channelType: "dm", members }],
+  };
+  const choices = { identities: agents };
+  Object.assign(session, {
+    channels: { list: () => list },
+    agentChoices: { snapshot: () => choices },
+    directMessages: { available: true, agentsInPlace: true, add: vi.fn() },
+  });
+  const offered = (fixed?: string) =>
+    mentionCandidates(
+      session,
+      "c",
+      false,
+      undefined,
+      undefined,
+      elsewhere,
+      fixed,
+    ).map((row) => row.recipient.pubkey);
+  // The same session answers both, so the page's fixed DM keys its rows.
+  expect(offered()).toContain(key(7));
+  expect(offered("c")).not.toContain(key(7));
+  expect(offered()).toContain(key(7));
+});
+
+it("says an agent outside a DM that adds agents is not in it, and a person is not notified", () => {
+  const dm = { channelType: "dm" } as const;
+  expect(outsideMentionDetail(dm, undefined, true)).toBe("Not in DM");
+  expect(outsideMentionDetail(dm)).toBe("Not in DM · Will not be notified");
+});
+
+it("matches kind:0's own handle only when no verified profile overrides it", () => {
+  const session = fresh();
+  const handles = new Map<string, unknown>([
+    ...profiles,
+    [key(2), { name: "John Doe", username: "jdoe" }],
+    [
+      key(4),
+      {
+        name: "Cy",
+        username: "squat",
+        verified: { displayName: "Cy", username: "cy" },
+      },
+    ],
+  ]);
+  Object.assign(session, { profiles: { snapshot: () => handles } });
+  const found = new Map(
+    rows(undefined, session).map((row) => [row.recipient.pubkey, row]),
+  );
+  expect(found.get(key(2))?.aliases).toContain("jdoe");
+  expect(found.get(key(4))?.aliases).not.toContain("squat");
 });

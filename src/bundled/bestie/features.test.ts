@@ -273,7 +273,7 @@ it("has Nightly review silent, strict about promotion and bounded in what it cha
   const link = "[[mem/entities/<type>/<id>]]";
   expect(steps).toContain(`each card those notes link as ${link}`);
   expect(memory.text).toContain(
-    `Each time you write to a card, also append a line to mem/notes/<today> with the source event id that links the card as ${link}`,
+    `Each card write also appends a line with its source event id and a ${link} link to mem/notes/<today>`,
   );
   expect(notes.timer?.interest).toContain(
     `link the card from the note line as ${link}`,
@@ -325,6 +325,16 @@ it("leaves an earlier version's section the owner edited inside its markers as i
     expect(featureState(edited, memory)).toBe("on");
     expect(upgradedFeature(edited, memory)).toBe(edited);
   }
+});
+
+it("upgrades a stock version 2 Remembers you and keeps an edited one", () => {
+  const v2 = { ...memory, version: 2, text: memory.earlier?.[2] ?? "" };
+  const stock = withFeature("Be brief.", v2, true);
+  expect(upgradedFeature(stock, memory)).toBe(
+    withFeature("Be brief.", memory, true),
+  );
+  const edited = stock.replace("Rules:", "Rules:\n- Never store my address.");
+  expect(upgradedFeature(edited, memory)).toBe(edited);
 });
 
 it("pins version 1 of Remembers you as it shipped", () => {

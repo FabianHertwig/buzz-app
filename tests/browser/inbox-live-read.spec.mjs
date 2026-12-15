@@ -1,6 +1,5 @@
 import { test, expect } from "./fixture.mjs";
 import { openPage } from "./navigation.mjs";
-import { releasing } from "./reading.mjs";
 
 const windowRoom = "00000000-0000-0000-0000-000000000123";
 
@@ -45,9 +44,7 @@ test("a live reply in the open Activity conversation is read while focus stays o
   // Opening finds the first unread reply, paging older, and focuses the
   // composer; move focus back to the row only after that, so nothing takes
   // it again.
-  await releasing(app, () =>
-    expect(scroller).not.toHaveAttribute("data-positioning", { timeout: 100 }),
-  );
+  await expect(scroller).not.toHaveAttribute("data-positioning");
   await expect(
     detail.getByRole("textbox", { name: "Reply to thread" }),
   ).toBeFocused();

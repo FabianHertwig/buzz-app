@@ -21,6 +21,7 @@ import {
   roster,
   profile,
   signed,
+  threadWindowQuery,
 } from "../../src/features/relay/testing";
 import "../../src/shared/styles/globals.css";
 
@@ -195,15 +196,16 @@ const owner = createRelaySession(
   {
     viewer: viewer.pubkey,
     relayAuthor: relay.pubkey,
+    scope: "https://relay.example",
     media: (url) =>
       url === portraitUrl
-        ? "/shell-gradient.png"
+        ? "/tests/fixtures/attachment-media/portrait.png"
         : url === secondPhoto.url
           ? "/bestie.png"
           : url === photo.url || url === thirdPhoto.url
             ? gifPreview
               ? "/tests/fixtures/attachment-media/animated.gif"
-              : "/shell-gradient.png"
+              : "/tests/fixtures/attachment-media/portrait.png"
             : "/tests/fixtures/message-gallery/assets/sample.mp4",
     writer: {
       sign: async (template) => signed(viewer, template),
@@ -247,9 +249,15 @@ const owner = createRelaySession(
     async query(filters) {
       if (
         new URLSearchParams(location.search).has("slow") &&
-        filters.some((filter) => filter.ids || filter.depth_limit)
+        filters.some((filter) => filter.ids || filter.thread_window)
       )
         await new Promise((resolve) => setTimeout(resolve, 1200));
+      const window = threadWindowQuery(
+        { relay, scope: "https://relay.example", viewer: viewer.pubkey },
+        filters,
+        emptyThread ? [rootMessage] : events,
+      );
+      if (window) return window;
       return filters.flatMap((filter) => {
         if (filter.kinds?.includes(39002) || filter.kinds?.includes(39000))
           return [
@@ -268,14 +276,6 @@ const owner = createRelaySession(
           return events.filter((event) => event.kind === 0);
         if (filter.kinds?.includes(7))
           return events.filter((event) => event.kind === 7);
-        if (filter.depth_limit)
-          return (emptyThread ? [] : events).filter(
-            (event) =>
-              (event.kind === 9 || event.kind === 7) &&
-              event.id !== rootMessage.id &&
-              (!filter.thread_cursor ||
-                event.created_at > filter.thread_cursor),
-          );
         return [];
       });
     },

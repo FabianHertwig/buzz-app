@@ -139,6 +139,7 @@
     background: transparent;
     border-radius: var(--radius-container);
   }
+  .buzz-input[data-surface="panel"],
   .buzz-textarea[data-surface="panel"],
   .buzz-input-group[data-surface="panel"] {
     background: var(--surface-panel);
@@ -183,11 +184,13 @@
     background: var(--affordance-disabled);
     cursor: not-allowed;
   }
-  .buzz-radio-group {
+  .buzz-radio-group,
+  .buzz-checkbox-group {
     display: grid;
     gap: var(--space-3);
   }
-  .buzz-radio-group[data-size="sm"] {
+  .buzz-radio-group[data-size="sm"],
+  .buzz-checkbox-group[data-size="sm"] {
     gap: 0;
   }
   .buzz-choice {
@@ -204,6 +207,10 @@
   .buzz-choice[data-size="sm"] {
     min-height: var(--size-control-sm);
     gap: var(--space-2);
+  }
+  .buzz-choice[data-variant="toolbar"] > .buzz-choice-label {
+    @apply text-caption;
+    color: var(--text-subtle);
   }
   .buzz-choice:is([data-variant="card"], [data-variant="tile"]) {
     padding: var(--space-4);
@@ -314,6 +321,10 @@
 }
 
 @layer components {
+  /* A field beside its label, as a select's trigger is, keeps its own width. */
+  .buzz-select > input.buzz-input {
+    width: auto;
+  }
   .buzz-select[data-variant="field"] {
     display: grid;
     gap: var(--space-2);
@@ -399,9 +410,11 @@
     .buzz-button:is(:disabled, [data-disabled]):not([data-loading]) {
     color: var(--text-unavailable);
   }
+  /* A compact select shows a choice, not an action: regular weight. */
   .buzz-select[data-variant="compact"] .buzz-button-label {
     min-width: 0;
     width: 100%;
+    font-weight: var(--type-weight-normal);
   }
   .buzz-select[data-variant="compact"] .buzz-select-value {
     overflow: hidden;
@@ -709,5 +722,26 @@
   .buzz-calendar button:disabled {
     color: var(--text-unavailable);
     cursor: not-allowed;
+  }
+  .buzz-date-time-picker {
+    display: grid;
+    gap: var(--space-2);
+    justify-items: stretch;
+  }
+  /* The calendar spans the picker, so its edges line up with the fields and
+   * text around it. */
+  .buzz-date-time-picker > .buzz-calendar {
+    width: auto;
+    padding: 0;
+  }
+  .buzz-date-time-picker > .buzz-calendar .rdp-month_grid {
+    width: 100%;
+  }
+  .buzz-date-time-picker > .buzz-calendar .rdp-day_button {
+    margin-inline: auto;
+  }
+  .buzz-date-time-options {
+    max-height: min(18rem, calc(var(--available-height) - var(--space-4)));
+    overflow-y: auto;
   }
 }

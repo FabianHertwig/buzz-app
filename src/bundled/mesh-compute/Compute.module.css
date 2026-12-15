@@ -265,60 +265,6 @@
   gap: var(--space-control-inset);
 }
 
-/* Sharing status hexagon from block/buzz MeshComputeSettingsCard. */
-.hex {
-  position: relative;
-  display: inline-flex;
-  flex-shrink: 0;
-  align-items: center;
-  justify-content: center;
-  width: 1.75rem;
-  height: 1.75rem;
-  color: var(--text-secondary);
-}
-
-.hex[data-state="working"] {
-  color: var(--text-primary);
-}
-
-.hex[data-state="sharing"] {
-  color: var(--text-success);
-}
-
-.hexPing {
-  position: absolute;
-  inset: 0;
-  display: inline-flex;
-  opacity: 0.3;
-  animation: hex-ping 1s cubic-bezier(0, 0, 0.2, 1) infinite;
-}
-
-.hexTrack {
-  fill: none;
-  stroke: currentColor;
-  opacity: 0.2;
-}
-
-.hexTrace {
-  fill: none;
-  stroke: currentColor;
-  animation: hex-trace 1.1s linear infinite;
-}
-
-@keyframes hex-ping {
-  75%,
-  100% {
-    transform: scale(1.8);
-    opacity: 0;
-  }
-}
-
-@keyframes hex-trace {
-  to {
-    stroke-dashoffset: -100;
-  }
-}
-
 .fit[data-fit="comfortable"] {
   color: var(--text-success);
 }
@@ -330,14 +276,6 @@
 
 .fit[data-fit="too_large"] {
   color: var(--text-danger);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .hexPing,
-  .hexTrace {
-    animation: none;
-    transition: none;
-  }
 }
 
 .devices,

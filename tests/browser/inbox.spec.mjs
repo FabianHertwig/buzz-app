@@ -2,7 +2,6 @@ import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools";
 import { test, expect } from "./fixture.mjs";
 import { open } from "./timeline.mjs";
 import { activityRow, openPage } from "./navigation.mjs";
-import { releasing } from "./reading.mjs";
 
 // Browser-only contract: actual sidebar/plugin routing -> exact thread target,
 // browser history, and responsive/light-dark CSS. Matrices stay in RTL/unread tests.
@@ -262,6 +261,23 @@ test("Inbox opens the exact thread, shares read state, and fits the workspace", 
     expect(dotLayout.dot.right).toBeLessThan(dotLayout.row.right);
     expect(dotLayout.dot.top).toBeGreaterThanOrEqual(dotLayout.row.top);
     expect(dotLayout.dot.bottom).toBeLessThanOrEqual(dotLayout.row.bottom);
+    // The row's sender, source, time and preview stay inside it at every
+    // width; a row sized for fewer header lines than it lays out clips them.
+    const header = await opener.evaluate((button) => {
+      const box = (selector) =>
+        button.querySelector(selector).getBoundingClientRect().toJSON();
+      return {
+        row: button.getBoundingClientRect().toJSON(),
+        sender: box("strong"),
+        source: box("[data-inbox-source]"),
+        time: box("[data-inbox-date]"),
+        preview: box(".navigation-item-label [id]"),
+      };
+    });
+    for (const part of ["sender", "source", "time", "preview"]) {
+      expect(header[part].top).toBeGreaterThanOrEqual(header.row.top);
+      expect(header[part].bottom).toBeLessThanOrEqual(header.row.bottom);
+    }
     await expect(
       inbox.getByText("Unread reply 1", { exact: true }),
     ).toBeVisible();
@@ -477,7 +493,7 @@ test.describe("signed newest-first Inbox windows", () => {
       exact: true,
     });
     const target = detail.locator(`[data-message-id="${oldest.id}"]`);
-    await releasing(app, () => expect(target).toBeInViewport({ timeout: 100 }));
+    await expect(target).toBeInViewport();
     await expect(
       detail.getByRole("textbox", { name: "Reply to thread" }),
     ).toBeVisible();

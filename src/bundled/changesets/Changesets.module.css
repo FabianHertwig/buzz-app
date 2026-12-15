@@ -46,6 +46,9 @@
   gap: var(--space-4);
   min-width: 0;
 }
+.panel[data-heading-in-panel] {
+  padding-inline: var(--space-4);
+}
 .picker {
   display: flex;
   align-items: center;

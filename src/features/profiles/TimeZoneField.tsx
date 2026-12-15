@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Checkbox } from "../../shared/design-system/ui/Checkbox";
 import { Combobox } from "../../shared/design-system/ui/Combobox";
 
-const zoneLabel = (zone: string) => zone.replaceAll("_", " ");
+export const zoneLabel = (zone: string) => zone.replaceAll("_", " ");
 
 // Renamed zones some engines still list only by their old name (V8 lists
 // Asia/Calcutta, not Asia/Kolkata), so search finds either spelling.

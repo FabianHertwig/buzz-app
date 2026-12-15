@@ -14,12 +14,9 @@ import {
   BrowserIcon,
   TerminalWindowIcon,
 } from "../../shared/design-system/icons";
-import {
-  Tabs,
-  TabMenu,
-  type TabAction,
-} from "../../shared/design-system/ui/Tabs";
+import { Tabs, type TabAction } from "../../shared/design-system/ui/Tabs";
 import { PanelHeader } from "../../shared/design-system/ui/PanelHeader";
+import { PaneShownScope } from "./pane-shown";
 import styles from "./Panels.module.css";
 import type { TabDragHost } from "./useTabDrag";
 
@@ -323,6 +320,10 @@ export function PanelWorkspace({
     };
   });
   const previous = useRef<string>(focusOnMount ? undefined : selected);
+  // A strip the person scrolled since its selected tab was scrolled into view,
+  // and the offset this workspace last left the strip at.
+  const scrolledStrip = useRef<Element | null>(null);
+  const leftAt = useRef<number>(undefined);
   const instance = items.find((item) => item.id === selected)?.instance;
   const previousInstance = useRef<object>(focusOnMount ? undefined : instance);
   const adopted = useRef(adoptSelection);
@@ -369,6 +370,8 @@ export function PanelWorkspace({
         block: "nearest",
         inline: "nearest",
       });
+      scrolledStrip.current = null;
+      leftAt.current = tab?.parentElement?.parentElement?.scrollLeft;
       if (main && previous.current && previous.current !== selected)
         setMotion(
           items.find((item) => item.id === selected)?.close && !suppressPush()
@@ -382,24 +385,43 @@ export function PanelWorkspace({
       closingTab.current = undefined;
     }
   });
+  // A tab can be named after it is scrolled into view (a thread once its first
+  // message loads); a longer name would push its close button past the edge.
+  // A strip the person has scrolled since stays where they left it.
+  const shownLabel = useRef(active?.label);
+  useLayoutEffect(() => {
+    if (shownLabel.current === active?.label) return;
+    shownLabel.current = active?.label;
+    const item = root.current?.querySelector<HTMLElement>(
+      '[role="tab"][aria-selected="true"]',
+    )?.parentElement;
+    const strip = item?.parentElement;
+    if (strip && strip !== scrolledStrip.current)
+      item?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    // A shorter name clamps the offset; that scroll isn't the person's.
+    leftAt.current = strip?.scrollLeft;
+  });
+  useLayoutEffect(() => {
+    const node = root.current;
+    const scrolled = ({ target }: Event) => {
+      if (
+        target instanceof Element &&
+        target.matches('[role="tablist"]') &&
+        target.scrollLeft !== leftAt.current
+      )
+        scrolledStrip.current = target;
+    };
+    node?.addEventListener("scroll", scrolled, {
+      capture: true,
+      passive: true,
+    });
+    return () =>
+      node?.removeEventListener("scroll", scrolled, { capture: true });
+  }, []);
   const identityOnly = !!identity && tabs.length === 1 && !tabs[0]?.close;
   const heading = identity ? (
     <div data-workspace-identity="" className={styles.workspaceIdentity}>
-      {identityOnly && tabMenu ? (
-        <TabMenu
-          key={tabMenu.key}
-          label={tabs[0]?.label ?? label}
-          actions={undefined}
-          onClose={undefined}
-          onRename={undefined}
-          closeAll={tabMenu.closeAll}
-          closeOthers={undefined}
-        >
-          {identity}
-        </TabMenu>
-      ) : (
-        identity
-      )}
+      {identity}
     </div>
   ) : undefined;
   return (
@@ -560,7 +582,9 @@ export function PanelWorkspace({
               inert={selected !== item.id}
               aria-hidden={selected !== item.id || undefined}
             >
-              {item.content}
+              <PaneShownScope shown={selected === item.id}>
+                {item.content}
+              </PaneShownScope>
             </div>
           </TabScope>
         ))}

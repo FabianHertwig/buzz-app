@@ -197,6 +197,33 @@ it("carries a verified mention through host handover into all three scopes witho
     expect(stopSecond).not.toHaveBeenCalled();
     expect(stoppable(followup.id)).toBe(true);
     second.acknowledged();
+    const occurredAt = Date.now();
+    const now = vi.spyOn(Date, "now").mockReturnValue(occurredAt);
+    try {
+      // The producer buffered it while its native start was being confirmed.
+      now.mockReturnValue(occurredAt + 1_000);
+      second.action("native-call", occurredAt);
+      const action = snapshot().local?.find(
+        (row) => row.messageId === followup.id,
+      )?.lastAction;
+      expect(action).toEqual({
+        turnId: expect.any(String),
+        sequence: 1,
+        occurredAt,
+      });
+      now.mockReturnValue(occurredAt + 3_600_000);
+      second.action("native-call");
+      first.action("late-call");
+      expect(
+        snapshot().local?.find((row) => row.messageId === followup.id)
+          ?.lastAction,
+      ).toBe(action);
+      expect(
+        snapshot().local?.find((row) => row.messageId === root.id)?.lastAction,
+      ).toBeUndefined();
+    } finally {
+      now.mockRestore();
+    }
     second.step("Read", "notes.txt");
     expect(messageActivity(snapshot(), channel, root.id)).toEqual([]);
     expect(messageActivity(snapshot(), channel, followup.id)[0]?.step).toEqual({
@@ -213,11 +240,21 @@ it("carries a verified mention through host handover into all three scopes witho
     expect(
       snapshot().local?.find((work) => work.messageId === root.id),
     ).toMatchObject({ state: "superseded" });
-    finish({ ok: false, error: "Provider unavailable" });
+    // A long error keeps its summary for the row and its whole text, past
+    // the summary's cut, as this device's detail.
+    const error = `Provider unavailable: ${"x".repeat(500)} key=SENTINEL`;
+    finish({ ok: false, error });
     await vi.waitFor(() =>
       expect(messageActivity(snapshot(), channel, followup.id)[0]?.state).toBe(
         "error",
       ),
+    );
+    const failed = messageActivity(snapshot(), channel, followup.id)[0];
+    expect(failed?.reason).toBe(error.slice(0, 500));
+    expect(failed?.detail).toBe(error);
+    // Nothing the agent or the owner's session published carries it.
+    expect(JSON.stringify(vi.mocked(native.publish).mock.calls)).not.toContain(
+      "SENTINEL",
     );
     expect(workingAgents(snapshot(), channel)).toEqual([]);
     expect(threadWorkingAgents(snapshot(), [], channel, root.id)).toEqual([]);

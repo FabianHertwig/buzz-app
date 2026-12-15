@@ -71,3 +71,14 @@ export function avatarMedia(
     ? source
     : source && media?.(source, "small");
 }
+
+/** The one source rule for an identity's picture, wherever it is drawn: a
+ * loaded profile wins, including one without a picture (initials). A picture a
+ * record lists, such as an agent's library entry, covers only the wait for that
+ * profile, or an identity that never published one. Pass it to avatarMedia. */
+export function identityPicture(
+  profile: { picture?: string } | undefined,
+  listed?: string,
+) {
+  return profile ? profile.picture : listed;
+}

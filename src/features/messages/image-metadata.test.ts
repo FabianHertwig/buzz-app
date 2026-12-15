@@ -1,9 +1,10 @@
 import { animatedImage, prepareAttachment } from "./prepare-attachment";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
   cleanGif,
   cleanPng,
   cleanWebp,
+  headerDimensions,
   pngChunks,
   snapshotChunk,
   webpChunks,
@@ -165,7 +166,7 @@ it("preserves GIF loop, delay and image blocks but drops comment/trailer junk", 
 it("avatar-purpose preparation removes nested snapshot metadata before upload", async () => {
   const bytes = join([
     signature,
-    png("IHDR", new Uint8Array(13)),
+    png("IHDR", ihdr(1, 1)),
     png("tEXt", enc("buzz_agent_snapshot\0NESTED_PRIVATE_MEMORY")),
     png("IDAT", new Uint8Array([1, 2])),
     png("IEND"),
@@ -178,4 +179,143 @@ it("avatar-purpose preparation removes nested snapshot metadata before upload", 
   const result = pngChunks(new Uint8Array(await prepared.arrayBuffer()));
   expect(result.map((chunk) => chunk.kind)).toEqual(["IHDR", "IDAT", "IEND"]);
   expect(result[1]?.payload).toEqual(new Uint8Array([1, 2]));
+});
+
+function ihdr(width: number, height: number) {
+  const b = new Uint8Array(13);
+  new DataView(b.buffer).setUint32(0, width);
+  new DataView(b.buffer).setUint32(4, height);
+  return b;
+}
+function vp8x(width: number, height: number) {
+  const b = new Uint8Array(10);
+  const v = new DataView(b.buffer);
+  v.setUint32(4, width - 1, true); // 24 bits each; byte 7 is overwritten next.
+  v.setUint16(7, (height - 1) & 0xffff, true);
+  b[9] = (height - 1) >> 16;
+  return b;
+}
+function vp8l(width: number, height: number) {
+  const b = new Uint8Array(5);
+  b[0] = 0x2f;
+  new DataView(b.buffer).setUint32(1, (width - 1) | ((height - 1) << 14), true);
+  return b;
+}
+function vp8(width: number, height: number) {
+  const b = new Uint8Array(10);
+  b.set([0x9d, 0x01, 0x2a], 3);
+  new DataView(b.buffer).setUint16(6, width, true);
+  new DataView(b.buffer).setUint16(8, height, true);
+  return b;
+}
+it("reads image size from the leading header chunk only", () => {
+  const still = (header: Uint8Array) =>
+    join([signature, png("IHDR", header), png("IDAT"), png("IEND")]);
+  const size = (bytes: Uint8Array) =>
+    bytes[0] === 137
+      ? headerDimensions("image/png", pngChunks(bytes))
+      : headerDimensions("image/webp", webpChunks(bytes));
+  expect(size(still(ihdr(6000, 5000)))).toEqual({ width: 6000, height: 5000 });
+  expect(size(webp([riff("VP8X", vp8x(6000, 5000))]))).toEqual({
+    width: 6000,
+    height: 5000,
+  });
+  expect(size(webp([riff("VP8L", vp8l(16384, 3))]))).toEqual({
+    width: 16384,
+    height: 3,
+  });
+  expect(size(webp([riff("VP8 ", vp8(5001, 5000))]))).toEqual({
+    width: 5001,
+    height: 5000,
+  });
+  // Malformed or reordered headers are unknown, not small.
+  expect(size(still(new Uint8Array(4)))).toBeUndefined();
+  expect(
+    size(webp([riff("VP8 ", vp8(6000, 5000)), riff("VP8X", vp8x(1, 1))])),
+  ).toEqual({ width: 6000, height: 5000 });
+  expect(size(webp([riff("VP8L", new Uint8Array())]))).toBeUndefined();
+  const unsigned = vp8l(6000, 5000);
+  unsigned[0] = 0;
+  expect(size(webp([riff("VP8L", unsigned)]))).toBeUndefined();
+  expect(size(still(ihdr(6000, 5000).subarray(0, 12)))).toBeUndefined();
+  expect(size(still(ihdr(6000, 0)))).toBeUndefined();
+  const interframe = vp8(6000, 5000);
+  interframe[0] = 1;
+  expect(size(webp([riff("VP8 ", interframe)]))).toBeUndefined();
+});
+
+it("refuses oversized images it can't scale with a dimensions error", async () => {
+  const prepare = (bytes: Uint8Array<ArrayBuffer>, name: string) =>
+    prepareAttachment(new File([bytes], name), new AbortController().signal);
+  const animatedPng = (width: number, height: number) =>
+    join([
+      signature,
+      png("IHDR", ihdr(width, height)),
+      png("acTL", new Uint8Array(8)),
+      png("IDAT"),
+      png("IEND"),
+    ]);
+  const gif = (width: number, height: number) => {
+    const b = join([enc("GIF89a"), new Uint8Array(7), new Uint8Array([0x3b])]);
+    new DataView(b.buffer).setUint16(6, width, true);
+    new DataView(b.buffer).setUint16(8, height, true);
+    return b;
+  };
+  const animatedWebp = webp([
+    riff("VP8X", vp8x(6000, 5000)),
+    riff("ANIM", new Uint8Array(6)),
+  ]);
+  for (const [bytes, name] of [
+    [animatedPng(5001, 5000), "a.png"],
+    [gif(5001, 5000), "a.gif"],
+    [animatedWebp, "a.webp"],
+  ] as const)
+    await expect(prepare(bytes, name)).rejects.toMatchObject({
+      code: "dimensions",
+    });
+  // Exactly 25,000,000 pixels is within the limit.
+  await expect(prepare(animatedPng(5000, 5000), "b.png")).resolves.toBeTruthy();
+  await expect(prepare(gif(5000, 5000), "b.gif")).resolves.toBeTruthy();
+});
+
+it("redraws oversized still images and refuses unreadable headers before drawing", async () => {
+  const drawn = new Error("drawn on canvas");
+  vi.stubGlobal("createImageBitmap", async () => {
+    throw drawn;
+  });
+  try {
+    const prepare = (
+      bytes: Uint8Array<ArrayBuffer>,
+      name: string,
+      strip = false,
+    ) =>
+      prepareAttachment(
+        new File([bytes], name),
+        new AbortController().signal,
+        strip,
+      );
+    const still = (header: Uint8Array) =>
+      join([signature, png("IHDR", header), png("IDAT"), png("IEND")]);
+    // Oversized still images that would otherwise pass through losslessly.
+    await expect(
+      prepare(webp([riff("VP8 ", vp8(6000, 5000))]), "big.webp"),
+    ).rejects.toBe(drawn);
+    await expect(
+      prepare(still(ihdr(6000, 5000)), "big.png", true),
+    ).rejects.toBe(drawn);
+    await expect(
+      prepare(webp([riff("VP8 ", vp8(5000, 5000))]), "fits.webp"),
+    ).resolves.toBeTruthy();
+    // An unreadable header is malformed, not small.
+    const interframe = vp8(6000, 5000);
+    interframe[0] = 1;
+    for (const [bytes, name] of [
+      [webp([riff("VP8 ", interframe)]), "inter.webp"],
+      [still(ihdr(6000, 5000).subarray(0, 12)), "short.png"],
+      [still(ihdr(0, 5000)), "zero.png"],
+    ] as const)
+      await expect(prepare(bytes, name)).rejects.toThrow(/malformed/);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

@@ -43,6 +43,10 @@ export type ArtifactPageQuery = Readonly<{
   limit?: number;
   after?: Readonly<{ order: string; id: string }>;
 }>;
+export type ArtifactMatchingPageQuery = ArtifactPageQuery &
+  Readonly<{
+    membership: Readonly<{ index: string; value: string }>;
+  }>;
 export type ArtifactPage = Readonly<{
   entries: readonly ArtifactEntry[];
   next?: Readonly<{ order: string; id: string }>;
@@ -63,8 +67,18 @@ export type ArtifactCollection = {
     partition: string;
   }>;
   get(id: string): Promise<ArtifactEntry | undefined>;
+  /**
+   * Read up to 1000 IDs in one transaction, with get() results in input order.
+   * A missing ID is undefined in its place. Optional on older hosts.
+   */
+  getMany?(ids: readonly string[]): Promise<(ArtifactEntry | undefined)[]>;
   refreshError(): Promise<string | null>;
   page(query: ArtifactPageQuery): Promise<ArtifactPage>;
+  /**
+   * Page the ordering index after matching record IDs in the exact membership
+   * index and value. Order and cursors follow page(). Optional on older hosts.
+   */
+  pageMatching?(query: ArtifactMatchingPageQuery): Promise<ArtifactPage>;
   /** Subscribe before the first read. Each notification requires a fresh read. */
   subscribe(listener: () => void): () => void;
   /**
@@ -112,6 +126,8 @@ export type ArtifactBatch = Readonly<{
 }>;
 /** Host-only writes. Plugins submit shared changes through the delivery service. */
 export type HostArtifactCollection = ArtifactCollection & {
+  getMany: NonNullable<ArtifactCollection["getMany"]>;
+  pageMatching: NonNullable<ArtifactCollection["pageMatching"]>;
   subscribeChanges: NonNullable<ArtifactCollection["subscribeChanges"]>;
   applyBatch(batch: ArtifactBatch, signal?: AbortSignal): Promise<void>;
   checkpoint(): Promise<string | null>;

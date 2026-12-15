@@ -26,12 +26,12 @@ such as the macOS Keychain. On first launch, pick one:
   it up to the account.
 - **Sign in** opens the key your account holds. On a new computer that works
   only if the key was backed up.
-- **Other options** starts with a community's address or invite link. A
+- **Join with an invite link** starts with a community's address or invite link. A
   community Buzz hosts takes you to sign-in. Any other community also lets you
   skip the account with **Use an existing key**: paste a private key
   (`nsec1…`), for example from **Identity details** in Buzz 0.X.
 
-Coming from Buzz 0.X on this computer? **Other options** offers to bring its
+Coming from Buzz 0.X on this computer? **Join with an invite link** offers to bring its
 identity over in one click. **Create account** and **Sign in** bring it over
 only when the account has no key yet; an account that already has one keeps
 its own. macOS may ask you to allow Keychain access.
@@ -102,9 +102,10 @@ installing.
 
 ## Preview limitations
 
-- Releases ship every few days, and Buzz changes fast. Daily previews of `main`
-  are on the [releases page](https://github.com/block/buzz-app/releases) for
-  anyone who wants them earlier.
+- Releases ship every few days, and Buzz changes fast. Previews of `main`, built
+  every two hours, are on the
+  [releases page](https://github.com/block/buzz-app/releases) for anyone who
+  wants them earlier.
 - Updates can break plugins (see [Plugins](#plugins)).
 - The Windows installer is unsigned, and Intel macOS, Windows and Linux get
   less testing than Apple Silicon macOS.
@@ -147,12 +148,20 @@ to build plugins.
 
 ## Project resources
 
+Buzz's open-source code is split across these repositories:
+
+- [block/buzz](https://github.com/block/buzz): the relay and the web pages it serves (invite links, repositories, admin), NIP specifications, shared Rust crates, the `buzz` CLI and the agent harness
+- [block/buzz-app](https://github.com/block/buzz-app): this desktop and web app
+- [block/buzz-mobile](https://github.com/block/buzz-mobile): the iOS and Android app
+- [block/buzz-plugins](https://github.com/block/buzz-plugins): a directory of publicly installable Buzz plugins
+
 - [Contributing](CONTRIBUTING.md)
 - [Plugins](docs/plugins.md)
 - [Contextual identity names: cross-client spec and fixtures](src/bundled/identity-naming/README.md)
 - [Mention rules: cross-client spec and fixtures](src/bundled/mentions/README.md)
 - [@buzzdotxyz on X](https://x.com/buzzdotxyz)
 - [Project leads](CODEOWNERS)
+- [Security policy](SECURITY.md)
 - [Governance](GOVERNANCE.md)
 - [Apache-2.0 license](LICENSE)
 - [Source attribution](NOTICE.md)

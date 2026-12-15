@@ -9,6 +9,7 @@ import type { BackupStatus } from "../../src/features/identity/backup";
 import type {
   FederatedIdentity,
   SessionSnapshot,
+  SignInEnding,
 } from "../../src/features/federated-identity/service";
 import { Dialog } from "../../src/shared/design-system/ui/Dialog";
 import { ToastProvider } from "../../src/shared/design-system/ui/Toast";
@@ -17,6 +18,29 @@ import "../../src/shared/styles/globals.css";
 import "@fontsource-variable/inter/wght.css";
 
 const accounts = new URLSearchParams(location.search).has("accounts");
+// Ten synthetic sign-in events on the first server, oldest first.
+const events: SignInEnding[] = new URLSearchParams(location.search).has(
+  "events",
+)
+  ? (
+      [
+        ["expired", null],
+        ["signed-out", null],
+        ["not-confirmed", "network-timeout"],
+        ["already-ended", null],
+        ["ended-by-server", "reauthentication-required"],
+        ["not-confirmed", "clock-unavailable"],
+        ["unusable", "dpop-refused"],
+        ["not-confirmed", "storage-busy"],
+        ["expired", null],
+        ["not-confirmed", "network-unavailable"],
+      ] as const
+    ).map(([reason, failure], day) => ({
+      at: new Date(Date.UTC(2026, 10, 18 + day, 17, 30)).toISOString(),
+      reason,
+      failure,
+    }))
+  : [];
 const viewer = "ab".repeat(32);
 const status: BackupStatus = {
   seq: 1,
@@ -55,6 +79,7 @@ function session(
   id: string,
   organization: string | null,
   signedIn: boolean,
+  endings: readonly SignInEnding[] = [],
 ): FederatedIdentity {
   const state: SessionSnapshot = {
     status: signedIn ? "signed-in" : "signed-out",
@@ -74,6 +99,7 @@ function session(
     expiring: false,
     cleanup: false,
     failure: null,
+    endings,
   };
   return {
     apiAvailable: true,
@@ -85,7 +111,21 @@ function session(
     request: forbidden,
   };
 }
-const primary = session("accounts.example.org", "Example Org", true);
+const signedIn = session("accounts.example.org", "Example Org", true, events);
+// `?cleanup`: native couldn't finish the first server's sign-out.
+const unfinished: SessionSnapshot = {
+  ...signedIn.snapshot(),
+  status: "unavailable",
+  email: null,
+  expiresAt: null,
+  cleanup: true,
+  failure: "storage-denied",
+};
+const primary: FederatedIdentity = new URLSearchParams(location.search).has(
+  "cleanup",
+)
+  ? { ...signedIn, snapshot: () => unfinished }
+  : signedIn;
 const secondary = session("app.builderlab.xyz", null, false);
 const federated = {
   ...primary,

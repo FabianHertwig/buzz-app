@@ -1,8 +1,15 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createArtifactSummaryReader } from "../../features/relay/artifact-summaries";
+import {
+  admittedApiRequest,
+  createApiAdmission,
+} from "../../features/relay/http-admission";
 import { signed } from "../../features/relay/testing";
 import {
   DocConflict,
+  DOC_KIND,
+  MAX_DOC_BYTES,
   docTag,
   docTemplate,
   docUrl,
@@ -25,8 +32,8 @@ const cleanup: (() => void)[] = [];
 afterEach(() => {
   for (const dispose of cleanup.splice(0)) dispose();
 });
-async function fixture() {
-  const f = await docsFixture();
+async function fixture(options?: Parameters<typeof docsFixture>[0]) {
+  const f = await docsFixture(options);
   cleanup.push(f.dispose);
   const workspace = createDocsWorkspace(f.session);
   cleanup.push(workspace.dispose);
@@ -183,9 +190,16 @@ describe("connected doc revisions", () => {
         tags: [...doc.event.tags, ["custom", "keep", "all fields"]],
       },
     };
-    expect(
-      docTemplate(doc, { title: "Renamed", markdown: "Edit" }, annotated).tags,
-    ).toContainEqual(["custom", "keep", "all fields"]);
+    expect(doc.event.tags).toContainEqual(["preview", "Original", ""]);
+    const edited = docTemplate(
+      doc,
+      { title: "Renamed", markdown: "Edit" },
+      annotated,
+    );
+    expect(edited.tags).toContainEqual(["custom", "keep", "all fields"]);
+    expect(edited.tags.filter(([key]) => key === "preview")).toEqual([
+      ["preview", "Edit", doc.revision],
+    ]);
     const tombstone = parseDoc({
       ...doc.event,
       ...docTemplate(doc, { title: doc.title, markdown: "" }, doc, "delete"),
@@ -223,7 +237,7 @@ describe("connected doc revisions", () => {
     expect(deleted.event.content).toBe("");
     expect(
       deleted.event.tags.some(([tag]) =>
-        ["title", "doc", "custom"].includes(tag ?? ""),
+        ["title", "doc", "custom", "preview"].includes(tag ?? ""),
       ),
     ).toBe(false);
     const listed = await f.workspace.list();
@@ -243,6 +257,11 @@ describe("connected doc revisions", () => {
     );
     expect(restored.markdown).toBe("Keep history");
     expect(restored.event.tags).toContainEqual(["prev", deleted.revision]);
+    expect(restored.event.tags).toContainEqual([
+      "preview",
+      "Keep history",
+      deleted.revision,
+    ]);
     expect((await f.workspace.history(original)).revisions).toHaveLength(3);
   });
   it("requires read and write permission for current content and retained history", async () => {
@@ -559,6 +578,10 @@ describe("channel orchestration", () => {
     for (let index = 0; index < 101; index++)
       f.seed(`Plan ${index}`, "Text", false);
     const page = await f.workspace.list();
+    const headReads = f.queries
+      .flat()
+      .filter((filter) => filter.kinds?.includes(DOC_KIND));
+    expect(headReads.map((filter) => filter.limit)).toEqual(Array(10).fill(10));
     expect(page.docs).toHaveLength(100);
     expect(page.more).toBe(true);
     const next = await f.workspace.list(page.cursor);
@@ -574,15 +597,28 @@ it("runs the human–agent editing loop on the same records with caller-authored
   const f = await fixture();
   const set = f.tool("doc_set"),
     get = f.tool("doc_get");
+  const largeMarkdown = "é".repeat(MAX_DOC_BYTES / 2);
+  await expect(
+    set.call(
+      f.client(),
+      {},
+      {
+        id: crypto.randomUUID(),
+        title: "Too large",
+        text: `${largeMarkdown}x`,
+      },
+    ),
+  ).rejects.toThrow(/256 KiB/);
   const first = JSON.parse(
     (await set.call(
       f.client(),
       {},
-      { id: crypto.randomUUID(), title: "Plan", text: "Carl’s plan" },
+      { id: crypto.randomUUID(), title: "Plan", text: largeMarkdown },
     )) as string,
   );
   expect(first.message).toBe(`[Plan](<${first.link}>)`);
   const opened = await f.workspace.open(first);
+  expect(opened.markdown).toBe(largeMarkdown);
   expect(opened.event.pubkey).toBe(f.carl.pubkey);
   const human = await f.workspace.save(opened, {
     title: "Plan",
@@ -629,6 +665,124 @@ it("runs the human–agent editing loop on the same records with caller-authored
   expect(saved.revision).not.toBe(human.revision);
 });
 
+it("falls back to signed Doc reads when an older relay rejects the advertised summary view", async () => {
+  const f = await fixture({ artifactReadMode: "compact" });
+  const doc = f.seed("Shared plan", "Original body");
+  const lane = createApiAdmission();
+  const response = {
+    status: 400,
+    error: 'artifact must be "current", "history" or "head"',
+  };
+  const reader = createArtifactSummaryReader((_filter, signal) =>
+    admittedApiRequest(
+      lane,
+      async () =>
+        Response.json({ error: response.error }, { status: response.status }),
+      signal,
+    ),
+  );
+  const workspace = createDocsWorkspace({
+    ...f.session,
+    artifactSummaries: reader,
+  });
+  cleanup.push(workspace.dispose);
+  const signal = new AbortController().signal;
+  await expect(workspace.list()).resolves.toMatchObject({
+    docs: [{ id: doc.id, markdown: doc.markdown }],
+  });
+  await expect(workspace.reconcile([doc], signal)).resolves.toMatchObject([
+    { id: doc.id, title: doc.title },
+  ]);
+  await expect(
+    workspace.matchBodies?.([doc], "ORIGINAL", signal),
+  ).resolves.toMatchObject([{ id: doc.id }]);
+  await expect(
+    workspace.historySummaries?.(doc, undefined, signal),
+  ).resolves.toMatchObject({
+    revisions: [{ revision: doc.revision }],
+  });
+
+  const agent = {
+    ...f.client(),
+    artifactSummaries: async () =>
+      Promise.reject(`The community refused the agent read: ${response.error}`),
+  };
+  const metadata = JSON.parse(
+    String(
+      await f
+        .tool("doc_history")
+        .call(
+          agent,
+          {},
+          { id: doc.id, channel: doc.channel, metadataOnly: true },
+        ),
+    ),
+  );
+  expect(metadata.revisions).toEqual([
+    expect.objectContaining({ revision: doc.revision, title: doc.title }),
+  ]);
+  expect(metadata.revisions[0]).not.toHaveProperty("markdown");
+
+  response.error = "invalid summary filter";
+  await expect(workspace.list()).rejects.toMatchObject({ status: 400 });
+  response.status = 503;
+  await expect(workspace.list()).rejects.toMatchObject({ status: 503 });
+});
+
+it("lists and browses compact Docs as the agent, then reads one signed version", async () => {
+  const f = await fixture({ artifactReadMode: "compact" });
+  const doc = f.seed("Shared plan", "Original body");
+  const ownerOnly = f.seed("Owner-only plan", "Private body", false);
+  const agent = f.client();
+  const list = JSON.parse(
+    String(await f.tool("doc_get").call(agent, {}, { q: "plan" })),
+  );
+  expect(list.docs.map(({ title }: { title: string }) => title)).toEqual([
+    doc.title,
+  ]);
+  const history = f.tool("doc_history");
+  const address = { id: doc.id, channel: doc.channel };
+  const meta = JSON.parse(
+    String(await history.call(agent, {}, { ...address, metadataOnly: true })),
+  );
+  expect(meta.revisions).toEqual([
+    expect.objectContaining({ revision: doc.revision, title: doc.title }),
+  ]);
+  expect(meta.revisions[0]).not.toHaveProperty("markdown");
+  const privateHistory = JSON.parse(
+    String(
+      await history.call(
+        agent,
+        {},
+        {
+          id: ownerOnly.id,
+          channel: ownerOnly.channel,
+          metadataOnly: true,
+        },
+      ),
+    ),
+  );
+  expect(privateHistory.revisions).toEqual([]);
+  const largeReads = f.queries
+    .flat()
+    .filter((filter) => filter.kinds?.includes(45010));
+  expect(largeReads).toEqual([]);
+  const selected = JSON.parse(
+    String(
+      await history.call(
+        agent,
+        {},
+        {
+          ...address,
+          revision: doc.revision,
+        },
+      ),
+    ),
+  );
+  expect(selected.markdown).toBe("Original body");
+  expect(f.queries.at(-1)?.[0]?.ids).toEqual([doc.revision]);
+});
+
 it("offers the Docs guide without a connected workspace or relay calls", async () => {
   const f = await fixture();
   const help = docTools(() => undefined).find(
@@ -639,7 +793,7 @@ it("offers the Docs guide without a connected workspace or relay calls", async (
   const query = vi.spyOn(client, "query");
   const publish = vi.spyOn(client, "publish");
   const guide = await help.call(client, {}, {});
-  expect(guide).toContain("buzz://plugin?id=com.squareup.docs");
+  expect(guide).toContain("buzz://plugin?id=buzz.docs");
   expect(guide).toContain("doc_get");
   expect(guide).toContain("doc_set");
   expect(guide).toContain("revision");
@@ -666,7 +820,16 @@ it("rejects foreign-community and malformed doc links before querying", async ()
   if (!channel) throw new Error("Missing channel");
   delete channel.roles[client.pubkey];
   await expect(
-    get.call(client, {}, { url: docUrl(original, f.origin) }),
+    get.call(
+      client,
+      {},
+      {
+        url: docUrl(original, f.origin).replace(
+          "id=buzz.docs",
+          "id=com.squareup.docs",
+        ),
+      },
+    ),
   ).rejects.toThrow(/unavailable/);
 });
 
@@ -757,7 +920,7 @@ it("uses stable, community-bound doc links across chat and OS ingress", () => {
   });
   expect(target).toMatchObject({
     kind: "plugin",
-    pluginId: "com.squareup.docs",
+    pluginId: "buzz.docs",
     pageId: "docs",
     params: {
       id: doc.id,
@@ -768,6 +931,24 @@ it("uses stable, community-bound doc links across chat and OS ingress", () => {
   });
   expect(deepLinkStep(url, { viewer, selected: origin })).toEqual({
     open: target,
+  });
+
+  const old = url.replace("id=buzz.docs", "id=com.squareup.docs");
+  expect(parseDocUrl(old)).toEqual(parseDocUrl(url));
+  expect(buzzLinkTarget(old, { viewer, communityOrigin: origin })).toEqual(
+    target,
+  );
+  expect(deepLinkStep(old, { viewer, selected: origin })).toEqual({
+    open: target,
+  });
+
+  const marketplace = `buzz://plugin?id=com.squareup.docs&page=docs&route.d=${doc.id}`;
+  expect(parseDocUrl(marketplace)).toBeUndefined();
+  expect(
+    buzzLinkTarget(marketplace, { viewer, communityOrigin: origin }),
+  ).toMatchObject({
+    pluginId: "com.squareup.docs",
+    params: { d: doc.id },
   });
   expect(parseDocUrl(`${url}&id=${doc.id}`)).toBeUndefined();
   expect(

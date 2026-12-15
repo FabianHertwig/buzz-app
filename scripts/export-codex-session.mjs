@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { pathToFileURL } from "node:url";
+import { EVENT_SECTION, eventRequest } from "./export-claude-session.mjs";
 import { entry, exportSession, text } from "./session-viewer.mjs";
 
 const contentText = (content) =>
@@ -26,14 +27,21 @@ const contextLabel = (role, body) =>
       : (body.match(/^<([A-Za-z][\w.-]*)>/)?.[1].replace(/[_.]/g, " ") ??
         "instructions")
   }`;
-// Buzz turns end with `Request: "<json string>"`; show that instead of context.
+// A Buzz turn's event JSON holds its request as content; older turns end
+// with `Request: "<json string>"`. Show that instead of context.
 function buzzRequest(value) {
-  const match = value.match(/^Request: (".*")$/m);
-  try {
-    return match ? JSON.parse(match[1]) : undefined;
-  } catch {
-    return undefined;
-  }
+  const requests = [...value.matchAll(EVENT_SECTION)]
+    .map((match) => eventRequest(match[2], match[3]))
+    .filter((request) => request !== undefined);
+  if (requests.length) return requests.join("\n\n");
+  const match = value.match(/^Request: ("[^\n]*")$/m);
+  return match ? jsonString(match[1]) : undefined;
+}
+
+/** The request of a user-role message, unless Codex injected it as context. */
+export function userRequest(content) {
+  const body = contentText(content);
+  return isContext(body) ? undefined : buzzRequest(body);
 }
 
 function jsonString(literal) {

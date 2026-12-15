@@ -1,24 +1,25 @@
 import { Dialog as BaseDialog } from "@base-ui/react/dialog";
-import { spring } from "motion";
 import {
   type CSSProperties,
   type ReactNode,
   type RefObject,
+  type UIEvent,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
 } from "react";
-import {
-  ArrowSquareOutIcon,
-  SidebarRightIcon,
-  XIcon,
-} from "../../shared/design-system/icons";
-import { activeModal } from "../../shared/design-system/overlayLayer";
+import { SidebarRightIcon, XIcon } from "../../shared/design-system/icons";
+import { behindModal } from "../../shared/design-system/overlayLayer";
 import { DialogBarMaterial } from "../../shared/design-system/ui/DialogBarMaterial";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { TypingDots } from "../../shared/design-system/ui/TypingDots";
 import { useFinalFocusUnlessMoved } from "../../shared/design-system/ui/finalFocus";
-import type { ComposerOverlayHost } from "./composer-overlay";
+import { PanelHeadingContext } from "../panels/PanelHeading";
+import {
+  detailsSheetOverlap,
+  type ComposerOverlayHost,
+} from "./composer-overlay";
 import {
   type InlineThreadIntroStep,
   IntroSpotlight,
@@ -38,12 +39,19 @@ function dockGeometry(dock: HTMLElement): CSSProperties {
   const outer = dock.parentElement?.closest<HTMLElement>(
     "[data-details-sheet-surface]",
   );
-  const viewTop = outer
-    ? outer.getBoundingClientRect().top + outer.clientTop
-    : (dock.parentElement ?? dock).getBoundingClientRect().top;
+  const outerBox = outer?.getBoundingClientRect();
+  // An entering parent sheet can be scaled. Measure a stacked sheet in its
+  // parent's layout coordinates so it keeps its height after the entrance.
+  const scale = (outerBox?.height ?? 0) / (outer?.offsetHeight || 1) || 1;
+  const dockBottom = outerBox
+    ? (box.bottom - outerBox.top) / scale
+    : box.bottom;
+  const viewTop =
+    outer?.clientTop ??
+    (dock.parentElement ?? dock).getBoundingClientRect().top;
   return {
-    "--composer-height": `${box.height}px`,
-    "--dock-bottom": `${box.bottom}px`,
+    "--composer-height": `${box.height / scale}px`,
+    "--dock-bottom": `${dockBottom}px`,
     "--view-top": `${viewTop}px`,
   } as CSSProperties;
 }
@@ -130,7 +138,15 @@ function useStackedHeight(
     const body = popup?.querySelector<HTMLElement>("[data-sheet-body]");
     const content = body?.parentElement;
     const header = content?.firstElementChild;
-    if (!enabled || !popup || !beneath || !body || !content || !header) return;
+    if (
+      !enabled ||
+      !popup ||
+      !beneath ||
+      !body ||
+      !content ||
+      !(header instanceof HTMLElement)
+    )
+      return;
     // Details fill the height they are given; their content needs the header,
     // the whole body, and what lies outside the content: the composer's space.
     const update = () =>
@@ -138,7 +154,7 @@ function useStackedHeight(
         "--layer-height",
         full
           ? "var(--sheet-max-height)"
-          : `${popup.offsetHeight - content.offsetHeight + header.getBoundingClientRect().height + body.scrollHeight}px`,
+          : `${popup.offsetHeight - content.offsetHeight + header.offsetHeight + body.scrollHeight}px`,
       );
     update();
     const observer =
@@ -167,72 +183,11 @@ const milliseconds = (value: string) =>
     ? Number.parseFloat(value)
     : Number.parseFloat(value) * 1000;
 
-/** The quick open's motion. It takes the sheet from a box just
- * around the composer to its full height using only transforms, which WebKit
- * runs on the compositor, so the thread mounting under it can't stall it: the
- * surface slides up inside a clip at its final bottom edge
- * (`data-sheet-clip`) while everything in it slides back down by the same
- * amount, so nothing in it, the composer included, moves on screen; only the
- * top edge rises. */
-export const QUICK_OPEN_MS = 150;
-// An even ease-out (quadratic): it slows steadily and is still visibly moving
-// in its last frames, rather than covering nine tenths of the way in the first
-// third and then creeping, which reads as stopping short and then hopping.
-const QUICK_OPEN_EASING = "cubic-bezier(0.5, 1, 0.89, 1)";
-const reveals = new WeakMap<HTMLElement, Animation[]>();
-function stopReveal(element: HTMLElement) {
-  for (const animation of reveals.get(element) ?? []) animation.cancel();
-  reveals.delete(element);
-  delete element.parentElement?.dataset.moving;
-}
-function revealFrom(
-  element: HTMLElement,
-  visible: number,
-  onFinish: () => void,
-) {
-  stopReveal(element);
-  const distance = Math.round(element.offsetHeight - visible);
-  if (distance < 1 || typeof element.animate !== "function" || immediate())
-    return onFinish();
-  const clip = element.parentElement;
-  if (clip) clip.dataset.moving = "";
-  const options: KeyframeAnimationOptions = {
-    duration: QUICK_OPEN_MS,
-    easing: QUICK_OPEN_EASING,
-  };
-  const surface = element.animate(
-    [{ transform: `translateY(${distance}px)` }, { transform: "none" }],
-    options,
-  );
-  const animations = [
-    surface,
-    ...[...element.children].map((child) =>
-      child.animate(
-        [{ transform: `translateY(${-distance}px)` }, { transform: "none" }],
-        options,
-      ),
-    ),
-  ];
-  reveals.set(element, animations);
-  // A motion stopped before its end still opens the sheet; only a newer
-  // reveal of the same sheet takes over from it.
-  const done = () => {
-    const current = reveals.get(element);
-    if (current && current !== animations) return;
-    reveals.delete(element);
-    if (clip) delete clip.dataset.moving;
-    onFinish();
-  };
-  surface.finished.then(done, done);
-}
-
 /** The quick open's handoff. The view's composer stays where it
  * is, drawn over the sheet, while its placeholder turns into the thread's in
- * place. The thread mounts hidden under it and is drawn all at once, rows and
- * reply box in one frame, once the open motion has finished (`opened`) and
- * the thread has said it is ready (`SheetReveal.ready`). Until then the thread
- * is inert, so neither focus nor typing reaches a reply box that can't be
- * seen; `onReveal` is told when it can. */
+ * place. The thread stays hidden and inert while it reads and positions its
+ * rows. As soon as it is ready, its reply box replaces the view's composer
+ * and can take focus, even during the sheet's entrance. */
 function useQuickHandoff(
   sheet: HTMLElement | null,
   source: HTMLElement,
@@ -244,7 +199,6 @@ function useQuickHandoff(
   revealed.current = onReveal;
   const [handoff] = useState(() => {
     const state = {
-      opened: false,
       ready: false,
       drawn: false,
       placeholder: undefined as string | undefined,
@@ -253,7 +207,7 @@ function useQuickHandoff(
       name: undefined as ((text: string) => void) | undefined,
     };
     const settle = () => {
-      if (state.drawn || !state.opened || !state.ready || !state.draw) return;
+      if (state.drawn || !state.ready || !state.draw) return;
       state.drawn = true;
       state.draw();
       revealed.current?.();
@@ -268,15 +222,7 @@ function useQuickHandoff(
         state.name?.(text);
       },
     };
-    return {
-      state,
-      settle,
-      reveal,
-      opened: () => {
-        state.opened = true;
-        settle();
-      },
-    };
+    return { state, settle, reveal };
   });
   useLayoutEffect(() => {
     if (!sheet || !enabled) return;
@@ -316,72 +262,69 @@ function useQuickHandoff(
   return handoff;
 }
 
-/** Grows the sheet up out of the composer as it opens and folds it back down
- * into the composer as it closes. Base UI owns the unmount timing. A media
- * sheet uses an interruptible CSS transition instead. */
+const sheetRest = {
+  transform: "scale(1)",
+  opacity: 1,
+};
+
+/** Opens from the composer's edge and folds back into it on close. Base UI
+ * owns the unmount timing. */
 function useGrowth() {
-  const last = useRef<{ open: boolean; animation?: Animation }>(undefined);
-  return (
-    element: HTMLElement,
-    open: boolean,
-    mounting = false,
-    still = false,
-  ) => {
+  const last = useRef<{
+    open: boolean;
+    animation?: Animation;
+  }>(undefined);
+  return (element: HTMLElement, open: boolean, mounting = false) => {
     if (mounting) last.current = undefined;
     const previous = last.current;
     if (previous?.open === open) return;
-    stopReveal(element);
-    // A quick open runs its own reveal (`revealFrom`).
-    if (still) {
-      last.current = { open };
-      return;
-    }
-    // Keep layout at its final size; reveal the surface without stretching
-    // its text or editor.
-    const painted = getComputedStyle(element);
-    const shownClip = painted.clipPath;
+    const { clipPath, borderRadius, transform, opacity } =
+      getComputedStyle(element);
     previous?.animation?.cancel();
     last.current = { open };
     if (typeof element.animate !== "function" || immediate()) return;
-    const radius = painted.borderRadius;
-    const composerHeight = Number.parseFloat(
-      token(element, "--composer-height", "0px"),
+    const easing = token(
+      element,
+      "--easing-enter",
+      "cubic-bezier(0.23, 1, 0.32, 1)",
     );
+    const expanded = `inset(0px round ${borderRadius})`;
+    if (open) {
+      const reversing = clipPath !== "none";
+      // Give tall sheets the same short travel without over-shrinking small ones.
+      const scale = Math.max(0.95, 1 - 32 / (element.offsetHeight || 1));
+      last.current.animation = element.animate(
+        reversing
+          ? [
+              { ...sheetRest, clipPath },
+              { ...sheetRest, clipPath: expanded },
+            ]
+          : [{ transform: `scale(${scale})`, opacity: 0.86 }, sheetRest],
+        {
+          duration: 260,
+          // Carry the opening past its resting scale before settling back.
+          easing: reversing ? easing : "cubic-bezier(0.23, 1, 0.32, 1.1)",
+        },
+      );
+      return;
+    }
+    const height = token(element, "--composer-height", "0px");
     const gap = token(element, "--sheet-gap", "8px");
-    const composerRadius = token(element, "--composer-radius", radius);
-    // Start at the composer's exact outline; the editor itself never scales.
-    const folded = `inset(max(0px, calc(100% - ${composerHeight}px - ${gap})) ${gap} ${gap} round ${composerRadius})`;
-    const expanded = `inset(0px 0px 0px round ${radius})`;
-    const duration = milliseconds(
-      token(
-        element,
-        open ? "--duration-settle" : "--duration-fast",
-        open ? "220ms" : "150ms",
-      ),
-    );
-    const from = previous
-      ? shownClip === "none"
-        ? expanded
-        : shownClip
-      : folded;
-    // Motion generates a native linear() spring curve for WAAPI.
-    const curve = spring({ duration, bounce: 0.25, keyframes: [0, 1] });
-    const springEasing = curve
-      .toString()
-      .slice(curve.toString().indexOf(" ") + 1);
+    const radius = token(element, "--composer-radius", borderRadius);
+    const folded = `inset(max(0px, calc(100% - ${height} - ${gap})) ${gap} ${gap} round ${radius})`;
     last.current.animation = element.animate(
-      [{ clipPath: from }, { clipPath: open ? expanded : folded }],
+      [
+        {
+          transform,
+          opacity,
+          clipPath: clipPath === "none" ? expanded : clipPath,
+        },
+        { ...sheetRest, clipPath: folded },
+      ],
       {
-        duration,
-        easing:
-          open && CSS.supports("animation-timing-function", springEasing)
-            ? springEasing
-            : token(
-                element,
-                "--easing-enter",
-                "cubic-bezier(0.23, 1, 0.32, 1)",
-              ),
-        fill: open ? "none" : "forwards",
+        duration: milliseconds(token(element, "--duration-fast", "120ms")),
+        easing,
+        fill: "forwards",
       },
     );
   };
@@ -483,7 +426,6 @@ function SheetHeader({
   headerActions,
   material,
   onMoveToTab,
-  onOpenAsTab,
   spotlight,
   onSpotlightAnchor,
   covered = false,
@@ -496,7 +438,6 @@ function SheetHeader({
   /** The progressive material behind it, for a reader that runs beneath. */
   material: boolean;
   onMoveToTab?: (() => void) | undefined;
-  onOpenAsTab?: (() => void) | undefined;
   spotlight?: InlineThreadIntroStep | undefined;
   onSpotlightAnchor?: ((element: HTMLElement | null) => void) | undefined;
   /** A layer covers it: its controls leave the focus order as well as the
@@ -534,17 +475,6 @@ function SheetHeader({
       </div>
       <div className="buzz-dialog-header-actions">
         {headerActions}
-        {onOpenAsTab && (
-          <IconButton
-            aria-label="Open as tab"
-            title="Open as tab"
-            variant="glass"
-            shape="round"
-            size="compact"
-            icon={<ArrowSquareOutIcon size={16} aria-hidden="true" />}
-            onClick={onOpenAsTab}
-          />
-        )}
         {onMoveToTab && (
           <IntroSpotlight
             shape="ring"
@@ -567,6 +497,7 @@ function SheetHeader({
           render={
             <IconButton
               aria-label={closeLabel}
+              title={closeLabel}
               variant="glass"
               shape="round"
               size="compact"
@@ -579,35 +510,78 @@ function SheetHeader({
   );
 }
 
-/** The dialog every sheet is: non-modal, so the rest of the app stays
- * interactive; an outside press dismisses it only on a scrim around it,
- * moving focus never does, and Escape leaves it to a modal over it, such as
- * media. Once closed, focus returns to what opened it. */
-const behindModal = (sheet: HTMLElement | null) => {
-  const modal = !!sheet && activeModal(sheet.ownerDocument);
-  return !!modal && !modal.contains(sheet);
-};
+/** What a press in the history uses, which keeps the sheet open. */
+const pressControl =
+  "[data-details-sheet-surface], a[href], button, input, select, textarea, label, summary, [contenteditable]:not([contenteditable=false]), [role=button], [role=link], [role=menuitem], [role=checkbox], [role=switch], [role=tab], [role=option], [role=slider]";
 
-/** A press on the sheet's own scrim, or on the scrim of a sheet it is drawn
- * in: a sheet over another dims only that sheet, so the view around a stack
- * is the scrim of the sheet at the bottom. A scrim's parent is its sheet's
- * portal, which holds that sheet and every sheet drawn in it, and no sheet
- * of another pane. Only the top sheet of a stack is offered the press. */
-const pressedScrim = (
-  target: EventTarget | null | undefined,
+/** A scrim that dims the history keeps the wheel from scrolling it. The
+ * browser can route a wheel to the scroller beneath a fixed layer by its
+ * composited layers, as Chromium on Linux does, so the scrim cancels it. */
+function useScrimHoldsWheel(scrim: HTMLElement | null, enabled: boolean) {
+  useEffect(() => {
+    if (!scrim || !enabled) return;
+    const hold = (event: WheelEvent) => event.preventDefault();
+    scrim.addEventListener("wheel", hold, { passive: false });
+    return () => scrim.removeEventListener("wheel", hold);
+  }, [scrim, enabled]);
+}
+
+/** A press on a scroller's own scrollbar, as a drag that scrolls it starts. */
+function onScrollbar(event: Event | undefined, target: Element) {
+  if (
+    !(event instanceof MouseEvent) ||
+    !(target instanceof HTMLElement) ||
+    !target.clientWidth ||
+    !target.clientHeight
+  )
+    return false;
+  const box = target.getBoundingClientRect();
+  return (
+    event.clientX >= box.left + target.clientLeft + target.clientWidth ||
+    event.clientY >= box.top + target.clientTop + target.clientHeight
+  );
+}
+
+/** A scrim can dismiss the sheet or a sheet stacked above it. When the scrim
+ * lets input reach the history, a press anywhere it dims dismisses too, as the
+ * scrim did: anywhere in the pane outside the composer's dock, except on a
+ * control, or at the end of a drag, which selects text or scrolls. */
+function pressedAroundSheet(
+  event: Event | undefined,
   popup: HTMLElement | null,
-) =>
-  target instanceof Element &&
-  target.hasAttribute("data-sheet-scrim") &&
-  !!popup &&
-  !!target.parentElement?.contains(popup);
+  scrollBehind: HTMLElement | undefined,
+  pressStart: { x: number; y: number } | undefined,
+) {
+  const target = event?.target;
+  if (!(target instanceof Element) || !popup) return false;
+  if (target.hasAttribute("data-sheet-scrim"))
+    return !!target.parentElement?.contains(popup);
+  if (!scrollBehind || event?.type === "touchmove") return false;
+  const pane = popup.closest("[data-overlay-boundary]");
+  const dragged =
+    event instanceof MouseEvent &&
+    !!pressStart &&
+    Math.hypot(event.clientX - pressStart.x, event.clientY - pressStart.y) > 4;
+  return (
+    !dragged &&
+    !!pane &&
+    !onScrollbar(event, target) &&
+    target.closest("[data-overlay-boundary]") === pane &&
+    !scrollBehind.contains(target) &&
+    !target.closest(pressControl)
+  );
+}
 
+/** The dialog every sheet is: non-modal, so the rest of the app stays
+ * interactive. Moving focus keeps it open, and Escape leaves it to a modal
+ * over it, such as media. Once closed, focus returns to what opened it. */
 function SheetRoot({
   open,
   onOpenChange,
   onClosed,
   finalFocus,
   popup,
+  scrollBehind,
   children,
 }: {
   open: boolean;
@@ -615,8 +589,24 @@ function SheetRoot({
   onClosed(): void;
   finalFocus?: RefObject<HTMLElement | null> | undefined;
   popup: RefObject<HTMLElement | null>;
+  /** The dock of a sheet whose history scrolls behind it. */
+  scrollBehind: HTMLElement | undefined;
   children: ReactNode;
 }) {
+  // Where the latest press went down, to tell a click from a drag.
+  const pressStart = useRef<{ x: number; y: number }>(undefined);
+  useEffect(() => {
+    if (!open || !scrollBehind) return;
+    const doc = scrollBehind.ownerDocument;
+    const press = (event: PointerEvent) => {
+      pressStart.current = { x: event.clientX, y: event.clientY };
+    };
+    doc.addEventListener("pointerdown", press, true);
+    return () => {
+      doc.removeEventListener("pointerdown", press, true);
+      pressStart.current = undefined;
+    };
+  }, [open, scrollBehind]);
   return (
     <BaseDialog.Root
       open={open}
@@ -626,10 +616,17 @@ function SheetRoot({
           !next &&
           (details.reason === "focus-out" ||
             (details.reason === "outside-press" &&
-              !pressedScrim(details.event?.target, popup.current)) ||
+              !pressedAroundSheet(
+                details.event,
+                popup.current,
+                scrollBehind,
+                pressStart.current,
+              )) ||
             (details.reason === "escape-key" && behindModal(popup.current)))
         ) {
           details.cancel();
+          // The modal over the sheet owns Escape; let it reach that modal.
+          if (details.reason === "escape-key") details.allowPropagation();
           return;
         }
         onOpenChange(next);
@@ -662,11 +659,15 @@ export function ComposerSheet({
   finalFocus,
   children,
   containsComposer = false,
+  readerKey,
+  openingTrigger,
   readerOnly = false,
+  scrollBehind = false,
   tall = false,
+  list = false,
+  leavesFocus,
   onClosed,
   onMoveToTab,
-  onOpenAsTab,
   spotlight,
   onSpotlightAnchor,
   quick,
@@ -688,18 +689,29 @@ export function ComposerSheet({
   children: ReactNode;
   /** A thread supplies its own reply box in place of the view's composer. */
   containsComposer?: boolean;
+  /** Replaces the panel reader while keeping the sheet in place. */
+  readerKey?: string | undefined;
+  /** The control that opened this reader, if it still holds focus. */
+  openingTrigger?: HTMLElement | null | undefined;
   /** A panel: it takes the full height and covers the composer, which it
    * leaves untouched underneath. */
   readerOnly?: boolean;
+  /** The exposed conversation history can be scrolled with this sheet open. */
+  scrollBehind?: boolean;
   /** A layer sits over it: it grows to fit that layer and its covered header
    * is inert, then settles back to its content after. */
   tall?: boolean;
+  /** A short list of rows: the sheet hugs it, even over a thread instead of
+   * covering it, and the rows' text lines up with the title while their
+   * hover backgrounds reach past it. */
+  list?: boolean;
+  /** True when the close at hand leaves focus where it is, because whoever
+   * closed it moves focus itself. */
+  leavesFocus?: (() => boolean) | undefined;
   /** Once a close has finished its motion. */
   onClosed?: (() => void) | undefined;
   /** Hands what this sheet reads to a side-pane tab. */
   onMoveToTab?: (() => void) | undefined;
-  /** Closes this sheet and opens what it reads as a tab. */
-  onOpenAsTab?: (() => void) | undefined;
   /** The intro step pointing into this sheet: 1 its title, 2 Move to side
    * panel. */
   spotlight?: InlineThreadIntroStep | undefined;
@@ -710,9 +722,12 @@ export function ComposerSheet({
   const [mounted, setMounted] = useState(open);
   if (open && !mounted) setMounted(true);
   const [surface, setSurface] = useState<HTMLDivElement | null>(null);
+  const [scrim, setScrim] = useState<HTMLDivElement | null>(null);
+  useScrimHoldsWheel(scrim, !scrollBehind);
   const style = useDockGeometry(dock, mounted);
   useCoveredComposer(composer, mounted, containsComposer, readerOnly);
   useHeldPane(dock, mounted);
+  useDetailsScrollRoom(surface, dock, mounted && scrollBehind);
   useComposerHandoff(surface, composer, open, containsComposer && !quick);
   const handoff = useQuickHandoff(
     surface,
@@ -724,7 +739,24 @@ export function ComposerSheet({
   useStackedHeight(surface, dock, open && !containsComposer, readerOnly);
   const popup = useRef<HTMLDivElement | null>(null);
   const grown = useRef<HTMLDivElement | null>(null);
-  const focus = useFinalFocusUnlessMoved(finalFocus, undefined);
+  // Base UI returns focus to the sheet's opener; a close whose owner moves
+  // focus itself opts out, and other closes still leave focus that moved on.
+  const focus = useFinalFocusUnlessMoved(
+    leavesFocus ? () => !leavesFocus() : finalFocus,
+    undefined,
+  );
+  const previousReaderKey = useRef(readerKey);
+  useLayoutEffect(() => {
+    if (previousReaderKey.current === readerKey) return;
+    previousReaderKey.current = readerKey;
+    const element = popup.current;
+    if (!element) return;
+    element.removeAttribute("data-scrolled");
+    element.removeAttribute("data-artwork-under-header");
+    const { activeElement, body } = element.ownerDocument;
+    if (activeElement === body || activeElement === openingTrigger)
+      element.focus({ preventScroll: true });
+  }, [readerKey, openingTrigger]);
   const grow = useGrowth();
   // Later changes reverse whatever motion is running.
   useLayoutEffect(() => {
@@ -740,6 +772,7 @@ export function ComposerSheet({
       }}
       finalFocus={finalFocus}
       popup={popup}
+      scrollBehind={scrollBehind ? dock : undefined}
     >
       <BaseDialog.Portal
         container={dock}
@@ -747,119 +780,96 @@ export function ComposerSheet({
         data-details-sheet=""
       >
         <BaseDialog.Backdrop
+          ref={setScrim}
           forceRender
           className={styles.scrim}
           style={style.scrim}
           data-sheet-scrim=""
+          data-scroll-behind={scrollBehind || undefined}
         />
-        <SheetClip quick={!!quick}>
-          <BaseDialog.Popup
-            ref={(element) => {
-              // React reattaches this callback each render; grow once per mount.
-              if (element && element !== grown.current) {
-                grown.current = element;
-                setSurface(element);
-                if (quick) {
-                  grow(element, true, true, true);
-                  // From a box a ring's width around the composer.
-                  const sheetBox = element.getBoundingClientRect();
-                  const composerBox = composer.getBoundingClientRect();
-                  const ring = composerBox.left - sheetBox.left;
-                  revealFrom(
-                    element,
-                    sheetBox.bottom - composerBox.top + ring,
-                    () => {
-                      element.dataset.opened = "";
-                      handoff.opened();
-                    },
-                  );
-                } else grow(element, true, true);
-              }
-              popup.current = element;
-              focus.ref(element);
-            }}
-            className={styles.sheet}
-            data-details-sheet-surface=""
-            data-contained-composer={containsComposer || undefined}
-            data-reader-only={readerOnly || undefined}
-            data-tall={tall || undefined}
-            data-quick={quick ? "" : undefined}
-            // Threads and details fit their content and grow with it, up to the
-            // maximum; a panel takes the full height (`data-reader-only`).
-            data-height="content"
-            style={style.sheet}
-            // A thread places focus in its reply box; a reader takes it itself.
-            initialFocus={containsComposer ? false : popup}
-            finalFocus={focus.finalFocus}
-            // A panel under its header shows that header's material once
-            // scrolled.
-            onScrollCapture={
-              readerOnly
-                ? (event) =>
-                    event.currentTarget.toggleAttribute(
-                      "data-scrolled",
-                      event.target instanceof Element &&
-                        event.target.scrollTop > 0,
-                    )
-                : undefined
+        <BaseDialog.Popup
+          ref={(element) => {
+            // React reattaches this callback each render; grow once per mount.
+            if (element && element !== grown.current) {
+              grown.current = element;
+              setSurface(element);
+              grow(element, open, true);
             }
-          >
-            <div className={styles.content}>
-              <SheetHeader
-                title={title}
-                description={description}
-                leading={leading}
-                closeLabel={closeLabel}
-                material={containsComposer || readerOnly}
-                onMoveToTab={onMoveToTab}
-                onOpenAsTab={onOpenAsTab}
-                spotlight={spotlight}
-                onSpotlightAnchor={onSpotlightAnchor}
-                covered={tall}
-              />
-              <div
-                className={`buzz-dialog-body ${styles.body}`}
-                data-sheet-body=""
-              >
-                <div className={styles.reader}>
-                  <SheetRevealContext.Provider
-                    value={quick ? handoff.reveal : undefined}
-                  >
+            popup.current = element;
+            focus.ref(element);
+          }}
+          className={styles.sheet}
+          data-details-sheet-surface=""
+          data-contained-composer={containsComposer || undefined}
+          data-reader-only={readerOnly || undefined}
+          data-tall={tall || undefined}
+          data-list={list || undefined}
+          data-quick={quick ? "" : undefined}
+          // Threads and details fit their content and grow with it, up to the
+          // maximum; a panel takes the full height (`data-reader-only`).
+          data-height="content"
+          style={style.sheet}
+          // A thread places focus in its reply box; a reader takes it itself.
+          initialFocus={containsComposer ? false : popup}
+          finalFocus={focus.finalFocus}
+          onScrollCapture={readerOnly ? updateReaderHeader : undefined}
+        >
+          <div className={styles.content}>
+            <SheetHeader
+              title={title}
+              description={description}
+              leading={leading}
+              closeLabel={closeLabel}
+              material={containsComposer || readerOnly}
+              onMoveToTab={onMoveToTab}
+              spotlight={spotlight}
+              onSpotlightAnchor={onSpotlightAnchor}
+              covered={tall}
+            />
+            <div
+              className={`buzz-dialog-body ${styles.body}`}
+              data-sheet-body=""
+            >
+              <div className={styles.reader} key={readerKey}>
+                <SheetRevealContext.Provider
+                  value={quick ? handoff.reveal : undefined}
+                >
+                  <PanelHeadingContext value={readerOnly}>
                     {children}
-                  </SheetRevealContext.Provider>
-                </div>
+                  </PanelHeadingContext>
+                </SheetRevealContext.Provider>
               </div>
             </div>
-            {quick && (
-              <div className={styles.quickLoader} aria-hidden="true">
-                <TypingDots />
-              </div>
-            )}
-            {/* The composer shows through here, inside the sheet's ring. */}
-            {!containsComposer && !readerOnly && (
-              <div className={styles.composerSpace} aria-hidden="true" />
-            )}
-          </BaseDialog.Popup>
-        </SheetClip>
+          </div>
+          {quick && (
+            <div className={styles.quickLoader}>
+              <TypingDots />
+            </div>
+          )}
+          {/* The composer shows through here, inside the sheet's ring. */}
+          {!containsComposer && !readerOnly && (
+            <div className={styles.composerSpace} aria-hidden="true" />
+          )}
+        </BaseDialog.Popup>
       </BaseDialog.Portal>
     </SheetRoot>
   );
 }
 
-/** Clips the quick open's motion at the sheet's bottom edge. */
-function SheetClip({
-  quick,
-  children,
-}: {
-  quick: boolean;
-  children: ReactNode;
-}) {
-  if (!quick) return children;
-  return (
-    <div className={styles.sheetClip} data-sheet-clip="">
-      {children}
-    </div>
-  );
+/** Apply the neutral header fill when scrolled past the panel artwork. */
+function updateReaderHeader({ currentTarget: sheet, target }: UIEvent) {
+  if (
+    !(target instanceof Element) ||
+    target.closest("[data-details-sheet-surface]") !== sheet
+  )
+    return;
+  const scrolled = target.scrollTop > 0;
+  const artwork = target.querySelector("[data-panel-artwork]");
+  const overArtwork =
+    artwork !== null &&
+    artwork.getBoundingClientRect().bottom > sheet.getBoundingClientRect().top;
+  sheet.toggleAttribute("data-scrolled", scrolled);
+  sheet.toggleAttribute("data-artwork-under-header", overArtwork);
 }
 
 // Sheets drawn in each pane's dock: one may still be closing as the next opens.
@@ -879,6 +889,56 @@ function useHeldPane(dock: HTMLElement, mounted: boolean) {
       delete pane.dataset.holdsSheet;
     };
   }, [dock, mounted]);
+}
+
+/** Reserve room after the last message equal to the history the sheet covers. */
+function useDetailsScrollRoom(
+  sheet: HTMLElement | null,
+  dock: HTMLElement,
+  enabled: boolean,
+) {
+  useLayoutEffect(() => {
+    const pane = dock.parentElement;
+    if (!enabled || !sheet || !pane) return;
+    const findHistory = () =>
+      pane.querySelector<HTMLElement>("[data-channel-timeline]");
+    let history = findHistory();
+    const measure = () => {
+      if (!history) return;
+      const viewport = history.getBoundingClientRect();
+      const overlap = Math.min(
+        viewport.height,
+        Math.max(0, viewport.bottom - sheet.getBoundingClientRect().top),
+      );
+      history.style.setProperty(detailsSheetOverlap, `${Math.ceil(overlap)}px`);
+    };
+    const resize =
+      typeof ResizeObserver === "undefined"
+        ? undefined
+        : new ResizeObserver(measure);
+    resize?.observe(sheet, { box: "border-box" });
+    const observeHistory = () => {
+      if (!history) return;
+      resize?.observe(history, { box: "border-box" });
+      measure();
+    };
+    // A restored sheet may reach its message before the timeline is ready.
+    const pending = history
+      ? undefined
+      : new MutationObserver(() => {
+          history = findHistory();
+          if (!history) return;
+          pending?.disconnect();
+          observeHistory();
+        });
+    pending?.observe(pane, { childList: true, subtree: true });
+    observeHistory();
+    return () => {
+      pending?.disconnect();
+      resize?.disconnect();
+      history?.style.removeProperty(detailsSheetOverlap);
+    };
+  }, [sheet, dock, enabled]);
 }
 
 /** The view's own composer stays usable under a details reader; a sheet's

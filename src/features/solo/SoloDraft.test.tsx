@@ -26,6 +26,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import type { RelaySession } from "../relay/session";
 import * as modelStorage from "../messages/solo-model-picks-storage";
+import { forgetSoloModelPicks } from "../messages/solo-model-picks";
 import { readView, writeView } from "../../shared/view-state";
 import { linkedDraftKey, type LinkedChat } from "./linked-chat";
 import { SoloDraft, resetNewChatProject } from "./SoloDraft";
@@ -56,6 +57,7 @@ import { channelQuery } from "../../bundled/channels/channel-query";
 import type { ComposerCompletion } from "../conversation/contracts";
 import type { Contribution } from "../../plugins/contributions";
 import type { SoloRegionSource } from "../channel-navigation/solo-navigation-contract";
+import { MENTION_END_KEYS } from "../messages/mention-draft";
 
 vi.mock(
   "../messages/solo-model-picks-storage",
@@ -106,6 +108,7 @@ beforeEach(() => {
     async (_profiles, _viewer, keys) => new Set(keys),
   );
   localStorage.clear();
+  forgetSoloModelPicks();
   Object.defineProperty(navigator, "locks", {
     configurable: true,
     value: { request: async (_name: string, run: () => unknown) => run() },
@@ -898,7 +901,7 @@ it("keeps the chosen agent through draft remount, first send, refused-start reco
   ]);
   expect(readView("test", "solo:new-draft:agents", null)).toBeNull();
   resumed.unmount();
-  // New chat opens again from the default agent, as always.
+  // A start the relay hasn't taken yet isn't the agent last started with.
   render(view());
   await waitFor(() => expect(sendingTo("Member agent")).toBeInTheDocument());
   await refuse();
@@ -930,6 +933,95 @@ it("keeps the chosen agent through draft remount, first send, refused-start reco
   ]);
   // The pick was for that prompt: the next New chat starts from the default.
   expect(readView("test", "solo:new-draft:agents", null)).toBeNull();
+});
+it.each([
+  ["without a Bestie, the agent it started with", null, "Outside agent"],
+  ["a Bestie stays the default over", "a".repeat(64), "Member agent"],
+])("the next New chat tags %s a sent chat", async (_title, bestie, next) => {
+  const test = setup(),
+    onStarted = vi.fn(),
+    user = userEvent.setup();
+  const session = {
+    ...test.session,
+    mainAgent: { read: async () => bestie, write: vi.fn() },
+  } as unknown as RelaySession;
+  const view = () => (
+    <SoloDraft
+      session={session}
+      scope="test"
+      extensions={withPill}
+      onStarted={onStarted}
+      onFailed={vi.fn()}
+    />
+  );
+  const first = render(view());
+  await waitFor(() => expect(sendingTo("Member agent")).toBeInTheDocument());
+  await user.click(
+    screen.getByRole("button", { name: "Send to Outside agent" }),
+  );
+  await user.type(screen.getByRole("textbox"), "Hello");
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  first.unmount();
+  render(view());
+  await waitFor(() => expect(sendingTo(next)).toBeInTheDocument());
+  expect(session.mainAgent?.write).not.toHaveBeenCalled();
+});
+/** Another window or build writes a key this window shares: the Bestie cache
+ * by default. */
+function otherWindowWrites(
+  scope: string,
+  value: unknown,
+  name = "solo:default-agent",
+) {
+  const key = `buzz-view.v1:${JSON.stringify([scope, name])}`;
+  const oldValue = localStorage.getItem(key);
+  const newValue = JSON.stringify(value);
+  localStorage.setItem(key, newValue);
+  window.dispatchEvent(
+    new StorageEvent("storage", {
+      key,
+      oldValue,
+      newValue,
+      storageArea: localStorage,
+    }),
+  );
+}
+it("a chat started while another window saves a Bestie never replaces that Bestie", async () => {
+  const test = setup(),
+    onStarted = vi.fn(),
+    user = userEvent.setup();
+  let record: string | null = null;
+  const account = () => ({ read: async () => record, write: vi.fn() });
+  const session = (mainAgent: ReturnType<typeof account>) =>
+    ({ ...test.session, mainAgent }) as unknown as RelaySession;
+  const first = session(account());
+  const view = (current: RelaySession, agent?: string) => (
+    <SoloDraft
+      session={current}
+      scope="test"
+      agent={agent}
+      extensions={withPill}
+      onStarted={onStarted}
+      onFailed={vi.fn()}
+    />
+  );
+  // Search opens a chat with Outside agent; meanwhile another window saves
+  // Member agent as Bestie, caching it on this device too.
+  const opened = render(view(first, "b".repeat(64)));
+  await waitFor(() => expect(sendingTo("Outside agent")).toBeInTheDocument());
+  await act(async () => {
+    record = "a".repeat(64);
+    otherWindowWrites("test", "a".repeat(64));
+  });
+  await user.type(screen.getByRole("textbox"), "Hello");
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  opened.unmount();
+  // The next session reads the account, and its Bestie still wins.
+  render(view(session(account())));
+  await waitFor(() => expect(sendingTo("Member agent")).toBeInTheDocument());
+  expect(readView("test", "solo:default-agent", null)).toBe("a".repeat(64));
 });
 it("a refused start whose text names only a reference gives the pill's chosen agent back", async () => {
   const test = setup(),
@@ -1117,6 +1209,49 @@ it("a refused start keeps an agent picked in New chat while it was starting", as
   expect(readView("test", "solo:new-draft:agents", null)).toEqual([
     { pubkey: outside, name: "Outside agent" },
   ]);
+  // The refused start never counts as the agent last started with.
+  expect(readView("test", "solo:last-agent", null)).toMatchObject({
+    agent: "a".repeat(64),
+  });
+});
+it("a start interrupted before the relay takes it never counts as the agent last started with", async () => {
+  const test = setup(),
+    onStarted = vi.fn(),
+    user = userEvent.setup();
+  const interrupted = Promise.reject(
+    new Error("The community connection changed."),
+  );
+  interrupted.catch(() => {});
+  test.channelWrites.ready = interrupted;
+  const outside = "b".repeat(64);
+  writeView("test", "solo:new-draft", {
+    text: "Ask @Outside agent",
+    recipients: [{ pubkey: outside, name: "Outside agent", start: 4, end: 18 }],
+  });
+  render(
+    <SoloDraft
+      session={test.session}
+      scope="test"
+      extensions={withPill}
+      onStarted={onStarted}
+    />,
+  );
+  await waitFor(() =>
+    expect(sendingTo("Member agent, Outside agent")).toBeInTheDocument(),
+  );
+  await user.click(
+    screen.getByRole("button", {
+      name: `Remove agent Member agent ${"a".repeat(64)}`,
+    }),
+  );
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  await act(async () => {
+    await interrupted.catch(() => {});
+  });
+  expect(readView("test", "solo:last-agent", null)).toMatchObject({
+    agent: "a".repeat(64),
+  });
 });
 it("a pick after a refused start's agent comes back replaces it across remounts", async () => {
   const test = setup(),
@@ -1277,6 +1412,15 @@ it.each([true, false])(
       <SoloDraft session={test.session} scope="test" onStarted={onStarted} />,
     );
     await user.click(screen.getByRole("textbox"));
+    // Only a complete agent read can call the person a reference.
+    const notice = screen.queryByRole("status", {
+      name: "People outside this chat",
+    });
+    if (complete)
+      expect(notice).toHaveTextContent(
+        "Pat isn't in this chat and won't be notified.",
+      );
+    else expect(notice).toBeNull();
     await user.keyboard("{Enter}");
     if (!complete) {
       // A partial agent read cannot tell that key from one of your agents.
@@ -1412,6 +1556,51 @@ it.each([false, true])(
     }
   },
 );
+
+it("starts a chat begun from Favorites in its own draft and files it in Favorites", async () => {
+  const test = setup();
+  const setStar = vi.fn(async () => []);
+  Object.assign(test.session, {
+    sidebarPreferences: {
+      writable: true,
+      refresh: async () => {},
+      snapshot: () => ({
+        status: "ready",
+        data: { sections: [], assignments: {} },
+      }),
+      subscribe: () => () => {},
+      setStar,
+    },
+  });
+  writeView("test", "solo:new-draft", taggedDraft("Ordinary idea"));
+  writeView("test", "solo:starred:new-draft", taggedDraft("Favorite idea"));
+  const onStarted = vi.fn();
+  const ordinary = render(
+    <SoloDraft session={test.session} scope="test" onStarted={vi.fn()} />,
+  );
+  const favorites = render(
+    <SoloDraft
+      session={test.session}
+      scope="test"
+      starred
+      onStarted={onStarted}
+    />,
+  );
+  expect(within(ordinary.container).getByRole("textbox")).toHaveTextContent(
+    "Ordinary idea",
+  );
+  const favoriteDraft = within(favorites.container);
+  expect(favoriteDraft.getByRole("textbox")).toHaveTextContent("Favorite idea");
+  await userEvent.click(
+    favoriteDraft.getByRole("button", { name: "Send message" }),
+  );
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  expect(setStar).toHaveBeenCalledWith(onStarted.mock.calls[0]?.[0], true);
+  expect(readView("test", "solo:starred:new-draft", null)).toBe("");
+  expect(readView("test", "solo:new-draft", null)).toMatchObject({
+    text: expect.stringContaining("Ordinary idea"),
+  });
+});
 
 it("edits draft settings before creation, restores them, and applies Canvas once the chat starts", async () => {
   const test = setup();
@@ -1934,6 +2123,7 @@ it("`#` chooses New chat's workspace without leaving text, and Send files the ch
       id: "channel-typeahead",
       key: "buzz.channels/channel-typeahead",
       pluginId: "buzz.channels",
+      style: "channel",
       revision: "1",
       title: "Channel",
       match: ({ text, start }) => channelQuery(text, start),
@@ -1993,7 +2183,7 @@ it("`#` chooses New chat's workspace without leaving text, and Send files the ch
     screen.getByRole("button", { name: "Workspace: Other" }),
   ).toBeVisible();
   expect(screen.queryByRole("option")).toBeNull();
-  await user.type(input, "it");
+  await user.type(input, "it", { skipClick: true });
   await user.click(screen.getByRole("button", { name: "Send message" }));
   await waitFor(() => expect(started).toHaveBeenCalledOnce());
   expect(f.assign).toHaveBeenCalledWith(expect.any(String), "other");
@@ -3178,19 +3368,19 @@ it.each([
   },
 );
 
-it.each(
-  ["missing", "rejected"].flatMap((ownership) => [
-    ...["transfer", "restore"].flatMap((failureAt) =>
-      [false, true].map((newer) => ({
-        ownership,
-        failureAt,
-        newer,
-        reset: false,
-      })),
-    ),
-    { ownership, failureAt: "transfer", newer: false, reset: true },
-  ]),
-)(
+it.each([
+  // SoloDraft sees the same rejection whether locks are missing or refuse.
+  { ownership: "missing", failureAt: "transfer", newer: false, reset: false },
+  ...["transfer", "restore"].flatMap((failureAt) =>
+    [false, true].map((newer) => ({
+      ownership: "rejected",
+      failureAt,
+      newer,
+      reset: false,
+    })),
+  ),
+  { ownership: "rejected", failureAt: "transfer", newer: false, reset: true },
+])(
   "retains a refused start for retry after $ownership ownership at $failureAt, protecting newer work=$newer, reset=$reset",
   async ({ ownership, failureAt, newer, reset }) => {
     const test = setup(),
@@ -3789,6 +3979,8 @@ function soloDraftWithInventory(
       id: "typeahead",
       key: "buzz.mentions/typeahead",
       pluginId: "buzz.mentions",
+      endKeys: MENTION_END_KEYS,
+      style: "mention",
       revision: "1",
       title: "Mention",
       match: ({ text, start }) => mentionQuery(text, start),
@@ -3917,6 +4109,100 @@ it("does not start a named Solo chat from a file alone", async () => {
 
 const REGION = "buzz.region:example:tasks";
 const regionBinding = { scope: "test", viewer: "f".repeat(64), incarnation: 1 };
+it("updates the region draft breadcrumb from the chosen workspace and original context", async () => {
+  const test = await projectSetup();
+  const user = userEvent.setup();
+  const draft = { key: "item:42", context: { parent: "item:42" } };
+  let parent = "Parent";
+  let enabled = true;
+  const draftHeader = vi.fn<NonNullable<SoloRegionSource["draftHeader"]>>(
+    (_binding, input) =>
+      enabled
+        ? ["Solo", input.workspace ?? "Unfiled", parent, "New subtask"]
+        : [],
+  );
+  const source = { draftHeader };
+  regionNavigation.set({ source, binding: regionBinding });
+  render(
+    <SoloDraft
+      session={test.session}
+      scope="test"
+      region={REGION}
+      projectId="work"
+      draft={draft}
+      onStarted={vi.fn()}
+    />,
+  );
+  expect(
+    screen.getByRole("heading", { name: "Solo › work › Parent › New subtask" }),
+  ).toBeVisible();
+  await user.type(screen.getByRole("textbox"), "Keep this brief");
+  await user.click(screen.getByRole("button", { name: "Workspace: Work" }));
+  await user.click(await screen.findByRole("menuitemradio", { name: "Other" }));
+  expect(
+    screen.getByRole("heading", {
+      name: "Solo › other › Parent › New subtask",
+    }),
+  ).toBeVisible();
+  expect(draftHeader).toHaveBeenLastCalledWith(regionBinding, {
+    workspace: "other",
+    draft,
+  });
+  parent = "Renamed parent";
+  act(() => regionNavigation.set({ source, binding: regionBinding }));
+  expect(
+    screen.getByRole("heading", {
+      name: "Solo › other › Renamed parent › New subtask",
+    }),
+  ).toBeVisible();
+  await user.click(
+    screen.getByRole("button", { name: "Chat settings and draft location" }),
+  );
+  const settings = await screen.findByRole("dialog");
+  expect(
+    within(settings).getByText("Solo › other › Renamed parent › New subtask"),
+  ).toBeVisible();
+  enabled = false;
+  act(() => regionNavigation.set({ source, binding: regionBinding }));
+  expect(
+    within(settings).queryByText("Solo › other › Renamed parent › New subtask"),
+  ).not.toBeInTheDocument();
+  await user.click(within(settings).getByRole("button", { name: "Cancel" }));
+  expect(screen.getByRole("heading", { name: "New chat" })).toBeVisible();
+  expect(screen.getByRole("textbox")).toHaveTextContent("Keep this brief");
+});
+
+it.each(["throws", "invalid labels"])(
+  "keeps the native draft usable when its breadcrumb %s",
+  async (failure) => {
+    const test = await projectSetup();
+    regionNavigation.set({
+      source: {
+        draftHeader: () => {
+          if (failure === "throws") throw new Error("Unavailable");
+          return ["x".repeat(161)];
+        },
+      },
+      binding: regionBinding,
+    });
+    render(
+      <SoloDraft
+        session={test.session}
+        scope="test"
+        region={REGION}
+        onStarted={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("heading", { name: "New chat" })).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "draft location is unavailable",
+    );
+    expect(screen.getByRole("button", { name: "Chat settings" })).toBeEnabled();
+    await userEvent.setup().type(screen.getByRole("textbox"), "Still editable");
+    expect(screen.getByRole("textbox")).toHaveTextContent("Still editable");
+  },
+);
+
 const startOptions = (test: ReturnType<typeof setup>) =>
   (test.channelWrites.start.mock.calls[0] as unknown[] | undefined)?.[6];
 it.each([false, true])(
@@ -4550,4 +4836,419 @@ it("starts a New chat from a saved folder chip and signs the chip into its first
   await waitFor(() => expect(started).toHaveBeenCalledOnce());
   expect(f.messages.send.mock.calls[0]?.[1]).toBe("@Member agent Fix /repo");
   expect(signed).toEqual([[MESSAGE_TOKENS_TAG, JSON.stringify([chip])]]);
+});
+
+it("shares the ordinary draft with an embedded editor and waits for confirmation", async () => {
+  const t = setup(),
+    user = userEvent.setup(),
+    created = vi.fn();
+  let confirm!: () => void;
+  t.channelWrites.ready = new Promise<void>((resolve) => {
+    confirm = resolve;
+  });
+  writeView("test", "solo:new-draft", taggedDraft("Saved prompt"));
+  const native = render(
+    <SoloDraft session={t.session} scope="test" onStarted={() => {}} />,
+  );
+  await user.type(screen.getByRole("textbox"), " continued");
+  native.unmount();
+  const controller = new AbortController();
+  const visit = {
+    entryId: "fixture",
+    signal: controller.signal,
+    focus: "preserve",
+    passThrough: () => () => {},
+    forSession: () => visit,
+  } as unknown as import("../navigation/service").PageNavigation;
+  const connection = {
+    session: t.session,
+    scope: "test",
+    viewer: t.session.viewer,
+    generation: 1,
+    status: "ready",
+  } as const;
+  const relay = {
+    snapshot: () => connection,
+    subscribe: () => () => {},
+  } as unknown as import("../relay/service").RelayData;
+  const snapshot = {
+    entry: { id: "fixture" },
+  } as import("../navigation/controller").NavigationSnapshot;
+  const navigation = {
+    snapshot: () => snapshot,
+    subscribe: () => () => {},
+  } as unknown as import("../navigation/controller").Navigation;
+  const { EmbeddedNewChat } = await import("./EmbeddedNewChat");
+  render(
+    <EmbeddedNewChat
+      visit={visit}
+      relay={relay}
+      navigation={navigation}
+      extensions={withPill}
+      onCreated={created}
+    />,
+  );
+  expect(screen.getByRole("textbox")).toHaveTextContent("Saved prompt");
+  expect(screen.getByRole("textbox")).toHaveTextContent("continued");
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(t.channelWrites.start).toHaveBeenCalledOnce());
+  expect(t.messages.send).toHaveBeenCalledOnce();
+  expect(created).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+  await act(async () => confirm());
+  await waitFor(() => expect(created).toHaveBeenCalledOnce());
+  expect(created).toHaveBeenCalledWith({
+    channelId: t.channelWrites.create.mock.calls[0]?.[0],
+  });
+});
+
+function embeddedFixture(t: ReturnType<typeof setup>) {
+  const controller = new AbortController();
+  const visit = {
+    entryId: "fixture",
+    signal: controller.signal,
+    focus: "preserve",
+    passThrough: () => () => {},
+    forSession: () => visit,
+  } as unknown as import("../navigation/service").PageNavigation;
+  const connection = {
+    session: t.session,
+    scope: "test",
+    viewer: t.session.viewer,
+    generation: 1,
+    status: "ready",
+  } as const;
+  const relay = {
+    snapshot: () => connection,
+    subscribe: () => () => {},
+  } as unknown as import("../relay/service").RelayData;
+  const snapshot = {
+    entry: { id: "fixture" },
+  } as import("../navigation/controller").NavigationSnapshot;
+  const navigation = {
+    snapshot: () => snapshot,
+    subscribe: () => () => {},
+  } as unknown as import("../navigation/controller").Navigation;
+  return { controller, visit, relay, navigation };
+}
+
+it("does not create when an embedded visit ends during preparation", async () => {
+  const t = setup(),
+    user = userEvent.setup(),
+    fixture = embeddedFixture(t);
+  let finish!: (value: Set<string>) => void;
+  vi.mocked(ownedSoloAgents).mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  writeView("test", "solo:new-draft", taggedDraft("Keep this"));
+  const { EmbeddedNewChat } = await import("./EmbeddedNewChat");
+  render(
+    <EmbeddedNewChat {...fixture} extensions={withPill} onCreated={vi.fn()} />,
+  );
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(finish).toBeDefined());
+  fixture.controller.abort();
+  await act(async () => finish(new Set()));
+  expect(t.channelWrites.start).not.toHaveBeenCalled();
+  expect(readView("test", "solo:new-draft", null)).toMatchObject({
+    text: expect.stringContaining("Keep this"),
+  });
+});
+
+it("retries a refused embedded start with the selected agent and a fresh chat ID", async () => {
+  const t = setup(),
+    user = userEvent.setup(),
+    fixture = embeddedFixture(t),
+    created = vi.fn();
+  const refuse = refusedStart(t);
+  writeView("test", "solo:new-draft", "Try again");
+  const { EmbeddedNewChat } = await import("./EmbeddedNewChat");
+  render(
+    <EmbeddedNewChat
+      {...fixture}
+      initialAgentPubkey={"a".repeat(64)}
+      extensions={withPill}
+      onCreated={created}
+    />,
+  );
+  expect(sendingTo("Member agent")).toBeInTheDocument();
+  await user.click(
+    screen.getByRole("button", { name: "Send to Outside agent" }),
+  );
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(t.channelWrites.start).toHaveBeenCalledOnce());
+  const first = t.channelWrites.create.mock.calls[0]?.[0];
+  await refuse();
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("Try again"),
+  );
+  t.channelWrites.ready = Promise.resolve();
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(created).toHaveBeenCalledOnce());
+  expect(t.channelWrites.create).toHaveBeenCalledTimes(2);
+  const retry = t.channelWrites.create.mock.calls[1]?.[0];
+  expect(retry).not.toBe(first);
+  expect(t.messages.send).toHaveBeenCalledTimes(2);
+  expect(t.messages.send).toHaveBeenLastCalledWith(retry, "Try again", [
+    "b".repeat(64),
+  ]);
+});
+
+it("only mounts one ordinary editor for a slot and transfers its saved draft", async () => {
+  const t = setup(),
+    user = userEvent.setup();
+  const first = render(
+    <SoloDraft session={t.session} scope="test" onStarted={() => {}} />,
+  );
+  await user.type(screen.getByRole("textbox"), "Shared work");
+  render(<SoloDraft session={t.session} scope="test" onStarted={() => {}} />);
+  expect(screen.getAllByRole("textbox")).toHaveLength(1);
+  expect(
+    screen.getByText("Waiting for the other New chat editor to close."),
+  ).toBeInTheDocument();
+  first.unmount();
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("Shared work"),
+  );
+});
+
+it("does not deliver a covered confirmation into a different relay session", async () => {
+  const t = setup(),
+    user = userEvent.setup(),
+    created = vi.fn();
+  let confirm!: () => void;
+  t.channelWrites.ready = new Promise<void>((resolve) => {
+    confirm = resolve;
+  });
+  writeView("test", "solo:new-draft", taggedDraft("Old community"));
+  const controller = new AbortController();
+  const visit = {
+    entryId: "fixture",
+    signal: controller.signal,
+    focus: "preserve",
+    passThrough: () => () => {},
+    forSession: () => visit,
+  } as unknown as import("../navigation/service").PageNavigation;
+  let connection = {
+    session: t.session,
+    scope: "test",
+    viewer: t.session.viewer,
+    generation: 1,
+    status: "ready",
+  } as import("../relay/service").RelaySnapshot;
+  let navState = {
+    entry: { id: "fixture" },
+  } as import("../navigation/controller").NavigationSnapshot;
+  const relayListeners = new Set<() => void>(),
+    navigationListeners = new Set<() => void>();
+  const relay = {
+    snapshot: () => connection,
+    subscribe: (f: () => void) => {
+      relayListeners.add(f);
+      return () => relayListeners.delete(f);
+    },
+  } as unknown as import("../relay/service").RelayData;
+  const navigation = {
+    snapshot: () => navState,
+    subscribe: (f: () => void) => {
+      navigationListeners.add(f);
+      return () => navigationListeners.delete(f);
+    },
+  } as unknown as import("../navigation/controller").Navigation;
+  const { EmbeddedNewChat } = await import("./EmbeddedNewChat");
+  render(
+    <EmbeddedNewChat
+      visit={visit}
+      relay={relay}
+      navigation={navigation}
+      extensions={withPill}
+      onCreated={created}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(t.channelWrites.start).toHaveBeenCalledOnce());
+  await act(async () => {
+    navState = {
+      entry: { id: "settings" },
+    } as import("../navigation/controller").NavigationSnapshot;
+    for (const f of navigationListeners) f();
+    confirm();
+  });
+  expect(created).not.toHaveBeenCalled();
+  await act(async () => {
+    connection = { ...connection, generation: 2, scope: "other" };
+    for (const f of relayListeners) f();
+    navState = {
+      entry: { id: "fixture" },
+    } as import("../navigation/controller").NavigationSnapshot;
+    for (const f of navigationListeners) f();
+  });
+  expect(created).not.toHaveBeenCalled();
+});
+
+function embeddedVisits(t: ReturnType<typeof setup>) {
+  const connection = {
+    session: t.session,
+    scope: "test",
+    viewer: t.session.viewer,
+    generation: 1,
+    status: "ready",
+  } as const;
+  const relay = {
+    snapshot: () => connection,
+    subscribe: () => () => {},
+  } as unknown as import("../relay/service").RelayData;
+  let state = {
+    entry: { id: "one" },
+  } as import("../navigation/controller").NavigationSnapshot;
+  const listeners = new Set<() => void>();
+  const navigation = {
+    snapshot: () => state,
+    subscribe: (f: () => void) => {
+      listeners.add(f);
+      return () => listeners.delete(f);
+    },
+  } as unknown as import("../navigation/controller").Navigation;
+  const makeVisit = (entryId: string) => {
+    const controller = new AbortController();
+    const visit = {
+      entryId,
+      signal: controller.signal,
+      focus: "preserve",
+      passThrough: () => () => {},
+      forSession: () => visit,
+    } as unknown as import("../navigation/service").PageNavigation;
+    return { visit, controller };
+  };
+  return {
+    relay,
+    navigation,
+    makeVisit,
+    show(id: string) {
+      state = {
+        entry: { id },
+      } as import("../navigation/controller").NavigationSnapshot;
+      for (const f of listeners) f();
+    },
+  };
+}
+
+it("opens a fresh editor on a new visit while the previous create is pending", async () => {
+  const t = setup(),
+    user = userEvent.setup(),
+    h = embeddedVisits(t),
+    first = h.makeVisit("one"),
+    second = h.makeVisit("two"),
+    created = vi.fn();
+  let confirm!: () => void;
+  t.channelWrites.ready = new Promise<void>((resolve) => {
+    confirm = resolve;
+  });
+  writeView("test", "solo:new-draft", taggedDraft("First"));
+  const { EmbeddedNewChat } = await import("./EmbeddedNewChat");
+  const view = (visit: typeof first.visit) => (
+    <EmbeddedNewChat
+      visit={visit}
+      relay={h.relay}
+      navigation={h.navigation}
+      extensions={withPill}
+      onCreated={created}
+    />
+  );
+  const rendered = render(view(first.visit));
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() =>
+    expect(screen.getByText("Starting chat…")).toBeInTheDocument(),
+  );
+  await act(async () => {
+    first.controller.abort();
+    h.show("two");
+    rendered.rerender(view(second.visit));
+  });
+  expect(screen.queryByText("Starting chat…")).toBeNull();
+  await user.type(screen.getByRole("textbox"), "Second draft");
+  await act(async () => confirm());
+  expect(screen.getByRole("textbox")).toHaveTextContent("Second draft");
+  expect(created).not.toHaveBeenCalled();
+  expect(t.channelWrites.start).toHaveBeenCalledOnce();
+});
+
+it("delivers a confirmation after Settings only to its originating visit", async () => {
+  const t = setup(),
+    user = userEvent.setup(),
+    h = embeddedVisits(t),
+    first = h.makeVisit("one"),
+    created = vi.fn();
+  let confirm!: () => void;
+  t.channelWrites.ready = new Promise<void>((resolve) => {
+    confirm = resolve;
+  });
+  writeView("test", "solo:new-draft", taggedDraft("First"));
+  const { EmbeddedNewChat } = await import("./EmbeddedNewChat");
+  render(
+    <EmbeddedNewChat
+      visit={first.visit}
+      relay={h.relay}
+      navigation={h.navigation}
+      extensions={withPill}
+      onCreated={created}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() =>
+    expect(screen.getByText("Starting chat…")).toBeInTheDocument(),
+  );
+  await act(async () => {
+    h.show("settings");
+    confirm();
+  });
+  expect(created).not.toHaveBeenCalled();
+  await act(async () => h.show("one"));
+  await waitFor(() => expect(created).toHaveBeenCalledOnce());
+  expect(created).toHaveBeenCalledWith({
+    channelId: t.channelWrites.create.mock.calls[0]?.[0],
+  });
+});
+
+it("drops a confirmation held behind Settings when a different visit opens", async () => {
+  const t = setup(),
+    user = userEvent.setup(),
+    h = embeddedVisits(t),
+    first = h.makeVisit("one"),
+    second = h.makeVisit("two"),
+    created = vi.fn();
+  let confirm!: () => void;
+  t.channelWrites.ready = new Promise<void>((resolve) => {
+    confirm = resolve;
+  });
+  writeView("test", "solo:new-draft", taggedDraft("First"));
+  const { EmbeddedNewChat } = await import("./EmbeddedNewChat");
+  const view = (visit: typeof first.visit) => (
+    <EmbeddedNewChat
+      visit={visit}
+      relay={h.relay}
+      navigation={h.navigation}
+      extensions={withPill}
+      onCreated={created}
+    />
+  );
+  const rendered = render(view(first.visit));
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() =>
+    expect(screen.getByText("Starting chat…")).toBeInTheDocument(),
+  );
+  await act(async () => {
+    h.show("settings");
+    confirm();
+  });
+  await act(async () => {
+    first.controller.abort();
+    h.show("two");
+    rendered.rerender(view(second.visit));
+  });
+  expect(created).not.toHaveBeenCalled();
+  expect(screen.queryByText("Starting chat…")).toBeNull();
 });

@@ -6,6 +6,7 @@ import { CodeFence } from "./code-blocks";
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -62,4 +63,59 @@ it("updates code Tab eligibility as layout and content change, and cleans up", a
   expect(code).not.toHaveAttribute("tabindex");
   view.unmount();
   expect(disconnect).toHaveBeenCalledTimes(1);
+});
+
+it("batches initial overflow reads before writing tabIndex across multiple code blocks", async () => {
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe = vi.fn();
+      disconnect = vi.fn();
+    },
+  );
+  const ops: string[] = [];
+  vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(
+    function (this: HTMLElement) {
+      if (this.tagName === "CODE") ops.push(`read:${this.textContent}`);
+      return 200;
+    },
+  );
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(
+    () => 100,
+  );
+  const tabIndexDesc = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    "tabIndex",
+  );
+  vi.spyOn(HTMLElement.prototype, "tabIndex", "set").mockImplementation(
+    function (this: HTMLElement, value: number) {
+      if (this.tagName === "CODE") ops.push(`write:${this.textContent}`);
+      tabIndexDesc?.set?.call(this, value);
+    },
+  );
+  const view = render(
+    <>
+      <CodeFence copy={false} registry={undefined}>
+        <code>a</code>
+      </CodeFence>
+      <CodeFence copy={false} registry={undefined}>
+        <code>b</code>
+      </CodeFence>
+      <CodeFence copy={false} registry={undefined}>
+        <code>c</code>
+      </CodeFence>
+    </>,
+  );
+  await Promise.resolve();
+  expect(view.getByText("a")).toHaveAttribute("tabindex", "0");
+  expect(view.getByText("b")).toHaveAttribute("tabindex", "0");
+  expect(view.getByText("c")).toHaveAttribute("tabindex", "0");
+  expect(ops).toEqual([
+    "read:a",
+    "read:b",
+    "read:c",
+    "write:a",
+    "write:b",
+    "write:c",
+  ]);
 });

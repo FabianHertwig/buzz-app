@@ -301,7 +301,7 @@ fn default_test_host_cannot_access_real_credentials() {
 
 #[tokio::test]
 async fn authorize_agent_signs_for_agent_and_rejects_invalid_requests() {
-    use secp256k1::{schnorr::Signature, Secp256k1, XOnlyPublicKey};
+    use secp256k1::{schnorr::Signature, XOnlyPublicKey};
     let host = IdentityHost::fixture();
     let owner = host.viewer().await.unwrap();
     let agent = Key::new(Zeroizing::new([2; 32])).viewer().unwrap();
@@ -313,9 +313,7 @@ async fn authorize_agent_signs_for_agent_and_rejects_invalid_requests() {
     let signature: Signature = tag[3].parse().unwrap();
     let pubkey: XOnlyPublicKey = owner.parse().unwrap();
     let digest = Sha256::digest(format!("nostr:agent-auth:{agent}:"));
-    Secp256k1::verification_only()
-        .verify_schnorr(&signature, &digest, &pubkey)
-        .unwrap();
+    signature.verify(&digest, &pubkey).unwrap();
     assert!(host
         .authorize_agent(agent.clone(), owner.clone())
         .await
@@ -362,13 +360,12 @@ fn remote_agent_authorization_reaches_signer_through_production_ipc() {
     .unwrap();
     assert_eq!(&response[..3], &["auth", owner.as_str(), ""]);
     let digest = Sha256::digest(format!("nostr:agent-auth:{agent}:"));
-    secp256k1::Secp256k1::verification_only()
-        .verify_schnorr(
-            &response[3].parse().unwrap(),
-            &digest,
-            &owner.parse().unwrap(),
-        )
-        .unwrap();
+    secp256k1::schnorr::verify(
+        &response[3].parse().unwrap(),
+        &digest,
+        &owner.parse().unwrap(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -777,13 +774,21 @@ async fn sidebar_filter_signer_checks_projection_modes_and_coordinate() {
         json!("604800"),
         json!(null),
     ] {
-        let mut invalid = payload.clone();
-        invalid["activeWindowSeconds"]["channels"] = seconds;
-        assert!(host
-            .sign_sidebar("channel-filter".into(), invalid, 100)
-            .await
-            .is_err());
+        for field in ["activeWindowSeconds", "unreadsWindowSeconds"] {
+            let mut invalid = payload.clone();
+            invalid[field] = json!({ "channels": seconds.clone() });
+            assert!(host
+                .sign_sidebar("channel-filter".into(), invalid, 100)
+                .await
+                .is_err());
+        }
     }
+    let mut unreads = payload.clone();
+    unreads["unreadsWindowSeconds"] = json!({"channels": 86400});
+    assert!(host
+        .sign_sidebar("channel-filter".into(), unreads, 100)
+        .await
+        .is_ok());
     for invalid in [
         json!({"version":1,"groups":{"channels":"recent"}}),
         json!({"version":1,"groups":{},"meta":payload["meta"]}),

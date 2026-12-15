@@ -1,6 +1,7 @@
-import { spawn as spawnChild } from "node:child_process";
 import {
   mkdtempSync,
+  readFileSync,
+  statSync,
   rmSync,
   renameSync,
   truncateSync,
@@ -11,8 +12,6 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import manifest from "./manifest.json";
-import { withScript } from "./setup";
 import type { HostProcessOptions } from "../../features/host/service";
 import type { Wire } from "./rpc";
 import { sessionTag } from "./prompt";
@@ -80,6 +79,21 @@ const turn = (patch: Record<string, unknown> = {}) => ({
     { type: "agentMessage", id: "a2", text: "" },
   ],
   ...patch,
+});
+
+it("shows an exact-record turn's content as its request", () => {
+  const text = `<buzz-event>\n{"id":"e","pubkey":"sam","kind":9,"content":"fix it"}\n</buzz-event>`;
+  const [mapped] = codexTurns(
+    [
+      turn({
+        items: [
+          { type: "userMessage", id: "u1", content: [{ type: "text", text }] },
+        ],
+      }),
+    ],
+    conversation,
+  );
+  expect(mapped?.items[0]).toMatchObject({ type: "prompt", text: "fix it" });
 });
 
 it("shows a Codex turn's request, steering, tools and reply in the shared transcript model", () => {
@@ -256,72 +270,40 @@ function server(
   const items = new Map<string, unknown[]>();
   const dir = mkdtempSync(join(tmpdir(), "codex-transcript-"));
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const local = join(dir, "rollout.jsonl");
   let written: string | undefined;
-  const fileProcess = withScript(async (id, options) => {
-    const declared = manifest.host.processes.find((p) => p.id === id);
-    if (!declared) throw new Error(`undeclared process ${id}`);
-    const child = spawnChild(
-      declared.program,
-      [...(declared.args ?? []), ...(options?.args ?? [])],
-      { cwd: dir },
-    );
-    // Match the host's 64 KiB reads and take_text: an invalid sequence
-    // flushes the whole buffer lossily, including its incomplete suffix.
-    let pending: Buffer = Buffer.alloc(0);
-    child.stdout.on("readable", () => {
-      for (;;) {
-        const chunk: Buffer | null = child.stdout.read(64 << 10);
-        if (chunk === null) break;
-        const data = pending.length ? Buffer.concat([pending, chunk]) : chunk;
-        const decoder = new TextDecoder("utf-8", {
-          fatal: true,
-          ignoreBOM: true,
-        });
-        let text: string;
-        try {
-          text = decoder.decode(data, { stream: true });
-          pending = data.subarray(Buffer.byteLength(text));
-        } catch {
-          text = data.toString("utf8");
-          pending = Buffer.alloc(0);
-        }
-        if (text) options?.onStdout?.(text);
-      }
-    });
-    child.stderr
-      .setEncoding("utf8")
-      .on("data", options?.onStderr ?? (() => {}));
-    return {
-      exited: new Promise<number | null>((resolve, reject) => {
-        child.on("close", resolve);
-        child.on("error", reject);
-      }),
-      kill: async () => {
-        child.kill();
-      },
-      write: async (text) => {
-        child.stdin.write(text);
-      },
-      end: async () => {
-        child.stdin.end();
-      },
-    };
-  });
-  const spawn = vi.fn(async (_id: string, options?: HostProcessOptions) => {
-    if (_id !== "app-server") {
-      if (!options?.cwd?.startsWith("/") || options.args?.[0] !== path)
-        throw new Error("Expected the rollout in its absolute directory");
-      const file = typeof rollout === "function" ? rollout() : rollout;
-      const local = join(dir, "rollout.jsonl");
-      if (file !== undefined && file !== written) {
-        writeFileSync(local, file);
-        written = file;
-      }
-      return fileProcess(_id, {
-        ...options,
-        args: [local, ...options.args.slice(1)],
-      });
+  /** The rollout, written to disk when the test gives it as text. */
+  const at = (requested: string) => {
+    if (requested !== path) throw new Error("Expected the rollout's own path");
+    const file = typeof rollout === "function" ? rollout() : rollout;
+    if (file !== undefined && file !== written) {
+      writeFileSync(local, file);
+      written = file;
     }
+    return local;
+  };
+  const files = {
+    stat: vi.fn(async (requested: string) => {
+      const stat = statSync(at(requested));
+      return {
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        ctimeMs: stat.ctimeMs,
+        fileId: `${stat.dev}:${stat.ino}`,
+      };
+    }),
+    readFilePage: vi.fn(
+      async (requested: string, start: number, end: number) => {
+        const file = readFileSync(at(requested));
+        return {
+          bytes: new Uint8Array(file.subarray(start, end)),
+          size: statSync(local).size,
+        };
+      },
+    ),
+  };
+  const spawn = vi.fn(async (_id: string, options?: HostProcessOptions) => {
+    if (_id !== "app-server") throw new Error(`undeclared process ${_id}`);
     let exit!: (code: number) => void;
     const exited = new Promise<number>((resolve) => {
       exit = resolve;
@@ -358,7 +340,7 @@ function server(
       exited,
     };
   });
-  return { spawn, sent, file: join(dir, "rollout.jsonl") };
+  return { spawn, files, sent, file: local };
 }
 
 /** A `thread/turns/list` answer without its turns' items, as Codex gives for
@@ -432,21 +414,17 @@ it("loads the recorded script through the declared file reader, and reports unav
   ]
     .map((record) => JSON.stringify(record))
     .join("\n");
-  const { spawn } = server(paged([turn({ items: [] })]), [], rollout);
+  const { spawn, files } = server(paged([turn({ items: [] })]), [], rollout);
   const read = await readTranscript(
     spawn,
+    files,
     { ...lookup, threadId: "thread-1" },
     new AbortController().signal,
   );
-  expect(spawn).toHaveBeenCalledWith(
-    "read-window",
-    expect.objectContaining({
-      args: [
-        "/sessions/rollout.jsonl",
-        "1",
-        String(Buffer.byteLength(rollout)),
-      ],
-    }),
+  expect(files.readFilePage).toHaveBeenCalledWith(
+    "/sessions/rollout.jsonl",
+    0,
+    Buffer.byteLength(rollout),
   );
   expect(read?.turns[0]?.items).toMatchObject([
     { title: "exec", input: "text(42)", output: "42" },
@@ -454,6 +432,7 @@ it("loads the recorded script through the declared file reader, and reports unav
   const unavailable = server(paged([turn()]));
   const fallback = await readTranscript(
     unavailable.spawn,
+    unavailable.files,
     { ...lookup, threadId: "thread-1" },
     new AbortController().signal,
   );
@@ -494,10 +473,11 @@ it("reads only what a rollout appended since its last read, showing the same rec
   // While its turn works, the rollout is remembered between reads.
   const working = () =>
     paged([turn({ items: [], status: "interrupted", completedAt: null })]);
-  const { spawn } = server(working(), [], () => file, path);
+  const { spawn, files } = server(working(), [], () => file, path);
   const lookupOne = { ...lookup, threadId: "thread-1" };
   const first = await readTranscript(
     spawn,
+    files,
     lookupOne,
     new AbortController().signal,
     undefined,
@@ -509,6 +489,7 @@ it("reads only what a rollout appended since its last read, showing the same rec
   file = records.join("\n");
   const second = await readTranscript(
     spawn,
+    files,
     lookupOne,
     new AbortController().signal,
     undefined,
@@ -516,14 +497,13 @@ it("reads only what a rollout appended since its last read, showing the same rec
   );
   // From the partial line on, not the whole file again.
   const whole = records.slice(0, 2).join("\n").length + 1;
-  expect(spawn).toHaveBeenLastCalledWith(
-    "read-window",
-    expect.objectContaining({
-      args: [path, String(whole + 1), String(Buffer.byteLength(file) - whole)],
-    }),
+  expect(files.readFilePage).toHaveBeenLastCalledWith(
+    path,
+    whole,
+    Buffer.byteLength(file),
   );
   const fresh = await readTranscript(
-    server(working(), [], file, "/sessions/fresh.jsonl").spawn,
+    ...reader(server(working(), [], file, "/sessions/fresh.jsonl")),
     lookupOne,
     new AbortController().signal,
     undefined,
@@ -534,23 +514,21 @@ it("reads only what a rollout appended since its last read, showing the same rec
   file = records.slice(0, 2).join("\n");
   const shrunk = await readTranscript(
     spawn,
+    files,
     lookupOne,
     new AbortController().signal,
     undefined,
     true,
   );
   expect(
-    spawn.mock.calls.filter(
-      ([id, options]) =>
-        id === "read-window" &&
-        options?.args?.[0] === path &&
-        options.args[1] === "1",
+    files.readFilePage.mock.calls.filter(
+      ([at, start]) => at === path && start === 0,
     ),
   ).toHaveLength(2);
   expect(shrunk?.turns).toEqual(
     (
       await readTranscript(
-        server(working(), [], file, "/sessions/shrunk.jsonl").spawn,
+        ...reader(server(working(), [], file, "/sessions/shrunk.jsonl")),
         lookupOne,
         new AbortController().signal,
         undefined,
@@ -564,7 +542,7 @@ it("reads only what a rollout appended since its last read, showing the same rec
 });
 
 it("reads the latest turns oldest first, and closes its app-server", async () => {
-  const { spawn, sent } = server(
+  const { spawn, files, sent } = server(
     paged([
       turn({ id: "turn-2", status: "inProgress", completedAt: null }),
       turn(),
@@ -575,6 +553,7 @@ it("reads the latest turns oldest first, and closes its app-server", async () =>
   );
   const read = await readTranscript(
     spawn,
+    files,
     { ...lookup, threadId: "thread-1" },
     new AbortController().signal,
   );
@@ -612,9 +591,10 @@ it("reads turns that each fit app-server's output frame but together do not", as
         },
       ],
     });
-  const { spawn } = server(paged([big("c"), big("b"), big("a")]));
+  const { spawn, files } = server(paged([big("c"), big("b"), big("a")]));
   const read = await readTranscript(
     spawn,
+    files,
     { ...lookup, threadId: "thread-1" },
     new AbortController().signal,
   );
@@ -632,9 +612,10 @@ it("reads a turn whose items together exceed app-server's output frame", async (
     aggregatedOutput: "x".repeat(45 * 1024),
     status: "completed",
   }));
-  const { spawn, sent } = server(paged([turn({ items: commands })]));
+  const { spawn, files, sent } = server(paged([turn({ items: commands })]));
   const read = await readTranscript(
     spawn,
+    files,
     { ...lookup, threadId: "thread-1" },
     new AbortController().signal,
   );
@@ -658,9 +639,10 @@ it("reads a page over app-server's output frame again on a fresh connection, at 
     aggregatedOutput: "x".repeat(200 * 1024),
     status: "completed",
   }));
-  const { spawn, sent } = server(paged([turn({ items: commands })]));
+  const { spawn, files, sent } = server(paged([turn({ items: commands })]));
   const read = await readTranscript(
     spawn,
+    files,
     { ...lookup, threadId: "thread-1" },
     new AbortController().signal,
   );
@@ -702,9 +684,10 @@ it("starts each turn's items at the page size the previous turn ended on", async
         status: "completed",
       })),
     });
-  const { spawn, sent } = server(paged([big("b"), big("a")]));
+  const { spawn, files, sent } = server(paged([big("b"), big("a")]));
   const read = await readTranscript(
     spawn,
+    files,
     { ...lookup, threadId: "thread-1" },
     new AbortController().signal,
   );
@@ -729,7 +712,7 @@ it("stops a transcript aborted while reopening after an oversized page", async (
     aggregatedOutput: "x".repeat(200 * 1024),
     status: "completed",
   }));
-  const { spawn, sent } = server(paged([turn({ items: commands })]));
+  const { spawn, files, sent } = server(paged([turn({ items: commands })]));
   const controller = new AbortController();
   let opened = 0;
   const aborting: typeof spawn = vi.fn(async (id, options) => {
@@ -748,6 +731,7 @@ it("stops a transcript aborted while reopening after an oversized page", async (
   await expect(
     readTranscript(
       aborting,
+      files,
       { ...lookup, threadId: "thread-1" },
       controller.signal,
     ),
@@ -769,10 +753,11 @@ it("fails a transcript with an item over app-server's output frame", async () =>
     aggregatedOutput: "x".repeat(5 * 1024 * 1024),
     status: "completed",
   };
-  const { spawn, sent } = server(paged([turn({ items: [huge] })]));
+  const { spawn, files, sent } = server(paged([turn({ items: [huge] })]));
   await expect(
     readTranscript(
       spawn,
+      files,
       { ...lookup, threadId: "thread-1" },
       new AbortController().signal,
     ),
@@ -800,8 +785,12 @@ const scriptCall = (id: string, input = "🎈") =>
     },
   });
 
+/** A server's app-server and rollout reader, as `readTranscript` takes them. */
+const reader = ({ spawn, files }: ReturnType<typeof server>) =>
+  [spawn, files] as const;
+
 function fileTranscript(name: string, turns = [turn({ items: [] })]) {
-  const { file, spawn } = server(
+  const { file, spawn, files } = server(
     paged(turns),
     [],
     undefined,
@@ -810,9 +799,11 @@ function fileTranscript(name: string, turns = [turn({ items: [] })]) {
   return {
     file,
     spawn,
+    files,
     read: (working = false) =>
       readTranscript(
         spawn,
+        files,
         { ...lookup, threadId: "thread-1" },
         new AbortController().signal,
         undefined,
@@ -822,14 +813,14 @@ function fileTranscript(name: string, turns = [turn({ items: [] })]) {
 }
 
 it("opens an empty rollout without asking the host to read zero bytes", async () => {
-  const { file, read, spawn } = fileTranscript("empty");
+  const { file, read, files } = fileTranscript("empty");
   writeFileSync(file, "");
   expect((await read())?.turns[0]?.items).toEqual([]);
-  expect(spawn.mock.calls.map(([id]) => id)).not.toContain("read-window");
+  expect(files.readFilePage).not.toHaveBeenCalled();
 });
 
 it("restores an appended script when the first poll ends inside a UTF-8 character", async () => {
-  const { file, read, spawn } = fileTranscript("split-utf8");
+  const { file, read, files } = fileTranscript("split-utf8");
   const bytes = Buffer.from(`${turnStart("turn-1")}\n${scriptCall("split")}\n`);
   const cut = bytes.indexOf("🎈") + 2;
   writeFileSync(file, bytes.subarray(0, cut));
@@ -839,15 +830,10 @@ it("restores an appended script when the first poll ends inside a UTF-8 characte
     { id: "split", input: "🎈" },
   ]);
   const complete = bytes.indexOf(10) + 1;
-  expect(spawn).toHaveBeenLastCalledWith(
-    "read-window",
-    expect.objectContaining({
-      args: [
-        "/sessions/split-utf8.jsonl",
-        String(complete + 1),
-        String(bytes.length - complete),
-      ],
-    }),
+  expect(files.readFilePage).toHaveBeenLastCalledWith(
+    "/sessions/split-utf8.jsonl",
+    complete,
+    bytes.length,
   );
 });
 
@@ -888,7 +874,7 @@ it("refreshes a working rollout rewritten in place at the same size", async () =
 });
 
 it("restores shown scripts when a newer turn has no start record", async () => {
-  const { file, read, spawn } = fileTranscript("missing-start", [
+  const { file, read, files } = fileTranscript("missing-start", [
     turn({ id: "latest", items: [], status: "inProgress" }),
     turn({ items: [] }),
   ]);
@@ -906,9 +892,8 @@ it("restores shown scripts when a newer turn has no start record", async () => {
     ["shown"],
     [],
   ]);
-  expect(spawn.mock.calls.filter(([id]) => id === "read-window")).toHaveLength(
-    1,
-  );
+  // One window: the 32 MiB tail and the byte before it, in two host pages.
+  expect(files.readFilePage).toHaveBeenCalledTimes(2);
 });
 
 it("keeps the first script when the oldest turn starts twice", async () => {
@@ -963,7 +948,7 @@ it.each(["shrink", "replacement", "oldest turn"] as const)(
   "reuses an over-cap warning on append and drops it after a change of %s",
   async (change) => {
     const turns = [turn({ id: "latest", items: [] }), turn({ items: [] })];
-    const { file, read, spawn } = fileTranscript(`oversize-${change}`, turns);
+    const { file, read, files } = fileTranscript(`oversize-${change}`, turns);
     const limit = 50 << 20;
     const tail = `\n${turnStart("latest")}\n${scriptCall("recent")}\n`;
     writeFileSync(file, `${turnStart("turn-1")}\n`);
@@ -982,10 +967,10 @@ it.each(["shrink", "replacement", "oldest turn"] as const)(
         ),
       },
     ]);
-    spawn.mockClear();
+    files.readFilePage.mockClear();
     appendFileSync(file, "\n");
     expect((await read(true))?.turns.at(-1)?.items).toEqual(warning);
-    expect(spawn.mock.calls.map(([id]) => id)).not.toContain("read-window");
+    expect(files.readFilePage).not.toHaveBeenCalled();
 
     if (change === "shrink") {
       truncateSync(file, limit - 1024);
@@ -1007,7 +992,7 @@ it.each(["shrink", "replacement", "oldest turn"] as const)(
 );
 
 it("streams a working rollout again past the cache record limit", async () => {
-  const { file, spawn, read } = fileTranscript("record-count");
+  const { file, files, read } = fileTranscript("record-count");
   writeFileSync(
     file,
     turnStart("turn-1") +
@@ -1018,15 +1003,13 @@ it("streams a working rollout again past the cache record limit", async () => {
   );
   for (let poll = 0; poll < 2; poll++)
     expect((await read(true))?.turns[0]?.items).toMatchObject([{ id: "one" }]);
-  expect(spawn.mock.calls.filter(([id]) => id === "read-window")).toHaveLength(
-    2,
-  );
+  expect(files.readFilePage).toHaveBeenCalledTimes(2);
 });
 
 it("remembers a rollout while a thread found by name is in progress", async () => {
   const tag = sessionTag(agent.key, lookup);
   const path = "/sessions/named.jsonl";
-  const { spawn } = server(
+  const { spawn, files } = server(
     paged([turn({ items: [], status: "inProgress", completedAt: null })]),
     [{ id: "tagged", name: `Named · ${tag}`, updatedAt: 1 }],
     '{"type":"event_msg"}\n',
@@ -1034,11 +1017,9 @@ it("remembers a rollout while a thread found by name is in progress", async () =
   );
   const signal = new AbortController().signal;
   expect(lookup).not.toHaveProperty("threadId");
-  await readTranscript(spawn, lookup, signal);
-  await readTranscript(spawn, lookup, signal);
-  expect(spawn.mock.calls.filter(([id]) => id === "read-window")).toHaveLength(
-    1,
-  );
+  await readTranscript(spawn, files, lookup, signal);
+  await readTranscript(spawn, files, lookup, signal);
+  expect(files.readFilePage).toHaveBeenCalledTimes(1);
 });
 
 it("merges the threads other builds started, found by tag or by their earlier name", async () => {
@@ -1083,10 +1064,11 @@ it("merges the threads other builds started, found by tag or by their earlier na
       },
     };
   };
-  const { spawn, sent } = server(list, threads);
+  const { spawn, files, sent } = server(list, threads);
   const signal = new AbortController().signal;
   const read = await readTranscript(
     spawn,
+    files,
     { ...lookup, threadId: "thread-1" },
     signal,
   );
@@ -1124,12 +1106,12 @@ it("treats a thread Codex no longer has as missing, and other failures as errors
     error: { code: -32600, message: "thread not loaded: thread-1" },
   }));
   await expect(
-    readTranscript(gone.spawn, saved, signal),
+    readTranscript(gone.spawn, gone.files, saved, signal),
   ).resolves.toBeUndefined();
   const broken = server(() => ({
     error: { code: -32603, message: "database is locked" },
   }));
-  await expect(readTranscript(broken.spawn, saved, signal)).rejects.toThrow(
-    "database is locked",
-  );
+  await expect(
+    readTranscript(broken.spawn, broken.files, saved, signal),
+  ).rejects.toThrow("database is locked");
 });

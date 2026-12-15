@@ -132,16 +132,11 @@ it("hides a turn whose first prompt is flagged as a steer, even once unwrapped",
 
 it("reads the source channel of a Codex community turn from its context", () => {
   const input = (channel: string, name: string) =>
-    turnInput(
-      agent,
-      event("4", channel),
-      {
-        channelId: channel,
-        name,
-        community: true,
-      } as never,
-      `from ${channel}`,
-    );
+    turnInput(agent, event("4", channel), {
+      channelId: channel,
+      name,
+      community: true,
+    } as never);
   const codex = codexTurns(
     [open, hidden].map((channel, index) => ({
       id: `turn-${index}`,

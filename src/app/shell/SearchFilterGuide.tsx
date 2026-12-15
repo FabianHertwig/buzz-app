@@ -4,13 +4,23 @@ import {
   HashIcon,
   RobotIcon,
   UserIcon,
+  UsersIcon,
 } from "../../shared/design-system/icons/index";
 import { NavigationItem } from "../../shared/design-system/ui/NavigationItem";
 import { ValueChip } from "../../shared/design-system/ui/ValueChip";
 
 /** A filter the guide teaches, with what Enter on its row types. */
 export type GuideFilter = {
-  key: "from" | "in" | "during" | "before" | "after" | "on" | "ask" | "phrase";
+  key:
+    | "people"
+    | "from"
+    | "in"
+    | "during"
+    | "before"
+    | "after"
+    | "on"
+    | "ask"
+    | "phrase";
   label: string;
   /** What the row's Enter types, which opens that filter's own picker. */
   syntax: string;
@@ -30,14 +40,29 @@ export function guideFilters({
   ask,
   agent,
   scoped,
+  people = false,
 }: {
   channel?: string | undefined;
   /** Whether `ask:` can start a chat here. */
   ask: boolean;
   agent?: string | undefined;
   scoped: boolean;
+  /** Whether the relay advertises `buzz-search-from`. */
+  people?: boolean;
 }): GuideFilter[] {
   const filters: (GuideFilter | false)[] = [
+    people && {
+      key: "people",
+      label: "People only",
+      syntax: "from:people",
+      about:
+        "Messages people wrote, leaving out agent and workflow output. Add words to search for alongside it.",
+      examples: [
+        ["from:people", "Exclude agents and workflows"],
+        ["from:agents", "Agents and workflows only"],
+      ],
+      icon: UsersIcon,
+    },
     {
       key: "from",
       label: "Who sent it",
@@ -126,6 +151,10 @@ export function guideFilters({
 export const syntaxOf = (filter: GuideFilter) =>
   filter.key === "phrase" ? "“…”" : filter.syntax;
 
+/** The operator hue for a guide filter's dot. */
+export const operatorOf = (filter: GuideFilter) =>
+  filter.key === "people" ? "from" : filter.key;
+
 /** A filter as it's typed, led by a dot in the hue of its operator. */
 export function FilterSyntax({
   text,
@@ -164,7 +193,7 @@ export function FilterGuidePreview({
     <div className="search-peek-card">
       <div className="search-peek-summary">
         <div className="search-peek-head">
-          <FilterSyntax operator={filter.key} text={syntaxOf(filter)} />
+          <FilterSyntax operator={operatorOf(filter)} text={syntaxOf(filter)} />
           <span className="search-peek-title text-label">{filter.label}</span>
         </div>
         <p className="search-peek-about text-body-sm">{filter.about}</p>
@@ -183,7 +212,10 @@ export function FilterGuidePreview({
                 onClick={() => onTry(example)}
                 label={
                   <>
-                    <FilterSyntax operator={filter.key} text={example} />{" "}
+                    <FilterSyntax
+                      operator={operatorOf(filter)}
+                      text={example}
+                    />{" "}
                     <span className="text-body-sm text-subtle">{meaning}</span>
                   </>
                 }

@@ -19,6 +19,7 @@ export function createRuntimePerformance() {
     ) as Record<WorkStage, Total & { items: number }>,
     reads: { ...total(), codeUnits: 0, failed: 0, background: 0 },
     mcpReplies: { ...total(), codeUnits: 0, failed: 0 },
+    rosterCache: { aborted: 0, disabled: 0 },
   });
   return {
     work(stage: string, ms: number, count: number) {
@@ -33,6 +34,9 @@ export function createRuntimePerformance() {
       active.reads.codeUnits += input.bytes;
       if (!input.ok) active.reads.failed++;
       if (input.priority === "background") active.reads.background++;
+    },
+    rosterCache(outcome: "aborted" | "disabled") {
+      if (active) active.rosterCache[outcome]++;
     },
     /** Same serialization as the transport, with no second payload traversal. */
     serializeMcpReply(value: unknown) {

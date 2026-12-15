@@ -1,12 +1,24 @@
+import { type Mock, vi } from "vitest";
 // A stand-in for the `claude` binary's stream-json protocol, and the
-// manifest's other processes run for real, for tests.
-import { execFile } from "node:child_process";
-import { mkdirSync } from "node:fs";
+// plugin's native steps run for real, for tests.
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  statSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
+import { type ClaudeNative, claudeNative, type NativeHost } from "./native";
 import type {
   HostProcess,
   HostProcessOptions,
 } from "../../features/host/service";
-import manifest from "./manifest.json";
+import type { Spawn } from "./claude";
 
 export type FakeClaude = {
   id: string;
@@ -36,6 +48,8 @@ export type FakeClaude = {
   headers: (string | undefined)[];
   /** When set, an `apply_flag_settings` that sets env is refused. */
   refuseEnv?: boolean;
+  /** What its `mcp_status` answer lists. */
+  mcpServers?: Record<string, unknown>[];
   /** Control requests of this subtype, or that this picks, go unanswered
    * until `answerLate()`. */
   withhold?:
@@ -102,8 +116,8 @@ export function signedOut(options: HostProcessOptions = {}): HostProcess {
 /** A spawn whose Claude processes answer like Claude, on an Apple silicon
  * Mac. Sessions named in `known` (or created by a process) can be resumed;
  * others fail to load. Each starts with `env` as its settings' env and
- * reports `apiProvider` at `initialize`; `claude.sh`'s inherited-headers
- * check answers `inherited`, or exits 1 for "fail". */
+ * reports `apiProvider` at `initialize`; `inheritedHeaders` answers
+ * `inherited`, or fails for "fail". */
 export function fakeSpawn(
   known = new Set<string>(),
   env: Readonly<Record<string, string>> = {},
@@ -114,17 +128,14 @@ export function fakeSpawn(
 ) {
   const processes: FakeClaude[] = [];
   const spawn = async (id: string, options: HostProcessOptions = {}) => {
-    if (id === "platform" || id === "inherited-headers") {
-      const fails = id === "inherited-headers" && inherited === "fail";
-      if (!fails)
-        options.onStdout?.(
-          id === "platform" ? "Darwin arm64\n" : `${inherited}\n`,
-        );
+    // `stepsHost`'s stand-in for the platform.
+    if (id === "platform") {
+      options.onStdout?.("Darwin arm64\n");
       return {
         write: async () => {},
         end: async () => {},
         kill: async () => {},
-        exited: Promise.resolve(fails ? 1 : 0),
+        exited: Promise.resolve(0),
       };
     }
     // No setup of the person's own: Claude runs with Buzz's key.
@@ -260,6 +271,9 @@ export function fakeSpawn(
           response: {
             subtype: "success",
             request_id: message.request_id,
+            ...(request.subtype === "mcp_status"
+              ? { response: { mcpServers: fake.mcpServers ?? [] } }
+              : {}),
             ...(request.subtype === "get_settings"
               ? {
                   response: {
@@ -358,7 +372,11 @@ export function fakeSpawn(
       queueMicrotask(() => fake.exit(0));
     return process;
   };
-  return { spawn, processes, known };
+  const inheritedHeaders = async () => {
+    if (inherited === "fail") throw new Error("check failed");
+    return inherited === "set";
+  };
+  return { spawn, processes, known, inheritedHeaders };
 }
 
 /** Lets queued promise callbacks run. */
@@ -386,40 +404,109 @@ export const flush = async (times = 5) => {
   await new Promise((resolve) => setTimeout(resolve, 0));
 };
 
-/** Runs the manifest's processes for real, `~` being `home`; the workspace
- * resolves to /Users/me/.buzz. */
-export function manifestProcesses(home: string) {
-  return async (id: string, options: HostProcessOptions = {}) => {
-    const declared = manifest.host.processes.find(
-      (process) => process.id === id,
-    );
-    if (!declared) throw new Error(`undeclared process ${id}`);
-    if (id === "workspace") options.onStdout?.("/Users/me/.buzz\n");
-    // As the app's host does, a missing directory is created.
-    const cwd = options.cwd?.replace(/^~/, home);
-    if (cwd && id !== "workspace") mkdirSync(cwd, { recursive: true });
-    const exited =
-      id === "workspace"
-        ? Promise.resolve(0)
-        : new Promise<number>((resolve) => {
-            const child = execFile(
-              declared.program,
-              [...(declared.args ?? []), ...(options.args ?? [])],
-              { cwd, maxBuffer: 1 << 26 },
-              (error) => resolve(error ? Number(error.code) || 1 : 0),
-            );
-            child.stdout?.on("data", (data) =>
-              options.onStdout?.(String(data)),
-            );
-            child.stderr?.on("data", (data) =>
-              options.onStderr?.(String(data)),
-            );
-          });
-    return {
-      write: async () => undefined,
-      end: async () => undefined,
-      kill: async () => undefined,
-      exited,
-    };
+/** The host's file commands, for real on Node's file system, `~` being
+ * `home`; the workspace resolves to /Users/me/.buzz. */
+export function fsHost(home: string): NativeHost {
+  const expand = (path: string) => path.replace(/^~(?=$|\/)/, home);
+  const host: NativeHost = {
+    managed: {
+      install: () => Promise.reject(new Error("no downloads in tests")),
+      current: async () => null,
+      use: () => Promise.reject(new Error("no downloads in tests")),
+      lock: () => Promise.reject(new Error("no locks in tests")),
+    },
+    platform: async () => ({ os: "macos", arch: "aarch64" }),
+    privateFolder: async (name) => join(home, name),
+    envPresent: async () => false,
+    readFile: async (path, { cwd } = {}) =>
+      new Uint8Array(readFileSync(resolve(expand(cwd ?? "~"), expand(path)))),
+    readFilePage: async (path, start, end) => {
+      const fd = openSync(path, "r");
+      try {
+        const bytes = Buffer.alloc(end - start);
+        const read = readSync(fd, bytes, 0, end - start, start);
+        return {
+          bytes: new Uint8Array(bytes.subarray(0, read)),
+          size: fstatSync(fd).size,
+        };
+      } finally {
+        closeSync(fd);
+      }
+    },
+    stat: async (path) => {
+      const { size, mtimeMs, ctimeMs, dev, ino } = statSync(path);
+      return { size, mtimeMs, ctimeMs, fileId: `${dev}:${ino}` };
+    },
+    listFiles: async (dir, { suffix }) =>
+      readdirSync(dir, { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile() && entry.name.endsWith(suffix))
+        .map((entry) => {
+          const path = join(entry.parentPath, entry.name);
+          return { path, mtimeMs: statSync(path).mtimeMs };
+        }),
+    resolveDirectory: async (path, options) => {
+      const full = expand(path);
+      // Only the agent's workspace lies outside Claude's own folders.
+      if (!full.startsWith(join(home, ".claude"))) return "/Users/me/.buzz";
+      // As the app's host does, a missing directory is created unless the
+      // caller says not to.
+      if (options?.create === false) {
+        if (!existsSync(full)) throw new Error(`Could not find ${path}`);
+      } else mkdirSync(full, { recursive: true });
+      return full;
+    },
+  };
+  return host;
+}
+
+/** The plugin's typed host calls on `host`, each a mock tests can watch or
+ * replace. */
+export const nativeFor = (host: NativeHost) => {
+  const native = claudeNative(host);
+  return Object.fromEntries(
+    Object.entries(native).map(([name, call]) => [name, vi.fn(call)]),
+  ) as unknown as { [K in keyof ClaudeNative]: Mock<ClaudeNative[K]> };
+};
+export const manifestProcesses = (home: string) => nativeFor(fsHost(home));
+
+/** `fsHost`, with its downloads, platform, review folder and header check
+ * answered by `spawn`'s stand-ins for the steps they replaced; Buzz's copy
+ * is always the version `spawn` reports. */
+export function stepsHost(home: string, spawn: Spawn): NativeHost {
+  const run = async (id: string, args: readonly string[] = []) => {
+    let stdout = "";
+    const process = await spawn(id, {
+      args,
+      onStdout: (data) => {
+        stdout += data;
+      },
+    });
+    const code = await process.exited;
+    if (code !== 0) throw new Error(`${id} ended (${code ?? "stopped"}).`);
+    return stdout.trim();
+  };
+  return {
+    ...fsHost(home),
+    managed: {
+      install: async (_, { version, url, sha256 }) => {
+        await run("install", [version, url.split("/").at(-2) ?? "", sha256]);
+        return "installed";
+      },
+      current: async () => "current",
+      use: async (_, version) => {
+        await run("use", [version]);
+        return { previous: null, pruned: [], skipped: [] };
+      },
+      lock: async () => async () => undefined,
+    },
+    platform: async () => {
+      const [system, arch = ""] = (await run("platform")).split(" ");
+      return {
+        os: system === "Darwin" ? "macos" : (system ?? "").toLowerCase(),
+        arch: arch === "arm64" ? "aarch64" : arch,
+      };
+    },
+    privateFolder: () => run("review"),
+    envPresent: async () => (await run("inherited-headers")) === "set",
   };
 }

@@ -83,9 +83,9 @@ export function useTrailingSheet(
   useLayoutEffect(() => {
     const element = scroller.current;
     const panel = sheet.current;
-    const frame = element?.offsetParent;
-    if (!hasTrailing || !element || !panel || !(frame instanceof HTMLElement))
-      return;
+    if (!hasTrailing || !element || !panel) return;
+    const frame = element.offsetParent;
+    if (!(frame instanceof HTMLElement)) return;
     if (typeof ResizeObserver === "undefined") return;
     const place = () => {
       const style = getComputedStyle(element);
@@ -227,7 +227,9 @@ export function useTrailingSheet(
       }}
     >
       <div className={styles.trailingSpacer} />
-      <div className={styles.trailingCard}>{trailing.content(state)}</div>
+      <div className={styles.trailingCard} data-own-drops="">
+        {trailing.content(state)}
+      </div>
     </div>
   );
   return {

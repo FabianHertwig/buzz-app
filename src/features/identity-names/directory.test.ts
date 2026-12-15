@@ -1,4 +1,5 @@
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { publishStable } from "../../shared/freeze-array";
 import type { LocalAgent, LocalAgentsSnapshot } from "../agents/local";
 import { bindNames, type NameSource } from "./service";
 import { npubEncode } from "nostr-tools/nip19";
@@ -11,6 +12,8 @@ import { createNameProvider } from "./directory";
 import { foldProfiles } from "../relay/profiles";
 import { createProfileDirectory } from "../relay/profile-directory";
 import { keypair, profile } from "../relay/testing";
+
+afterEach(() => vi.unstubAllEnvs());
 
 it("scopes local agent names to the session community and follows edits and disposal", () => {
   const key = "a".repeat(64);
@@ -747,4 +750,44 @@ it("labels a scope from its own keys and their owners, not the whole profile cac
   expect(provider.scope(source)(crowd[0]?.[0] as string)?.name).not.toBe(
     "Honey",
   );
+});
+
+it("keeps a published member list's scope but rereads an unpublished one in a production build", () => {
+  vi.stubEnv("DEV", false);
+  const [alice, bob, impostor] = ["a", "b", "c"].map((c) => c.repeat(64)) as [
+    string,
+    string,
+    string,
+  ];
+  const names = new Map([
+    [alice, { name: "Alice" }],
+    [bob, { name: "Bob" }],
+    [impostor, { name: "Alice" }],
+  ]);
+  const source: NameSource = {
+    profiles: {
+      snapshot: () => names,
+      subscribe: () => () => {},
+      ensure: async () => {},
+    },
+    agentLibrary: {
+      snapshot: () => ({ status: "ready", definitions: [], identities: [] }),
+      subscribe: () => () => {},
+      refresh: async () => {},
+      retain: () => () => {},
+    },
+  };
+  const provider = createAgentDirectory();
+  const qualified = provider.scope(source, [alice, bob, impostor])(alice);
+  expect(qualified?.name).not.toBe("Alice");
+  for (const [members, stale] of [
+    [publishStable([alice, bob]), true],
+    [[alice, bob], false],
+  ] as const) {
+    expect(provider.scope(source, members)(alice)?.name).toBe("Alice");
+    (members as string[]).push(impostor);
+    expect(provider.scope(source, members)(alice)?.name).toBe(
+      stale ? "Alice" : qualified?.name,
+    );
+  }
 });

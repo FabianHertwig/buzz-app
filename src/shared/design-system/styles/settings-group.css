@@ -45,8 +45,27 @@
     border: 1px solid var(--border-standard);
     border-radius: var(--radius-container);
   }
+  .buzz-settings-group:empty {
+    display: none;
+  }
   .buzz-settings-group[data-layout="rows"] > * + * {
     border-block-start: 1px solid var(--border-standard);
+  }
+  /* Interactive rows fill the group's width so hover and focus rings sit flush. */
+  .buzz-settings-group[data-layout="rows"] > .buzz-preference-row-action {
+    width: calc(100% + 2 * var(--settings-group-inset));
+    margin-inline: calc(0px - var(--settings-group-inset));
+    padding-inline: var(--settings-group-inset);
+  }
+  .buzz-settings-group[data-layout="rows"]
+    > .buzz-preference-row-action:first-child {
+    border-start-start-radius: calc(var(--radius-container) - 1px);
+    border-start-end-radius: calc(var(--radius-container) - 1px);
+  }
+  .buzz-settings-group[data-layout="rows"]
+    > .buzz-preference-row-action:last-child {
+    border-end-start-radius: calc(var(--radius-container) - 1px);
+    border-end-end-radius: calc(var(--radius-container) - 1px);
   }
   /* The form's padding and gap already space its children; a row's own
      padding would double that, so it only applies between `rows` dividers. */
@@ -99,8 +118,13 @@
       content: none;
     }
   }
+  /* Full-width children draw their divider at the same inset as other rows. */
   .buzz-settings-group[data-layout="rows"] {
-    > * + .buzz-accordion[data-variant="popout"],
+    > *
+      + :is(
+        .buzz-preference-row-action,
+        .buzz-accordion[data-variant="popout"]
+      ),
     > .buzz-accordion[data-variant="popout"]
       + :is(.buzz-accordion[data-variant="settings"], .buzz-preference-row) {
       position: relative;

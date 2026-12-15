@@ -1,4 +1,9 @@
-import { ByteLru, PROFILE_CACHE_BASE, PROFILE_ENTRY_BYTES } from "./budget";
+import {
+  ByteLru,
+  cachedByteSize,
+  PROFILE_CACHE_BASE,
+  PROFILE_ENTRY_BYTES,
+} from "./budget";
 import { newer, type RelayEvent } from "./events";
 import {
   VERIFIED_PROFILE_BATCH,
@@ -18,13 +23,18 @@ export function createVerifiedProfileDirectory(
     filter: VerifiedProfileFilter,
     sink: VerifiedProfileSink,
   ) => (() => void) | undefined,
-  changed: () => void,
+  changed: (replaySettled?: boolean) => void,
   readDiscovery?: (
     signal: AbortSignal,
   ) => Promise<VerifiedProfileAuthority | null>,
+  keep?: (subject: string) => boolean,
 ) {
   let limit = PROFILE_CACHE_BASE;
-  const heads = new ByteLru<RelayEvent>(limit, limit * PROFILE_ENTRY_BYTES);
+  const heads = new ByteLru<RelayEvent>(
+    limit,
+    limit * PROFILE_ENTRY_BYTES,
+    keep,
+  );
   // Least recently ensured first.
   const wanted = new Set<string>();
   const checked = new Set<string>();
@@ -135,13 +145,22 @@ export function createVerifiedProfileDirectory(
   }
 
   /** Returns whether the head changed; the caller owns notification. */
-  function accept(event: RelayEvent) {
+  function accept(event: RelayEvent, fromDisk = false) {
     if (!authority || !enabled) return false;
     const subject = verifiedProfileSubject(event, authority);
     if (!subject || !wanted.has(subject)) return false;
     const old = heads.peek(subject);
     if (newer(old, event) === old) return false;
-    heads.set(subject, event);
+    if (fromDisk) {
+      const { entries, bytes } = heads.stats();
+      const size = cachedByteSize(event);
+      if (
+        (!old && entries >= heads.maxEntries) ||
+        bytes - (old ? cachedByteSize(old) : 0) + size > heads.maxBytes
+      )
+        return false;
+      heads.set(subject, event, size);
+    } else heads.set(subject, event);
     accepted.add(subject);
     return true;
   }
@@ -169,10 +188,11 @@ export function createVerifiedProfileDirectory(
     };
     const fail = () => {
       if (!active) return;
+      const wasPending = batch.pending();
       batch.stop();
       batches.delete(batch);
       for (const subject of chunk) checked.delete(subject);
-      changed();
+      changed(wasPending);
       // No hot retry loop. A later ensure or connection recovery restarts it.
     };
     const timeout = setTimeout(fail, 10_000);
@@ -206,7 +226,7 @@ export function createVerifiedProfileDirectory(
                 answered.add(subject);
                 dirty = true;
               }
-              if (dirty) changed();
+              if (dirty) changed(true);
               return;
             }
             // A full response with missing subjects may be truncated. It is
@@ -223,11 +243,12 @@ export function createVerifiedProfileDirectory(
               if (had !== checked.has(subject)) dirty = true;
               if (complete && !seen.has(subject) && heads.peek(subject)) {
                 heads.delete(subject);
+                accepted.add(subject);
                 dirty = true;
               }
             }
             // A replay that confirmed what was already shown changes nothing.
-            if (dirty) changed();
+            if (dirty) changed(true);
           },
           closed(reason, resume) {
             if (!reason.startsWith("disconnected:")) return fail();
@@ -302,13 +323,16 @@ export function createVerifiedProfileDirectory(
       }
     });
   }
-  /** Drops the least recently ensured identities past the limit. */
-  function trim() {
+  /** Drops unobserved identities first, then the least recently ensured if
+   * subscribed identities alone exceed the hard limit. */
+  function trim(protectObserved = true) {
     const gone = new Set<string>();
-    for (const oldest of wanted) {
-      if (wanted.size - gone.size <= limit) break;
-      gone.add(oldest);
-    }
+    for (const spare of [true, false])
+      for (const oldest of wanted) {
+        if (wanted.size - gone.size <= limit) break;
+        if (spare && protectObserved && keep?.(oldest)) continue;
+        gone.add(oldest);
+      }
     forget(gone);
   }
   /** Evicted identities leave membership, so a later ensure asks again. */
@@ -357,6 +381,14 @@ export function createVerifiedProfileDirectory(
     /** The current authority, or undefined while discovery disables marks. */
     authority: (): VerifiedProfileAuthority | undefined =>
       enabled ? authority : undefined,
+    discoveryReady: () =>
+      online && (discoveryFresh || (!readDiscovery && !authority)),
+    /** A replacement replay or queued publication still has newer evidence. */
+    hasUnpublishedHeads: () =>
+      accepted.size > 0 || [...batches].some((batch) => batch.pending()),
+    /** Completed current reads, including identities with no verified head. */
+    checked: (): ReadonlySet<string> =>
+      enabled && discoveryFresh ? new Set(checked) : new Set(),
     /** Whether a head is held for `subject`: its snapshot entry, or its absence
      * for an inactive or malformed head, is then the answer. */
     holds: (subject: string) => enabled && !!heads.peek(subject),
@@ -386,11 +418,12 @@ export function createVerifiedProfileDirectory(
         wanted.delete(subject);
         wanted.add(subject);
       }
-      // Trim first: past the limit, the restored subjects go, and a restored
-      // head can never push out a head a sync already answered.
-      trim();
+      // Restored subjects only fill spare room, even if a view observes them.
+      // Entry trimming drops new disk subjects first, and byte admission below
+      // likewise cannot evict a head already in memory.
+      trim(false);
       let shown = false;
-      for (const { event } of restored) shown = accept(event) || shown;
+      for (const { event } of restored) shown = accept(event, true) || shown;
       schedule();
       if (shown) changed();
     },

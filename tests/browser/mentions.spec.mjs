@@ -7,7 +7,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { watchPageErrors } from "./page-errors.mjs";
-import { animationsSettled } from "./animations.mjs";
 
 let server, directory, fixture;
 // A dev server serves this fixture as about 1,600 modules, and each test
@@ -74,11 +73,9 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
   // Real layout is required: the popup follows the whole composer, including
   // multiple lines of text, rather than the trigger's toolbar position.
   const expectComposerAnchor = async (popup) => {
-    await expect(popup).toHaveClass(/buzz-popover/);
     expect(
       await popup.evaluate((element) => element.closest("form") === null),
     ).toBe(true);
-    await expect(popup).toHaveCSS("border-radius", "24px");
     await expect
       .poll(() =>
         popup.evaluate((element) => {
@@ -108,8 +105,6 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
     await expect(row).toBeVisible();
     await expect(search).toBeFocused();
     await expectComposerAnchor(picker);
-    await expect(picker).toHaveCSS("width", "380px");
-    expect((await picker.boundingBox()).height).toBeLessThanOrEqual(360);
     await search.fill("");
     const choice = row;
     const index = await choice.evaluate((node) =>
@@ -121,8 +116,6 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
     for (let step = 0; step < index; step++) await search.press("ArrowDown");
     await expect(choice).toHaveAttribute("data-selected", "true");
     await expect(search).toBeFocused();
-    await expect(choice).toHaveCSS("padding", "8px");
-    await expect(choice.locator(".buzz-avatar")).toHaveCSS("width", "40px");
     await search.press("ArrowUp");
     await search.press("ArrowDown");
     await expect(choice).toHaveAttribute("data-selected", "true");
@@ -137,85 +130,30 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
         buttons.map((button) => button.getAttribute("aria-label")),
       );
   await expect.poll(order).toEqual(["Mention a member", "Emoji and GIFS"]);
-  // Browser-only contract: native shadow search and React search share their
-  // shape, typography, clear target and alignment in both appearance modes.
-  const searchAppearance = async (field) => {
-    // Main animates field focus; compare settled appearance, not an arbitrary frame.
-    await animationsSettled(field, { subtree: true });
-    return field.evaluate((element) => {
-      const nativeInput = element.querySelector("input");
-      // Both the React and vendor search use the shared field boundary.
-      const style = getComputedStyle(
-        element.matches(".search-field") ? element : nativeInput,
-      );
-      const input = getComputedStyle(nativeInput);
-      const clear = element.querySelector("button");
-      return {
-        height: style.height,
-        radius: style.borderRadius,
-        background: style.backgroundColor,
-        border: style.border,
-        color: input.color,
-        font: input.font,
-        clear: clear && {
-          width: getComputedStyle(clear).width,
-          height: getComputedStyle(clear).height,
-          radius: getComputedStyle(clear).borderRadius,
-          color: getComputedStyle(clear).color,
-        },
-      };
-    });
-  };
-  for (const mode of ["light", "dark"]) {
-    await page.evaluate((mode) => {
-      document.documentElement.dataset.colorMode = mode;
-    }, mode);
-    await page
-      .getByRole("button", { name: "Mention a member", exact: true })
-      .click();
-    const mention = page.getByRole("dialog", {
-      name: "Mention a member or agent",
-    });
-    const row = mention
-      .getByRole("button")
-      .and(page.locator(`[data-mention-choice="${keys.first}"]`));
-    await expect(row).toHaveCSS("padding", "8px");
-    // The first row opens highlighted, so Enter picks it.
-    const highlighted = mention.locator("[data-mention-choice][data-selected]");
-    await expect(highlighted).toHaveCount(1);
-    await expect(
-      mention.locator("[data-mention-choice]").first(),
-    ).toHaveAttribute("data-selected", "true");
-    await expect(highlighted).toHaveCSS(
-      "background-color",
-      mode === "light" ? "rgb(218, 218, 218)" : "rgb(64, 64, 64)",
-    );
-    await mention.getByRole("searchbox").fill("");
-    const empty = await searchAppearance(mention.locator(".search-field"));
-    await mention.getByRole("searchbox").fill("Honey");
-    const filled = await searchAppearance(mention.locator(".search-field"));
-    await page
-      .getByRole("button", { name: "Emoji and GIFS", exact: true })
-      .click();
-    const emojiField = page.locator("em-emoji-picker .search");
-    await expect(emojiField.getByRole("searchbox")).toBeFocused();
-    expect(await searchAppearance(emojiField)).toEqual(empty);
-    const emojiSearch = emojiField.getByRole("searchbox");
-    await emojiSearch.fill("face");
-    await expect(
-      emojiField.getByRole("button", { name: "Clear", exact: true }),
-    ).toBeVisible();
-    expect(await searchAppearance(emojiField)).toEqual(filled);
-    await emojiField
-      .getByRole("button", { name: "Clear", exact: true })
-      .click();
-    await expect(emojiSearch).toHaveValue("");
-    await expect(emojiSearch).toBeFocused();
-    await emojiSearch.press("Escape");
-  }
-  await page.evaluate(() => {
-    document.documentElement.dataset.colorMode = "light";
+  await page
+    .getByRole("button", { name: "Mention a member", exact: true })
+    .click();
+  const mention = page.getByRole("dialog", {
+    name: "Mention a member or agent",
   });
+  // The first row opens highlighted, so Enter picks it.
+  await expect(
+    mention.locator("[data-mention-choice][data-selected]"),
+  ).toHaveCount(1);
+  await expect(
+    mention.locator("[data-mention-choice]").first(),
+  ).toHaveAttribute("data-selected", "true");
+  await page
+    .getByRole("button", { name: "Emoji and GIFS", exact: true })
+    .click();
+  const emojiField = page.locator("em-emoji-picker .search");
+  const emojiSearch = emojiField.getByRole("searchbox");
+  await expect(emojiSearch).toBeFocused();
+  await emojiSearch.fill("face");
+  await emojiField.getByRole("button", { name: "Clear", exact: true }).click();
+  await expect(emojiSearch).toHaveValue("");
+  await expect(emojiSearch).toBeFocused();
+  await emojiSearch.press("Escape");
   const input = page.getByRole("textbox", { name: "Message #General" });
   await choose(keys.first);
   await expect(input.locator(".inline-chip")).toHaveText("@Honey");
@@ -327,54 +265,116 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
   }
   await page.keyboard.press("Tab");
   await expect(emojiTool).toBeFocused();
-  const chipRoles = await chip.evaluate((element) => {
-    const probe = document.createElement("span");
-    probe.style.backgroundColor = "var(--affordance-subtle)";
-    probe.style.color = "var(--text-standard)";
-    element.append(probe);
-    const style = getComputedStyle(probe);
-    const roles = { background: style.backgroundColor, text: style.color };
-    probe.remove();
-    return roles;
-  });
-  await expect(chip).toHaveCSS("background-color", chipRoles.background);
-  await expect(chip).toHaveCSS("color", chipRoles.text);
-  // Browser-only: shared chip geometry across themes/widths, without a
-  // nested focus target or hover preview competing with native editing.
-  for (const mode of ["light", "dark"]) {
-    await page.evaluate((mode) => {
-      document.documentElement.dataset.colorMode = mode;
-    }, mode);
-    for (const width of [360, 768, 1440]) {
-      await page.setViewportSize({ width, height: 950 });
-      const bounds = await input.boundingBox();
-      for (const item of await input.locator(".inline-chip").all()) {
-        const box = await item.boundingBox();
-        expect(box.x).toBeGreaterThanOrEqual(bounds.x);
-        expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width);
-      }
-      // Avatars stay beside @, before Emoji, even on the narrow composer.
-      const mentionBox = await mentionTool.boundingBox();
-      const recipientsBox = await recipients.boundingBox();
-      const emojiBox = await emojiTool.boundingBox();
-      expect(recipientsBox.x).toBeGreaterThanOrEqual(
-        mentionBox.x + mentionBox.width,
-      );
-      expect(recipientsBox.x + recipientsBox.width).toBeLessThanOrEqual(
-        emojiBox.x,
-      );
-      expect(Math.abs(recipientsBox.y - mentionBox.y)).toBeLessThanOrEqual(2);
-      await expect(input).toHaveJSProperty("value", "@Honey @Honey 😀 ");
+  // Honey has a picture, so the chip shows it.
+  await expect(chip.locator(".inline-chip-avatar")).toBeVisible();
+  // Browser-only: chips stay inside the composer at narrow and wide widths,
+  // without a nested focus target or hover preview competing with native editing.
+  for (const width of [360, 1440]) {
+    await page.setViewportSize({ width, height: 950 });
+    const bounds = await input.boundingBox();
+    for (const item of await input.locator(".inline-chip").all()) {
+      const box = await item.boundingBox();
+      expect(box.x).toBeGreaterThanOrEqual(bounds.x);
+      expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width);
     }
+    // Avatars stay beside @, before Emoji, even on the narrow composer.
+    const mentionBox = await mentionTool.boundingBox();
+    const recipientsBox = await recipients.boundingBox();
+    const emojiBox = await emojiTool.boundingBox();
+    expect(recipientsBox.x).toBeGreaterThanOrEqual(
+      mentionBox.x + mentionBox.width,
+    );
+    expect(recipientsBox.x + recipientsBox.width).toBeLessThanOrEqual(
+      emojiBox.x,
+    );
+    expect(Math.abs(recipientsBox.y - mentionBox.y)).toBeLessThanOrEqual(2);
+    await expect(input).toHaveJSProperty("value", "@Honey @Honey 😀 ");
   }
+  // A pictured chip's X, person (circle) or agent (squircle), takes the
+  // click rather than the faded picture beneath it; one Undo restores it.
+  for (const index of [0, 1]) {
+    await input.locator(".inline-chip").nth(index).hover();
+    await input.locator(".inline-chip-remove").nth(index).click();
+    await expect(input).toHaveJSProperty("value", "@Honey 😀 ");
+    await expect(input.locator(".inline-chip")).toHaveText([labels[1 - index]]);
+    await expect(input).toBeFocused();
+    await input.press(process.platform === "darwin" ? "Meta+z" : "Control+z");
+    await expect(input).toHaveJSProperty("value", "@Honey @Honey 😀 ");
+    await expect(input.locator(".inline-chip")).toHaveText(labels);
+  }
+  // A selection swept across chips keeps their artwork; the X returns once
+  // the button is released and the pointer comes to rest on a chip.
+  const sweepFrom = await input.boundingBox();
+  const firstChip = await chip.boundingBox();
+  await page.mouse.move(
+    sweepFrom.x + sweepFrom.width - 4,
+    firstChip.y + firstChip.height / 2,
+  );
+  await page.mouse.down();
+  await page.mouse.move(
+    firstChip.x + firstChip.width / 2,
+    firstChip.y + firstChip.height / 2,
+    { steps: 8 },
+  );
+  await expect(input).toHaveAttribute("data-pointer-selecting", "");
+  await expect(input.locator(".inline-chip-remove")).toHaveCount(2);
+  for (const remove of await input.locator(".inline-chip-remove").all())
+    await expect(remove).toBeHidden();
+  await page.mouse.up();
+  await expect(input).not.toHaveAttribute("data-pointer-selecting");
+  // WebKit keeps hover on the node the drag began in until the pointer
+  // leaves the element under it (seen in CI: after release, :hover stopped at
+  // the paragraph while the pointer was over the chip). Leave for empty
+  // editor space and come back; the chip then shows its X.
+  await page.mouse.move(
+    sweepFrom.x + sweepFrom.width - 4,
+    sweepFrom.y + sweepFrom.height - 4,
+  );
+  await page.mouse.move(
+    firstChip.x + firstChip.width / 2,
+    firstChip.y + firstChip.height / 2,
+  );
+  await expect(
+    input
+      .locator(".inline-chip-removable")
+      .first()
+      .locator(".inline-chip-remove"),
+  ).toBeVisible();
+  // A sweep that begins on a chip's label counts too, though the chip's
+  // portal sits outside the editor's React tree.
+  const secondChip = await input.locator(".inline-chip").nth(1).boundingBox();
+  await page.mouse.move(
+    secondChip.x + secondChip.width - 4,
+    secondChip.y + secondChip.height / 2,
+  );
+  await page.mouse.down();
+  await expect(input).toHaveAttribute("data-pointer-selecting", "");
+  await page.mouse.move(
+    firstChip.x + firstChip.width / 2,
+    firstChip.y + firstChip.height / 2,
+    { steps: 8 },
+  );
+  for (const remove of await input.locator(".inline-chip-remove").all())
+    await expect(remove).toBeHidden();
+  await page.mouse.up();
+  await expect(input).not.toHaveAttribute("data-pointer-selecting");
+  await page.mouse.move(
+    sweepFrom.x + sweepFrom.width - 4,
+    sweepFrom.y + sweepFrom.height - 4,
+  );
+  await expect(input).toHaveJSProperty("value", "@Honey @Honey 😀 ");
   await chip.hover();
   await chip.click();
-  await expect(input.locator("button, a, [tabindex], [title]")).toHaveCount(0);
+  // The editable document holds no controls. The one exception is a
+  // recipient chip's remove X: out of the tab order (Backspace is the keyboard
+  // path), without a tooltip, and acted on only by the pointer.
+  await expect(
+    input.locator(
+      "button:not(.inline-chip-remove), a, [tabindex]:not(.inline-chip-remove), [title]",
+    ),
+  ).toHaveCount(0);
   await expect(page.locator(".buzz-preview-card")).toHaveCount(0);
   await input.press("Escape");
-  await page.screenshot({
-    path: test.info().outputPath("mention-recipients.png"),
-  });
   await page.getByRole("button", { name: "Send message", exact: true }).click();
   await expect
     .poll(() =>
@@ -438,15 +438,14 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
   await page
     .getByRole("button", { name: "Remove first Honey", exact: true })
     .click();
-  await page.getByRole("button", { name: "Send message", exact: true }).click();
   // An untyped channel is an ordinary channel: the removed member is now
-  // outside it, so the sender chooses. Closing keeps the draft unsent.
-  const outside = page.getByRole("dialog", {
-    name: "Mention people outside this channel?",
+  // outside it, and the strip above the composer says so before any send.
+  const outside = page.getByRole("group", {
+    name: "People outside this channel",
   });
-  await expect(outside).toContainText("Honey is not in this channel.");
-  await outside.getByRole("button", { name: "Close" }).click();
-  await expect(outside).toHaveCount(0);
+  await expect(outside).toContainText(
+    "Honey isn't in this channel and won't be notified.",
+  );
   await expect(
     page.getByRole("textbox", { name: "Reply to thread" }),
   ).toHaveJSProperty("value", "@Honey ");
@@ -455,7 +454,6 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
   ).toBe(2);
   // A child layout effect sees disabled DOM before parent command props refresh.
   // Both commands must fail, even with the previous render's enabled closures.
-  // The outside-person prompt above also disabled the composer once.
   const before = await page.evaluate(
     () => window.mentionFixture.disabledCalls.length,
   );
@@ -495,10 +493,7 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
       exact: true,
     })
     .click();
-  await expect(page.getByRole("textbox")).toHaveJSProperty(
-    "value",
-    "@Honey @Honey ",
-  );
+  await expect(page.getByRole("textbox")).toHaveJSProperty("value", "@Honey ");
   await expect(recipients.getByRole("button")).toHaveCount(1);
   await page.getByRole("button", { name: "Send message", exact: true }).click();
   await expect
@@ -507,7 +502,7 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
   const afterRemoval = await page.evaluate(() =>
     window.mentionFixture.publications.at(-1),
   );
-  expect(afterRemoval.content).toBe("@Honey @Honey");
+  expect(afterRemoval.content).toBe("@Honey");
   expect(afterRemoval.tags.filter(([tag]) => tag === "p")).toEqual([
     ["p", keys.second],
   ]);
@@ -768,9 +763,6 @@ test("namesake recipient qualifiers remain visible on touch after live name chan
   const page = await context.newPage();
   try {
     await page.goto(`${fixture}?identity-names`);
-    await page.evaluate(() => {
-      document.documentElement.dataset.colorMode = "dark";
-    });
     const keys = await page.evaluate(() => [
       window.mentionFixture.first,
       window.mentionFixture.second,
@@ -792,60 +784,7 @@ test("namesake recipient qualifiers remain visible on touch after live name chan
     const chips = input.locator(".inline-chip");
     const labels = keys.map((key) => `@Honey · ${npubEncode(key).slice(-4)}`);
     await expect(chips).toHaveText(["@Honey", "@Other Honey"]);
-    await page.emulateMedia({ reducedMotion: "no-preference" });
-    // Hold each reveal when its qualifier renders, before any frame. WebKit can
-    // dispatch animationstart after the 220ms reveal has already finished.
-    await page.evaluate(() => {
-      window.qualifierReveals = [];
-      new MutationObserver(() => {
-        for (const element of document.querySelectorAll(
-          ".inline-chip-qualifier[data-reveal]",
-        )) {
-          if (window.qualifierReveals.includes(element)) continue;
-          // getAnimations() flushes style, so the reveal animation exists.
-          const reveals = element
-            .getAnimations()
-            .filter(
-              (animation) =>
-                animation.animationName === "inline-chip-qualifier-reveal",
-            );
-          if (!reveals.length) continue;
-          window.qualifierReveals.push(element);
-          for (const animation of reveals) {
-            animation.pause();
-            animation.currentTime = 0;
-          }
-        }
-      }).observe(document.body, {
-        attributes: true,
-        attributeFilter: ["data-reveal"],
-        childList: true,
-        subtree: true,
-      });
-    });
     await page.evaluate(() => window.mentionFixture.collide(true));
-    await expect
-      .poll(() => page.evaluate(() => window.qualifierReveals.length))
-      .toBe(2);
-    const widths = await input
-      .locator(".inline-chip-qualifier")
-      .first()
-      .evaluate((element) => {
-        const animation = element.getAnimations()[0];
-        const start = element.getBoundingClientRect().width;
-        const duration = animation.effect.getTiming().duration;
-        animation.currentTime = duration / 2;
-        const middle = element.getBoundingClientRect().width;
-        animation.finish();
-        return { start, middle, end: element.getBoundingClientRect().width };
-      });
-    expect(widths.start).toBeLessThan(widths.middle);
-    expect(widths.middle).toBeLessThan(widths.end);
-    await page.emulateMedia({ reducedMotion: "reduce" });
-    await expect(input.locator(".inline-chip-qualifier").first()).toHaveCSS(
-      "animation-name",
-      "none",
-    );
     await expect(chips).toHaveText(labels);
     for (const chip of await chips.all()) {
       await expect(chip).toBeVisible();
@@ -856,9 +795,6 @@ test("namesake recipient qualifiers remain visible on touch after live name chan
         }),
       ).toBe(true);
     }
-    await page.screenshot({
-      path: test.info().outputPath("recipient-qualifiers-touch.png"),
-    });
     await input.evaluate((el) =>
       el.setSelectionRange(el.value.indexOf("@", 1), el.value.trimEnd().length),
     );

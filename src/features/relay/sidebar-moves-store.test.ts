@@ -301,7 +301,6 @@ it.each(["success", "failure"])(
         starred: [],
         muted: ["alpha"],
       });
-      expect(Object.isFrozen(h.prefs.snapshot().data?.muted)).toBe(true);
       if (outcome === "success")
         moveGate.resolve({
           sections: before.sections,

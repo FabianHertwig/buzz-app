@@ -34,6 +34,7 @@ import {
 import { createHuddleComposerOwner } from "./composer-owner";
 import { createHuddleComposerClient } from "./composer-client";
 import type { ComposerCommand, ComposerResponse } from "./composer-contract";
+import { isStableArray } from "../../shared/freeze-array";
 
 composerDOMFixture();
 const cleanup: (() => void)[] = [];
@@ -44,6 +45,7 @@ afterEach(() => {
   sessionStorage.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 function harness(legacy = false, agents?: import("../agents/service").Agents) {
   const store = createRelaySession(null);
@@ -173,6 +175,12 @@ it("keeps drafts on rejection, clears persisted accepted intent in main, and ref
     "no longer available",
   );
   expect(h.send).toHaveBeenCalledTimes(2);
+});
+it("publishes the archive list it receives as a stable array in a production build", async () => {
+  vi.stubEnv("DEV", false);
+  const h = harness();
+  const { remote } = await h.connect();
+  expect(isStableArray(remote.archives.snapshot().archived)).toBe(true);
 });
 it("clears admitted drafts even when the child closes before acknowledgment and deduplicates request IDs", async () => {
   const h = harness();

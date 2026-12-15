@@ -3,29 +3,36 @@ import { ReadError } from "./errors";
 import { isObject, objectBody } from "./body";
 
 export type ThreadCursor = Readonly<{ created_at: number; id: string }>;
-export class MissingThreadBounds extends ReadError {
-  constructor(readonly legacyRows = false) {
-    super("invalid-response", "Relay did not serve a signed thread window");
-  }
-}
 const invalid = () =>
   new ReadError("invalid-response", "Thread window bounds are invalid");
+/** A relay that answers a window without bounds does not serve thread windows. */
+export const unserved = () =>
+  new ReadError(
+    "invalid-response",
+    "Relay did not serve a signed thread window",
+  );
 const hex = /^[0-9a-f]{64}$/;
-export const canonicalChannel = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
 /** Same authority normalization as buzz-core::tenant::normalize_host. Never use the local broker host. */
 export function threadAuthority(origin: string) {
-  const url = new URL(origin);
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    throw invalid();
+  }
   if (
     !["https:", "http:", "wss:", "ws:"].includes(url.protocol) ||
     url.username ||
     url.password
   )
     throw invalid();
-  return url.host
+  const authority = url.host
     .toLowerCase()
     .replace(/:(80|443)$/, "")
     .replace(/\.$/, "");
+  if (!authority) throw invalid();
+  return authority;
 }
 
 /** NIP-CW thread-mode v1, identical to buzz-core::thread_window::Request::binding. */
@@ -60,10 +67,7 @@ export async function threadBinding(
   );
 }
 
-export function threadBounds(event: RelayEvent): {
-  hasMore: boolean;
-  cursor: ThreadCursor | null;
-} {
+export function threadBounds(event: RelayEvent): ThreadCursor | null {
   const body = objectBody(event.content);
   if (
     body?.version !== 1 ||
@@ -85,11 +89,11 @@ export function threadBounds(event: RelayEvent): {
   )
     throw invalid();
   if (body.has_more !== (next !== null)) throw invalid();
-  return { hasMore: body.has_more, cursor: next as ThreadCursor | null };
+  return next as ThreadCursor | null;
 }
 
-/** Runs on signature-verified finite results BEFORE session admission. Missing bounds
- * are distinct from invalid bounds; only the first probe may choose a clean legacy restart. */
+/** Runs on signature-verified finite results BEFORE session admission, so a
+ * window without valid bounds admits none of its rows. */
 export async function verifyThreadWindows(
   filters: readonly ReadFilter[],
   events: readonly RelayEvent[],
@@ -102,25 +106,18 @@ export async function verifyThreadWindows(
     !origin ||
     !hex.test(viewer) ||
     !hex.test(relayAuthor) ||
-    filters.some((filter) => !filter.thread_window)
+    filters.some(
+      (filter) =>
+        !filter.thread_window ||
+        filter["#h"]?.length !== 1 ||
+        !filter["#h"][0] ||
+        filter["#e"]?.length !== 1 ||
+        !hex.test(filter["#e"][0] ?? ""),
+    )
   )
     throw invalid();
   const bounds = events.filter((event) => event.kind === 39007);
-  if (!bounds.length)
-    throw new MissingThreadBounds(
-      events.some((event) =>
-        filters.some(
-          (filter) =>
-            filter.kinds?.includes(event.kind) &&
-            event.tags.some(
-              ([key, value]) => key === "h" && value === filter["#h"]?.[0],
-            ) &&
-            event.tags.some(
-              ([key, value]) => key === "e" && value === filter["#e"]?.[0],
-            ),
-        ),
-      ),
-    );
+  if (!bounds.length) throw unserved();
   if (bounds.length !== filters.length) throw invalid();
   const remaining = new Set(bounds);
   for (const filter of filters) {
@@ -137,15 +134,14 @@ export async function verifyThreadWindows(
         ["d", binding],
         ["h", filter["#h"]?.[0]],
         ["e", filter["#e"]?.[0]],
-      ].every(
-        ([key, value]) =>
-          bound.tags.filter(
-            (tag) => tag.length === 2 && tag[0] === key && tag[1] === value,
-          ).length === 1,
+      ].every(([key, value]) =>
+        bound.tags.some(
+          (tag) => tag.length === 2 && tag[0] === key && tag[1] === value,
+        ),
       )
     )
       throw invalid();
-    const { cursor } = threadBounds(bound);
+    const cursor = threadBounds(bound);
     if (
       cursor &&
       filter.until !== undefined &&

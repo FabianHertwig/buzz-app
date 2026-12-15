@@ -1,6 +1,7 @@
 import {
   channelContext,
   mergeReadStates,
+  ownValue,
   READ_STATE_KEYS,
   type ReadState,
 } from "./read-state-model";
@@ -12,8 +13,10 @@ export type CoveredFrontier = (
   frontier: (key: string) => number | undefined,
 ) => string | undefined;
 /** The message a mark is about. Message, thread and thread catch-up marks
- * each name one message (a thread names its root); other marks name none. */
+ * each name one message (a thread names its root), as does a row receipt
+ * (`seen:msg:`); other marks name none. */
 export function markMessage(key: string): string | undefined {
+  if (key.startsWith("seen:msg:")) return key.slice(9) || undefined;
   const separator = key.indexOf(":");
   const kind = key.slice(0, separator);
   return separator > 0 &&
@@ -135,7 +138,7 @@ export function retainRead(
   const nextRecent: Record<string, number> = { ...recent };
   const byUse = ([a, av]: [string, number], [b, bv]: [string, number]) =>
     Number(a.startsWith("seen:")) - Number(b.startsWith("seen:")) ||
-    (nextRecent[b] ?? 0) - (nextRecent[a] ?? 0) ||
+    (ownValue(nextRecent, b) ?? 0) - (ownValue(nextRecent, a) ?? 0) ||
     bv - av ||
     a.localeCompare(b);
   const scoped = [...frontiers].sort(
@@ -223,8 +226,12 @@ export function retainRead(
       pruned = true;
       used -= cost(frontierKey(key), value);
       keys--;
-      if (nextRecent[key] !== undefined)
-        nextRecent[cover] = Math.max(nextRecent[cover] ?? 0, nextRecent[key]);
+      const recentKey = ownValue(nextRecent, key);
+      if (recentKey !== undefined)
+        nextRecent[cover] = Math.max(
+          ownValue(nextRecent, cover) ?? 0,
+          recentKey,
+        );
     }
     if (pruned) select();
   }
@@ -326,12 +333,13 @@ export function retainLocalRead(
     const cover = coveredBy?.(key, (other) =>
       other === key
         ? value
-        : (kept.state.frontiers[other] ?? accepted.get(other)),
+        : (ownValue(kept.state.frontiers, other) ?? accepted.get(other)),
     );
     return (
       cover !== undefined &&
       cover !== key &&
-      (kept.state.frontiers[cover] !== undefined || accepted.has(cover))
+      (ownValue(kept.state.frontiers, cover) !== undefined ||
+        accepted.has(cover))
     );
   };
   const protectedKey = (key: string) =>

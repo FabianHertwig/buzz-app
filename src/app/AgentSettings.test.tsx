@@ -10,8 +10,9 @@ import {
   setRememberAgentsPreference,
 } from "../features/messages/mention-preferences";
 import { ownerChoices } from "../features/agents/prompt-sections";
-import type { Agents } from "../features/agents/service";
+import type { Agents, RegisteredAgentType } from "../features/agents/service";
 import { localStore } from "../features/agents/store";
+import { autoResumes } from "../features/agents/auto-resume";
 import {
   bindKeepAwake,
   keepAwakePreference,
@@ -121,6 +122,75 @@ it("shows the base instructions, kept in the agents' storage", async () => {
   await waitFor(() =>
     expect(ownerChoices(storage)).toEqual({ progress: { mode: "off" } }),
   );
+});
+
+it("resumes interrupted agents without asking only once chosen, kept in the agents' storage", async () => {
+  const user = userEvent.setup();
+  const storage = localStore();
+  const types: never[] = [];
+  const snapshot = { status: "ready", running: [] };
+  const agents = {
+    subscribe: () => () => {},
+    types: () => types,
+    snapshot: () => snapshot,
+    storage,
+  } as unknown as Agents;
+  const view = render(
+    <AgentSettings keepAwakeAvailable={false} agents={agents} />,
+    { wrapper: ToastProvider },
+  );
+  const name = "Resume interrupted agents automatically";
+  expect(screen.getByRole("switch", { name })).not.toBeChecked();
+  expect(autoResumes(storage)).toBe(false);
+  await user.click(screen.getByRole("switch", { name }));
+  expect(autoResumes(storage)).toBe(true);
+  view.unmount();
+  render(<AgentSettings keepAwakeAvailable={false} agents={agents} />, {
+    wrapper: ToastProvider,
+  });
+  expect(screen.getByRole("switch", { name })).toBeChecked();
+  await user.click(screen.getByRole("switch", { name }));
+  expect(autoResumes(storage)).toBe(false);
+});
+
+it("shows only the latest auto-resume choice's failure", async () => {
+  const user = userEvent.setup();
+  const local = localStore();
+  let refuse!: () => void;
+  const storage = {
+    ...local,
+    set: vi.fn(async (key: string, value: string | null) => {
+      if (value === "on") {
+        // The first choice is refused only after the second is saved.
+        await new Promise<void>((_, reject) => {
+          refuse = () => reject(new Error("refused"));
+        });
+      }
+      await local.set(key, value);
+    }),
+  };
+  const types: never[] = [];
+  const snapshot = { status: "ready", running: [] };
+  const agents = {
+    subscribe: () => () => {},
+    types: () => types,
+    snapshot: () => snapshot,
+    storage,
+  } as unknown as Agents;
+  render(<AgentSettings keepAwakeAvailable={false} agents={agents} active />, {
+    wrapper: ToastProvider,
+  });
+  const name = "Resume interrupted agents automatically";
+  await user.click(screen.getByRole("switch", { name }));
+  await user.click(screen.getByRole("switch", { name }));
+  await act(async () => {
+    refuse();
+    await Promise.resolve();
+  });
+  expect(screen.getByRole("switch", { name })).not.toBeChecked();
+  // A toast shows a moment after it is posted.
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  expect(screen.queryByText("Agent preference wasn’t saved")).toBeNull();
 });
 
 it("says when the Mac can't be kept awake and retries the same choice", async () => {
@@ -265,4 +335,47 @@ it("does not prefill when storage cannot be read", () => {
     throw new Error("storage unavailable");
   });
   expect(rememberAgentsPreference()).toBe(false);
+});
+
+it("renders registered agent type behavior controls only while that type is registered", () => {
+  const listeners = new Set<() => void>();
+  let registered: readonly RegisteredAgentType[] = [
+    {
+      key: "example.harness/sample",
+      pluginId: "example.harness",
+      id: "sample",
+      title: "Sample",
+      Behavior: ({ active }: { active: boolean }) => (
+        <div data-testid="type-behavior" data-active={String(active)}>
+          Sample behavior
+        </div>
+      ),
+    } as unknown as RegisteredAgentType,
+  ];
+  const agents = {
+    storage: localStore(),
+    types: () => registered,
+    snapshot: () => ({ status: "ready", running: [] }),
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  } as unknown as Agents;
+  const view = render(<AgentSettings agents={agents} />, {
+    wrapper: ToastProvider,
+  });
+  expect(screen.getByTestId("type-behavior")).toHaveAttribute(
+    "data-active",
+    "true",
+  );
+  view.rerender(<AgentSettings agents={agents} active={false} />);
+  expect(screen.getByTestId("type-behavior")).toHaveAttribute(
+    "data-active",
+    "false",
+  );
+  act(() => {
+    registered = [];
+    for (const listener of listeners) listener();
+  });
+  expect(screen.queryByTestId("type-behavior")).not.toBeInTheDocument();
 });

@@ -44,7 +44,7 @@ export function setRememberAgentsPreference(enabled: boolean): string | null {
 }
 
 /** Remembering mentioned agents as a device setting. */
-export const rememberAgentsSetting: DeviceSetting = {
+export const rememberAgentsSetting = {
   key: "agents.remember_mentioned",
   description:
     "Keep the same agents selected for your next message in this channel or thread.",
@@ -59,4 +59,5 @@ export const rememberAgentsSetting: DeviceSetting = {
   write: (value) => {
     setRememberAgentsPreference(value as boolean);
   },
-};
+  subscribe,
+} as const satisfies DeviceSetting;

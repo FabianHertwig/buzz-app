@@ -1,3 +1,10 @@
+import {
+  docLinkAddress,
+  LEGACY_PLUGIN_ID,
+  PAGE_ID,
+  PLUGIN_ID,
+} from "../../bundled/docs/links";
+import { workingRoute } from "../../bundled/docs/working-route";
 import { relayOrigin } from "../communities/destination";
 
 export type JsonValue =
@@ -92,20 +99,39 @@ export type OpenTarget = Readonly<{ join?: JoinPresentation }> &
         messageId?: string;
         /** Hint only. Resolve the actual root from verified message evidence. */
         threadRootId?: string;
-        /** With threadRootId: the thread opens beside that root, revealed in the
-         * channel timeline even beyond its newest page, as Open in channel asks. */
+        /** Offer the visit to pages after conversation admission: `true` for
+         * an activated message link, `"thread"` for a thread the viewer chose
+         * to open from a row, Activity, a notification or search, offered
+         * only to pages that opt in to thread opens. Routing state, not
+         * address; thread addresses Buzz keeps for its own tabs leave it out. */
+        messageLink?: true | "thread";
+        /** The message is shown in the channel timeline, sought even beyond its
+         * newest page. With threadRootId the thread opens beside its root
+         * there. Without it, messageId is shown with its thread closed,
+         * whatever replies it has, as a thread's channel link asks. */
         context?: "channel";
         /** Presentation within this conversation; never mutation or confirmation state. */
         panel?: "members";
         /** Message selected for the forwarding dialog; never submission state. */
         forward?: string;
-        /** Read-only content selected beside this conversation; never an action. */
-        detail?: Readonly<{ target: string; rootId?: string }>;
+        /** Read-only content selected beside this conversation; never an
+         * action. `channelId` is the conversation it was opened in, when it
+         * is not this one: a panel moved here from a thread of another, read
+         * inline over this one, still acts where it was opened. */
+        detail?: Readonly<{
+          target: string;
+          rootId?: string;
+          channelId?: string;
+        }>;
         /** The thread read inline over this conversation's composer: its
          * root. Presentation only; at most one per conversation. */
         inline?: string;
         /** With inline: the reply a link named, which the thread opens at. */
         inlineMessage?: string;
+        /** With inline: the conversation the thread belongs to, when it is
+         * not this one. A link to it opened it over the conversation it was
+         * chosen in. */
+        inlineChannel?: string;
         /** The one dialog on top of a view: a details message
          * (`messageId`) or a panel such as a profile or a pull request
          * (`target`, opened from a message in `threadId`'s thread). It reads
@@ -477,22 +503,40 @@ export function parseOpenTarget(input: unknown): OpenTarget {
           "channelId",
           "messageId",
           "threadRootId",
+          "messageLink",
           "context",
           "panel",
           "forward",
           "detail",
           "inline",
           "inlineMessage",
+          "inlineChannel",
           "layer",
         ]);
-        if (value.threadRootId !== undefined && value.messageId === undefined)
+        if (
+          (value.threadRootId !== undefined ||
+            value.messageLink !== undefined) &&
+          value.messageId === undefined
+        )
+          throw invalid();
+        if (
+          value.messageLink !== undefined &&
+          value.messageLink !== true &&
+          value.messageLink !== "thread"
+        )
           throw invalid();
         if (
           value.context !== undefined &&
-          (value.context !== "channel" || value.threadRootId === undefined)
+          (value.context !== "channel" || value.messageId === undefined)
         )
           throw invalid();
         if (value.inlineMessage !== undefined && value.inline === undefined)
+          throw invalid();
+        if (
+          value.inlineChannel !== undefined &&
+          (value.inline === undefined ||
+            value.inlineChannel === value.channelId)
+        )
           throw invalid();
         if (
           value.panel !== undefined &&
@@ -501,14 +545,20 @@ export function parseOpenTarget(input: unknown): OpenTarget {
           value.panel !== "shared-sessions"
         )
           throw invalid();
-        let detail: { target: string; rootId?: string } | undefined;
+        let detail:
+          | { target: string; rootId?: string; channelId?: string }
+          | undefined;
         if (value.detail !== undefined) {
           const input = record(value.detail);
-          fields(input, ["target", "rootId"]);
+          fields(input, ["target", "rootId", "channelId"]);
+          if (input.channelId === value.channelId) throw invalid();
           detail = Object.freeze({
             target: text(input.target, /^[!-~]{1,4096}$/),
             ...(input.rootId !== undefined
               ? { rootId: text(input.rootId, hex).toLowerCase() }
+              : {}),
+            ...(input.channelId !== undefined
+              ? { channelId: text(input.channelId, channelPattern) }
               : {}),
           });
         }
@@ -558,6 +608,9 @@ export function parseOpenTarget(input: unknown): OpenTarget {
           ...(value.threadRootId !== undefined
             ? { threadRootId: text(value.threadRootId, hex).toLowerCase() }
             : {}),
+          ...(value.messageLink === true || value.messageLink === "thread"
+            ? { messageLink: value.messageLink }
+            : {}),
           ...(value.context === "channel" ? { context: value.context } : {}),
           ...(value.panel === "members" ? { panel: value.panel } : {}),
           ...(value.forward !== undefined
@@ -570,12 +623,29 @@ export function parseOpenTarget(input: unknown): OpenTarget {
           ...(value.inlineMessage !== undefined
             ? { inlineMessage: text(value.inlineMessage, hex).toLowerCase() }
             : {}),
+          ...(value.inlineChannel !== undefined
+            ? { inlineChannel: text(value.inlineChannel, channelPattern) }
+            : {}),
           ...(layer ? { layer } : {}),
         };
         break;
       }
       default:
         throw invalid();
+    }
+    // The published plugin ID also belongs to an external plugin. Remap only
+    // routes specific to bundled Docs. The unqualified page stays external.
+    if (
+      (target.kind === "page" || target.kind === "plugin") &&
+      target.pluginId === LEGACY_PLUGIN_ID &&
+      target.pageId === PAGE_ID &&
+      (target.kind === "plugin"
+        ? target.params && docLinkAddress(target.params)
+        : target.route?.version === 1 &&
+          target.route.params !== undefined &&
+          workingRoute(target.route.params))
+    ) {
+      target = { ...target, pluginId: PLUGIN_ID };
     }
     if (join !== undefined)
       target = { ...target, join: joinPresentation(join) };
@@ -589,5 +659,11 @@ export function parseOpenTarget(input: unknown): OpenTarget {
 }
 
 export function targetKey(target: OpenTarget): string {
-  return JSON.stringify(parseOpenTarget(target));
+  const normalized = parseOpenTarget(target);
+  if (normalized.kind === "conversation" && normalized.messageLink) {
+    // Link provenance belongs to the visit's routing state, not its address.
+    const { messageLink: _messageLink, ...address } = normalized;
+    return JSON.stringify(address);
+  }
+  return JSON.stringify(normalized);
 }

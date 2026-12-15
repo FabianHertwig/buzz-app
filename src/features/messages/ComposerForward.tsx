@@ -119,11 +119,14 @@ export function ComposerForward({
   session,
   state,
   scope,
+  disabled = false,
   onRemove,
 }: {
   session: RelaySession | undefined;
   state: ReturnType<typeof useComposerForward>;
   scope: string;
+  /** Held with the draft while a send waits, like the editor and files. */
+  disabled?: boolean;
   onRemove(): void;
 }) {
   return (
@@ -132,6 +135,7 @@ export function ComposerForward({
         <IconButton
           aria-label="Remove forwarded message"
           icon={<XIcon size={16} />}
+          disabled={disabled}
           onClick={onRemove}
         />
       </div>

@@ -216,6 +216,19 @@ test.each([
   }
 });
 
+test("names an image over the relay's pixel limit from its 413 text", async () => {
+  const h = await harness(() =>
+    Response.json({ error: "image dimensions too large" }, { status: 413 }),
+  );
+  try {
+    const response = await h.post();
+    expect(response.status).toBe(413);
+    expect(await response.json()).toEqual({ code: "dimensions" });
+  } finally {
+    await h.close();
+  }
+});
+
 test.each([
   [413, "size", 413],
   [401, "denied", 403],

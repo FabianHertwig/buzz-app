@@ -3,7 +3,6 @@
 // Code owns the file; nothing here writes or keeps it.
 import { isMessageTool } from "../../buzz-mcp/session-tools";
 import { readEventBody } from "../../features/agent-harness/turn-records";
-import { readFile } from "../../buzz-mcp/app-client";
 import {
   postedAs,
   promptMessage,
@@ -14,8 +13,8 @@ import {
   type TranscriptItem,
   type TranscriptTurn,
 } from "../../features/agents/activity-transcript";
-import type { Spawn } from "./claude";
 import { readProject, type Start } from "./history";
+import { type ClaudeNative, until } from "./native";
 
 /** The latest turns shown; the file keeps the rest. */
 export const TURN_LIMIT = 50;
@@ -353,30 +352,23 @@ export type SessionsPlace = string | Readonly<{ folder: string }>;
 /** The Claude Code project directory name for the agent's workspace, or
  * undefined when it is too long to be one. */
 export async function workspaceProject(
-  spawn: Spawn,
+  native: ClaudeNative,
   workspace: SessionsPlace,
   signal: AbortSignal,
 ) {
   if (typeof workspace !== "string") return limited(workspace.folder);
-  let directory = "";
-  const process = await spawn("workspace", {
-    cwd: workspace,
-    onStdout: (data) => {
-      directory += data;
-    },
-  });
-  const stop = () => void process.kill();
-  signal.addEventListener("abort", stop, { once: true });
-  if (signal.aborted) stop();
-  const timer = setTimeout(stop, WORKSPACE_TIMEOUT_MS);
-  const code = await process.exited.finally(() => {
-    clearTimeout(timer);
-    signal.removeEventListener("abort", stop);
-  });
-  signal.throwIfAborted();
-  if (code !== 0) throw new Error("Could not find the agent's workspace");
-  return limited(directory.trim());
+  return limited(
+    await until(
+      native.workspace(workspace).catch(() => {
+        throw new Error(FIND_WORKSPACE);
+      }),
+      signal,
+      WORKSPACE_TIMEOUT_MS,
+      FIND_WORKSPACE,
+    ),
+  );
 }
+const FIND_WORKSPACE = "Could not find the agent's workspace";
 const limited = (directory: string) => {
   const project = projectName(directory);
   return project.length > PROJECT_NAME_LIMIT ? undefined : project;
@@ -390,30 +382,28 @@ const PAGE_BUDGET = 2;
 const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 
 /** A session file's size in bytes. */
-async function sizeOf(spawn: Spawn, path: string, signal: AbortSignal) {
-  let output = "";
-  const sizing = await spawn("size", {
-    args: [path],
-    cwd: "~/.claude/projects",
-    onStdout: (data) => {
-      output += data;
-    },
-  });
-  const stop = () => void sizing.kill();
-  signal.addEventListener("abort", stop, { once: true });
-  if (signal.aborted) stop();
-  const code = await sizing.exited.finally(() =>
-    signal.removeEventListener("abort", stop),
-  );
-  const size = Number.parseInt(output, 10);
-  if (code !== 0 || !(size > 0)) throw new Error(`Could not read ${path}`);
-  signal.throwIfAborted();
+async function sizeOf(native: ClaudeNative, path: string, signal: AbortSignal) {
+  const size = await until(native.size(path, PROJECTS), signal);
+  if (!(size > 0)) throw new Error(`Could not read ${path}`);
   return size;
 }
+/** `count` MiB of `path` from MiB `from`. */
+const readPage = (
+  native: ClaudeNative,
+  path: string,
+  signal: AbortSignal | undefined,
+  from: number,
+  count: number,
+) =>
+  until(
+    native.readPage(path, PROJECTS, from * MIB, (from + count) * MIB),
+    signal,
+  );
 
 /** MiB read from the end of a session for its latest turns. */
 const LATEST_MIB = 2;
 const MIB = 1 << 20;
+const PROJECTS = "~/.claude/projects";
 
 /** Each workspace's project, found once for the latest-turn reads. */
 const projects = new Map<string, string | undefined>();
@@ -425,22 +415,14 @@ export const OVERSIZED_READ_MS = 30_000;
 const oversized = new Map<string, number>();
 
 async function readTail(
-  spawn: Spawn,
+  native: ClaudeNative,
   path: string,
   signal: AbortSignal,
   size: number,
   from = Math.max(0, Math.ceil(size / MIB) - LATEST_MIB),
   count = LATEST_MIB,
 ) {
-  const bytes = await readFile(
-    spawn,
-    "~/.claude/projects",
-    path,
-    signal,
-    undefined,
-    "read-page",
-    [String(from), String(count)],
-  );
+  const bytes = await readPage(native, path, signal, from, count);
   const start = from ? bytes.indexOf(10) + 1 : 0;
   return {
     from,
@@ -452,7 +434,7 @@ async function readTail(
 }
 
 export async function readTranscriptPreview(
-  spawn: Spawn,
+  native: ClaudeNative,
   workspace: SessionsPlace,
   conversation: Conversation,
   working: boolean,
@@ -462,12 +444,12 @@ export async function readTranscriptPreview(
   const { sessionId, channelId, root } = conversation;
   if (!sessionId || !/^[\w-]+$/.test(sessionId)) return undefined;
   try {
-    const project = await workspaceProject(spawn, workspace, signal);
+    const project = await workspaceProject(native, workspace, signal);
     if (!project) return undefined;
     const path = `./${project}/${sessionId}.jsonl`;
-    const size = await sizeOf(spawn, path, signal);
+    const size = await sizeOf(native, path, signal);
     if (size <= LATEST_MIB * (1 << 20)) return undefined;
-    const { from, text } = await readTail(spawn, path, signal, size);
+    const { from, text } = await readTail(native, path, signal, size);
     signal.throwIfAborted();
     if (!text) return undefined;
     const boundary = { uncertain: false };
@@ -511,7 +493,7 @@ export async function readTranscriptPreview(
  * {@link OVERSIZED_READ_MS} to read it in full. The same fallback recovers
  * delivered steers when the window omits their turn's opening prompt. */
 export async function readLatestTurns(
-  spawn: Spawn,
+  native: ClaudeNative,
   workspace: SessionsPlace,
   conversation: Conversation,
   working: boolean,
@@ -521,15 +503,15 @@ export async function readLatestTurns(
 ): Promise<TranscriptTurn[] | undefined> {
   // A folder's project is known without a lookup to keep.
   if (typeof workspace === "string" && !projects.has(workspace))
-    projects.set(workspace, await workspaceProject(spawn, workspace, signal));
+    projects.set(workspace, await workspaceProject(native, workspace, signal));
   const project =
     typeof workspace === "string"
       ? projects.get(workspace)
-      : await workspaceProject(spawn, workspace, signal);
+      : await workspaceProject(native, workspace, signal);
   const { sessionId } = conversation;
   if (!project || !sessionId) return undefined;
   const path = `./${project}/${sessionId}.jsonl`;
-  const size = await sizeOf(spawn, path, signal);
+  const size = await sizeOf(native, path, signal);
   const cursor = working && poll?.cursor;
   if (cursor) {
     if (path !== cursor.path || size < cursor.offset) return undefined;
@@ -537,7 +519,7 @@ export async function readLatestTurns(
     const page = Math.floor(cursor.offset / MIB);
     const count = Math.ceil(size / MIB) - page;
     if (count > PAGE_MIB) return undefined;
-    const { bytes } = await readTail(spawn, path, signal, size, page, count);
+    const { bytes } = await readTail(native, path, signal, size, page, count);
     const start = cursor.offset - page * MIB;
     if (bytes.length < start) return undefined;
     const end = bytes.lastIndexOf(10) + 1;
@@ -556,7 +538,7 @@ export async function readLatestTurns(
     poll.cursor = { path, offset: page * MIB + end, turn, last: state.last };
     return turns;
   }
-  const { from, text } = await readTail(spawn, path, signal, size);
+  const { from, text } = await readTail(native, path, signal, size);
   const tooLarge = () => {
     if (!working) return undefined;
     const last = oversized.get(path);
@@ -601,23 +583,13 @@ export async function readLatestTurns(
  * left. Its `start` is the session's first lines even then, which say whose
  * conversation it is. */
 async function readSession(
-  spawn: Spawn,
+  native: ClaudeNative,
   path: string,
   signal: AbortSignal,
   enough: (text: string) => boolean,
 ) {
-  const read = (process?: string, ...args: string[]) =>
-    readFile(
-      spawn,
-      "~/.claude/projects",
-      path,
-      signal,
-      undefined,
-      process,
-      args,
-    );
   try {
-    const bytes = await read();
+    const bytes = await until(native.readFile(path, PROJECTS), signal);
     const text = decode(bytes);
     return { text, end: bytes.length, cut: false, start: async () => text };
   } catch (error) {
@@ -625,17 +597,19 @@ async function readSession(
     if (!/larger than 50 MB/.test(error instanceof Error ? error.message : ""))
       throw error;
   }
-  const size = await sizeOf(spawn, path, signal);
+  const size = await sizeOf(native, path, signal);
   let page = Math.floor((size - 1) / (PAGE_MIB << 20));
   let text = "";
   let end = 0;
   // A page starts partway through a line, which ends the page before it.
   let rest = new Uint8Array();
   for (let pages = 1; page >= 0; page--, pages++) {
-    const chunk = await read(
-      "read-page",
-      String(page * PAGE_MIB),
-      String(PAGE_MIB),
+    const chunk = await readPage(
+      native,
+      path,
+      signal,
+      page * PAGE_MIB,
+      PAGE_MIB,
     );
     if (pages === 1) end = page * (PAGE_MIB << 20) + chunk.length;
     const bytes = new Uint8Array(chunk.length + rest.length);
@@ -651,24 +625,25 @@ async function readSession(
     text,
     end,
     cut,
-    start: async () => (cut ? decode(await read("read-page", "0", "4")) : text),
+    start: async () =>
+      cut ? decode(await readPage(native, path, signal, 0, 4)) : text,
   };
 }
 
 /** The title Claude Code generated for a session (its latest `ai-title`
  * record), or undefined before it has one. */
 export async function readSessionTitle(
-  spawn: Spawn,
+  native: ClaudeNative,
   workspace: SessionsPlace,
   sessionId: string,
   signal: AbortSignal,
 ): Promise<string | undefined> {
-  const project = await workspaceProject(spawn, workspace, signal);
+  const project = await workspaceProject(native, workspace, signal);
   if (!project || !/^[\w-]+$/.test(sessionId)) return undefined;
   let file: string;
   try {
     ({ text: file } = await readSession(
-      spawn,
+      native,
       `./${project}/${sessionId}.jsonl`,
       signal,
       (text) => text.includes('"ai-title"'),
@@ -697,7 +672,7 @@ export async function readSessionTitle(
  * computer has no file for it: deleted, or started in a workspace the agent
  * no longer uses. */
 export async function readTranscript(
-  spawn: Spawn,
+  native: ClaudeNative,
   workspace: SessionsPlace,
   conversation: Conversation,
   working: boolean,
@@ -705,7 +680,7 @@ export async function readTranscript(
   nameOf?: Names,
   poll?: WorkingPoll,
 ): Promise<ClaudeTranscript | undefined> {
-  const project = await workspaceProject(spawn, workspace, signal);
+  const project = await workspaceProject(native, workspace, signal);
   if (!project) return undefined;
   const saved = conversation.sessionId && `${conversation.sessionId}.jsonl`;
   // The agent starts a new session when it cannot resume one, e.g. in
@@ -713,7 +688,7 @@ export async function readTranscript(
   // listing still finds the saved one, and a partly failed search the
   // sessions it did search; the transcript says it may be missing some.
   let failure: unknown;
-  const starts = await readProject(spawn, project).then(
+  const starts = await readProject(native, project).then(
     (state) => {
       failure = state.incomplete;
       return state.starts;
@@ -746,7 +721,7 @@ export async function readTranscript(
     try {
       // Project names start with `-`; GNU base64 would read one as options.
       file = await readSession(
-        spawn,
+        native,
         `./${project}/${name}`,
         signal,
         (text) => claudeTurns(text, session, false).length > TURN_LIMIT,

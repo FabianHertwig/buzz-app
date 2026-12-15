@@ -1,11 +1,18 @@
-import { assert, describe, expect, it, vi } from "vitest";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
+import { cachedRoster } from "./testing";
+import { assert, afterEach, describe, expect, it, vi } from "vitest";
 import { huddleDescription } from "../huddle/lifecycle";
 import { ReadError } from "./errors";
 import { listByteSize } from "./budget";
+import { isStableArray } from "../../shared/freeze-array";
 import { createRelaySession } from "./session";
 import type { LiveCallbacks } from "./live";
-import type { HeadPersistence, SavedStartup } from "./persistence";
-import type { RelayEvent } from "./events";
+import type { HeadPersistence } from "./persistence";
+import { eventDto, type RelayEvent } from "./events";
+import { createChannelStore, FRESH_FOR } from "./store";
+import { createRelayReader } from "./reader";
+import { createProfileDirectory } from "./profile-directory";
 import {
   bounds,
   flush,
@@ -29,6 +36,8 @@ function setup(maxWindows = 2, now = Date.now) {
   return { ...scripted, store, queries: store.session.channels };
 }
 
+afterEach(() => vi.unstubAllEnvs());
+
 describe("channel store", () => {
   it("is unavailable without a transport and rejects bad capacity", () => {
     const store = createRelaySession(null);
@@ -42,6 +51,19 @@ describe("channel store", () => {
     });
     expect(store.session.media("https://x.test/a.png")).toBeUndefined();
     expect(() => createRelaySession(null, { maxWindows: 0 })).toThrow();
+  });
+  it("publishes the members of a Solo chat it is starting as a stable array in a production build", () => {
+    vi.stubEnv("DEV", false);
+    const { queries } = setup();
+    queries.start?.({
+      id: "solo-chat",
+      name: "Work",
+      members: [alice.pubkey],
+      labels: [],
+    });
+    const members = queries.get?.("solo-chat")?.members;
+    expect(members).toEqual([alice.pubkey, viewer.pubkey].sort());
+    expect(members && isStableArray(members)).toBe(true);
   });
   it("loads the roster once, notifies list subscribers, and reports errors without losing state", async () => {
     // Roster and metadata phases have identical asOf values for this dedupe check.
@@ -170,6 +192,7 @@ describe("channel store", () => {
       ]);
       const initial = queries.list().channels[0];
       const other = queries.list().channels[1];
+      const discovered = queries.discoveryRevision?.();
       const listener = vi.fn();
       queries.subscribeList(listener);
       const incoming = message(alice, "dm", "hello", 10);
@@ -181,6 +204,7 @@ describe("channel store", () => {
       expect(direct?.participants).toBe(initial?.participants);
       expect(preview.channels[1]).toBe(other);
       expect(listener).toHaveBeenCalledOnce();
+      expect(queries.discoveryRevision?.()).toBe(discovered);
 
       live.receive([incoming]);
       expect(queries.list()).toBe(preview);
@@ -194,6 +218,7 @@ describe("channel store", () => {
       live.receive([
         roster(relay, "dm", [viewer.pubkey, replacement], 1_700_000_002),
       ]);
+      expect(queries.discoveryRevision?.()).not.toBe(discovered);
       expect(queries.list().channels[0]).not.toBe(direct);
       expect(queries.list().channels[0]).toMatchObject({
         preview: "hello",
@@ -201,6 +226,73 @@ describe("channel store", () => {
         participants: [replacement],
       });
       expect(queries.list().channels[1]).toBe(other);
+    } finally {
+      owner.dispose();
+    }
+  });
+  it("keeps roster listeners quiet while messages only move previews", async () => {
+    const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+    let live!: LiveCallbacks;
+    const owner = createRelaySession(
+      {
+        ...wire.transport,
+        subscribe(callbacks) {
+          live = callbacks;
+          return { update() {}, retry() {}, dispose() {} };
+        },
+      },
+      { now: () => 1_000 },
+    );
+    try {
+      const queries = owner.session.channels;
+      live.receive([
+        roster(relay, "a", [viewer.pubkey]),
+        metadata(relay, "a", "Alpha"),
+        roster(relay, "b", [viewer.pubkey]),
+        metadata(relay, "b", "Beta"),
+      ]);
+      const everything = vi.fn();
+      const structure = vi.fn();
+      queries.subscribeList(everything);
+      queries.subscribeList(structure, { traffic: false });
+      const [alpha, beta] = queries.list().channels;
+
+      queries.ensure("a");
+      const head = wire.pending.find(
+        (read) => read.filters[0]?.["#h"]?.[0] === "a",
+      );
+      assert(head);
+      head.respond([
+        message(alice, "a", "from the head", 10),
+        bounds(relay, "a", "head", { has_more: false, next_cursor: null }),
+      ]);
+      await flush();
+      live.receive([message(alice, "a", "to the open window", 20)]);
+      live.receive([message(alice, "b", "to a closed channel", 30)]);
+
+      expect(queries.list().channels.map((row) => row.preview)).toEqual([
+        "to the open window",
+        "to a closed channel",
+      ]);
+      expect(queries.list().channels[0]).not.toBe(alpha);
+      expect(queries.list().channels[1]).not.toBe(beta);
+      expect(everything).toHaveBeenCalled();
+      expect(structure).not.toHaveBeenCalled();
+
+      live.receive([
+        roster(relay, "b", [viewer.pubkey, alice.pubkey], 1_700_000_001),
+      ]);
+      expect(structure).toHaveBeenCalledOnce();
+
+      const [settledAlpha] = queries.list().channels;
+      live.receive([
+        roster(relay, "0", [viewer.pubkey]),
+        metadata(relay, "0", "0 First"),
+      ]);
+      const rows = queries.list().channels;
+      expect(rows.map((row) => row.id)).toEqual(["0", "a", "b"]);
+      expect(rows[1]).toBe(settledAlpha);
+      expect(structure).toHaveBeenCalledTimes(2);
     } finally {
       owner.dispose();
     }
@@ -488,12 +580,13 @@ describe("channel store", () => {
       expect(queries.window("c").rows.map((row) => row.id)).toEqual([newer.id]);
     });
     it("a read-ahead closure trim forgets the live rows it drops", async () => {
-      const target = row(10);
+      // Assign the same-second rows by ID instead of signing until a random
+      // target happens to sort first: that search has no bounded cost.
+      const first = row(10);
+      const second = message(alice, "c", "late", 10);
+      const target = first.id < second.id ? first : second;
+      const late = target === first ? second : first;
       const edit = on(40003, target, "edited");
-      // A late send in the oldest second, sorting below the row paged to.
-      let late = message(alice, "c", "late", 10);
-      for (let n = 0; late.id < target.id; n++)
-        late = message(alice, "c", `late ${n}`, 10);
       const { queries, take, live, scripted } = await opened({
         maxHistoryBytes: listByteSize([newer, late, target, edit]) - 1,
       });
@@ -711,6 +804,48 @@ describe("channel store", () => {
         expect(auxRead()?.filters[0]).toMatchObject({ until: 20 });
       },
     );
+    it("records a delayed head denial at the request start", async () => {
+      const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
+      let clock = 1_000;
+      let recordedAt: number | undefined;
+      const persistence: HeadPersistence = {
+        async read() {
+          return [];
+        },
+        async write() {},
+        async remove() {},
+        async retain() {},
+        async clear() {},
+        close() {},
+        roster: {
+          async author() {
+            return undefined;
+          },
+          async read() {
+            return undefined;
+          },
+          async write(_source, _changes, removals) {
+            recordedAt = removals?.get("c")?.observedAt;
+          },
+          forgetBaseline() {},
+        },
+      };
+      const owner = createRelaySession(scripted.transport, {
+        now: () => clock,
+        persistence,
+      });
+      try {
+        owner.session.channels.ensure("c");
+        const request = scripted.next();
+        expect(request.filters[0]?.["#h"]).toEqual(["c"]);
+        clock = 2_000;
+        request.fail(new ReadError("denied", "Forbidden", 403));
+        await flush();
+        expect(recordedAt).toBe(1_000);
+      } finally {
+        owner.dispose();
+      }
+    });
     it("reads a refused aux read again when its retry hint expires", async () => {
       const { queries, take, page } = await opened();
       await page(newer, row(10));
@@ -983,7 +1118,7 @@ describe("channel store", () => {
       expect(row(older[1])?.reactions).toEqual([]);
     },
   );
-  it("replaces paged rows with a revisit head that meets only their live tail", async () => {
+  it("replaces paged rows with a revisit head that meets only their live tail, dropping live rows below its cursor", async () => {
     const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
     let live!: LiveCallbacks;
     let clock = 1_000_000;
@@ -1029,78 +1164,12 @@ describe("channel store", () => {
       }),
     ]);
     await flush();
-    // The stream delivers a row; what it missed before it is unknown.
-    live.receive([stray, tail]);
-    queries.ensure("d");
-    await flush();
-    scripted.pending.length = 0;
-    clock += 61_000;
-    queries.ensure("c");
-    const revisit = scripted.pending.find(
-      (entry) => entry.filters[0]?.top_level && !entry.filters[0]?.until,
-    );
-    assert(revisit);
-    revisit.respond([
-      latest,
-      tail,
-      bounds(relay, "c", "head", {
-        has_more: true,
-        next_cursor: { created_at: 30, id: tail.id },
-      }),
-    ]);
-    await flush();
-    expect(queries.window("c").rows.map((row) => row.id)).toEqual([
-      tail.id,
-      latest.id,
-    ]);
-  });
-  it("a revisit head drops live rows below its cursor in the cursor's second", async () => {
-    const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
-    let live!: LiveCallbacks;
-    let clock = 1_000_000;
-    const queries = createRelaySession(
-      {
-        ...scripted.transport,
-        subscribe(callbacks) {
-          live = callbacks;
-          return { update() {}, retry() {}, dispose() {} };
-        },
-      },
-      { prepared: true, now: () => clock },
-    ).session.channels;
-    live.receive([roster(relay, "c", [viewer.pubkey])]);
-    queries.ensure("c");
-    const [older, head, latest] = [5, 10, 40].map((at) =>
-      message(alice, "c", `at ${at}`, at),
-    );
     // Relay order at a tie is ID ascending: `after` sorts below the cursor.
-    const [tail, after] = ["a", "c"]
-      .map((name) => message(alice, "c", name, 30))
-      .sort((a, b) => a.id.localeCompare(b.id));
-    assert(older && head && latest && tail && after);
-    scripted.next().respond([
-      head,
-      bounds(relay, "c", "head", {
-        has_more: true,
-        next_cursor: { created_at: 10, id: head.id },
-      }),
-    ]);
-    await flush();
-    queries.loadOlder("c");
-    const page = scripted.pending.find(
-      (entry) => entry.filters[0]?.until && !entry.filters[0]?.include_aux,
-    );
-    assert(page);
-    scripted.pending.splice(scripted.pending.indexOf(page), 1);
-    page.respond([
-      older,
-      bounds(relay, "c", `10:${head.id}`, {
-        has_more: false,
-        next_cursor: null,
-      }),
-    ]);
-    await flush();
-    live.receive([tail, after]);
+    let after = message(alice, "c", "after", 30);
+    for (let n = 0; after.id < tail.id; n++)
+      after = message(alice, "c", `after ${n}`, 30);
+    // The stream delivers rows; what it missed before them is unknown.
+    live.receive([stray, tail, after]);
     queries.ensure("d");
     await flush();
     scripted.pending.length = 0;
@@ -1662,6 +1731,27 @@ describe("channel store", () => {
     ]);
     store.dispose();
   });
+  it("changes its retained revision whenever a window's events may differ, and only then", async () => {
+    const { queries, store, next } = setup(2);
+    const first = store.retainedRevision();
+    expect(store.retainedRevision()).toBe(first);
+    queries.ensure("b");
+    const read = next();
+    // A window that has not loaded yet still counts as retained.
+    const opened = store.retainedRevision();
+    expect(opened).not.toBe(first);
+    const loaded = message(alice, "b", "hello", 1);
+    read.respond([
+      loaded,
+      bounds(relay, "b", "head", { has_more: false, next_cursor: null }),
+    ]);
+    await flush();
+    const after = store.retainedRevision();
+    expect(after).not.toBe(opened);
+    expect(queries.window("b").rows.map((row) => row.id)).toEqual([loaded.id]);
+    expect(store.retainedRevision()).toBe(after);
+    store.dispose();
+  });
   it("evicts the least recently ensured window beyond capacity, aborting its request and rejecting late results", async () => {
     const { queries, store, next, pending } = setup(2);
     const evicted = vi.fn();
@@ -1957,13 +2047,10 @@ it.each([
     );
     const persistence: HeadPersistence = {
       read: async () => [],
-      readStartup: async () => ({
-        discovery: {
-          savedAt: Date.now(),
-          relayAuthor: relay.pubkey,
-          events: [cached, metadata(relay, "alpha", "Alpha")],
-        },
-      }),
+      roster: cachedRoster(relay.pubkey, [
+        cached,
+        metadata(relay, "alpha", "Alpha"),
+      ]),
       writeStartup: async () => {},
       write: async () => {},
       remove: async () => {},
@@ -2000,16 +2087,10 @@ it("keeps a cached denial and never reads for a channel it does not authorize", 
   // fresh relay roster confirms it.
   const persistence: HeadPersistence = {
     read: async () => [],
-    readStartup: async () => ({
-      discovery: {
-        savedAt: Date.now(),
-        relayAuthor: relay.pubkey,
-        events: [
-          roster(relay, "alpha", [viewer.pubkey]),
-          metadata(relay, "alpha", "Alpha"),
-        ],
-      },
-    }),
+    roster: cachedRoster(relay.pubkey, [
+      roster(relay, "alpha", [viewer.pubkey]),
+      metadata(relay, "alpha", "Alpha"),
+    ]),
     writeStartup: async () => {},
     write: async () => {},
     remove: async () => {},
@@ -2068,10 +2149,12 @@ it("keeps a cached denial and never reads for a channel it does not authorize", 
     owner.dispose();
   }
 });
-it("writes one startup snapshot with the final content after a burst of discovery batches", () => {
+it("coalesces ordinary roster batches and writes only the latest nonmember evidence", () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
-  const writeStartup = vi.fn(async (_patch: SavedStartup) => {});
+  const write = vi.fn<NonNullable<HeadPersistence["roster"]>["write"]>(
+    async () => {},
+  );
   let live!: LiveCallbacks;
   const owner = createRelaySession(
     {
@@ -2084,8 +2167,7 @@ it("writes one startup snapshot with the final content after a burst of discover
     {
       persistence: {
         read: async () => [],
-        readStartup: async () => undefined,
-        writeStartup,
+        roster: { ...cachedRoster(relay.pubkey), write },
         write: async () => {},
         remove: async () => {},
         retain: async () => {},
@@ -2097,90 +2179,94 @@ it("writes one startup snapshot with the final content after a burst of discover
   );
   try {
     const ids = ["a", "b", "c", "d"];
-    for (const channel of ids)
-      live.receive([roster(relay, channel, [viewer.pubkey])]);
+    for (const id of ids) live.receive([roster(relay, id, [viewer.pubkey])]);
     live.receive([metadata(relay, "a", "Alpha")]);
+    const churn = Array.from({ length: 5 }, (_, i) =>
+      roster(relay, "open", [alice.pubkey], 1_700_000_100 + i),
+    );
+    for (const event of churn) live.receive([event]);
     vi.advanceTimersByTime(499);
-    expect(writeStartup).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
-    expect(writeStartup).toHaveBeenCalledTimes(1);
-    const [patch] = writeStartup.mock.calls[0] ?? [];
-    assert(patch);
-    const saved = (patch.discovery?.events ?? []) as RelayEvent[];
-    expect(
-      saved.map((event) => [event.kind, event.tags[0]?.[1]]).sort(),
-    ).toEqual([
-      [39000, "a"],
-      [39002, "a"],
-      [39002, "b"],
-      [39002, "c"],
-      [39002, "d"],
+    expect(write).toHaveBeenCalledTimes(1);
+    const first = write.mock.calls[0];
+    assert(first);
+    const [, changes, removals] = first;
+    expect([...changes.keys()].sort()).toEqual(ids);
+    expect(changes.get("a")?.events.map(({ kind }) => kind)).toEqual([
+      39002, 39000,
     ]);
+    expect([...(removals?.keys() ?? [])]).toEqual(["open"]);
+    expect(removals?.get("open")?.version?.id).toBe(churn.at(-1)?.id);
     vi.advanceTimersByTime(5_000);
-    expect(writeStartup).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(1);
   } finally {
     vi.useRealTimers();
     owner.dispose();
   }
 });
-it("rewrites the startup snapshot only when its roster changes or ages", () => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+it("saves complete omissions immediately and retries them after a failed write", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
-  const writeStartup = vi.fn(async (_patch: SavedStartup) => {});
-  let live!: LiveCallbacks;
-  const owner = createRelaySession(
-    {
-      ...wire.transport,
-      subscribe(callbacks) {
-        live = callbacks;
-        return { update() {}, retry() {}, dispose() {} };
+  const savedRosters: string[][] = [];
+  let failSave = false;
+  const owner = createRelaySession(wire.transport, {
+    prepared: true,
+    persistence: {
+      read: async () => [],
+      write: async () => {},
+      remove: async () => {},
+      retain: async () => {},
+      clear: async () => {},
+      close: () => {},
+      roster: {
+        author: async () => undefined,
+        read: async () => undefined,
+        async write(_source, _changes, _removals, complete) {
+          if (complete) savedRosters.push([...complete.ids].sort());
+          if (failSave) throw new Error("Quota exceeded");
+        },
+        forgetBaseline() {},
       },
     },
-    {
-      persistence: {
-        read: async () => [],
-        readStartup: async () => undefined,
-        writeStartup,
-        write: async () => {},
-        remove: async () => {},
-        retain: async () => {},
-        clear: async () => {},
-        close: () => {},
-      },
-      prepared: true,
-    },
-  );
-  const discoveryWrites = () =>
-    writeStartup.mock.calls.filter(([patch]) => patch.discovery).length;
+  });
+  const channels = owner.session.channels;
+  const alpha = [
+    roster(relay, "a", [viewer.pubkey]),
+    metadata(relay, "a", "Alpha"),
+  ];
+  const beta = [
+    roster(relay, "b", [viewer.pubkey]),
+    metadata(relay, "b", "Beta"),
+  ];
   try {
-    const first = roster(relay, "a", [viewer.pubkey]);
-    live.receive([first]);
-    vi.advanceTimersByTime(500);
-    expect(discoveryWrites()).toBe(1);
-    // Catch-up delivers the same version again.
-    live.receive([first]);
-    vi.advanceTimersByTime(500);
-    expect(discoveryWrites()).toBe(1);
-    live.receive([roster(relay, "b", [viewer.pubkey])]);
-    vi.advanceTimersByTime(500);
-    expect(discoveryWrites()).toBe(2);
-    // An unchanged roster is written again after ten minutes, and after the
-    // clock moves back, so restore never meets a stale or future copy.
-    vi.advanceTimersByTime(599_000);
-    live.receive([first]);
-    vi.advanceTimersByTime(500);
-    expect(discoveryWrites()).toBe(2);
-    vi.advanceTimersByTime(500);
-    live.receive([first]);
-    vi.advanceTimersByTime(500);
-    expect(discoveryWrites()).toBe(3);
-    vi.setSystemTime(Date.now() - 60_000);
-    live.receive([first]);
-    vi.advanceTimersByTime(500);
-    expect(discoveryWrites()).toBe(4);
+    channels.ensureList();
+    wire.next().respond([...alpha, ...beta]);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(channels.list().rosterAsOf).toBeDefined();
+    expect(savedRosters).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(savedRosters).toEqual([["a", "b"]]);
+
+    failSave = true;
+    channels.refreshList?.();
+    wire.next().respond(alpha);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(savedRosters).toEqual([["a", "b"], ["a"]]);
+
+    failSave = false;
+    const refresh = channels.refreshRoster?.("a");
+    wire
+      .next()
+      .respond([
+        roster(relay, "a", [viewer.pubkey, alice.pubkey], 1_700_000_010),
+      ]);
+    await refresh;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(savedRosters).toEqual([["a", "b"], ["a"], ["a"]]);
   } finally {
-    vi.useRealTimers();
     owner.dispose();
+    vi.useRealTimers();
   }
 });
 it.each([
@@ -2194,8 +2280,6 @@ it.each([
   const owner = createRelaySession(scripted.transport, {
     persistence: {
       read: async () => [],
-      readStartup: async () => undefined,
-      writeStartup: async () => {},
       readProfiles: async () => [],
       writeProfiles,
       write: async () => {},
@@ -2263,17 +2347,10 @@ it.each([
     const owner = createRelaySession(scripted.transport, {
       persistence: {
         read: async () => [],
-        readStartup: async () => ({
-          discovery: {
-            savedAt: Date.now(),
-            relayAuthor: relay.pubkey,
-            events: [
-              roster(relay, "alpha", [viewer.pubkey]),
-              metadata(relay, "alpha", "Alpha"),
-            ],
-          },
-        }),
-        writeStartup: async () => {},
+        roster: cachedRoster(relay.pubkey, [
+          roster(relay, "alpha", [viewer.pubkey]),
+          metadata(relay, "alpha", "Alpha"),
+        ]),
         readProfiles: async () => [],
         writeProfiles: async () => {},
         write: async () => {},
@@ -2891,5 +2968,155 @@ it("settles a metadata retry during quota cooldown without issuing another read"
   } finally {
     store.dispose();
     clock.mockRestore();
+  }
+});
+
+it("re-reads an unchanged head as it was and a changed one with its change", async () => {
+  let clock = 1_000_000;
+  const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const store = createRelaySession(scripted.transport, {
+    prepared: true,
+    now: () => clock,
+  });
+  const queries = store.session.channels;
+  try {
+    queries.ensureList();
+    scripted
+      .next()
+      .respond([
+        roster(relay, "a", [viewer.pubkey]),
+        metadata(relay, "a", "A"),
+      ]);
+    await flush();
+    const first = message(alice, "a", "first", 10);
+    const second = message(alice, "a", "second", 20);
+    const edit = signed(alice, {
+      kind: 40003,
+      content: "second, edited",
+      created_at: 30,
+      tags: [
+        ["h", "a"],
+        ["e", second.id],
+      ],
+    });
+    // Each read returns new verified copies, as a relay transport does.
+    const readHead = async (...events: RelayEvent[]) => {
+      clock += FRESH_FOR;
+      queries.prepare?.("a");
+      const read = scripted.pending.find(
+        (entry) => entry.filters[0]?.["#h"]?.[0] === "a",
+      );
+      assert(read);
+      scripted.pending.splice(scripted.pending.indexOf(read), 1);
+      read.respond([
+        ...events.map((event) => eventDto(JSON.parse(JSON.stringify(event)))),
+        bounds(relay, "a", "head", { has_more: false, next_cursor: null }),
+      ]);
+      await flush();
+      return queries.list().channels.find((channel) => channel.id === "a")
+        ?.preview;
+    };
+    expect(await readHead(first, second)).toBe("second");
+    expect(await readHead(first, second)).toBe("second");
+    expect(await readHead(first, second, edit)).toBe("second, edited");
+    expect(await readHead(first, second, edit)).toBe("second, edited");
+    expect(await readHead(first)).toBe("first");
+  } finally {
+    store.dispose();
+  }
+});
+
+it("reuses a head's event copies and takes the latest signed bounds", async () => {
+  setFlagsFromString("--expose-gc");
+  const collect = runInNewContext("gc") as () => void;
+  let clock = 1_000_000;
+  const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
+  // The channel store alone: a session also keeps copies, as unread
+  // evidence and recent events.
+  const { reader, dispose } = createRelayReader(scripted.transport);
+  const profiles = createProfileDirectory(reader);
+  const store = createChannelStore(
+    {
+      read: (filters, settings) => reader.read(filters, settings),
+      viewer: viewer.pubkey,
+      relayAuthor: relay.pubkey,
+      media: () => undefined,
+      revokeAccess: (commit) => commit(),
+      visible: (events) => events,
+    },
+    profiles,
+    { prepared: true, now: () => clock },
+  );
+  const queries = store.queries;
+  try {
+    queries.ensureList();
+    scripted
+      .next()
+      .respond([
+        roster(relay, "a", [viewer.pubkey]),
+        metadata(relay, "a", "A"),
+      ]);
+    await flush();
+    const events = Array.from({ length: 50 }, (_, index) =>
+      message(alice, "a", `message ${index}`, 10 + index),
+    );
+    const oldest = events[0];
+    assert(oldest);
+    const latestBounds = bounds(relay, "a", "head", {
+      has_more: true,
+      next_cursor: { created_at: oldest.created_at, id: oldest.id },
+    });
+    const copies = new Map<string, WeakRef<RelayEvent>[]>();
+    // Each read returns new verified copies, as a relay transport does.
+    const readHead = async (last: boolean) => {
+      clock += FRESH_FOR;
+      queries.prepare?.("a");
+      const read = scripted.pending.find(
+        (entry) => entry.filters[0]?.["#h"]?.[0] === "a",
+      );
+      assert(read);
+      scripted.pending.splice(scripted.pending.indexOf(read), 1);
+      const page = events.map((event) => {
+        const copy = eventDto(JSON.parse(JSON.stringify(event)));
+        copies.set(copy.id, [
+          ...(copies.get(copy.id) ?? []),
+          new WeakRef(copy),
+        ]);
+        return copy;
+      });
+      read.respond(
+        last
+          ? [latestBounds, ...page]
+          : [
+              ...page,
+              bounds(relay, "a", "head", {
+                has_more: false,
+                next_cursor: null,
+              }),
+            ],
+      );
+      await flush();
+      // A pending profile read holds its head until it answers.
+      for (const other of scripted.pending.splice(0)) other.respond([]);
+      await flush();
+      return queries.list().channels.find((channel) => channel.id === "a")
+        ?.preview;
+    };
+    for (let read = 0; read < 20; read += 1)
+      expect(await readHead(read === 19)).toBe("message 49");
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    collect();
+    const reachable = [...copies.values()].map((refs) =>
+      refs.flatMap((ref, read) => (ref.deref() ? [read] : [])),
+    );
+    expect(reachable).toEqual(events.map(() => [0]));
+    queries.ensure("a");
+    expect(queries.window("a").hasMore).toBe(true);
+    expect(store.retainedEvent(latestBounds.id)).toBe(latestBounds);
+  } finally {
+    store.dispose();
+    profiles.dispose();
+    dispose();
   }
 });

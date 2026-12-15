@@ -92,11 +92,47 @@ const listed = ({ name, description, inputSchema }: AddedTool): Listed => ({
  * never grows what every turn carries. */
 export type SessionTool = Listed & Readonly<{ load: "always" | "search" }>;
 
+/** Buzz tools most turns don't use, which a session finds by search. */
+const SEARCHED = new Set([
+  "buzz_help",
+  "agent_types",
+  "agent_create",
+  "agent_update",
+  "agent_read",
+  "team_read",
+  "team_update",
+  "pin",
+  "workspace_list",
+  "workspace_conversations",
+  "conversation_workspace",
+  "channel_create",
+  "channel_move",
+  "channel_update",
+  "channel_join",
+  "channel_leave",
+  "channel_archive",
+  "channel_unarchive",
+  "channel_delete",
+  "member_list",
+  "member_add",
+  "member_remove",
+  "notes_rm",
+  "canvas_get",
+  "canvas_set",
+  "canvas_history",
+  "canvas_restore",
+  "repo",
+  "tabs",
+]);
+
 /** The tools a session lists: the Buzz tools, then those plugins add. */
 export const sessionTools = (
   added: readonly AddedTool[] = [],
 ): readonly SessionTool[] => [
-  ...TOOLS.map((tool) => ({ ...tool, load: "always" as const })),
+  ...TOOLS.map((tool) => ({
+    ...tool,
+    load: SEARCHED.has(tool.name) ? ("search" as const) : ("always" as const),
+  })),
   ...ATTENTION_TOOLS.map((tool) => ({ ...tool, load: "search" as const })),
   ...SOLO_WORKER_TOOLS.map((tool) => ({ ...tool, load: "search" as const })),
   ...PLUGIN_TOOLS.map((tool) => ({ ...tool, load: "search" as const })),
@@ -112,7 +148,7 @@ export function sessionHint(added: readonly AddedTool[] = []) {
   const plugins = added.length
     ? " and tools from enabled plugins. Search by capability to discover specific plugin tools"
     : "";
-  return `Read and act in Buzz as this agent. Search for the rest when you need them: your attention (Interests, event watches and timers; interest_set and watch_add say how they work), this device's plugins (plugin_list; install, update, enable and remove are requests your owner confirms)${plugins}. To answer from Buzz history, you can search again with a reformulated query or other filters when the results don't answer the question.`;
+  return `Read and act in Buzz as this agent. Search for the rest when you need them: agents and teams (read, types, drafts), canvases, channel admin and members, workspaces, repos, tabs, pins, product help, your attention (Interests, event watches and timers; interest_set and watch_add say how they work), this device's plugins (plugin_list; install, update, enable and remove are requests your owner confirms)${plugins}. To answer from Buzz history, you can search again with a reformulated query or other filters when the results don't answer the question.`;
 }
 
 /** Changes when the added tools change, so a session that keeps the list it

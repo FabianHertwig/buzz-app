@@ -16,6 +16,11 @@ Preview GitHub repositories, pull requests, issues, and commits without leaving 
    Links**, turn off **Open GitHub links in Buzz** to open links and the linked-PR
    shortcut in your browser instead. This choice is saved on this device; pull
    request indicators and agent tools stay enabled.
-2. On a pull request, switch between **Discussion** and **Checks**.
+2. A pull request's **Summary** shows its checklist, its description, and its
+   conversation below: comments, reviews and what happened to it, oldest
+   first. With the `gh` CLI signed in, add a comment at the end.
 3. Switch a pull request from **Summary** to **Changes** to read its diff.
 4. Choose **Open on GitHub** to see the full page.
+5. A link to a file shows the file's name and opens the whole file in a
+   panel. A link to lines also gets a card with those lines under the
+   message.

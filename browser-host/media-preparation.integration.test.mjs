@@ -57,6 +57,41 @@ test("tiled HEIC preparation preserves the full image dimensions", async () => {
   );
 }, 30_000);
 
+test("HEIC preparation scales photos over the relay's pixel limit", async () => {
+  const version = mediaToolVersion("ffmpeg");
+  if (version === null) return;
+  const major = /^ffmpeg version n?(\d+)\./.exec(version)?.[1];
+  if (!major || Number(major) < 8) {
+    console.warn("skipping large HEIC conversion: ffmpeg 8+ required");
+    return;
+  }
+  // 6000x5000, a 30 megapixel tile grid.
+  const bytes = await readFile(
+    new URL("../tests/fixtures/media/large.heic", import.meta.url),
+  );
+  const req = Readable.from([bytes]);
+  req.headers = { "x-attachment-name": "large.heic" };
+  if (mediaToolVersion("ffprobe") === null) return;
+  await prepareMedia(req, new AbortController().signal, async (path, type) => {
+    expect(type).toBe("image/jpeg");
+    // Check with an independent decoder, not the parser under test.
+    const dimensions = execFileSync(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=width,height",
+        "-of",
+        "csv=p=0",
+        path,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(dimensions.trim()).toBe("5477,4564");
+  });
+}, 30_000);
+
 test("video preparation shrinks Retina screen recordings into the relay envelope", async () => {
   if (mediaToolVersion("ffmpeg") === null) return;
   if (mediaToolVersion("ffprobe") === null) return;

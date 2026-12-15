@@ -20,6 +20,7 @@ it("loads the broker's Vite config without native-compatibility warnings", () =>
       "-e",
       `
           import assert from 'node:assert/strict';
+          import childProcess from 'node:child_process';
           import fs, { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
           import { syncBuiltinESMExports } from 'node:module';
           import { tmpdir } from 'node:os';
@@ -30,6 +31,16 @@ it("loads the broker's Vite config without native-compatibility warnings", () =>
           // Load the real config with isolated .env files, never personal settings.
           const directory = mkdtempSync(join(tmpdir(), 'buzz-vite-config-'));
           const cwd = process.cwd();
+          // All config cases share one unchanged checkout. Reuse its Git reads;
+          // dirty/clean transitions have separate build-identity coverage.
+          const execFile = childProcess.execFileSync;
+          const gitResults = new Map();
+          childProcess.execFileSync = (file, args, options) => {
+            if (file !== 'git') return execFile(file, args, options);
+            const key = JSON.stringify(args);
+            if (!gitResults.has(key)) gitResults.set(key, execFile(file, args, options));
+            return gitResults.get(key);
+          };
           // Feed the build a fixture independently of the distributor's file.
           const gatewayListPath = join(cwd, 'src/bundled/org-gateways.json');
           const readFile = fs.readFileSync;
@@ -68,6 +79,24 @@ it("loads the broker's Vite config without native-compatibility warnings", () =>
             // reuse the loaded factory without rebuilding its module graph.
             const { default: config } = await import(pathToFileURL(configFile).href);
             const configure = (env) => config({ isSsrBuild: false, isPreview: false, ...env });
+            // The install-only selector is distributor configuration, not policy JSON.
+            const selectorInput = 'BUZZ_BUILD_INSTALL_ONLY_RECOMMENDATIONS';
+            const selectorDefine = 'import.meta.env.VITE_BUZZ_INSTALL_ONLY_RECOMMENDATIONS';
+            const selectors = JSON.stringify([{ source: 'Example Org', id: 'example.notes' }]);
+            delete process.env[selectorInput];
+            writeFileSync('.env.local', selectorInput + "='" + selectors + "'");
+            writeFileSync('.env.production', selectorInput + '=invalid-mode-file');
+            const selected = await configure({ command: 'build', mode: 'production' });
+            assert.equal(selected.define[selectorDefine], JSON.stringify(selectors));
+            process.env[selectorInput] = '';
+            const optedOut = await configure({ command: 'build', mode: 'production' });
+            assert.equal(optedOut.define[selectorDefine], JSON.stringify(''));
+            process.env[selectorInput] = 'invalid-selector-value';
+            await assert.rejects(configure({ command: 'build', mode: 'production' }), error =>
+              /Install-only recommendations/.test(error.message) && !error.message.includes('invalid-selector-value'));
+            delete process.env[selectorInput];
+            rmSync('.env.local');
+            rmSync('.env.production');
             for (const command of ['serve', 'build']) {
               for (const setting of [undefined, '', '0', '1', 'true', 'invalid']) {
                 if (setting === undefined) delete process.env.BUZZ_DEV_NOTIFICATIONS;
@@ -391,6 +420,7 @@ it("loads the broker's Vite config without native-compatibility warnings", () =>
               /BUZZ_DEV_OPEN_RELAY=1 requires BUZZ_RELAY_URL/,
             );
           } finally {
+            childProcess.execFileSync = execFile;
             fs.readFileSync = readFile;
             syncBuiltinESMExports();
             process.chdir(cwd);

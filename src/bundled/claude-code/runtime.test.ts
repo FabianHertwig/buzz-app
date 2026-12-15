@@ -1,3 +1,4 @@
+import { claudeConfigRead, claudeSnapshot } from "./inherited";
 import type { SectionChoices } from "../../features/agent-harness/sections/choices";
 import { createHash } from "node:crypto";
 import { matchFilters } from "nostr-tools/filter";
@@ -16,7 +17,7 @@ import {
 import { type AgentKey, pubkeyOf } from "../../features/agents/membership";
 import { withLatest } from "../../features/agents/TranscriptPanel";
 import { ownerReads } from "../../features/agents/reads";
-import { localStore } from "../../features/agents/state";
+import { fileStore, localStore } from "../../features/agents/state";
 import {
   PROMPTS_BUDGET,
   sessionPrompts,
@@ -26,7 +27,7 @@ import type {
   AgentHandle,
   Delivery,
 } from "../../features/agents/service";
-import type { Host } from "../../features/host/service";
+import type { Host, HostFileWrites } from "../../features/host/service";
 import { VECTOR_PROFILE } from "../../features/agents/gateway/vectors";
 import { ELSEWHERE, PROTECTED, UNAPPLIED } from "./attribution";
 import type { AgentProtection } from "../../features/agent-protection/service";
@@ -45,13 +46,22 @@ import {
   STANDALONE_PREFIX,
   standaloneSessions,
 } from "../../features/agents/standalone-sessions";
-import { CLAUDES, type FakeClaude, fakeSpawn, flush } from "./claude-testing";
+import {
+  CLAUDES,
+  type FakeClaude,
+  fakeSpawn,
+  flush,
+  fsHost,
+  nativeFor,
+} from "./claude-testing";
+import { tmpdir } from "node:os";
 import {
   RESUMED_PROMPT,
   TOP_LEVEL_MENTION_PROMPT,
   TOP_LEVEL_PROMPT,
 } from "../../buzz-mcp/prompt";
 import { ClaudeRuntime, config, DEFAULT_CONFIG, modelName } from "./runtime";
+import { formatClaudeTurnError } from "./turn-errors";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
 import {
   AgentSessions,
@@ -157,6 +167,10 @@ function setup(
     /** The agent's route for a session control. */
     gatewayRoute?: ConstructorParameters<typeof ClaudeRuntime>[14];
     resolveDirectory?: Host["resolveDirectory"];
+    readFile?: Host["readFile"];
+    /** The private-folder calls the launch's MCP file takes. */
+    files?: Pick<Host, "privateFolder" | "listEntries"> &
+      Pick<HostFileWrites, "writeFile" | "removeFile">;
     /** Claude processes the host runs at once before it refuses one, as it
      * refuses past its limit on all plugins' processes. */
     claudeLimit?: number;
@@ -238,10 +252,31 @@ function setup(
     }
     return process;
   };
+  // The host's typed calls: the workspace resolves to /Users/me/.buzz and a
+  // session's saved title is its only file.
+  const native = nativeFor({
+    ...fsHost(tmpdir()),
+    resolveDirectory: async (path) => {
+      // Claude's own folders hold no history here.
+      if (path.startsWith("~/.claude"))
+        throw new Error(`Could not find ${path}`);
+      return "/Users/me/.buzz";
+    },
+    readFile: async () =>
+      Buffer.from(
+        options.title
+          ? `${JSON.stringify({ type: "ai-title", aiTitle: options.title })}\n`
+          : "",
+      ),
+    envPresent: () => fake.inheritedHeaders(),
+  });
   const host = {
     spawn,
     request: vi.fn(),
     resolveDirectory: options.resolveDirectory,
+    native,
+    ...(options.readFile && { readFile: options.readFile }),
+    ...options.files,
   } as unknown as Host;
   const read = vi.fn(async (_filters: readonly ReadFilter[]) => thread);
   const memoryRead = vi.fn(
@@ -438,6 +473,7 @@ function setup(
     fake.processes.filter((process) => CLAUDES.has(process.id));
   return {
     runtime,
+    native,
     transcriptReaders,
     spawns,
     added,
@@ -514,7 +550,7 @@ it("hands a mention to its thread's session", async () => {
       content: "Build is red",
     }),
   );
-  expect(prompt).toContain(`Request: ${quoted("@Claude can you look?")}`);
+  expect(prompt).not.toContain("\nRequest: ");
   expect(promptContent(prompt)).toBe("@Claude can you look?");
   expect(prompt).not.toContain(RESUMED_PROMPT);
   // The process holds no key: it acts through the tools.
@@ -1110,50 +1146,6 @@ it("tells a turn a reload stopped to carry on where it left off", async () => {
   expect(prompt).toContain(RESUMED_PROMPT);
 });
 
-it("ends a turn's prompt with the notes plugins left for it in its channel", async () => {
-  const mention = message("2", "@Claude go on", {
-    tags: [
-      ["h", channel],
-      ["p", self],
-    ],
-  });
-  const { deliver, claudes, agent } = setup([mention]);
-  const notes = vi.fn((at: string) =>
-    at === channel ? ["(I interrupted your reply)"] : [],
-  );
-  await deliver({ type: "mention", event: mention }, {
-    agent: { ...agent, notes },
-  } as unknown as Partial<Delivery>);
-  await flush(10);
-  const prompt =
-    claudes().find((process) => process.prompts.length)?.prompts[0] ?? "";
-  expect(prompt).toMatch(/\n\n\(I interrupted your reply\)\n\n<attention>/);
-  expect(notes).toHaveBeenCalledOnce();
-  expect(notes).toHaveBeenCalledWith(channel, mention.id);
-});
-
-it("ends every turn's prompt with plugins' instructions, before the attention note", async () => {
-  const mention = message("2", "@Claude go on", {
-    tags: [
-      ["h", channel],
-      ["p", self],
-    ],
-  });
-  const { deliver, claudes, agent } = setup([mention]);
-  Object.assign(agent, {
-    instructions: () => [
-      { plugin: "acme.dibs", text: "Run dibs_check before a fix." },
-    ],
-  });
-  await deliver({ type: "mention", event: mention });
-  await flush(10);
-  const prompt =
-    claudes().find((process) => process.prompts.length)?.prompts[0] ?? "";
-  expect(prompt).toMatch(
-    /\n\n<plugin-instructions plugin="acme\.dibs">\nRun dibs_check before a fix\.\n<\/plugin-instructions>\n\n<attention>/,
-  );
-});
-
 it("ends a turn's prompt with its conversation's instructions, after plugins'", async () => {
   const mention = message("2", "@Claude go on", {
     tags: [
@@ -1294,6 +1286,7 @@ it("hands a turn the notes plugins left while it was being prepared", async () =
   const prompt =
     claudes().find((process) => process.prompts.length)?.prompts[0] ?? "";
   expect(prompt).toMatch(/\n\n\(I interrupted your reply\)\n\n<attention>/);
+  expect(notes).toHaveBeenCalledWith(channel, "d".repeat(64));
   expect(pending).toEqual({
     [channel]: [],
     elsewhere: ["(not for this turn)"],
@@ -1330,14 +1323,26 @@ it("discovers models and effort without a turn or retaining a per-agent spare", 
     expect(await runtime.models(self)).toEqual({
       current: "opus",
       models: [
-        { id: "opus", label: "Opus 5.5", efforts: EFFORTS, effort: "high" },
+        {
+          id: "opus",
+          label: "Opus 5.5",
+          resolvedModel: "claude-opus-5-5",
+          efforts: EFFORTS,
+          effort: "high",
+        },
         {
           id: "haiku",
           label: "Haiku 5.5",
+          resolvedModel: "claude-haiku-5-5",
           efforts: [EFFORTS[0], EFFORTS[2]],
           effort: "high",
         },
-        { id: "legacy", label: "Legacy 1", efforts: [] },
+        {
+          id: "legacy",
+          label: "Legacy 1",
+          resolvedModel: "claude-legacy-1",
+          efforts: [],
+        },
       ],
     });
     expect(claudes().filter((process) => !process.killed)).toHaveLength(1);
@@ -1442,7 +1447,7 @@ it("refuses a synced effort its model lacks, but lets a busy turn take a steer",
   expect(prompts()).toBe(2);
   runtime.dispose();
 });
-it("keeps steering a busy turn's effort through a follow-up without a pick", async () => {
+it("steers follow-ups into a busy turn, with or without their own effort", async () => {
   const root = message("2", "@Claude hi", {
     tags: [
       ["h", channel],
@@ -1478,45 +1483,9 @@ it("keeps steering a busy turn's effort through a follow-up without a pick", asy
   await run(reply("3"));
   await flush(10);
   expect(prompts()).toBe(2);
-  await run(reply("4"), "high");
+  await run(reply("4"), "low");
   await flush(10);
   expect(prompts()).toBe(3);
-  expect(claudes()).toHaveLength(1);
-  runtime.dispose();
-});
-it("steers a follow-up's own effort into a busy turn", async () => {
-  const root = message("2", "@Claude hi", {
-    tags: [
-      ["h", channel],
-      ["p", self],
-    ],
-  });
-  const reply = message("3", "@Claude lower", {
-    tags: [
-      ["h", channel],
-      ["e", root.id, "", "reply"],
-      ["p", self],
-    ],
-  });
-  const { runtime, claudes, agent } = setup([root, reply], { hold: true });
-  const run = (event: typeof root, effort: string) =>
-    runtime.run({
-      trigger: { type: "mention", event },
-      channelId: channel,
-      agent,
-      config: DEFAULT_CONFIG,
-      effort,
-      signal: new AbortController().signal,
-      workingUntil: () => {},
-    } as unknown as Delivery);
-  const prompts = () =>
-    claudes().reduce((sum, process) => sum + process.prompts.length, 0);
-  await run(root, "high");
-  await flush(10);
-  expect(prompts()).toBe(1);
-  await run(reply, "low");
-  await flush(10);
-  expect(prompts()).toBe(2);
   expect(claudes()).toHaveLength(1);
   runtime.dispose();
 });
@@ -1639,6 +1608,32 @@ it("refuses a watch's standalone turn on a synced effort its model lacks", async
   expect(prompt).not.toHaveBeenCalled();
   await expect(turn()).resolves.toMatchObject({ ok: true });
   expect(claudes().some((process) => process.prompts.length)).toBe(true);
+  runtime.dispose();
+});
+it("checks a watch's synced effort against a model synced during the check", async () => {
+  let start!: () => void;
+  const starting = new Promise<void>((resolve) => {
+    start = resolve;
+  });
+  const { runtime, claudes, agent } = setup([], { starting });
+  const haiku = { ...DEFAULT_CONFIG, model: "haiku", effort: "medium" };
+  const opus = { ...haiku, model: "opus" };
+  runtime.sync([{ key: self, pubkey: self, config: haiku } as Agent]);
+  const prompt = vi.fn(() => "check the build");
+  const turn = runtime.runOnce({
+    delivery: { agent, config: haiku, synced: { effort: "medium" } },
+    key: "watch",
+    signal: new AbortController().signal,
+    prompt,
+  } as unknown as Parameters<typeof runtime.runOnce>[0]);
+  // The lookup's process is starting when the owner picks another model.
+  await flush(10);
+  runtime.sync([{ key: self, pubkey: self, config: opus } as Agent]);
+  start();
+  await expect(turn).resolves.toMatchObject({ ok: true });
+  expect(prompt).toHaveBeenCalled();
+  const ran = claudes().find((process) => process.prompts.length);
+  expect(ran?.models).toEqual([expect.stringContaining("opus")]);
   runtime.dispose();
 });
 it("puts the agent's teams in its system prompt, resuming idle sessions when they change", async () => {
@@ -2383,7 +2378,7 @@ it("answers Claude's tool calls as the agent, in the thread it is working in", a
 });
 
 it("reads a file outside its turns in its saved workspace, but not on an execution target", async () => {
-  const { runtime, fake } = setup();
+  const { runtime, fake, native } = setup();
   const agent = {
     key: self,
     pubkey: self,
@@ -2393,10 +2388,8 @@ it("reads a file outside its turns in its saved workspace, but not on an executi
   const read = runtime.workspaceFile(agent, "report.md", controller.signal);
   read.catch(() => {});
   await flush(10);
-  const reads = () => fake.processes.filter((process) => process.id === "read");
-  expect(reads().map((read) => [read.options.args, read.options.cwd])).toEqual([
-    [["report.md"], "/saved"],
-  ]);
+  const reads = () => native.readFile.mock.calls;
+  expect(reads()).toEqual([["report.md", "/saved"]]);
   controller.abort();
   const remote = new ClaudeRuntime(
     { spawn: fake.spawn } as unknown as Host,
@@ -2423,7 +2416,7 @@ it("reads a busy turn's files from the workspace it started in", async () => {
       ["p", self],
     ],
   });
-  const { runtime, deliver, claudes, fake } = setup();
+  const { runtime, deliver, claudes, native } = setup();
   runtime.sync([{ key: self, pubkey: self, config: DEFAULT_CONFIG } as Agent]);
   await flush(10);
   const [spare] = claudes();
@@ -2459,9 +2452,8 @@ it("reads a busy turn's files from the workspace it started in", async () => {
     },
   });
   await flush(10);
-  const reads = fake.processes.filter((process) => process.id === "read");
-  expect(reads.map((read) => [read.options.args, read.options.cwd])).toEqual([
-    [["report.md"], DEFAULT_CONFIG.workspace],
+  expect(native.readFile.mock.calls).toEqual([
+    ["report.md", DEFAULT_CONFIG.workspace],
   ]);
 });
 
@@ -2606,6 +2598,14 @@ it("says so in the thread when a turn fails", async () => {
     ],
   });
   const { runtime, deliver, published, claudes, workingUntil } = setup();
+  // As the plugin words credential failures, for the person's own setup.
+  const settings = "buzz://settings?section=agents";
+  runtime.explain = (error) =>
+    formatClaudeTurnError(error, {
+      settings,
+      recovery: { mode: "own-setup", savedKey: false },
+      refusedByBuzz: () => false,
+    });
   runtime.sync([{ key: self, pubkey: self, config: DEFAULT_CONFIG } as Agent]);
   await flush(10);
   const [spare] = claudes();
@@ -2621,17 +2621,18 @@ it("says so in the thread when a turn fails", async () => {
   void Promise.resolve(done).then(() => (settled = true));
   await flush(10);
   expect(settled).toBe(false);
-  spare.exit(1, "Error: Invalid API key\n");
+  // A sign-in that ran out, which setup's check of it does not notice.
+  const expired =
+    "Failed to authenticate: OAuth session expired and could not be refreshed";
+  spare.exit(1, `${expired}\n`);
   await flush(10);
   expect(settled).toBe(true);
-  await expect(done).resolves.toMatchObject({
-    ok: false,
-    error: "Error: Invalid API key",
-  });
+  await expect(done).resolves.toMatchObject({ ok: false, error: expired });
   const report = published.find((event) => event.kind === 9);
-  expect(report?.content).toBe(
-    "⚠️ I couldn't finish that: Error: Invalid API key",
-  );
+  // Where to fix it, then Claude's words, once.
+  expect(report?.content).toContain(`[Settings](${settings})`);
+  expect(report?.content).toMatch(/\n\nClaude said:\n> .*$/);
+  expect(report?.content.split(expired)).toHaveLength(2);
   expect(report?.tags).toEqual([
     ["h", channel],
     ["e", mention.id, "", "reply"],
@@ -2690,6 +2691,154 @@ it("restores direct and nested task corrections for a rooted wake", async () => 
   expect(prompt).toContain("NESTED_CORRECTION");
   expect(prompt).toContain("CURRENT_TASK_INSTRUCTIONS");
   expect(prompt).not.toContain("UNRELATED_DISCUSSION");
+});
+
+it("publishes through the accepted handle for each overlapping task", async () => {
+  const f = setup([], { hold: true });
+  const root = "1".repeat(64);
+  const first = "2".repeat(64);
+  const sibling = "3".repeat(64);
+  const publisher = () =>
+    vi.fn((event: Parameters<typeof f.agent.publish>[0]) =>
+      f.agent.publish(event),
+    );
+  const firstPublish = publisher();
+  const siblingPublish = publisher();
+  const deliver = (parent: string, publish: typeof firstPublish) =>
+    f.deliver(pluginWake(parent), {
+      agent: { ...f.agent, publish } as unknown as AgentHandle,
+      routeConversation: async () => ({ root, parent }),
+    });
+  try {
+    await deliver(first, firstPublish);
+    await vi.waitFor(() =>
+      expect(f.claudes().some((worker) => worker.prompts.length)).toBe(true),
+    );
+    const firstWorker = f.claudes().find((worker) => worker.prompts.length);
+    await deliver(sibling, siblingPublish);
+    await vi.waitFor(() =>
+      expect(
+        f.claudes().filter((worker) => worker.prompts.length),
+      ).toHaveLength(2),
+    );
+    const siblingWorker = f
+      .claudes()
+      .find((worker) => worker !== firstWorker && worker.prompts.length);
+    await mcp(firstWorker, 1, "tools/call", {
+      name: "send",
+      arguments: { text: "First task is done", audience: "everyone" },
+    });
+    await mcp(siblingWorker, 2, "tools/call", {
+      name: "send",
+      arguments: { text: "Sibling task is done", audience: "everyone" },
+    });
+    expect(firstPublish.mock.calls.map(([event]) => event)).toEqual([
+      {
+        kind: 9,
+        content: "First task is done",
+        tags: [
+          ["h", channel],
+          ["e", root, "", "root"],
+          ["e", first, "", "reply"],
+        ],
+      },
+    ]);
+    expect(siblingPublish.mock.calls.map(([event]) => event)).toEqual([
+      {
+        kind: 9,
+        content: "Sibling task is done",
+        tags: [
+          ["h", channel],
+          ["e", root, "", "root"],
+          ["e", sibling, "", "reply"],
+        ],
+      },
+    ]);
+    if (!firstWorker) throw new Error("Expected the first task's process");
+    firstWorker.emit({
+      type: "system",
+      subtype: "background_tasks_changed",
+      tasks: [{ id: "background" }],
+    });
+    firstWorker.finish();
+    await f.workingUntil.mock.calls[0]?.[0];
+    firstWorker.emit({
+      type: "system",
+      subtype: "task_notification",
+      task_id: "background",
+    });
+    firstWorker.emit({
+      type: "system",
+      subtype: "session_state_changed",
+      state: "working",
+    });
+    await mcp(firstWorker, 3, "tools/call", {
+      name: "send",
+      arguments: { text: "First task background result", audience: "everyone" },
+    });
+    expect(firstPublish.mock.calls.at(-1)?.[0]).toMatchObject({
+      content: "First task background result",
+      tags: [
+        ["h", channel],
+        ["e", root, "", "root"],
+        ["e", first, "", "reply"],
+      ],
+    });
+    expect(siblingPublish).toHaveBeenCalledOnce();
+  } finally {
+    f.runtime.dispose();
+  }
+});
+
+it("keeps an ordinary Claude reply with its publisher during a routed task", async () => {
+  const f = setup([], { hold: true });
+  const root = "1".repeat(64);
+  const parent = "2".repeat(64);
+  const publisher = () =>
+    vi.fn((event: Parameters<typeof f.agent.publish>[0]) =>
+      f.agent.publish(event),
+    );
+  const ordinaryPublish = publisher();
+  const routedPublish = publisher();
+  try {
+    await f.deliver(pluginWake(root), {
+      agent: { ...f.agent, publish: ordinaryPublish } as unknown as AgentHandle,
+    });
+    await vi.waitFor(() =>
+      expect(
+        f.claudes().filter((worker) => worker.prompts.length),
+      ).toHaveLength(1),
+    );
+    const ordinary = f.claudes().find((worker) => worker.prompts.length);
+    await f.deliver(pluginWake(parent), {
+      agent: { ...f.agent, publish: routedPublish } as unknown as AgentHandle,
+      routeConversation: async () => ({ root, parent }),
+    });
+    await vi.waitFor(() =>
+      expect(
+        f.claudes().filter((worker) => worker.prompts.length),
+      ).toHaveLength(2),
+    );
+    const routed = f
+      .claudes()
+      .find((worker) => worker !== ordinary && worker.prompts.length);
+    await send(ordinary, "ordinary", { text: "Ordinary reply" });
+    await send(routed, "routed", { text: "Routed reply" });
+    expect(ordinaryPublish.mock.calls.map(([event]) => event.content)).toEqual([
+      "Ordinary reply",
+    ]);
+    expect(routedPublish.mock.calls.map(([event]) => event.content)).toEqual([
+      "Routed reply",
+    ]);
+    expect(
+      f.published.find((event) => event.content === "Ordinary reply")?.tags,
+    ).toContainEqual(["e", root, "", "reply"]);
+    expect(
+      f.published.find((event) => event.content === "Routed reply")?.tags,
+    ).toContainEqual(["e", parent, "", "reply"]);
+  } finally {
+    f.runtime.dispose();
+  }
 });
 
 it("stops a routed community wake before Claude receives its prompt", async () => {
@@ -3071,30 +3220,6 @@ it("records a one-off turn's session as the agent's, for its usage", async () =>
   expect(prompts.sessions().map(({ id }) => id)).not.toContain(session);
   expect(runtime.sessionPlaces(self, "~/.buzz")).toEqual([
     { place: "~/.buzz", saved: [], standalone: [session] },
-  ]);
-});
-
-it("tells which timer a one-off turn's session was started for, and no other session's", async () => {
-  const { deliver, claudes, runtime } = setup();
-  runtime.usageOn = () => true;
-  await deliver(timer("daily", "ops"));
-  await flush(10);
-  const claude = claudes().find((process) => process.prompts.length);
-  const args = claude?.options.args ?? [];
-  const session = args[args.indexOf("--session-id") + 1] ?? "";
-  const usage = (id: string) => ({
-    id,
-    revision: id,
-    gaps: [],
-    startedAt: 1,
-    lastAt: 2,
-    observations: [],
-  });
-  await expect(
-    runtime.withWakes(self, [usage(session), usage("a conversation's")]),
-  ).resolves.toEqual([
-    { ...usage(session), wake: "timer/daily", revision: expect.any(String) },
-    usage("a conversation's"),
   ]);
 });
 
@@ -4394,6 +4519,38 @@ it("attributes each new turn, keeps a steer on its turn, and keeps the Buzz sess
     .list()
     .map(([, saved]) => saved);
   expect(saved?.gateway).toMatchObject({ client_session_id: session });
+  // Exposes the saved gateway binding's launcherSessionId on SessionUsage,
+  // and omits it for sessions without a valid binding.
+  localSessions(f.storage, self).set("malformed/key", {
+    id: "bad-session",
+    seen: 1,
+    at: 1,
+    gateway: { v: 1, client_session_id: "not-a-uuid" },
+  });
+  const usage = (id: string) => ({
+    id,
+    revision: id,
+    gaps: [],
+    startedAt: 1,
+    lastAt: 2,
+    observations: [],
+  });
+  const decorated = await f.runtime.withLauncherSessionIds(self, [
+    usage(saved?.id ?? ""),
+    usage("unbound-session"),
+    usage("bad-session"),
+  ]);
+  expect(decorated).toEqual([
+    {
+      ...usage(saved?.id ?? ""),
+      launcherSessionId: session,
+      revision: expect.any(String),
+    },
+    usage("unbound-session"),
+    usage("bad-session"),
+  ]);
+  expect(decorated[1]).not.toHaveProperty("launcherSessionId");
+  expect(decorated[2]).not.toHaveProperty("launcherSessionId");
   f.runtime.dispose();
 });
 
@@ -4440,10 +4597,8 @@ it("checks for custom headers in the environment the agent's claude starts with"
   const { root } = threadPair();
   await f.deliver({ type: "mention", event: root }, dispatched(root.id));
   await settled(f);
-  const check = f.spawns.find(([id]) => id === "inherited-headers")?.[1];
   // The agent's own list can set `ANTHROPIC_CUSTOM_HEADERS`.
-  expect(check?.secrets).toEqual(["agent-env"]);
-  expect(check?.envAgent).toBe(self);
+  expect(f.native.inheritedHeaders).toHaveBeenCalledWith(self);
   f.runtime.dispose();
 });
 
@@ -5037,7 +5192,9 @@ describe("a conversation given its own folder", () => {
   });
 
   it("reads its sessions' history from the folder without visiting it", async () => {
-    const { runtime, data, fake } = setup([], { resolveDirectory: folders() });
+    const { runtime, data, native } = setup([], {
+      resolveDirectory: folders(),
+    });
     await assign(data, "/repos/worktree");
     const saved = localSessions(
       localStore({
@@ -5064,10 +5221,8 @@ describe("a conversation given its own folder", () => {
       "~/.buzz",
       new AbortController().signal,
     );
-    // Finding the workspace starts `pwd` there; the folder's project is known.
-    expect(fake.processes.some((process) => process.id === "workspace")).toBe(
-      false,
-    );
+    // Only the workspace needs resolving; the folder's project is known.
+    expect(native.workspace).not.toHaveBeenCalled();
     const shared = {
       agent: self,
       channelId: channel,
@@ -5077,9 +5232,7 @@ describe("a conversation given its own folder", () => {
     const signal = new AbortController().signal;
     await runtime.transcript(shared, "~/.buzz", false, signal);
     await runtime.latestTurns(shared, "~/.buzz", false, signal, []);
-    expect(
-      fake.processes.filter((process) => process.id === "workspace"),
-    ).toHaveLength(2);
+    expect(native.workspace).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -6383,6 +6536,162 @@ it.each([
   expect(started?.options.envAgent).toBe(self);
 });
 
+it.each([
+  ["its enabled servers' values", {}, ["00000000000000A1"], undefined],
+  [
+    "no values while its list is paused",
+    { mcpPaused: "paused" },
+    undefined,
+    undefined,
+  ],
+  [
+    "no values for a server its own config shadows",
+    {},
+    undefined,
+    { mcpServers: { docs: { command: "docs" } } },
+  ],
+])("gives the agent's claude %s", async (_, extra, slots, own) => {
+  const mention = message("2", "@Claude hi", {
+    tags: [
+      ["h", channel],
+      ["p", self],
+    ],
+  });
+  const server = (name: string, slot: string, enabled: boolean) => ({
+    name,
+    enabled,
+    slot,
+    transport: "http",
+    url: `https://${name}.test/mcp`,
+    headers: ["TOKEN"],
+  });
+  const config = {
+    ...DEFAULT_CONFIG,
+    mcpServers: {
+      servers: [
+        server("docs", "00000000000000a1", true),
+        server("idle", "00000000000000b2", false),
+      ],
+      enabledInherited: [],
+    },
+    ...extra,
+  };
+  const { runtime, deliver, claudes } = setup([], {
+    ...(own && {
+      readFile: async (path: string) => {
+        if (!path.endsWith(".claude.json")) throw new Error("missing");
+        return new TextEncoder().encode(JSON.stringify(own));
+      },
+    }),
+  });
+  runtime.sync([{ key: self, pubkey: self, config } as unknown as Agent]);
+  await flush(10);
+  await deliver({ type: "mention", event: mention }, {
+    config,
+  } as unknown as Partial<Delivery>);
+  await flush(10);
+  const started = claudes().find((process) => process.prompts.length);
+  expect(started?.options.envAgent).toBe(self);
+  expect(started?.options.mcpSlots).toEqual(slots);
+});
+
+it("removes the MCP files an earlier run left as it starts, past a failed one", async () => {
+  const mention = message("2", "@Claude hi", {
+    tags: [
+      ["h", channel],
+      ["p", self],
+    ],
+  });
+  const calls: string[] = [];
+  const config = {
+    ...DEFAULT_CONFIG,
+    mcpServers: { servers: [], enabledInherited: ["gh"] },
+  };
+  const { runtime, deliver } = setup([], {
+    readFile: async (path: string) => {
+      if (!path.endsWith(".claude.json")) throw new Error("No such file");
+      return new TextEncoder().encode(
+        JSON.stringify({ mcpServers: { gh: { command: "gh" } } }),
+      );
+    },
+    files: {
+      privateFolder: async () => "/private",
+      listEntries: async () => ["stuck.json", "left.json", "other.txt"],
+      removeFile: async (path: string) => {
+        calls.push(`remove ${path}`);
+        if (path.endsWith("stuck.json")) throw new Error("Busy");
+      },
+      writeFile: async (path: string) => void calls.push(`write ${path}`),
+    } as unknown as Pick<Host, "privateFolder" | "listEntries"> &
+      Pick<HostFileWrites, "writeFile" | "removeFile">,
+  });
+  await flush(10);
+  // Swept with no launch at all.
+  expect(calls).toEqual([
+    "remove /private/stuck.json",
+    "remove /private/left.json",
+  ]);
+  runtime.sync([{ key: self, pubkey: self, config } as unknown as Agent]);
+  await flush(10);
+  await deliver({ type: "mention", event: mention }, {
+    config,
+  } as unknown as Partial<Delivery>);
+  await flush(10);
+  expect(calls[2]).toMatch(/^write \/private\/.+\.json$/);
+  expect(calls).not.toContain("remove /private/other.txt");
+});
+
+it.each([
+  [[], false],
+  [["gh"], true],
+])(
+  "lists the servers in CLAUDE_CONFIG_DIR, and starts one only when on (%j)",
+  async (enabledInherited, starts) => {
+    const mention = message("2", "@Claude hi", {
+      tags: [
+        ["h", channel],
+        ["p", self],
+      ],
+    });
+    const readFile = claudeConfigRead(
+      async (path: string) => {
+        if (path !== "/cfg/.claude.json") throw new Error("No such file");
+        return new TextEncoder().encode(
+          JSON.stringify({ mcpServers: { gh: { command: "gh" } } }),
+        );
+      },
+      async () => "/cfg",
+    );
+    expect((await claudeSnapshot(readFile, "~/.buzz")).servers).toEqual([
+      { name: "gh", source: "From your Claude Code config" },
+    ]);
+    const written: string[] = [];
+    const config = {
+      ...DEFAULT_CONFIG,
+      mcpServers: { servers: [], enabledInherited },
+    };
+    const { runtime, deliver, claudes } = setup([], {
+      readFile,
+      files: {
+        privateFolder: async () => "/private",
+        listEntries: async () => [],
+        removeFile: async () => {},
+        writeFile: async (_path: string, bytes: Uint8Array) =>
+          void written.push(new TextDecoder().decode(bytes)),
+      } as unknown as Pick<Host, "privateFolder" | "listEntries"> &
+        Pick<HostFileWrites, "writeFile" | "removeFile">,
+    });
+    runtime.sync([{ key: self, pubkey: self, config } as unknown as Agent]);
+    await flush(10);
+    await deliver({ type: "mention", event: mention }, {
+      config,
+    } as unknown as Partial<Delivery>);
+    await flush(10);
+    expect(claudes().some((process) => process.prompts.length)).toBe(true);
+    expect(written.some((file) => file.includes('"gh"'))).toBe(starts);
+  },
+);
+
 it("starts no process for a presence answer that comes after the agent stops", async () => {
   const mention = message("2", "@Claude hi", {
     tags: [
@@ -6413,4 +6722,78 @@ it("starts no process for a presence answer that comes after the agent stops", a
     env.gate = undefined;
     answer();
   }
+});
+
+it("reads an agent's saved sessions once until agent storage changes", async () => {
+  const store = fileStore(new Map(), async () => {});
+  let reads = 0;
+  const counted = Object.freeze({
+    ...store,
+    get: (key: string) => {
+      reads++;
+      return store.get(key);
+    },
+  });
+  const runtime = new ClaudeRuntime(
+    {} as Host,
+    () => undefined,
+    async () => null,
+    counted,
+  );
+  const sessions = () =>
+    runtime.conversations(self).map(({ sessionId }) => sessionId);
+  const saved = localSessions(counted, self);
+  saved.set(channel, { id: "s1", seen: 100, at: 5 });
+  expect(sessions()).toEqual(["s1"]);
+  const listed = reads;
+  expect(sessions()).toEqual(["s1"]);
+  expect(sessions()).toEqual(["s1"]);
+  expect(reads).toBe(listed);
+  saved.set("chan-2", { id: "s2", seen: 100, at: 9 });
+  expect(sessions()).toEqual(["s2", "s1"]);
+  await saved.delete(channel);
+  expect(sessions()).toEqual(["s2"]);
+});
+
+it("starts the next turn in a new process when the agent's MCP list changes", async () => {
+  const mention = (id: string) =>
+    message(id, "@Claude hi", {
+      tags: [
+        ["h", channel],
+        ["p", self],
+      ],
+    });
+  const list = (enabled: boolean) => ({
+    ...DEFAULT_CONFIG,
+    mcpServers: {
+      servers: [
+        {
+          name: "docs",
+          enabled,
+          slot: "00000000000000a1",
+          transport: "http",
+          url: "https://docs.test/mcp",
+          headers: ["TOKEN"],
+        },
+      ],
+      enabledInherited: [],
+    },
+  });
+  // One conversation, so only the list's change can start another process.
+  const { runtime, deliver, claudes } = setup([], { solo: new Set([channel]) });
+  const turn = async (id: string, config: unknown) => {
+    runtime.sync([{ key: self, pubkey: self, config } as unknown as Agent]);
+    await flush(10);
+    await deliver({ type: "mention", event: mention(id) }, {
+      config,
+    } as unknown as Partial<Delivery>);
+    await flush(10);
+  };
+  await turn("2", list(true));
+  await turn("3", list(false));
+  const ran = claudes().filter((process) => process.prompts.length);
+  expect(ran.map((process) => process.options.mcpSlots)).toEqual([
+    ["00000000000000A1"],
+    undefined,
+  ]);
 });

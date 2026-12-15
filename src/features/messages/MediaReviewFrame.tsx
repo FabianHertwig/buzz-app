@@ -54,6 +54,7 @@ export function MediaReviewFrame({
     <div
       ref={backdrop}
       className={`${styles.mediaReviewBackdrop} ${styles.darkReviewBackdrop}`}
+      data-dialog-layer=""
       role="presentation"
       onMouseDown={(event) => {
         if (event.button === 0 && event.target === event.currentTarget)

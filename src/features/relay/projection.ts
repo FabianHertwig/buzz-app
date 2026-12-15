@@ -1,6 +1,7 @@
-import { byteSize } from "./budget";
+import { cachedByteSize } from "./budget";
 import type { EventData, ReadFilter, RelayEvent } from "./events";
 import type { Delivery, OutgoingEvent } from "./outbox";
+import { freezeArray } from "../../shared/freeze-array.ts";
 
 export type VisibleEvent = EventData &
   Readonly<{ delivery?: Delivery; error?: string | undefined }>;
@@ -82,7 +83,7 @@ export function projectEvents(
   return next.length === previous.length &&
     next.every((event, index) => event === previous[index])
     ? previous
-    : Object.freeze(next);
+    : freezeArray(next);
 }
 
 /** Bounded retained evidence for owned views; eviction is chronological, not response-arrival order. */
@@ -95,7 +96,7 @@ export function retainEvents(
   const retained: RelayEvent[] = [];
   let bytes = 0;
   for (const event of unique) {
-    const size = byteSize(event);
+    const size = cachedByteSize(event);
     if (bytes + size > 8 * 1024 * 1024 || retained.length >= 2000) break;
     retained.push(event);
     bytes += size;

@@ -1,3 +1,4 @@
+import { isStableArray } from "../../shared/freeze-array.ts";
 import type { ActivityTurn } from "./activity";
 import { activityRecords, type ActivityRecord } from "./activity-records";
 import { terminalOutcome } from "./observer";
@@ -114,7 +115,7 @@ export function triggeredAgents(
       if (agents) agents.add(turn.agent);
       else index.set(key, new Set([turn.agent]));
     }
-  if (Object.isFrozen(turns)) turnTriggers.set(turns, index);
+  if (isStableArray(turns)) turnTriggers.set(turns, index);
   return index;
 }
 

@@ -51,6 +51,34 @@ fetches `<url>.sig` for a [signature](#signed-policies); a `404` means unsigned.
 file, when there is one, replaces the packaged policy completely. Serve the policy with
 little or no edge caching. Leave this unset for OSS builds.
 
+### Install-only recommendations
+
+A distributor can select advisory entries that bootstrap a plugin but should not govern
+its updates:
+
+```sh
+BUZZ_BUILD_INSTALL_ONLY_RECOMMENDATIONS='[{"source":"Example Org","id":"example.notes"}]' bin/pnpm tauri build
+```
+
+Each selector matches the policy's exact `source` and plugin `id`. A selected entry is
+offered only while the plugin is missing. Once any copy is installed, even disabled or
+from another source, the recommendation and its pending indicators disappear and the
+plugin keeps its own update controls. Removing the plugin offers the recommendation again.
+An open review also stops offering installation if another copy appears, and checks for
+an installed copy again when the person confirms. Other entries keep their existing behavior.
+
+This applies only to entries declared with `install: "recommend"` and `update: "review"`,
+including the defaults when those fields are absent. Explicit `automatic` or `manual`
+modes are unchanged: an unsigned automatic policy still offers its pinned updates for
+review. Native installation, access review and automatic policy enforcement are not
+changed by this option.
+
+The build reads this input from the process or repository-root `.env.local` (process
+wins). Leave it unset for the existing behavior. Rebuild and distribute the app to change
+it; changing a policy file alone cannot enable it. It applies to the effective local or
+packaged policy, including cached version 1 files, without adding schema fields that older
+apps reject. Older apps continue to offer those files' pinned updates.
+
 ## Schema (version 1)
 
 ```json
@@ -92,6 +120,11 @@ it hashes to `sha256`, so publish each version at its own URL.
 Unknown fields are errors. A broken file recommends nothing; a broken entry is skipped
 while the rest apply. Both show their reason in Settings → Plugins.
 
+A build that bundles an organization plugin (`src/bundled/org.json`) quietly skips entries
+for that plugin and for the ids its `replaces` lists, so one policy can keep serving older
+builds while newer ones bundle the plugin. On those builds, an installed copy under one of
+those ids gives way to the bundled plugin, which keeps its on/off choice.
+
 ### Version 2: automatic installs and updates
 
 Version 2 adds two optional fields to each entry:
@@ -107,6 +140,11 @@ only when the new version declares the same host access and publisher as the ins
 one. Otherwise the person gets the update to review. The pin wins over the person's own
 choice of version. A plugin installed from a folder or bundled with Buzz is never
 replaced.
+
+A pinned version whose manifest sets a `minBuzzVersion` newer than the running Buzz is
+not installed. An installed copy stays at its current version. Buzz remembers the pin and
+doesn't fetch it again for an automatic entry until Buzz itself changes version. Pin such a
+version only once the people it reaches can have that Buzz.
 
 ### Signed policies
 

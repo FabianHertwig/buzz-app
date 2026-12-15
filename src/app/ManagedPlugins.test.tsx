@@ -10,7 +10,7 @@ import {
 } from "@testing-library/react";
 import { StrictMode } from "react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, expect, it, vi } from "vitest";
 import type { PluginManager } from "../plugins/manager";
 import type {
   Catalog,
@@ -21,7 +21,17 @@ import type {
 import { createPluginInstallRequests } from "../plugins/installer";
 import { ManagedPlugins, UrlPluginInstallReview } from "./ManagedPlugins";
 
+const { bootstrapSource } = vi.hoisted(() => {
+  const bootstrapSource = "Bootstrap example";
+  vi.stubEnv(
+    "VITE_BUZZ_INSTALL_ONLY_RECOMMENDATIONS",
+    JSON.stringify([{ source: bootstrapSource, id: "example.managed" }]),
+  );
+  return { bootstrapSource };
+});
+
 afterEach(cleanup);
+afterAll(() => vi.unstubAllEnvs());
 
 const commit = "0123456789abcdef0123456789abcdef01234567";
 const entry = (
@@ -36,7 +46,10 @@ const entry = (
   state,
   ...overrides,
 });
-const ready = (plugins: ManagedEntry[], problems: string[] = []): Policy => ({
+const ready = (
+  plugins: ManagedEntry[],
+  problems: string[] = [],
+): Extract<Policy, { status: "ready" }> => ({
   status: "ready",
   path: "/data/managed-plugins.json",
   source: "Example Org",
@@ -79,7 +92,14 @@ function harness(options: { git?: ReturnType<typeof vi.fn> } = {}) {
     installImport: vi.fn(async () => true),
     change: vi.fn(async () => true),
     refreshManaged: vi.fn(async () => true),
-    snapshot: (): { error: string | null } => ({ error: null }),
+    snapshot: vi.fn(() => ({
+      error: null as string | null,
+      configuration: {
+        status: "ready" as const,
+        catalog: catalog(),
+        externalPluginsPaused: false,
+      },
+    })),
   };
   return { manager, imports, git };
 }
@@ -445,7 +465,10 @@ it("rejects a different plugin ID at the recommended path", async () => {
 it("keeps a failed installation open with its reason", async () => {
   const { manager } = harness();
   manager.installImport.mockResolvedValue(false);
-  manager.snapshot = () => ({ error: "Registry is locked" });
+  manager.snapshot.mockReturnValue({
+    ...manager.snapshot(),
+    error: "Registry is locked",
+  });
   show(manager, ready([entry("missing")]));
   fireEvent.click(
     screen.getByRole("button", { name: "Review and install example.managed" }),
@@ -540,45 +563,50 @@ it("refuses a preview without a commit and accepts the pin in any letter case", 
   ).toBeEnabled();
 });
 
-it("keeps reviewing and enables a new plugin when installing empties the recommendations", async () => {
-  const { manager, imports } = harness();
-  const view = (managed: Policy, plugins: Catalog["plugins"]) => (
-    <ManagedPlugins
-      plugins={manager as unknown as PluginManager}
-      managed={managed}
-      catalog={catalog(plugins)}
-      busy={false}
-    />
-  );
-  const { rerender } = render(view(ready([entry("missing")]), []));
-  let dialogAtEnable: HTMLElement | null = null;
-  let discardedBeforeEnable = false;
-  manager.installImport.mockImplementation(async () => {
-    rerender(view(ready([entry("current")]), [installed]));
-    return true;
-  });
-  manager.change.mockImplementation(async () => {
-    dialogAtEnable = screen.queryByRole("dialog");
-    discardedBeforeEnable = imports.discard.mock.calls.length > 1;
-    return true;
-  });
-  fireEvent.click(
-    screen.getByRole("button", { name: "Review and install example.managed" }),
-  );
-  fireEvent.click(
-    await screen.findByRole("button", { name: "Install plugin" }),
-  );
-  await waitFor(() =>
-    expect(manager.change).toHaveBeenCalledExactlyOnceWith(
-      "enable",
-      "example.managed",
-    ),
-  );
-  expect(dialogAtEnable).not.toBeNull();
-  expect(discardedBeforeEnable).toBe(false);
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  expect(imports.discard).toHaveBeenCalledTimes(1);
-});
+it.each(["Example Org", bootstrapSource])(
+  "keeps reviewing and enables a new plugin when installing empties %s's recommendations",
+  async (source) => {
+    const { manager, imports } = harness();
+    const view = (managed: Policy, plugins: Catalog["plugins"]) => (
+      <ManagedPlugins
+        plugins={manager as unknown as PluginManager}
+        managed={managed.status === "ready" ? { ...managed, source } : managed}
+        catalog={catalog(plugins)}
+        busy={false}
+      />
+    );
+    const { rerender } = render(view(ready([entry("missing")]), []));
+    let dialogAtEnable: HTMLElement | null = null;
+    let discardedBeforeEnable = false;
+    manager.installImport.mockImplementation(async () => {
+      rerender(view(ready([entry("current")]), [installed]));
+      return true;
+    });
+    manager.change.mockImplementation(async () => {
+      dialogAtEnable = screen.queryByRole("dialog");
+      discardedBeforeEnable = imports.discard.mock.calls.length > 1;
+      return true;
+    });
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Review and install example.managed",
+      }),
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Install plugin" }),
+    );
+    await waitFor(() =>
+      expect(manager.change).toHaveBeenCalledExactlyOnceWith(
+        "enable",
+        "example.managed",
+      ),
+    );
+    expect(dialogAtEnable).not.toBeNull();
+    expect(discardedBeforeEnable).toBe(false);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(imports.discard).toHaveBeenCalledTimes(1);
+  },
+);
 
 it("reviews again when the recommendation changes while the review is open", async () => {
   const git = vi
@@ -670,25 +698,64 @@ it("closes the review when the policy no longer lists the plugin", async () => {
   expect(manager.installImport).not.toHaveBeenCalled();
 });
 
-it("treats a plugin installed while the review was open as an update", async () => {
+it.each(["Example Org", bootstrapSource])(
+  "rechecks an open recommendation from %s when a copy is installed",
+  async (source) => {
+    const { manager, imports } = harness();
+    const view = (plugins: Catalog["plugins"]) => (
+      <ManagedPlugins
+        plugins={manager as unknown as PluginManager}
+        managed={{ ...ready([entry("missing")]), source }}
+        catalog={catalog(plugins)}
+        busy={false}
+      />
+    );
+    const { rerender } = render(view([]));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Review and install example.managed",
+      }),
+    );
+    await screen.findByRole("switch", { name: "Enable plugin" });
+    rerender(view([{ ...installed, enabled: false }]));
+    if (source === bootstrapSource) {
+      const dialog = await screen.findByRole("dialog", {
+        name: "Already installed",
+      });
+      expect(
+        within(dialog).queryByRole("button", { name: "Update" }),
+      ).toBeNull();
+      expect(manager.installImport).not.toHaveBeenCalled();
+      expect(imports.discard).toHaveBeenCalledWith("preview");
+      return;
+    }
+    fireEvent.click(await screen.findByRole("button", { name: "Update" }));
+    await waitFor(() => expect(manager.installImport).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(manager.change).not.toHaveBeenCalled();
+  },
+);
+
+it("rechecks the manager's latest catalog before confirming an install-only recommendation", async () => {
   const { manager } = harness();
-  const view = (plugins: Catalog["plugins"]) => (
-    <ManagedPlugins
-      plugins={manager as unknown as PluginManager}
-      managed={ready([entry("missing")])}
-      catalog={catalog(plugins)}
-      busy={false}
-    />
-  );
-  const { rerender } = render(view([]));
+  show(manager, { ...ready([entry("missing")]), source: bootstrapSource });
   fireEvent.click(
     screen.getByRole("button", { name: "Review and install example.managed" }),
   );
-  await screen.findByRole("switch", { name: "Enable plugin" });
-  rerender(view([{ ...installed, enabled: false }]));
-  fireEvent.click(await screen.findByRole("button", { name: "Update" }));
-  await waitFor(() => expect(manager.installImport).toHaveBeenCalled());
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const install = await screen.findByRole("button", { name: "Install plugin" });
+  manager.snapshot.mockReturnValue({
+    error: null,
+    configuration: {
+      status: "ready",
+      catalog: catalog([{ ...installed, enabled: false }]),
+      externalPluginsPaused: false,
+    },
+  });
+  fireEvent.click(install);
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    /already installed/i,
+  );
+  expect(manager.installImport).not.toHaveBeenCalled();
   expect(manager.change).not.toHaveBeenCalled();
 });
 
@@ -984,7 +1051,7 @@ it("shows a packaged policy that is still loading", () => {
   expect(manager.refreshManaged).not.toHaveBeenCalled();
 });
 
-it("explains a failed first fetch, retries once on open and on request, then shows the recovered policy", async () => {
+it("explains a failed first fetch, retries on request, then shows the recovered policy", async () => {
   const { manager } = harness();
   const failed: Policy = {
     status: "unavailable",
@@ -998,10 +1065,10 @@ it("explains a failed first fetch, retries once on open and on request, then sho
   expect(screen.getByRole("status")).toHaveTextContent(
     "Buzz couldn’t load the recommended plugin list from https://plugins.example/p.json. HTTP 503 Service Unavailable",
   );
-  await waitFor(() => expect(manager.refreshManaged).toHaveBeenCalledTimes(1));
+  expect(manager.refreshManaged).not.toHaveBeenCalled();
 
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-  expect(manager.refreshManaged).toHaveBeenCalledTimes(2);
+  expect(manager.refreshManaged).toHaveBeenCalledTimes(1);
 
   view.rerender(
     <StrictMode>
@@ -1017,7 +1084,7 @@ it("explains a failed first fetch, retries once on open and on request, then sho
     screen.getByRole("heading", { name: "Recommended by Example Org" }),
   ).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
-  expect(manager.refreshManaged).toHaveBeenCalledTimes(2);
+  expect(manager.refreshManaged).toHaveBeenCalledTimes(1);
 });
 
 it("disables Retry and waits to retry while plugin storage is busy", () => {

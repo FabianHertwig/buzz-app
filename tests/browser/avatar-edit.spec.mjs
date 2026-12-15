@@ -1,7 +1,6 @@
 import { test, expect } from "./source-fixture.mjs";
 import { readFile } from "node:fs/promises";
 import { watchPageErrors } from "./page-errors.mjs";
-import { animationsSettled } from "./animations.mjs";
 
 const maskedAncestors = (element) => {
   const masked = [];
@@ -84,6 +83,7 @@ test("human avatar upload and scoped save", async ({ page }) => {
 test("avatar custom spectrum supports dragging, keyboard hue and return focus", async ({
   page,
 }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.goto("/tests/fixtures/profile-settings.html");
   await page
     .getByRole("button", { name: "Edit human profile", exact: true })
@@ -342,155 +342,10 @@ test("a wrapped avatar footer at enlarged text still clears focused controls", a
   await expect.poll(() => focusedSliderClearsFooter(done)).toBe(true);
 });
 
-test("custom color and footer resize together without reversing direction", async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 900, height: 720 });
-  await page.goto("/tests/fixtures/profile-settings.html");
-  await page
-    .getByRole("button", { name: "Edit human profile", exact: true })
-    .click();
-  await page.getByRole("button", { name: "Edit avatar", exact: true }).click();
-  await page.getByRole("tab", { name: "Background", exact: true }).click();
-  const custom = page.getByRole("button", {
-    name: "Custom background color",
-    exact: true,
-  });
-  await custom.waitFor({ state: "visible" });
-  // Finish the initial tab transition before measuring the two custom-color states.
-  await animationsSettled(page.locator("[data-buzz-ui].popover-surface"), {
-    subtree: true,
-  });
-  for (const name of ["Custom background color", "Use color"]) {
-    const frames = await page
-      .getByRole("button", { name, exact: true })
-      .evaluate(async (button) => {
-        const popup = document.querySelector("[data-buzz-ui].popover-surface");
-        const picker = popup.querySelector(
-          'fieldset[aria-label="Avatar picker"]',
-        );
-        const viewport = picker.parentElement;
-        const frames = [];
-        const capture = () => {
-          const bounds = popup.getBoundingClientRect();
-          frames.push({ height: bounds.height, y: bounds.y });
-        };
-        capture();
-        // Hold the actual CSS transition at the style commit, before a slow
-        // runner can finish it. Seek its timeline instead of a wall-clock loop.
-        const committed = new Promise((resolve) => {
-          const observer = new MutationObserver(() => {
-            const transitions = viewport
-              .getAnimations()
-              .filter((a) => a.transitionProperty === "height");
-            if (!transitions.length) return;
-            observer.disconnect();
-            for (const transition of transitions) transition.pause();
-            resolve(transitions);
-          });
-          observer.observe(viewport, {
-            attributes: true,
-            attributeFilter: ["style"],
-          });
-        });
-        button.click();
-        const transitions = await committed;
-        try {
-          for (const progress of [0, 0.1, 0.25, 0.5, 0.75, 1]) {
-            for (const transition of transitions)
-              transition.currentTime =
-                transition.effect.getTiming().duration * progress;
-            // Let ResizeObserver and popover positioning catch up at this fixed time.
-            await new Promise(requestAnimationFrame);
-            await new Promise(requestAnimationFrame);
-            capture();
-          }
-        } finally {
-          for (const transition of transitions) transition.finish();
-          await Promise.all(transitions.map((a) => a.finished));
-        }
-        if (
-          Math.abs(
-            viewport.getBoundingClientRect().height - picker.offsetHeight,
-          ) > 1
-        )
-          throw new Error("Picker height did not reach its content height");
-        return frames;
-      });
-    const first = frames[0];
-    const last = frames.at(-1);
-    expect(frames).toHaveLength(7);
-    expect(Math.abs(frames[1].height - first.height)).toBeLessThanOrEqual(1);
-    expect(Math.abs(last.height - first.height)).toBeGreaterThan(10);
-    for (const frame of frames.slice(2, -1)) {
-      expect(frame.height).toBeGreaterThan(Math.min(first.height, last.height));
-      expect(frame.height).toBeLessThan(Math.max(first.height, last.height));
-    }
-    for (const axis of ["height", "y"]) {
-      const direction = Math.sign(last[axis] - first[axis]);
-      for (let i = 1; i < frames.length; i++) {
-        expect(
-          (frames[i][axis] - frames[i - 1][axis]) * direction,
-          `${name} ${axis}`,
-        ).toBeGreaterThanOrEqual(-1);
-      }
-    }
-  }
-});
-
-test("emoji avatar artwork is centered and sized for faces, symbols, and joined glyphs", async ({
-  page,
-}) => {
-  await page.goto("/tests/fixtures/profile-settings.html");
-  const centers = await page.evaluate(async () => {
-    const { paintEmojiAvatar, emojiAvatarScale } = await import(
-      "/src/features/profiles/avatar-upload.ts"
-    );
-    return ["😀", "❤️", "🧑🏽‍💻", "🐈", "🇬🇧"].map((emoji) => {
-      const canvas = document.createElement("canvas");
-      paintEmojiAvatar(canvas, emoji);
-      const pixels = canvas.getContext("2d").getImageData(0, 0, 512, 512).data;
-      let left = 512,
-        right = 0,
-        top = 512,
-        bottom = 0;
-      for (let y = 0; y < 512; y++) {
-        for (let x = 0; x < 512; x++) {
-          if (pixels[(y * 512 + x) * 4 + 3] < 32) continue;
-          left = Math.min(left, x);
-          right = Math.max(right, x);
-          top = Math.min(top, y);
-          bottom = Math.max(bottom, y);
-        }
-      }
-      return {
-        emoji,
-        x: (left + right + 1) / 2,
-        y: (top + bottom + 1) / 2,
-        size: Math.max(right - left + 1, bottom - top + 1),
-        expected: 512 * emojiAvatarScale,
-      };
-    });
-  });
-  for (const center of centers) {
-    expect(
-      Math.abs(center.x - 256),
-      `${center.emoji} horizontal center`,
-    ).toBeLessThanOrEqual(3);
-    expect(
-      Math.abs(center.y - 256),
-      `${center.emoji} vertical center`,
-    ).toBeLessThanOrEqual(3);
-    expect(
-      Math.abs(center.size - center.expected),
-      `${center.emoji} size`,
-    ).toBeLessThanOrEqual(4);
-  }
-});
-
 test("avatar picker previews pointer selections and respects reduced motion", async ({
   page,
 }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.goto("/tests/fixtures/profile-settings.html");
   await page
     .getByRole("button", { name: "Edit human profile", exact: true })

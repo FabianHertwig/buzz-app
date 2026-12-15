@@ -3,7 +3,15 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { HeadPersistence, SavedHead, SavedStartup } from "./persistence";
 import type { ReadTransport } from "./transport";
 import { ReadError } from "./errors";
-import { bounds, keypair, message, metadata, roster, signed } from "./testing";
+import {
+  bounds,
+  cachedRoster,
+  keypair,
+  message,
+  metadata,
+  roster,
+  signed,
+} from "./testing";
 import { eventDto, type RelayEvent } from "./events";
 import { provideRelay } from "./service";
 
@@ -73,7 +81,6 @@ function setup({
   ];
   let startup: SavedStartup | undefined = saved
     ? {
-        discovery: { savedAt: Date.now(), relayAuthor: relay.pubkey, events },
         ...(verifiedProfiles ? { verifiedProfiles } : {}),
       }
     : undefined;
@@ -98,7 +105,14 @@ function setup({
           ],
         },
       ];
+  let rosterEvents = saved ? events : undefined;
   const disk: HeadPersistence = {
+    roster: {
+      ...cachedRoster(relay.pubkey, saved ? events : undefined),
+      author: async () => (rosterEvents ? relay.pubkey : undefined),
+      read: async (author) =>
+        author === relay.pubkey ? structuredClone(rosterEvents) : undefined,
+    },
     readProfiles: async () => structuredClone(profiles),
     readStartup: vi.fn(async () => structuredClone(startup)),
     writeStartup: vi.fn(async (patch) => {
@@ -114,6 +128,7 @@ function setup({
     }),
     clear: vi.fn(async () => {
       startup = undefined;
+      rosterEvents = undefined;
       heads = [];
     }),
     close: vi.fn(),

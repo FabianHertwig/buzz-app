@@ -32,13 +32,6 @@ export const CHIP_KINDS = [
 
 export type ChipKind = (typeof CHIP_KINDS)[number];
 
-/** The kinds version 1's picker offers when someone types a trigger. */
-export const AUTHORABLE_CHIP_KINDS: readonly ChipKind[] = [
-  "person",
-  "agent",
-  "channel",
-];
-
 export type ChipAddress = {
   kind: ChipKind;
   /**
@@ -48,41 +41,7 @@ export type ChipAddress = {
   id: string;
 };
 
-export function isChipKind(value: string): value is ChipKind {
-  return (CHIP_KINDS as readonly string[]).includes(value);
-}
-
-/**
- * The address's canonical string form, used in a message body and in the
- * editor's own serialization.
- *
- * `buzz://` entity links already exist across this codebase, so a reader that
- * knows nothing about chips still receives something meaningful rather than
- * broken markup — the reference degrades to a readable link instead of
- * disappearing.
- */
-export function formatChipAddress(address: ChipAddress): string {
-  return `buzz://${address.kind}/${address.id}`;
-}
-
-// A link's id is a URL, so the id segment is deliberately permissive: anything
-// after the kind is the id, up to the end.
-const ADDRESS_PATTERN = /^buzz:\/\/([a-z]+)\/(.+)$/;
-
-/** Parses a canonical address, or returns null when the text is not one. */
-export function parseChipAddress(value: string): ChipAddress | null {
-  const match = ADDRESS_PATTERN.exec(value.trim());
-  if (!match) return null;
-  const [, kind, id] = match;
-  if (!kind || !id || !isChipKind(kind)) return null;
-  return { kind, id };
-}
-
 /** Stable key for maps and React keys. Not a display value. */
 export function chipAddressKey(address: ChipAddress): string {
   return `${address.kind}:${address.id}`;
-}
-
-export function sameChipAddress(a: ChipAddress, b: ChipAddress): boolean {
-  return a.kind === b.kind && a.id === b.id;
 }

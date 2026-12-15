@@ -1,3 +1,4 @@
+import { purgeUsageCache, usageCacheSize } from "../agents/session-usage";
 import { purgeArtifactStorage } from "../artifact-storage/store";
 import { purgeOutboxStorage } from "./outbox-storage";
 import { relayPartition } from "./partition";
@@ -28,17 +29,19 @@ export async function purgeRelayCache(
     }
   });
   await attempt("saved images", () => clearNativeMedia(origin));
+  await attempt("usage", () => purgeUsageCache(relayPartition(origin, viewer)));
 }
 
 /** The bytes `purgeRelayCache` would free on disk. */
 export async function relayCacheUsage(origin: string, viewer: string) {
   const heads = createHeadPersistence(viewer, origin);
   try {
-    const [saved, images] = await Promise.all([
+    const [saved, images, usage] = await Promise.all([
       typeof indexedDB === "undefined" ? 0 : (heads.usage?.() ?? 0),
       nativeMediaUsage(origin),
+      usageCacheSize(relayPartition(origin, viewer)),
     ]);
-    return saved + (images ?? 0);
+    return saved + (images ?? 0) + usage;
   } finally {
     heads.close();
   }

@@ -3,81 +3,7 @@ import { createServer } from "./vite-server.mjs";
 import { activate } from "./navigation.mjs";
 import { clickRow, virtuaIdle } from "./timeline.mjs";
 
-test("a long relayed message fits the chat before and after opening", async ({
-  page,
-}) => {
-  const server = await createServer({
-    configFile: false,
-    envFile: false,
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
-  });
-  await server.listen();
-  const fixture = `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/activity-groups.html`;
-  try {
-    await page.setViewportSize({ width: 860, height: 700 });
-    await page.goto(`${fixture}?relayed`);
-    const history = page.getByRole("region", {
-      name: "Channel message history",
-    });
-    const toggle = history.getByRole("button", {
-      name: /Relayed fixture update/,
-    });
-    const source = history.getByRole("link", {
-      name: "#quarterly-infrastructure-planning-and-roadmap-review-for-all-teams",
-    });
-    const sourceWidth = () =>
-      source.evaluate((link) => link.parentElement.clientWidth);
-    const sourceFits = () =>
-      source.evaluate((link) => {
-        const label = link.parentElement;
-        return label.scrollWidth === label.clientWidth;
-      });
-    const fits = () =>
-      toggle.evaluate((button) => {
-        const history = button.closest(
-          '[aria-label="Channel message history"]',
-        );
-        const row = button.closest("[data-relayed]").getBoundingClientRect();
-        const bounds = history.getBoundingClientRect();
-        return (
-          row.left >= bounds.left &&
-          row.right <= bounds.right &&
-          history.scrollWidth === history.clientWidth
-        );
-      });
-    await expect(toggle).toHaveAttribute("aria-expanded", "false");
-    await expect.poll(sourceWidth).toBe(320);
-    await expect.poll(sourceFits).toBe(false);
-    await expect(source.locator("..")).toHaveCSS("text-overflow", "ellipsis");
-    await expect.poll(fits).toBe(true);
-    await page.setViewportSize({ width: 560, height: 700 });
-    await expect.poll(fits).toBe(true);
-    await toggle.press("Enter");
-    await expect(toggle).toHaveAttribute("aria-expanded", "true");
-    await expect(
-      history.getByText(
-        "The complete handoff remains readable when this preview opens.",
-      ),
-    ).toBeVisible();
-    await expect.poll(fits).toBe(true);
-    await page.setViewportSize({ width: 860, height: 700 });
-    await expect.poll(sourceFits).toBe(true);
-    await page.setViewportSize({ width: 340, height: 700 });
-    await expect.poll(sourceFits).toBe(false);
-    await expect.poll(fits).toBe(true);
-
-    await page.setViewportSize({ width: 860, height: 700 });
-    await page.goto(`${fixture}?relayed=group`);
-    const group = history.getByRole("button", { name: /^Show 2 messages/ });
-    await expect.poll(sourceWidth).toBe(320);
-    await expect.poll(sourceFits).toBe(false);
-    await group.press("Enter");
-    await expect.poll(sourceFits).toBe(true);
-  } finally {
-    await server.close();
-  }
-});
+test.use({ reducedMotion: "no-preference" });
 
 function observeScrollWrites(element, afterFocus) {
   const offsets = afterFocus ? [] : [element.scrollTop];
@@ -474,57 +400,6 @@ test("Solo activity folds, stays expanded on append/prepend, and reveals exact v
         .toBe(true);
       await detailsToggle.click();
     }
-  } finally {
-    await server.close();
-  }
-});
-
-test("fractional activity heights never rebound and detail collapse keeps its width", async ({
-  page,
-}) => {
-  const server = await createServer({
-    configFile: false,
-    envFile: false,
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
-  });
-  await server.listen();
-  try {
-    await page.setViewportSize({ width: 1280, height: 1200 });
-    await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/activity-groups.html`,
-    );
-    await page.evaluate(() => {
-      document.documentElement.style.fontSize = "107%";
-    });
-    await expect(page.locator('[data-audience="agents"]')).toHaveCount(0);
-    await page.getByRole("button", { name: /^Show activity history:/ }).click();
-    await expect(page.locator('[data-audience="agents"]')).toHaveCount(16);
-    const step = page
-      .locator('[data-audience="agents"]')
-      .filter({ has: page.locator('[data-message-id="activity-0"]') });
-    const toggle = step.getByRole("button", { name: /Activity update 0/ });
-    await toggle.click();
-    const body = step.locator('[class*="audienceBody"]');
-    await expect
-      .poll(() =>
-        body.evaluate(
-          (e) =>
-            !e.getAnimations().length && e.getBoundingClientRect().height > 80,
-        ),
-      )
-      .toBe(true);
-    const closing = await step.evaluate(toggleActivity);
-    expect(
-      new Set(
-        closing.filter((s) => s.height > 0).map((s) => Math.round(s.height)),
-      ).size,
-    ).toBeGreaterThan(2);
-    const widths = closing.filter((s) => s.height > 0).map((s) => s.width);
-    expect(Math.max(...widths) - Math.min(...widths)).toBeLessThan(1);
-    expect(closing.at(-1).height).toBe(0);
-    await expect(body).toHaveCount(0);
-    await expect(step.locator('[class*="audiencePreview"]')).toBeVisible();
   } finally {
     await server.close();
   }

@@ -257,7 +257,12 @@ test("release n-prefix versions permit HEIC conversion", async () => {
         callback(null, "ffmpeg version n9.0.2 Copyright");
       else {
         const file = await open(args.at(-1), "w");
-        await file.write("jpeg");
+        // A JPEG frame header (16x16) is enough for the pixel-limit check.
+        await file.write(
+          Buffer.from([
+            0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0, 16, 0, 16, 1, 1, 0x11, 0,
+          ]),
+        );
         await file.close();
         callback(null);
       }

@@ -1,4 +1,5 @@
-import { useContext } from "react";
+import { useContext, useSyncExternalStore } from "react";
+import { soloNavigationFor } from "../../features/channel-navigation/solo-navigation";
 import { useSoloNavigation } from "../../features/channel-navigation/solo-navigation-react";
 import {
   MessagesSidebarEnvironment,
@@ -6,15 +7,17 @@ import {
 } from "./sidebar-environment";
 import type { SidebarSectionSource } from "../../features/channel-navigation/sidebar-section-components";
 import { SoloInventory } from "./SoloInventory";
-import { SoloRegions } from "./SoloRegions";
+import { SoloRegions, visibleSoloRegions } from "./SoloRegions";
+import { SidebarCardOrder } from "./TeamSidebarSource";
 
-function SoloSidebarContents(props: MessagesSidebarState) {
-  const { regions } = useSoloNavigation(props.session);
-  if (!regions.length) return null;
-  if (!props.workspaceComposition.sections.size)
+function SoloSidebarContents(
+  props: MessagesSidebarState & { regionKey: string; composing: boolean },
+) {
+  if (!props.composing || !props.workspaceComposition.sections.size)
     return (
       <SoloRegions
         session={props.session}
+        regionKey={props.regionKey}
         scope={props.scope}
         navigator={props.navigator}
         target={props.target}
@@ -35,6 +38,7 @@ function SoloSidebarContents(props: MessagesSidebarState) {
       renderContents={(_ordinary, _header, pendingClick, composeOrdinary) => (
         <SoloRegions
           session={props.session}
+          regionKey={props.regionKey}
           scope={props.scope}
           navigator={props.navigator}
           target={props.target}
@@ -55,12 +59,48 @@ export const soloSidebarSource: SidebarSectionSource = {
     const environment = useContext(MessagesSidebarEnvironment);
     if (!environment)
       throw new Error("Solo navigation requires its Messages context");
-    return render([
-      {
-        id: "solo-regions",
-        defaultPosition: 0,
-        element: <SoloSidebarContents {...environment} />,
-      },
-    ]);
+    const order = useContext(SidebarCardOrder);
+    const snapshot = useSoloNavigation(environment.session);
+    const service = soloNavigationFor(environment.session);
+    useSyncExternalStore(
+      service?.subscribeCards ?? (() => () => {}),
+      () =>
+        snapshot.regions
+          .map((region) =>
+            service?.hostedCardKey(region.source?.identity) ? "1" : "0",
+          )
+          .join(""),
+      () => "",
+    );
+    const regions = visibleSoloRegions(
+      snapshot.regions,
+      environment.sidebar.contributionOrder,
+      (identity) => !!service?.hostedCardKey(identity),
+    );
+    const primary = visibleSoloRegions(
+      snapshot.regions,
+      environment.sidebar.soloRegionOrder ??
+        environment.sidebar.contributionOrder,
+      (identity) => !!service?.hostedCardKey(identity),
+    ).find((region) => region.source);
+    return render(
+      regions.map((region, index) => {
+        const key = `solo-region:${region.key}`;
+        return {
+          id: key,
+          title: region.title,
+          defaultPosition: order?.position(key) ?? index,
+          element: (
+            <SoloSidebarContents
+              {...environment}
+              regionKey={region.key}
+              composing={
+                region === primary && !!region.source?.composeWorkspaces
+              }
+            />
+          ),
+        };
+      }),
+    );
   },
 };

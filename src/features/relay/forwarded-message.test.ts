@@ -5,7 +5,13 @@ import { createOutbox } from "./outbox";
 import { foldMessages } from "./fold";
 import { eventDto, type EventData, type RelayEvent } from "./events";
 import { keypair, message, signed } from "./testing";
-import { forwardBody, forwardTag, readForward } from "./forwarded-message";
+import {
+  forwardBody,
+  forwardTag,
+  readForward,
+  snapshotAttachments,
+  snapshotMessage,
+} from "./forwarded-message";
 
 const author = keypair();
 const forwarder = keypair();
@@ -53,12 +59,13 @@ function setup(
     events,
   )[0];
   assert.exists(row);
-  return { messages, row, outbox, writer };
+  return { messages, row, outbox, writer, profiles };
 }
 it("publishes a standalone destination snapshot with attachment refs and no copied notifications", async () => {
   const { messages, row, outbox, writer } = setup();
   await outbox.ready();
-  messages.forward("destination", row, "Original Author", "Please read");
+  const note = "Please read (v1.2)! https://team-chat.example.org/a-b";
+  messages.forward("destination", row, "Original Author", note);
   await vi.waitFor(() => expect(writer.publish).toHaveBeenCalledOnce());
   const event = eventDto(writer.publish.mock.calls[0]?.[0]);
   expect(event.pubkey).toBe(forwarder.pubkey);
@@ -75,11 +82,41 @@ it("publishes a standalone destination snapshot with attachment refs and no copi
     content: "Read **this**",
     createdAt: 100,
   });
-  expect(received?.forward?.note).toBe("Please read");
+  expect(received?.forward?.note).toBe(note);
   expect(received?.attachments).toHaveLength(1);
   expect(received?.content).toContain("> Read **this**");
   expect(received?.mentions).toEqual([]);
 });
+it.each([
+  "```",
+  "[1]: https://example.org/other.png",
+  "[Other.exe](https://example.org/file)",
+])("isolates the copied image and filename from note %s", (note) => {
+  const image = "https://example.org/diagram.png";
+  const file = "https://example.org/file";
+  const snapshot = {
+    ...snapshotMessage(setup().row, "Author"),
+    content: `@A![diagram][1]da\n@M[Report.pdf](${file})ic\n\n[1]: ${image}`,
+    attachmentUrls: [image, file],
+  };
+  const [received] = foldMessages("destination", recipient.pubkey, [
+    message(forwarder, "destination", forwardBody(snapshot, note), 101, [
+      forwardTag(snapshot),
+      ["imeta", `url ${file}`, "m application/pdf"],
+    ]),
+  ]);
+  assert.exists(received);
+  expect(snapshotAttachments(received)).toMatchObject([
+    { url: file, name: "Report.pdf" },
+    { url: image },
+  ]);
+  expect(received.attachments).toHaveLength(2);
+  expect(received.attachmentSeams).toEqual([
+    received.content.indexOf("@Ada") + 2,
+    received.content.indexOf("@Mic") + 2,
+  ]);
+});
+
 it("copies current edits and attachments and flattens a subsequent forward", async () => {
   const edit = eventDto(
     signed(author, {
@@ -161,40 +198,75 @@ it("falls back to ordinary content for mismatched, unsupported or malformed meta
     { ...event, tags: [forwardTag(snapshot), forwardTag(snapshot)] },
     { ...event, tags: [["buzz:forward", "1", "{"]] },
     { ...event, tags: [forwardTag({ ...snapshot, createdAt: -1 })] },
+    ...[7, { toLowerCase: 1 }, "Not A Handle"].map((handle) => ({
+      ...event,
+      tags: [
+        [
+          "buzz:forward",
+          "1",
+          JSON.stringify({
+            ...snapshot,
+            mentionLabels: [{ id: author.pubkey, names: ["A"], handle }],
+          }),
+        ],
+      ],
+    })),
   ])
     expect(readForward(changed)).toBeUndefined();
 });
 
-it.each(["diagram.png", "diagram.svg", "image?id=123"])(
-  "preserves Markdown-only media %s as destination attachment references",
-  async (file) => {
-    const source = eventDto(
-      message(
-        author,
-        "private-source",
-        `See diagram\n\n![diagram](https://example.org/${file})`,
-        100,
-      ),
-    );
-    const { messages, row, outbox, writer } = setup([source]);
-    expect(row.attachments).toHaveLength(1);
-    await outbox.ready();
-    messages.forward("destination", row, "Author", "");
-    await vi.waitFor(() => expect(writer.publish).toHaveBeenCalledOnce());
-    const forwarded = eventDto(writer.publish.mock.calls[0]?.[0]);
-    const received = foldMessages("destination", recipient.pubkey, [
-      forwarded,
-    ])[0];
-    expect(received?.attachments).toMatchObject([
-      { url: `https://example.org/${file}`, kind: "image" },
-    ]);
-    expect(received?.forward?.snapshot.content).toContain(
-      `![diagram](https://example.org/${file})`,
-    );
-    // External Markdown media must not be promoted to relay-local upload tags.
-    expect(forwarded.tags.some(([name]) => name === "imeta")).toBe(false);
-  },
-);
+it("drops verification a forwarded copy claims for its labels", () => {
+  const snapshot = {
+    id: "a".repeat(64),
+    channelId: "source",
+    authorId: "b".repeat(64),
+    authorName: "Author",
+    createdAt: 100,
+    content: "@Kai Rivers",
+    mentionLabels: [{ id: "c".repeat(64), names: ["Kai Rivers"] }],
+    emoji: [],
+  };
+  const claimed = {
+    ...snapshot,
+    mentionLabels: [{ ...snapshot.mentionLabels[0], verified: ["kai"] }],
+  };
+  expect(
+    readForward({
+      ...eventDto(message(author, "copy", "", 100)),
+      tags: [["buzz:forward", "1", JSON.stringify(claimed)]],
+      content: forwardBody(snapshot, ""),
+    })?.snapshot.mentionLabels,
+  ).toEqual(snapshot.mentionLabels);
+});
+
+it("preserves extensionless Markdown-only media as destination attachment references", async () => {
+  const file = "image?id=123";
+  const source = eventDto(
+    message(
+      author,
+      "private-source",
+      `See diagram\n\n![diagram](https://example.org/${file})`,
+      100,
+    ),
+  );
+  const { messages, row, outbox, writer } = setup([source]);
+  expect(row.attachments).toHaveLength(1);
+  await outbox.ready();
+  messages.forward("destination", row, "Author", "");
+  await vi.waitFor(() => expect(writer.publish).toHaveBeenCalledOnce());
+  const forwarded = eventDto(writer.publish.mock.calls[0]?.[0]);
+  const received = foldMessages("destination", recipient.pubkey, [
+    forwarded,
+  ])[0];
+  expect(received?.attachments).toMatchObject([
+    { url: `https://example.org/${file}`, kind: "image" },
+  ]);
+  expect(received?.forward?.snapshot.content).toContain(
+    `![diagram](https://example.org/${file})`,
+  );
+  // External Markdown media must not be promoted to relay-local upload tags.
+  expect(forwarded.tags.some(([name]) => name === "imeta")).toBe(false);
+});
 
 it("refuses local Markdown media without an admitted upload reference instead of sending broken images", () => {
   const source = eventDto(
@@ -277,25 +349,97 @@ it("freezes mention labels and emoji for a recipient and a second forward withou
     received.forward?.snapshot,
   );
 });
-it("preflights inaccessible local emoji and oversized content without publishing", () => {
+it("keeps a forwarded verified handle ahead of a namesake through a second forward", async () => {
+  const namesake = keypair();
   const source = eventDto(
-    message(author, "private-source", ":wave:", 100, [
-      ["emoji", "wave", `https://relay.example/media/${"a".repeat(64)}.png`],
+    message(
+      author,
+      "private-source",
+      `@asmith, and @asmith (${namesake.pubkey})`,
+      100,
+      [
+        ["p", recipient.pubkey],
+        ["p", namesake.pubkey],
+      ],
+    ),
+  );
+  const first = setup(
+    [source],
+    true,
+    new Map([
+      [
+        recipient.pubkey,
+        {
+          name: "Alice Canonical",
+          verified: {
+            displayName: "Alice Canonical",
+            username: "asmith",
+            status: "checked",
+          },
+        } as Profile,
+      ],
+      [namesake.pubkey, { name: "asmith" }],
     ]),
   );
-  const { messages, row, outbox } = setup([source]);
-  expect(messages.forwardProblem("destination", row, "Author", "")).toMatch(
-    /attachment/,
-  );
+  await first.outbox.ready();
+  first.messages.forward("destination", first.row, "Author", "");
+  await vi.waitFor(() => expect(first.writer.publish).toHaveBeenCalledOnce());
+  const event = eventDto(first.writer.publish.mock.calls[0]?.[0]);
+  const received = foldMessages("destination", recipient.pubkey, [event])[0];
+  assert.exists(received);
+  expect(received.forward?.snapshot.mentionLabels).toEqual([
+    { id: recipient.pubkey, names: ["asmith"], handle: "asmith" },
+    { id: namesake.pubkey, names: ["asmith"] },
+  ]);
+  const second = setup([event]);
+  await second.outbox.ready();
+  second.messages.forward("third", received, "Forwarder", "");
+  await vi.waitFor(() => expect(second.writer.publish).toHaveBeenCalledOnce());
   expect(
-    messages.forwardProblem(
-      "destination",
-      { ...row, emoji: [], content: "界".repeat(12000) },
+    readForward(second.writer.publish.mock.calls[0]?.[0] ?? event)?.snapshot
+      .mentionLabels,
+  ).toEqual(received.forward?.snapshot.mentionLabels);
+  // A composer that froze the labels onto its row keeps the handle when it
+  // snapshots again without the holder's profile.
+  const frozen = snapshotMessage(first.row, "Author", first.profiles);
+  expect(
+    snapshotMessage(
+      { ...first.row, mentionLabels: frozen.mentionLabels ?? [] },
       "Author",
-      "",
+      new Map(),
+    ).mentionLabels,
+  ).toEqual(frozen.mentionLabels);
+});
+
+it("forwards relay-hosted custom emoji as emoji, while the same hash as a Markdown image still needs its upload record", async () => {
+  const url = `https://relay.example/media/${"a".repeat(64)}.gif`;
+  const emoji = setup([
+    eventDto(
+      message(author, "private-source", "Cheers :party:", 100, [
+        ["emoji", "party", url],
+      ]),
     ),
-  ).toMatch(/too long/);
-  expect(outbox.snapshot()).toEqual([]);
+  ]);
+  expect(
+    emoji.messages.forwardProblem("destination", emoji.row, "Author", ""),
+  ).toBe(undefined);
+  await emoji.outbox.ready();
+  emoji.messages.forward("destination", emoji.row, "Author", "");
+  await vi.waitFor(() => expect(emoji.writer.publish).toHaveBeenCalledOnce());
+  const event = eventDto(emoji.writer.publish.mock.calls[0]?.[0]);
+  expect(event.tags).toContainEqual(["emoji", "party", url]);
+  // Emoji never become upload records on the forward.
+  expect(event.tags.some(([name]) => name === "imeta")).toBe(false);
+  const image = setup([
+    eventDto(
+      message(author, "private-source", `![x](${url}) :party:`, 100, [
+        ["emoji", "party", url],
+      ]),
+    ),
+  ]);
+  expect(
+    image.messages.forwardProblem("destination", image.row, "Author", ""),
+  ).toMatch(/attachment that can’t be forwarded/);
 });
 
 it("omits automatic recipients and unused profile aliases from destination metadata", async () => {
@@ -368,6 +512,33 @@ it("keeps sender uploads outside snapshot ownership and drops them when flatteni
     "url https://example.org/photo.png",
     "m image/png",
   ]);
+});
+it("keeps a new note image outside a legacy text-only snapshot on re-forward", async () => {
+  const [source] = foldMessages("private-source", forwarder.pubkey, [
+    message(author, "private-source", "Plain text", 100),
+  ]);
+  assert.exists(source);
+  const { attachmentUrls: _urls, ...legacy } = snapshotMessage(
+    source,
+    "Author",
+  );
+  const h = setup([
+    eventDto(
+      message(forwarder, "destination", forwardBody(legacy, ""), 101, [
+        forwardTag(legacy),
+      ]),
+    ),
+  ]);
+  await h.outbox.ready();
+  const image = "https://example.org/mine.png";
+  h.messages.forward("third", h.row, "Forwarder", `![mine](${image})`);
+  await vi.waitFor(() => expect(h.writer.publish).toHaveBeenCalledOnce());
+  const sent = eventDto(h.writer.publish.mock.calls[0]?.[0]);
+  const [received] = foldMessages("third", recipient.pubkey, [sent]);
+  assert.exists(received);
+  expect(received.attachments.map(({ url }) => url)).toEqual([image]);
+  expect(snapshotAttachments(received)).toEqual([]);
+  expect(received.forward?.snapshot.attachmentUrls).toEqual([]);
 });
 
 it.each([

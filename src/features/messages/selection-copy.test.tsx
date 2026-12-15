@@ -389,7 +389,7 @@ describe("serializeNode", () => {
       marks ? { type: "text", text, marks } : { type: "text", text };
     const item = (...content: object[]) => ({
       type: "list_item",
-      attrs: { spread: false },
+      attrs: { spread: false, checked: null },
       content,
     });
     expect(copyDocument(query("[data-message-id]", body)).toJSON()).toEqual({

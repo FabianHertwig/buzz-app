@@ -179,6 +179,7 @@ export function normalizeWrappedLinks(
   content: string,
   isLiteral: (start: number, end: number) => boolean,
 ) {
+  if (!content.includes("]\\(") && !content.includes("]([")) return content;
   let result = "";
   let offset = 0;
   messageLinkParts(content, (start, end, label, url) => {

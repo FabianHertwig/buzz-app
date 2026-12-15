@@ -98,8 +98,17 @@ it("captures accepted boundaries independently of steps and publication, rejecti
     { role: "assistant", text: "Please choose a scope", delivery: "pending" },
   ]);
   sent(true);
+  const confirmed = local.reader.work()[0]?.evidence;
+  expect(confirmed?.messages).toEqual([
+    handoff?.messages[0],
+    { ...handoff?.messages[1], delivery: "published" },
+  ]);
+  expect(confirmed?.lifecycle.revision).toBeGreaterThan(
+    handoff?.lifecycle.revision ?? 0,
+  );
+  sent(true);
   first.finish({ ok: true });
-  expect(local.reader.work()[0]?.evidence).toBe(handoff);
+  expect(local.reader.work()[0]?.evidence).toBe(confirmed);
   const next = local.begin({ ...input, messageId: reply }, undefined, {
     author: "owner",
     text: "Use staging",
@@ -113,6 +122,29 @@ it("captures accepted boundaries independently of steps and publication, rejecti
     "Use staging",
   ]);
   expect(steer?.messages[1]?.delivery).toBe("published");
+  first.sending("A late failed reply")(false);
+  first.sending("A late unconfirmed reply")();
+  expect(local.reader.work()[0]?.evidence).toBe(confirmed);
+  const earlier = first.sending("First late reply");
+  first.sending("Second late reply")(true);
+  earlier(true);
+  expect(local.reader.work()[0]).toMatchObject({
+    state: "done",
+    evidence: {
+      lifecycle: { id: handoff?.lifecycle.id, phase: "handoff" },
+      messages: [
+        ...(confirmed?.messages ?? []),
+        expect.objectContaining({
+          text: "First late reply",
+          delivery: "published",
+        }),
+        expect.objectContaining({
+          text: "Second late reply",
+          delivery: "published",
+        }),
+      ],
+    },
+  });
   next.started();
   const failed = next.sending("An undelivered answer");
   failed(false);
@@ -162,6 +194,17 @@ it("bounds visible history, marks synthetic input, and isolates logical sessions
   expect(bounded?.messages).toHaveLength(64);
   expect(bounded?.messages[0]?.text).toBe("1");
   expect(bounded?.omitted.messages).toBe(2);
+  first.sending("x".repeat(65_540))(true);
+  const updated = local.reader.work()[0]?.evidence;
+  expect(updated?.messages).toHaveLength(1);
+  expect(updated?.messages[0]?.text).toHaveLength(65_536);
+  expect(updated?.omitted).toEqual({
+    messages: 66,
+    characters: (bounded?.messages ?? []).reduce(
+      (count, item) => count + item.text.length,
+      (bounded?.omitted.characters ?? 0) + 4,
+    ),
+  });
   for (const [messageId, patch, sessionKey] of [
     ["new-session", {}, "two"],
     ["other-thread", { thread: true as const }, "one"],
@@ -311,10 +354,11 @@ it("expires reply correlations after the notification freshness window", () => {
   try {
     const activity = createLocalAgentActivity();
     const work = activity.begin(request());
-    work.reply(reply);
+    work.reply(reply, true);
     expect(activity.reader.work()[0]?.replyMessages).toHaveLength(1);
     vi.advanceTimersByTime(120_001);
     expect(activity.reader.work()[0]).not.toHaveProperty("replyMessages");
+    expect(activity.reader.work()[0]?.hasUserVisibleReply).toBe(true);
   } finally {
     vi.useRealTimers();
   }
@@ -326,10 +370,11 @@ it("keeps fresh reply correlations when retry replaces the failed attempt", () =
   try {
     const activity = createLocalAgentActivity();
     const first = activity.begin(request(), () => {});
-    first.reply(reply);
+    first.reply(reply, true);
     first.finish({ ok: false, error: "Provider unavailable" });
     vi.advanceTimersByTime(1);
     activity.begin(request(), () => {});
+    expect(activity.reader.work()[0]).not.toHaveProperty("hasUserVisibleReply");
     expect(activity.reader.work()[0]?.replyMessages).toEqual([
       expect.objectContaining({ id: reply }),
     ]);
@@ -360,6 +405,12 @@ it("shows the latest live step while working and drops it once settled", () => {
     step: { tool: "Read", target: "notes.txt" },
   });
   expect(localWorkLabel(row())).toBe("Reading notes.txt");
+  // The same name and target is another step when only one is Buzz's.
+  work.step("search", "release notes", "buzz");
+  expect(localWorkLabel(row())).toBe("Search messages · release notes");
+  work.step("search", "release notes");
+  expect(localWorkLabel(row())).toBe("search · release notes");
+  work.step("Read", "notes.txt");
   work.step("   ");
   expect(row()?.step?.tool).toBe("Read");
   work.finish({ ok: true });
@@ -383,6 +434,39 @@ it("words readable steps from the harness's own tool names and targets", () => {
   expect(text("Bash")).toBe("Running a command");
   expect(text("custom_tool", "x")).toBe("custom_tool · x");
   expect(text("custom_tool")).toBe("custom_tool");
+});
+
+it("titles only a step its harness identified as a Buzz tool", () => {
+  const buzz = (tool: string, target?: string) =>
+    stepText({ tool, origin: "buzz", ...(target ? { target } : {}) });
+  const text = (tool: string, target?: string) =>
+    stepText(target ? { tool, target } : { tool });
+  expect(buzz("channel_list")).toBe("List channels");
+  expect(buzz("search", "release notes")).toBe(
+    "Search messages · release notes",
+  );
+  expect(buzz("edit")).toBe("Edit message");
+  // A fixed phrase wins over a title, with or without a target.
+  expect(buzz("send")).toBe("Sending a message");
+  expect(buzz("read", "notes.md")).toBe("Reading the conversation");
+  // Identified as Buzz but not one of its tools: shown as reported.
+  expect(buzz("channel_lists")).toBe("channel_lists");
+  // Without the origin the same name is another server's `search` or the
+  // harness's own file `edit`, and is shown as reported.
+  for (const tool of [
+    "search",
+    "edit",
+    "channel_list",
+    "buzz.channel_list",
+    "mcp__buzz__channel_list",
+    "shell",
+  ]) {
+    expect(text(tool), tool).toBe(tool);
+    expect(text(tool, "x"), tool).toBe(`${tool} · x`);
+  }
+  // A harness's own tool keeps its wording.
+  expect(text("Read", "a.ts")).toBe("Reading a.ts");
+  expect(text("Edit")).toBe("Editing a file");
 });
 
 const request = (messageId = "m") => ({

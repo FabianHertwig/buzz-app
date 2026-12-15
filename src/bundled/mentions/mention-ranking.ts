@@ -12,6 +12,8 @@ export type MentionChoice = ReturnType<typeof mentionCandidates>[number] & {
   label: string;
   /** The generated key suffix that ends `label` (`Honey · 4prr`), if any. */
   qualifier?: string | undefined;
+  /** The viewer's only by a verified owner claim, not in their agent list. */
+  attested?: true | undefined;
 };
 const normalized = normalizeName;
 const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -129,6 +131,38 @@ export function matchingMentions(
   index.last = { needle, matches };
   return matches;
 }
+/**
+ * One of the viewer's own agents in this community: in their agent list, not
+ * the viewer's only by a verified owner claim (an old copy), and not from
+ * another community.
+ */
+const ownHere = (c: MentionChoice) =>
+  c.agent && c.owned && !c.attested && !c.elsewhere;
+/**
+ * README section 4 rules 1 to 5, the keys a saved team shares with choices.
+ * `needle` is normalized; `key` is the query's `typedPublicKey`.
+ */
+function headTier(
+  c: MentionChoice,
+  needle: string,
+  key: string | undefined,
+  match = needle ? labelMatch(c, needle, key) : 0,
+) {
+  return [
+    c.elsewhere ? 1 : 0,
+    c.member || ownHere(c) ? 0 : 1,
+    needle && leads(c, needle) ? 0 : 1,
+    match,
+    aliasMatch(c, needle),
+  ];
+}
+const byTier = (a: readonly number[], b: readonly number[]) => {
+  for (let i = 0; i < a.length; i += 1) {
+    const d = (a[i] ?? 0) - (b[i] ?? 0);
+    if (d) return d;
+  }
+  return 0;
+};
 type Ranked = {
   c: MentionChoice;
   tier: readonly number[];
@@ -138,21 +172,15 @@ type Ranked = {
   recent: number;
   online: number;
 };
-const byRank = (a: Ranked, b: Ranked) => {
-  for (let i = 0; i < a.tier.length; i += 1) {
-    const d = (a.tier[i] ?? 0) - (b.tier[i] ?? 0);
-    if (d) return d;
-  }
-  return (
-    compare(a.blockLabel, b.blockLabel) ||
-    compare(a.block, b.block) ||
-    b.recent - a.recent ||
-    Number(b.c.managed) - Number(a.c.managed) ||
-    a.online - b.online ||
-    compare(a.label, b.label) ||
-    compare(a.c.recipient.pubkey, b.c.recipient.pubkey)
-  );
-};
+const byRank = (a: Ranked, b: Ranked) =>
+  byTier(a.tier, b.tier) ||
+  compare(a.blockLabel, b.blockLabel) ||
+  compare(a.block, b.block) ||
+  b.recent - a.recent ||
+  Number(b.c.managed) - Number(a.c.managed) ||
+  a.online - b.online ||
+  compare(a.label, b.label) ||
+  compare(a.c.recipient.pubkey, b.c.recipient.pubkey);
 /**
  * The first `limit` of `items` in `order`, as a stable sort would give them.
  * Most items lose to the current last kept item in one comparison, so taking
@@ -180,12 +208,14 @@ function first<T>(items: T[], order: (a: T, b: T) => number, limit: number) {
 }
 /**
  * Sorts by per-choice keys, so the order is transitive for any mix of people
- * and agents. Another community's agents follow everyone here. An exact
- * person and your own agents that start with the query's words lead; after
- * match quality, your own agents come first. Agents that
- * share a name form one block at its first visible label; recency, managed,
- * and presence order only that block. With `limit` (a whole number, 0 or
- * more), only the first `limit` choices of that order are returned.
+ * and agents. Another community's agents follow everyone here. Your own
+ * agents here rank with the channel's members, ahead of other outside
+ * choices. An exact person and your own agents that start with the query's
+ * words lead; after match quality, your own agents come first, then members.
+ * Agents that share a name form one block at its first visible label;
+ * recency, managed, and presence order only that block. With
+ * `limit` (a whole number, 0 or more), only the first `limit` choices of that
+ * order are returned.
  */
 export function rankMentions(
   choices: readonly MentionChoice[],
@@ -201,12 +231,10 @@ export function rankMentions(
     const match = needle ? labelMatch(c, needle, key) : 0;
     if (!Number.isFinite(match)) continue;
     const tier = [
+      ...headTier(c, needle, key, match),
+      // Your agents here, then the ones yours only by a verified owner claim.
+      ownHere(c) ? 0 : c.agent && c.owned ? 1 : 2,
       c.member ? 0 : 1,
-      c.elsewhere ? 1 : 0,
-      needle && leads(c, needle) ? 0 : 1,
-      match,
-      aliasMatch(c, needle),
-      c.agent && c.owned ? 0 : 1,
     ];
     keyed.push({
       c,
@@ -229,6 +257,77 @@ export function rankMentions(
   }
   for (const k of keyed) k.blockLabel = blockLabels.get(k.block) ?? "";
   return first(keyed, byRank, limit).map((k) => k.c);
+}
+/** A saved team ranks as one of your own agents here, named by the team. */
+const teamChoice = (name: string): MentionChoice => ({
+  recipient: { pubkey: "", name },
+  label: name,
+  aliases: [name],
+  member: false,
+  agent: true,
+  owned: true,
+  managed: false,
+});
+/** Whether a saved team named `name` matches the query, as a choice would. */
+export const teamMatches = (name: string, query: string) =>
+  Number.isFinite(mentionMatch(teamChoice(name), query));
+/** Teams with their rules 1 to 5 keys, stably sorted by them. */
+function rankedTeams<T>(
+  teams: readonly T[],
+  name: (team: T) => string,
+  needle: string,
+  key: string | undefined,
+) {
+  return teams
+    .map((team) => {
+      const row = teamChoice(name(team));
+      const match = needle ? labelMatch(row, needle, key) : 0;
+      // One the query no longer matches, such as a stale row, goes last.
+      return {
+        team,
+        tier: Number.isFinite(match)
+          ? headTier(row, needle, key, match)
+          : [Infinity],
+      };
+    })
+    .sort((a, b) => byTier(a.tier, b.tier));
+}
+/** Saved teams by match quality, as `withTeams` places them; ties keep order. */
+export const rankTeams = <T>(
+  teams: readonly T[],
+  name: (team: T) => string,
+  query: string,
+) =>
+  rankedTeams(teams, name, normalized(query), typedPublicKey(query)).map(
+    ({ team }) => team,
+  );
+/**
+ * Saved teams placed among `choices` already in `rankMentions` order (README
+ * section 4, Saved teams). A team goes before the first choice it does not
+ * rank below on rules 1 to 5, so on an equal match it precedes even your own
+ * agents. Teams keep their given order on equal keys.
+ */
+export function withTeams<C extends MentionChoice, T>(
+  choices: readonly C[],
+  teams: readonly T[],
+  name: (team: T) => string,
+  query: string,
+): ({ choice: C } | { team: T })[] {
+  const needle = normalized(query);
+  const key = typedPublicKey(query);
+  const placed = rankedTeams(teams, name, needle, key);
+  const merged: ({ choice: C } | { team: T })[] = [];
+  for (const choice of choices) {
+    const tier = headTier(choice, needle, key);
+    for (let first = placed[0]; first && byTier(first.tier, tier) <= 0; ) {
+      merged.push({ team: first.team });
+      placed.shift();
+      first = placed[0];
+    }
+    merged.push({ choice });
+  }
+  for (const { team } of placed) merged.push({ team });
+  return merged;
 }
 const choiceNames = (c: MentionChoice) => [...c.aliases, c.label];
 /**

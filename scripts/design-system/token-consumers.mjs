@@ -14,7 +14,6 @@ const APP = join(ROOT, "src");
 /** Files that describe the system rather than use it. */
 const isDocs = (path) =>
   path.includes("tests/fixtures/design-system/") ||
-  path.includes("styles/design-components.css") ||
   path.includes("tokens/registry.ts") ||
   /(?:BentoWorkspace|FlexWorkspace|MultiPanelSwapExperiment|SwapWorkspaceExperiment)\.tsx$/.test(
     path,

@@ -18,6 +18,7 @@ export type DraftAttachment = Readonly<{
   status: "queued" | "preparing" | "uploading" | "ready" | "error";
   uploaded?: UploadedAttachment;
   error?: string | undefined;
+  missingEncoder?: boolean | undefined;
   /** The relay refused this file's type, so the same bytes cannot upload. */
   unsupported?: true | undefined;
   /** Host-reported bytes for the current prepared transfer. */
@@ -41,6 +42,9 @@ export type AttachmentDraft = {
   retry(id: string): void;
   cancel(): void;
   resume(): void;
+  /** Keeps queued uploads waiting until every hold is released. Each view
+   * releases only its own hold, so another view's resume starts nothing. */
+  hold(): () => void;
   clear(): void;
 };
 type UploadTask = {
@@ -120,7 +124,10 @@ export const unsupportedTypes = (names: readonly string[]) =>
 /** A composer's view scope and key for its uploaded files. */
 type SavedFiles = readonly [scope: string, key: string];
 
-const uploadedItem = (attachment: UploadedAttachment): DraftAttachment => ({
+/** A chip for a file that is already uploaded. */
+export const uploadedItem = (
+  attachment: UploadedAttachment,
+): DraftAttachment => ({
   id: crypto.randomUUID(),
   file: new File([], attachment.name, { type: attachment.type }),
   status: "ready",
@@ -157,6 +164,7 @@ export function attachmentDraft(
   let items: readonly DraftAttachment[] = saved ? restoreFiles(saved) : [];
   const listeners = new Set<() => void>();
   let paused = false;
+  let holds = 0;
   let active = new Map<string, UploadTask>();
   let pending = new Map<string, Promise<UploadedAttachment>>();
   const uploadedFiles = () =>
@@ -200,6 +208,9 @@ export function attachmentDraft(
   };
   function cancelActive(retryRequired = true) {
     paused = true;
+    requeueActive(retryRequired);
+  }
+  function requeueActive(retryRequired: boolean) {
     for (const task of active.values()) task.controller.abort();
     active.clear();
     pending.clear();
@@ -306,6 +317,8 @@ export function attachmentDraft(
             error instanceof Error
               ? error.message
               : "Upload failed. Retry or remove this file.",
+          missingEncoder:
+            error instanceof UploadError && error.code === "ffmpeg",
           unsupported:
             (error instanceof UploadError && error.code === "type") ||
             undefined,
@@ -317,7 +330,7 @@ export function attachmentDraft(
     }
   }
   function pump() {
-    if (paused || active.size) return;
+    if (paused || holds || active.size) return;
     const next = items.find((item) => item.status === "queued");
     if (next) start(next);
   }
@@ -489,6 +502,7 @@ export function attachmentDraft(
         status: "queued",
         error: undefined,
         transfer: undefined,
+        missingEncoder: undefined,
         unsupported: undefined,
       });
       paused = false;
@@ -498,6 +512,16 @@ export function attachmentDraft(
     resume() {
       paused = false;
       pump();
+    },
+    hold() {
+      if (!holds++) requeueActive(false);
+      let held = true;
+      return () => {
+        if (!held) return;
+        held = false;
+        // With no view left, the store stays paused until one subscribes.
+        if (!--holds && listeners.size) pump();
+      };
     },
     clear() {
       for (const item of items)

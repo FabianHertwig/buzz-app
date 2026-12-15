@@ -16,6 +16,7 @@ import {
   roster,
   signed,
   bounds,
+  threadWindowQuery,
 } from "../../src/features/relay/testing";
 import type { RelayEvent } from "../../src/features/relay/events";
 import { useKeyboardFocusVisibility } from "../../src/shared/design-system/useKeyboardFocusVisibility";
@@ -71,12 +72,19 @@ let receive = (_events: readonly RelayEvent[]) => {};
 const owner = createRelaySession({
   viewer: viewer.pubkey,
   relayAuthor: relay.pubkey,
+  scope: "https://relay.example",
   media: () => undefined,
   subscribe(callbacks) {
     receive = callbacks.receive;
     return { update() {}, retry() {}, dispose() {} };
   },
   async query(filters) {
+    const window = threadWindowQuery(
+      { relay, scope: "https://relay.example", viewer: viewer.pubkey },
+      filters,
+      events,
+    );
+    if (window) return window;
     return filters.flatMap((f) => {
       if (f.kinds?.includes(39002))
         return [roster(relay, "diffs", [viewer.pubkey])];

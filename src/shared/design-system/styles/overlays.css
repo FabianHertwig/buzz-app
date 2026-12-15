@@ -72,6 +72,10 @@
     translate: 0 -50%;
     width: min(25rem, calc(100% - 2rem));
   }
+  /* The width of the first-run cards (IdentitySetup.module.css .step .content). */
+  .buzz-dialog[data-size="compact"][data-width="onboarding"] {
+    width: min(490px, calc(100% - 2rem));
+  }
   .buzz-dialog[data-size="wide"] {
     width: min(55rem, calc(100% - 2rem));
   }
@@ -143,6 +147,13 @@
   .buzz-dialog-backdrop[data-placement="right"],
   .buzz-dialog-backdrop[data-outside-dismissal],
   .buzz-dialog-backdrop[data-alert-dialog] {
+    z-index: var(--layer-dialog);
+  }
+  /* A feature's own modal on the dialog layer, such as fullscreen media, marks
+     itself with data-dialog-layer. A dialog opened from it comes later in the
+     page, so on the same layer its backdrop covers that modal. A dialog the
+     modal opened over comes earlier and keeps its backdrop below. */
+  [data-dialog-layer] ~ * .buzz-dialog-backdrop {
     z-index: var(--layer-dialog);
   }
   .buzz-dialog[data-placement="right"] {
@@ -564,6 +575,7 @@
 /* Shared paint for anchored popups. Features retain layout and interaction. */
 @utility popover-surface {
   @apply floating-surface;
+  box-shadow: var(--shadow-popover);
   /* Selection must remain visible on the raised dark surface. */
   --affordance-selected: var(--affordance-popover-selected);
   color: var(--text-standard);

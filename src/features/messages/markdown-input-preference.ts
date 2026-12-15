@@ -49,13 +49,13 @@ export function setMarkdownAsTypedPreference(enabled: boolean): void {
 }
 
 /** Keeping typed Markdown as literal source in messages, as a device setting. */
-export const markdownAsTypedSetting: DeviceSetting = {
+export const markdownAsTypedSetting = {
   key: "conversations.disable_live_formatting",
   description:
-    "Keeps Markdown typed in messages as plain characters until sent, without the formatting toolbar or shortcuts.",
+    "Keeps Markdown typed in messages as plain characters until sent, pastes text without formatting, and drops the formatting toolbar and shortcuts.",
   schema: { type: "boolean" },
   applies:
-    "Only typing in the message box; sent messages still render Markdown.",
+    "Only typing and pasting in the message box; sent messages still render Markdown.",
   read: () => ({
     value: markdownAsTypedPreference(),
     unsaved:
@@ -64,4 +64,5 @@ export const markdownAsTypedSetting: DeviceSetting = {
         : "This choice is active, but could not be saved on this device.",
   }),
   write: (value) => setMarkdownAsTypedPreference(value as boolean),
-};
+  subscribe,
+} as const satisfies DeviceSetting;

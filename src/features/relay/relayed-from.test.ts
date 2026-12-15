@@ -1,5 +1,9 @@
 import { expect, it } from "vitest";
-import { relayNotice, withoutRelayNotice } from "./relayed-from";
+import {
+  relayedFromClaim,
+  relayNotice,
+  withoutRelayNotice,
+} from "./relayed-from";
 
 it("removes only the signed original's notice from the shown text", () => {
   const notice = relayNotice("@Juno From Zerk (relayed)\n\nRebase on main");
@@ -34,4 +38,28 @@ it("removes a notice whose mention an edit bound to a profile link", () => {
       notice,
     ),
   ).toBe("Rebase");
+});
+
+it("reads one well-formed claim from each event's own tags", () => {
+  const agent = "a".repeat(64);
+  const tags = [["relayed-from", agent, "chat"]];
+  const claim = { agent, channelId: "chat" };
+  expect(relayedFromClaim({ kind: 9, tags })).toEqual(claim);
+  expect(relayedFromClaim({ kind: 9, tags })).toEqual(claim);
+  expect(
+    relayedFromClaim({ kind: 9, tags: [["relayed-from", agent]] }),
+  ).toEqual({ agent });
+  expect(
+    relayedFromClaim({
+      kind: 9,
+      tags: [
+        ["relayed-from", agent],
+        ["relayed-from", "b".repeat(64)],
+      ],
+    }),
+  ).toBeUndefined();
+  expect(
+    relayedFromClaim({ kind: 9, tags: [["relayed-from", "nothex"]] }),
+  ).toBeUndefined();
+  expect(relayedFromClaim({ kind: 1, tags })).toBeUndefined();
 });

@@ -35,7 +35,7 @@ html[data-keyboard-navigation] .link:focus-visible {
    bubbles) set the --mention-* trio, which wins over both.
    Channel hosts reset ordinary buttons, so the color is restated here. */
 [data-mention-kind].link {
-  border-radius: var(--radius-pill);
+  border-radius: var(--mention-radius, var(--radius-pill));
   text-decoration: none;
   --link-text: var(--mention-text, var(--text-mention));
   --link-hover: var(--mention-hover, var(--affordance-mention-hover));
@@ -46,6 +46,15 @@ html[data-keyboard-navigation] .link:focus-visible {
   --link-fill: var(--mention-fill, var(--affordance-mention));
   color: var(--link-text);
 }
+/* Named by a reference only, so the message didn't notify them: the composer's
+   muted chip (chips.css), an outline instead of the fill. */
+
+[data-mention-kind][data-mention-reference].link {
+  --link-text: var(--mention-text, var(--text-metadata));
+  --link-fill: transparent;
+  box-shadow: inset 0 0 0 1px var(--border-standard);
+}
+
 [data-mention-kind][data-mention-self].link {
   --link-text: var(--mention-text, var(--text-mention-self));
   --link-hover: var(--mention-hover, var(--affordance-mention-self-hover));
@@ -62,6 +71,19 @@ html[data-keyboard-navigation] .link:focus-visible {
 
 .lead {
   white-space: nowrap;
+}
+
+/* An atomic box, so the first letter follows it directly: WebKit breaks a
+   nowrap line after an inline-block or SVG when an inline closes before the
+   next letter. */
+.lead > [role="img"] {
+  display: inline-block;
+}
+
+/* With an avatar, the pill's leading inset matches its block padding, so the
+   avatar sits concentric with the pill's rounded end (chips.css). */
+[data-mention-kind][data-mention-avatar].link {
+  padding-inline-start: var(--space-half);
 }
 
 /* Flush against the name, as a channel's hash reads as part of it. */

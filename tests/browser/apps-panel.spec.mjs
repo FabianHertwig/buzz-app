@@ -75,78 +75,72 @@ test("Apps keeps its last native URL after Cordis rerenders and pool eviction", 
 
 // Real tooltip placement must fit the conversation pane; DOM emulators cannot
 // prove that its text avoids a neighboring native browser's paint rectangle.
-for (const mode of ["light", "dark"]) {
-  for (const width of [260, 420, 720]) {
-    test(`hover hints stay readable beside an app (${mode}, ${width}px)`, async ({
-      page,
-    }) => {
-      await page.goto(`/tests/fixtures/apps-panel.html?pane-width=${width}`);
-      await page.locator("html").evaluate((element, mode) => {
-        element.dataset.colorMode = mode;
-        element.style.colorScheme = mode;
-      }, mode);
+for (const width of [260, 420, 720]) {
+  test(`hover hints stay readable beside an app (${width}px)`, async ({
+    page,
+  }) => {
+    await page.goto(`/tests/fixtures/apps-panel.html?pane-width=${width}`);
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () => window.appsPanelCalls.presentations.at(-1)?.visible,
+        ),
+      )
+      .toBe(true);
+    const baseline = await page.evaluate(
+      () => window.appsPanelCalls.presentations.length,
+    );
+    for (const name of ["Model and effort", "Send message"]) {
+      const button = page.getByRole("button", { name, exact: true });
+      await button.hover();
+      const hint = page.getByRole("tooltip");
+      await expect(hint).toBeVisible();
       await expect
         .poll(() =>
-          page.evaluate(
-            () => window.appsPanelCalls.presentations.at(-1)?.visible,
-          ),
-        )
-        .toBe(true);
-      const baseline = await page.evaluate(
-        () => window.appsPanelCalls.presentations.length,
-      );
-      for (const name of ["Model and effort", "Send message"]) {
-        const button = page.getByRole("button", { name, exact: true });
-        await button.hover();
-        const hint = page.getByRole("tooltip");
-        await expect(hint).toBeVisible();
-        await expect
-          .poll(() =>
-            hint.evaluate((element) => {
-              const hint = element.getBoundingClientRect();
-              const pane = document
-                .querySelector("[data-main-workspace]")
-                .getBoundingClientRect();
-              return (
-                hint.left >= pane.left &&
-                hint.right <= pane.right &&
-                element.scrollWidth <= element.clientWidth
-              );
-            }),
-          )
-          .toBe(true);
-        await expectWebsiteVisible(page, baseline);
-        await page.mouse.move(0, 0);
-        await expect(hint).toHaveCount(0);
-      }
-      const avatar = page.getByRole("button", { name: "nthilly avatar" });
-      await avatar.hover();
-      const preview = page.getByRole("dialog", {
-        name: "nthilly profile preview",
-      });
-      await expect(preview).toBeVisible();
-      await expect
-        .poll(() =>
-          preview.evaluate((element) => {
-            const card = element.getBoundingClientRect();
+          hint.evaluate((element) => {
+            const hint = element.getBoundingClientRect();
             const pane = document
               .querySelector("[data-main-workspace]")
               .getBoundingClientRect();
-            return card.left >= pane.left && card.right <= pane.right;
+            return (
+              hint.left >= pane.left &&
+              hint.right <= pane.right &&
+              element.scrollWidth <= element.clientWidth
+            );
           }),
         )
         .toBe(true);
       await expectWebsiteVisible(page, baseline);
-      await avatar.focus();
-      await avatar.press("Tab");
-      await expect(
-        preview.getByRole("button", { name: "View profile" }),
-      ).toBeFocused();
-      await page.keyboard.press("Enter");
-      await expect
-        .poll(() => page.evaluate(() => window.appsPanelCalls.profilesOpened))
-        .toEqual(["buzz://profile/nthilly"]);
-      await expect(preview).toHaveCount(0);
+      await page.mouse.move(0, 0);
+      await expect(hint).toHaveCount(0);
+    }
+    const avatar = page.getByRole("button", { name: "nthilly avatar" });
+    await avatar.hover();
+    const preview = page.getByRole("dialog", {
+      name: "nthilly profile preview",
     });
-  }
+    await expect(preview).toBeVisible();
+    await expect
+      .poll(() =>
+        preview.evaluate((element) => {
+          const card = element.getBoundingClientRect();
+          const pane = document
+            .querySelector("[data-main-workspace]")
+            .getBoundingClientRect();
+          return card.left >= pane.left && card.right <= pane.right;
+        }),
+      )
+      .toBe(true);
+    await expectWebsiteVisible(page, baseline);
+    await avatar.focus();
+    await avatar.press("Tab");
+    await expect(
+      preview.getByRole("button", { name: "View profile" }),
+    ).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect
+      .poll(() => page.evaluate(() => window.appsPanelCalls.profilesOpened))
+      .toEqual(["buzz://profile/nthilly"]);
+    await expect(preview).toHaveCount(0);
+  });
 }

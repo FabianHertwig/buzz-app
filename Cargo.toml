@@ -1,9 +1,34 @@
 [workspace]
 members = ["crates/agent-command", "crates/pairing", "crates/plugin-manager", "crates/agent-controller", "crates/credential-store", "crates/dev-credential-helper", "src/bundled/mesh-compute/compute", "crates/ifc-core", "crates/buzz-ifc", "crates/nsec-backup", "src-tauri", "src-tauri/tests/webkit-reaper"]
 default-members = ["crates/plugin-manager"]
+exclude = ["vendor/crypto_box"]
 resolver = "2"
 
 # Debug builds verify every saved and received event signature. Unoptimized,
 # libsecp256k1 is about 20x slower, which delays restored names and avatars.
 [profile.dev.package.secp256k1-sys]
 opt-level = 3
+
+# crypto_box 0.9.1 exactly as released on crates.io, except that its manifest
+# requires curve25519-dalek 5.1 instead of 4 (RUSTSEC-2026-0620). Its source
+# compiles unchanged against 5.x. cargo-deny does not match advisories to path
+# crates, so the dependency policy CI step checks the crates.io release with
+# scripts/check-vendored-advisories.mjs, which also fails on any other edit to
+# vendor/crypto_box. When a crypto_box release built on curve25519-dalek >= 5.1
+# satisfies Mesh's requirement, or Mesh drops crypto_box, remove the patch,
+# workspace exclude, vendor/, that script and its CI line. The script fails once
+# Cargo.lock no longer uses the patch.
+[patch.crates-io]
+crypto_box = { path = "vendor/crypto_box" }
+
+# Line tables keep file:line in panic backtraces and crash symbolication, but
+# full DWARF bloats target/ badly (27G on a clean dev build). Line tables only
+# on workspace crates brings that to 18G; dropping dependency debuginfo entirely
+# brings it to 11G, and dependency internals are not something lldb sessions
+# step through. For one debugging session that needs full debuginfo, build with
+# RUSTFLAGS="-C debuginfo=2".
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

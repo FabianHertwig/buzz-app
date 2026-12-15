@@ -18,3 +18,7 @@ you speak. It stays smaller with a rotating ring (activity dots in the mini
 player) while it works, then speaks at normal size with the same pulse as people.
 Reduced motion keeps the ring static. This state is local and not shared with
 other participants.
+
+In the Huddle chat, a message with replies shows its reply count. Select it to
+read that thread in the chat panel, and use the back arrow to return. Agents
+answer a typed mention in its thread.

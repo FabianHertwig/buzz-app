@@ -13,6 +13,10 @@ export const NOTIFICATION_CATEGORIES = [
   "agent",
 ] as const;
 export type NotificationCategory = (typeof NOTIFICATION_CATEGORIES)[number];
+/** A sender choice kept with the category choices: off silences message alerts
+ * (mentions, direct messages, thread replies) from the viewer's own agents.
+ * Other people's agents never alert, so they have no choice. */
+export const OWN_AGENT_MESSAGES = "own-agent-messages";
 export type NotificationPreferences = Readonly<{
   enabled: boolean;
   notifyWhileViewing: boolean;
@@ -35,6 +39,8 @@ export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences =
   });
 const KEY = "buzz-notification-preferences.v1";
 const ASKED_KEY = "buzz-notification-permission-asked.v1";
+const REMINDED_KEY = "buzz-notification-reminder.v1";
+export const REMINDER_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 // Values saved before per-category sounds existed omit `sounds`; they get the
 // defaults rather than failing restore and pausing alerts. So does a category
 // whose saved name this build does not bundle (one chosen on a newer build).
@@ -161,6 +167,20 @@ export function createNotificationPreferences(
     reload() {
       if (!disposed) restore();
     },
+    /** True at most once a week per device: records the missed-alert
+     * reminder before it shows. Storage that cannot be read or written never
+     * shows it, so it can't repeat on every alert. */
+    claimReminder(now = Date.now()) {
+      try {
+        if (disposed || !host) return false;
+        const last = Number(host.localStorage.getItem(REMINDED_KEY));
+        if (last > 0 && now - last < REMINDER_INTERVAL_MS) return false;
+        host.localStorage.setItem(REMINDED_KEY, String(now));
+        return true;
+      } catch {
+        return false;
+      }
+    },
     /** True once per device, for every account: records the automatic system
      * permission request before it is sent. Storage that cannot be read or
      * written counts as already asked, so the prompt never repeats. */
@@ -181,6 +201,3 @@ export function createNotificationPreferences(
     },
   };
 }
-export type NotificationPreferencesService = ReturnType<
-  typeof createNotificationPreferences
->;

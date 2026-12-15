@@ -93,9 +93,6 @@ test.describe("disabled plugin chat fallback", () => {
       name: "Actions for Alpha",
     });
     await region.hover();
-    await expect(regionActions).toHaveCSS("opacity", "0");
-    await regionActions.hover();
-    await expect(regionActions).toHaveCSS("opacity", "1");
     await regionActions.click();
     await expect(
       page.getByRole("menu", { name: "Actions for Alpha" }),

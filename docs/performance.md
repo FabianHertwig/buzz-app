@@ -16,13 +16,17 @@ bin/pnpm perf --scenario channel-open --repeat 5 --cpu 4 --out results.json
 
 - `--scenario`: a case name, or a group that runs every case starting with it
   (`channel-open`, `scroll-paging`, `thread`, `thread-scroll`,
-  `background-traffic`). Default `all`.
+  `background-traffic`, `agent-traffic`, `pull-changes`). Default `all`.
 - `--repeat`: samples per case, default 5. Each sample starts from fresh
   storage and server state.
 - `--cpu`: Chromium's CPU slowdown factor (1 is unthrottled). It doesn't
-  throttle the network.
+  throttle the network, or web workers: work moved to a worker runs at full
+  speed, so compare worker timing at `--cpu 1`.
 - `--browser webkit`: only for the `thread-scroll` cases. Everything else is
   Chromium only.
+
+With `PERF_PROFILE=1`, `agent-traffic` also records a CPU profile, and the
+run keeps an unminified bundle with source maps beside it.
 
 Each run writes to a fresh `test-results/perf/run-*` directory, or to `--out`.
 The JSON has every sample and each metric's median, min and max. Only wholly
@@ -42,21 +46,30 @@ errors before trusting a number.
 | `scroll-paging-delayed` | The same with 500ms page delays |
 | `scroll-paging-delayed-short` | The delayed case with one- and two-line messages |
 | `scroll-paging-fast-keyboard`, `-markdown`, `-first-seen` | The fast case in keyboard modality, with Markdown messages, or with older pages the app hasn't verified yet |
-| `thread-open-rich`, `-close-rich`, `-reopen-rich` | A 120-reply thread with media, tables and code |
+| `thread-open-rich`, `-close-rich`, `-reopen-rich` | A 120-reply unread thread with media, tables and code, which opens on its unread line with an image and a video in view. Opening is observed in the thread, closing in the channel |
 | `thread-unread-open-60`, `-200` | Opening a thread whose 60 or 200 replies are all unread |
+| `thread-hinted-warm`, `-cold` | Opening a search hit to a reply in another channel, in the inline thread sheet, with every read taking 200ms. Cold holds the channel's head until the click. Reports when the reply shows and when the target and root reads leave |
 | `thread-scroll-open`, `-fling`, `-reverse` | The [long-thread workload](#thread-scrolling) |
 | `background-traffic` | Reading one channel while 30 others get a message every 200ms for 30 seconds |
 | `background-traffic-large-sidebar` | The same, with 128 DMs and 1,001 participants |
+| `agent-traffic-50`, `-300` | Reading one quiet channel while 50 or 300 agents work in 60 others: typing every 3s, observer telemetry every 2s and a message every 30s each, for 20 seconds. Reports main-thread time and React commits per second |
+| `pull-changes-open` | A pull request panel's Changes tab, opened the first time: a 24-file, 1,424-line diff that `gh` answers after 500ms |
+| `pull-changes-reopen` | Closing that panel and opening it again, back on Changes |
 
 A case that can't finish its work (paging stalls, or the expected messages
 never arrive) fails instead of reporting a fast time.
+
+Thread cases know history is loaded from the pages the relay was asked for and
+from the reply the reader lands on being in view, not from how many rows are in
+the DOM. A sample's `work.mountedRows` reports that count, so builds that mount
+different numbers of rows run the same case.
 
 ## Metrics
 
 | Metric | Meaning |
 | --- | --- |
 | `firstRowsMs` | Click to the target's rows on screen |
-| `durationMs` | Wall time until the timeline's layout stops changing for 200ms |
+| `durationMs` | Wall time until the observed timeline or thread stops changing for 200ms; for Changes, until the panel's last change before 500ms without one |
 | `scriptMs`, `layoutMs`, `styleMs`, `taskMs` | Chromium's JavaScript, layout, style and main-thread task time |
 | `loafBlockingMs` | Long-animation-frame blocking time, from every frame that overlaps the action |
 | `rafP95GapMs`, `rafMaxGapMs`, `rafGapsOver33`, `rafGapsOver50` | Animation-frame spacing during a scroll gesture |
@@ -64,24 +77,32 @@ never arrive) fails instead of reporting a fast time.
 | `domGapFrames` | Thread scroll frames with no loaded reply in view |
 | `idleTaskMsPerSec`, `trafficTaskMsPerSec`, `taskMsPerMessage` (and script, style and layout per message) | Background traffic cost |
 | `heapGrowthKBPerMessage`, `nodesDelta`, `listenersDelta` | Background traffic growth, measured after a forced GC |
+| `firstContentMs`, `highlightedMs`, `allHighlightedMs` | Changes: until a file's diff is on screen, until every file on screen that can be highlighted is, and until every such file is (absent when some never are) |
+| `jsHeapMB`, `domNodes`, `rendererRssMB` | Changes: main-thread JS heap after a forced GC, DOM nodes, and the page's renderer process memory, which includes its workers |
 
 The task categories overlap, so don't add them up or read them as CPU
 percentages. Frame gaps show main-thread stalls, not compositor frame rate.
-The browser build verifies signatures in JavaScript, which the desktop app does
-natively, so per-message script time runs higher here.
+Each frame, the run reads only the rows the browser reports in view (through
+an intersection observer), so being measured costs a build about the same
+however many rows it mounts.
+The browser build offloads BIP-340 signature verification to the local Node
+relay broker (`/api/relay/verify-signatures`), mirroring how the desktop app
+offloads verification to Rust (`relay_verify_signatures`), while JavaScript
+still validates wire envelopes and hashes event IDs.
 
 ## Compare a change
 
 Keep one scenario and setting, save the baseline JSON, make one change and
 rerun. On an idle machine, alternate baseline and candidate runs before claiming
 a win, and run the correctness tests too. Results from different CPU settings,
-browsers or machines aren't comparable. If a case's definition changed between
-the two commits, collect a new baseline.
+browsers or machines aren't comparable. If a case's definition or the harness
+changed between the two commits, collect a new baseline.
 
 ## Thread scrolling
 
 `thread-scroll` scrolls a 460-reply weekly-update thread from 40 authors, with
-every page loaded first. Chromium scrolls threads off the main thread, so its
+every page loaded first: the thread is unread, so opening it pages back to its
+oldest reply. Chromium scrolls threads off the main thread, so its
 frame spacing stays smooth even when compositing is slow; read its counters
 instead. `--browser webkit` shows those stalls in frame spacing, but has no
 counters, CPU throttling or real gesture timing. Neither shows trackpad momentum
@@ -130,7 +151,8 @@ Before you start:
 
 `summary.md` in the results folder gives each metric's median and range per
 arm against the targets, with per-run JSON and videos beside it. Compare arms
-within one run, not across machines or sessions.
+within one run, not across machines or sessions. `results.json` also records
+the rows in the DOM at the end of each run (`mountedRows`).
 
 | Metric | Meaning |
 | --- | --- |

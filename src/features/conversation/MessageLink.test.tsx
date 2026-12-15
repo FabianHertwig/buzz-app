@@ -703,6 +703,61 @@ it.each(["Session · 12345678", "Session: PR 45 fixes", "Chat: PR 45 fixes"])(
   },
 );
 
+const probe = vi.fn((_props: object) => <span>Probe face</span>);
+const probed = [{ ...entry, component: probe }];
+const probeRegistry = {
+  snapshot: () => probed,
+  subscribe: () => () => {},
+};
+const noInline: never[] = [];
+const none = { snapshot: () => noInline, subscribe: () => () => {} };
+const extensions = { links: probeRegistry, inline: none } as never;
+const messageRow = (extra: object = {}) => ({
+  id: "message",
+  channelId: "channel",
+  authorId: "author",
+  content: `See ${url}`,
+  createdAt: 1,
+  mentions: [],
+  attachments: [],
+  reactions: [],
+  replyCount: 0,
+  participants: [],
+  ...extra,
+});
+
+it.each([
+  ["See URL", "bare", true],
+  ["See <URL>", "angle", true],
+  ["See [URL](URL)", "labeled", true],
+  ["See [the docs](URL)", "labeled", true],
+  ["See URL", "bare", false],
+] as const)(
+  "tells a link renderer how %s was written, and its message",
+  (content, written, interactive) => {
+    probe.mockClear();
+    render(
+      <MessageMarkdown
+        row={messageRow({ content: content.replaceAll("URL", url) })}
+        extensions={extensions}
+        media={() => undefined}
+        onOpenLink={() => true}
+        interactive={interactive}
+      />,
+    );
+    expect(probe).toHaveBeenLastCalledWith(
+      {
+        url,
+        written,
+        messageId: interactive ? "message" : undefined,
+        interactive,
+        dismiss: undefined,
+      },
+      undefined,
+    );
+  },
+);
+
 it("shows escaped chosen names faithfully when only the sent label is available", () => {
   const name = "PR_45 & <fix> [draft] \\_notes";
   render(
@@ -739,4 +794,84 @@ it("lets registered renderers own chat link presentation like other links", () =
   );
   const link = screen.getByRole("link", { name: "Chat: Work" });
   expect(link).toHaveTextContent("Link face");
+});
+
+it("treats same-community HTTPS /open/ links as internal Buzz links and leaves other origins external", async () => {
+  const user = userEvent.setup();
+  const origin = "https://community.example";
+  const scope = `${origin}:${"f".repeat(64)}`;
+  const id = "a".repeat(64);
+  const rootId = "b".repeat(64);
+  const sameHref = `${origin}/open/message?channel=alpha&id=${id}&thread=${rootId}`;
+  const otherHref = `https://other.example/open/message?channel=alpha&id=${id}&thread=${rootId}`;
+  const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  const openThreadTab = vi.fn(() => true);
+  const onOpenLink = vi.fn(() => true);
+  const externalRenderer: Contribution<LinkRenderer> = {
+    ...entry,
+    key: "test/https-catchall",
+    order: 0,
+    matches: (href) => href.startsWith("https://"),
+    component: () => <span>External face</span>,
+  };
+  const buzzRenderer: Contribution<LinkRenderer> = {
+    ...entry,
+    key: "test/buzz",
+    order: 0,
+    matches: (href) => href.startsWith("buzz://"),
+    component: () => <span>Buzz face</span>,
+  };
+  const entries = [externalRenderer, buzzRenderer];
+  const registry = {
+    snapshot: () => entries,
+    subscribe: () => () => {},
+  };
+  const view = render(
+    <ToastProvider>
+      <LinkThreadTabContext value={openThreadTab}>
+        <MessageLink
+          url={sameHref}
+          scope={scope}
+          registry={registry}
+          onOpenLink={onOpenLink}
+        />
+      </LinkThreadTabContext>
+    </ToastProvider>,
+  );
+  const sameLink = screen.getByRole("link");
+  expect(sameLink).toHaveTextContent("Buzz face");
+  expect(sameLink).toHaveAttribute("href", sameHref);
+  // Click opens in-app instead of following the HTTPS link externally.
+  const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+  fireEvent(sameLink, click);
+  expect(click.defaultPrevented).toBe(true);
+  expect(onOpenLink).toHaveBeenCalledWith(sameHref);
+  // Context menu matches buzz://message: Open link + Copy link, no Open in browser.
+  fireEvent.contextMenu(sameLink);
+  await screen.findByRole("menu");
+  expect(
+    screen.getAllByRole("menuitem").map((item) => item.textContent),
+  ).toEqual(["Open link", "Copy link"]);
+  await user.click(screen.getByRole("menuitem", { name: "Copy link" }));
+  await waitFor(() => expect(write).toHaveBeenCalledWith(sameHref));
+  // Another community's /open/ link stays an external web link.
+  view.rerender(
+    <ToastProvider>
+      <LinkThreadTabContext value={openThreadTab}>
+        <MessageLink
+          url={otherHref}
+          scope={scope}
+          registry={registry}
+          onOpenLink={onOpenLink}
+        />
+      </LinkThreadTabContext>
+    </ToastProvider>,
+  );
+  const otherLink = screen.getByRole("link");
+  expect(otherLink).toHaveTextContent("External face");
+  fireEvent.contextMenu(otherLink);
+  await screen.findByRole("menu");
+  expect(
+    screen.getAllByRole("menuitem").map((item) => item.textContent),
+  ).toEqual(["Open in browser", "Copy link"]);
 });

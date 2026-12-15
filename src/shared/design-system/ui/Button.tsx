@@ -2,6 +2,7 @@ import { Button as BaseButton } from "@base-ui/react/button";
 import { CircleNotchIcon } from "../icons/index";
 import type { ComponentProps, ReactNode } from "react";
 import { Tooltip, type HintTiming } from "./Tooltip";
+import { bool, fn, node, oneOf, pluginProps, str } from "../plugin-props";
 
 type ButtonVariant =
   | "prominent"
@@ -136,3 +137,23 @@ export function Button({
     control
   );
 }
+
+export const plugin = pluginProps<ButtonProps>()({
+  children: node,
+  variant: oneOf(
+    "prominent",
+    "subtle",
+    "ghost",
+    "destructive",
+    "outline-subtle",
+  ).or("subtle"),
+  size: oneOf("xs", "sm", "md").or("md"),
+  shape: oneOf("capsule", "control").or("capsule"),
+  loading: bool.or(false),
+  disabled: bool.or(false),
+  type: oneOf("button", "submit", "reset").or("button"),
+  form: str,
+  onClick: fn,
+  title: str,
+  "aria-label": str,
+});

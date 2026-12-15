@@ -60,7 +60,7 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
     );
     assert.notEqual(services.accountActions.snapshot()[0], firstFeedback);
     await settle();
-    const docsId = "com.squareup.docs";
+    const docsId = "buzz.docs";
     const docsPage = () =>
       services.pages.snapshot().find((page) => page.pluginId === docsId);
     const docsPanel = () =>
@@ -79,7 +79,7 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
       renderToStaticMarkup(createElement(documents.component)),
       /Connect to your community to open docs/,
     );
-    assert.equal(docsPanel()?.key, "com.squareup.docs/doc");
+    assert.equal(docsPanel()?.key, "buzz.docs/doc");
     assert.equal(docsPanel()?.addressable, true);
     assert.ok(docsTools().some(({ name }) => name === "doc_get"));
     await services.plugins.change("disable", docsId);
@@ -133,18 +133,22 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
       assert.equal(
         plugin.enabledByDefault,
         ![
-          "com.squareup.docs",
+          "buzz.acp",
+          "buzz.docs",
           "buzz.pi",
           "buzz.usage",
           "buzz.reminders",
           "buzz.workflows",
           "buzz.mesh-compute",
           "buzz.focus",
-          "buzz.finder",
+          "buzz.community-marketplace",
+          "buzz.voice-jump",
           "buzz.charts",
           "buzz.drafts-and-sent",
           "buzz.changesets",
           "buzz.performance-diagnostics",
+          "buzz.smart-routing",
+          "buzz.bitties",
         ].includes(plugin.manifest.id),
         plugin.manifest.id,
       );
@@ -197,6 +201,31 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
     );
     await services.plugins.change("disable", performancePlugin);
     assert.equal(hasSnapshot(), false);
+
+    // Bitties is bundled but off: a profile that never chose starts without
+    // its picker tab, and turning it on in Settings adds the tab and keeps
+    // that choice.
+    const bittiesId = "buzz.bitties";
+    const hasBitties = () =>
+      services.agents
+        .avatarSources()
+        .some((source) => source.pluginId === bittiesId);
+    const savedBitties = () =>
+      JSON.parse(values.get("buzzodz.plugins.v1")).enabled[bittiesId];
+    assert.equal(hasBitties(), false);
+    assert.equal(savedBitties(), undefined);
+    await services.plugins.change("enable", bittiesId);
+    await vi.waitFor(() => assert.equal(hasBitties(), true));
+    assert.equal(
+      services.agents
+        .avatarSources()
+        .find((source) => source.pluginId === bittiesId).title,
+      "Bitties",
+    );
+    assert.equal(savedBitties(), true);
+    await services.plugins.change("disable", bittiesId);
+    assert.equal(hasBitties(), false);
+    assert.equal(savedBitties(), false);
 
     await services.plugins.change("enable", "buzz.reminders");
     await vi.waitFor(() =>
@@ -399,13 +428,14 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
         .snapshot()
         .some((panel) => panel.pluginId === "buzz.agent-activity"),
     );
-    assert.equal(services.conversation.accessories.snapshot().length, 2);
+    assert.equal(services.conversation.accessories.snapshot().length, 3);
     assert.deepEqual(
       services.conversation.accessories
         .snapshot()
         .map(({ id, placement }) => [id, placement]),
       [
         ["activity", "response"],
+        ["model-unavailable", "message"],
         ["typing-presentation", undefined],
       ],
     );
@@ -417,7 +447,7 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
     assert.equal(services.conversation.accessories.snapshot().length, 0);
     await services.plugins.change("enable", "buzz.agent-activity");
     await vi.waitFor(() =>
-      assert.equal(services.conversation.accessories.snapshot().length, 2),
+      assert.equal(services.conversation.accessories.snapshot().length, 3),
     );
 
     await services.plugins.change("enable", "buzz.bestie");
@@ -453,7 +483,7 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
       services.pages.snapshot().some((page) => page.pluginId === "buzz.bestie"),
       false,
     );
-    assert.equal(services.pages.snapshot().length, 4);
+    assert.equal(services.pages.snapshot().length, 5);
     await services.plugins.change("enable", "buzz.bestie");
     // Management completion is not activation completion; Cordis still owns import/disposal barriers.
     await vi.waitFor(() =>
@@ -540,7 +570,7 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
     const projects = services.pages
       .snapshot()
       .find((page) => page.pluginId === "buzz.repos");
-    assert.equal(services.pages.snapshot().length, 5);
+    assert.equal(services.pages.snapshot().length, 6);
     assert.equal(projects.pluginId, "buzz.repos");
     assert.equal(projects.id, "repos");
     assert.equal(projects.title, "Repository");
@@ -573,7 +603,14 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
     // Bestie was re-enabled above, so it registered after Inbox.
     assert.deepEqual(
       services.pages.snapshot().map((page) => page.pluginId),
-      ["buzz.channels", "buzz.agents", "buzz.inbox", "buzz.bestie"],
+      [
+        "buzz.channels",
+        // Its page stays registered; only its sidebar row hides.
+        "buzz.scheduled",
+        "buzz.agents",
+        "buzz.inbox",
+        "buzz.bestie",
+      ],
     );
     await services.plugins.change("enable", "buzz.repos");
     await vi.waitFor(() => {

@@ -351,9 +351,34 @@ it("restores a queued message's chips and signs them on the recovered send", asy
   expect(event.tags).toContainEqual(messageTokenTags([token])[0]);
 });
 
+it("sends a queued message from a newer build with the chips this build knows", async () => {
+  const token = {
+    kind: "folder" as const,
+    id: "/example/repos/notes",
+    label: "notes",
+  };
+  const newer = { kind: "plugin", id: "plan", label: "Plan", owner: "o" };
+  followUpStorage(scope).save({
+    ...message,
+    id: "newer-tokens",
+    createdAt: 1,
+    tokens: [token, newer] as unknown as NonNullable<FollowUpMessage["tokens"]>,
+  });
+  const restored = fixture();
+  await restored.owner.ready;
+  const row = restored.queue.snapshot()[0];
+  if (!row) throw new Error("Queued message was not restored");
+  restored.queue.sendNow(row.id);
+  await vi.waitFor(() => expect(restored.publish).toHaveBeenCalledOnce());
+  const [event] = restored.publish.mock.calls[0] as unknown as [
+    { tags: string[][] },
+  ];
+  expect(event.tags).toContainEqual(messageTokenTags([token])[0]);
+});
+
 it.each([
   {},
-  [{ kind: "unknown", id: "broken", label: "Broken" }],
+  [{ kind: "skill", id: "broken", label: "Broken", target: "agent" }],
   Array(33).fill({ kind: "folder", id: "/f", label: "f" }),
 ])(
   "keeps saved messages with invalid or oversized chips unsent and unchanged: %j",

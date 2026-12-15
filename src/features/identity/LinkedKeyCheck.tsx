@@ -17,15 +17,21 @@ import type {
   SessionSnapshot,
 } from "../federated-identity/service";
 import { federatedBuilderlabAccount } from "./builderlab-account";
+import { PrivateKey } from "./PrivateKey";
 import type { Identity } from "./service";
+import {
+  KEEP_IDENTITY,
+  SWITCH_IDENTITY,
+  SwitchConsequences,
+} from "./SwitchIdentity";
 
 type Session = Pick<FederatedIdentity, "snapshot" | "subscribe" | "request">;
 
 const noSession = () => () => {};
 
 /**
- * What a Not now or OK was given for: `linked:viewer:restorable`, so the
- * no-backup OK asks again, with Replace, once the account's key is backed up.
+ * What a Keep this computer’s identity or OK was given for: `linked:viewer:restorable`, so the
+ * no-backup OK asks again, with Switch, once the account's key is backed up.
  */
 const DISMISSED = "buzz.linked-key-dismissed.v1";
 const asked = (linked: string, viewer: string, restorable: boolean) =>
@@ -63,11 +69,11 @@ export const useSession = (
  * refused or absent session, or a failed read (of the linked key or the
  * account's backups) leaves the app as it is.
  *
- * Replace is offered only when Builderlab holds a backup of the account's key,
+ * Switch is offered only when Builderlab holds a backup of the account's key,
  * so the Welcome back it restarts into can restore it: it is setup's own
  * replace step, which removes this key and restarts. Otherwise it only says
- * where the account's key is. Not now (or OK) is remembered for this pair of
- * keys and whether Replace was offered, so it asks again only when either key
+ * where the account's key is. Keep (or OK) is remembered for this pair of
+ * keys and whether Switch was offered, so it asks again only when either key
  * changes or the account's key gets a backup. While it asks, `children` (the
  * backup prompt) stays mounted, keeping what it was told, and is told to wait.
  */
@@ -83,7 +89,7 @@ export function LinkedKeyCheck({
   identity: Identity;
   /** The key on this device. */
   viewer: string;
-  /** Replace, for the account linked to `linked`. */
+  /** Switch to my account’s identity, for the account linked to `linked`. */
   onReplace: (linked: string) => void;
   /** Rendered throughout, told whether this check is asking. */
   children?: (asking: boolean) => ReactNode;
@@ -108,8 +114,10 @@ export function LinkedKeyCheck({
     /** This device confirmed a backup of its own key. */
     backedUp: boolean;
   }>();
-  // Not now's pair, should storage refuse it.
+  // Keep's pair, should storage refuse it.
   const dismissed = useRef<string | null>(null);
+  // The safe choice, which the restorable question starts on.
+  const keep = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (!federated || !revision) return;
     let current = true;
@@ -127,7 +135,7 @@ export function LinkedKeyCheck({
           account.backupStatus().catch(() => "failed" as const),
           identity.backedUp(viewer).catch(() => false),
         ]);
-        // Without an answer it can't say whether Replace would restore it.
+        // Without an answer it can't say whether Switch would restore it.
         if (backups === "failed") return;
         const restorable =
           backups !== "unavailable" && backups.includes(linked);
@@ -158,29 +166,37 @@ export function LinkedKeyCheck({
   const account = session?.email ?? "Your Builderlab account";
   const prompt = found.restorable ? (
     <AlertDialog
-      title="Your account uses a different key"
-      description={`${account} is linked to a different key than the one on this computer, and Builderlab has a backup of it. Replacing removes this computer’s key and restarts Buzz to restore your account’s key. ${
-        found.backedUp
-          ? "This computer’s key was backed up in Builderlab: sign in to its account to restore it."
-          : "This computer’s key may not be backed up: copy its private key from Settings → Identity first, or you could lose it."
-      }`}
+      title="Your account has a different Buzz identity"
+      description={`${account} uses a different Buzz identity than the one on this computer. Choose which one to use here.`}
       onClose={dismiss}
+      initialFocus={keep}
       actions={
         <>
-          <Button onClick={dismiss}>Not now</Button>
+          <Button ref={keep} onClick={dismiss}>
+            {KEEP_IDENTITY}
+          </Button>
           <Button variant="destructive" onClick={() => onReplace(found.linked)}>
-            Replace
+            {SWITCH_IDENTITY}
           </Button>
         </>
       }
-    />
+    >
+      <SwitchConsequences backedUp={found.backedUp}>
+        <PrivateKey identity={identity} />
+      </SwitchConsequences>
+    </AlertDialog>
   ) : (
     <AlertDialog
-      title="Your account uses a different key"
-      description={`${account} is linked to a key that lives on another device, and Builderlab has no backup of it. Buzz keeps using this computer’s key. To use your account’s key here, turn on Identity sync in Settings → Identity on that device, or bring its private key here.`}
+      title="Your account’s identity is on another device"
+      description={`${account} uses a Buzz identity that isn’t on this computer and isn’t backed up, so Buzz keeps using this computer’s identity.`}
       onClose={dismiss}
       actions={<Button onClick={dismiss}>OK</Button>}
-    />
+    >
+      <p className="m-0 text-body text-subtle">
+        To use it here, open Buzz on the device that has it and back up its key
+        in Settings → Identity. Buzz then offers to switch.
+      </p>
+    </AlertDialog>
   );
   return (
     <>

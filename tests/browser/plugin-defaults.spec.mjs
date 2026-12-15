@@ -15,9 +15,9 @@ async function plugins(page) {
   await selectSettingsSection(page, "Manage plugins");
 }
 
-// An unseeded page exercises startup ordering: plugin storage must commit its
-// fresh defaults before community initialization can create an install marker.
-test("cold app startup pins fresh defaults and activates opt-in Bestie setup", async ({
+// An unseeded page exercises startup ordering: plugin storage must mark the
+// profile fresh before community initialization can create an install marker.
+test("cold app startup follows defaults and activates opt-in Bestie setup", async ({
   context,
   app,
 }) => {
@@ -29,12 +29,7 @@ test("cold app startup pins fresh defaults and activates opt-in Bestie setup", a
       return raw ? JSON.parse(raw).enabled : null;
     });
   await fresh.goto(app.origin);
-  await expect.poll(choices).toMatchObject({
-    "buzz.reminders": false,
-    "buzz.workflows": false,
-    "buzz.bestie": true,
-    "com.squareup.docs": false,
-  });
+  await expect.poll(choices).toEqual({});
   // Add the account only after first-run defaults are durable. This exercises
   // real plugin activation after community setup without pre-seeding preferences.
   await fresh.evaluate((viewer) => {
@@ -48,16 +43,11 @@ test("cold app startup pins fresh defaults and activates opt-in Bestie setup", a
     );
   }, app.viewer);
   await fresh.reload();
-  await expect.poll(choices).toMatchObject({
-    "buzz.reminders": false,
-    "buzz.workflows": false,
-    "buzz.bestie": true,
-    "com.squareup.docs": false,
-  });
+  await expect.poll(choices).toEqual({});
   await openPage(fresh, "Messages");
   const destination = fresh
-    .getByRole("navigation", { name: "Apps dock" })
-    .getByRole("tab", { name: "Create an agent", exact: true });
+    .getByRole("navigation", { name: "Pages", exact: true })
+    .getByRole("button", { name: "Create an agent", exact: true });
   await expect(destination).toBeVisible();
   await destination.click();
   const setup = fresh.getByRole("region", { name: "Bestie" });
@@ -99,7 +89,7 @@ test("an untouched client profile keeps its defaults and can opt in to Docs", as
   for (let launch = 0; launch < 2; launch++) {
     await upgraded.reload();
     await plugins(upgraded);
-    for (const name of ["Reminders", "Workflows"])
+    for (const name of ["Saved", "Workflows"])
       await expect(pluginAction(upgraded, name)).toHaveAccessibleName(
         /^Disable /,
       );
@@ -110,17 +100,16 @@ test("an untouched client profile keeps its defaults and can opt in to Docs", as
       await upgraded.evaluate(
         () => JSON.parse(localStorage.getItem("buzzodz.plugins.v1")).enabled,
       ),
-    ).toMatchObject({
+    ).toEqual({
       "buzz.reminders": true,
       "buzz.workflows": true,
       "buzz.bestie": false,
-      "com.squareup.docs": false,
     });
     await closeSettings(upgraded);
   }
   const docs = upgraded
-    .getByRole("navigation", { name: "Apps dock" })
-    .getByRole("tab", { name: "Docs", exact: true });
+    .getByRole("navigation", { name: "Pages", exact: true })
+    .getByRole("button", { name: "Docs", exact: true });
   await expect(docs).toHaveCount(0);
   await plugins(upgraded);
   const action = pluginAction(upgraded, "Docs");
@@ -147,15 +136,15 @@ test("an existing profile can opt in to Bestie and keep its choice across reload
   await openPage(page, "Messages");
   await expect(
     page
-      .getByRole("navigation", { name: "Apps dock" })
-      .getByRole("tab", { name: "Create an agent", exact: true }),
+      .getByRole("navigation", { name: "Pages", exact: true })
+      .getByRole("button", { name: "Create an agent", exact: true }),
   ).toHaveCount(0);
   await plugins(page);
   const bestie = pluginAction(page, "Bestie");
   await expect(bestie).toHaveAccessibleName(/^Enable /);
   for (const name of ["GitHub", "Terminal", "Builderlab", "Attention"])
     await expect(pluginAction(page, name)).toHaveAccessibleName(/^Disable /);
-  for (const name of ["Reminders", "Workflows"])
+  for (const name of ["Saved", "Workflows"])
     await expect(pluginAction(page, name)).toHaveAccessibleName(/^Enable /);
   await bestie.click();
   await expect(bestie).toHaveAccessibleName(/^Disable /);
@@ -169,8 +158,8 @@ test("an existing profile can opt in to Bestie and keep its choice across reload
       .getByRole("button", { name: "Create an agent", exact: true }),
   ).toHaveCount(0);
   const destination = page
-    .getByRole("navigation", { name: "Apps dock" })
-    .getByRole("tab", { name: "Create an agent", exact: true });
+    .getByRole("navigation", { name: "Pages", exact: true })
+    .getByRole("button", { name: "Create an agent", exact: true });
   await expect(destination).toBeVisible();
   await destination.click();
   const bestiePage = page.getByRole("region", { name: "Bestie" });
@@ -191,14 +180,14 @@ test("an existing profile can opt in to Bestie and keep its choice across reload
   await closeSettings(page);
   await expect(
     page
-      .getByRole("navigation", { name: "Apps dock" })
-      .getByRole("tab", { name: "Create an agent", exact: true }),
+      .getByRole("navigation", { name: "Pages", exact: true })
+      .getByRole("button", { name: "Create an agent", exact: true }),
   ).toHaveCount(0);
 });
 
 // Browser startup must migrate a pre-snapshot profile before activating plugins.
 // This also checks that a later deliberate disable survives the refresh loop.
-test("an existing profile keeps Reminders and Workflows until deliberately disabled", async ({
+test("an existing profile keeps Saved and Workflows until deliberately disabled", async ({
   page,
   app,
 }) => {
@@ -209,10 +198,12 @@ test("an existing profile keeps Reminders and Workflows until deliberately disab
       "buzzodz.plugins.v1",
       JSON.stringify({ version: 3, enabled: {} }),
     );
+    // Releases before choices-only settings never wrote this marker.
+    localStorage.removeItem("buzzodz.plugins.v1.choices-only");
   });
   await page.reload();
   await plugins(page);
-  for (const name of ["Reminders", "Workflows"])
+  for (const name of ["Saved", "Workflows"])
     await expect(pluginAction(page, name)).toHaveAccessibleName(/^Disable /);
   await closeSettings(page);
   await openPage(page, "Workflows");
@@ -220,10 +211,10 @@ test("an existing profile keeps Reminders and Workflows until deliberately disab
     page.getByRole("heading", { name: "Workflows", exact: true }),
   ).toBeVisible();
   await plugins(page);
-  for (const name of ["Reminders", "Workflows"])
+  for (const name of ["Saved", "Workflows"])
     await pluginAction(page, name).click();
   await page.reload();
-  for (const name of ["Reminders", "Workflows"])
+  for (const name of ["Saved", "Workflows"])
     await expect(pluginAction(page, name)).toHaveAccessibleName(/^Enable /);
 });
 

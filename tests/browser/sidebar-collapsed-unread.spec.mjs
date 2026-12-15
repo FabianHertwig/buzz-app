@@ -43,8 +43,15 @@ test("collapsed headings follow unread, confirmed mute and read changes", async 
       probe.remove();
       return color;
     }, role);
+  // Titles render at full contrast, so colour alone no longer separates quiet
+  // from unread in every mode; quiet is the standard colour without the
+  // semibold weight unread adds.
+  const expectQuiet = async () => {
+    await expect(title).toHaveCSS("color", await ink("text-standard"));
+    await expect(title).not.toHaveCSS("font-weight", "600");
+  };
   await expect(badge).toHaveCount(1);
-  await expect(title).toHaveCSS("color", await ink("text-metadata"));
+  await expectQuiet();
   await summary.click();
   await expect(beta).toBeHidden();
   for (const mode of ["light", "dark"]) {
@@ -88,13 +95,13 @@ test("collapsed headings follow unread, confirmed mute and read changes", async 
   // Keyboard disclosure restores the quiet heading while rows carry unread.
   await summary.press("Enter");
   await expect(beta).toBeVisible();
-  await expect(title).toHaveCSS("color", await ink("text-metadata"));
+  await expectQuiet();
   await action("Mute");
   await expect(
     beta.getByRole("img", { name: "Muted", exact: true }),
   ).toBeVisible();
   await summary.click();
-  await expect(title).toHaveCSS("color", await ink("text-metadata"));
+  await expectQuiet();
   await summary.click();
   await action("Unmute");
   await expect(
@@ -106,7 +113,7 @@ test("collapsed headings follow unread, confirmed mute and read changes", async 
   await action("Mark as read");
   await expect(badge).toHaveCount(0);
   await summary.click();
-  await expect(title).toHaveCSS("color", await ink("text-metadata"));
+  await expectQuiet();
   // New evidence must update the heading without reopening its hidden rows.
   await expect.poll(() => app.relay.hasRoute("primary", "beta")).toBe(true);
   app.append(
@@ -136,8 +143,13 @@ test("collapsed headings follow unread, confirmed mute and read changes", async 
   const team = page.locator('[data-sidebar-section="channels"]');
   const unfiled = team.locator('button[data-channel-id="beta"]');
   await expect(unfiled).toBeVisible();
+  // The old row can still take up space during the move and shift Team.
+  await expect(beta).toHaveCount(0);
   const teamSummary = team.locator("summary");
   await teamSummary.click();
+  // A renamable heading's click waits out a double-click before it collapses,
+  // and Enter cancels that wait, so let the collapse land first.
+  await expect(unfiled).toBeHidden();
   await expect(teamSummary.getByText("Team", { exact: true })).toHaveCSS(
     "color",
     await ink("text-navigation-unread"),
@@ -160,10 +172,9 @@ test.describe("thread activity", () => {
     await open(page, app);
     const section = page.locator('[data-sidebar-section="starred"]');
     const alpha = section.locator('button[data-channel-id="alpha"]');
-    // Opening Alpha quieted its row; move to Beta, then a later reply in a
-    // followed thread lights it again.
+    // Move to Beta, then a later reply in a followed thread leaves Alpha
+    // needing the viewer.
     await page.locator('button[data-channel-id="beta"]').first().click();
-    await expect(alpha.locator("[data-channel-activity]")).toHaveCount(0);
     // The viewer's own thread: a broadcast in a peer's thread is only bold.
     const root = app.histories
       .get("primary/alpha")
@@ -184,7 +195,7 @@ test.describe("thread activity", () => {
         generateSecretKey(),
       ),
     );
-    await expect(alpha.locator("[data-channel-activity]")).toHaveCount(1);
+    await expect(alpha.locator("[data-channel-needs-you]")).toHaveCount(1);
     // The timeline's public read operation clears top-level backlog, preserving
     // replies until their own thread is read. This is real engine state.
     await page.evaluate(async () => {
@@ -198,9 +209,9 @@ test.describe("thread activity", () => {
       await session.unread.markTimelineRead("alpha", messages);
     });
     await expect(alpha.locator("[data-channel-unread-title]")).toHaveCount(0);
-    await expect(alpha.locator("[data-channel-activity]")).toHaveCount(1);
+    await expect(alpha.locator("[data-channel-needs-you]")).toHaveCount(1);
     const summary = section.locator("summary");
-    const title = summary.getByText("Starred", { exact: true });
+    const title = summary.getByText("Favorites", { exact: true });
     await summary.click();
     await expect(title).toHaveCSS("font-weight", "600");
     await expect(alpha).toBeHidden();

@@ -49,6 +49,13 @@ pub(crate) struct Spools {
     root: Mutex<Option<Root>>,
 }
 
+const STORAGE_ERROR: &str = "Media preparation could not access temporary storage";
+
+pub(super) fn storage_error(error: std::io::Error) -> String {
+    eprintln!("{STORAGE_ERROR}: {error}");
+    STORAGE_ERROR.into()
+}
+
 pub(super) fn private_tempdir_in(parent: &Path) -> std::io::Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("upload-");
@@ -158,11 +165,14 @@ impl Spools {
             .root
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if owned_root.is_none() {
+        // The cache directory can be cleared while the app runs. Rebuild a
+        // missing root; a live root with in-flight uploads is never replaced.
+        if owned_root
+            .as_ref()
+            .is_none_or(|root| !root.directory.path().is_dir())
+        {
             let parent = self.parent.as_ref().map_err(Clone::clone)?;
-            *owned_root = Some(
-                root(parent).map_err(|_| "Media preparation could not access temporary storage")?,
-            );
+            *owned_root = Some(root(parent).map_err(storage_error)?);
         }
         let root_path = owned_root.as_ref().unwrap().directory.path().to_owned();
         drop(owned_root);
@@ -180,13 +190,12 @@ impl Spools {
             let mut receiving = entry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let directory = private_tempdir_in(&root_path)
-                .map_err(|_| "Media preparation could not access temporary storage")?;
+            let directory = private_tempdir_in(&root_path).map_err(storage_error)?;
             let file = File::options()
                 .create_new(true)
                 .write(true)
                 .open(directory.path().join("source"))
-                .map_err(|_| "Media preparation could not access temporary storage")?;
+                .map_err(storage_error)?;
             if cancelled.try_recv() != Err(oneshot::error::TryRecvError::Empty) {
                 return Err("Upload cancelled".into());
             }
@@ -241,10 +250,7 @@ impl Spools {
             {
                 return Err("Invalid upload chunk".into());
             }
-            entry
-                .file
-                .write_all(bytes)
-                .map_err(|_| "Media preparation could not access temporary storage")?;
+            entry.file.write_all(bytes).map_err(storage_error)?;
             if entry.cancelled.try_recv() != Err(oneshot::error::TryRecvError::Empty) {
                 return Err("Upload cancelled".into());
             }
@@ -269,11 +275,8 @@ impl Spools {
         if entry.received != entry.spool.size {
             return Err("Incomplete upload".into());
         }
-        entry
-            .file
-            .flush()
-            .map_err(|_| "Media preparation could not access temporary storage")?;
-        entry.spool.hash = format!("{:x}", entry.hash.finalize());
+        entry.file.flush().map_err(storage_error)?;
+        entry.spool.hash = hex::encode(entry.hash.finalize());
         drop(entry.file);
         Ok((entry.spool, entry.cancelled))
     }
@@ -337,15 +340,12 @@ impl Spools {
 }
 
 pub(super) fn hash_file(path: &Path) -> Result<(usize, String)> {
-    let mut file =
-        File::open(path).map_err(|_| "Media preparation could not access temporary storage")?;
+    let mut file = File::open(path).map_err(storage_error)?;
     let mut hash = Sha256::new();
     let mut buffer = [0; UPLOAD_CHUNK];
     let mut size = 0;
     loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|_| "Media preparation could not access temporary storage")?;
+        let read = file.read(&mut buffer).map_err(storage_error)?;
         if read == 0 {
             break;
         }
@@ -354,7 +354,7 @@ pub(super) fn hash_file(path: &Path) -> Result<(usize, String)> {
         hash.update(&buffer[..read]);
     }
     validate_upload_size(size)?;
-    Ok((size, format!("{:x}", hash.finalize())))
+    Ok((size, hex::encode(hash.finalize())))
 }
 
 #[cfg(test)]
@@ -393,7 +393,7 @@ mod tests {
         let (b, _) = spools.take("b").unwrap();
         let path = a.directory.path().to_owned();
         assert_eq!(std::fs::read(a.source()).unwrap(), b"abc");
-        assert_eq!(a.hash, format!("{:x}", Sha256::digest(b"abc")));
+        assert_eq!(a.hash, hex::encode(Sha256::digest(b"abc")));
         assert_eq!(std::fs::read(b.source()).unwrap(), b"xyz");
         assert!(spools.begin(&uploads, "extra", 3).is_err());
         drop(a);
@@ -552,6 +552,22 @@ mod tests {
         );
     }
     #[test]
+    fn deleted_storage_is_recreated_while_running() {
+        let (parent, spools, uploads) = fixture();
+        std::fs::remove_dir_all(parent.path()).unwrap();
+        spools.begin(&uploads, "after-wipe", 3).unwrap();
+        spools.append("after-wipe", 0, b"abc").unwrap();
+        let (spool, _) = spools.take("after-wipe").unwrap();
+        assert_eq!(std::fs::read(spool.source()).unwrap(), b"abc");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root = spool.directory.path().parent().unwrap();
+            let mode = std::fs::metadata(root).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+    }
+    #[test]
     fn storage_failure_does_not_reserve_upload_capacity() {
         let parent = tempfile::tempdir().unwrap();
         let file = parent.path().join("not-a-directory");
@@ -583,7 +599,7 @@ mod tests {
         spools.append("recovered", 0, b"abc").unwrap();
         let (spool, _) = spools.take("recovered").unwrap();
         assert_eq!(std::fs::read(spool.source()).unwrap(), b"abc");
-        assert_eq!(spool.hash, format!("{:x}", Sha256::digest(b"abc")));
+        assert_eq!(spool.hash, hex::encode(Sha256::digest(b"abc")));
         assert_eq!(spools.slots.available_permits(), SLOTS - 1);
         drop(spool);
         uploads.finish("recovered");

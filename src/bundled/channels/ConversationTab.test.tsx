@@ -15,6 +15,11 @@ import type { RelayEvent } from "../../features/relay/events";
 import { createOutbox, type OutgoingEvent } from "../../features/relay/outbox";
 import { keypair, signed } from "../../features/relay/testing";
 import { ConversationTab } from "./ConversationTab";
+import {
+  HeldReplies,
+  ReplyHold,
+  useReplyHold,
+} from "../../features/messages/reply-hold";
 import type { ConversationTab as Tab } from "./useChannelTabState";
 
 // Exercise the real tab recovery owner and durable outbox without mounting the
@@ -63,11 +68,13 @@ vi.mock("./ChannelBody", () => ({
   ChannelBody: ({
     holding,
     inlineTarget,
+    intro,
     marksRead,
     onOpenThread,
     trailing,
   }: {
     holding?: boolean;
+    intro?: import("react").ReactNode;
     inlineTarget?: { messageId: string };
     marksRead?: boolean;
     onOpenThread(id: string, root: string, intent?: "reply"): void;
@@ -80,25 +87,40 @@ vi.mock("./ChannelBody", () => ({
         data-target={inlineTarget?.messageId}
         data-marks-read={marksRead}
       >
+        {intro}
         Conversation content
         {trailing?.content({ expanded: false, toggle() {} })}
       </div>
     );
   },
 }));
-vi.mock("../../features/messages/MessageComposer", () => ({
-  MessageComposer: ({
-    focusRequest,
-    shown,
-  }: {
-    focusRequest?: number;
-    shown?: boolean;
-  }) => (
-    <div data-focus-request={focusRequest} data-shown={shown}>
-      Composer content
-    </div>
-  ),
-}));
+vi.mock("../../features/messages/MessageComposer", async () => {
+  const { useReplyHold } = await vi.importActual<
+    typeof import("../../features/messages/reply-hold")
+  >("../../features/messages/reply-hold");
+  return {
+    MessageComposer: ({
+      focusRequest,
+      shown,
+    }: {
+      focusRequest?: number;
+      shown?: boolean;
+    }) => {
+      const hold = useReplyHold();
+      return (
+        <div
+          data-focus-request={focusRequest}
+          data-shown={shown}
+          data-held={hold.held}
+          data-draft={hold.draftKey}
+          data-release={hold.release}
+        >
+          Composer content
+        </div>
+      );
+    },
+  };
+});
 const unreadEvidence = {
   setChannelActive: vi.fn(),
   revision: () => 0,
@@ -601,6 +623,54 @@ it("a conversation tab opens at its message once the reader finds it", () => {
   expect(body).toHaveAttribute("data-marks-read", "true");
 });
 
+it("a released composer stays held until the reader shows it is the target's", () => {
+  const c = openingAt([{ id: "post" }]);
+  const tab = {
+    id: "conversation:beta",
+    kind: "conversation" as const,
+    channelId: "beta",
+    messageId: "post",
+    revealRequest: 1,
+  };
+  // Page content beside the reader, such as a plugin's own composer.
+  function Intro() {
+    const hold = useReplyHold();
+    return (
+      <p data-held={hold.held} data-draft={hold.draftKey}>
+        Intro
+      </p>
+    );
+  }
+  const view = (held: boolean) => (
+    <ReplyHold
+      id="sought-target"
+      target="beta"
+      held={held}
+      session={c.props.session}
+      channelId="beta"
+    >
+      <HeldReplies>
+        <ConversationTab {...c.props} tab={tab} intro={<Intro />} />
+      </HeldReplies>
+    </ReplyHold>
+  );
+  const mounted = render(view(true));
+  const composer = screen.getByText("Composer content");
+  const intro = screen.getByText("Intro");
+  expect(composer).toHaveAttribute("data-draft", "reply-hold:sought-target");
+  expect(intro).toHaveAttribute("data-held", "true");
+  expect(intro).not.toHaveAttribute("data-draft");
+  mounted.rerender(view(false));
+  // A reply would open its thread instead, whose composer takes the text.
+  expect(composer).toHaveAttribute("data-held", "true");
+  expect(composer).toHaveAttribute("data-draft", "reply-hold:sought-target");
+  expect(composer).not.toHaveAttribute("data-release");
+  expect(intro).toHaveAttribute("data-held", "false");
+  c.settle();
+  expect(composer).toHaveAttribute("data-held", "false");
+  expect(composer).toHaveAttribute("data-release");
+});
+
 it("a retained conversation tab gives its rows one thread opener that reaches the latest handler", () => {
   const c = openingAt([]);
   const tab = {
@@ -623,6 +693,20 @@ it("a retained conversation tab gives its rows one thread opener that reaches th
   expect(first).not.toHaveBeenCalled();
 });
 
+it("a conversation tab names where it lives, opening it there", () => {
+  const c = openingAt([]);
+  const open = vi.fn();
+  render(
+    <ConversationTab
+      {...c.props}
+      tab={{ id: "conversation:beta", kind: "conversation", channelId: "beta" }}
+      parent={{ label: "DM · Alice", open }}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "DM · Alice" }));
+  expect(open).toHaveBeenCalledOnce();
+});
+
 it("a conversation tab opens a reply at its message as the thread", () => {
   const c = openingAt([{ id: "root" }, { id: "reply", threadRootId: "root" }]);
   render(
@@ -643,28 +727,6 @@ it("a conversation tab opens a reply at its message as the thread", () => {
   expect(thread).toHaveAttribute("data-reveal-request", "1");
   expect(screen.queryByText("Conversation content")).toBeNull();
 });
-
-it.each(["conversation", "thread"] as const)(
-  "only a channel timeline shows the workspace's trailing content (%s)",
-  (kind) => {
-    const c = openingAt([]);
-    render(
-      <ConversationTab
-        {...c.props}
-        tab={
-          kind === "thread"
-            ? { id: "thread:beta", kind, channelId: "beta", messageId: "root" }
-            : { id: "conversation:beta", kind, channelId: "beta" }
-        }
-        trailing={{ restHeight: 100, content: () => <p>Decision card</p> }}
-      />,
-    );
-    c.settle();
-    expect(screen.queryByText("Decision card") !== null).toBe(
-      kind === "conversation",
-    );
-  },
-);
 
 it("a thread tab asks its reader to reveal for each open at a message, not on restore", () => {
   const c = openingAt([]);

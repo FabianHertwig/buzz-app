@@ -1,5 +1,6 @@
 import { eventDto, type RelayEvent } from "./events";
 import { yieldToHost } from "./yield";
+import { freezeArray } from "../../shared/freeze-array.ts";
 
 export const ARTIFACT_INCREMENTAL_LIMITS = Object.freeze({
   version: 1,
@@ -287,7 +288,7 @@ async function changes(
     if (result.length % 12 === 0) await yieldToHost();
   }
   signal.throwIfAborted();
-  return Object.freeze(result);
+  return freezeArray(result);
 }
 
 /** Sync covers permanent channels only. The authenticated transport owns POST requests. */

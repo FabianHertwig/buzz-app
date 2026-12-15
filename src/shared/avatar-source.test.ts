@@ -1,5 +1,10 @@
 import { expect, it } from "vitest";
-import { avatarMedia, avatarSource, legacyEmojiPicture } from "./avatar-source";
+import {
+  avatarMedia,
+  avatarSource,
+  identityPicture,
+  legacyEmojiPicture,
+} from "./avatar-source";
 
 // Exact output of Buzz mobile's emojiAvatarDataUrl("🛹", 0xFFFFB84D).
 const mobile =
@@ -38,3 +43,12 @@ it.each(["\ud83d", "\udef9", "🛹\ud83d"])(
     expect(avatarSource(picture)).toBeUndefined();
   },
 );
+
+it("uses a loaded profile's picture, and a listed one only without a profile", () => {
+  const listed = "https://relay.example/media/listed.png";
+  const picture = "https://relay.example/media/profile.png";
+  expect(identityPicture({ picture }, listed)).toBe(picture);
+  expect(identityPicture(undefined, listed)).toBe(listed);
+  // A loaded profile without a picture shows initials, as its replies do.
+  expect(identityPicture({}, listed)).toBeUndefined();
+});

@@ -1,6 +1,7 @@
 import { isPrivateForwardSource } from "./is-private-forward-source";
 import { snapshotAttachments } from "../relay/forwarded-message";
 import { copyAsForward } from "./forward-clipboard";
+import { CopyLabel, useCopyFeedback } from "../../shared/CopyFeedback";
 import { snapshotMessage } from "../relay/forwarded-message";
 import { writeClipboardText } from "../../shared/clipboard";
 import { ForwardDisclosure } from "./ForwardDisclosure";
@@ -19,32 +20,52 @@ import {
 } from "react";
 import { Button } from "../../shared/design-system/ui/Button";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
-import { Field } from "../../shared/design-system/ui/Field";
-import { Textarea } from "../../shared/design-system/ui/Textarea";
 import { ToastNotice } from "../../shared/design-system/ui/Toast";
 import { useForwardSource } from "./use-forward-source";
 import { ForwardedMessage } from "./ForwardedMessage";
 import { MessageMarkdown } from "./MessageMarkdown";
 import { useReferenceDirectory } from "./ReferenceText";
-import { useChannelIdentityNames } from "../identity-names/react";
+import {
+  useChannelIdentityNames,
+  useIdentityNames,
+} from "../identity-names/react";
+import { dmLabel } from "../../bundled/inbox/dm-label";
 import { useConversationPresentation } from "../conversation/ConversationPresentation";
-import { agentUnavailable, canMessageAgent } from "../agents/choices";
+import { agentUnavailable } from "../agents/choices";
 import {
   RecipientPicker,
   type RecipientChannel,
+  destinationLabel,
 } from "../direct-messages/RecipientPicker";
 import { recipientView, type Recipient } from "../direct-messages/usePeople";
 import {
   useVerifiedNames,
   withVerifiedNames,
 } from "../profiles/useVerifiedNames";
+import type {
+  ComposerTool,
+  ContributionReader,
+  ConversationExtensions,
+} from "../conversation/contracts";
 import type { Navigation } from "../navigation/controller";
 import type { OpenTarget } from "../navigation/targets";
 import type { ChannelMessage, ChannelSummary } from "../relay/contracts";
 import type { OutgoingEvent } from "../relay/outbox";
+import { buzzOpenUrl } from "../navigation/buzz-links";
 import { splitPartition } from "../relay/partition";
 import type { RelaySession } from "../relay/session";
 import styles from "./ForwardMessage.module.css";
+import { MessageComposer } from "./MessageComposer";
+import { composerMarkdown } from "./composer-markdown";
+import { ComposerScopeProvider } from "./composer-overlay";
+import { DraftMentionRoster } from "./draft-mention-roster";
+import { reserveDirectMessageMentions } from "./mention-admission";
+import {
+  hostComposerProvenance,
+  mentionDraft,
+  type MentionDraft,
+} from "./mention-draft";
+import { clearView, readView } from "../../shared/view-state";
 
 type Source = Extract<OpenTarget, { kind: "conversation" }> & {
   forward: string;
@@ -60,8 +81,12 @@ const noSnapshot = () => undefined;
 const emptyOperations: readonly OutgoingEvent[] = [];
 const noOperations = () => emptyOperations;
 
+// Channels, Solo chats and group DMs; a 1:1 DM is chosen by its person.
 const writableDestination = (item: ChannelSummary) =>
-  (item.channelType === "stream" || item.channelType === "forum") &&
+  (item.channelType === "stream" ||
+    item.channelType === "forum" ||
+    item.channelType === "solo" ||
+    (item.channelType === "dm" && (item.participants?.length ?? 0) > 1)) &&
   !item.huddle &&
   !item.metadataPending &&
   !item.pending &&
@@ -140,16 +165,24 @@ const isPendingSource = (
   target.forward === pending.source.forward &&
   target.channelId === pending.source.channelId;
 
+const toolless: readonly never[] = [];
+const noTools: ContributionReader<ComposerTool> = {
+  snapshot: () => toolless,
+  subscribe: () => () => {},
+};
+
 export function ForwardMessageProvider({
   session,
   scope,
   navigation,
+  extensions,
   renderDialog = false,
   children,
 }: {
   session: RelaySession;
   scope: string;
   navigation: Navigation | undefined;
+  extensions?: ConversationExtensions | undefined;
   renderDialog?: boolean;
   children: ReactNode;
 }) {
@@ -158,7 +191,8 @@ export function ForwardMessageProvider({
   // one provider holds the source, the pending guard and the retry notice.
   const owned = useContext(ForwardOwnerContext);
   const ownerForward = useContext(ForwardMessageContext);
-  const delegate = owned && !renderDialog;
+  const ownsDialog = renderDialog && !owned;
+  const delegate = owned || (!ownsDialog && !!ownerForward);
   const operations = useSyncExternalStore(
     session.outbox?.subscribe ?? noSubscribe,
     session.outbox?.snapshot ?? noOperations,
@@ -171,13 +205,28 @@ export function ForwardMessageProvider({
   );
   const target = snapshot?.entry.target;
   const parts = splitPartition(scope);
-  const requested =
+  const navigated =
     target?.kind === "conversation" &&
     target.forward &&
     target.scope.viewer === session.viewer &&
     target.scope.communityOrigin === parts?.communityOrigin
       ? (target as Source)
       : undefined;
+  // Non-conversation pages (such as Activity) cannot carry `?forward=` on their
+  // route target, so a dialog owner mounted on one keeps the dialog local to
+  // that visit instead of navigating the user away to Channels.
+  const [local, setLocal] = useState<{
+    source: Source;
+    entryId: string | undefined;
+  }>();
+  const requested =
+    navigated ??
+    (local &&
+    local.entryId === snapshot?.entry.id &&
+    local.source.scope.viewer === session.viewer &&
+    local.source.scope.communityOrigin === parts?.communityOrigin
+      ? local.source
+      : undefined);
   const locked = useRef(false);
   const [source, setSource] = useState(requested);
   if (
@@ -194,13 +243,27 @@ export function ForwardMessageProvider({
     (channelId: string, id: string) => {
       const scopeParts = splitPartition(scope);
       if (!navigation || !scopeParts) return;
-      const current = navigation.snapshot().entry.target;
+      const entry = navigation.snapshot?.()?.entry;
+      const current = entry?.target;
       trigger.current =
         document.activeElement instanceof HTMLElement
           ? document.activeElement
           : null;
+      if (ownsDialog && current?.kind !== "conversation") {
+        setLocal({
+          source: {
+            version: 1,
+            kind: "conversation",
+            scope: scopeParts,
+            channelId,
+            forward: id,
+          },
+          entryId: entry?.id,
+        });
+        return;
+      }
       void navigation.open({
-        ...(current.kind === "conversation" && current.channelId === channelId
+        ...(current?.kind === "conversation" && current.channelId === channelId
           ? current
           : {}),
         version: 1,
@@ -210,11 +273,11 @@ export function ForwardMessageProvider({
         forward: id,
       });
     },
-    [navigation, scope],
+    [navigation, ownsDialog, scope],
   );
   const forward = useCallback(
     (row: ChannelMessage) => {
-      if (!active || !session.directMessages.available) return;
+      if (!active || !session.directMessages?.available) return;
       const target = { channelId: row.channelId, forward: row.id };
       if (
         (locked.current &&
@@ -230,6 +293,14 @@ export function ForwardMessageProvider({
     [active, open, pending, session, source],
   );
   const close = (source: Source) => {
+    if (
+      local &&
+      local.source.forward === source.forward &&
+      local.source.channelId === source.channelId
+    ) {
+      setLocal(undefined);
+      return;
+    }
     if (!navigation) return;
     const { forward: _forward, ...fallback } = source;
     navigation.dismiss(
@@ -243,23 +314,24 @@ export function ForwardMessageProvider({
     );
   };
   return (
-    <ForwardOwnerContext value={owned || renderDialog}>
+    <ForwardOwnerContext value={owned || ownsDialog}>
       <ForwardMessageContext
         value={
           delegate
             ? ownerForward
-            : navigation && session.directMessages.available
+            : navigation && session.directMessages?.available
               ? forward
               : undefined
         }
       >
         {children}
-        {renderDialog && source && navigation && (
+        {ownsDialog && source && navigation && (
           <ForwardMessageDialog
             key={`${source.channelId}:${source.forward}`}
             session={session}
             scope={scope}
             navigation={navigation}
+            extensions={extensions}
             source={source}
             recovered={
               pending && isPendingSource(pending, source) ? pending : undefined
@@ -304,6 +376,7 @@ function ForwardMessageDialog({
   session,
   scope,
   navigation,
+  extensions,
   source,
   recovered,
   open,
@@ -314,6 +387,7 @@ function ForwardMessageDialog({
   session: RelaySession;
   scope: string;
   navigation: Navigation;
+  extensions: ConversationExtensions | undefined;
   source: Source;
   recovered: PendingForward | undefined;
   open: boolean;
@@ -327,14 +401,49 @@ function ForwardMessageDialog({
   const [channel, setChannel] = useState<RecipientChannel | undefined>(
     recovered?.channel,
   );
-  const [note, setNote] = useState(() => recovered?.note ?? "");
+  // The note is a composer, so it completes and tags mentions like any
+  // message. Its draft lives only as long as this dialog.
+  const [noteChannel] = useState(() => crypto.randomUUID());
+  const noteKey = `message:forward-note:${noteChannel}`;
+  const [draft, setDraft] = useState(() =>
+    mentionDraft(recovered?.note ?? readView<unknown>(scope, noteKey, "")),
+  );
+  const note = composerMarkdown(draft);
+  const [noteRevision, setNoteRevision] = useState(0);
+  const [noteFocus, setNoteFocus] = useState(0);
+  useEffect(() => {
+    // Mentions in a note to people follow the DM it opens.
+    const release = reserveDirectMessageMentions(noteChannel);
+    return () => {
+      release();
+      clearView(scope, noteKey);
+    };
+  }, [scope, noteChannel, noteKey]);
+  // A channel destination completes from its members; people from the picks.
+  const roster = useMemo(
+    () => (channel ? undefined : { recipients: people }),
+    [channel, people],
+  );
+  // Completions and their chips only: the forward carries no note attachments.
+  const noteExtensions = useMemo(
+    () =>
+      extensions && {
+        tools: noTools,
+        inline: extensions.inline,
+        ...(extensions.completions
+          ? { completions: extensions.completions }
+          : {}),
+      },
+    [extensions],
+  );
   const restored = useRef(recovered?.id);
   // The outbox can finish loading after the dialog mounts.
   if (recovered && restored.current !== recovered.id) {
     restored.current = recovered.id;
     setPeople(recovered.people);
     setChannel(recovered.channel);
-    setNote(recovered.note);
+    setDraft(mentionDraft(recovered.note));
+    setNoteRevision((revision) => revision + 1);
   }
   const [typed, setTyped] = useState(false);
   const [pending, setPending] = useState(false);
@@ -345,7 +454,6 @@ function ForwardMessageDialog({
     navigation?: { label: string; open(): void };
   }>();
   const fields = useRef<HTMLDivElement>(null);
-  const noteField = useRef<HTMLTextAreaElement>(null);
   const operation = useRef<AbortController | undefined>(undefined);
   useEffect(() => () => operation.current?.abort(), []);
   // Labels follow current verification, then the current profile name.
@@ -369,6 +477,7 @@ function ForwardMessageDialog({
     [people, verified, profiles],
   );
   const privacyId = useId();
+  const pasteHintId = useId();
   const sourceRead = useForwardSource(
     session,
     source.channelId,
@@ -393,9 +502,26 @@ function ForwardMessageDialog({
     session.channels.subscribeList,
     session.channels.list,
   );
-  const destinations = channels.channels.filter(writableDestination);
+  const resolveAny = useIdentityNames(session.names);
+  const destinations = useMemo(
+    () =>
+      channels.channels.filter(writableDestination).map(
+        (item): RecipientChannel =>
+          item.channelType === "dm"
+            ? {
+                id: item.id,
+                name: dmLabel(item.participants, profiles, resolveAny),
+                private: true,
+                kind: "dm",
+              }
+            : item.channelType === "solo"
+              ? { ...item, kind: "solo" }
+              : item,
+      ),
+    [channels, profiles, resolveAny],
+  );
   const destinationName = channel
-    ? `#${channel.name}`
+    ? destinationLabel(channel)
     : named.length > 2
       ? `${named.length} people`
       : named.map((person) => person.name).join(" and ");
@@ -414,19 +540,23 @@ function ForwardMessageDialog({
           note,
         )
       : undefined;
+  // Whether there is a message Copy as forward can copy. Its paste hint shows
+  // only then, so it never points at a button that cannot be pressed.
+  const copyable = !!forwardRow && !forwardProblem;
+  // Each copy button shows its own copy.
+  const forwardCopy = useCopyFeedback();
+  const linkCopy = useCopyFeedback();
   const copyLink = async () => {
-    try {
-      await writeClipboardText(
-        `buzz://message?${new URLSearchParams({ channel: source.channelId, id: source.forward })}`,
-      );
-      setNotice({ text: "Message link copied", error: false });
-    } catch {
+    const buzz = `buzz://message?${new URLSearchParams({ channel: source.channelId, id: source.forward })}`;
+    const link =
+      buzzOpenUrl(buzz, splitPartition(scope)?.communityOrigin) ?? buzz;
+    if ((await linkCopy.copy(() => writeClipboardText(link))) === "failed")
       setError("Couldn’t copy the link. Try again.");
-    }
   };
 
   const locked = pending || !!recovered;
-  const submit = async () => {
+  const submit = async (current: MentionDraft = draft) => {
+    const note = composerMarkdown(current);
     if (
       !open ||
       (!channel && !people.length) ||
@@ -468,11 +598,7 @@ function ForwardMessageDialog({
                 session.profiles.snapshot().get(person.pubkey)?.isAgent) &&
                 !session.agentChoices
                   .snapshot()
-                  .identities.some(
-                    (choice) =>
-                      choice.pubkey === person.pubkey &&
-                      canMessageAgent(choice),
-                  ))
+                  .identities.some((choice) => choice.pubkey === person.pubkey))
             )
               throw new Error(
                 "This agent is no longer available for direct messages. Choose another person.",
@@ -499,6 +625,17 @@ function ForwardMessageDialog({
         validateRecipient();
         if (!forwardRow)
           throw new Error("Couldn’t load this message. Try again.");
+        // Anyone named outside the destination is a reference, not a mention.
+        const tagged = current.recipients.map((person) => person.pubkey);
+        const members = new Set(
+          channel
+            ? (session.channels
+                .list()
+                .channels.find((item) => item.id === channel.id)?.members ?? [])
+            : [session.viewer, ...people.map((person) => person.pubkey)],
+        );
+        const mentions = tagged.filter((key) => members.has(key));
+        const references = tagged.filter((key) => !members.has(key));
         sent = saved ?? {
           id: session.messages.forward(
             channelId,
@@ -519,10 +656,12 @@ function ForwardMessageDialog({
                   id: channel.id,
                   name: channel.name,
                   private: channel.private,
+                  ...(channel.kind ? { kind: channel.kind } : {}),
                 },
                 note,
               }),
             },
+            tagged.length ? { mentions, references } : undefined,
           ),
           channelId,
           people,
@@ -543,11 +682,13 @@ function ForwardMessageDialog({
       lock(false);
       setPeople([]);
       setChannel(undefined);
-      setNote("");
+      setDraft(mentionDraft(""));
+      clearView(scope, noteKey);
+      setNoteRevision((revision) => revision + 1);
       close();
       const { id, channelId } = sent;
       const to = sent.channel
-        ? `#${sent.channel.name}`
+        ? destinationLabel(sent.channel)
         : sent.people.map((person) => person.name).join(", ");
       // You stay where you forwarded from; the notice opens what you sent.
       setNotice({
@@ -608,27 +749,38 @@ function ForwardMessageDialog({
         actions={
           <>
             <Button
-              disabled={pending || !forwardRow || !!forwardProblem}
+              aria-label="Copy as forward"
+              aria-describedby={copyable ? pasteHintId : undefined}
+              disabled={pending || !copyable}
               onClick={() => {
                 if (!forwardRow) return;
-                void copyAsForward(session, forwardRow, authorName, note).then(
-                  () =>
-                    setNotice({
-                      text: "Copied. Paste it in any message box to forward it.",
-                      error: false,
-                    }),
-                  () =>
-                    setNotice({
-                      text: "Couldn't copy. Try again, or use Forward.",
-                      error: true,
-                    }),
-                );
+                void forwardCopy
+                  .copy(() =>
+                    copyAsForward(session, forwardRow, authorName, note),
+                  )
+                  .then((result) => {
+                    if (result)
+                      setNotice(
+                        result === "failed"
+                          ? {
+                              text: "Couldn't copy. Try again, or use Forward.",
+                              error: true,
+                            }
+                          : undefined,
+                      );
+                  });
               }}
             >
-              Copy as forward
+              <CopyLabel label="Copy as forward" copied={forwardCopy.copied} />
             </Button>
+            {forwardCopy.status}
             {forwardProblem && (
-              <Button onClick={() => void copyLink()}>Copy link</Button>
+              <>
+                <Button aria-label="Copy link" onClick={() => void copyLink()}>
+                  <CopyLabel label="Copy link" copied={linkCopy.copied} />
+                </Button>
+                {linkCopy.status}
+              </>
             )}
             <Button disabled={pending} onClick={close}>
               Cancel
@@ -671,19 +823,45 @@ function ForwardMessageDialog({
             searchOnly
             onChange={setPeople}
             onTyped={setTyped}
-            onComplete={() => noteField.current?.focus()}
+            onComplete={() => setNoteFocus((request) => request + 1)}
           />
-          <Field label="Note (optional)">
-            <Textarea
-              ref={noteField}
-              rows={2}
-              style={{ minHeight: 0, fieldSizing: "content" }}
-              maxLength={4096}
-              value={note}
-              disabled={locked}
-              onChange={(event) => setNote(event.target.value)}
-            />
-          </Field>
+          {/* Its own view: the note must not dock as the conversation's composer. */}
+          <div className={styles.note}>
+            <ComposerScopeProvider local>
+              <DraftMentionRoster.Provider value={roster}>
+                <MessageComposer
+                  evidenceOwner={hostComposerProvenance}
+                  key={`${noteKey}:${noteRevision}`}
+                  session={session}
+                  scope={scope}
+                  extensions={noteExtensions}
+                  channelId={channel?.id ?? noteChannel}
+                  channelName={destinationName || "recipients"}
+                  label="Note (optional)"
+                  placeholder="Add a note (optional)"
+                  focusRequest={noteFocus}
+                  submission={{
+                    draftKey: noteKey,
+                    recoveredDraft: recovered
+                      ? mentionDraft(recovered.note)
+                      : undefined,
+                    locked,
+                    disabled:
+                      locked ||
+                      !!forwardProblem ||
+                      (!channel && !people.length) ||
+                      (!row && !recovered) ||
+                      typed,
+                    onDraftChange: setDraft,
+                    sendButton: false,
+                    // A pasted forward link carries at most 4,096 characters.
+                    maxLength: 4096,
+                    submit: (next) => void submit(next),
+                  }}
+                />
+              </DraftMentionRoster.Provider>
+            </ComposerScopeProvider>
+          </div>
           {open &&
             (sourceSnapshot && row ? (
               <ForwardedMessage
@@ -743,7 +921,7 @@ function ForwardMessageDialog({
               id={privacyId}
               audience={
                 channel
-                  ? `Everyone in #${channel.name}`
+                  ? `Everyone in ${destinationLabel(channel)}`
                   : destinationName || "The recipients"
               }
             />
@@ -751,6 +929,16 @@ function ForwardMessageDialog({
           {error && (
             <p role="alert" className="text-body-sm text-subtle">
               {error}
+            </p>
+          )}
+
+          {/* Shown before and after a copy, so a copy adds no line that would
+              move its button. It stays while a forward is sent: the button is
+              disabled for that moment, and a line removed would resize the
+              dialog under the pointer. */}
+          {copyable && (
+            <p id={pasteHintId} className="text-body-sm text-subtle">
+              Paste the copy in any message box to forward it.
             </p>
           )}
         </div>

@@ -22,6 +22,8 @@ export type LocalAgentsSnapshot = Readonly<{
   agents: readonly LocalAgent[];
   /** Completed owned hosted agents shown in the selected community. No local custody. */
   hosted?: readonly LocalAgent[];
+  /** Agents teams, which channel templates name. */
+  teams?: readonly Readonly<{ id: string; members: readonly string[] }>[];
   error?: string;
 }>;
 export type LocalAgents = {

@@ -35,6 +35,56 @@ it("validates the primary flag and exposes it on registered pages", async () => 
   await root.fiber.dispose();
 });
 
+it("accepts the thread-open opt-in only as a boolean beside a message link resolver", async () => {
+  const root = new Context();
+  root.provide("pluginStatus", {
+    isActive: () => true,
+    subscribe: () => () => {},
+  });
+  const pages = new PagesService(root);
+  const scope = root.extend({
+    pluginOwner: { id: "example", revision: "one" },
+  });
+  const fiber = scope.plugin((ctx) => {
+    const base = { title: "Board", component: () => null };
+    const route = { version: 1, validate: () => true };
+    const resolveMessageLink = () => "board";
+    for (const offerThreadOpens of [1, "yes", null])
+      expect(() =>
+        ctx.pages.register({
+          ...base,
+          id: "invalid",
+          route: { ...route, resolveMessageLink, offerThreadOpens },
+        } as never),
+      ).toThrow("Invalid page route contract");
+    expect(() =>
+      ctx.pages.register({
+        ...base,
+        id: "unresolved",
+        route: { ...route, offerThreadOpens: true },
+      }),
+    ).toThrow("Invalid page route contract");
+    ctx.pages.register({
+      ...base,
+      id: "threads",
+      route: { ...route, resolveMessageLink, offerThreadOpens: true },
+    });
+    ctx.pages.register({
+      ...base,
+      id: "links",
+      route: { ...route, resolveMessageLink, offerThreadOpens: false },
+    });
+  });
+  await fiber.await();
+  expect(
+    pages.snapshot().map((page) => [page.id, page.route?.offerThreadOpens]),
+  ).toEqual([
+    ["threads", true],
+    ["links", false],
+  ]);
+  await root.fiber.dispose();
+});
+
 describe("page decoration validation", () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -207,4 +257,39 @@ describe("page decoration validation", () => {
     expect(typeof pages.snapshot()[0]?.preview).toBe("function");
     await root.fiber.dispose();
   });
+});
+
+it("validates search supplements and removes them with their plugin", async () => {
+  const root = new Context();
+  root.provide("pluginStatus", {
+    isActive: () => true,
+    subscribe: () => () => {},
+  });
+  const pages = new PagesService(root);
+  const scope = root.extend({
+    pluginOwner: { id: "example", revision: "one" },
+  });
+  const search = () => ({ items: [] });
+  const fiber = scope.plugin((ctx) => {
+    const base = { id: "tasks", title: "Tasks", search };
+    for (const invalid of [
+      { ...base, id: "Bad id" },
+      { ...base, title: " " },
+      { ...base, search: "search" },
+      { ...base, subscribe: {} },
+    ])
+      expect(() =>
+        ctx.pages.registerSearchSupplement?.(invalid as never),
+      ).toThrow();
+    ctx.pages.registerSearchSupplement?.({ ...base, title: " Tasks " });
+  });
+  await fiber.await();
+  expect(
+    pages.searchSupplements
+      .snapshot()
+      .map(({ key, title, pluginId }) => [key, title, pluginId]),
+  ).toEqual([["example/tasks", "Tasks", "example"]]);
+  await fiber.dispose();
+  expect(pages.searchSupplements.snapshot()).toEqual([]);
+  await root.fiber.dispose();
 });

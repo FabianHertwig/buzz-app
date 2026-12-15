@@ -242,8 +242,8 @@ it("Inbox-only demand resolves direct conversation participation without countin
         unreadCount: 1,
         target: { kind: "message", channelId: "c0", messageId: sibling.id },
       });
+      expect(published).toContainEqual([sibling.id]);
     });
-    expect(published).toContainEqual([sibling.id]);
     expect(lookups()).toBeGreaterThan(0);
     expect(
       reader.read.mock.calls.some(([[filter]]) =>
@@ -274,6 +274,20 @@ it("Inbox-only demand resolves direct conversation participation without countin
       channelId: "c0",
       rootId: parent.id,
     });
+    // Background lookups update the Inbox in one window: these 51 parents
+    // take two lookup batches but notify the Inbox once.
+    const more = Array.from({ length: 51 }, (_, i) =>
+      event(peer, 9, 100 + i, []),
+    );
+    store.push(...more, ...more.map((item, i) => reply(viewer, 200 + i, item)));
+    const before = published.length;
+    owner.accept(more.map((item, i) => reply(peer, 300 + i, item)));
+    await vi.waitFor(() => {
+      expect(owner.capability.inbox().items).toHaveLength(52);
+      expect(published.length).toBeGreaterThan(before);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(published.length - before).toBe(1);
   } finally {
     stop();
   }
@@ -377,4 +391,151 @@ it("Activity recovers the dropped root of a read reply marked unread", async () 
   } finally {
     stop();
   }
+});
+
+it("replies keep their thread and its read state after the root leaves the window", async () => {
+  const root = event(peer, 9, 10, []);
+  const replies = [20, 21, 22].map((time) =>
+    event(peer, 9, time, [
+      ["e", root.id, "", "reply"],
+      ["p", viewer],
+    ]),
+  );
+  // The viewer read the thread through its second reply.
+  const { owner, lookups } = await setup({
+    ...newReadJournal(),
+    state: { frontiers: { [`thread:${root.id}`]: 21 }, overrides: {} },
+  });
+  owner.accept([root, ...replies]);
+  const rows = () =>
+    owner.capability
+      .inbox()
+      .items.filter((item) =>
+        item.messageIds.some((id) => replies.some((r) => r.id === id)),
+      )
+      .map(({ rootId, messageIds, unreadCount }) => ({
+        rootId,
+        messageIds,
+        unreadCount,
+      }));
+  const thread = [
+    {
+      rootId: root.id,
+      messageIds: replies.map((r) => r.id),
+      unreadCount: 1,
+    },
+  ];
+  // Older chatter fills the window before anything reads the Inbox: eviction
+  // drops the root, which the relay cannot return, and keeps the replies.
+  owner.accept(Array.from({ length: 4093 }, () => event(peer, 9, 15, [])));
+  expect(rows()).toEqual(thread);
+  // A reply arriving after the eviction joins the same read thread, and
+  // nothing fetches the root again.
+  const asked = lookups();
+  const late = event(peer, 9, 21, [
+    ["e", root.id, "", "reply"],
+    ["p", viewer],
+  ]);
+  replies.splice(2, 0, late);
+  owner.accept([late]);
+  expect(rows()).toEqual([
+    { rootId: root.id, messageIds: replies.map((r) => r.id), unreadCount: 1 },
+  ]);
+  expect(
+    owner.capability.snapshot({
+      kind: "thread",
+      channelId: "c0",
+      rootId: root.id,
+    }).observedCount,
+  ).not.toBeNull();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(lookups()).toBe(asked);
+  const target = {
+    kind: "thread" as const,
+    channelId: "c0",
+    rootId: root.id,
+  };
+  expect(owner.capability.snapshot(target).observedCount).not.toBeNull();
+  // Deleted replies prove nothing either.
+  owner.accept(replies.map((r, i) => event(peer, 5, 40 + i, [["e", r.id]])));
+  expect(owner.capability.snapshot(target)).toMatchObject({
+    observedCount: null,
+    coverage: "unknown",
+  });
+  // Once the replies leave too, nothing proves the thread any more.
+  owner.accept(Array.from({ length: 4095 }, () => event(peer, 9, 30, [])));
+  expect(
+    owner.capability.snapshot({
+      kind: "thread",
+      channelId: "c0",
+      rootId: root.id,
+    }),
+  ).toMatchObject({ observedCount: null, coverage: "unknown" });
+});
+
+it("a reply whose arrival evicts its own root keeps its thread", async () => {
+  const root = event(peer, 9, 10, []);
+  const replies = [20, 22].map((time) =>
+    event(peer, 9, time, [
+      ["e", root.id, "", "reply"],
+      ["p", viewer],
+    ]),
+  );
+  const { owner } = await setup({
+    ...newReadJournal(),
+    state: { frontiers: { [`thread:${root.id}`]: 21 }, overrides: {} },
+  });
+  owner.accept([
+    root,
+    ...Array.from({ length: 4095 }, () => event(peer, 9, 15, [])),
+  ]);
+  // The first reply fills the window: its arrival evicts the root.
+  for (const reply of replies) owner.accept([reply]);
+  const rows = owner.capability
+    .inbox()
+    .items.filter((item) =>
+      item.messageIds.some((id) => replies.some((r) => r.id === id)),
+    )
+    .map(({ rootId, messageIds, unreadCount }) => ({
+      rootId,
+      messageIds,
+      unreadCount,
+    }));
+  expect(rows).toEqual([
+    { rootId: root.id, messageIds: replies.map((r) => r.id), unreadCount: 1 },
+  ]);
+});
+
+it("replies delivered newest first behind an evicting post keep their thread", async () => {
+  const root = event(peer, 9, 10, []);
+  const replies = [20, 22].map((time) =>
+    event(peer, 9, time, [
+      ["e", root.id, "", "reply"],
+      ["p", viewer],
+    ]),
+  );
+  const { owner } = await setup({
+    ...newReadJournal(),
+    state: { frontiers: { [`thread:${root.id}`]: 21 }, overrides: {} },
+  });
+  owner.accept([
+    root,
+    ...Array.from({ length: 4095 }, () => event(peer, 9, 15, [])),
+  ]);
+  // A reconnect page, newest first: the unrelated post evicts the root before
+  // either reply is held.
+  owner.accept([event(peer, 9, 23, []), ...replies.slice().reverse()]);
+  const rows = owner.capability
+    .inbox()
+    .items.filter((item) =>
+      item.messageIds.some((id) => replies.some((r) => r.id === id)),
+    )
+    .map(({ rootId, messageIds, unreadCount }) => ({
+      rootId,
+      messageIds,
+      unreadCount,
+    }));
+  expect(rows).toEqual([
+    { rootId: root.id, messageIds: replies.map((r) => r.id), unreadCount: 1 },
+  ]);
 });

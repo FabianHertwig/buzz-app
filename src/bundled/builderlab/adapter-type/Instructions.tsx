@@ -91,7 +91,6 @@ export function createSettingsTab(
   return function Settings({
     agent,
     settingsSection,
-    settingsContent,
     settingsHost,
   }: AgentViewProps) {
     const [revision, setRevision] = useState(0);
@@ -129,38 +128,35 @@ export function createSettingsTab(
           />
         )}
         {settingsSection !== "identity" && (
-          <>
-            <SettingsGroup>
+          <SettingsGroup>
+            <PreferenceRow
+              title="Runtime"
+              subtitle={
+                <>
+                  Hosted and managed by{" "}
+                  <a
+                    className={inlineStyles.link}
+                    href={sessionSite(session)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    Builderlab
+                  </a>
+                  .
+                </>
+              }
+            />
+            {signedIn && (
               <PreferenceRow
-                title="Runtime"
-                subtitle={
-                  <>
-                    Hosted and managed by{" "}
-                    <a
-                      className={inlineStyles.link}
-                      href={sessionSite(session)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      Builderlab
-                    </a>
-                    .
-                  </>
-                }
+                title="Workspace"
+                subtitle={`Remote runtime shared with your other agents in this workspace by default. ${executionCopy.remote.description}`}
               />
-              {signedIn && (
-                <PreferenceRow
-                  title="Workspace"
-                  subtitle={`Remote runtime shared with your other agents in this workspace by default. ${executionCopy.remote.description}`}
-                />
-              )}
-              <PreferenceRow
-                title="Session scope"
-                subtitle="One session per thread"
-              />
-            </SettingsGroup>
-            {settingsContent}
-          </>
+            )}
+            <PreferenceRow
+              title="Session scope"
+              subtitle="One session per thread"
+            />
+          </SettingsGroup>
         )}
       </div>
     );

@@ -24,7 +24,12 @@ test("relay reads recover automatically after the network returns", async ({
     const { pathname } = new URL(url);
     const refused =
       offline || (slept && pathname.endsWith("/read-state-publish"));
-    if (!refused || pathname.endsWith("/session")) return route.fallback();
+    if (
+      !refused ||
+      pathname.endsWith("/session") ||
+      pathname.endsWith("/verify-signatures")
+    )
+      return route.fallback();
     app.report.relayFailures.push(url);
     // The same shape the session treats as a channel's timeline head.
     if (
@@ -69,10 +74,10 @@ test("relay reads recover automatically after the network returns", async ({
     "alpha",
     Array.from({ length: 500 }, () => missed),
   );
-  const notice = page.getByRole("dialog", {
-    name: "Buzz is having trouble connecting",
-    exact: true,
-  });
+  // The whole network is down, so the sidebar says it of its roster too.
+  const notice = page
+    .getByRole("region", { name: "Alpha" })
+    .locator("[data-recovery-notice]");
   // Wait for the channel's catch-up read to meet the outage. An earlier
   // failure, such as presence or another community's read, can recover once
   // the broker's own relay socket returns, and jumping the clock on it would
@@ -82,9 +87,16 @@ test("relay reads recover automatically after the network returns", async ({
   await expect(notice).toHaveCount(0);
   await page.clock.fastForward(30_000);
   await expect(notice).toBeVisible();
-  await expect(notice).toContainText("Retrying automatically.");
-  // It is the one report: no button, no strip above the composer and no
-  // failed read repeated in the timeline or panels.
+  await expect(notice).toHaveText(
+    "Buzz is having trouble connecting. Retrying automatically.",
+  );
+  await expect(
+    page.getByRole("status").filter({
+      hasText: "Buzz is having trouble connecting. Retrying automatically.",
+    }),
+  ).toHaveCount(1);
+  // It is the one report: no button to retry and no failed read repeated in
+  // the timeline or panels.
   await expect(page.getByRole("button", { name: /Retry/ })).toHaveCount(0);
   await expect(
     page.getByRole("status", { name: "Live updates limited" }),

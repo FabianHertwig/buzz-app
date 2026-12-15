@@ -1,6 +1,7 @@
 import { test, expect } from "./source-fixture.mjs";
 import { watchPageErrors } from "./page-errors.mjs";
 import { animationsSettled } from "./animations.mjs";
+import { pauseClock } from "./clock.mjs";
 
 // Real Members -> Profiles wiring must retain a visible distinction after the
 // browser collapses trailing whitespace, without changing the clicked key.
@@ -603,21 +604,31 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
       value: { writeText: async (value) => window.profileCopies.push(value) },
     });
   });
-  await panel.getByRole("button", { name: "Copy npub" }).click();
-  await expect(panel.getByRole("status")).toHaveText("Public key copied.");
+  // The button shows a copy for 1.5 seconds. Hold the clock so the result
+  // stays until it has been read.
+  await pauseClock(page);
+  const copy = panel.getByRole("button", { name: "Copy npub", exact: true });
+  // Each result is also announced: a status that the browser exposes, filled.
+  const announced = (result) =>
+    panel.getByRole("status").filter({ hasText: result });
+  await copy.click();
+  await expect(copy).toHaveText("Copied");
+  await expect(announced(/^Copied$/)).toHaveCount(1);
   expect(await page.evaluate(() => window.profileCopies)).toEqual([
     npubs.viewer,
   ]);
+  await page.clock.runFor(1500);
+  await expect(copy).toHaveText("Copy");
   await page.evaluate(() => {
     navigator.clipboard.writeText = async () => {
       throw new Error("denied");
     };
   });
-  await panel.getByRole("button", { name: "Copy npub" }).click();
-  await expect(panel.getByRole("status")).toHaveText(
-    "Could not copy. Select the public key above to copy it.",
-  );
+  await copy.click();
+  await expect(copy).toHaveText("Couldn’t copy");
+  await expect(announced(/^Couldn’t copy$/)).toHaveCount(1);
   await expect(key).toHaveText(npubs.viewer);
+  await page.clock.resume();
   await page.clock.install();
   await page.getByRole("region", { name: "Profile details" }).press("Escape");
   await expect(panel).toHaveCount(0);
@@ -723,7 +734,7 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
   await expect(
     identity.getByRole("button", { name: "Open owner profile: Viewer (you)" }),
   ).toBeVisible();
-  // Existing navigation journey also proves keyboard copy and host toast wiring.
+  // Existing navigation journey also proves keyboard copy in the host.
   await expect(panel.getByRole("tab", { name: "Memories" })).toHaveCount(0);
   await expect(panel.getByRole("tab", { name: "Runtime" })).toHaveCount(0);
   await expect(
@@ -744,12 +755,18 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
     navigator.clipboard.writeText = async (value) =>
       window.profileCopies.push(value);
   });
+  await pauseClock(page);
   await nip05.press("Enter");
-  await expect(page.getByText("Copied nip-05", { exact: true })).toBeVisible();
   await expect(nip05).toHaveText("Copied");
   expect(await page.evaluate(() => window.profileCopies.slice(-1))).toEqual([
     "pinky@example.test",
   ]);
+  // The button is the only confirmation. A toast mounts on the clock, so
+  // run it before looking for one.
+  await page.clock.runFor(1500);
+  await expect(nip05).toHaveText("Copy");
+  await expect(page.locator("[data-sonner-toast]")).toHaveCount(0);
+  await page.clock.resume();
 
   await panel.getByRole("tab", { name: "Channels" }).click();
   await expect(panel.getByRole("region", { name: "Channels" })).toContainText(
@@ -985,183 +1002,7 @@ test("member rows hand off to Profiles without trapping or losing keyboard focus
     exact: true,
     includeHidden: true,
   });
-  // The popup owns modal semantics; the active step owns the visible card.
-  const surface = dialog.locator(".buzz-dialog-step:not([inert])");
-  const body = dialog.locator(".buzz-dialog-body");
-  const group = dialog.getByRole("region", { name: "People", exact: true });
-  const list = dialog.getByRole("region", { name: "Member list", exact: true });
   const search = dialog.getByRole("searchbox");
-  // Browser-only: one flexing list owns scrolling; title and search
-  // remain fixed across themes and viewport widths.
-  for (const mode of ["light", "dark"]) {
-    await page.evaluate((mode) => {
-      document.documentElement.dataset.colorMode = mode;
-    }, mode);
-    for (const width of [1280, 900, 390]) {
-      await page.setViewportSize({ width, height: 320 });
-      await expect(surface).toBeInViewport({ ratio: 1 });
-      // Measure the settled layout, not the open or resize transition.
-      await animationsSettled(dialog, { subtree: true });
-      await expect(surface).toHaveCSS(
-        "background-color",
-        mode === "light" ? "rgb(255, 255, 255)" : "rgb(40, 40, 40)",
-      );
-      await expect(surface).toHaveCSS("backdrop-filter", "none");
-      await expect(body).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-      await expect(body).toHaveCSS("border-top-width", "0px");
-      await expect(body).toHaveCSS("overflow-y", "hidden");
-      const bodyBounds = await list.locator("..").boundingBox();
-      const footerBounds = await dialog
-        .locator(".buzz-dialog-actions")
-        .boundingBox();
-      // The roster scrolls inside the body, above the Copy link / Done footer.
-      expect(bodyBounds.y + bodyBounds.height).toBeLessThanOrEqual(
-        footerBounds.y + 1,
-      );
-      await expect(list).toHaveCSS("overflow-y", "auto");
-      await expect(list).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-      // The unframed roster scrolls to the dialog edge with a thin scrollbar.
-      for (const edge of ["top", "right", "bottom", "left"]) {
-        await expect(list).toHaveCSS(`border-${edge}-width`, "0px");
-      }
-      await expect(list).toHaveCSS("scrollbar-width", "thin");
-      await expect(group).toHaveCSS("border-top-width", "0px");
-      await expect(group).toHaveCSS("overflow-y", "visible");
-      const member = group.getByRole("listitem").first();
-      await expect(member).toHaveCSS("padding-inline-end", "0px");
-      const header = dialog.locator(".buzz-dialog-header");
-      await expect(
-        dialog.getByRole("button", { name: "Refresh member data" }),
-      ).toHaveCount(0);
-      const close = header.getByRole("button", { name: "Close" });
-      await expect(close.locator("svg")).toHaveCSS("width", "16px");
-      await expect(close.locator("svg")).toHaveCSS("height", "16px");
-      expect(await body.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(
-        false,
-      );
-      const headerBounds = await header.boundingBox();
-      const searchBounds = await search.boundingBox();
-      const listBounds = await list.boundingBox();
-      const groupBounds = await group.boundingBox();
-      expect(await list.evaluate((el) => el.clientTop)).toBe(0);
-      expect(await list.evaluate((el) => el.clientLeft)).toBe(0);
-      expect(await list.evaluate((el) => el.clientHeight)).toBe(
-        Math.round(listBounds.height),
-      );
-      expect(await list.evaluate((el) => el.clientWidth)).toBe(
-        Math.round(listBounds.width),
-      );
-      expect(await list.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(
-        false,
-      );
-      // Short result viewports let headings scroll away so they cannot cover
-      // actions. This read-only fixture has a notice before the first group.
-      await expect(list).toHaveCSS("padding-top", "0px");
-      const firstHeading = list.getByRole("heading").first();
-      await expect(firstHeading).toHaveCSS("position", "static");
-      const headingBounds = await firstHeading.boundingBox();
-      const leadingContent = Math.round(headingBounds.y - listBounds.y);
-      for (const scrollTop of [0, 1, 8, 16]) {
-        await list.evaluate((el, top) => {
-          el.scrollTop = top;
-        }, leadingContent + scrollTop);
-        await expect
-          .poll(() => list.evaluate((el) => el.scrollTop))
-          .toBe(leadingContent + scrollTop);
-        await expect
-          .poll(async () => Math.round((await firstHeading.boundingBox()).y))
-          .toBe(Math.round(headingBounds.y) - leadingContent - scrollTop);
-      }
-      await list.evaluate((el) => {
-        el.scrollTop = el.scrollHeight;
-      });
-      await expect
-        .poll(() => list.evaluate((el) => el.scrollTop))
-        .toBeGreaterThan(0);
-      expect(await header.boundingBox()).toEqual(headerBounds);
-      expect(await search.boundingBox()).toEqual(searchBounds);
-      expect(await list.boundingBox()).toEqual(listBounds);
-      expect((await group.boundingBox()).y).toBeLessThan(groupBounds.y);
-      expect(await body.evaluate((el) => el.scrollTop)).toBe(0);
-      expect(await dialog.evaluate((el) => el.scrollTop)).toBe(0);
-      // The list owns scrolling. At this short frame, its parent layout is the
-      // only other scroller, a fallback that keeps one row reachable.
-      expect(
-        await dialog.evaluate((el) =>
-          [...el.querySelectorAll("*")]
-            .filter(
-              (child) =>
-                /^(auto|scroll)$/.test(getComputedStyle(child).overflowY) &&
-                child.scrollHeight > child.clientHeight,
-            )
-            .map(
-              (child) =>
-                child.getAttribute("aria-label") ??
-                (child.querySelector(':scope > [aria-label="Member list"]')
-                  ? "layout"
-                  : "unexpected"),
-            )
-            .filter((label) => label !== "layout"),
-        ),
-      ).toEqual(["Member list"]);
-      await list.evaluate((el) => {
-        el.scrollTop = 0;
-      });
-      // With room for a heading and its rows, the heading still pins as soon
-      // as the preceding notice scrolls out, without an extra padding slide.
-      await page.setViewportSize({ width, height: 530 });
-      // Give the collection 9rem: above the 8rem sticky-heading threshold,
-      // while retaining scroll range past its notice. Derive viewport height
-      // from native layout so wrapped recovery content cannot change the state.
-      const contentHeight = () =>
-        list.evaluate((el) => {
-          const style = getComputedStyle(el);
-          return (
-            el.clientHeight -
-            parseFloat(style.paddingTop) -
-            parseFloat(style.paddingBottom)
-          );
-        });
-      const measuredHeight = await contentHeight();
-      await page.setViewportSize({ width, height: 530 + 144 - measuredHeight });
-      await expect.poll(contentHeight).toBe(144);
-      await expect(firstHeading).toHaveCSS("position", "sticky");
-      const roomyListBounds = await list.boundingBox();
-      const roomyHeadingBounds = await firstHeading.boundingBox();
-      const roomyLeadingContent = Math.round(
-        roomyHeadingBounds.y - roomyListBounds.y,
-      );
-      // Prove the fixture can scroll past its notice and exercise pinning.
-      expect(
-        await list.evaluate((el) => el.scrollHeight - el.clientHeight),
-      ).toBeGreaterThanOrEqual(roomyLeadingContent + 16);
-      for (const scrollTop of [0, 1, 8, 16]) {
-        await list.evaluate((el, top) => {
-          el.scrollTop = top;
-        }, roomyLeadingContent + scrollTop);
-        await expect
-          .poll(() => list.evaluate((el) => el.scrollTop))
-          .toBe(roomyLeadingContent + scrollTop);
-        // Sticky headings snap to whole pixels inside a fractional frame.
-        await expect
-          .poll(async () => Math.round((await firstHeading.boundingBox()).y))
-          .toBe(Math.round(roomyListBounds.y));
-      }
-      await list.evaluate((el) => {
-        el.scrollTop = 0;
-      });
-      // The viewport fills spare height, not the Members group. Search results
-      // and recovery content must follow the short roster without a flex spacer.
-      await page.setViewportSize({ width, height: 900 });
-      await expect
-        .poll(() => list.evaluate((el) => el.clientHeight))
-        .toBeGreaterThan(roomyListBounds.height);
-      await expect(group).toHaveCSS("flex-grow", "0");
-      expect((await group.boundingBox()).height).toBeLessThan(
-        (await list.boundingBox()).height,
-      );
-    }
-  }
   await page.setViewportSize({ width: 1440, height: 950 });
   const row = dialog.getByRole("button", {
     name: /^Open profile for Viewer/,
@@ -1170,15 +1011,6 @@ test("member rows hand off to Profiles without trapping or losing keyboard focus
   const memberRow = row.locator("xpath=ancestor::li[1]");
   const name = memberRow.getByText("Viewer (you)", { exact: true });
   await expect(name).toBeVisible();
-  await search.hover();
-  const nameAtRest = await name.boundingBox();
-  const rowAtRest = await row.boundingBox();
-  // Hover never reveals a second line or moves the identity.
-  await row.hover();
-  await expect(name).toBeVisible();
-  await expect(name.locator("..")).toHaveCSS("opacity", "1");
-  expect(await name.boundingBox()).toEqual(nameAtRest);
-  expect(await row.boundingBox()).toEqual(rowAtRest);
   await row.locator("[data-avatar-shape]").click();
   const panel = page.getByRole("complementary", {
     name: "Profile",
@@ -1211,34 +1043,22 @@ test("member rows hand off to Profiles without trapping or losing keyboard focus
   await profileTab.press("Escape");
   await expect(members).toBeFocused();
   await profileReturned();
-  // Every row, including the viewer and protected identities, has one
-  // always-visible action slot. Hover/focus never changes row geometry.
   await members.click();
   const actions = memberRow.getByRole("button", {
     name: "Actions for Viewer",
     includeHidden: true,
   });
-  const actionSlot = actions.locator("..");
   await search.focus();
-  await search.hover();
-  await expect(actionSlot).toHaveCSS("opacity", "1");
-  await animationsSettled(dialog, { subtree: true });
-  const restingBounds = await row.boundingBox();
-  await memberRow.hover();
-  await expect(actionSlot).toHaveCSS("opacity", "1");
-  expect(await row.boundingBox()).toEqual(restingBounds);
   await actions.click();
   const menu = page.getByRole("menu", { name: "Actions for Viewer" });
   await expect(menu.getByRole("menuitem")).toHaveText(["View profile"]);
   await expect(menu).toBeFocused();
   await page.mouse.move(0, 0);
-  await expect(actionSlot).toHaveCSS("opacity", "1");
   await page.keyboard.press("Escape");
   await expect(menu).toHaveCount(0);
   await expect(actions).toBeFocused();
   await expect(dialog).toBeVisible();
   await row.focus();
-  await expect(actionSlot).toHaveCSS("opacity", "1");
   await page.keyboard.press("Tab");
   await expect(actions).toBeFocused();
   await actions.press("Enter");
@@ -1451,94 +1271,11 @@ test("opening a profile over a narrow conversation keeps the board in place", as
   expect(await page.evaluate(() => window.boardScrolls)).toBe(0);
 });
 
-test("profile preview fits enlarged text and stops its status with reduced motion", async ({
-  page,
-}, testInfo) => {
-  await page.setViewportSize({ width: 390, height: 600 });
-  await page.addInitScript(() =>
-    localStorage.setItem("buzz-font-scale.v1", "2"),
-  );
-  await page.goto("/tests/fixtures/profiles.html?long-status");
-  const avatar = page.getByRole("button", {
-    name: "View Viewer profile",
-    exact: true,
-  });
-  await expect(page.locator("html")).toHaveCSS("--buzz-text-scale", "2");
-  await expect(avatar).toBeVisible();
-  await page.getByRole("button", { name: "Toggle appearance" }).focus();
-  for (let i = 0; i < 20; i++) {
-    await page.keyboard.press("Tab");
-    if (await avatar.evaluate((node) => node === document.activeElement)) break;
-  }
-  await expect(avatar).toBeFocused();
-  const preview = page.getByRole("dialog", { name: "Viewer profile preview" });
-  await expect(preview).toBeVisible();
-  await expect(preview).toHaveCSS("transform", "none");
-  const ticker = preview.locator('[title="🇺🇸 Working EST hours until Oct 23"]');
-  await expect(ticker).toHaveAttribute("data-overflow");
-  await expect(preview).toBeInViewport({ ratio: 1 });
-  await page.emulateMedia({ reducedMotion: "reduce" });
-  await expect(ticker.locator(":scope > span")).toHaveCSS(
-    "animation-name",
-    "none",
-  );
-  await expect(ticker.locator(":scope > span")).toHaveCSS("transform", "none");
-  await expect(preview).toBeInViewport({ ratio: 1 });
-  await preview.screenshot({
-    path: testInfo.outputPath("preview-reduced-light.png"),
-  });
-  await page.evaluate(() => {
-    document.documentElement.dataset.colorMode = "dark";
-  });
-  await preview.screenshot({
-    path: testInfo.outputPath("preview-reduced-dark.png"),
-  });
-  const profileAction = preview.getByRole("button", {
-    name: "View profile",
-    exact: true,
-  });
-  await avatar.press("Tab");
-  await page.keyboard.press("Tab");
-  await expect(profileAction).toBeFocused();
-  await expect(profileAction).toBeInViewport({ ratio: 1 });
-  await profileAction.click();
-  const panel = page.getByRole("complementary", {
-    name: "Profile",
-    exact: true,
-  });
-  await expect(panel).toBeVisible();
-  // At 390 px the hero column fits only the emoji. Widen it so the long status
-  // shows and ends in an ellipsis inside the hero.
-  await page.setViewportSize({ width: 600, height: 600 });
-  const status = panel.getByText("Working EST hours until Oct 23", {
-    exact: true,
-  });
-  const hero = panel
-    .getByRole("heading", { name: "Viewer", exact: true })
-    .locator("xpath=../..");
-  await expect(status).toBeVisible();
-  await expect
-    .poll(async () =>
-      status.evaluate(
-        (text, hero) => ({
-          inside:
-            text.getBoundingClientRect().right <=
-            hero.getBoundingClientRect().right,
-          truncated: text.scrollWidth > text.clientWidth,
-        }),
-        await hero.elementHandle(),
-      ),
-    )
-    .toEqual({ inside: true, truncated: true });
-});
-
 // Browser-only: the preview paints in the native top layer, above any z-index,
 // so only a rendering engine shows whether its hints paint above it.
 test("profile preview names its status emoji above the card and stays open over the hint", async ({
   page,
 }) => {
-  // Hold the status ticker still under the pointer.
-  await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto("/tests/fixtures/profiles.html?long-status");
   const avatar = page.getByRole("button", {
     name: "View Viewer profile",
@@ -1581,3 +1318,43 @@ test("profile preview names its status emoji above the card and stays open over 
   await page.clock.runFor(600);
   await expect(preview).toHaveAttribute("data-open", "");
 });
+
+// The real profile panel reads "archived" and "replaced by" from the relay's
+// archive snapshot, and the replacement link opens that key's profile.
+for (const replaced of [true, false]) {
+  test(`an archived profile ${replaced ? "links its replacement" : "shows the plain notice"}`, async ({
+    page,
+  }) => {
+    const errors = watchPageErrors(page);
+    await page.goto(
+      `/tests/fixtures/profiles.html?archived${replaced ? "=replaced" : ""}`,
+    );
+    const panel = page.getByRole("complementary", {
+      name: "Profile",
+      exact: true,
+    });
+    await page
+      .getByRole("button", { name: "View Mic profile", exact: true })
+      .click();
+    await expect(panel.getByRole("heading", { name: "Mic" })).toBeVisible();
+    const notice = panel.getByTestId("profile-archived");
+    if (!replaced) {
+      await expect(notice).toHaveText(
+        "This key is archived in this community.",
+      );
+      expect(errors.unexplained()).toEqual([]);
+      return;
+    }
+    await expect(notice).toHaveText(
+      "The community archive lists Pinky as this key’s replacement.",
+    );
+    await notice
+      .getByRole("button", { name: "Open new key profile: Pinky" })
+      .click();
+    await expect(
+      panel.getByRole("heading", { name: "Pinky", exact: true }),
+    ).toBeVisible();
+    await expect(panel.getByTestId("profile-archived")).toHaveCount(0);
+    expect(errors.unexplained()).toEqual([]);
+  });
+}

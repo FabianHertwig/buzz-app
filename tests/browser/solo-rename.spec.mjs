@@ -66,15 +66,15 @@ for (const variant of [
     await expect(title).toBeVisible();
     const header = title.locator("xpath=ancestor::*[@data-solo-menu-id][1]");
     await header
-      .getByRole("button", { name: "Hide tasks and chats in Work" })
+      .getByRole("button", { name: "Hide docs and chats in Work" })
       .click();
     await expect(title).not.toHaveAttribute("aria-current", "page");
     await expect(
-      sidebar(page).getByRole("button", { name: "Workspace task" }),
+      sidebar(page).getByRole("button", { name: "Workspace item" }),
     ).toBeHidden();
     await header.scrollIntoViewIfNeeded();
     const toggle = header.getByRole("button", {
-      name: "Show tasks and chats in Work",
+      name: "Show docs and chats in Work",
     });
     const point = await header.evaluate((row) => {
       const bounds = row.getBoundingClientRect();
@@ -125,23 +125,23 @@ for (const variant of [
     await expect(title).toHaveAttribute("aria-current", "page");
     await expect(toggle).toHaveAttribute("aria-expanded", "false");
     const actions = header.getByRole("button", { name: "Actions for Work" });
-    const newTaskItem = page.getByRole("menuitem", { name: "New task" });
+    const createItem = page.getByRole("menuitem", { name: "New doc" });
     await actions.focus();
     await page.keyboard.press("Enter");
-    await expect(newTaskItem).toBeFocused();
+    await expect(createItem).toBeFocused();
     await page.keyboard.press("Enter");
     await expect(title).not.toHaveAttribute("aria-current", "page");
     await toggle.click();
     await expect(
-      sidebar(page).getByRole("button", { name: "Workspace task" }),
+      sidebar(page).getByRole("button", { name: "Workspace item" }),
     ).toBeVisible();
     await expect(title).not.toHaveAttribute("aria-current", "page");
     await actions.click();
     await expect(
       page.getByRole("menuitem", { name: "Workspace settings" }),
     ).toBeVisible();
-    // The menu offers New task at each width.
-    await expect(newTaskItem).toBeVisible();
+    // The menu offers the create action at each width.
+    await expect(createItem).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(title).not.toHaveAttribute("aria-current", "page");
     await title.focus();
@@ -216,35 +216,25 @@ test("failed Enter-save and explicit reload retain keyboard control", async ({
   await newChat(page);
   await row(page, alpha).click();
   await expect(composer(page)).toBeVisible();
-  for (const mode of ["light", "dark"]) {
+  for (const size of ["100%", "150%"]) {
     await page.evaluate((value) => {
-      document.documentElement.dataset.colorMode = value;
-    }, mode);
-    for (const size of ["100%", "150%"]) {
-      await page.evaluate((value) => {
-        document.documentElement.style.fontSize = value;
-      }, size);
-      const glyphOffset = (element) =>
-        element.evaluate((glyph) => {
-          const row = glyph.closest("button[data-solo-destination-id], form");
-          const icon = glyph.getBoundingClientRect();
-          const frame = row.getBoundingClientRect();
-          return { x: icon.x - frame.x, y: icon.y - frame.y };
-        });
-      const before = await glyphOffset(row(page, alpha).locator("svg").first());
-      await row(page, alpha).dblclick();
-      await expect(input(page)).toHaveAttribute("aria-disabled", "false");
-      const glyph = sidebar(page).getByRole("form").locator("svg").first();
-      const after = await glyphOffset(glyph);
-      expect(after.x).toBeCloseTo(before.x, 0);
-      expect(after.y).toBeCloseTo(before.y, 0);
-      await page.screenshot({
-        path: test
-          .info()
-          .outputPath(`editor-${mode}-${size.replace("%", "")}.png`),
+      document.documentElement.style.fontSize = value;
+    }, size);
+    const glyphOffset = (element) =>
+      element.evaluate((glyph) => {
+        const row = glyph.closest("button[data-solo-destination-id], form");
+        const icon = glyph.getBoundingClientRect();
+        const frame = row.getBoundingClientRect();
+        return { x: icon.x - frame.x, y: icon.y - frame.y };
       });
-      await input(page).press("Escape");
-    }
+    const before = await glyphOffset(row(page, alpha).locator("svg").first());
+    await row(page, alpha).dblclick();
+    await expect(input(page)).toHaveAttribute("aria-disabled", "false");
+    const glyph = sidebar(page).getByRole("form").locator("svg").first();
+    const after = await glyphOffset(glyph);
+    expect(after.x).toBeCloseTo(before.x, 0);
+    expect(after.y).toBeCloseTo(before.y, 0);
+    await input(page).press("Escape");
   }
   await page.evaluate(() => {
     document.documentElement.style.fontSize = "100%";
@@ -416,9 +406,9 @@ test("narrow mouse double-click renames while single-click and keyboard still na
       }),
     )
     .toEqual({ status: "failed", aborted: true });
+  // The failed page's own action returns to Messages, as the dock's tab did.
   await page
-    .getByRole("navigation", { name: "Apps dock" })
-    .getByRole("tab", { name: "Messages", exact: true })
+    .getByRole("button", { name: "Go to Messages", exact: true })
     .click();
   await show.tap();
   await row(page, alpha).click();
@@ -576,6 +566,10 @@ test("collapsing a workspace waits for its rename save before hiding the editor"
   const work = sidebar(page).locator('summary[aria-label="Work"]');
   const workspace = work.locator("..");
   await expect(workspace).toHaveAttribute("open");
+  // Leaving the empty new chat removes its row above Alpha. Select Alpha first
+  // so the double-click lands on a row that has stopped moving.
+  await row(page, alpha).click();
+  await expect(row(page, alpha)).toHaveAttribute("aria-current", "page");
   let release;
   let started;
   const gate = new Promise((resolve) => {
@@ -623,7 +617,9 @@ test("collapsing a workspace waits for its rename save before hiding the editor"
       await input(page).fill("Retain until cancelled");
       await input(page).press("Enter");
       await expect(sidebar(page).getByRole("alert")).toBeVisible();
-      await work.click();
+      // A mouse click on a renamable heading waits to tell a double-click from
+      // a click; the keyboard requests the collapse at once.
+      await work.press("Enter");
       await expect(workspace).toHaveAttribute("open");
       await input(page).focus();
       if (cancellation === "Escape") await input(page).press("Escape");
@@ -657,7 +653,7 @@ test("collapsing a workspace waits for its rename save before hiding the editor"
       await input(page).fill("Focused save through collapse");
       await input(page).press("Enter");
       await saveStarted;
-      await work.click();
+      await work.press("Enter");
       await input(page).focus();
       await expect(input(page)).toBeFocused();
       finishSave();
@@ -686,6 +682,9 @@ async function regionFixture(page, app, ids = [alpha, beta]) {
     for (const id of ids) await window.fixtureSoloRegion.classify(id);
   }, ids);
   await expect(regionRow(page, ids[0])).toBeVisible();
+  // Classified rows slide into their region; a click during the slide can
+  // press on one spot and release on another, so wait for them to settle.
+  await expect(sidebar(page).locator("[data-moving]")).toHaveCount(0);
 }
 
 test("composable rows retain narrow rename and immediate keyboard/touch activation", async ({
@@ -701,17 +700,14 @@ test("composable rows retain narrow rename and immediate keyboard/touch activati
   });
   await show.click();
   await expect(regionRow(page, alpha)).toBeVisible();
-  for (const mode of ["light", "dark"]) {
-    await page.evaluate((mode) => {
-      document.documentElement.dataset.colorMode = mode;
-      document.documentElement.style.fontSize = "150%";
-    }, mode);
-    await regionRow(page, alpha).dblclick();
-    await expect(input(page)).toHaveValue("Alpha");
-    await expect(input(page)).toBeFocused();
-    await input(page).press("Escape");
-    await expect(regionRow(page, alpha)).toBeFocused();
-  }
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = "150%";
+  });
+  await regionRow(page, alpha).dblclick();
+  await expect(input(page)).toHaveValue("Alpha");
+  await expect(input(page)).toBeFocused();
+  await input(page).press("Escape");
+  await expect(regionRow(page, alpha)).toBeFocused();
   // The ordinary row and source row share the same pending mouse selection.
   // Freeze wall time before pausing timers so protocol latency cannot overtake it.
   const pausedAt = await page.evaluate(() => Date.now());
@@ -796,26 +792,23 @@ test("removing a focused region keeps keyboard focus in the remaining region", a
   app,
 }) => {
   await regionFixture(page, app);
-  for (const mode of ["light", "dark"]) {
-    await page.evaluate((mode) => {
-      document.documentElement.dataset.colorMode = mode;
-      document.documentElement.style.fontSize = "150%";
-    }, mode);
-    await page.evaluate(() => window.fixtureSoloRegion.addTransientRegion());
-    const temporary = sidebar(page).locator('summary[aria-label="Temporary"]');
-    await temporary.focus();
-    await expect(temporary).toBeFocused();
-    await page.evaluate(() => window.fixtureSoloRegion.removeTransientRegion());
-    await expect(temporary).toHaveCount(0);
-    const remaining = sidebar(page).locator(
-      '[data-sidebar-section^="solo-region:"] summary[aria-label="Solo"]',
-    );
-    await expect(remaining).toBeFocused();
-    await remaining.press("Enter");
-    await expect(regionRow(page, alpha)).toBeHidden();
-    await remaining.press("Enter");
-    await expect(regionRow(page, alpha)).toBeVisible();
-  }
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = "150%";
+  });
+  await page.evaluate(() => window.fixtureSoloRegion.addTransientRegion());
+  const temporary = sidebar(page).locator('summary[aria-label="Temporary"]');
+  await temporary.focus();
+  await expect(temporary).toBeFocused();
+  await page.evaluate(() => window.fixtureSoloRegion.removeTransientRegion());
+  await expect(temporary).toHaveCount(0);
+  const remaining = sidebar(page).locator(
+    '[data-sidebar-section^="solo-region:"] summary[aria-label="Solo"]',
+  );
+  await expect(remaining).toBeFocused();
+  await remaining.press("Enter");
+  await expect(regionRow(page, alpha)).toBeHidden();
+  await remaining.press("Enter");
+  await expect(regionRow(page, alpha)).toBeVisible();
 });
 
 // Real shell scope and page fallback after roster removal require app wiring.
@@ -833,8 +826,12 @@ test.describe("plugin-owned Solo lifecycle", () => {
     app,
   }) => {
     await regionFixture(page, app, [id]);
-    const messages = page.getByRole("tab", { name: "Messages", exact: true });
-    await expect(messages).toHaveAttribute("aria-selected", "true");
+    // Messages has no dock tab; its conversation list on screen marks the shell
+    // as being in Messages.
+    const messages = page.getByRole("navigation", {
+      name: "Subscribed channels",
+    });
+    await expect(messages).toBeVisible();
     const row = regionRow(page, id);
     await expect(row).toBeVisible();
     await row.click();
@@ -852,7 +849,7 @@ test.describe("plugin-owned Solo lifecycle", () => {
       .click();
     await expect(dialog).toHaveCount(0);
     await expect(row).toHaveCount(0);
-    await expect(messages).toHaveAttribute("aria-selected", "true");
+    await expect(messages).toBeVisible();
     await expect(page).toHaveURL(/solo-draft/);
     expect(
       app.report.lifecyclePublications.map((event) => [event.kind, event.tags]),

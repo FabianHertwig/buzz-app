@@ -6,15 +6,17 @@ import {
   render,
   screen,
 } from "@testing-library/react";
+import { useLayoutEffect, useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Contribution } from "../../plugins/contributions";
 import type {
   ContributionReader,
+  LinkPreviewContent,
   LinkPreviewProps,
   LinkPreviewRenderer,
 } from "../conversation/contracts";
 import { TargetOpenerProvider } from "../conversation/opener";
-import { LinkPreviews } from "./LinkPreviews";
+import { LargeRailTarget, LinkPreviews, RailSlot } from "./LinkPreviews";
 
 afterEach(() => {
   cleanup();
@@ -59,7 +61,10 @@ it("lets the lowest order claim a link ahead of the default card", () => {
   ]);
   render(
     <LinkPreviews
-      urls={["https://a.example/", "https://special.example/"]}
+      links={[
+        { url: "https://a.example/" },
+        { url: "https://special.example/" },
+      ]}
       messageId="m"
       registry={registry}
       onOpenLink={() => true}
@@ -70,26 +75,383 @@ it("lets the lowest order claim a link ahead of the default card", () => {
   expect(screen.queryByText("web https://special.example/")).toBeNull();
 });
 
-it("folds past three cards and opens links through the host", () => {
+it("tells only cards whose renderer opts into the rail which slot they get", () => {
+  const sized = ({ url, size }: LinkPreviewProps) => (
+    <span>
+      {url} {size ?? "own size"}
+    </span>
+  );
+  render(
+    <LinkPreviews
+      links={[
+        { url: "https://rail.example/" },
+        { url: "https://free.example/" },
+      ]}
+      messageId="m"
+      registry={reader([
+        {
+          ...entry("rail", (url) => url.includes("rail"), 0, sized),
+          rail: true,
+        },
+        entry("free", () => true, 100, sized),
+      ])}
+      onOpenLink={() => true}
+    />,
+  );
+  expect(screen.getByText("https://rail.example/ small")).toBeTruthy();
+  expect(screen.getByText("https://free.example/ own size")).toBeTruthy();
+});
+
+const sizedRenderer = (
+  id: string,
+  component: LinkPreviewRenderer["component"],
+  sizes?: LinkPreviewRenderer["sizes"],
+) =>
+  ({
+    ...entry(id, (url) => url.includes(id), 0, component),
+    rail: true,
+    drafts: true,
+    sizes,
+  }) as Contribution<LinkPreviewRenderer>;
+const largeOnly = () => ({ large: { aspect: 16 / 9 } });
+
+const rails = (within: ParentNode) =>
+  [...within.querySelectorAll("[role=group]")].map((rail) => [
+    rail.getAttribute("aria-label"),
+    [...rail.querySelectorAll("[data-rail-slot]")].map(
+      (slot) => slot.textContent,
+    ),
+  ]);
+// A large-only frame, a chart that can be either and prefers small, an issue
+// that is small only, and a file.
+const mixed = (component: LinkPreviewRenderer["component"]) => ({
+  links: ["frame", "chart", "issue"].map((id) => ({
+    url: `https://${id}.example/`,
+  })),
+  registry: reader([
+    sizedRenderer("frame", component, largeOnly),
+    sizedRenderer("chart", component, () => ({
+      small: true,
+      large: { aspect: 1 },
+    })),
+    sizedRenderer("issue", component),
+  ]),
+  onOpenLink: () => true,
+  attachments: [<RailSlot key="file">notes.md</RailSlot>],
+});
+const sized = ({ url, size }: LinkPreviewProps) => (
+  <span>{`${url} ${size}`}</span>
+);
+const smallRail = [
+  "Link previews and attachments",
+  ["notes.md", "https://chart.example/ small", "https://issue.example/ small"],
+];
+const largeRail = ["Large link previews", ["https://frame.example/ large"]];
+
+it("draws a message's large cards in a rail after the small one", () => {
+  const { container } = render(
+    <LinkPreviews {...mixed(sized)} messageId="m" />,
+  );
+  expect(rails(container)).toEqual([smallRail, largeRail]);
+});
+
+it("draws a draft's large cards in the host's target once it mounts, mounting each card once", () => {
+  const mounted = vi.fn();
+  const Mounting = (props: LinkPreviewProps) => {
+    useLayoutEffect(() => mounted(props.url), [props.url]);
+    return sized(props);
+  };
+  const props = mixed(Mounting);
+  const draw = (target: HTMLElement | null) => (
+    <LargeRailTarget.Provider value={target}>
+      <LinkPreviews {...props} />
+    </LargeRailTarget.Provider>
+  );
+  const view = render(draw(null));
+  expect(rails(document.body)).toEqual([smallRail]);
+  const target = document.createElement("div");
+  document.body.append(target);
+  view.rerender(draw(target));
+  expect(rails(view.container)).toEqual([smallRail]);
+  expect(rails(target)).toEqual([largeRail]);
+  expect(mounted).toHaveBeenCalledTimes(3);
+  target.remove();
+});
+
+it("tracks and quiets a large card's player with the row's attachments", () => {
+  const Player = (props: LinkPreviewProps) =>
+    props.size === "large" ? (
+      <audio aria-label="Player">
+        <track kind="captions" />
+      </audio>
+    ) : (
+      sized(props)
+    );
+  const list = vi.fn(() => () => {});
+  const onMedia = vi.fn();
+  render(
+    <LinkPreviews
+      {...mixed(Player)}
+      messageId="m"
+      list={list}
+      onMedia={onMedia}
+      brief="m"
+    />,
+  );
+  const rail = screen.getByRole("group", { name: "Large link previews" });
+  expect(list).toHaveBeenCalledWith(rail);
+  expect(rail.getAttribute("data-brief-of")).toBe("m");
+  fireEvent.play(screen.getByLabelText("Player"));
+  expect(onMedia).toHaveBeenCalled();
+});
+
+it("leaves the large rail undrawn when its only card is an empty one beside found cards", () => {
+  const Reporting = ({ url, report }: LinkPreviewProps) => {
+    useLayoutEffect(
+      () => report?.(url.includes("frame") ? "empty" : "found"),
+      [report, url],
+    );
+    return <span>{url}</span>;
+  };
+  render(<LinkPreviews {...mixed(Reporting)} messageId="m" />);
+  const rail = screen.getByRole("group", { name: "Large link previews" });
+  expect(rail.hasAttribute("data-drawn")).toBe(false);
+});
+
+it("draws every link's card and opens links through the host", () => {
   const onOpenLink = vi.fn(() => true);
   const urls = [1, 2, 3, 4, 5].map((n) => `https://${n}.example/`);
   render(
     <LinkPreviews
-      urls={urls}
+      links={urls.map((url) => ({ url }))}
       messageId="m"
       registry={reader([entry("web", () => true, 100, card("web"))])}
       onOpenLink={onOpenLink}
     />,
   );
-  expect(screen.getAllByRole("button", { name: /^web/ })).toHaveLength(3);
-  fireEvent.click(screen.getByRole("button", { name: "Show 2 more previews" }));
   expect(screen.getAllByRole("button", { name: /^web/ })).toHaveLength(5);
   fireEvent.click(
     screen.getByRole("button", { name: "web https://5.example/" }),
   );
   expect(onOpenLink).toHaveBeenCalledWith("https://5.example/");
-  fireEvent.click(screen.getByRole("button", { name: "Show fewer previews" }));
-  expect(screen.getAllByRole("button", { name: /^web/ })).toHaveLength(3);
+});
+
+it("hides cards that draw nothing and keeps them mounted", async () => {
+  const Removable = ({ url }: LinkPreviewProps) => {
+    const [removed, setRemoved] = useState(false);
+    return removed ? (
+      <span hidden />
+    ) : (
+      <button type="button" onClick={() => setRemoved(true)}>
+        Remove {url}
+      </button>
+    );
+  };
+  const urls = [1, 2, 3].map((n) => `https://${n}.example/`);
+  const { container } = render(
+    <LinkPreviews
+      links={urls.map((url) => ({ url }))}
+      messageId="m"
+      registry={reader([entry("web", () => true, 100, Removable)])}
+      onOpenLink={() => true}
+    />,
+  );
+  const remove = (n: number) =>
+    act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: `Remove https://${n}.example/` }),
+      );
+    });
+  const hidden = () =>
+    [
+      ...container.querySelectorAll<HTMLElement>("[data-link-preview-card]"),
+    ].map((card) => card.hidden);
+  const group = () => screen.getByRole("group", { name: "Link previews" });
+  await remove(1);
+  expect(hidden()).toEqual([true, false, false]);
+  expect(group().hasAttribute("data-drawn")).toBe(true);
+  for (const n of [2, 3]) await remove(n);
+  expect(hidden()).toEqual([true, true, true]);
+  expect(group().hasAttribute("data-drawn")).toBe(false);
+});
+
+it("keeps keyboard focus in the previews when a focused card goes away", () => {
+  const Card = ({ url }: LinkPreviewProps) => (
+    <button type="button">Open {url}</button>
+  );
+  const registry = reader([entry("web", () => true, 100, Card)]);
+  const draw = (ns: number[]) => (
+    <LinkPreviews
+      links={ns.map((n) => ({ url: `https://${n}.example/` }))}
+      messageId="m"
+      registry={registry}
+      onOpenLink={() => true}
+    />
+  );
+  const { rerender } = render(draw([1, 2]));
+  screen.getByRole("button", { name: "Open https://1.example/" }).focus();
+  rerender(draw([2]));
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: "Open https://2.example/" }),
+  );
+});
+
+it("previews at most the first five links, in message order", () => {
+  const Card = ({ url, report }: LinkPreviewProps) => {
+    // An empty card is still one of the five, so the row never grows after load.
+    useLayoutEffect(
+      () => report?.(url.includes("/1") ? "empty" : "found"),
+      [report, url],
+    );
+    return <button type="button">{url}</button>;
+  };
+  const urls = (count: number) =>
+    Array.from({ length: count }, (_, n) => `https://a.example/${n + 1}`);
+  const registry = reader([entry("web", () => true, 100, Card)]);
+  const draw = (links: readonly string[]) => (
+    <LinkPreviews
+      links={links.map((url) => ({ url }))}
+      messageId="m"
+      registry={registry}
+      onOpenLink={() => true}
+    />
+  );
+  // Hidden cards count too: their buttons stay in the document.
+  const drawn = () =>
+    [...document.querySelectorAll("button")].map(
+      (button) => button.textContent,
+    );
+  const { rerender } = render(draw(urls(5)));
+  expect(drawn()).toEqual(urls(5));
+  rerender(draw(urls(7)));
+  expect(drawn()).toEqual(urls(5));
+});
+
+it("leaves links that get no card out of the five", () => {
+  const Card = ({ url }: LinkPreviewProps) => (
+    <button type="button">{url}</button>
+  );
+  const page = (n: number) => `https://a.example/page-${n}`;
+  const file = (n: number) => `https://a.example/file-${n}.pdf`;
+  const links = [file(1), page(1), file(2), page(2), page(3), file(3)].concat(
+    [4, 5, 6].map(page),
+  );
+  render(
+    <LinkPreviews
+      links={links.map((url) => ({ url }))}
+      messageId="m"
+      registry={reader([
+        entry("web", (url) => !url.endsWith(".pdf"), 100, Card),
+      ])}
+      onOpenLink={() => true}
+    />,
+  );
+  expect(
+    screen.getAllByRole("button").map((button) => button.textContent),
+  ).toEqual([1, 2, 3, 4, 5].map(page));
+});
+
+it("counts a draft's links toward the five as the sent message will", () => {
+  const Card = ({ url }: LinkPreviewProps) => (
+    <button type="button">{url}</button>
+  );
+  const sentOnly = entry("sent", (url) => url.endsWith("/1"), 10, Card);
+  const drafts = {
+    ...entry("web", () => true, 100, Card),
+    drafts: true,
+  } as Contribution<LinkPreviewRenderer>;
+  const urls = [1, 2, 3, 4, 5, 6].map((n) => `https://a.example/${n}`);
+  render(
+    <LinkPreviews
+      links={urls.map((url) => ({ url }))}
+      registry={reader([sentOnly, drafts])}
+      onOpenLink={() => true}
+    />,
+  );
+  expect(
+    screen.getAllByRole("button").map((button) => button.textContent),
+  ).toEqual(urls.slice(1, 5));
+});
+
+it("hides empty cards beside a card that found something, and keeps the first when all are empty", () => {
+  const set = new Map<string, (content: LinkPreviewContent) => void>();
+  const Card = ({ url, report }: LinkPreviewProps) => {
+    const [content, setContent] = useState<LinkPreviewContent>("loading");
+    set.set(url, setContent);
+    useLayoutEffect(() => report?.(content), [report, content]);
+    return <button type="button">{url}</button>;
+  };
+  const [a, b, c] = [
+    "https://a.example/",
+    "https://b.example/",
+    "https://c.example/",
+  ];
+  render(
+    <LinkPreviews
+      links={[a, b, c].map((url) => ({ url }))}
+      messageId="m"
+      registry={reader([entry("web", () => true, 100, Card)])}
+      onOpenLink={() => true}
+    />,
+  );
+  const shown = () =>
+    screen.getAllByRole("button").map((button) => button.textContent);
+  const settle = (url: string, content: LinkPreviewContent) =>
+    act(() => set.get(url)?.(content));
+  expect(shown()).toEqual([a, b, c]);
+  settle(a, "empty");
+  settle(b, "empty");
+  // A card still loading may yet find nothing, so the first empty one waits.
+  expect(shown()).toEqual([a, c]);
+  settle(c, "empty");
+  expect(shown()).toEqual([a]);
+  settle(c, "found");
+  expect(shown()).toEqual([c]);
+});
+
+it("leaves no card and no row once every card is blank or empty", () => {
+  const Card = ({ url, report }: LinkPreviewProps) => {
+    useLayoutEffect(
+      () => report?.(url.includes("/1") ? "found" : "empty"),
+      [report, url],
+    );
+    return <span hidden />;
+  };
+  render(
+    <LinkPreviews
+      links={[1, 2, 3].map((n) => ({ url: `https://a.example/${n}` }))}
+      messageId="m"
+      registry={reader([entry("web", () => true, 100, Card)])}
+      onOpenLink={() => true}
+    />,
+  );
+  const group = screen.getByRole("group", { name: "Link previews" });
+  expect(
+    [...group.children].map((card) => (card as HTMLElement).hidden),
+  ).toEqual([true, true, true]);
+  // Without data-drawn the group drops its margin and padding.
+  expect(group.hasAttribute("data-drawn")).toBe(false);
+});
+
+it("keeps an empty card that draws when the first empty one draws nothing", () => {
+  const [a, b] = ["https://a.example/", "https://b.example/"];
+  const Card = ({ url, report }: LinkPreviewProps) => {
+    useLayoutEffect(() => report?.("empty"), [report]);
+    return url === a ? <span hidden /> : <button type="button">{url}</button>;
+  };
+  const { container } = render(
+    <LinkPreviews
+      links={[a, b].map((url) => ({ url }))}
+      messageId="m"
+      registry={reader([entry("web", () => true, 100, Card)])}
+      onOpenLink={() => true}
+    />,
+  );
+  expect(
+    [
+      ...container.querySelectorAll<HTMLElement>("[data-link-preview-card]"),
+    ].map((card) => card.hidden),
+  ).toEqual([true, false]);
 });
 
 it("lets a card open its plugin's own target while its link opens as before", () => {
@@ -115,7 +477,7 @@ it("lets a card open its plugin's own target while its link opens as before", ()
       open={openTarget}
     >
       <LinkPreviews
-        urls={["https://item.example/7"]}
+        links={[{ url: "https://item.example/7" }]}
         messageId="m"
         registry={reader([entry("item", () => true, 0, Card)])}
         onOpenLink={onOpenLink}
@@ -149,7 +511,7 @@ it("closes a card's opener once its contribution is removed or outside a convers
   const { unmount } = render(
     <TargetOpenerProvider canOpen={() => true} open={openTarget}>
       <LinkPreviews
-        urls={["https://item.example/7"]}
+        links={[{ url: "https://item.example/7" }]}
         messageId="m"
         registry={reader(live)}
         onOpenLink={() => true}
@@ -166,7 +528,7 @@ it("closes a card's opener once its contribution is removed or outside a convers
 
   render(
     <LinkPreviews
-      urls={["https://item.example/7"]}
+      links={[{ url: "https://item.example/7" }]}
       messageId="m"
       registry={reader([entry("item", () => true, 0, Card)])}
       onOpenLink={() => true}
@@ -183,7 +545,10 @@ it("drops a card whose renderer throws and keeps the rest", () => {
   };
   render(
     <LinkPreviews
-      urls={["https://broken.example/", "https://ok.example/"]}
+      links={[
+        { url: "https://broken.example/" },
+        { url: "https://ok.example/" },
+      ]}
       messageId="m"
       registry={reader([
         entry("broken", (url) => url.includes("broken"), 0, Broken),
@@ -251,7 +616,9 @@ it("draws a setup card that opens the plugin's Settings card while a renderer ne
   const onOpenLink = vi.fn(() => true);
   render(
     <LinkPreviews
-      urls={["https://tracker.example/1", "https://tracker.example/2"]}
+      links={["https://tracker.example/1", "https://tracker.example/2"].map(
+        (url) => ({ url }),
+      )}
       messageId="m"
       registry={reader([
         withStatus(
@@ -280,7 +647,9 @@ it("swaps every card from a renderer once it reports ready, and draws none while
   const state = provider("checking");
   render(
     <LinkPreviews
-      urls={["https://tracker.example/1", "https://tracker.example/2"]}
+      links={["https://tracker.example/1", "https://tracker.example/2"].map(
+        (url) => ({ url }),
+      )}
       messageId="m"
       registry={reader([
         withStatus(
@@ -307,7 +676,7 @@ it("draws no setup card where the host cannot open Settings", () => {
   const state = provider("needs-setup");
   render(
     <LinkPreviews
-      urls={["https://tracker.example/1"]}
+      links={["https://tracker.example/1"].map((url) => ({ url }))}
       messageId="m"
       registry={reader([
         withStatus(
@@ -332,7 +701,7 @@ it("ignores a retired registration's updates and stops listening when its cards 
   ];
   const { unmount } = render(
     <LinkPreviews
-      urls={["https://tracker.example/1"]}
+      links={["https://tracker.example/1"].map((url) => ({ url }))}
       messageId="m"
       registry={reader(live)}
       onOpenLink={() => true}
@@ -362,7 +731,7 @@ it("treats a status that throws as ready", () => {
   } as unknown as Contribution<LinkPreviewRenderer>;
   render(
     <LinkPreviews
-      urls={["https://tracker.example/1"]}
+      links={["https://tracker.example/1"].map((url) => ({ url }))}
       messageId="m"
       registry={reader([throwing])}
       onOpenLink={() => true}
@@ -370,37 +739,6 @@ it("treats a status that throws as ready", () => {
     />,
   );
   expect(screen.getByText("tracker https://tracker.example/1")).toBeTruthy();
-});
-
-it("folds only the links that draw, and keeps folded links' status live", () => {
-  const state = provider("checking");
-  const urls = [1, 2, 3, 4].map((n) => `https://tracker.example/${n}`);
-  render(
-    <LinkPreviews
-      urls={[...urls, "https://web.example/"]}
-      messageId="m"
-      registry={reader([
-        withStatus(
-          entry("tracker", (url) => url.includes("tracker"), 0, card("t")),
-          state,
-        ),
-        entry("web", () => true, 100, card("web")),
-      ])}
-      onOpenLink={() => true}
-      settings={settingsWith()}
-    />,
-  );
-  expect(screen.getByText("web https://web.example/")).toBeTruthy();
-  expect(screen.queryByRole("button", { name: /more preview/ })).toBeNull();
-  act(() => state.set("needs-setup"));
-  expect(
-    screen.getAllByRole("button", { name: /^Set up Tracker/ }),
-  ).toHaveLength(3);
-  expect(screen.queryByText("web https://web.example/")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Show 2 more previews" }));
-  act(() => state.set("checking"));
-  expect(screen.queryAllByRole("button", { name: /^Set up/ })).toHaveLength(0);
-  expect(screen.getByText("web https://web.example/")).toBeTruthy();
 });
 
 it("draws the setup card again after a ready preview failed to render", () => {
@@ -411,7 +749,7 @@ it("draws the setup card again after a ready preview failed to render", () => {
   };
   render(
     <LinkPreviews
-      urls={["https://tracker.example/1"]}
+      links={["https://tracker.example/1"].map((url) => ({ url }))}
       messageId="m"
       registry={reader([
         withStatus(
@@ -440,7 +778,7 @@ it("mounts no preview on a status read before its subscription", () => {
   const Card = vi.fn(card("tracker"));
   render(
     <LinkPreviews
-      urls={["https://tracker.example/1"]}
+      links={["https://tracker.example/1"].map((url) => ({ url }))}
       messageId="m"
       registry={reader([
         withStatus(
@@ -473,7 +811,7 @@ it("does not subscribe to a registration that left before its cards mounted", ()
   };
   render(
     <LinkPreviews
-      urls={["https://tracker.example/1"]}
+      links={["https://tracker.example/1"].map((url) => ({ url }))}
       messageId="m"
       registry={registry}
       onOpenLink={() => true}
@@ -496,7 +834,7 @@ it("draws previews when a provider's subscribe throws, and tries again on the ne
   ]);
   const view = (
     <LinkPreviews
-      urls={["https://tracker.example/1"]}
+      links={["https://tracker.example/1"].map((url) => ({ url }))}
       messageId="m"
       registry={registry}
       onOpenLink={() => true}
@@ -518,7 +856,7 @@ it("offers setup only once the plugin's Settings card is registered", () => {
   const settings = settingsWith(() => {}, []);
   render(
     <LinkPreviews
-      urls={["https://tracker.example/1"]}
+      links={["https://tracker.example/1"].map((url) => ({ url }))}
       messageId="m"
       registry={reader([
         withStatus(
@@ -543,7 +881,7 @@ it("keeps keyboard focus in the message when a focused setup card goes away", ()
   const state = provider("needs-setup");
   render(
     <LinkPreviews
-      urls={["https://tracker.example/1"]}
+      links={["https://tracker.example/1"].map((url) => ({ url }))}
       messageId="m"
       registry={reader([
         withStatus(
@@ -580,7 +918,9 @@ it("moves focus to another setup card when the focused one's renderer is ready",
   } as Contribution<LinkPreviewRenderer>;
   render(
     <LinkPreviews
-      urls={["https://tracker.example/1", "https://other.example/1"]}
+      links={["https://tracker.example/1", "https://other.example/1"].map(
+        (url) => ({ url }),
+      )}
       messageId="m"
       registry={reader([
         otherEntry,
@@ -605,7 +945,7 @@ it("focuses the labelled previews group when a ready preview has nothing to focu
   const Plain = ({ url }: LinkPreviewProps) => <p>Preview {url}</p>;
   render(
     <LinkPreviews
-      urls={["https://tracker.example/1"]}
+      links={["https://tracker.example/1"].map((url) => ({ url }))}
       messageId="m"
       registry={reader([
         withStatus(
@@ -649,7 +989,7 @@ it("skips hidden, inert and aria-hidden controls when a focused setup card becom
   );
   render(
     <LinkPreviews
-      urls={["https://tracker.example/1"]}
+      links={["https://tracker.example/1"].map((url) => ({ url }))}
       messageId="m"
       registry={reader([
         withStatus(
@@ -680,7 +1020,7 @@ it("focuses the labelled previews group when a ready preview's only control is h
   );
   render(
     <LinkPreviews
-      urls={["https://tracker.example/1"]}
+      links={["https://tracker.example/1"].map((url) => ({ url }))}
       messageId="m"
       registry={reader([
         withStatus(

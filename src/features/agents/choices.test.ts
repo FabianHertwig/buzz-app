@@ -2,12 +2,7 @@ import { expect, it } from "vitest";
 import { createLocalAgents } from "./local";
 import { localAgentsFixture } from "./local-testing";
 import { createAgentLibrary } from "./library";
-import {
-  canMessageAgent,
-  createAgentChoices,
-  templateAgentChoices,
-} from "./choices";
-import { soloRecipients } from "../solo/recipients";
+import { createAgentChoices, templateAgentChoices } from "./choices";
 import type { IdentityArchiveSnapshot } from "../relay/identity-archives";
 
 const viewer = "aa".repeat(32);
@@ -56,21 +51,21 @@ it("allows hosted DMs only with current owned source evidence, without local man
       execution: "remote",
     },
   ]);
-  expect(choices.snapshot().selectable.filter(canMessageAgent)).toHaveLength(1);
+  expect(choices.snapshot().selectable).toHaveLength(1);
   expect(choices.snapshot().templates.identities).toEqual([]);
   archived.push(agent.pubkey);
   await archives.refresh();
-  expect(choices.snapshot().identities.filter(canMessageAgent)).toHaveLength(2);
-  expect(choices.snapshot().selectable.filter(canMessageAgent)).toEqual([]);
+  expect(choices.snapshot().identities).toHaveLength(2);
+  expect(choices.snapshot().selectable).toEqual([]);
   archived.pop();
   await archives.refresh();
-  expect(choices.snapshot().selectable.filter(canMessageAgent)).toHaveLength(1);
+  expect(choices.snapshot().selectable).toHaveLength(1);
   source.set({ status: "error", error: "Cannot read agents" });
-  expect(choices.snapshot().identities.filter(canMessageAgent)).toEqual([]);
+  expect(choices.snapshot().identities).toEqual([]);
   source.set({ status: "ready", hosted: [] });
   expect(choices.snapshot().identities).toEqual([]);
   source.set({ hosted: [agent] });
-  expect(choices.snapshot().identities.filter(canMessageAgent)).toHaveLength(1);
+  expect(choices.snapshot().identities).toHaveLength(1);
   lifetime.abort();
   expect(choices.snapshot().identities).toEqual([]);
 });
@@ -230,14 +225,6 @@ it.each(["loading", "failed", "partial"])(
     await Promise.resolve();
     if (mode !== "loading") await pending;
     const state = choices.snapshot();
-    const unknownLegacy = "cd".repeat(32);
-    const channel = {
-      id: "chat",
-      name: "Work",
-      channelType: "solo" as const,
-      members: [viewer, agent.pubkey, unknownLegacy],
-    };
-    const profiles = new Map([[unknownLegacy, { name: "Legacy B" }]]);
     expect(state.status).toBe("ready");
     expect(state.complete).toBe(false);
     expect(state.templates).toMatchObject({
@@ -246,12 +233,6 @@ it.each(["loading", "failed", "partial"])(
       pending: false,
     });
     expect(state.templates.error).toBeUndefined();
-    expect(() => soloRecipients(channel, profiles, state, viewer, [])).toThrow(
-      /still loading/,
-    );
-    expect(
-      soloRecipients(channel, profiles, state, viewer, [agent.pubkey]),
-    ).toEqual([agent.pubkey]);
     expect(
       templateAgentChoices(state, { status: "ready", channels: [] }).map(
         (a) => a.pubkey,

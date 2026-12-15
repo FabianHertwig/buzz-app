@@ -234,6 +234,57 @@ export function useReading({
     function visibleIds() {
       const viewport = element.getBoundingClientRect();
       const covers = covering.current();
+      const list = element.querySelector<HTMLOListElement>(
+        ":scope > [data-thread-rows] > ol",
+      );
+      if (list && list.getBoundingClientRect().height > 0) {
+        const ids: string[] = [];
+        const rows = list.parentElement;
+        if (rows) {
+          for (const child of rows.children) {
+            if (child === list) break;
+            if (child instanceof HTMLElement) {
+              if (child.dataset.messageId) {
+                if (shown(child, viewport, covers))
+                  ids.push(child.dataset.messageId);
+              } else {
+                for (const row of child.querySelectorAll<HTMLElement>(
+                  "[data-message-id]",
+                )) {
+                  if (row.dataset.messageId && shown(row, viewport, covers)) {
+                    ids.push(row.dataset.messageId);
+                    if (ids.length >= 128) return ids;
+                  }
+                }
+              }
+            }
+          }
+        }
+        const children = list.children;
+        let lo = 0;
+        let hi = children.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          const item = children[mid];
+          if (item && item.getBoundingClientRect().bottom > viewport.top - 1)
+            hi = mid;
+          else lo = mid + 1;
+        }
+        const bottomEdge = shownBottom(viewport) + 1;
+        for (let i = lo; i < children.length && ids.length < 128; i++) {
+          const item = children[i];
+          if (!item || item.getBoundingClientRect().top >= bottomEdge) break;
+          for (const row of item.querySelectorAll<HTMLElement>(
+            "[data-message-id]",
+          )) {
+            if (row.dataset.messageId && shown(row, viewport, covers)) {
+              ids.push(row.dataset.messageId);
+              if (ids.length >= 128) break;
+            }
+          }
+        }
+        return ids;
+      }
       return [...element.querySelectorAll<HTMLElement>("[data-message-id]")]
         .flatMap((row) =>
           row.dataset.messageId && shown(row, viewport, covers)
@@ -304,7 +355,7 @@ export function useReading({
       pending = acquire();
       if (!pending) return;
       try {
-        pending.view([], viewing, false);
+        pending.view([], viewing);
       } catch {
         unqueue();
         return;
@@ -379,7 +430,7 @@ export function useReading({
           // Viewing belongs only to the current handle: the write lease keeps
           // its read intent but stops reporting rows that may scroll away.
           // A view-only lease keeps that evidence until the next cancellation.
-          observed.view([], () => false, false);
+          observed.view([], () => false);
           try {
             handle = session.unread.reading(channelId, rootId, visit);
             handle.view([...visible], viewing);

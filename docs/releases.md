@@ -1,12 +1,13 @@
 # Desktop releases
 
-Buzz ships on two channels. **Previews** build from `main` every day and reach
-preview installs automatically. **Stable** releases (and betas) are cut by an
-admin from a tag, and reach installed apps only after a second, approved step
+Buzz ships on two channels. **Previews** build from `main` every two hours and
+reach preview installs automatically. **Stable** releases (and betas) are cut by
+an admin from a tag, and reach installed apps only after a second, approved step
 promotes them to the stable updater feed.
 
-Each build has one updater feed compiled in, and the app keeps no channel
-setting: the build someone installs decides where it updates from.
+Public builds offer two [selectable channels](#distributor-channel-selection):
+**Stable** (the stable feed) and **Beta** (the preview feed). A fresh install
+starts on the feed of the build it came from.
 
 | Feed | URL |
 | --- | --- |
@@ -29,11 +30,59 @@ blocks the whole release; nothing publishes partially.
   version over a newer one, and a preview may have changed local data in a way
   the older build can't read.
 
+## Distributor channel selection
+
+A distributor can opt into channel selection with the native release-build
+process variable `BUZZ_UPDATER_CHANNELS`. For example:
+
+```json
+[
+  { "id": "stable", "label": "Stable", "endpoint": "https://updates.example.org/stable/latest.json" },
+  { "id": "beta", "label": "Beta", "endpoint": "https://updates.example.org/beta/latest.json" }
+]
+```
+
+Supply the existing `BUZZ_UPDATER_PUBLIC_KEY` and `BUZZ_UPDATER_ENDPOINT` inputs
+and matching `plugins.updater` configuration too. The endpoint must match one
+entry; that entry is the default when no choice has been saved. All channels
+must serve builds with the same app/data identity and updater signing key.
+Keep channel IDs stable across releases. Each destination build must retain the
+channel list to keep offering the choice.
+
+Settings → Software updates shows **Update channel** for configured builds.
+The choice is saved in this app's local WebView storage on this device, across
+restarts and updates. It is not an account or community setting. Changing it
+discards an update ready from the previous channel. It does not start a check,
+install, or restart. Use **Check for updates**, or wait for the next hourly check.
+The choice is unavailable during download or installation. Checks already in
+flight cannot offer an update from the old channel after a switch.
+
+An explicit **Check for updates** can offer a different version from the
+selected channel. Buzz identifies an
+older version before the user chooses to install it, and verifies the package
+with the updater signing key. Automatic checks and fixed-feed builds offer
+only newer releases. When publishing a Beta build, follow the
+[Beta → Stable compatibility rule](../AGENTS.md#product-rules) for shared data.
+An unsupported or unreadable saved choice pauses checks until the user selects
+a supported channel. A failed save keeps the previous choice and shows an error.
+
+Older builds that only support interval timers can lose calendar timer wake
+history when they save an agent record. Buzz offers an older release only when
+the feed has a top-level JSON field `"preservesCalendarTimerHistory": true`.
+Set it only for a verified release that preserves this history on ordinary
+saves. Older releases without confirmation stay unavailable for installation.
+Feed promotion (`scripts/promote-updater-feed.sh`) sets it when the release's
+tag contains calendar timers (#4526), and stops if GitHub can't answer that
+comparison.
+
 ## Previews
 
 The **Desktop previews** workflow (`release.yml`) runs:
-- daily from `main` at 09:37 UTC (Sunday's run also rebuilds the CI caches from
-  scratch);
+- every two hours from `main`, at 37 minutes past odd hours UTC. A scheduled
+  run builds nothing when the preview feed already serves `main`'s head (the
+  commit its `v<version>` tag points to); it builds whenever that can't be
+  checked. Sunday's 09:37 run always builds and also rebuilds the CI caches
+  from scratch;
 - after each stable release, so preview installs get the release's code;
 - by hand: `gh workflow run release.yml --repo block/buzz-app --ref main`.
 
@@ -118,10 +167,8 @@ clients break, people need to install a new build by hand.
 ## External release tags
 
 Builds outside GitHub Actions use separate `desktop-vX.Y.Z` (or
-`desktop-vX.Y.Z-beta.N`) tags, which never start a workflow. Create one with
-**Desktop release tag** from `main`, giving the version and a full commit SHA
-in `main`. Until the release GitHub App is set up, an admin tags by hand the same
-way as above, with a `desktop-v` prefix.
+`desktop-vX.Y.Z-beta.N`) tags, which never start a workflow. An admin creates
+them by hand the same way as above, with a `desktop-v` prefix.
 
 ## One-time setup
 
@@ -140,12 +187,10 @@ A repository admin does these before the first release:
   workflow could then create a stable tag. Activate the ruleset before any `v*`
   tag exists.
 - **`desktop-v*` ruleset:** a separate one with no exclusions, restricting
-  create, update, delete and non-fast-forward, with the release App as its only
-  bypass actor. The workflow can't see the bypass list, so check it by hand.
-- **Environments:** `desktop-stable-feed` with required reviewers and only
-  `main` allowed to deploy; `desktop-release-tag`, also `main` only, holding the
-  `BUZZ_RELEASE_TAGGER_CLIENT_ID` variable and `BUZZ_RELEASE_TAGGER_PRIVATE_KEY`
-  secret.
+  create, update, delete and non-fast-forward, allowing only the admin role to
+  bypass.
+- **Environment:** `desktop-stable-feed` with required reviewers and only
+  `main` allowed to deploy.
 - **Sign-in servers:** builds sign in to `https://app.builderlab.xyz`. A
   nonempty `BUZZ_BUILD_FEDERATED_IDENTITY_CONFIG` Actions variable adds more
   (see [configuration](configuration.md#federated-identity-build-input)).
@@ -169,6 +214,11 @@ A repository admin does these before the first release:
 4. Check provider sessions, HTTP MCP, steering and cancellation, and session
    history. One check is known to fail upstream in every version so far: Goose
    saves the MCP server's URL and bearer header in session data.
+
+For a local Goose rig, `GOOSE_ACP_BIN=/abs/path/goose-acp just desktop` stages
+that executable instead, with the same macOS system-library check. Only `--dev`
+runs accept it; a package build refuses it. The next run without it restores the
+pinned bytes.
 
 **buzz CLI.** Every package ships `buzz` at
 `Buzz.app/Contents/Resources/bin/buzz` (`bin\buzz.exe` on Windows). It's built

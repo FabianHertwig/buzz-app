@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
 import { createRelaySession } from "../relay/session";
+import { matchesEvent } from "../relay/projection";
 import { keypair, message, metadata, roster, signed } from "../relay/testing";
 import { createHuddleComposerOwner } from "../huddle/composer-owner";
 import { createHuddleComposerClient } from "../huddle/composer-client";
@@ -24,6 +25,10 @@ async function fixture(denied = false) {
   let lookupSignal: AbortSignal | undefined;
   let sourceLookups = 0;
   const messageReads = vi.fn();
+  const roomEvents = [
+    roster(relay, room, [viewer.pubkey]),
+    metadata(relay, room, "Destination"),
+  ];
   const owner = createRelaySession({
     viewer: viewer.pubkey,
     relayAuthor: relay.pubkey,
@@ -56,11 +61,9 @@ async function fixture(denied = false) {
         messageReads();
         return [original];
       }
-      if (filters.some((f) => f.kinds?.includes(39002)))
-        return [roster(relay, room, [viewer.pubkey])];
-      if (filters.some((f) => f.kinds?.includes(39000)))
-        return [metadata(relay, room, "Destination")];
-      return [];
+      return filters.flatMap((filter) =>
+        roomEvents.filter((event) => matchesEvent(event, filter)),
+      );
     },
   });
   cleanup.push(() => owner.dispose());

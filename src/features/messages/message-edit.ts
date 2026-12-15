@@ -7,7 +7,8 @@ import type { ChannelMessage, Profile } from "../relay/contracts";
 import { npubEncode } from "nostr-tools/nip19";
 import { literalRanges } from "./markdown-preparation";
 import type { MentionRecipient } from "./mention-draft";
-import { profileMentionParts } from "./profile-mentions";
+import { bindsProfileMentions, profileMentionParts } from "./profile-mentions";
+import { rendersAsText } from "./MessageMarkdown";
 
 /** Display-only identity link: literal one-line label, exact profile target, no
  * recipient. CommonMark unescapes every ASCII punctuation mark, so escaping all
@@ -35,7 +36,23 @@ export function messageEditText(
 ) {
   const { attachmentSeams: _seams, ...source } = row;
   const content = row.sourceContent ?? row.content;
-  const ranges = literalRanges(scanMarkdown(content).tree, true);
+  // Without a name to bind, Edit keeps the text, so it needs no parse.
+  if (!bindsProfileMentions(row)) return content;
+  const scan = scanMarkdown(content);
+  // Past the parse limits, the scan has no tree to find code in. Chat shows
+  // such a body as its text, and also one with GFM nested too deep or tables
+  // over the cell budget, so its names stay text.
+  if (
+    scan.tooDeep ||
+    rendersAsText(
+      row,
+      profiles,
+      agents,
+      content === row.content ? scan : undefined,
+    )
+  )
+    return content;
+  const ranges = literalRanges(scan.tree, true);
   let offset = 0;
   let next = 0;
   return profileMentionParts({ ...source, content }, profiles, agents)

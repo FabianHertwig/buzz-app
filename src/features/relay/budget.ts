@@ -12,24 +12,56 @@ export const profileRosterRoom = (limit: number) =>
 /** Byte budget per profile entry; a typical signed kind 0 is 0.5-1 KiB. */
 export const PROFILE_ENTRY_BYTES = 2 * 1024;
 
+/** Exact UTF-8 byte length of a string without allocating a Uint8Array,
+ * matching `new TextEncoder().encode(str).byteLength` for all inputs including
+ * surrogate pairs and lone surrogates (which encode as 3-byte U+FFFD). */
+function utf8ByteLength(str: string): number {
+  let bytes = str.length;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) continue;
+    if (code < 0x800) {
+      bytes += 1;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < str.length) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 2;
+          i++;
+          continue;
+        }
+      }
+      bytes += 2;
+    } else {
+      bytes += 2;
+    }
+  }
+  return bytes;
+}
+
 /** Deterministic UTF-8 budget, used for both warm data and persisted records. */
-export const byteSize = (value: unknown) =>
-  new TextEncoder().encode(JSON.stringify(value)).byteLength;
+export const byteSize = (value: unknown) => {
+  const encoded = JSON.stringify(value);
+  return encoded === undefined ? 0 : utf8ByteLength(encoded);
+};
 
 const sizes = new WeakMap<object, number>();
+/** Cached `byteSize` for immutable objects such as verified relay events. */
+export function cachedByteSize(value: object): number {
+  let size = sizes.get(value);
+  if (size === undefined) {
+    size = byteSize(value);
+    sizes.set(value, size);
+  }
+  return size;
+}
+
 /** `byteSize` of a list whose members never change, such as verified events.
  * A live window checks its budget on every message; each member is serialized
  * once instead of the whole window each time. */
 export function listByteSize(values: readonly object[]) {
   let bytes = 2 + Math.max(0, values.length - 1);
-  for (const value of values) {
-    let size = sizes.get(value);
-    if (size === undefined) {
-      size = byteSize(value);
-      sizes.set(value, size);
-    }
-    bytes += size;
-  }
+  for (const value of values) bytes += cachedByteSize(value);
   return bytes;
 }
 
@@ -41,6 +73,8 @@ export class ByteLru<T> {
     public maxBytes: number,
     /** Entries eviction takes last; the limits still hold. */
     private keep?: (key: string) => boolean,
+    /** `byteSize` of a value, computed more cheaply where the caller can. */
+    private measure: (value: T) => number = byteSize,
   ) {}
   /** Change both limits; shrinking evicts least recently used entries now. */
   resize(maxEntries: number, maxBytes: number) {
@@ -60,7 +94,7 @@ export class ByteLru<T> {
   peek(key: string) {
     return this.items.get(key)?.value;
   }
-  set(key: string, value: T, bytes = byteSize(value)): boolean {
+  set(key: string, value: T, bytes = this.measure(value)): boolean {
     this.delete(key);
     if (bytes > this.maxBytes || this.maxEntries < 1) return false;
     this.items.set(key, { value, bytes });
@@ -70,7 +104,7 @@ export class ByteLru<T> {
   }
   /** Add as the least recently used entry: when it does not fit, it is the
    * one evicted, never a newer one. */
-  setOldest(key: string, value: T, bytes = byteSize(value)): boolean {
+  setOldest(key: string, value: T, bytes = this.measure(value)): boolean {
     this.delete(key);
     if (bytes > this.maxBytes || this.maxEntries < 1) return false;
     this.items = new Map([[key, { value, bytes }], ...this.items]);
@@ -79,7 +113,7 @@ export class ByteLru<T> {
     return this.items.has(key);
   }
   /** Replace a present entry without making it the most recent. */
-  replace(key: string, value: T, bytes = byteSize(value)): boolean {
+  replace(key: string, value: T, bytes = this.measure(value)): boolean {
     const entry = this.items.get(key);
     if (!entry || bytes > this.maxBytes) {
       this.delete(key);

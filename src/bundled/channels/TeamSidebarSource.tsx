@@ -12,6 +12,15 @@ import type {
   SidebarSectionSource,
 } from "../../features/channel-navigation/sidebar-section-components";
 
+export const SidebarCardOrder = createContext<
+  | {
+      position(key: string): number;
+      index(key: string): number;
+      move(key: string): { up?: () => void; down?: () => void } | undefined;
+    }
+  | undefined
+>(undefined);
+
 type Sections = readonly SidebarComponentSection[];
 const noSections: Sections = [];
 const TeamSections = createContext({
@@ -25,9 +34,11 @@ const TeamSections = createContext({
  * sections reach their source through a store that keeps its identity. */
 export function TeamSidebarSections({
   value,
+  order,
   children,
 }: {
   value: Sections;
+  order?: React.ContextType<typeof SidebarCardOrder>;
   children: ReactNode;
 }) {
   const [store] = useState(() => {
@@ -50,7 +61,11 @@ export function TeamSidebarSections({
   // commit as the rows' owners; only a source that skipped it needs the notice.
   store.sections = value;
   useLayoutEffect(() => store.notify());
-  return <TeamSections value={store}>{children}</TeamSections>;
+  return (
+    <SidebarCardOrder value={order}>
+      <TeamSections value={store}>{children}</TeamSections>
+    </SidebarCardOrder>
+  );
 }
 
 /** Construct each section's rows below its own error boundary. */

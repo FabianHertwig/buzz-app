@@ -1,8 +1,10 @@
 import { expect, it } from "vitest";
 import type { ChannelSummary } from "../../features/relay/contracts";
+import { SIDEBAR_PAGES_SECTION } from "../../features/relay/sidebar-preferences";
 import {
+  mergeSidebarOrder,
   orderContributedSidebarSections,
-  isChannelSectionKey,
+  placeContributedSidebarCards,
   sidebarDropRowKinds,
   sidebarSections,
 } from "./sidebar-sections";
@@ -20,17 +22,155 @@ it("keeps contributed order stable and lets saved preferences lead", () => {
   ).toEqual(["plugin/c", "plugin/a", "plugin/b"]);
 });
 
+it("keeps plugin cards beside the built-in section they were placed after", () => {
+  const builtIns = ["starred", "channels", "dms"];
+  const order = (saved: readonly string[], shown = builtIns) => {
+    const cards = orderContributedSidebarSections(
+      [{ key: "plugin:a" }, { key: "plugin:b" }, { key: "plugin:c" }],
+      saved,
+    ).map(({ key }) => key);
+    const placed = placeContributedSidebarCards(shown, cards, saved);
+    return [
+      ...shown.map((key, index) => ({ key, index })),
+      ...cards.map((key) => ({ key, index: placed.get(key) ?? 0 })),
+    ]
+      .sort((a, b) => a.index - b.index)
+      .map(({ key }) => key);
+  };
+  // Saved before cards could move among the built-ins: they all follow them.
+  expect(order(["plugin:b", "plugin:a"])).toEqual([
+    "starred",
+    "channels",
+    "dms",
+    "plugin:b",
+    "plugin:a",
+    "plugin:c",
+  ]);
+  const saved = [
+    "plugin:a",
+    "starred",
+    "plugin:b",
+    "channels",
+    "dms",
+    "plugin:c",
+  ];
+  expect(order(saved)).toEqual(saved);
+  // Another device moved Starred last: plugin:b stays right after it.
+  expect(order(saved, ["channels", "dms", "starred"])).toEqual([
+    "plugin:a",
+    "channels",
+    "dms",
+    "starred",
+    "plugin:b",
+    "plugin:c",
+  ]);
+});
+
+it("saves a moved card into the local order without losing hidden keys", () => {
+  const builtIns = ["starred", "channels"];
+  // An earlier version saved only plugin keys, here with a disabled one.
+  const saved = ["plugin:a", "solo-region:x", "plugin:off", "plugin:b"];
+  const next = mergeSidebarOrder(
+    saved,
+    ["plugin:b", "starred", "plugin:a", "channels"],
+    builtIns,
+  );
+  expect(next).toEqual([
+    "plugin:b",
+    "starred",
+    "plugin:a",
+    "solo-region:x",
+    "plugin:off",
+    "channels",
+  ]);
+  expect(
+    [
+      ...placeContributedSidebarCards(
+        builtIns,
+        ["plugin:b", "plugin:a", "plugin:off"],
+        next,
+      ),
+    ]
+      .sort(([, a], [, b]) => a - b)
+      .map(([key]) => key),
+  ).toEqual(["plugin:b", "plugin:a", "plugin:off"]);
+});
+
+it("keeps a hidden Solo card ahead of its sibling when a built-in card moves past", () => {
+  const builtIns = ["starred", "solo", "channels"];
+  const saved = [
+    "starred",
+    "solo-region:host",
+    "solo-region:indep",
+    "solo",
+    "channels",
+  ];
+  const next = mergeSidebarOrder(
+    saved,
+    ["solo-region:indep", "starred", "solo", "channels"],
+    builtIns,
+    "starred",
+  );
+  expect(next).toEqual([
+    "solo-region:host",
+    "solo-region:indep",
+    "starred",
+    "solo",
+    "channels",
+  ]);
+});
+
+it("keeps a disabled sibling after Favorites when an independent card moves above Favorites", () => {
+  const builtIns = ["starred", "channels", "dms"];
+  const saved = [
+    "starred",
+    "solo-region:host",
+    "solo-region:indep",
+    "channels",
+    "dms",
+  ];
+  const next = mergeSidebarOrder(
+    saved,
+    ["solo-region:indep", "starred", "channels", "dms"],
+    builtIns,
+    "solo-region:indep",
+  );
+  expect(next).toEqual([
+    "solo-region:indep",
+    "starred",
+    "solo-region:host",
+    "channels",
+    "dms",
+  ]);
+});
+
+it("preserves the displayed post-move order when a built-in section crosses a card after sync", () => {
+  const builtIns = ["pages", "channels", "starred", "solo", "dms"];
+  const saved = [
+    "starred",
+    "solo-region:host",
+    "channels",
+    "solo-region:indep",
+    "dms",
+  ];
+  const displayed = [
+    "pages",
+    "channels",
+    "starred",
+    "solo-region:indep",
+    "solo-region:host",
+    "solo",
+    "dms",
+  ];
+  expect(mergeSidebarOrder(saved, displayed, builtIns, "starred")).toEqual(
+    displayed,
+  );
+});
+
 const row = (
   id: string,
   extra: Partial<ChannelSummary> = {},
 ): ChannelSummary => ({ id, name: id, ...extra });
-it("identifies custom and general channel sections", () => {
-  expect(isChannelSectionKey("channels")).toBe(true);
-  expect(isChannelSectionKey("group:engineering")).toBe(true);
-  expect(isChannelSectionKey("starred")).toBe(false);
-  expect(isChannelSectionKey("forums")).toBe(false);
-  expect(isChannelSectionKey("dms")).toBe(false);
-});
 it("allows every kind in Starred and workspaces, and each kind in its home section", () => {
   for (const [key, kinds] of [
     ["starred", ["solo", "channel", "forum", "dm"]],
@@ -41,7 +181,6 @@ it("allows every kind in Starred and workspaces, and each kind in its home secti
     ["forums", []],
   ] as const)
     expect(sidebarDropRowKinds(key)).toEqual(kinds);
-  expect(isChannelSectionKey("starred")).toBe(false);
 });
 it("keeps Starred visible and lists only authorized starred rows", () => {
   expect(
@@ -154,9 +293,10 @@ it("intersects groups/stars with active authorized streams and movable DMs", () 
       new Set(["hidden-dm"]),
     ).find(({ key }) => key === "starred")?.ids,
   ).toEqual(["forum", "solo", "star"]);
+  // Forums shows only once there is a forum to list.
   expect(sidebarSections([])).toEqual([
     { key: "solo", title: "Solo", icon: undefined, rows: [] },
-    { key: "starred", title: "Starred", icon: undefined, rows: [] },
+    { key: "starred", title: "Favorites", icon: undefined, rows: [] },
     { key: "channels", title: "Team", icon: undefined, rows: [] },
     { key: "dms", title: "Direct messages", icon: undefined, rows: [] },
   ]);
@@ -221,6 +361,7 @@ it("sorts every section independently with deterministic inactive and tie fallba
     ["channels", ["forum-new", "forum-old"]],
     ["dms", []],
   ]);
+  // Unsaved, a section reads as A–Z.
   expect(
     sidebarSections(roster)
       .find(({ key }) => key === "channels")
@@ -330,3 +471,17 @@ it.each(["starred", "section:work", "channels", "dms"])(
     );
   },
 );
+
+it("keeps the Plugins section when only Solo chats show", () => {
+  expect(
+    sidebarSections(
+      [],
+      undefined,
+      new Set(),
+      true,
+      new Set(),
+      new Set(),
+      true,
+    ).map((section) => section.key),
+  ).toEqual([SIDEBAR_PAGES_SECTION, "solo"]);
+});

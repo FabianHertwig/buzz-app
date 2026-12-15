@@ -31,6 +31,29 @@ crashes the login session after about 1,000 traced WebKit tests.
 Never use it in a loop or with `--repeat-each`; the leak lasts until you log
 out. CI keeps the filmstrip.
 
+## Compare Docs index reads
+
+```sh
+bin/pnpm test:browser tests/browser/docs-artifact-summaries.spec.mjs --no-deps
+```
+
+The test compares compact and legacy reads for the same 28 signed fixture Docs,
+including 24 large archive documents. It checks that compact browsing and body
+search fetch zero full revisions, and opening the result fetches one. The test
+attaches the response counts and a video.
+
+For a manual run, start the dev server with the live relay broker disabled:
+
+```sh
+BUZZ_DEV_VIEWER='' BUZZ_DEV_OPEN_RELAY=0 bin/pnpm exec vite --host 127.0.0.1 --port 4175 --strictPort
+```
+
+Open the [compact fixture](http://127.0.0.1:4175/tests/fixtures/bundled-docs.html?artifact-summaries=compact).
+Search for `quartz-lantern` and open **Archive document 24**. The counters above
+Docs show summary requests, body-search requests, full revisions and serialized
+artifact response bytes. Choose **Legacy reads** to reload with the same
+dataset and the older read path. The fixture uses an in-memory relay.
+
 ## Write a test
 
 - Import `test` and `expect` from `fixture.mjs` for whole-app journeys.
@@ -43,6 +66,10 @@ out. CI keeps the filmstrip.
   `source-fixture.mjs` instead. For a server with its own middleware, use
   `vite-server.mjs`.
 - Unexpected network requests, console errors and page errors fail the test.
+- Browser tests run with reduced motion. To test an animation, opt in with
+  `test.use({ reducedMotion: "no-preference" })`. For one test in a file
+  that otherwise doesn't need motion, call
+  `page.emulateMedia({ reducedMotion: "no-preference" })` before it navigates.
 - Fixture builds enable Channel Settings → Diagnostics by default. Set
   `diagnostics: false` to exercise release behavior. Except with `developmentReact`,
   builds check that Diagnostics-only text is present when enabled and absent

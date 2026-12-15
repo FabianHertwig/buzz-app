@@ -2,28 +2,53 @@
   min-width: 0;
 }
 
+/* Live text crossfades from metadata to standard text. Both layers are opaque
+   roles, so contrast never drops below metadata text. Only opacity animates,
+   so the glow stays on the compositor; animating colors or a
+   background-clip: text gradient repaints the text every frame while agents
+   work. The glow layer is generated content with empty alt text, so it is
+   not copied, selected or announced. */
 @media (prefers-reduced-motion: no-preference) {
-  .text[data-active] {
-    background: linear-gradient(
-      100deg,
-      var(--text-metadata) 35%,
-      var(--text-standard) 46%,
-      var(--text-standard) 54%,
-      var(--text-metadata) 65%
-    );
-    background-size: 200% 100%;
-    background-clip: text;
-    -webkit-background-clip: text;
-    color: transparent;
-    animation: text-shimmer 1.2s linear infinite;
+  .text:has(> [data-active]) {
+    display: inline-grid;
+    grid-template-columns: minmax(0, 1fr);
+    max-width: 100%;
+  }
+
+  .label[data-active],
+  .text:has(> [data-active])::after {
+    grid-area: 1 / 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .label[data-active] {
+    color: var(--text-metadata);
+  }
+
+  .text:has(> [data-active])::after {
+    content: attr(data-text) / "";
+    color: var(--text-standard);
+    opacity: 0;
+    pointer-events: none;
+    user-select: none;
+    animation: text-glow 1.2s ease-in-out infinite alternate;
   }
 }
 
-@keyframes text-shimmer {
-  from {
-    background-position: 100% 0;
+@media (forced-colors: active) {
+  .label[data-active] {
+    color: inherit;
   }
+
+  .text::after {
+    content: none;
+  }
+}
+
+@keyframes text-glow {
   to {
-    background-position: -100% 0;
+    opacity: 1;
   }
 }

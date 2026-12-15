@@ -5,6 +5,7 @@ import {
   loadAgentStorage,
   MOVED_KEY,
 } from "./state";
+import { storeMemo } from "./store";
 import { memoryStorage } from "./test-fakes";
 import { SyncedTeams, teamSources } from "./team-config";
 import { TeamMoves } from "./team-migration";
@@ -300,4 +301,59 @@ it("scans saved entries beyond the startup copy after its pending writes", async
   expect(storage.keys()).not.toContain(`${prefix}other-window`);
   native.load.mockRejectedValueOnce(new Error("Storage denied"));
   await expect(storage.scan(prefix)).rejects.toThrow("Storage denied");
+});
+
+it("keeps a store read until any change to this program's copy", async () => {
+  const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+  // The file refuses `fail`, and another program saved `taken` first.
+  const store = fileStore(
+    new Map([["a", "1"]]),
+    async (key) => {
+      if (key === "fail") throw new Error("refused");
+    },
+    async (key) => (key === "taken" ? "theirs" : null),
+  );
+  let reads = 0;
+  const memo = storeMemo<string>(store);
+  const read = () =>
+    memo("all", () => {
+      reads++;
+      return JSON.stringify(store.keys().map((key) => [key, store.get(key)]));
+    });
+  const settled = (write: Promise<unknown>) => write.catch(() => {});
+  read();
+  read();
+  expect(reads).toBe(1);
+  const writes: [string, () => Promise<unknown>, number][] = [
+    ["a set", () => store.set("b", "2"), 1],
+    ["a removal", () => store.set("a", null), 1],
+    ["an add", () => store.add("c", "3"), 1],
+    // The add shows ours at once, then the other program's once it settles.
+    ["an add another program won", () => store.add("taken", "ours"), 2],
+    // The set shows at once, then the saved value again once it fails.
+    ["a failed set", () => store.set("fail", "x"), 2],
+  ];
+  for (const [kind, write, changes] of writes) {
+    const before = reads;
+    const done = settled(write());
+    read();
+    await done;
+    read();
+    read();
+    expect(reads - before, kind).toBe(changes);
+  }
+  expect(JSON.parse(read())).toEqual([
+    ["b", "2"],
+    ["c", "3"],
+    ["taken", "theirs"],
+  ]);
+  logged.mockRestore();
+});
+
+it("reads a store without a revision on every call", () => {
+  const compute = vi.fn(() => 1);
+  const memo = storeMemo<number>(memoryStorage());
+  memo("all", compute);
+  memo("all", compute);
+  expect(compute).toHaveBeenCalledTimes(2);
 });

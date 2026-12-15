@@ -1,7 +1,8 @@
 import { Context } from "@deepseek-ai/cordis";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { HostService, type Host } from "./service";
+import { bundledFileWrites, HostService, type Host } from "./service";
+import { bundledOwner } from "../../plugins/provenance";
 import { runtimePerformance } from "../developer/runtime-performance";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -1919,4 +1920,290 @@ it("renderer disposal suppresses an opted-in acknowledgement without claiming na
     expect.any(Uint8Array),
     expect.anything(),
   );
+});
+
+function gatewayContext(
+  webhookGateway: boolean,
+  memberships = ["https://relay.example.com"],
+) {
+  const root = new Context();
+  new HostService(root);
+  root.provide("communityReader", {
+    snapshot: () => ({ memberships: memberships.map((id) => ({ id })) }),
+  } as unknown as Context["communityReader"]);
+  return root.extend({
+    pluginOwner: { id: "example.plugin", revision: "abc", webhookGateway },
+  });
+}
+
+function grantedGateway() {
+  const gateway = gatewayContext(true).host.webhookGateway;
+  if (!gateway) throw new Error("Expected the webhook gateway");
+  return gateway;
+}
+
+it("offers the webhook gateway only to a granted plugin on desktop", () => {
+  expect(gatewayContext(true).host.webhookGateway).toBeDefined();
+  expect(gatewayContext(false).host.webhookGateway).toBeUndefined();
+  expect(pluginContext().plugin.host.webhookGateway).toBeUndefined();
+  vi.mocked(isTauri).mockReturnValue(false);
+  expect(gatewayContext(true).host.webhookGateway).toBeUndefined();
+});
+
+it("calls the native webhook gateway with the plugin's identity and no URL", async () => {
+  const gateway = grantedGateway();
+  vi.mocked(invoke)
+    .mockResolvedValueOnce("https://hooks.example.com")
+    .mockResolvedValueOnce({
+      id: "assigned",
+      delivery_url: "https://hooks.example.com/webhooks/assigned",
+    })
+    .mockResolvedValueOnce({
+      delivery_url: "https://hooks.example.com/webhooks/x",
+    })
+    .mockResolvedValueOnce({ has_secret: true, revision: 2 });
+  expect(await gateway.discover("https://relay.example.com")).toBe(
+    "https://hooks.example.com",
+  );
+  const body = { provider: "pagerduty", revision: 1 };
+  expect(
+    await gateway.createIntegration("https://relay.example.com", body),
+  ).toEqual({
+    id: "assigned",
+    delivery_url: "https://hooks.example.com/webhooks/assigned",
+  });
+  expect(
+    await gateway.putIntegration("https://relay.example.com", "an-id", body),
+  ).toEqual({ delivery_url: "https://hooks.example.com/webhooks/x" });
+  const secret = { operation_id: "op", revision: 2, secret: "s3cret" };
+  expect(
+    await gateway.putIntegrationSecret(
+      "https://relay.example.com",
+      "an-id",
+      secret,
+    ),
+  ).toEqual({ has_secret: true, revision: 2 });
+  const grant = { id: "example.plugin", revision: "abc" };
+  expect(invoke).toHaveBeenNthCalledWith(1, "webhook_gateway_discover", {
+    ...grant,
+    relay: "https://relay.example.com",
+  });
+  expect(invoke).toHaveBeenNthCalledWith(
+    2,
+    "webhook_gateway_create_integration",
+    {
+      ...grant,
+      relay: "https://relay.example.com",
+      body,
+    },
+  );
+  expect(invoke).toHaveBeenNthCalledWith(3, "webhook_gateway_put_integration", {
+    ...grant,
+    relay: "https://relay.example.com",
+    integrationId: "an-id",
+    body,
+  });
+  expect(invoke).toHaveBeenNthCalledWith(
+    4,
+    "webhook_gateway_put_integration_secret",
+    {
+      ...grant,
+      relay: "https://relay.example.com",
+      integrationId: "an-id",
+      body: secret,
+    },
+  );
+});
+
+it("rejects a webhook gateway failure with its status and error code", async () => {
+  const gateway = grantedGateway();
+  vi.mocked(invoke)
+    .mockRejectedValueOnce({
+      status: 403,
+      code: "not_owner",
+      message: "The webhook gateway rejected the request",
+    })
+    .mockRejectedValueOnce({
+      status: 409,
+      code: "stale_revision",
+      current: 4,
+      message: "The webhook gateway rejected the request",
+    })
+    .mockRejectedValueOnce({ status: null, code: null, message: "No gateway" })
+    .mockRejectedValueOnce("Plugin was disabled");
+  await expect(
+    gateway.putIntegration("https://relay.example.com", "an-id", {}),
+  ).rejects.toMatchObject({
+    message: "The webhook gateway rejected the request",
+    status: 403,
+    code: "not_owner",
+    current: null,
+  });
+  await expect(
+    gateway.putIntegration("https://relay.example.com", "an-id", {}),
+  ).rejects.toMatchObject({ status: 409, code: "stale_revision", current: 4 });
+  await expect(
+    gateway.putIntegration("https://relay.example.com", "an-id", {}),
+  ).rejects.toMatchObject({
+    message: "No gateway",
+    status: null,
+    code: null,
+    current: null,
+  });
+  await expect(
+    gateway.putIntegration("https://relay.example.com", "an-id", {}),
+  ).rejects.toMatchObject({
+    message: "Plugin was disabled",
+    status: null,
+    code: null,
+  });
+});
+
+it("refuses a relay that isn't one of the user's communities before any native call", async () => {
+  const gateway = gatewayContext(true, [
+    "wss://relay.example.com",
+    "https://other.example.com",
+  ]).host.webhookGateway;
+  if (!gateway) throw new Error("Expected the webhook gateway");
+  vi.mocked(invoke).mockResolvedValue(null);
+  for (const relay of [
+    "https://attacker.example",
+    "https://relay.example.com/path",
+    "https://user@relay.example.com",
+    "http://relay.example.com",
+    "relay.example.com",
+  ]) {
+    await expect(gateway.discover(relay)).rejects.toMatchObject({
+      status: null,
+      code: null,
+      current: null,
+    });
+    await expect(
+      gateway.putIntegration(relay, "an-id", {}),
+    ).rejects.toMatchObject({ status: null, code: null });
+    await expect(
+      gateway.putIntegrationSecret(relay, "an-id", { secret: "s3cret" }),
+    ).rejects.toMatchObject({ status: null, code: null });
+  }
+  expect(invoke).not.toHaveBeenCalled();
+  await gateway.discover("wss://RELAY.example.com/");
+  expect(invoke).toHaveBeenCalledWith("webhook_gateway_discover", {
+    id: "example.plugin",
+    revision: "abc",
+    relay: "https://relay.example.com",
+  });
+});
+
+it("posts an immutable raw byte snapshot and decodes the binary response frame", async () => {
+  const { fiber, host } = await oncePlugin();
+  const payload = new Uint8Array([0x00, 0x0a, 0xff, 0xfe]);
+  const postInput = {
+    url: "https://api.example.test/ingest",
+    headers: { "Content-Type": "application/x-protobuf", "X-Note": "café" },
+    timeoutMs: 15_000,
+  };
+  const frame = byteFrame(new Uint8Array([0x08, 0x96, 0x01, 0xff]), {
+    status: 202,
+    headers: { "content-type": "application/x-protobuf" },
+  });
+  vi.mocked(invoke)
+    .mockResolvedValueOnce(frame)
+    .mockResolvedValueOnce(
+      byteFrame(new Uint8Array(), { status: 204, headers: {} }),
+    );
+  try {
+    const pending = host.postBytes?.(payload, postInput);
+    payload.fill(1);
+    const result = await pending;
+    expect(result).toMatchObject({
+      status: 202,
+      headers: { "content-type": "application/x-protobuf" },
+    });
+    expect(result?.body).toEqual(new Uint8Array([0x08, 0x96, 0x01, 0xff]));
+    expect(result?.body.buffer).toBe(frame);
+    const [command, body, options] = vi.mocked(invoke).mock.calls[0] ?? [];
+    expect(command).toBe("plugin_host_post_bytes");
+    expect(body).toEqual(new Uint8Array([0x00, 0x0a, 0xff, 0xfe]));
+    const header = new Headers(options?.headers).get("x-buzz-post-bytes");
+    expect(header).toMatch(/^[\x20-\x7e]+$/);
+    expect(JSON.parse(header ?? "")).toEqual({
+      id: "example.plugin",
+      revision: "abc",
+      request: postInput,
+    });
+    // Accepts an empty request body and empty response body.
+    const empty = await host.postBytes?.(new Uint8Array(), {
+      url: "https://api.example.test/ingest",
+    });
+    expect(empty?.status).toBe(204);
+    expect(empty?.body.length).toBe(0);
+  } finally {
+    await fiber.dispose();
+  }
+});
+
+it("validates postBytes inputs, desktop ownership, and disposal before/after IPC", async () => {
+  const { root, plugin } = pluginContext();
+  const input = { url: "https://api.example.test/ingest" };
+  await expect(
+    root.host.postBytes?.(new Uint8Array([1]), input),
+  ).rejects.toThrow("Byte requests require an installed desktop plugin");
+  vi.mocked(isTauri).mockReturnValueOnce(false);
+  await expect(
+    plugin.host.postBytes?.(new Uint8Array([1]), input),
+  ).rejects.toThrow("Byte requests require an installed desktop plugin");
+  for (const badBytes of [new Uint8Array(1024 * 1024 + 1), [1, 2]]) {
+    await expect(
+      plugin.host.postBytes?.(badBytes as Uint8Array, input),
+    ).rejects.toThrow("Invalid byte post request");
+  }
+  for (const timeoutMs of [0, 1.5, 180_001]) {
+    await expect(
+      plugin.host.postBytes?.(new Uint8Array([1]), { ...input, timeoutMs }),
+    ).rejects.toThrow("Invalid byte post request");
+  }
+  await expect(
+    plugin.host.postBytes?.(new Uint8Array([1]), {
+      url: "https://api.example.test/ingest",
+      headers: { "X-Big": "x".repeat(16 * 1024) },
+    }),
+  ).rejects.toThrow("Byte post metadata is too large");
+  expect(invoke).not.toHaveBeenCalled();
+
+  const { fiber, host } = await oncePlugin();
+  let finish!: (value: unknown) => void;
+  vi.mocked(invoke).mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const pending = host.postBytes?.(new Uint8Array([1]), input);
+  await fiber.dispose();
+  finish(byteFrame());
+  await expect(pending).rejects.toThrow("inactive");
+});
+
+it("gives a plugin's own host its file writes, and nothing else any", async () => {
+  const root = new Context();
+  new HostService(root);
+  let host!: Host;
+  await root
+    .extend({
+      pluginOwner: bundledOwner({ id: "buzz.codex", revision: "bundled" }),
+    })
+    .plugin({
+      inject: ["host"],
+      apply: (ctx: Context) => {
+        host = ctx.host;
+      },
+    });
+  vi.mocked(invoke).mockResolvedValue(undefined);
+  await bundledFileWrites(host)?.removeFile("/a");
+  expect(invoke).toHaveBeenCalledWith("plugin_host_remove_file", {
+    id: "buzz.codex",
+    revision: "bundled",
+    path: "/a",
+  });
+  expect(bundledFileWrites({ ...host })).toBeUndefined();
 });

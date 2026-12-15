@@ -1,3 +1,5 @@
+import { openCanvasSource } from "./canvas-controls.mjs";
+import { fileURLToPath } from "node:url";
 import { test, expect } from "./fixture.mjs";
 import { openPage } from "./navigation.mjs";
 import { hoverMessage } from "./message-actions.mjs";
@@ -6,7 +8,7 @@ test.use({
   productionBroker: true,
   channelLifecycle: true,
   lifecycleRole: "guest",
-  channelWriteKinds: [9, 9007, 40100],
+  channelWriteKinds: [9, 9007, 40010, 40100],
   historyCounts: { alpha: 1, beta: 1 },
   // Follow taps need the complete read-state snapshot (NIP-RS startup gate).
   readState: true,
@@ -63,8 +65,10 @@ async function readPermalink(page, app, messageId, joined = false) {
   const followAction = page.getByRole("menuitem", {
     name: /^(Follow thread|Unfollow thread)$/,
   });
+  // A preview offers no read state, and the only joined link is the viewer's
+  // own reply, which can never be unread.
+  await expect(readAction).toHaveCount(0);
   if (joined) {
-    await expect(readAction).toBeVisible();
     const wasFollowing = (await followAction.textContent()).includes(
       "Unfollow",
     );
@@ -80,10 +84,22 @@ async function readPermalink(page, app, messageId, joined = false) {
       }),
     ).toBeVisible();
   } else {
-    await expect(readAction).toHaveCount(0);
     await expect(followAction).toHaveCount(0);
   }
   await page.keyboard.press("Escape");
+  // Let the message menu close before the next one opens, so only one is up.
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  if (!joined) {
+    await page
+      .getByRole("button", { name: "Channel actions", exact: true })
+      .click();
+    await expect(page.getByRole("menu")).toBeVisible();
+    await expect(
+      page.getByRole("menuitem", { name: "View pinned messages", exact: true }),
+    ).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("menu")).toHaveCount(0);
+  }
 }
 
 function expectNotJoined(app) {
@@ -176,6 +192,7 @@ test.describe("Guest-default permalinks", () => {
 test("a joined guest can read and leave without receiving a composer or Join prompt", async ({
   page,
   app,
+  context,
 }) => {
   await page.goto(app.origin);
   await openPage(page, "Messages");
@@ -203,6 +220,50 @@ test("a joined guest can read and leave without receiving a composer or Join pro
   await expect(
     page.getByText("Start the conversation below.", { exact: true }),
   ).toHaveCount(0);
+  // With no composer, a details message still expands in place, and media
+  // opened from it closes on Escape.
+  await context.route("**/api/relay/primary/media?**", (route) =>
+    route.fulfill({
+      path: fileURLToPath(
+        new URL("../fixtures/attachment-media/portrait.png", import.meta.url),
+      ),
+      contentType: "image/png",
+    }),
+  );
+  app.append(
+    "primary",
+    readerChannelId,
+    `Guest findings\n\n${"More of it follows here. ".repeat(30)}`,
+    true,
+    false,
+    undefined,
+    undefined,
+    [
+      ["audience", "details"],
+      ["imeta", "url https://primary.example/media/photo.png", "m image/png"],
+    ],
+  );
+  const findings = page
+    .locator("[data-message-id]")
+    .filter({ hasText: "Guest findings" });
+  await findings
+    .getByRole("button", { name: "Show more", exact: true })
+    .click();
+  await expect(
+    findings.getByRole("button", { name: "Show less", exact: true }),
+  ).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await findings
+    .getByRole("link", { name: "Open image attachment", exact: true })
+    .click();
+  const closeViewer = page.getByRole("button", {
+    name: "Close fullscreen viewer",
+    exact: true,
+  });
+  await expect(closeViewer).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(closeViewer).toHaveCount(0);
+  await expect(findings).toBeVisible();
   await page
     .getByRole("button", { name: "Channel actions", exact: true })
     .click();
@@ -250,12 +311,12 @@ test("a joined guest can read and leave without receiving a composer or Join pro
   await expect(
     canvas.getByRole("article", { name: "Saved Canvas" }),
   ).toBeVisible();
-  await canvas.getByRole("tab", { name: "Edit", exact: true }).click();
+  await openCanvasSource(canvas);
   await expect(editor).toBeEnabled();
   await expect(editor).toHaveJSProperty("readOnly", true);
   await expect(
     canvas.getByRole("button", { name: "Save Canvas", exact: true }),
-  ).toBeDisabled();
+  ).toHaveCount(0);
   await expect(
     canvas.getByText("Canvas is read-only.", { exact: true }),
   ).toBeVisible();

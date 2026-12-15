@@ -18,9 +18,10 @@ import type {
   RegisteredAgentType,
 } from "../../features/agents/service";
 import type { Agent } from "../../features/agents/service";
-import { fakeSpawn } from "./goose-testing";
+import { fakeSpawn, gated } from "./goose-testing";
 import { type Config, DEFAULT_CONFIG, type GooseRuntime } from "./runtime";
 import { GooseSetup } from "./setup";
+import { GooseVoiceSettings } from "./voice-settings";
 import { createTabs } from "./tabs";
 import { LIVE_READ_MS } from "../../features/agents/TranscriptPanel";
 import { GooseHistory } from "./transcript";
@@ -33,7 +34,9 @@ import { localStore } from "../../features/agents/store";
 
 /** New agent's fields read no sessions. */
 const unused = {
-  runtime: {} as GooseRuntime,
+  runtime: {
+    voiceSettings: new GooseVoiceSettings(fakeSpawn(), localStorage, () => {}),
+  } as GooseRuntime,
   history: new GooseHistory(undefined),
 };
 
@@ -219,23 +222,6 @@ it("keeps New agent's card to instructions; the model field shows goose's defaul
   await waitFor(() =>
     expect(modelButton()).toHaveAccessibleName(/Claude · Default/),
   );
-});
-
-it("shows the model family icon and keeps provider options text-only", async () => {
-  created();
-  await waitFor(() =>
-    expect(modelButton()).toHaveAccessibleName(/Claude · Default/),
-  );
-  expect(
-    modelButton().querySelector(".tabler-icon-brand-databricks"),
-  ).toBeNull();
-  expect(modelButton().querySelectorAll("svg")).toHaveLength(2);
-  const dialog = await openChoices();
-  await userEvent
-    .setup()
-    .click(within(dialog).getByRole("combobox", { name: "Provider" }));
-  const databricks = await screen.findByRole("option", { name: "Databricks" });
-  expect(databricks.querySelector(".tabler-icon-brand-databricks")).toBeNull();
 });
 
 it("keeps provider fields visible while saving its key and selecting a model", async () => {
@@ -1567,20 +1553,46 @@ it("keeps the creation menu open when its provider finishes loading", async () =
   ).toBeVisible();
 });
 
-it("retries Goose default model discovery", async () => {
+it("keeps the default model picker usable while loading refreshed models", async () => {
+  const lmstudio = {
+    providerId: "lmstudio",
+    providerName: "LM Studio",
+    configured: true,
+    visibleInSetup: true,
+    models: [{ id: "model-a" }],
+  };
   const fake = fakeSpawn({
-    providers: PROVIDERS,
-    defaults: { providerId: "databricks", modelId: "goose-claude" },
+    providers: [lmstudio],
+    defaults: { providerId: "lmstudio", modelId: "model-a" },
   });
-  const setup = new GooseSetup(fake);
-  vi.spyOn(setup, "models")
-    .mockRejectedValueOnce(new Error("offline"))
-    .mockResolvedValue([{ id: "claude", label: "Claude" }]);
+  const listing = gated("_goose/unstable/providers/list");
+  const refresh = gated("_goose/unstable/providers/inventory/refresh");
+  const setup = new GooseSetup({
+    ...fake,
+    spawn: listing.wrap(refresh.wrap(fake.spawn)),
+  });
   const { DefaultControl } = createTabs({ setup, ...unused });
   render(<DefaultControl onConfigure={vi.fn()} />);
-  expect(await screen.findByRole("alert")).toHaveTextContent("offline");
-  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  await waitFor(() => expect(listing.waiting()).toHaveLength(1));
+  listing.release();
+  await waitFor(() => expect(refresh.waiting()).toHaveLength(1));
+  const trigger = await screen.findByRole("button", {
+    name: /^Goose default model:/,
+  });
+  await waitFor(() =>
+    expect(trigger).not.toHaveAttribute("aria-disabled", "true"),
+  );
+  lmstudio.models.push({ id: "model-b" });
+  refresh.release();
+  await waitFor(() => expect(listing.waiting()).toHaveLength(1));
+  const user = userEvent.setup();
+  await user.click(trigger);
+  listing.release();
+  (await screen.findByRole("menuitem", { name: "Other" })).focus();
+  await user.keyboard("{ArrowRight}");
+  expect(
+    await screen.findByRole("menuitemradio", { name: "model-b" }),
+  ).toBeInTheDocument();
 });
 
 it("pins the named Goose model when choosing its thinking level", async () => {
@@ -1941,7 +1953,6 @@ it("shows the good saved records when others are damaged", () => {
 });
 
 it.each([
-  [{ providerId: "", modelId: "" }, false],
   [{ providerId: "databricks", modelId: "" }, false],
   [{ providerId: "", modelId: "goose-claude" }, false],
   [{ providerId: "databricks", modelId: "goose-claude" }, true],

@@ -11,6 +11,7 @@ import {
   snapshotJson,
   snapshotPng,
 } from "../../features/agents/agent-share";
+import { snapshotAttention } from "../../features/agents/snapshot-attention";
 import type { Agent, RegisteredAgentType } from "../../features/agents/service";
 import { cardModel, drawShareCard } from "../../features/agents/share-card";
 import { agentCardColor } from "../../features/agents/agent-card-color";
@@ -235,6 +236,8 @@ export function AgentShareDialog({
     | "failed"
   >();
   const [targets, setTargets] = useState<ShareTarget[]>([]);
+  // Each finished send lists who is still chosen first again.
+  const [sends, setSends] = useState(0);
   const [query, setQuery] = useState("");
   const search = useRef<HTMLInputElement>(null);
   // The read failed; clearing it reads again.
@@ -319,11 +322,18 @@ export function AgentShareDialog({
     if (wanted === undefined || wanted === listed) return onClose();
     if (await share(wanted, "done")) onClose();
   };
+  // Only an exported JSON file carries the agent's attention: a card sent to
+  // people or a channel shares the agent, not what wakes it.
   const file = async (as: "png" | "json") =>
     definition &&
     (as === "png"
       ? snapshotPng(definition, (await cardArt(agent, type, session))?.bytes)
-      : new Blob([snapshotJson(definition)], { type: "application/json" }));
+      : new Blob(
+          [snapshotJson(definition, snapshotAttention(agent.attention))],
+          {
+            type: "application/json",
+          },
+        ));
   // biome-ignore lint/correctness/useExhaustiveDependencies: A changed agent or picture is drawn again.
   useEffect(() => setCard(undefined), [current, agent.picture]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: Drawn once per agent and picture, not again whenever the agent's record re-renders.
@@ -480,6 +490,9 @@ export function AgentShareDialog({
       notify(`Sent ${agent.name} to ${names(delivered)}.`, "success");
     // What it couldn't reach stays chosen, to try again.
     setTargets(failed);
+    setSends((count) => count + 1);
+    // A search hides Chosen; clear it so who it couldn't reach shows.
+    if (failed.length) setQuery("");
     if (failed.length)
       setError(
         `Couldn’t send to ${names(failed)}. ${reasons.size === 1 ? [...reasons][0] : "Try again."}`,
@@ -576,7 +589,7 @@ export function AgentShareDialog({
             disabled={busy || !definition}
             onClick={() => void send()}
           >
-            Send
+            {`Send to ${targets.length}`}
           </Button>
         ) : (
           <Button
@@ -650,6 +663,7 @@ export function AgentShareDialog({
             session={session}
             query={query}
             chosen={targets}
+            sends={sends}
             disabled={busy || !definition}
             inputRef={search}
             onQueryChange={setQuery}

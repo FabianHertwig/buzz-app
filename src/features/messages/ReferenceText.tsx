@@ -1,6 +1,10 @@
+import { publishStable } from "../../shared/freeze-array.ts";
+import { checkedHandle } from "./profile-mentions";
 import { useChannelIdentityNames } from "../identity-names/react";
 import { useMemo, useSyncExternalStore, type ReactNode } from "react";
 import { AtIcon, RobotIcon } from "../../shared/design-system/icons/index";
+import { Avatar } from "../../shared/design-system/ui/Avatar";
+import { avatarMedia } from "../../shared/avatar-source";
 import type { RelaySession } from "../relay/session";
 import type { ComposerSession } from "./composer-session";
 import type { ChannelList, ChannelSummary, Profile } from "../relay/contracts";
@@ -13,16 +17,38 @@ import { profileKey } from "../profiles/target";
 import styles from "../../shared/InlineReference.module.css";
 
 const emptyProfiles: ReadonlyMap<string, Profile> = new Map();
+/** Each directory snapshot's verified usernames, with how many people hold
+ * each, built once per snapshot rather than once per chip. */
+const handleHolders = new WeakMap<
+  ReadonlyMap<string, Profile>,
+  ReadonlyMap<string, number>
+>();
+function holdersOf(profiles: ReadonlyMap<string, Profile>) {
+  let holders = handleHolders.get(profiles);
+  if (!holders) {
+    const counts = new Map<string, number>();
+    for (const profile of profiles.values()) {
+      const username = profile.verified?.username;
+      if (username) counts.set(username, (counts.get(username) ?? 0) + 1);
+    }
+    handleHolders.set(profiles, counts);
+    holders = counts;
+  }
+  return holders;
+}
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 /** A mention chip's contents. The icon stays with the first character, so a
- * chip at a line end never strands its icon; the rest wraps within the message. */
+ * chip at a line end never strands its icon; the rest wraps within the message.
+ * With a picture, the identity's avatar takes the icon's place. */
 export function MentionLabel({
   agent,
   label,
+  avatar,
 }: {
   agent: boolean;
   label: string;
+  avatar?: string | undefined;
 }) {
   const Icon = agent ? RobotIcon : AtIcon;
   const lead = graphemes.segment(label).containing(0)?.segment ?? "";
@@ -30,7 +56,20 @@ export function MentionLabel({
     <>
       <span className={styles.lead}>
         <span role="img" aria-label={agent ? "agent @" : "@"}>
-          <Icon aria-hidden="true" className={styles.icon} />
+          {avatar ? (
+            <span className="inline-chip-avatar">
+              <Avatar
+                src={avatar}
+                alt=""
+                fallback={label}
+                fallbackContent={<Icon aria-hidden="true" />}
+                size="fill"
+                shape={agent ? "squircle" : "circle"}
+              />
+            </span>
+          ) : (
+            <Icon aria-hidden="true" className={styles.icon} />
+          )}
         </span>
         {lead}
       </span>
@@ -50,23 +89,65 @@ export function ProfileMention({
   viewer,
   resolveName,
   onOpen,
+  signed = false,
+  reference = false,
+  handles,
+  media,
 }: {
   text: string;
   target: string;
+  /** Bound from signed prose, not an explicit profile link. */
+  signed?: boolean;
+  /** Named by a reference tag only: the message didn't notify them. */
+  reference?: boolean;
+  /** Verified handles a frozen copy carries, ahead of live profiles. */
+  handles?: ReadonlyMap<string, string> | undefined;
   profiles: ReadonlyMap<string, Profile>;
   agents: AgentLibrary["identities"];
   viewer: string | undefined;
   resolveName: (pubkey: string, fallback: string) => string;
   onOpen?: ((target: string) => unknown) | undefined;
+  /** Without it the chip keeps its icon. */
+  media?: ((url: string, size: "small") => string | undefined) | undefined;
 }) {
   const key = profileKey(target);
   const agent =
     !!key &&
     (agents.some((entry) => entry.pubkey === key) ||
       !!profiles.get(key)?.isAgent);
-  // A namesake-qualified span shows its name; its target is the key.
+  // A namesake-qualified span shows its name; its target is the key. Signed
+  // prose naming a handle this device verified for the key reads as written,
+  // unless someone else known holds that handle too: then the resolved name
+  // tells them apart. A handle only a forward claims is the forwarder's
+  // word, so it never labels the key; the key's own name does.
   const shown = text.slice(1).replace(/ \([a-f0-9]{64}\)$/i, "");
-  const label = key ? resolveName(key, shown) : shown;
+  const handle = shown.toLowerCase();
+  const verified = !!key && checkedHandle(profiles.get(key)) === handle;
+  const asWritten =
+    signed &&
+    verified &&
+    shown === text.slice(1) &&
+    // The holder counts once; anyone else known with the handle shares it.
+    (holdersOf(profiles).get(handle) ?? 0) <= 1;
+  const claimed = !!key && !verified && handles?.get(key) === handle;
+  // A username only cached here may be stale, so it isn't the fallback name.
+  const unchecked =
+    !!key && !verified && profiles.get(key)?.verified?.username === handle;
+  const label = !key
+    ? shown
+    : asWritten
+      ? shown
+      : resolveName(
+          key,
+          claimed
+            ? key.slice(0, 10)
+            : unchecked
+              ? (profiles.get(key)?.name ?? shown)
+              : shown,
+        );
+  const avatar = key
+    ? avatarMedia(profiles.get(key)?.picture, media)
+    : undefined;
   const Mention = onOpen ? "button" : "span";
   // Selection copy reads the identity and the whole label (selection-copy.ts).
   return (
@@ -75,8 +156,11 @@ export function ProfileMention({
       className={styles.link}
       data-mention-kind={agent ? "agent" : "person"}
       data-mention-self={key && key === viewer ? "" : undefined}
+      data-mention-reference={reference ? "" : undefined}
+      title={reference ? `${label} wasn't notified` : undefined}
       data-profile-target={target}
       data-mention-name={label}
+      data-mention-avatar={avatar ? "" : undefined}
       aria-label={onOpen ? `View ${label} profile` : undefined}
       onClick={
         onOpen
@@ -87,7 +171,7 @@ export function ProfileMention({
           : undefined
       }
     >
-      <MentionLabel agent={agent} label={label} />
+      <MentionLabel agent={agent} label={label} avatar={avatar} />
     </Mention>
   );
 }
@@ -96,7 +180,7 @@ export type ReferenceChannel = Pick<
   ChannelSummary,
   "id" | "name" | "channelType" | "private" | "archived"
 >;
-const emptyChannels: readonly ReferenceChannel[] = [];
+const emptyChannels: readonly ReferenceChannel[] = Object.freeze([]);
 const emptyAgents: AgentLibrary["identities"] = [];
 export const emptyReferenceDirectory = {
   profiles: emptyProfiles,
@@ -158,7 +242,7 @@ function referenceChannels(queries: ChannelLists) {
       .filter((channel) => !channel.archived)
       .map((channel) => channel.name),
   );
-  const named = open.length
+  const combined = open.length
     ? retained(
         [
           ...channels,
@@ -169,6 +253,10 @@ function referenceChannels(queries: ChannelLists) {
         prior?.named,
       )
     : channels;
+  const named =
+    combined === prior?.named || combined === channels
+      ? combined
+      : publishStable(combined);
   const entry = { list, open, channels, named };
   referenced.set(queries, entry);
   return entry;
@@ -217,8 +305,9 @@ export function useReferenceDirectory(
 export function channelForLink(
   url: string,
   channels: readonly ReferenceChannel[],
+  communityOrigin?: string,
 ) {
-  const parsed = parseBuzzLink(url);
+  const parsed = parseBuzzLink(url, communityOrigin);
   const target = parsed?.format === "legacy" ? parsed : undefined;
   return target && channels.find((item) => item.id === target.channelId);
 }
@@ -226,9 +315,10 @@ export function channelForLink(
 export function channelLinkLabel(
   url: string,
   channels: readonly ReferenceChannel[],
+  communityOrigin?: string,
 ) {
-  const channel = channelForLink(url, channels);
-  const parsed = parseBuzzLink(url);
+  const channel = channelForLink(url, channels, communityOrigin);
+  const parsed = parseBuzzLink(url, communityOrigin);
   const target = parsed?.format === "legacy" ? parsed : undefined;
   return channel
     ? `${channel.channelType === "dm" || target?.messageId ? "" : "#"}${channel.name}`
@@ -275,6 +365,13 @@ export function ReferenceText({
         {renderText(text.slice(offset, reference.start))}
       </span>,
     );
+    const avatar =
+      reference.kind === "channel"
+        ? undefined
+        : avatarMedia(
+            directory.profiles.get(reference.id)?.picture,
+            session?.media,
+          );
     const label =
       reference.kind === "channel"
         ? reference.label.slice(1)
@@ -298,9 +395,14 @@ export function ReferenceText({
           className={styles.link}
           data-mention-kind={reference.kind}
           data-mention-self={reference.id === session?.viewer ? "" : undefined}
+          data-mention-avatar={avatar ? "" : undefined}
           title={`${reference.kind === "agent" ? "Agent" : "Person"}: ${label}\n${reference.id}`}
         >
-          <MentionLabel agent={reference.kind === "agent"} label={label} />
+          <MentionLabel
+            agent={reference.kind === "agent"}
+            label={label}
+            avatar={avatar}
+          />
         </span>
       ),
     );

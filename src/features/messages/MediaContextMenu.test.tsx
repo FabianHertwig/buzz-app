@@ -207,6 +207,7 @@ it("copies the browser original, never the thumbnail under the press", async () 
   await userEvent.click(screen.getByRole("menuitem", { name: "Copy image" }));
   expect(copyImageToClipboard).toHaveBeenCalledWith(
     screen.getByAltText("Original"),
+    proxy,
   );
 });
 

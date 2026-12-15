@@ -9,6 +9,7 @@ import { channelRowKind as messageKind } from "./membership";
 import { compareMessages, eventMs, MessageClock } from "./message-order";
 import { relayedFromClaim } from "./relayed-from";
 import { threadReference } from "./thread-reference";
+import { freezeArray } from "../../shared/freeze-array.ts";
 const PARENT_OVERLAY_DEPTH = 2;
 const CHILD_OVERLAY_DEPTH = 1;
 
@@ -18,7 +19,10 @@ export class MessageProjection {
   private overlays = new Map<string, Set<string>>();
   private messages = new Map<string, ChannelMessage>();
   private deliveries = new Map<string, OutgoingEvent>();
-  private owners = new Map<string, string>();
+  private owners = new Map<
+    string,
+    { author: string | undefined; relayed: string | undefined }
+  >();
   /** This client's reply sends that no relay summary has counted yet. A send
    * `sending` or `failed` when first retained is known to be uncounted: the
    * relay never committed a rejected send, which its row keeps visible for
@@ -33,7 +37,7 @@ export class MessageProjection {
    * relay's. */
   private pending = new Set<string>();
   private vouched = new Set<string>();
-  private rows: readonly ChannelMessage[] = Object.freeze([]);
+  private rows: readonly ChannelMessage[] = freezeArray([]);
   constructor(
     private channelId: string,
     private relayAuthor: string,
@@ -49,22 +53,35 @@ export class MessageProjection {
     events: readonly EventData[],
     operations: readonly OutgoingEvent[],
   ) {
-    const next = new Map(events.map((event) => [event.id, event]));
+    const next = new Map<string, EventData>();
+    const fresh: EventData[] = [];
+    let messages = 0;
+    for (const event of events) {
+      const first = !next.has(event.id);
+      next.set(event.id, event);
+      if (!first) continue;
+      if (messageKind(event.kind)) messages++;
+      if (!this.inputs.has(event.id)) fresh.push(event);
+    }
     const deliveries = new Map(operations.map((item) => [item.event.id, item]));
     const affected = new Set<string>();
     for (const event of events) {
       if (!messageKind(event.kind)) continue;
       // A relayed row is the agent's only while the author owns that agent.
       const relayed = relayedFromClaim(event)?.agent;
-      const owner = [
-        this.agentOwner?.(messageAuthor(event, this.signingAuthority)),
-        relayed && this.agentOwner?.(relayed),
-      ].join(":");
-      if (this.owners.get(event.id) !== owner) affected.add(event.id);
-      this.owners.set(event.id, owner);
+      const author = this.agentOwner?.(
+        messageAuthor(event, this.signingAuthority),
+      );
+      const relayedOwner = relayed ? this.agentOwner?.(relayed) : undefined;
+      const owner = this.owners.get(event.id);
+      if (!owner || owner.author !== author || owner.relayed !== relayedOwner) {
+        affected.add(event.id);
+        this.owners.set(event.id, { author, relayed: relayedOwner });
+      }
     }
-    for (const id of this.owners.keys())
-      if (!next.has(id)) this.owners.delete(id);
+    if (this.owners.size > messages)
+      for (const id of this.owners.keys())
+        if (!next.has(id)) this.owners.delete(id);
     // A reply also targets its thread root: the root's reply count folds from it.
     const targets = (event: EventData) => {
       if (!messageKind(event.kind))
@@ -77,20 +94,21 @@ export class MessageProjection {
     const parents = (event: EventData) =>
       targets(event).filter((target) => target !== event.id);
     const summarized = new Set<string>();
-    for (const [id, event] of this.inputs) {
-      if (next.has(id)) continue;
-      this.pending.delete(id);
-      this.vouched.delete(id);
-      for (const target of targets(event)) {
-        affected.add(target);
-        const refs = this.overlays.get(target);
-        refs?.delete(id);
-        if (!refs?.size) this.overlays.delete(target);
+    if (this.inputs.size + fresh.length > next.size)
+      for (const [id, event] of this.inputs) {
+        if (next.has(id)) continue;
+        this.pending.delete(id);
+        this.vouched.delete(id);
+        for (const target of targets(event)) {
+          affected.add(target);
+          const refs = this.overlays.get(target);
+          refs?.delete(id);
+          if (!refs?.size) this.overlays.delete(target);
+        }
       }
-    }
-    for (const [id, event] of next) {
+    for (const event of fresh) {
+      const { id } = event;
       // Stable event IDs identify immutable payloads, including unsigned local intent.
-      if (this.inputs.has(id)) continue;
       if (messageKind(event.kind)) {
         this.clock.observe(this.channelId, eventMs(event));
         const delivery = deliveries.get(id)?.delivery;
@@ -198,7 +216,7 @@ export class MessageProjection {
               this.messages.set(id, this.withDelivery(row, deliveries.get(id)));
             else this.messages.delete(id);
           }
-          this.rows = Object.freeze(
+          this.rows = freezeArray(
             collapseHuddleCards(
               [...this.messages.values()],
               this.relayAuthor,
@@ -241,7 +259,7 @@ export class MessageProjection {
     if (!row) return;
     const next = this.withDelivery(row, item);
     this.messages.set(id, next);
-    this.rows = Object.freeze(
+    this.rows = freezeArray(
       this.rows.map((old) => (old.id === id ? next : old)),
     );
   }

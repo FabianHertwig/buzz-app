@@ -22,6 +22,7 @@ import { Tabs } from "../../shared/design-system/ui/Tabs";
 import { ConfirmAction } from "./ConfirmAction";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
 import { WorkflowForm, type WorkflowSelection } from "./WorkflowForm";
+import type { WebhookAddressSurface } from "./WorkflowWebhookSecretDialog";
 import { conditionRowError } from "./workflowConditionExpression";
 import { draftIssue } from "./editor-model";
 import { getWorkflowActivationWarning } from "./workflowActivationWarning";
@@ -59,6 +60,7 @@ export function WorkflowEditor({
   runs,
   details,
   status,
+  webhook,
   children,
   create = false,
   chooseChannel = false,
@@ -82,6 +84,8 @@ export function WorkflowEditor({
   runs?: ReactNode;
   details?: ReactNode;
   status?: ReactNode;
+  /** The saved webhook address, worded for the surface it appears on. */
+  webhook?: ((surface: WebhookAddressSurface) => ReactNode) | undefined;
   children?: ReactNode;
   create?: boolean;
   chooseChannel?: boolean;
@@ -169,18 +173,19 @@ export function WorkflowEditor({
         : chooseChannel
           ? "Choose a channel before editing."
           : !fields.editable
-            ? "Correct the YAML before changing the name or configuration."
+            ? "Correct the YAML before changing the name or enabling or disabling this workflow."
             : undefined));
   const enableReason = fields.enabled === false ? enableBlocked : undefined;
+  // Run history is read only in the Runs tab, which replaces this row, so the
+  // editor cannot say here whether a run is in progress.
+  const enableDescription =
+    enableReason ??
+    // In YAML view the status line directly below already shows the reason.
+    (mode === "form" || readOnly ? controlReason : undefined);
   const enableSwitch = fields.editable ? (
     <SwitchPreferenceRow
-      label="Enabled in configuration"
-      description={
-        enableReason ??
-        // In YAML view the status line directly below already shows the reason.
-        (mode === "form" || readOnly ? controlReason : undefined) ??
-        "Configuration changes apply on save. Turning off does not confirm runs have stopped or cancel active runs."
-      }
+      label="Enabled"
+      {...(enableDescription ? { description: enableDescription } : {})}
       checked={fields.enabled !== false}
       disabled={disabled || !!enableReason}
       onCheckedChange={(enabled) =>
@@ -328,6 +333,7 @@ export function WorkflowEditor({
               disabled={disabled}
               selection={selection}
               onSelect={setSelection}
+              webhook={webhook?.("trigger-settings")}
               overview={
                 <div className="workflow-form">
                   <Field
@@ -396,6 +402,8 @@ export function WorkflowEditor({
                 />
               </Field>
               {enableSwitch}
+              {/* The saved address shows here too; it's the only place for definitions Form mode can't show. */}
+              {webhook?.("yaml")}
               {details}
             </div>
           )}

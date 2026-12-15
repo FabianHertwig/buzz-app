@@ -131,8 +131,8 @@ export const wakeLands = (wake: ConversationWake, topLevel: boolean) =>
 export const unframed = (text: string) =>
   text
     .replace(
-      /(?<![^\n])<(buzz-event|new-message-arrived-while-you-were-working)>/g,
-      "<\\$1>",
+      /(?<![^\n])<(buzz-event|new-message-arrived-while-you-were-working)(?![\w-])/g,
+      "<\\$1",
     )
     .replace(
       /<(\/?)(owner-section|plugin-section|base-section-updates)\b/gi,

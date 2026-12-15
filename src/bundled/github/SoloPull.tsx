@@ -9,7 +9,7 @@ import { useRelayConnection } from "../../features/relay/react";
 import type { ChatIconProps } from "../../features/conversation/service";
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
-import { useChannelList } from "../../features/relay/react";
+import { useChannelRoster } from "../../features/relay/react";
 import { useAgentOwnerEvidence } from "../../features/profiles/useAgentOwnerEvidence";
 import { linksSolo, writeLink, type SoloPulls } from "./solo-pull";
 import { describePull, pullTone, stateIcons } from "./pull-state-view";
@@ -45,7 +45,7 @@ export function SoloPullLauncher({
   pullsFor(session: RelaySession): SoloPulls;
 }) {
   const connection = useRelayConnection(relay);
-  const list = useChannelList(connection.session.channels);
+  const list = useChannelRoster(connection.session.channels);
   if (
     list.channels.find((channel) => channel.id === context.channelId)
       ?.channelType !== "solo" ||
@@ -105,7 +105,7 @@ export function SessionPullLauncher({
   );
 }
 
-function useSoloPull(pulls: SoloPulls, channelId: string) {
+export function useSoloPull(pulls: SoloPulls, channelId: string) {
   const subscribe = useCallback(
     (listener: () => void) => pulls.watch(channelId, listener),
     [pulls, channelId],
@@ -172,7 +172,7 @@ function SessionPullLink({
   channelId: string;
   url: string;
 }) {
-  const list = useChannelList(session.channels);
+  const list = useChannelRoster(session.channels);
   const linked = useSoloPull(pulls, channelId)?.url === url;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -224,7 +224,7 @@ export function SoloPullMenu({
   channelId: string;
 }) {
   const pull = useSoloPull(pulls, channelId);
-  const list = useChannelList(session.channels);
+  const list = useChannelRoster(session.channels);
   const [busy, setBusy] = useState(false);
   const notify = useToastNotification();
   const channel = list.channels.find((item) => item.id === channelId);

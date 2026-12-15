@@ -38,6 +38,13 @@ vi.mock("../relay/outbox-storage", () => ({
   purgeOutboxStorage: (scope: string) => record("outbox", scope),
 }));
 
+vi.mock("../agents/session-usage", () => ({
+  purgeUsageCache: (scope: string) =>
+    typeof indexedDB === "undefined"
+      ? Promise.resolve()
+      : record("usage", scope),
+}));
+
 vi.mock("../messages/solo-model-picks-storage", () => ({
   purgeSoloModelPicks: (scope: string) =>
     typeof indexedDB === "undefined"
@@ -59,6 +66,8 @@ const kept = "https://kept.example";
 const receipt = (scope: string) => `buzz-channel-setup.v2:${scope}:general`;
 const reactions = (scope: string) => `buzz.quick-reactions.v1:${scope}`;
 const follows = (scope: string) => `buzz.thread-follows.v1:${scope}`;
+const timeZoneAnswer = (scope: string) =>
+  `buzz-time-zone-change-answered.v1:${scope}`;
 
 afterEach(() => {
   cleanup();
@@ -90,7 +99,13 @@ it("forgets every store partitioned to the left community and viewer, and nothin
   localStorage.setItem(receipt(`${kept}:${viewer}`), "1");
   localStorage.setItem(follows(scope), "[]");
   localStorage.setItem(follows(`${kept}:${viewer}`), "[]");
+  localStorage.setItem(timeZoneAnswer(scope), "Europe/Paris");
+  localStorage.setItem(timeZoneAnswer(`${kept}:${viewer}`), "Europe/Paris");
   expect(await purgeCommunityDeviceState(origin, viewer)).toEqual([]);
+  expect(localStorage.getItem(timeZoneAnswer(scope))).toBeNull();
+  expect(localStorage.getItem(timeZoneAnswer(`${kept}:${viewer}`))).toBe(
+    "Europe/Paris",
+  );
   expect(
     localStorage.getItem(localCommunityNameKey(origin, viewer)),
   ).toBeNull();
@@ -151,6 +166,7 @@ it("purges the relay's heads, read state and outbox for the exact partition, in 
     ["heads.clear"],
     ["heads.close"],
     ["saved images", origin],
+    ["usage", `${origin}:${viewer}`],
     ["read state", `${origin}:${viewer}`],
     ["outbox", `${origin}:${viewer}`],
     ["artifacts", viewer, origin],
@@ -190,6 +206,7 @@ it("reports each failed relay store by name, closes heads and still clears the o
     "heads.clear",
     "heads.close",
     "saved images",
+    "usage",
     "read state",
     "outbox",
     "artifacts",

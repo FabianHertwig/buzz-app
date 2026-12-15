@@ -1315,6 +1315,31 @@ it("connects at once to a community the person asked to join from the app", asyn
   expect(t.select).not.toHaveBeenCalled();
 });
 
+it("an empty switcher says communities may be under another identity, and Check your identity opens Settings → Identity", async () => {
+  const h = harness();
+  h.update({ selected: null, memberships: [] });
+  rtlRender(
+    <CommunityPicker
+      communities={h.communities}
+      onOpenTarget={h.onOpenTarget}
+    />,
+    { wrapper: ToastProvider },
+  );
+  const user = userEvent.setup();
+  await user.click(switcher());
+  expect(screen.getByText(/Don’t see your communities\?/)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Check your identity" }));
+  expect(h.onOpenTarget).toHaveBeenCalledExactlyOnceWith({
+    version: 1,
+    kind: "settings",
+    section: "identity",
+  });
+  // A saved community retires the hint.
+  h.update({ memberships: [{ id: primary, name: "Primary" }] });
+  await user.click(switcher());
+  expect(screen.queryByText(/Don’t see your communities\?/)).toBeNull();
+});
+
 it("labels the existing picker Communities only while no community is saved", async () => {
   const h = harness();
   h.update({ selected: null, memberships: [] });
@@ -1373,6 +1398,9 @@ it("shows only the active community until opened and routes creation through Hos
   const popup = await screen.findByRole("dialog", { name: "Switch community" });
   expect(within(popup).getAllByRole("button").at(-1)).toHaveTextContent(
     "Create community",
+  );
+  await waitFor(() =>
+    expect(popup.contains(document.activeElement)).toBe(true),
   );
   await user.keyboard("{End}");
   expect(
@@ -1436,7 +1464,12 @@ it("returns focus to the trigger when the host reopens the switcher after a choi
   // The host opens the switcher without its trigger; a dismissal without a
   // choice still returns focus to the trigger, not to the earlier destination.
   await user.click(screen.getByRole("button", { name: "Choose a community" }));
-  await screen.findByRole("dialog", { name: "Switch community" });
+  const reopened = await screen.findByRole("dialog", {
+    name: "Switch community",
+  });
+  await waitFor(() =>
+    expect(reopened.contains(document.activeElement)).toBe(true),
+  );
   await user.keyboard("{Escape}");
   await waitFor(() =>
     expect(

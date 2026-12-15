@@ -28,6 +28,7 @@ it("binds collection ownership to the calling plugin and fences scope changes", 
   expect(() => root.artifactStorage.open(definition)).toThrow("needs a plugin");
   // Storage is the external boundary here; browser tests exercise its real transactions.
   const get = vi.fn(async () => undefined);
+  const getMany = vi.fn(async () => [undefined]);
   const close = vi.fn();
   const scopeDescriptor = Object.freeze({
     viewer: "viewer",
@@ -35,12 +36,15 @@ it("binds collection ownership to the calling plugin and fences scope changes", 
     partition: "https://relay.test:viewer",
   });
   const refreshError = vi.fn(async () => null);
+  const pageMatching = vi.fn(async () => ({ entries: [] }));
   const stopChanges = vi.fn();
   const subscribeChanges = vi.fn(() => stopChanges);
   const collection = {
     get,
+    getMany,
     close,
     refreshError,
+    pageMatching,
     subscribeChanges,
     scope: scopeDescriptor,
   };
@@ -77,11 +81,24 @@ it("binds collection ownership to the calling plugin and fences scope changes", 
   expect(refreshError).toHaveBeenCalledOnce();
   await handle.get("task");
   expect(get).toHaveBeenCalledWith("task");
+  expect(await handle.getMany?.(["task"])).toEqual([undefined]);
+  expect(getMany).toHaveBeenCalledWith(["task"]);
+  const query = {
+    index: "all",
+    value: "",
+    membership: { index: "search", value: "term" },
+  };
+  expect(await handle.pageMatching?.(query)).toEqual({ entries: [] });
+  const inFlight = handle.pageMatching?.(query);
+  const batchInFlight = handle.getMany?.(["task"]);
   scope = { viewer: "other", selected: "https://relay.test" };
+  await expect(inFlight).rejects.toThrow("scope changed");
+  await expect(batchInFlight).rejects.toThrow("scope changed");
   expect(() => handle.subscribeChanges?.(changed)).toThrow("scope changed");
   for (const listener of subscribers) listener();
   expect(listener.mock.calls[0]?.[0].signal.aborted).toBe(true);
   expect(close).toHaveBeenCalled();
   expect(() => handle.get("task")).toThrow("scope changed");
+  expect(() => handle.getMany?.(["task"])).toThrow("scope changed");
   await root.fiber.dispose();
 });

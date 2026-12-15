@@ -236,6 +236,7 @@ it("keeps the specific panel ahead of a catch-all after it is disabled and re-en
 });
 
 it("validates and freezes launcher metadata without changing target resolution", async () => {
+  const rowEligible = () => true;
   const root = new Context();
   root.provide("pluginStatus", {
     isActive: () => true,
@@ -282,16 +283,59 @@ it("validates and freezes launcher metadata without changing target resolution",
       {},
       { label: "", eligible: () => true },
       { label: "Usage", eligible: true },
+      ...[
+        null,
+        {},
+        { text: " " },
+        { text: "x".repeat(41) },
+        { text: "A\nB" },
+        { text: "Usage", eligible: true },
+      ].map((rowButton) => ({
+        label: "Usage",
+        eligible: () => true,
+        rowButton,
+      })),
     ]) {
       expect(() =>
         ctx.panels.register({ ...base, channelMenu } as never),
       ).toThrow("channel menu");
     }
     const launcher = { icon: "/icon.png", target: "" };
-    const channelMenu = { label: "Usage", eligible: () => true };
-    ctx.panels.register({ ...base, launcher, channelMenu });
+    const channelMenu = {
+      label: "Usage",
+      eligible: () => true,
+      rowButton: { text: "Usage", eligible: rowEligible },
+    };
+    for (const linkMenu of [
+      null,
+      {},
+      { label: " " },
+      { label: "x".repeat(121) },
+      { label: "Open\nSite" },
+      { label: "Open\u202eSite" },
+      { label: "Open Site", icon: {} },
+    ]) {
+      expect(() => ctx.panels.register({ ...base, linkMenu } as never)).toThrow(
+        "link menu",
+      );
+    }
+    let label = "Open Notes";
+    const icon = () => null;
+    ctx.panels.register({
+      ...base,
+      launcher,
+      channelMenu,
+      linkMenu: {
+        get label() {
+          return label;
+        },
+        icon,
+      },
+    });
+    label = "mutated";
     launcher.icon = "/mutated.png";
     channelMenu.label = "mutated";
+    channelMenu.rowButton.text = "mutated";
   });
   await fiber.await();
   expect(panels.snapshot()[0]?.launcher).toEqual({
@@ -301,6 +345,15 @@ it("validates and freezes launcher metadata without changing target resolution",
   expect(Object.isFrozen(panels.snapshot()[0]?.launcher)).toBe(true);
   expect(panels.snapshot()[0]?.channelMenu?.label).toBe("Usage");
   expect(Object.isFrozen(panels.snapshot()[0]?.channelMenu)).toBe(true);
+  expect(panels.snapshot()[0]?.channelMenu?.rowButton).toEqual({
+    text: "Usage",
+    eligible: rowEligible,
+  });
+  expect(Object.isFrozen(panels.snapshot()[0]?.channelMenu?.rowButton)).toBe(
+    true,
+  );
+  expect(panels.snapshot()[0]?.linkMenu?.label).toBe("Open Notes");
+  expect(Object.isFrozen(panels.snapshot()[0]?.linkMenu)).toBe(true);
   expect(panels.resolve("")).toBeUndefined();
   await fiber.dispose();
   expect(panels.snapshot()).toEqual([]);
