@@ -8267,8 +8267,6 @@ export class AgentsService extends Service implements Agents {
       ...(identity.deleting && { deleting: true }),
     });
   }
-  /** What the agent starts with: its row, with each synced side's confirmed
-   * copy over it. */
   /** What buzz-agent-host's per-agent config readers fill: the synced
    * copies, each agent's config home, and the teams they found. */
   headlessConfig() {
@@ -8286,6 +8284,8 @@ export class AgentsService extends Service implements Agents {
       },
     };
   }
+  /** What the agent starts with: its row, with each synced side's confirmed
+   * copy over it. */
   /** The community whose config channel holds the agent's config: its home,
    * as every membership's row saved it, since that config applies in each
    * community it is in. Its other communities never discover, create or bind

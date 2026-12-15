@@ -16,6 +16,9 @@ import type { PairedAgent, PairedBatch } from "./pairing-payload";
  * unknown until `recover` or the owner settles it. */
 export class RollbackFailed extends Error {}
 
+/** The lock paths this process holds. */
+const held = new Set<string>();
+
 /** The host lock is held by a running pair, remove or start. */
 export class StoreLocked extends Error {
   constructor() {
@@ -67,8 +70,11 @@ export class AgentStore {
     const file = await open(path, "wx").catch(
       async (error: NodeJS.ErrnoException) => {
         if (error.code !== "EEXIST") throw error;
-        // A lock whose process is gone was left by a killed pair or remove.
-        if (alive(Number(await readFile(path, "utf8").catch(() => ""))))
+        // A lock whose process is gone was left by a killed pair or remove;
+        // one naming this process that it doesn't hold was left by a `run`
+        // that died with the same container PID.
+        const pid = Number(await readFile(path, "utf8").catch(() => ""));
+        if (pid === process.pid ? held.has(path) : alive(pid))
           throw new StoreLocked();
         await rm(path, { force: true });
         return open(path, "wx").catch((again: NodeJS.ErrnoException) => {
@@ -78,7 +84,11 @@ export class AgentStore {
     );
     await file.writeFile(String(process.pid));
     await file.close();
-    return () => rm(path, { force: true });
+    held.add(path);
+    return async () => {
+      held.delete(path);
+      await rm(path, { force: true });
+    };
   }
 
   /** Every paired agent, including those removed from the community. */

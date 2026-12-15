@@ -173,3 +173,11 @@ it("test_lock_left_by_a_dead_process_is_taken_over", async () => {
   const release = await new AgentStore(root).lock();
   await release();
 });
+
+it("test_lock_naming_this_process_is_taken_over", async () => {
+  const root = await temp();
+  await mkdir(root, { recursive: true });
+  await writeFile(join(root, ".lock"), String(process.pid));
+  const release = await new AgentStore(root).lock();
+  await release();
+});
