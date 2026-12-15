@@ -96,6 +96,8 @@ const savedConfig = {
   message_expr: "payload.title",
   message_data_expr: "payload.layout",
   group_key_expr: "payload.incident_id",
+  mentions_expr: "payload.mentions",
+  thread_key_expr: "payload.thread_group_key",
 };
 let hotkey = createTrigger();
 async function setup({
@@ -480,6 +482,30 @@ it("needs a group id for grouped updates and sends the edited expression", async
   });
 });
 
+it("sends the optional mentions and thread key expressions only when set", async () => {
+  const { webhookGateway } = await setup();
+  await ready();
+  const mentions = screen.getByRole<HTMLTextAreaElement>("textbox", {
+    name: "Mentions expression",
+  });
+  const threadKey = screen.getByRole<HTMLTextAreaElement>("textbox", {
+    name: "Thread key expression",
+  });
+  expect(mentions.value).toBe("");
+  expect(threadKey.value).toBe("");
+  fireEvent.change(mentions, { target: { value: " payload.mentions " } });
+  fireEvent.change(threadKey, {
+    target: { value: "payload.thread_group_key" },
+  });
+  create();
+
+  await waitFor(() => expect(delivery()).toContain("Webhook created"));
+  expect(webhookGateway.createIntegration.mock.calls[0]?.[1]).toMatchObject({
+    mentions_expr: "payload.mentions",
+    thread_key_expr: "payload.thread_group_key",
+  });
+});
+
 it("pre-fills PagerDuty's card layout, clears it for a provider without a preset and sends it", async () => {
   const { webhookGateway } = await setup();
   await ready();
@@ -765,6 +791,8 @@ it("registers, attests, creates the webhook, then saves the secret", async () =>
   });
   expect(first).not.toHaveProperty("secret");
   expect(first).not.toHaveProperty("channel_expr");
+  expect(first).not.toHaveProperty("mentions_expr");
+  expect(first).not.toHaveProperty("thread_key_expr");
   expect(memberAdministration.run).not.toHaveBeenCalled();
   expect(outbox.send).not.toHaveBeenCalled();
   expect(screen.getByDisplayValue(URL_)).toBeTruthy();
@@ -1365,12 +1393,16 @@ it("replaces saved expressions and retries an unconfirmed save with the same bod
       "Message expression",
       "Message data expression",
       "Group id expression",
+      "Mentions expression",
+      "Thread key expression",
     ].map((name) => field(name).value),
   ).toEqual([
     "payload.channel",
     "payload.title",
     "payload.layout",
     "payload.incident_id",
+    "payload.mentions",
+    "payload.thread_group_key",
   ]);
   const save = () =>
     detail.getByRole<HTMLButtonElement>("button", { name: "Save expressions" });
@@ -1383,6 +1415,10 @@ it("replaces saved expressions and retries an unconfirmed save with the same bod
     target: { value: "payload.summary" },
   });
   fireEvent.change(field("Message data expression"), { target: { value: "" } });
+  fireEvent.change(field("Mentions expression"), {
+    target: { value: "payload.people" },
+  });
+  fireEvent.change(field("Thread key expression"), { target: { value: "" } });
   fireEvent.click(save());
   await detail.findByText("The gateway response was lost");
   expect(field("Message expression").disabled).toBe(true);
@@ -1400,6 +1436,8 @@ it("replaces saved expressions and retries an unconfirmed save with the same bod
       message_expr: "payload.summary",
       message_data_expr: null,
       group_key_expr: "payload.incident_id",
+      mentions_expr: "payload.people",
+      thread_key_expr: null,
     },
   ]);
   expect(must(retry)[2]).toBe(must(first)[2]);

@@ -189,6 +189,8 @@ export type Expressions = Readonly<{
   message: string;
   messageData: string;
   groupId: string;
+  mentions: string;
+  threadKey: string;
 }>;
 
 const DEFAULT_CHANNEL_EXPRESSION = "payload.data.channel";
@@ -256,6 +258,8 @@ export const PROVIDER_DEFAULTS: Readonly<
     message: "payload.message",
     messageData: "",
     groupId: "",
+    mentions: "",
+    threadKey: "",
     behaviour: "new_message",
   },
   pagerduty: {
@@ -264,6 +268,8 @@ export const PROVIDER_DEFAULTS: Readonly<
       '"PagerDuty " + payload.event.data.status + ": " + payload.event.data.title',
     messageData: PAGERDUTY_CARD_LAYOUT,
     groupId: "payload.event.data.id",
+    mentions: "",
+    threadKey: "",
     behaviour: "update_message",
   },
 };
@@ -273,6 +279,8 @@ export const DEFAULT_EXPRESSIONS: Expressions = {
   message: "",
   messageData: "",
   groupId: "",
+  mentions: "",
+  threadKey: "",
 };
 
 export function configureBody(
@@ -303,6 +311,8 @@ export function configureBody(
       group_key_expr: e.groupId.trim(),
       group_key_action: behaviour,
     }),
+    ...(e.mentions.trim() && { mentions_expr: e.mentions.trim() }),
+    ...(e.threadKey.trim() && { thread_key_expr: e.threadKey.trim() }),
     ...(input.secret && { secret: input.secret }),
   };
 }
@@ -345,6 +355,8 @@ export function integrationSettings(
     message_expr,
     message_data_expr,
     group_key_expr,
+    mentions_expr = null,
+    thread_key_expr = null,
   } = config as Record<string, unknown>;
   if (
     (delivery_mode !== "channel_subscriptions" &&
@@ -354,7 +366,9 @@ export function integrationSettings(
     !isOptionalExpression(channel_expr) ||
     !isOptionalExpression(message_expr) ||
     !isOptionalExpression(message_data_expr) ||
-    !isOptionalExpression(group_key_expr)
+    !isOptionalExpression(group_key_expr) ||
+    !isOptionalExpression(mentions_expr) ||
+    !isOptionalExpression(thread_key_expr)
   )
     return;
   return {
@@ -366,6 +380,8 @@ export function integrationSettings(
       message: message_expr ?? "",
       messageData: message_data_expr ?? "",
       groupId: group_key_expr ?? "",
+      mentions: mentions_expr ?? "",
+      threadKey: thread_key_expr ?? "",
     },
   };
 }
@@ -380,6 +396,8 @@ export function expressionsBody(revision: number, expressions: Expressions) {
     message_expr: optional(expressions.message),
     message_data_expr: optional(expressions.messageData),
     group_key_expr: optional(expressions.groupId),
+    mentions_expr: optional(expressions.mentions),
+    thread_key_expr: optional(expressions.threadKey),
   };
 }
 

@@ -48,7 +48,12 @@ In the same communities, the Webhooks page creates a webhook for a provider such
 
 Under **Advanced formatting**, enter a **Message data expression** to preview the card. Choose **Edit sample payload** to try your own JSON. For GitHub, enter the `X-GitHub-Event` header value in **GitHub event name**. The preview combines it with the payload’s `action` when present, so `pull_request` and `opened` give `event.type` the value `pull_request.opened`. The preview runs locally, keeps the sample out of the webhook settings and disables links and action buttons.
 
-Open a webhook you own and choose **Edit expressions** to change its message, message data, group ID, or caller-selected channel expression. Clear the message expression to use the gateway's default, or clear the group ID to post each delivery as a new message. The gateway sets the provider, delivery mode and group action at creation.
+Two more expressions are optional, and you can set them at creation or edit them later:
+
+- **Mentions expression** evaluates to a list of 64-character hex pubkeys, for example `payload.mentions`. The gateway adds a mention tag for each one, so those people are notified. Put the readable `@username` in the message text as well.
+- **Thread key expression** evaluates to a group key, for example `payload.thread_group_key`. When it is not empty, the delivery is posted as a thread reply under the message that group key created, even when the webhook updates its original message. The reply joins no group. If that group does not exist or has expired, the delivery is skipped.
+
+Open a webhook you own and choose **Edit expressions** to change its message, message data, group ID, mentions, thread key, or caller-selected channel expression. Clear the message expression to use the gateway's default, clear the group ID to post each delivery as a new message, or clear the mentions or thread key to turn it off. The gateway sets the provider, delivery mode and group action at creation.
 
 To replace a signing secret, set the new secret with the provider, then open your webhook and choose **Reset secret**. Saving replaces the old secret immediately.
 

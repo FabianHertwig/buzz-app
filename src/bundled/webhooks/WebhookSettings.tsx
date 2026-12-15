@@ -289,7 +289,9 @@ function sameExpressions(left: Expressions, right: Expressions) {
     left.channel === right.channel &&
     left.message === right.message &&
     left.messageData === right.messageData &&
-    left.groupId === right.groupId
+    left.groupId === right.groupId &&
+    left.mentions === right.mentions &&
+    left.threadKey === right.threadKey
   );
 }
 
@@ -445,6 +447,20 @@ function EditExpressions({
         value={draft.expressions.groupId}
         disabled={locked}
         onChange={edit("groupId")}
+      />
+      <Expression
+        label="Mentions expression"
+        description="Optional. A list of 64-character hex pubkeys to notify. Put the readable @username in the message text too."
+        value={draft.expressions.mentions}
+        disabled={locked}
+        onChange={edit("mentions")}
+      />
+      <Expression
+        label="Thread key expression"
+        description="Optional. A group key. When set, the delivery is posted as a thread reply under the message that group key created, and joins no group. If that group does not exist or has expired, the delivery is skipped."
+        value={draft.expressions.threadKey}
+        disabled={locked}
+        onChange={edit("threadKey")}
       />
       <div className={styles.buttons}>
         <Button
@@ -757,6 +773,20 @@ function Form({
               onChange={edit("groupId")}
             />
           )}
+          <Expression
+            label="Mentions expression"
+            description="Optional. A list of 64-character hex pubkeys to notify. Put the readable @username in the message text too."
+            value={expressions.mentions}
+            disabled={locked}
+            onChange={edit("mentions")}
+          />
+          <Expression
+            label="Thread key expression"
+            description="Optional. A group key. When set, the delivery is posted as a thread reply under the message that group key created, and joins no group. If that group does not exist or has expired, the delivery is skipped."
+            value={expressions.threadKey}
+            disabled={locked}
+            onChange={edit("threadKey")}
+          />
         </div>
       </details>
       {provider && provider.secret !== "none" && !registered && (
