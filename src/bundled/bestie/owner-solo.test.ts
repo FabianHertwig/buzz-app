@@ -42,9 +42,18 @@ function device(
   return { session, start, solos };
 }
 
-/** A provider that records the first agent's Solo once, as Beekeeper does. */
+/** A provider that records the first agent's Solo once, as Beekeeper does,
+ * and hands its greeting over once: a Solo recorded by a request that stopped
+ * before the handoff is greeted on the next request that names it, or none. */
 function provider(first = agent) {
   let recorded: string | undefined;
+  let greeted = false;
+  let handoffs = 0;
+  const start = () => {
+    if (!greeted) handoffs++;
+    greeted = true;
+    return { status: "started" as const, agent, solo: recorded as string };
+  };
   const greet = vi.fn(
     async ({
       pubkey,
@@ -59,19 +68,23 @@ function provider(first = agent) {
           ...(recorded ? { solo: recorded } : {}),
         };
       if (recorded)
-        return {
-          status: solo && solo !== recorded ? "existing" : "started",
-          agent,
-          solo: recorded,
-        };
+        return solo && solo !== recorded
+          ? { status: "existing", agent, solo: recorded }
+          : start();
       if (!solo) return { status: "not-ready", agent };
       recorded = solo;
-      return { status: "started", agent, solo };
+      return start();
     },
   );
-  return { greet, recorded: () => recorded } satisfies OwnerWelcome & {
-    recorded(): string | undefined;
-  };
+  return {
+    greet,
+    recorded: () => recorded,
+    handoffs: () => handoffs,
+    /** As another device that recorded `solo` and stopped before handing over. */
+    recordOnly(solo: string) {
+      recorded = solo;
+    },
+  } satisfies OwnerWelcome & Record<string, unknown>;
 }
 
 const open = (
@@ -135,6 +148,69 @@ it("adopts the Solo the provider kept when two devices made one at once", async 
 
   await expect(open(device(solos), welcome)).resolves.toBe(a);
   expect(welcome.recorded()).toBe(a);
+});
+
+it("finishes the greeting in the Solo another device recorded but never handed over", async () => {
+  const solos = relay();
+  const welcome = provider();
+  // Device A made its Solo and recorded it, then stopped before the handoff.
+  const other = "77777777-7777-4777-8777-777777777777";
+  solos.add(other);
+  welcome.greet.mockImplementationOnce(async () => ({
+    status: "not-ready",
+    agent,
+  }));
+  welcome.recordOnly(other);
+  const d = device(solos);
+
+  await expect(open(d, welcome)).resolves.toBe(other);
+
+  expect(welcome.greet).toHaveBeenLastCalledWith(
+    expect.objectContaining({ solo: other }),
+  );
+  expect(welcome.handoffs()).toBe(1);
+  expect(readView(scope, welcomed, null)).toBe(other);
+  expect(d.solos.size).toBe(2);
+});
+
+it("leaves another device's Solo unsaved when asking there fails, and asks again next time", async () => {
+  const solos = relay();
+  const welcome = provider();
+  const other = "77777777-7777-4777-8777-777777777777";
+  solos.add(other);
+  welcome.recordOnly(other);
+  const greet = welcome.greet.getMockImplementation();
+  welcome.greet
+    .mockImplementationOnce(async () => ({ status: "not-ready", agent }))
+    .mockImplementationOnce(async () => ({
+      status: "existing",
+      agent,
+      solo: other,
+    }))
+    .mockRejectedValueOnce(new Error("offline"));
+  const d = device(solos);
+
+  await expect(open(d, welcome)).rejects.toThrow("offline");
+  expect(readView(scope, welcomed, null)).toBeNull();
+  expect(welcome.handoffs()).toBe(0);
+
+  if (greet) welcome.greet.mockImplementation(greet);
+  await expect(open(d, welcome)).resolves.toBe(other);
+  expect(welcome.handoffs()).toBe(1);
+});
+
+it("hands over no second greeting for a Solo already greeted on another device", async () => {
+  const solos = relay();
+  const welcome = provider();
+  const first = await open(device(solos), welcome);
+  localStorage.clear();
+  welcome.greet.mockImplementationOnce(async () => ({
+    status: "not-ready",
+    agent,
+  }));
+
+  await expect(open(device(solos), welcome)).resolves.toBe(first);
+  expect(welcome.handoffs()).toBe(1);
 });
 
 it("makes one Solo across a retry after a failed greeting", async () => {

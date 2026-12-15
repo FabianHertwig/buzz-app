@@ -50,6 +50,9 @@ async function ensureSolo(
 }
 
 const plannedKey = (agent: string) => `bestie-first-solo.v1:${agent}`;
+const GREETING_ASKS = 2;
+const UNSAVED = "Your chat couldn’t be saved on this device. Try again.";
+const NOT_READY = "Your chat with your agent isn’t ready yet. Try again.";
 
 /** The id this device makes the owner's Solo with `agent` under, the same on
  * every retry here. Undefined when it can't be saved. */
@@ -63,7 +66,8 @@ function plannedSolo(scope: string, agent: string) {
 /** Opens the owner's private Solo with their first `agent`, where its
  * provider has it greet them once. The Solo the provider recorded, from any
  * device, is reused; only without one is a Solo made here first. Resolves
- * with that Solo's id once the greeting has started, and with none when the
+ * with that Solo's id, saved as greeted, only once the provider says the
+ * greeting there has started, and with none when the
  * provider greets no one here, or another agent is the owner's first, so the
  * DM applies. */
 export function openOwnerSolo({
@@ -96,19 +100,28 @@ export function openOwnerSolo({
       });
     const recorded = await ask();
     if (!greets(recorded, agent)) return undefined;
-    const solo = recorded.solo ?? plannedSolo(scope, agent);
-    if (!solo)
-      throw new Error("Your chat couldn’t be saved on this device. Try again.");
-    if (soloVerdict(scope, agent, solo) === "rejected") return undefined;
-    await ensureSolo(session, solo, agent, signal);
-    const greeting = recorded.status === "started" ? recorded : await ask(solo);
-    if (!greets(greeting, agent)) return undefined;
-    if (greeting.status === "not-ready")
-      throw new Error("Your chat with your agent isn’t ready yet. Try again.");
-    if (!greeting.solo) return undefined;
-    if (!rememberWelcomedChat(scope, agent, greeting.solo))
-      throw new Error("Your chat couldn’t be saved on this device. Try again.");
-    return greeting.solo;
+    let solo = recorded.solo ?? plannedSolo(scope, agent);
+    if (!solo) throw new Error(UNSAVED);
+    let greeting = recorded;
+    let ensured: string | undefined;
+    // Another device's Solo may be the one recorded, its greeting perhaps never
+    // handed over: asking there once more has the provider finish it.
+    for (let asked = 0; ; asked++) {
+      if (soloVerdict(scope, agent, solo) === "rejected") return undefined;
+      if (ensured !== solo) {
+        await ensureSolo(session, solo, agent, signal);
+        ensured = solo;
+      }
+      if (greeting.status === "started" && greeting.solo === solo) break;
+      if (asked === GREETING_ASKS) throw new Error(NOT_READY);
+      greeting = await ask(solo);
+      if (!greets(greeting, agent)) return undefined;
+      if (greeting.status === "not-ready" || !greeting.solo)
+        throw new Error(NOT_READY);
+      solo = greeting.solo;
+    }
+    if (!rememberWelcomedChat(scope, agent, solo)) throw new Error(UNSAVED);
+    return solo;
   })().finally(() => {
     if (running.get(key)?.work === work) running.delete(key);
   });
