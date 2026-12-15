@@ -1792,6 +1792,16 @@ describe("AcpRuntime", () => {
     expect(route).toHaveBeenCalledTimes(1);
   });
 
+  it("runs a standalone wake on a synced model route's pick, checked as the turn's own", async () => {
+    const route = vi.fn(async () => ({ model: "b", effort: "high" }));
+    await expect(
+      standaloneSteps(
+        { model: "route:auto" },
+        { route, synced: { model: "route:auto" } },
+      ),
+    ).resolves.toEqual(["b", "high", "prompt"]);
+  });
+
   it("refuses a synced model the harness doesn't offer, unless the message picks one", async () => {
     const config = await confirmed({ model: "gone" });
     const { fake, runtime, deliver, sync, published, workingUntil } = setup({
