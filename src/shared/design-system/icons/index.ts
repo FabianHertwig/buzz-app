@@ -215,6 +215,8 @@ import TablerFolderSimpleIcon from "@tabler/icons-react/dist/esm/icons/IconFolde
 export const FolderSimpleIcon = defineIcon("tabler", TablerFolderSimpleIcon);
 import TablerGearIcon from "@tabler/icons-react/dist/esm/icons/IconSettings.mjs";
 export const GearIcon = defineIcon("tabler", TablerGearIcon);
+import TablerGitBranchIcon from "@tabler/icons-react/dist/esm/icons/IconGitBranch.mjs";
+export const GitBranchIcon = defineIcon("tabler", TablerGitBranchIcon);
 import TablerGitCommitIcon from "@tabler/icons-react/dist/esm/icons/IconGitCommit.mjs";
 export const GitCommitIcon = defineIcon("tabler", TablerGitCommitIcon);
 import TablerCircleDashedIcon from "@tabler/icons-react/dist/esm/icons/IconCircleDashed.mjs";

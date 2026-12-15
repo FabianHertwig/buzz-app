@@ -20,6 +20,7 @@ import {
 } from "./contracts";
 import { messageAuthor, threadTitleDecision } from "./fold";
 import { isThreadContent, threadReference } from "./thread-reference";
+import { threadExcerpt } from "../markdown/plain-text";
 import { reactionTarget as reactionTargetId } from "./reaction-target";
 import { safeMessageUrl } from "./message-content";
 import type { EventData } from "./events";
@@ -535,6 +536,7 @@ export function createMessages(
     references: readonly string[],
     picks: MentionPicks,
     mediaTargetUrl?: string,
+    broadcast = false,
   ) => {
     if (!channelId) throw new Error("A channel is required");
     if (!/^[0-9a-f]{64}$/.test(rootId))
@@ -558,6 +560,7 @@ export function createMessages(
         ["h", channelId],
         ...(parentId === rootId ? [] : [["e", rootId, "", "root"]]),
         ["e", parentId, "", "reply"],
+        ...(broadcast ? [["broadcast", "1"]] : []),
         ...recipients,
         ...invocationTags(channelId, rootId, parentId, recipients),
         ...referenceTags(references),
@@ -778,23 +781,10 @@ export function createMessages(
         throw new Error("Reload the message attachments before sending");
       // The mounted thread supplies its reconciled root, including edits/deletions.
       // Never fall back to the raw retained event, which may contain superseded text.
-      const excerpt =
-        root?.id === thread.rootId && root.channelId === channelId
-          ? Array.from(
-              root.content
-                .replace(/\|\|[\s\S]*?(?:\|\||$)/g, " ")
-                .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
-                .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-                .replace(/(?:https?:\/\/|buzz:\/\/)\S+/g, " ")
-                .replace(/[`*_~>#|]/g, " ")
-                .replace(/\s+/g, " ")
-                .trim(),
-            )
-          : [];
       const label =
-        excerpt.length > 64
-          ? `${excerpt.slice(0, 63).join("")}…`
-          : excerpt.join("");
+        root?.id === thread.rootId && root.channelId === channelId
+          ? threadExcerpt(root.content)
+          : undefined;
       const content = row.sourceContent ?? row.content;
       return writer(9, channelId).send({
         kind: 9,
@@ -835,6 +825,7 @@ export function createMessages(
       references: readonly string[] = [],
       picks: MentionPicks = {},
       mediaTargetUrl?: string,
+      broadcast = false,
     ) {
       const out = writer(9, channelId);
       return out.send(
@@ -848,6 +839,7 @@ export function createMessages(
           references,
           picks,
           mediaTargetUrl,
+          broadcast,
         ),
       );
     },
@@ -862,6 +854,7 @@ export function createMessages(
       references: readonly string[] = [],
       picks: MentionPicks = {},
       mediaTargetUrl?: string,
+      broadcast = false,
     ) {
       if (!canWrite(channelId))
         throw new Error("You don’t have write access to this conversation.");
@@ -875,6 +868,7 @@ export function createMessages(
         references,
         picks,
         mediaTargetUrl,
+        broadcast,
       );
     },
     /** Supply the current folded attachmentSourceId, or the row ID for original media. */

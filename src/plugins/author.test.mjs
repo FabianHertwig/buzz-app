@@ -602,10 +602,16 @@ export function apply(ctx: Context) {
       join(dir, "plugin-status-consumer.ts"),
       `
 import type {
+  ActivePane,
+  CommandId,
+  Commands,
   Context,
+  KeymapScopeHandler,
   PluginInstallationArtifactHash,
   PluginInstaller,
   PluginUpdateBatchOutcome,
+  UiContext,
+  UiContextSnapshot,
   UrlPluginUpdateOffer,
 } from "@buzz/author";
 type OptionalArtifactHash = {} extends Pick<
@@ -660,6 +666,19 @@ export function observePlugin(ctx: Context) {
     isActive: () => true,
     subscribe: () => () => {},
   };
+  const commands: Commands = ctx.commands;
+  const cmdId: CommandId = "search.global";
+  const ran: boolean = commands.run(cmdId);
+  const canRun: boolean = commands.canRun(cmdId);
+  const ids: readonly CommandId[] = commands.ids();
+  const uiContext: UiContext = ctx.uiContext;
+  const uiSnap: UiContextSnapshot = uiContext.snapshot();
+  const pane: ActivePane = uiSnap.activePane;
+  const stopUi: () => void = uiContext.subscribe(() => {});
+  const scopeHandler: KeymapScopeHandler = (event) => event.key === "j";
+  const popScope: () => void = ctx.shortcuts.pushScope(scopeHandler);
+  stopUi();
+  popScope();
   void [
     active,
     settled,
@@ -668,6 +687,10 @@ export function observePlugin(ctx: Context) {
     availableHash,
     absentHash,
     unavailableHash,
+    ran,
+    canRun,
+    ids,
+    pane,
   ];
   // @ts-expect-error A revision is a string, not a generation number.
   ctx.pluginStatus.isActive(id, 1);

@@ -725,8 +725,8 @@ export const fixturePlugins: readonly BundledPlugin[] = [
                   hold?: boolean;
                   /** The message the trailing card is about. */
                   source?: WorkspaceMessageTarget;
-                  /** Each task gets its own workspace, as a task page does. */
-                  task?: string;
+                  /** Each item gets its own workspace, as an item page does. */
+                  item?: string;
                 })
               : undefined;
           // A page confirming its target holds replies until it releases them.
@@ -763,13 +763,13 @@ export const fixturePlugins: readonly BundledPlugin[] = [
               trailing: _,
               aside: __,
               hold: ___,
-              task: ____,
+              item: ____,
               source: _____,
               ...target
             } = params;
             return target;
           }, [params]);
-          // Approving removes the card in place, as a plugin's decision does.
+          // Approving removes the card in place, as a plugin's own card does.
           const [approved, setApproved] = useState<string>();
           const workspace = useRef<ConversationWorkspaceHandle>(null);
           const source = params?.source;
@@ -828,8 +828,8 @@ export const fixturePlugins: readonly BundledPlugin[] = [
               <div style={{ flex: 1, minHeight: 0 }}>
                 <Workspace
                   id={
-                    params.task
-                      ? `reader-fixture:${params.task}`
+                    params.item
+                      ? `reader-fixture:${params.item}`
                       : "reader-fixture"
                   }
                   session={connection.session}

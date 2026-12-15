@@ -551,6 +551,7 @@ export function SidebarSection({
                   scope={heightScope}
                   card={sectionKey}
                   label={title}
+                  windowable={false}
                 >
                   {children}
                 </ResizableRows>
@@ -560,7 +561,12 @@ export function SidebarSection({
             </SidebarCardDisplayContext.Provider>
           </div>
         ) : heightScope ? (
-          <ResizableRows scope={heightScope} card={sectionKey} label={title}>
+          <ResizableRows
+            scope={heightScope}
+            card={sectionKey}
+            label={title}
+            windowable={sectionKey !== "solo"}
+          >
             {children}
           </ResizableRows>
         ) : (
@@ -594,11 +600,13 @@ function ResizableRows({
   scope,
   card,
   label,
+  windowable = false,
   children,
 }: {
   scope: string;
   card: string;
   label: string;
+  windowable?: boolean;
   children: ReactNode;
 }) {
   const [size, resize, toggle, tidy] = useSidebarCardSize(scope, card);
@@ -612,6 +620,7 @@ function ResizableRows({
       tidy={tidy}
       onSeeMore={subnav && ((opener) => subnav.show(card, opener))}
       away={subnav?.card === card}
+      windowable={windowable}
     >
       {children}
     </SidebarCardResize>

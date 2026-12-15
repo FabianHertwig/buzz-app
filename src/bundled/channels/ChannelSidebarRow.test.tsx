@@ -202,6 +202,25 @@ it("opens the pressed Channels row when it moves away under a still pointer, nev
   expect(onSelectDm).not.toHaveBeenCalled();
 });
 
+it("names a tile by its tooltip label when its title isn't plain text", async () => {
+  render(
+    <ChannelSidebarRow
+      channel={{ id: "dm", name: "Alice", channelType: "dm" }}
+      icon={<svg />}
+      tile={<span>A</span>}
+      title={<span>Alice, Helper</span>}
+      tooltip="Alice, with agents Helper"
+      onSelect={() => {}}
+      onPrepare={() => {}}
+      onHideDm={() => {}}
+    />,
+  );
+  await userEvent.setup().hover(screen.getByRole("button"));
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(
+    "Alice, with agents Helper",
+  );
+});
+
 it("opens its conversation when a file drag rests on it, unless already open", () => {
   vi.useFakeTimers();
   try {
