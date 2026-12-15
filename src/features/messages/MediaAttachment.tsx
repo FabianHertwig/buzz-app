@@ -61,6 +61,9 @@ type MediaAttachmentProps = {
   onPlayback?(playback: MediaPlayback): void;
   onOpenReview?(attachment: Attachment, seconds: number): void;
   compact?: boolean;
+  /** Fills its box, cropped to the box's shape: a masonry tile sets the
+   * shape. Without `compact`, the video plays there. */
+  fill?: boolean;
   overlayCount?: number;
   label?: string;
   /** A details message's video: its brief's player is the one live player,
@@ -101,6 +104,12 @@ function useVideoPosition(
   }, [seekTo, seekRequest, video, active]);
 }
 
+const filled: CSSProperties = {
+  width: "100%",
+  height: "100%",
+  aspectRatio: "auto",
+};
+
 export function MediaAttachment({
   attachment,
   media,
@@ -112,6 +121,7 @@ export function MediaAttachment({
   onPlayback,
   onOpenReview,
   compact = false,
+  fill = false,
   overlayCount = 0,
   label = "Open video fullscreen",
   handoff,
@@ -242,6 +252,23 @@ export function MediaAttachment({
     if (onOpenReview) onOpenReview(attachment, seconds);
     else setViewerOpen(true);
   };
+
+  // In a masonry tile it keeps the tile's frame, as a photo does.
+  if (fill && !compact && (!source || failed || element.unavailable))
+    return (
+      <span
+        ref={corners}
+        className={`${styles.attachmentImage} ${styles.mediaPlaceholder} ${styles.attachmentImageUnavailable}`}
+        style={filled}
+        role="status"
+      >
+        <span>
+          {attachment.kind === "video"
+            ? "Video unavailable"
+            : "Image unavailable"}
+        </span>
+      </span>
+    );
 
   if (!source && !compact)
     return (
@@ -494,12 +521,16 @@ export function MediaAttachment({
         <a
           ref={corners}
           className={styles.attachmentImage}
-          style={{
-            width: "100%",
-            height: 0,
-            paddingBottom: "100%",
-            aspectRatio: "auto",
-          }}
+          style={
+            fill
+              ? filled
+              : {
+                  width: "100%",
+                  height: 0,
+                  paddingBottom: "100%",
+                  aspectRatio: "auto",
+                }
+          }
           href={source ?? attachment.url}
           aria-label={label}
           data-media-preview=""
@@ -548,7 +579,7 @@ export function MediaAttachment({
           data-media-preview=""
           data-started={isStarted || undefined}
           data-playing={playing ? "true" : undefined}
-          style={previewStyle}
+          style={fill ? filled : previewStyle}
         >
           <div
             className={`${styles.mediaPreviewPixels} dark`}

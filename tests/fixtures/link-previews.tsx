@@ -301,6 +301,17 @@ const rows = [
     "tall",
     "Tall cards: https://rail.example.org/card https://free.example.org/card",
   ),
+  {
+    ...message("attached", "Notes: https://notes.example.org/"),
+    attachments: [
+      {
+        kind: "file",
+        url: "https://files.example.com/report.pdf",
+        name: "report.pdf",
+        size: 2048,
+      },
+    ],
+  },
   message(
     "own",
     "Mine, with enough to say that the bubble grows wider than the card under it: https://mine.example.org/",
@@ -403,7 +414,9 @@ function Preview() {
             viewer={row.id.startsWith("own") ? row.authorId : undefined}
             scope={`https://preview.example:${"a".repeat(64)}`}
             profile={{ name: "Morgan" }}
-            media={() => undefined}
+            media={(url) =>
+              url.startsWith("https://files.example.com/") ? url : undefined
+            }
             onOpenLink={(url) => {
               // Buzz has no panel for an ordinary page, so the browser opens it.
               if (url === "https://a.example.org/") return false;

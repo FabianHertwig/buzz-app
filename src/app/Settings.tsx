@@ -1,3 +1,5 @@
+import { MobileSettings } from "../features/pairing/MobileApp";
+import { builderlabPhone } from "../features/identity/builderlab-account";
 import type {
   AdminAccessReader,
   AdminAccessState,
@@ -63,7 +65,12 @@ import {
   pluginUpdateAvailable,
   type PluginUpdateChecks,
 } from "../plugins/update-checks";
-import { canRetryPlugin, type PluginManager } from "../plugins/manager";
+import {
+  canRetryPlugin,
+  pluginEnabled,
+  type PluginManager,
+} from "../plugins/manager";
+import { DRAFTS_AND_SENT } from "../features/messages/draft-places";
 import type { Catalog, PluginInfo } from "../plugins/types";
 import type { Communities, Membership } from "../features/communities/service";
 import { PluginImport } from "./PluginImport";
@@ -93,6 +100,8 @@ import {
   pluginToggleDisabled,
   restrictedPlugin,
 } from "./plugin-rules";
+import { MarketplaceMediaCarousel } from "./MarketplaceDemo";
+import { bundledPluginScreenshots } from "../bundled/screenshots";
 import { bundledReadmes } from "../bundled/readmes";
 import { bundledIcons } from "../bundled/icons";
 import type { Identity } from "../features/identity/service";
@@ -115,10 +124,12 @@ import { pluginSection as replaceableSection } from "../features/agent-harness/s
 import type { SettingsCards } from "../features/settings/service";
 import { OwnedContribution } from "../plugins/OwnedContribution";
 import type { Updates } from "../features/updates/updates";
+import type { InstallSchedule } from "../features/updates/schedule";
 import { UpdateSettings } from "../features/updates/UpdateSettings";
 import { CommunityDepartureSettings } from "./CommunityDepartureSettings";
 import {
   developerMode,
+  mobileSection,
   settingsSections,
   type SettingsSection,
 } from "./settings-sections";
@@ -584,6 +595,15 @@ function PluginDetails({
             : accessReason}
         </p>
       )}
+      {plugin.source === "bundled" && (
+        <MarketplaceMediaCarousel
+          key={plugin.manifest.id}
+          listing={{
+            name: plugin.manifest.name,
+            screenshots: bundledPluginScreenshots(plugin.manifest.id),
+          }}
+        />
+      )}
       {readme && (
         <section
           className={styles.pluginAsideSection}
@@ -680,6 +700,7 @@ export function Settings({
   shortcutBindings,
   notifications,
   updates,
+  installSchedule,
   navigation,
   installRequests,
   onSection,
@@ -706,6 +727,7 @@ export function Settings({
   shortcutBindings: ShortcutBindings;
   notifications: NotificationsService;
   updates: Updates;
+  installSchedule?: InstallSchedule | undefined;
   navigation?:
     | import("../features/navigation/service").PageNavigation
     | undefined;
@@ -780,6 +802,10 @@ export function Settings({
     departure?.viewer === client.viewer
       ? (departure?.community ?? selectedCommunity)
       : selectedCommunity;
+  const phone = useMemo(
+    () => builderlabIdentity && builderlabPhone(builderlabIdentity, identity),
+    [builderlabIdentity, identity],
+  );
   const { groups, sections, defaultSection } = useMemo(
     () => settingsSections(contributed, departureCommunity),
     [contributed, departureCommunity],
@@ -1566,6 +1592,7 @@ export function Settings({
                 decisions={decisions}
                 active={() => selected === "decisions"}
                 onSection={openSection}
+                memberships={client.memberships}
               />
             )}
           </div>
@@ -1584,7 +1611,14 @@ export function Settings({
         )}
         <div hidden={selected !== "updates"}>
           {visited.has("updates") && (
-            <UpdateSettings updates={updates} active={selected === "updates"} />
+            <UpdateSettings
+              updates={updates}
+              schedule={installSchedule}
+              agentStorage={agents?.storage}
+              onSection={openSection}
+              draftsListed={pluginEnabled(configuration, DRAFTS_AND_SENT)}
+              active={selected === "updates"}
+            />
           )}
         </div>
         {contributed.map(
@@ -1647,6 +1681,13 @@ export function Settings({
               />
             )}
           </div>
+        )}
+        {selected === mobileSection.id && (
+          <MobileSettings
+            communities={communities}
+            federatedIdentity={builderlabIdentity}
+            phone={phone}
+          />
         )}
         {selected === "identity" && (
           <IdentitySettings
