@@ -190,6 +190,7 @@ import {
   mentionBoundary,
   mentionDraft,
   editorMention,
+  explicitKeys,
   hasHumanMentionSelection,
   hostComposerProvenance,
   sentDraft,
@@ -4039,11 +4040,7 @@ function Composer({
     };
     if (broadcast) setAlsoSendToChannel(false);
     const explicit =
-      human && ownerProvenance
-        ? captured.recipients
-            .filter((person) => person.explicit)
-            .map((person) => person.pubkey)
-        : undefined;
+      human && ownerProvenance ? explicitKeys(captured) : undefined;
     const capturedRecipients = routing ? recipientsNow : captured.recipients;
     // A scheduled edit sends its own files; the draft's stay staged.
     const sendingStore = (replaced ? scheduledFiles : attachments).store;

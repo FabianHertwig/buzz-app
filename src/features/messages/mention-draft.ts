@@ -57,6 +57,11 @@ export const hasHumanMentionSelection = () => humanMentionSelection;
 export const distinctRecipients = <T extends MentionRecipient>(
   recipients: readonly T[],
 ) => [...new Map(recipients.map((item) => [item.pubkey, item])).values()];
+/** The keys the person picked in `draft`, each once. */
+export const explicitKeys = (draft: MentionDraft) =>
+  distinctRecipients(draft.recipients.filter((item) => item.explicit)).map(
+    (item) => item.pubkey,
+  );
 function capRecipients<T extends MentionRecipient>(recipients: readonly T[]) {
   const kept = new Set<string>();
   return recipients.filter((item) => {

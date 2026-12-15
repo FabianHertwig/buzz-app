@@ -20,6 +20,14 @@ import {
   type FollowUpMessage,
 } from "./follow-up-storage";
 import { messageTokenTags } from "./message-tokens";
+import { composerSchema, projectComposerDocument } from "./composer-document";
+import { composerMarkdown } from "./composer-markdown";
+import {
+  distinctRecipients,
+  explicitKeys,
+  mentionDraft,
+  sentDraft,
+} from "./mention-draft";
 
 const secret = new Uint8Array(32).fill(7);
 const viewer = getPublicKey(secret);
@@ -557,6 +565,56 @@ it("keeps unreadable storage intact and reports it instead of overwriting", () =
   expect(h.queue.storageError()).toContain("could not be read");
   expect(() => h.enqueue()).toThrow("could not be read");
   expect(localStorage.getItem(key)).toBe("not json");
+});
+
+it("a queued send that picks the same 17-member group twice saves each person once, and every chat's row loads after a restart", () => {
+  const people = Array.from({ length: 17 }, (_, i) => ({
+    pubkey: i.toString(16).padStart(64, "0"),
+    name: `P${i}`,
+    explicit: true as const,
+  }));
+  const chip = () =>
+    composerSchema.nodes.token.create({
+      source: "@Crew",
+      group: { label: "Crew", members: people },
+    });
+  const typed = mentionDraft(
+    projectComposerDocument(
+      composerSchema.nodes.doc.create(
+        null,
+        composerSchema.nodes.paragraph.create(null, [
+          chip(),
+          composerSchema.text(" "),
+          chip(),
+          composerSchema.text(" hi"),
+        ]),
+      ),
+    ).draft,
+  );
+  const sent = sentDraft(typed, [], true);
+  const storage = followUpStorage(scope);
+  storage.save({ ...message, channelId: "other", id: "other", createdAt: 1 });
+  storage.save({
+    ...message,
+    id: "crew",
+    createdAt: 2,
+    text: composerMarkdown(sent),
+    recipients: distinctRecipients(sent.recipients).map(({ pubkey }) => pubkey),
+    explicitRecipientIds: explicitKeys(sent),
+    picks: {},
+  });
+  expect(
+    storage
+      .load()
+      .map(({ id, recipients, explicitRecipientIds }) => [
+        id,
+        recipients.length,
+        explicitRecipientIds?.length,
+      ]),
+  ).toEqual([
+    ["other", 1, undefined],
+    ["crew", 17, 17],
+  ]);
 });
 
 it("does not republish from a stale window after the sending window fails queue cleanup", async () => {
