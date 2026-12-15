@@ -670,8 +670,8 @@ pinned version.
 
 ### Durable Activity recipient evidence
 
-On relays advertising `buzz_v1.channel_mentions` version 1, Activity opts into
-`GET /buzz/v1/me/mentions?include_channel_mentions=true`. Rows contain recipient
+On relays listing `buzz-v1-channel-mentions` in NIP-11 `supported_extensions`,
+Activity opts into `GET /buzz/v1/me/mentions?include_channel_mentions=true`. Rows contain recipient
 evidence (`mention_kind: "channel"`, `audience: "people"`), not server read or
 mute state. Signed personal `p` addressing wins for mixed messages. The client
 verifies the signed message and applies its existing encrypted read receipts and
