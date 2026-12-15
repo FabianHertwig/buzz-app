@@ -22,7 +22,10 @@ import {
   type ChannelDetails,
   type ChannelDetailsDraft,
 } from "./channel-details-protocol";
-import { channelIdentityUnsupported } from "./channel-labels";
+import {
+  channelIdentityUnsupported,
+  mentionableGroupsUnsupported,
+} from "./channel-labels";
 import { SOLO_NAMED_LABEL, soloLabels } from "../solo/labels";
 
 export type DetailsAttempt = Readonly<{
@@ -34,6 +37,9 @@ type ChannelNames = Pick<ChannelQueries, "get" | "subscribeList">;
 
 export interface ChannelDetailsCapability {
   readonly available: boolean;
+  /** The relay advertises `buzz-mentionable-groups`: a group's handle and
+   * mentionable setting can change. */
+  readonly mentionableGroups?: boolean;
   load(id: string, signal?: AbortSignal): Promise<ChannelDetails>;
   /** Present when this capability's edit rule matches the summary's, so access
    * can show without a read. Absent, callers read details. */
@@ -63,6 +69,9 @@ function matchesDetails(details: ChannelDetails, draft: ChannelDetailsDraft) {
     details.visibility === draft.visibility &&
     details.ttlSeconds === draft.ttlSeconds &&
     (draft.joinRole === undefined || details.joinRole === draft.joinRole) &&
+    (draft.handle === undefined || details.handle === draft.handle) &&
+    (draft.mentionable === undefined ||
+      !!details.mentionable === draft.mentionable) &&
     (draft.labels === undefined ||
       sameLabels(draft.labels, details.labels ?? []))
   );
@@ -96,6 +105,7 @@ export function createChannelDetails({
   reader,
   writer,
   labels = false,
+  mentionableGroups = false,
   viewer,
   relayAuthor,
   rosterAuthors,
@@ -107,6 +117,9 @@ export function createChannelDetails({
   writer?: RelayWriter | undefined;
   /** The relay keeps channel labels (NIP-CL). Without it, label edits are refused. */
   labels?: boolean;
+  /** The relay advertises `buzz-mentionable-groups`. Without it, handle and
+   * mentionable edits are refused. */
+  mentionableGroups?: boolean;
   viewer: string;
   relayAuthor: string;
   /** The keys whose kind:39002 can be a channel's roster (its membership
@@ -237,6 +250,7 @@ export function createChannelDetails({
   }
   const capability: ChannelDetailsCapability = Object.freeze({
     available: !!reader && !!writer,
+    mentionableGroups,
     localRename(id: string, name: string) {
       const rename = manualNames.get(id);
       return rename?.name === name ? rename.revision : undefined;
@@ -333,6 +347,13 @@ export function createChannelDetails({
         !sameLabels(draft.labels, base.labels ?? [])
       )
         throw channelIdentityUnsupported();
+      if (
+        !mentionableGroups &&
+        ((draft.handle !== undefined && draft.handle !== base.handle) ||
+          (draft.mentionable !== undefined &&
+            draft.mentionable !== !!base.mentionable))
+      )
+        throw mentionableGroupsUnsupported();
       let publicationStarted = false;
       let phase = "Could not verify current channel access";
       let releaseAutomatic!: () => void;

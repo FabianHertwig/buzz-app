@@ -560,6 +560,9 @@ export async function connectNativeTransport(
   const groups =
     Array.isArray(info.supported_extensions) &&
     info.supported_extensions.includes("buzz-groups");
+  const mentionableGroups =
+    Array.isArray(info.supported_extensions) &&
+    info.supported_extensions.includes("buzz-mentionable-groups");
   const artifactSupport =
     Array.isArray(info.supported_extensions) &&
     info.supported_extensions.includes("nip-ar");
@@ -1260,6 +1263,7 @@ export async function connectNativeTransport(
     ...(channelIdentity ? { channelIdentity: true as const } : {}),
     ...(membershipAuthority ? { membershipAuthority: true as const } : {}),
     ...(groups ? { groups: true as const } : {}),
+    ...(mentionableGroups ? { mentionableGroups: true as const } : {}),
     ...(searchSort ? { searchSort: true as const } : {}),
     ...(directMessageAgents ? { directMessageAgents: true as const } : {}),
     ...(searchFrom ? { searchFrom: true as const } : {}),
