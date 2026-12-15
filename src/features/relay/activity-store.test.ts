@@ -1,5 +1,4 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { createActivityStore } from "./activity-store";
 import { browserActivityStorage } from "./activity-storage";
 import { relayPartition } from "./partition";
 import { purgeRelayCache, purgeRelayPartition } from "./partition-purge";
@@ -7,6 +6,8 @@ import {
   applied,
   CHANNEL,
   conversationRow,
+  createTestStore,
+  disposeStores,
   DM,
   firstPage,
   hex,
@@ -22,6 +23,7 @@ import {
 } from "./activity-relay-fixture";
 
 afterEach(() => {
+  disposeStores();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -37,7 +39,7 @@ test("a first page fills the list, and a restart reads since its saved marker", 
 
   const again = scriptedRelay();
   again.read({ rows: [], totals: null, marker: "101.0" });
-  const restarted = createActivityStore({ host: again.host, storage });
+  const restarted = createTestStore({ host: again.host, storage });
   // Cold start shows the saved rows before any read.
   expect(restarted.snapshot().status).toBe("ready");
   expect(restarted.snapshot().totals).toEqual(
@@ -61,7 +63,7 @@ test("the first-page fill follows next and keeps the first page's marker and tot
     next: null,
     marker: "200.0",
   });
-  const store = createActivityStore({
+  const store = createTestStore({
     host: relay.host,
     storage: memoryStorage(),
   });
@@ -120,7 +122,7 @@ test("a failed read keeps the last rows, marks them stale and waits out Retry-Af
 test("a retry timer that fires before the clock reaches its time still reads", async () => {
   vi.useFakeTimers();
   const relay = scriptedRelay();
-  const store = createActivityStore({
+  const store = createTestStore({
     host: relay.host,
     storage: memoryStorage(),
     // The clock never moves, so the retry always lands "early".
@@ -180,6 +182,97 @@ test("a mark shows at once, and the row the relay answers with stands", async ()
   held.release();
   await sending;
   expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false);
+});
+
+/** A store whose first read listed `rows`, with marks still held. */
+async function holding(rows = [conversationRow(CHANNEL)]) {
+  const relay = scriptedRelay();
+  const storage = memoryStorage();
+  relay.read(firstPage(rows));
+  const store = createTestStore({ host: relay.host, storage });
+  await store.sync();
+  return { relay, storage, store };
+}
+
+/** Each request's intent types, in the order sent. */
+const intentTypes = (relay: ReturnType<typeof scriptedRelay>) =>
+  relay
+    .writes()
+    .map((request) =>
+      (request.body as { intents: { type: string }[] }).intents.map(
+        (intent) => intent.type,
+      ),
+    );
+
+test("marks wait until the carryover settles, then go out in the order asked", async () => {
+  const { relay, store } = await holding();
+  relay.write(applied(2));
+  await store.send([through(CHANNEL)]);
+  // Shown at once, but nothing reaches the relay: its first mark would close
+  // the account's carryover.
+  expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false);
+  expect(store.snapshot().totals?.channel).toBe(0);
+  await store.send([{ type: "mark_unread", target: { channelId: CHANNEL } }]);
+  expect(relay.writes()).toEqual([]);
+  store.settleCarryover();
+  await vi.waitFor(() =>
+    expect(intentTypes(relay)).toEqual([["mark_through", "mark_unread"]]),
+  );
+});
+
+test("a held mark stays shown over a read, and only the relay's row is saved", async () => {
+  const { relay, storage, store } = await holding();
+  const saved = () =>
+    (storage.value as { rows: { id: string; unread: boolean }[] }).rows.find(
+      (entry) => entry.id === CHANNEL,
+    )?.unread;
+  await store.send([through(CHANNEL)]);
+  // A read that leaves the row alone saves the relay's copy: a quit now
+  // leaves nothing on disk the relay does not hold.
+  relay.read({ rows: [], marker: "101.0" });
+  await store.sync();
+  expect(saved()).toBe(true);
+  // A read that lists the row unread does not undo the mark.
+  relay.read({ rows: [conversationRow(CHANNEL)], marker: "102.0" });
+  await store.sync();
+  expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false);
+  expect(saved()).toBe(true);
+});
+
+test("a held mark does not hide a newer message, live or from a read", async () => {
+  const { relay, store } = await holding([
+    conversationRow(CHANNEL),
+    conversationRow(DM, { kind: "dm" }),
+  ]);
+  await store.send([through(CHANNEL), through(DM)]);
+  store.observe({ ...message, id: hex("e") });
+  expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(true);
+  relay.read({
+    rows: [conversationRow(DM, { kind: "dm", preview: hex("f") })],
+    marker: "101.0",
+  });
+  await store.sync();
+  expect(row(store, `dm:${DM}`)?.unread).toBe(true);
+});
+
+test("clear drops held marks, so the carryover sends none of them", async () => {
+  const { relay, store } = await holding();
+  await store.send([through(CHANNEL)]);
+  store.clear();
+  store.settleCarryover();
+  relay.write(applied(1));
+  await store.send([through(DM)]);
+  expect(relay.writes().map((request) => request.body)).toEqual([
+    {
+      intents: [
+        {
+          type: "mark_through",
+          target: { channel_id: DM },
+          message_id: hex("a"),
+        },
+      ],
+    },
+  ]);
 });
 
 test("marks go out one request at a time, in the order asked", async () => {
@@ -379,7 +472,7 @@ test("clear forgets the list, drops a read in flight, and the next read is page 
 test("a corrupt saved list starts empty and reads page one", async () => {
   const relay = scriptedRelay();
   relay.read(firstPage([conversationRow(CHANNEL)]));
-  const store = createActivityStore({
+  const store = createTestStore({
     host: relay.host,
     storage: memoryStorage({
       v: 1,

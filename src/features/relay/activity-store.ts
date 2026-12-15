@@ -168,13 +168,26 @@ class ActivityList {
       : this.conversationKey(intent.target.channelId);
   }
 
+  /** The listed row `intent` targets, if any. */
+  rowFor(intent: ReadIntent) {
+    const key = this.targetKey(intent);
+    return key ? this.rows.get(key) : undefined;
+  }
+
   /** Applies `intent` to its row, if listed; returns the row it had. */
   intend(intent: ReadIntent) {
-    const key = this.targetKey(intent);
-    const row = key ? this.rows.get(key) : undefined;
+    const row = this.rowFor(intent);
     if (!row) return;
     this.put(optimistic(intent, row), true);
     return row;
+  }
+
+  clone() {
+    const copy = new ActivityList();
+    copy.rows = new Map(this.rows);
+    copy.totals = this.totals;
+    copy.marker = this.marker;
+    return copy;
   }
 
   /** Your own post moves your read position to it; anyone else's makes an
@@ -208,6 +221,57 @@ class ActivityList {
   }
 }
 
+/** Whether a held mark still shows on `row`: a `mark_through` reads its row
+ * only while the row's preview is the message it marked, or the one the row
+ * showed when it was made. A newer message, live or from a read, is unread. */
+function stillShown(
+  intent: ReadIntent,
+  shown: string | undefined,
+  row: ActivityRow | undefined,
+) {
+  if (intent.type !== "mark_through") return true;
+  const preview = row?.preview?.id;
+  return !preview || preview === intent.messageId || preview === shown;
+}
+
+/** Marks `send` holds until the one-time NIP-RS carryover settles (block/buzz
+ * `docs/buzz-v1-activity.md` "Moving over from NIP-RS", item 4): the relay
+ * closes an account's carryover on its first mark, so a mark sent before it
+ * would lose the person's NIP-RS unread for good, even after the flag goes off
+ * again. They show over the relay's rows, so a read never undoes one, and are
+ * never saved: what is saved is what the relay holds. */
+class HeldMarks {
+  private marks: Readonly<{
+    intent: ReadIntent;
+    shown: string | undefined;
+  }>[] = [];
+
+  add(intents: readonly ReadIntent[], list: ActivityList) {
+    for (const intent of intents)
+      this.marks.push({ intent, shown: list.rowFor(intent)?.preview?.id });
+  }
+
+  /** The held marks, in the order asked; none are held after. */
+  take() {
+    const intents = this.marks.map(({ intent }) => intent);
+    this.marks = [];
+    return intents;
+  }
+
+  clear() {
+    this.marks = [];
+  }
+
+  /** `list`, or a copy of it with every held mark that still shows applied. */
+  over(list: ActivityList) {
+    if (!this.marks.length) return list;
+    const view = list.clone();
+    for (const { intent, shown } of this.marks)
+      if (stillShown(intent, shown, view.rowFor(intent))) view.intend(intent);
+    return view;
+  }
+}
+
 /** When a failed read may run again: exponential backoff with jitter, or
  * the relay's `Retry-After` when that is longer. */
 function retryDelay(error: unknown, failures: number, random: () => number) {
@@ -236,6 +300,10 @@ export class ActivityStore {
   /** Bumped by `clear`, so a read or write begun before it is dropped. */
   private epoch = 0;
   private writing: Promise<unknown> = Promise.resolve();
+  /** The carryover has settled, so marks go out. Nothing in this build
+   * settles it yet, so outside tests no mark leaves. */
+  private carried = false;
+  private held = new HeldMarks();
   private state: ActivityState | undefined;
   private readonly lifetime = new AbortController();
   private readonly listeners = new Set<() => void>();
@@ -252,10 +320,12 @@ export class ActivityStore {
 
   /** A copy per change, so a consumer can compare snapshots by identity. */
   snapshot = (): ActivityState => {
-    this.state ??= Object.freeze({
+    if (this.state) return this.state;
+    const view = this.held.over(this.list);
+    this.state = Object.freeze({
       status: this.status,
-      rows: new Map(this.list.rows),
-      totals: this.list.totals,
+      rows: new Map(view.rows),
+      totals: view.totals,
     });
     return this.state;
   };
@@ -410,9 +480,15 @@ export class ActivityStore {
   /** Sends marks one request at a time, in the order asked: their rows change
    * at once, and a mark the relay did not apply is undone. A `since` read
    * afterwards brings the totals the write changed. A mark asked for before a
-   * `clear` sends nothing after it. */
+   * `clear` sends nothing after it. Until the carryover settles, marks are
+   * held (`HeldMarks`) and this returns at once. */
   send = async (intents: readonly ReadIntent[]) => {
     if (this.closed || !intents.length) return;
+    if (!this.carried) {
+      this.held.add(intents, this.list);
+      this.emit();
+      return;
+    }
     const epoch = this.epoch;
     const before = intents.map((intent) => this.list.intend(intent));
     this.emit();
@@ -436,12 +512,21 @@ export class ActivityStore {
     if (this.list.observe(message, Math.floor(this.now() / 1000))) this.emit();
   }
 
+  /** The carryover has a known outcome for every scope: held marks go, in
+   * the order asked, and later ones go at once. */
+  settleCarryover() {
+    if (this.closed || this.carried) return;
+    this.carried = true;
+    void this.send(this.held.take());
+  }
+
   /** Access changed: forget the list. Reads and writes in flight are dropped
    * when they land, and the next read starts from page one. */
   clear() {
     this.epoch++;
     this.list = new ActivityList();
     this.status = "empty";
+    this.held.clear();
     this.storage.clear();
     this.failures = 0;
     this.retryAt = 0;

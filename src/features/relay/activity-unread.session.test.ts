@@ -124,17 +124,17 @@ it("a saved read row stays read whatever local evidence says", () => {
   expect(rowUnread(h.snapshot(), false, false)).toBe(false);
 });
 
-it("marking a channel read shows at once and sends the mark to the relay", async () => {
+it("marking a channel read shows at once, and the mark waits for the NIP-RS carryover", async () => {
   const h = setup();
   h.relay.write({ outcomes: ["applied"], rows: [] });
   h.relay.read({ rows: [], totals: null, marker: "100.6" });
   await h.session.unread.markChannelRead(CHANNEL);
   expect(h.snapshot().row?.observedCount).toBe(0);
   expect(h.session.relayActivity?.snapshot().totals?.channel).toBe(0);
-  await vi.waitFor(() => expect(h.relay.writes()).toHaveLength(1));
-  expect(h.relay.writes()[0]?.body).toMatchObject({
-    intents: [{ type: "mark_through" }],
-  });
+  // The relay closes the account's carryover on its first mark, and this
+  // build runs no carryover, so no mark reaches it.
+  await vi.waitFor(() => expect(h.relay.reads()).toHaveLength(1));
+  expect(h.relay.writes()).toEqual([]);
 });
 
 const DM = "direct";
@@ -230,13 +230,18 @@ it("a reply marked unread on this device keeps its thread in Activity, though th
   ).toEqual([]);
 });
 
-/** Lets startup settle, as a view mounting later would find it. */
-const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
+/** Waits for startup to settle, as a view mounting later would find it: the
+ * relay's start read has come back (unanswered here, so the saved list stays,
+ * marked stale) and its retry waits out a backoff. */
+const settle = (h: ReturnType<typeof markable>) =>
+  vi.waitFor(() =>
+    expect(h.session.relayActivity?.snapshot().status).toBe("stale"),
+  );
 
 it("a DM marked unread here, with no read and no relay refresh, reaches a subscribed Inbox", async () => {
   const h = markable();
   // The relay lists the DM read, but NIP-RS still counts the message.
-  await settle();
+  await settle(h);
   expect(h.unread.inbox().items.filter(hasUnread)).toEqual([]);
   const listener = vi.fn();
   const stop = h.unread.subscribeInbox(listener);
@@ -263,7 +268,7 @@ it("a DM marked unread here, with no read and no relay refresh, reaches a subscr
 
 it("a reply marked unread here, with no read and no relay refresh, reaches a subscribed Activity view", async () => {
   const h = markable();
-  await settle();
+  await settle(h);
   expect(h.unread.activity(CHANNEL).items).toEqual([]);
   const listener = vi.fn();
   const stop = h.unread.subscribeActivity(CHANNEL, listener);
@@ -284,7 +289,7 @@ it("a reply marked unread here, with no read and no relay refresh, reaches a sub
 
 it("a thread root marked unread here keeps its thread in Activity, with no read and no relay refresh", async () => {
   const h = markable();
-  await settle();
+  await settle(h);
   expect(h.unread.activity(CHANNEL).items).toEqual([]);
   const listener = vi.fn();
   const stop = h.unread.subscribeActivity(CHANNEL, listener);
@@ -299,7 +304,7 @@ it("a thread root marked unread here keeps its thread in Activity, with no read 
 
 it("a message marked unread here reaches a subscribed sidebar row with no read", async () => {
   const h = markable();
-  await settle();
+  await settle(h);
   const listener = vi.fn();
   const stop = h.unread.subscribe(
     { kind: "channel", channelId: CHANNEL },

@@ -1,11 +1,12 @@
-import { expect, test, vi } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import type { ReadIntent } from "./activity-api";
-import { createActivityStore } from "./activity-store";
 import { createActivityUnread, liveMessage } from "./activity-unread";
 import {
   applied,
   CHANNEL,
   conversationRow,
+  createTestStore,
+  disposeStores,
   DM,
   hex,
   memoryStorage,
@@ -21,6 +22,8 @@ import {
   type UnreadCapability,
   type UnreadSnapshot,
 } from "./unread";
+
+afterEach(disposeStores);
 
 const me = keypair();
 const peer = keypair();
@@ -141,10 +144,11 @@ async function setup(
     if (intents) relay.write(applied(intents.length, answer));
     return request(path, body, signal);
   };
-  const store = createActivityStore({
+  const store = createTestStore({
     host: relay.host,
     storage: memoryStorage(),
   });
+  store.settleCarryover();
   const base = nipRs();
   const byId = new Map(events.map((event) => [event.id, event]));
   const unread = createActivityUnread({

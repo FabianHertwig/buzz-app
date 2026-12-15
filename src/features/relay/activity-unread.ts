@@ -4,7 +4,8 @@
  * relay once its list has loaded; message display (the "new" divider, which
  * messages are unread) still comes from local evidence, since the relay's rows
  * carry no per-message read position. Every mark is saved locally as before
- * and also sent to the relay as an intent, except Mark as unread on one
+ * and also sent to the relay as an intent once the NIP-RS carryover has
+ * settled (the store holds it until then), except Mark as unread on one
  * message, which stays on this device.
  *
  * Opening a channel is not reading it: entering a channel sends no intent,

@@ -2,7 +2,11 @@
  * the wire rows it returns. */
 
 import type { ActivityApiHost } from "./activity-api";
-import { createActivityStore } from "./activity-store";
+import {
+  createActivityStore,
+  type ActivityStore,
+  type ActivityStoreOptions,
+} from "./activity-store";
 import type { ActivityStorage } from "./activity-storage";
 
 export const CHANNEL = "a5f83450-f4a9-41a6-8190-73d99d534a8e";
@@ -158,12 +162,30 @@ export const markUnread = {
   target: { channelId: CHANNEL },
 } as const;
 
+const stores = new Set<ActivityStore>();
+
+/** A store `disposeStores` disposes, so its retry timers stop with the test. */
+export function createTestStore(options: ActivityStoreOptions) {
+  const store = createActivityStore(options);
+  stores.add(store);
+  return store;
+}
+
+/** Disposes every store `createTestStore` made; call it after each test. */
+export function disposeStores() {
+  for (const store of stores) store.dispose();
+  stores.clear();
+}
+
+/** A store over a scripted relay that serves `rows` as its first page, with
+ * the carryover settled, so marks go out. */
 export function loaded(
   rows: unknown[] = [conversationRow(CHANNEL), threadRow(ROOT, CHANNEL)],
 ) {
   const relay = scriptedRelay();
   const storage = memoryStorage();
   relay.read(firstPage(rows));
-  const store = createActivityStore({ host: relay.host, storage });
+  const store = createTestStore({ host: relay.host, storage });
+  store.settleCarryover();
   return { relay, storage, store };
 }

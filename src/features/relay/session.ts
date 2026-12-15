@@ -1814,6 +1814,8 @@ export function createRelaySession(
   // The relay's read state, when this build takes unread from it
   // (`activityV1Enabled`) and the relay serves `/buzz/v1`: row state comes
   // from it, message display stays with NIP-RS evidence. Otherwise unchanged.
+  // Marks stay held until the NIP-RS carryover settles, which this build does
+  // not run yet, so none reaches the relay.
   const relayActivity =
     transport?.activityApi && activityV1Enabled()
       ? createActivityStore({
