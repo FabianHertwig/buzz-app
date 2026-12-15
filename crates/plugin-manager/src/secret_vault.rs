@@ -13,7 +13,8 @@
 //! the profile's incarnation file still match what it was saved under (see
 //! [`Profile`]). Plugin management changes only that file, so it never reads
 //! or writes a key store item; a write drops, before sizing the item, every
-//! row that management made stale for its profile's plugins and slots.
+//! row that management made stale for its profile's plugins and slots, and
+//! the app drops them right after management ([`Vault::prune_all`]).
 //!
 //! Every write reads, changes and replaces the item under the key store's
 //! per-account lock, so a crash leaves the old blob or the new one. Windows
@@ -867,13 +868,14 @@ impl Profile {
     /// brings back a credential saved under it. The caller holds the
     /// profile's registry lock.
     pub fn authorize(&self, plugin: &str, slots: &[(String, String)]) -> Result<()> {
-        self.record(|file| file.authorize(plugin, slots))
+        self.record(|file| file.authorize(plugin, slots)).map(drop)
     }
 
     /// [`Self::authorize`] for each of `plugins` that declares a slot or has
     /// one recorded, in one write. For plugins that start enabled without a
-    /// management action, checked on every catalog read.
-    pub fn authorize_declared(&self, plugins: &[(String, Vec<(String, String)>)]) -> Result<()> {
+    /// management action, checked on every catalog read. Returns whether
+    /// anything changed.
+    pub fn authorize_declared(&self, plugins: &[(String, Vec<(String, String)>)]) -> Result<bool> {
         self.record(|file| {
             for (plugin, slots) in plugins {
                 let recorded = |p: &PluginIncarnation| !p.slots.is_empty();
@@ -885,8 +887,8 @@ impl Profile {
     }
 
     /// Change the file, starting one that isn't there or can't be used
-    /// afresh, and write it if it changed.
-    fn record(&self, change: impl FnOnce(&mut Incarnations)) -> Result<()> {
+    /// afresh, and write it if it changed. Returns whether it did.
+    fn record(&self, change: impl FnOnce(&mut Incarnations)) -> Result<bool> {
         let mut file = match self.read() {
             Ok(Some(file)) => file,
             Ok(None) | Err(Error::Invalid(_)) => Incarnations::fresh()?,
@@ -895,9 +897,9 @@ impl Profile {
         let before = file.clone();
         change(&mut file);
         if file == before {
-            return Ok(());
+            return Ok(false);
         }
-        self.write(&file)
+        self.write(&file).map(|()| true)
     }
 
     /// The file; `None` when it isn't there. One that can't be used is
@@ -1315,6 +1317,19 @@ impl Vault {
             Ok(rows.len() != before)
         };
         self.write(&account, profile, change, gate)
+    }
+
+    /// Drop the rows `profile` forgot from every identity's item in this
+    /// plugin home now, best effort. The app calls it right after management
+    /// forgets, so an older incarnation file put back later finds no row.
+    pub fn prune_all(&self, profile: &Profile) {
+        let prefix = prefix(&self.home, &self.custodian.id);
+        for found in self.keys.list(&prefix).unwrap_or_default() {
+            let viewer = found.strip_prefix(&prefix);
+            if let Some(account) = viewer.and_then(|viewer| self.admit(viewer).ok()) {
+                self.prune(&account, profile);
+            }
+        }
     }
 
     /// Drop the rows `profile` forgot from `account`, best effort. Ungated:

@@ -118,7 +118,11 @@ or Reset finished, it says so; check the status rather than trying again.
   to its own declared slots, but a plugin that calls Buzz's native commands
   directly can check, open a form for, clear or reset any plugin's credentials,
   and make requests with them inside their slots' policies.
-  It still can't read or save a value: only the form's own window submits one.
+  Those commands never return or accept a value: only the form's own window
+  submits one. That keeps a value from a plugin only on macOS, where the
+  Keychain lets no other program read Buzz's items without asking you. On
+  Windows and Linux any program running as you can read the OS credential
+  store, so a plugin that starts a process can read saved values.
   It can move, resize, focus or close the form's window, take focus back to
   the main window while you type, or draw a look-alike form of its own, so
   type a credential only into the separate window.
@@ -141,10 +145,13 @@ would exceed it is refused until you clear another credential.
   plugin forgets its saved values before the change applies, by changing
   `credential-incarnations.json` beside the profile's registry. Changing only
   a label keeps them. Returning to an earlier policy never brings a value
-  back. Plugin management never reads or writes the credential store; the
-  next save or read for that identity in that profile drops the forgotten
-  values, which stay in the store, unreadable, until then. Restoring an older
-  copy of that file, from a backup say, can make such a value readable again.
+  back. Buzz then deletes the forgotten values from the store, for every
+  identity in that plugin home and data folder. Where it can't (the change
+  came from `buzzodz` or a copy of Buzz using another data folder, or the
+  store was unavailable), they stay in the store, unreadable, until the next
+  save or read for that identity in that profile drops them. Until then,
+  restoring an older copy of that file, from a backup say, can make such a
+  value readable again.
 - A malformed item is unreadable, never treated as absent. Only an explicit
   reset clears it. Reading never creates an item.
 - A request checks the plugin's release before and after reading its
