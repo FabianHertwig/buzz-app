@@ -24,6 +24,10 @@ import type {
 import type { DefaultAgentControl } from "../features/solo/default-agent";
 import type { AgentPlugins } from "../plugins/requests";
 import type { SettingState } from "../shared/device-settings";
+import type {
+  AgentMessageReceipt,
+  QueueAgentMessage,
+} from "../features/agents/message-delivery";
 
 export type BuzzEvent = Readonly<{
   id: string;
@@ -158,7 +162,9 @@ export interface BuzzClient {
    * cannot tell yet. Unless it says yes, a conversation with no thread is the
    * whole channel. */
   threadsApart?(channel: string): boolean | undefined;
-  /** An exact, saved task anchor for this agent. */
+  /** An exact, saved routed-subthread anchor for this agent. */
+  isRoutedSubthread?(channel: string, root: string): boolean;
+  /** @deprecated Use `isRoutedSubthread`; kept for plugins written against older hosts. */
   isTaskThread?(channel: string, root: string): boolean;
   /** Whether a mention of the agent's owner in this conversation (`root`
    * names its thread as the message's own tags do, or the message itself; a
@@ -219,6 +225,9 @@ export interface BuzzClient {
     query: string,
     limit: number,
   ): Promise<readonly BuzzEvent[] | undefined>;
+  /** Added tools on supporting desktop hosts can save a message as the
+   * authenticated caller. The receipt commits locally before relay delivery. */
+  queueMessage?(input: QueueAgentMessage): Promise<AgentMessageReceipt>;
   /** Signs `event` as the agent and posts it. */
   publish(event: Template, options?: PublishOptions): Promise<BuzzEvent>;
   /** Adds a synchronous, repeatable veto before handing the event to the
