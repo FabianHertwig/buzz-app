@@ -633,8 +633,12 @@ if that desktop app is up and running.
   Set it with **Make my bestie** in an agent's menu. Without a Bestie, new
   chats and `ask:` searches use the agent you last started a new chat with;
   make one your Bestie to keep it fixed.
-- **Your first hosted agent** starts with **Getting started** instructions,
-  which you can edit or clear when you create it, and the name “My agent”. If
+- **Your first hosted agent** is set up for you when you first join a
+  community, if you have no agents yet and your account can use hosted agents
+  (for Builderlab, once you're signed in): Buzz opens its private chat without
+  a form or a choice. If setup fails, **Try again** finishes the same agent.
+  Created by hand, it starts with **Getting started** instructions, which you
+  can edit or clear, and the name “Your agent”. If
   its provider supports it, the agent's first message in your DM asks what to
   call it; reply “Call yourself Juniper” to rename it, then it offers one setup
   step and asks before it acts. Without provider support the DM just opens.

@@ -250,6 +250,9 @@ export async function bestieFixture(
   return {
     agents,
     pages,
+    navigation: open,
+    /** Signs the owner in to Builderlab, as signup leaves them. */
+    signIn: () => federated.service.signIn(),
     identity,
     viewer: identity.pubkey,
     agent: remote.pubkey,

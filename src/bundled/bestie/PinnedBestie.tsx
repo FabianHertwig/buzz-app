@@ -97,7 +97,9 @@ export function PinnedBestie({
         )
       : undefined;
   const identity = agent ?? known;
-  const name = identity ? (identity.managedName ?? identity.name) : "Bestie";
+  const name = identity
+    ? (identity.managedName ?? identity.name)
+    : "Your agent";
   const icon = identity ? (
     <AgentPortrait
       agent={{ name, picture: identity.avatar }}
@@ -122,7 +124,7 @@ export function PinnedBestie({
         }
         description={
           connection.status === "connecting"
-            ? "Your bestie conversation opens once this community is connected."
+            ? "Your agent’s conversation opens once this community is connected."
             : (connection.error ??
               "Choose a community to chat with your bestie.")
         }
@@ -157,9 +159,9 @@ export function PinnedBestie({
       choices.archives.status === "loading";
     content =
       pending && !choices.error ? (
-        <LoadingRegion pending label="Loading your Bestie…">
+        <LoadingRegion pending label="Loading your agent…">
           <Notice
-            title="Loading your Bestie…"
+            title="Loading your agent…"
             description="Reading the agents available in this community."
           />
         </LoadingRegion>

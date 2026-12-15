@@ -359,3 +359,96 @@ it("opens the existing new-agent dialog from the chooser", async () => {
   );
   expect(screen.getByRole("dialog", { name: "Create agent" })).toBeVisible();
 });
+
+describe("an eligible owner's first join", () => {
+  const made = "a1".repeat(32);
+  const welcomed = "d4".repeat(32);
+  /** A signed-in Builderlab account that joined with no agent and no saved
+   * Bestie, whose provider answers `claim` for the owner's welcome. */
+  const joined = async (claim: Record<string, unknown> = {}) => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    const sent: { path: string; body: Record<string, unknown> }[] = [];
+    const h = await bestieFixture(native.invoke, {
+      mainAgent: { read: async () => undefined, write: async () => {} },
+      builderlab: (path, body) => {
+        sent.push({ path, body: body as Record<string, unknown> });
+        if (path === "register-agent")
+          return { status: 1, agent_id: `id-${made}`, agent_pubkey: made };
+        if (path === "attest-agent") return { status: 1 };
+        if (path === "update-agent") return {};
+        if (path === "get-owner-welcome") return claim;
+        if (path === "get-model-catalog")
+          return {
+            models: [
+              {
+                id: "model-a",
+                display_name: "Model A",
+                supported_reasoning_efforts: ["low", "high"],
+              },
+            ],
+            recommended_selection: {
+              model_id: "model-a",
+              reasoning_effort: "high",
+            },
+          };
+        return undefined;
+      },
+    });
+    await h.signIn();
+    return { h, sent: (path: string) => sent.filter((s) => s.path === path) };
+  };
+  const bestiePage = {
+    version: 1,
+    kind: "page",
+    pluginId: "buzz.bestie",
+    pageId: "bestie",
+  };
+
+  it("opens Bestie and creates their first hosted agent with no clicks", async () => {
+    const { h, sent } = await joined();
+    // Joining lands elsewhere; nothing is rendered or clicked.
+    await vi.waitFor(() =>
+      expect(h.navigation).toHaveBeenCalledExactlyOnceWith(bestiePage),
+    );
+    renderPage(h);
+    await vi.waitFor(() => expect(sent("update-agent")).not.toHaveLength(0), {
+      timeout: 5_000,
+    });
+    expect(sent("register-agent")).toEqual([
+      {
+        path: "register-agent",
+        body: expect.objectContaining({
+          agent_name: "Your agent",
+          first_agent: true,
+          community_url: "wss://community.example",
+        }),
+      },
+    ]);
+    expect(JSON.stringify(sent("update-agent"))).toContain(
+      "buzz:bestie/onboarding",
+    );
+    expect(JSON.stringify(sent("update-agent"))).toContain("model-a");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  }, 10_000);
+
+  it("creates nothing when the provider already holds the owner's first agent", async () => {
+    const { h, sent } = await joined({
+      agent_pubkey: welcomed,
+      channel_id: "dm-1",
+      state: "pending",
+    });
+    await vi.waitFor(() =>
+      expect(h.navigation).toHaveBeenCalledExactlyOnceWith(bestiePage),
+    );
+    renderPage(h);
+    await vi.waitFor(() =>
+      expect(sent("get-owner-welcome")).not.toHaveLength(0),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    });
+    expect(sent("register-agent")).toEqual([]);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+});

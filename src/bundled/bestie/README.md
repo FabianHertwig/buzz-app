@@ -10,8 +10,8 @@ selection store.
 Bestie starts On for fresh local installs. Upgrades preserve existing saved
 choices and retain Off for existing profiles without a saved Bestie choice.
 The browser and native plugin storage owners persist that decision; a deliberate
-plugin-settings reset uses the current On default. This enables the destination,
-not automatic agent creation or messaging. See [plugin defaults](../../../docs/plugin-defaults.md).
+plugin-settings reset uses the current On default. On its own this enables the destination; the first-join setup below is the only
+automatic agent creation. See [plugin defaults](../../../docs/plugin-defaults.md).
 
 ### Pinned conversation
 
@@ -279,9 +279,26 @@ known beginning of history on the pinned page after sending or reopening. It is
 hidden while older history remains. Ordinary DM entry points do not add it.
 Unavailable local storage omits this optional decoration without blocking creation.
 
+**First join.** When an owner with no agent and no saved or removed Bestie
+choice joins a community, and a hosted type whose provider offers
+`remote.welcome` and `startingConfig` is ready for their account (Builderlab:
+signed in and allowed to use remote agents), Buzz opens this page once for that
+community and account (`first-agent.ts`). Its chooser then sets the first agent
+up with no form, choice or confirmation: it opens the agent the provider already
+holds for the owner, else creates one on that type with the settings its
+creation form would suggest (the type's `startingConfig`; for Builderlab, the
+model catalog's recommended model), the **Getting started** instructions, a pack
+avatar and the name “Your agent”, as a first agent, and saves it as Bestie, so
+its private conversation opens. An agent another device wins with is adopted the
+same way. Until the provider is known to be ready the page says the agent is
+being set up; a failure shows its error and **Try again**, which resumes the
+same request rather than making another. Owners whose provider isn't ready, with
+only local harnesses, or with any agent or Bestie choice get the chooser as
+before. Onboarding text calls the agent “your agent” until it is named.
+
 **Getting started.** A first agent created here on a hosted (remote) harness
 starts with a **Getting started** section in its instructions
-(`onboarding.ts`) and the temporary name “My agent” (filled when the form
+(`onboarding.ts`) and the temporary name “Your agent” (filled when the form
 opens on, or switches to, a hosted harness while the name is empty and
 untouched), both visible and editable in the creation form; local harnesses
 get neither, and clearing the

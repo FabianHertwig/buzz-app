@@ -1,5 +1,7 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Agents } from "../../features/agents/service";
+import type { RegisteredAgentType } from "../../features/agents/types";
+import { randomAgentAvatar } from "../../features/agents/avatar-packs";
 import { useAgentChoices } from "../../features/agents/use-choices";
 import { useAgents } from "../../features/agents/react";
 import { followProviderName } from "../../features/agents/provider-name";
@@ -19,7 +21,7 @@ import { Combobox } from "../../shared/design-system/ui/Combobox";
 import { AgentCreateDialog } from "../agents/AgentCreateDialog";
 import { RemoteBestieConfirm, remoteAgent } from "../agents/BestieChoice";
 import {
-  type AdoptExistingAgent,
+  AdoptExistingAgent,
   completeAdoption,
 } from "../../features/agents/adopt-existing-agent";
 import { rememberFirstAgent } from "./FirstAgentWelcome";
@@ -31,6 +33,7 @@ import {
 } from "./owner-welcome";
 import { rememberWelcomedChat } from "./chat";
 import { EmptyBestieAvatar } from "./EmptyBestieAvatar";
+import { firstAgentConfig, useFirstHostedType } from "./first-agent";
 
 const message = (reason: unknown) =>
   reason instanceof Error ? reason.message : String(reason);
@@ -74,6 +77,12 @@ export function BestieChooser({
   const [refreshing, setRefreshing] = useState(false);
   const [claiming, setClaiming] = useState(false);
   const [error, setError] = useState("");
+  // An eligible owner's first agent is set up without their asking.
+  const [automatic, setAutomatic] = useState<"idle" | "running" | "failed">(
+    "idle",
+  );
+  const settingUpNow = useRef(false);
+  const hosted = useFirstHostedType(types);
   const [remote, setRemote] = useState<{
     pubkey: string;
     keepsCreated: boolean;
@@ -133,6 +142,10 @@ export function BestieChooser({
   };
   const retry = async () => {
     if (refreshing) return;
+    if (automatic === "failed" && !created) {
+      if (hosted.status === "ready") void setUp(hosted.type);
+      return;
+    }
     setRefreshing(true);
     setError("");
     const unchanged = holdBestie(session, scope);
@@ -258,6 +271,56 @@ export function BestieChooser({
       setRefreshing(false);
     }
   };
+  /** Saves the agent just created here as Bestie once it can be chosen. */
+  const handOff = (pubkey: string, first: boolean, confirmed = false) => {
+    if (first) rememberFirstAgent(scope, pubkey);
+    if (confirmed) reserve(pubkey, true);
+    else setCreated(pubkey);
+    setRefreshing(true);
+    setError("");
+    return session.agentChoices
+      .refresh(true, { fresh: true })
+      .then(() => choose(pubkey, true, confirmed))
+      .catch((reason) => setError(message(reason)))
+      .finally(() => setRefreshing(false));
+  };
+  /** Sets up the owner's first agent on `type`: the one the provider already
+   * holds for them, else a new one, opened as Bestie without asking. */
+  const setUp = async (type: RegisteredAgentType) => {
+    if (settingUpNow.current) return;
+    settingUpNow.current = true;
+    setAutomatic("running");
+    setError("");
+    try {
+      const claimed = await claimedAgent();
+      if (await continueWith(claimed, true)) return setAutomatic("idle");
+      beforeCreating.current = holdBestie(session, scope);
+      const agent = await agents
+        .create({
+          type: type.key,
+          name: FIRST_AGENT_NAME,
+          picture: randomAgentAvatar().url,
+          config: await firstAgentConfig(
+            type,
+            AbortSignal.timeout(WELCOME_TIMEOUT_MS),
+          ),
+          firstAgent: true,
+          ...(community ? { community } : {}),
+        })
+        .catch((reason: unknown) => {
+          if (reason instanceof AdoptExistingAgent) return reason;
+          throw reason;
+        });
+      setAutomatic("idle");
+      if (agent instanceof AdoptExistingAgent) await adopt(agent);
+      else await handOff(agent.pubkey, true, true);
+    } catch (reason) {
+      setError(message(reason));
+      setAutomatic("failed");
+    } finally {
+      settingUpNow.current = false;
+    }
+  };
   const available = choices.selectable;
   const keys = available.map((agent) => agent.pubkey);
   const names = session.names?.scope(keys);
@@ -280,24 +343,49 @@ export function BestieChooser({
     !pending &&
     !shownError &&
     !created &&
-    !refreshing;
+    !refreshing &&
+    automatic === "idle";
+  const first = firstAgent && !choices.identities.length && !title;
+  const settingUp =
+    automatic === "running" ||
+    (first && hosted.status !== "none") ||
+    (automatic === "failed" && !created);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: setUp reads this render's state; the conditions decide when it starts.
+  useEffect(() => {
+    if (first && hosted.status === "ready") void setUp(hosted.type);
+  }, [first, hosted]);
   return (
     <>
       <EmptyState
-        icon={firstAgent ? <EmptyBestieAvatar /> : <BestieIcon />}
+        icon={firstAgent || settingUp ? <EmptyBestieAvatar /> : <BestieIcon />}
         title={
           title ??
-          (firstAgent ? "Create your first agent" : "Choose your bestie agent")
+          (settingUp
+            ? automatic === "failed"
+              ? "Your agent isn’t ready yet"
+              : "Setting up your agent"
+            : firstAgent
+              ? "Create your first agent"
+              : "Choose your bestie agent")
         }
         description={
           description ??
-          (firstAgent
-            ? "Buzz is better with your agents. Create one to get started."
-            : "Choose the agent you want close at hand. Your Bestie gets a pinned DM and is selected for new Solo chats.")
+          (settingUp
+            ? automatic === "failed"
+              ? "Try again to finish setting up your agent."
+              : "Your agent will be ready in a moment."
+            : firstAgent
+              ? "Buzz is better with your agents. Create one to get started."
+              : "Choose the agent you want close at hand. Your Bestie gets a pinned DM and is selected for new Solo chats.")
         }
         action={
           <div className="flex w-full max-w-sm flex-col items-center gap-3">
-            {!firstAgent && !available.length && !pending && (
+            {settingUp && automatic !== "failed" && (
+              <p className="m-0 text-body-sm text-muted" role="status">
+                Getting your agent ready…
+              </p>
+            )}
+            {!firstAgent && !settingUp && !available.length && !pending && (
               <p className="m-0 text-body-sm text-secondary">
                 {chooseInstruction}
               </p>
@@ -370,14 +458,18 @@ export function BestieChooser({
                 </Combobox.Popup>
               </Combobox.Root>
             )}
-            {!firstAgent && !available.length && !pending && !shownError && (
-              <p className="m-0 text-body-sm text-muted" role="status">
-                You don’t have an eligible agent in this community yet.
-              </p>
-            )}
+            {!firstAgent &&
+              !settingUp &&
+              !available.length &&
+              !pending &&
+              !shownError && (
+                <p className="m-0 text-body-sm text-muted" role="status">
+                  You don’t have an eligible agent in this community yet.
+                </p>
+              )}
             {saving && (
               <p className="m-0 text-body-sm text-muted" role="status">
-                Saving your Bestie…
+                {reserved ? "Opening your agent…" : "Saving your Bestie…"}
               </p>
             )}
             {shownError && !remote && (
@@ -386,15 +478,13 @@ export function BestieChooser({
               </p>
             )}
             <div className="flex flex-wrap justify-center gap-2">
-              {!reserved && (
+              {!reserved && !settingUp && (
                 <Button
                   variant={available.length ? "outline" : "prominent"}
                   size={available.length ? "sm" : "md"}
                   loading={claiming}
                   disabled={saving || refreshing || claiming}
                   onClick={async () => {
-                    const first =
-                      firstAgent && !choices.identities.length && !title;
                     if (first) {
                       setClaiming(true);
                       const claimed = await claimedAgent().finally(() =>
@@ -409,7 +499,10 @@ export function BestieChooser({
                   {firstAgent ? "Create an agent" : "Create agent"}
                 </Button>
               )}
-              {(choices.error || choices.archives.error || created) && (
+              {(choices.error ||
+                choices.archives.error ||
+                created ||
+                automatic === "failed") && (
                 <Button
                   variant="outline"
                   size="sm"
@@ -454,16 +547,8 @@ export function BestieChooser({
           onAdopted={(winner) => void adopt(winner)}
           onClose={() => setCreating(false)}
           onCreated={(agent) => {
-            if (firstCreation) rememberFirstAgent(scope, agent.pubkey);
             setCreating(false);
-            setCreated(agent.pubkey);
-            setRefreshing(true);
-            setError("");
-            void session.agentChoices
-              .refresh(true, { fresh: true })
-              .then(() => choose(agent.pubkey, true))
-              .catch((reason) => setError(message(reason)))
-              .finally(() => setRefreshing(false));
+            void handOff(agent.pubkey, firstCreation);
           }}
         />
       )}

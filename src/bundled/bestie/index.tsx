@@ -19,6 +19,7 @@ import {
 } from "../../shared/design-system/ui/PanelHeader";
 import { BestieChooser } from "./BestieChooser";
 import { rememberFirstAgent } from "./FirstAgentWelcome";
+import { openOnFirstJoin } from "./first-agent";
 import { PinnedBestie } from "./PinnedBestie";
 import { bestieRoute, bestieDetailRoute, bestieInlineRoute } from "./routes";
 import { onBestieMade } from "../agents/BestieChoice";
@@ -67,6 +68,9 @@ export const apply: PluginModule["apply"] = (ctx) => {
       return rememberFirstAgent(scope, agent);
     }),
   );
+  // An eligible owner's first join opens Bestie, which sets their first
+  // hosted agent up and opens its conversation.
+  ctx.effect(() => openOnFirstJoin(ctx.relay, ctx.agents, ctx.navigation));
   ctx.pages.register({
     id: "bestie",
     title: "Bestie",
@@ -147,9 +151,9 @@ function BestieDestination({
           }
           description={
             connection.status === "connecting"
-              ? "Your Bestie opens once this community is connected."
+              ? "Your agent opens once this community is connected."
               : (connection.error ??
-                "Choose a community to continue with your Bestie.")
+                "Choose a community to continue with your agent.")
           }
           action={
             connection.status === "error" ? (
@@ -165,7 +169,7 @@ function BestieDestination({
         <EmptyState
           icon={<BestieIcon />}
           title={
-            saved.error ? "Your Bestie is unavailable" : "Loading your Bestie…"
+            saved.error ? "Your agent is unavailable" : "Loading your agent…"
           }
           description={
             saved.error ? (

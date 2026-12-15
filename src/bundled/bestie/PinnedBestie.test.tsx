@@ -1972,9 +1972,9 @@ it("keeps the promoted verified DM usable through discovery failure until absenc
   expect(
     f.session.agentChoices.snapshot().selectable.map((agent) => agent.pubkey),
   ).not.toContain(pollen);
-  expect(await screen.findByRole("textbox", { name: "Message Bestie" })).toBe(
-    input,
-  );
+  expect(
+    await screen.findByRole("textbox", { name: "Message Your agent" }),
+  ).toBe(input);
   expect(input).toHaveTextContent("Keep the existing draft");
   expect(screen.getByLabelText("promoted DM")).toHaveTextContent(pollenDM);
   act(() => f.native.set({ status: "ready", agents }));
@@ -1982,7 +1982,7 @@ it("keeps the promoted verified DM usable through discovery failure until absenc
     input,
   );
   act(() => f.native.set({ status: "ready", agents: [] }));
-  expect(await screen.findByText("Bestie is no longer here")).toBeVisible();
+  expect(await screen.findByText("Your agent is no longer here")).toBeVisible();
   expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
   expect(screen.getByLabelText("promoted DM")).toHaveTextContent("none");
   expect(f.open).not.toHaveBeenCalled();

@@ -1070,3 +1070,17 @@ it("offers no attention session once the account loses remote agents in the same
   h.account.canUseRemoteAgents = false;
   expect(h.remote.attention?.session?.()).toBeUndefined();
 });
+
+it("starts a new agent only on a model the catalog suggests, never starting sign-in", async () => {
+  const h = await fixture();
+  const signal = new AbortController().signal;
+  await expect(h.type.startingConfig?.(signal)).rejects.toThrow(
+    "Builderlab didn’t suggest a model for a new agent.",
+  );
+  h.session.signOut();
+  const acquire = vi.spyOn(h.session, "ensureSignedIn");
+  await expect(h.type.startingConfig?.(signal)).rejects.toThrow(
+    "Sign in to Builderlab first.",
+  );
+  expect(acquire).not.toHaveBeenCalled();
+});

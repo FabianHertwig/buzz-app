@@ -166,6 +166,19 @@ export function builderlabType(
     icon: BuilderlabLogoIcon,
     description: "Sign in to Builderlab when creating an agent.",
     defaults: () => ({ config: { ...EMPTY_CREATION } }),
+    startingConfig: async (signal) => {
+      const login = session.snapshot();
+      if (login.status !== "signed-in" || !login.account)
+        throw new Error("Sign in to Builderlab first.");
+      const { recommended } = await client.modelCatalog(signal);
+      if (!recommended)
+        throw new Error("Builderlab didn’t suggest a model for a new agent.");
+      return {
+        ...EMPTY_CREATION,
+        ...recommended,
+        subject: login.account.subject,
+      };
+    },
     // Instructions brought to a new agent, as from an agent card, and taken
     // along when its creation moves to another harness.
     adopt: (carry, saved) => ({

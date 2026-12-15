@@ -9,6 +9,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { StrictMode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { AgentChoicesSnapshot } from "../../features/agents/choices";
 import {
@@ -96,6 +97,9 @@ function fixture(
   initial = [{ pubkey: pollen, name: "Pollen", managed: true }],
   place: Agent["place"] = "here",
   types: readonly unknown[] = empty,
+  create: (input: unknown) => Promise<{ pubkey: string }> = async () => ({
+    pubkey: pollen,
+  }),
 ) {
   let selectable = initial;
   const listeners = new Set<() => void>();
@@ -135,9 +139,11 @@ function fixture(
     snapshot: () => undefined,
     types: () => types,
     find: (pubkey: string) => ({ pubkey, place, type: "test/hosted" }),
+    create: vi.fn(create),
   } as unknown as Agents;
   return {
     session,
+    agents,
     update: (patch: Partial<typeof choices>) => {
       choices = { ...choices, ...patch };
       for (const listener of listeners) listener();
@@ -146,15 +152,17 @@ function fixture(
       selectable = [];
       choices = makeSnapshot();
     },
-    mount: () =>
-      render(
+    mount: (strict = false) => {
+      const chooser = (
         <BestieChooser
           session={session}
           scope={scope}
           community="https://community.example"
           agents={agents}
-        />,
-      ),
+        />
+      );
+      return render(strict ? <StrictMode>{chooser}</StrictMode> : chooser);
+    },
   };
 }
 
@@ -1134,4 +1142,198 @@ it("keeps a Bestie chosen after creation started, even when the adopted agent ar
     expect(document.querySelector('[aria-busy="true"]')).toBeNull(),
   );
   expect(f.session.mainAgent?.write).not.toHaveBeenCalledWith(pollen);
+});
+
+/** A hosted type whose provider can make the owner's first agent now, or
+ * can't when `readiness` says so. */
+const eligibleType = (
+  read: () => Promise<typeof claim | undefined> = async () => undefined,
+  readiness: "ready" | "checking" | "attention" = "ready",
+) => {
+  const listeners = new Set<() => void>();
+  let state = { readiness };
+  return {
+    ...welcomeType(read),
+    title: "Hosted",
+    startingConfig: async () => ({ model: "default" }),
+    adopt: (carry: { instructions?: string }, config: object) => ({
+      ...config,
+      instructions: carry.instructions,
+    }),
+    provider: {
+      snapshot: () => state,
+      subscribe: (listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      check: () => {},
+    },
+    becomes(next: typeof readiness) {
+      state = { readiness: next };
+      for (const listener of listeners) act(() => listener());
+    },
+  };
+};
+
+it("sets up an eligible owner's first hosted agent and opens it, with no setup, choice or confirmation", async () => {
+  const type = eligibleType();
+  const f = fixture(async () => {}, [], "hosted", [type]);
+  appearsOnRead(f, 1);
+  f.mount();
+  await waitFor(() =>
+    expect(f.session.mainAgent?.write).toHaveBeenCalledWith(pollen),
+  );
+  expect(f.agents.create).toHaveBeenCalledTimes(1);
+  expect(f.agents.create).toHaveBeenCalledWith(
+    expect.objectContaining({
+      type: "test/hosted",
+      name: FIRST_AGENT_NAME,
+      firstAgent: true,
+      community: "https://community.example",
+      config: { model: "default", instructions: ONBOARDING_INSTRUCTIONS },
+      picture: expect.stringMatching(/^https:/),
+    }),
+  );
+  expect(FIRST_AGENT_NAME).toBe("Your agent");
+  expect(type.remote.welcome.claim).toHaveBeenCalledWith(
+    expect.objectContaining({ community: "wss://community.example" }),
+  );
+  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Create an agent" }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Finish creation" }),
+  ).not.toBeInTheDocument();
+  expect(readView(scope, `bestie-provider-welcome.v1:${pollen}`, false)).toBe(
+    true,
+  );
+});
+
+it("opens the first agent another device already set up instead of creating a second, without asking", async () => {
+  const type = eligibleType(async () => claim);
+  const f = fixture(async () => {}, [], "hosted", [type]);
+  appearsOnRead(f, 1);
+  f.mount();
+  await waitFor(() =>
+    expect(f.session.mainAgent?.write).toHaveBeenCalledWith(pollen),
+  );
+  expect(f.agents.create).not.toHaveBeenCalled();
+  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  expect(welcomedChat(scope, pollen)).toBe(claim.channel);
+});
+
+it("adopts the first agent another device won while this one was creating, without asking", async () => {
+  const type = eligibleType();
+  const f = fixture(
+    async () => {},
+    [],
+    "hosted",
+    [type],
+    async () => {
+      throw new AdoptExistingAgent(pollen, "request-1", "dm-won");
+    },
+  );
+  appearsOnRead(f, 1);
+  f.mount();
+  await waitFor(() =>
+    expect(f.session.mainAgent?.write).toHaveBeenCalledWith(pollen),
+  );
+  expect(f.agents.create).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  expect(welcomedChat(scope, pollen)).toBe("dm-won");
+});
+
+it("keeps a failed first setup on Try again, which resumes the same first agent", async () => {
+  const type = eligibleType();
+  let attempts = 0;
+  const f = fixture(
+    async () => {},
+    [],
+    "hosted",
+    [type],
+    async () => {
+      if (++attempts === 1) throw new Error("Builderlab is unavailable");
+      return { pubkey: pollen };
+    },
+  );
+  appearsOnRead(f, 1);
+  f.mount();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Builderlab is unavailable",
+  );
+  expect(
+    screen.getByRole("heading", { name: "Your agent isn’t ready yet" }),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "Create an agent" }),
+  ).not.toBeInTheDocument();
+  expect(f.session.mainAgent?.write).not.toHaveBeenCalled();
+  await userEvent
+    .setup()
+    .click(screen.getByRole("button", { name: "Try again" }));
+  await waitFor(() =>
+    expect(f.session.mainAgent?.write).toHaveBeenCalledWith(pollen),
+  );
+  expect(f.agents.create).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(f.agents.create).mock.calls[1]?.[0]).toMatchObject({
+    name: FIRST_AGENT_NAME,
+    firstAgent: true,
+  });
+});
+
+it("waits for a checking provider, then sets the first agent up once it is ready", async () => {
+  const type = eligibleType(undefined, "checking");
+  const f = fixture(async () => {}, [], "hosted", [type]);
+  appearsOnRead(f, 1);
+  f.mount();
+  expect(
+    screen.getByRole("heading", { name: "Setting up your agent" }),
+  ).toBeVisible();
+  expect(document.body).not.toHaveTextContent(/bestie/i);
+  expect(f.agents.create).not.toHaveBeenCalled();
+  type.becomes("ready");
+  await waitFor(() =>
+    expect(f.session.mainAgent?.write).toHaveBeenCalledWith(pollen),
+  );
+  expect(f.agents.create).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  {
+    case: "an account that can't use hosted agents",
+    types: () => [eligibleType(undefined, "attention")],
+  },
+  { case: "local-only types", types: () => [] },
+])("leaves first setup to the owner for $case", async ({ types }) => {
+  const f = fixture(async () => {}, [], "here", types());
+  f.mount();
+  expect(
+    await screen.findByRole("button", { name: "Create an agent" }),
+  ).toBeVisible();
+  expect(f.agents.create).not.toHaveBeenCalled();
+  expect(f.session.mainAgent?.write).not.toHaveBeenCalled();
+});
+
+it("sets nothing up for an owner who already has an agent", async () => {
+  const type = eligibleType();
+  const f = fixture(async () => {}, undefined, "hosted", [type]);
+  f.mount();
+  expect(
+    screen.getByRole("combobox", { name: instruction }),
+  ).toBeInTheDocument();
+  await act(async () => {});
+  expect(type.remote.welcome.claim).not.toHaveBeenCalled();
+  expect(f.agents.create).not.toHaveBeenCalled();
+});
+
+it("sets up one first agent even when its setup starts twice, as in Strict Mode", async () => {
+  const type = eligibleType();
+  const f = fixture(async () => {}, [], "hosted", [type]);
+  appearsOnRead(f, 1);
+  f.mount(true);
+  await waitFor(() =>
+    expect(f.session.mainAgent?.write).toHaveBeenCalledWith(pollen),
+  );
+  expect(f.agents.create).toHaveBeenCalledTimes(1);
 });

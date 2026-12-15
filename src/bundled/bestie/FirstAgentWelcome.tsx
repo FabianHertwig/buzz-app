@@ -115,8 +115,8 @@ export function FirstAgentWelcome({
               <h3>Welcome to Buzz!</h3>
               <p>
                 Since I’m your first agent, you can find me at the top of the
-                left sidebar. As you create more agents, you can change who
-                shows up there by making a different one your Bestie.
+                left sidebar. As you create more agents, you can choose which
+                one shows up there.
               </p>
               <p>
                 In addition to any instructions you’ve given me during setup, I

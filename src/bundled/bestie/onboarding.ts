@@ -1,6 +1,6 @@
 /** The name a first hosted agent starts with, until its owner renames it by
  * replying to the provider's greeting. */
-export const FIRST_AGENT_NAME = "My agent";
+export const FIRST_AGENT_NAME = "Your agent";
 
 /** Instructions a first hosted agent starts with, shown and editable in the
  * creation form. The provider sends the first message and the rename; these

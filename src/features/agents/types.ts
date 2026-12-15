@@ -1088,6 +1088,11 @@ export type AgentType<Config = unknown> = {
   /** A brought-over agent's config: `config` from `defaults` with whatever of
    * `carry` the type has a place for. Without it, all of `carry` stays behind. */
   adopt?(carry: Carry, config: Config): Config;
+  /** The config a new agent can be created with as is, choosing what the
+   * creation form would suggest, such as a provider's recommended model, so
+   * one can be made without the form. Never starts sign-in: it rejects while
+   * signed out or when nothing can be suggested. */
+  startingConfig?(signal: AbortSignal): Promise<Config>;
   /** Recognize a published catalog runtime and seed this type's import draft.
    * Return undefined when its runtime/provider cannot be preserved by this type. */
   importShared?(source: {
