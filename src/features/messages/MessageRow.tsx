@@ -68,7 +68,11 @@ import { useChannelIdentityNames } from "../identity-names/react";
 import { Button } from "../../shared/design-system/ui/Button";
 import { ReplySummary } from "./ReplySummary";
 import type { Presence } from "../presence/presence";
-import { usePresenceStatus } from "../presence/react";
+import {
+  presenceBadge,
+  presenceDescription,
+  usePresenceStatus,
+} from "../presence/react";
 import { UserStatusDisplay } from "../user-status/StatusDisplay";
 import {
   MESSAGE_AVATAR,
@@ -424,7 +428,7 @@ function PresenceAvatar({
       fallback={name}
       size={size}
       shape={shape}
-      statusBadge={status === "unknown" ? undefined : status}
+      statusBadge={presenceBadge(status)}
     />
   );
 }
@@ -460,11 +464,11 @@ function PresenceAvatarButton({
             fallback={name}
             size={avatarSize}
             shape={avatarShape}
-            statusBadge={status === "unknown" ? undefined : status}
+            statusBadge={presenceBadge(status)}
           />
           {status !== "unknown" && (
             <span className="sr-only select-none" id={presenceId}>
-              Presence: {status}
+              {presenceDescription(status)}
             </span>
           )}
         </>

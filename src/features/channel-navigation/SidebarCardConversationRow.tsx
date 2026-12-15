@@ -35,7 +35,11 @@ import { dmIdentity } from "../identity-names/participant-order";
 import { buzzOpenUrl } from "../navigation/buzz-links";
 import type { Navigation } from "../navigation/controller";
 import { targetKey, type OpenTarget } from "../navigation/targets";
-import { usePresenceStatus } from "../presence/react";
+import {
+  presenceBadge,
+  presenceDescription,
+  usePresenceStatus,
+} from "../presence/react";
 import type { ChannelSummary, Profile } from "../relay/contracts";
 import { relayPartition, splitPartition } from "../relay/partition";
 import type { RelaySession } from "../relay/session";
@@ -938,7 +942,7 @@ export function SidebarCardConversationRow({
                     fallback={channel.name}
                     size="fill"
                     shape={profile?.isAgent ? "squircle" : "circle"}
-                    statusBadge={presence === "unknown" ? undefined : presence}
+                    statusBadge={presenceBadge(presence)}
                   />
                 </span>
               ) : dm && "count" in dm ? (
@@ -1095,9 +1099,7 @@ export function SidebarCardConversationRow({
         presenceDescription={
           dm && "count" in dm
             ? `${dm.count} other participants`
-            : presence === "unknown"
-              ? undefined
-              : `Presence: ${presence}`
+            : presenceDescription(presence)
         }
         onPrepare={(id) => session.channels.prepare?.(id)}
         onSelect={() => {
