@@ -1467,36 +1467,57 @@ it("waits for resumed rows to refresh and a failed read to recover before decidi
   ).toBeTruthy();
   expect(h.element.scrollTop).toBe(300);
 });
-it("reveals the reply its opener showed below the line, and only that branch", () => {
-  const navigation = ordinaryNavigation();
-  // Reply IDs are their names.
-  const h = messagesHarness({
-    ...navigation,
-    target: { ...navigation.target, revealReply: "other unread" },
-  });
-  const { reply, unread } = unreadReplies(h);
-  const top = reply("read", 2);
-  const nested = { ...reply("nested unread", 4), replyParentId: top.id };
-  const other = reply("other read", 3);
-  const otherNested = { ...reply("other unread", 5), replyParentId: other.id };
-  unread.add(nested.id);
-  unread.add(otherNested.id);
-  h.snapshot.direction = "older";
-  h.snapshot.replies = [top, other, nested, otherNested];
-  h.render();
-  const line = screen.getByRole("separator", { name: "New messages" });
-  const shown = h.element.querySelector(
-    `[data-message-id="${otherNested.id}"]`,
-  );
-  expect(shown).not.toBeNull();
-  expect(
-    line.compareDocumentPosition(shown as Node) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
-  expect(
-    h.element.querySelector(`[data-message-id="${nested.id}"]`),
-  ).toBeNull();
-});
+// Reply IDs are their names.
+it.each([
+  [
+    "its tab",
+    () => {
+      const navigation = ordinaryNavigation();
+      return messagesHarness({
+        ...navigation,
+        target: { ...navigation.target, revealReply: "other unread" },
+      });
+    },
+  ],
+  [
+    "the inline sheet",
+    () => {
+      const h = messagesHarness();
+      Object.assign(h.props, { revealReply: "other unread" });
+      return h;
+    },
+  ],
+])(
+  "reveals the reply its opener showed below the line in %s, and only that branch",
+  (_, harness) => {
+    const h = harness();
+    const { reply, unread } = unreadReplies(h);
+    const top = reply("read", 2);
+    const nested = { ...reply("nested unread", 4), replyParentId: top.id };
+    const other = reply("other read", 3);
+    const otherNested = {
+      ...reply("other unread", 5),
+      replyParentId: other.id,
+    };
+    unread.add(nested.id);
+    unread.add(otherNested.id);
+    h.snapshot.direction = "older";
+    h.snapshot.replies = [top, other, nested, otherNested];
+    h.render();
+    const line = screen.getByRole("separator", { name: "New messages" });
+    const shown = h.element.querySelector(
+      `[data-message-id="${otherNested.id}"]`,
+    );
+    expect(shown).not.toBeNull();
+    expect(
+      line.compareDocumentPosition(shown as Node) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      h.element.querySelector(`[data-message-id="${nested.id}"]`),
+    ).toBeNull();
+  },
+);
 it("keeps an ordinary opening's unread branch collapsed", () => {
   const h = messagesHarness(ordinaryNavigation());
   const { reply, unread } = unreadReplies(h);

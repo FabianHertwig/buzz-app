@@ -167,6 +167,9 @@ export type ThreadPanelProps = {
    * policy: a preview is shown without reading. Its composer follows this. */
   shown?: boolean | undefined;
   navigation?: PageNavigation | undefined;
+  /** The reply an inline thread's opening showed, as a navigation's
+   * revealReply. */
+  revealReply?: string | undefined;
   /** A projected inline visit shares proof without owning this reader's position. */
   linkNavigation?: PageNavigation | undefined;
   /** The composer-focused opening an inline thread presents, which it does
@@ -630,6 +633,7 @@ function OwnedThreadPanel({
   active = true,
   shown,
   revealSelected,
+  revealReply,
   revealFocus,
   revealRequest,
   latestRequest,
@@ -728,6 +732,7 @@ function OwnedThreadPanel({
       active={active}
       shown={shown}
       revealSelected={revealSelected}
+      revealReply={revealReply}
       revealFocus={revealFocus}
       revealRequest={subthreadId ? revealRequest : undefined}
       latestRequest={subthreadId ? latestRequest : undefined}
@@ -772,6 +777,7 @@ function ThreadMessages({
   active,
   shown: composerShown,
   revealSelected,
+  revealReply,
   revealFocus,
   revealRequest,
   latestRequest,
@@ -815,6 +821,7 @@ function ThreadMessages({
   active?: boolean | undefined;
   shown?: ThreadPanelProps["shown"];
   revealSelected?: boolean | undefined;
+  revealReply?: ThreadPanelProps["revealReply"];
   /** Reveal an inline target without taking focus from its host. */
   revealFocus?: boolean | undefined;
   revealRequest?: number | undefined;
@@ -1547,6 +1554,7 @@ function ThreadMessages({
     };
     // A reply the opener showed the reader is revealed where it sits.
     const revealed =
+      revealReply ??
       revealedReply(navigation) ??
       (since !== undefined && first && nested(first));
     const known =
@@ -1596,6 +1604,7 @@ function ThreadMessages({
     active,
     unreadRequest,
     revealSelected,
+    revealReply,
     latestRequest,
     returning,
     navigation,

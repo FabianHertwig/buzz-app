@@ -26,6 +26,13 @@ describe("open target boundary", () => {
       revealReply: "c".repeat(64),
     });
     expect(targetKey(target)).toBe(targetKey(thread));
+    const inline = { ...conversation, inline: "B".repeat(64) };
+    const read = parseOpenTarget({ ...inline, inlineReveal: "C".repeat(64) });
+    expect(read).toEqual({
+      ...parseOpenTarget(inline),
+      inlineReveal: "c".repeat(64),
+    });
+    expect(targetKey(read)).toBe(targetKey(inline));
   });
   it("bounds a scoped forwarding presentation independently of its underlying message", () => {
     const target = parseOpenTarget({

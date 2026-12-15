@@ -132,6 +132,8 @@ export type OpenTarget = Readonly<{ join?: JoinPresentation }> &
         inline?: string;
         /** With inline: the reply a link named, which the thread opens at. */
         inlineMessage?: string;
+        /** With inline: revealReply, for the thread read inline. */
+        inlineReveal?: string;
         /** With inline: the conversation the thread belongs to, when it is
          * not this one. A link to it opened it over the conversation it was
          * chosen in. */
@@ -515,6 +517,7 @@ export function parseOpenTarget(input: unknown): OpenTarget {
           "detail",
           "inline",
           "inlineMessage",
+          "inlineReveal",
           "inlineChannel",
           "layer",
         ]);
@@ -631,6 +634,9 @@ export function parseOpenTarget(input: unknown): OpenTarget {
           ...(value.inlineMessage !== undefined
             ? { inlineMessage: text(value.inlineMessage, hex).toLowerCase() }
             : {}),
+          ...(value.inlineReveal !== undefined
+            ? { inlineReveal: text(value.inlineReveal, hex).toLowerCase() }
+            : {}),
           ...(value.inlineChannel !== undefined
             ? { inlineChannel: text(value.inlineChannel, channelPattern) }
             : {}),
@@ -673,6 +679,7 @@ export function targetKey(target: OpenTarget): string {
   const {
     messageLink: _messageLink,
     revealReply: _revealReply,
+    inlineReveal: _inlineReveal,
     ...address
   } = normalized;
   return JSON.stringify(address);

@@ -119,6 +119,7 @@ export function InlineThreadSheet({
   parent,
   rootId,
   messageId,
+  revealReply,
   linkNavigation,
   revealsFocus = true,
   composerOpening,
@@ -142,6 +143,7 @@ export function InlineThreadSheet({
   rootId: string;
   /** The reply a link named, which the thread opens at. */
   messageId?: string | undefined;
+  revealReply?: ThreadPanelProps["revealReply"];
   linkNavigation?: PageNavigation | undefined;
   /** False when the sheet draws behind something the person chose while it
    * was held: neither its reply box nor a linked reply takes focus as it is
@@ -263,6 +265,7 @@ export function InlineThreadSheet({
                   <ConversationThread
                     messageId={messageId ?? rootId}
                     revealSelected={messageId !== undefined}
+                    revealReply={revealReply}
                     revealFocus={revealsFocus}
                     linkNavigation={linkNavigation}
                     composerOpening={composerOpening}
