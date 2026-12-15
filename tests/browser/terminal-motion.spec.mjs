@@ -1,7 +1,4 @@
-import { test, expect } from "./playwright-test.mjs";
-import { createServer } from "./vite-server.mjs";
-import react from "@vitejs/plugin-react";
-import { fileURLToPath } from "node:url";
+import { test, expect } from "./source-fixture.mjs";
 import { watchPageErrors } from "./page-errors.mjs";
 
 test.use({ reducedMotion: "no-preference" });
@@ -10,19 +7,9 @@ test.use({ reducedMotion: "no-preference" });
 test("terminal drawer closes cleanly when toggled during entry", async ({
   page,
 }) => {
-  const server = await createServer({
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    configFile: false,
-    envDir: false,
-    plugins: [react()],
-    server: { host: "127.0.0.1", port: 0 },
-  });
   const errors = watchPageErrors(page);
   try {
-    await server.listen();
-    await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/terminal-panel.html?motion`,
-    );
+    await page.goto(`/tests/fixtures/terminal-panel.html?motion`);
     await page.evaluate(() => {
       new MutationObserver(() => {
         for (const dock of document.querySelectorAll("[data-panel-dock]")) {
@@ -57,6 +44,5 @@ test("terminal drawer closes cleanly when toggled during entry", async ({
       })
       .catch(() => {});
     await page.close();
-    await server.close();
   }
 });

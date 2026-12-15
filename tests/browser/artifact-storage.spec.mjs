@@ -1,30 +1,11 @@
-import { fileURLToPath } from "node:url";
-import { test as base, expect } from "./playwright-test.mjs";
-import { createServer } from "./vite-server.mjs";
+import { test as base, expect } from "./source-fixture.mjs";
 
 const test = base.extend({
-  storageUrl: [
-    async ({ browserName }, use) => {
-      if (!["chromium", "webkit"].includes(browserName))
-        throw new Error("Unsupported storage test engine");
-      const server = await createServer({
-        root: fileURLToPath(new URL("../../", import.meta.url)),
-        configFile: false,
-        envDir: false,
-        logLevel: "error",
-        server: { host: "127.0.0.1", port: 0 },
-      });
-      await server.listen();
-      try {
-        await use(
-          `${server.resolvedUrls.local[0]}tests/fixtures/artifact-storage.html`,
-        );
-      } finally {
-        await server.close();
-      }
-    },
-    { scope: "worker" },
-  ],
+  storageUrl: async ({ browserName, sourceOrigin }, use) => {
+    if (!["chromium", "webkit"].includes(browserName))
+      throw new Error("Unsupported test engine");
+    await use(`${sourceOrigin}/tests/fixtures/artifact-storage.html`);
+  },
 });
 async function open(page, url) {
   await page.goto(url);
