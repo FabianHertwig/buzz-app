@@ -2938,10 +2938,14 @@ export function SearchResults({
                   : reason === MatchRank.wordStart
                     ? "Words in the name"
                     : "Part of a name";
+        // People mostly open search to go to a channel, so a word of its
+        // name starting with the text ranks it like a name that starts with
+        // it: no count of message hits moves Messages above it.
         const strength =
           named || lead || remembered
             ? 100
-            : tier === MatchRank.prefix
+            : tier === MatchRank.prefix ||
+                (tier === MatchRank.wordStart && group.tone === "channel")
               ? 85
               : tier === MatchRank.wordStart
                 ? 60
