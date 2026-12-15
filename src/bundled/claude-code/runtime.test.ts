@@ -1633,6 +1633,26 @@ it("runs a watch's standalone turn on its model route's pick, not its synced eff
   expect(route).toHaveBeenCalledTimes(1);
   runtime.dispose();
 });
+it("sends nothing for a watch that went stale while its model route chose", async () => {
+  const { runtime, claudes, agent } = setup();
+  runtime.sync([{ pubkey: self, config: DEFAULT_CONFIG } as Agent]);
+  let valid = true;
+  const route = vi.fn(async () => {
+    valid = false;
+    return { model: "opus" };
+  });
+  await expect(
+    runtime.runOnce({
+      delivery: { agent, config: DEFAULT_CONFIG, route, current: () => valid },
+      key: "watch",
+      signal: new AbortController().signal,
+      prompt: () => "check the build",
+    } as unknown as Parameters<typeof runtime.runOnce>[0]),
+  ).resolves.toMatchObject({ ok: true });
+  expect(route).toHaveBeenCalledTimes(1);
+  expect(claudes().flatMap((process) => process.prompts)).toEqual([]);
+  runtime.dispose();
+});
 it("checks a watch's synced effort against a model synced during the check", async () => {
   let start!: () => void;
   const starting = new Promise<void>((resolve) => {

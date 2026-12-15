@@ -5,7 +5,10 @@ import type { Delivery } from "../agents/types";
  * harness stops it: Janet's turn deadline. */
 export const STANDALONE_DEADLINE_MS = 5 * 60_000;
 
-type Picks = Pick<Delivery, "model" | "effort" | "route" | "synced">;
+type Picks = Pick<
+  Delivery,
+  "model" | "effort" | "route" | "synced" | "current"
+>;
 
 /** The model and effort the owner picked for the triggering message. */
 export const ownPick = ({ model, effort }: Picks): TurnPick => ({
@@ -14,11 +17,14 @@ export const ownPick = ({ model, effort }: Picks): TurnPick => ({
 });
 
 /** What a standalone turn runs on, asked once as it starts: its model
- * route's choice, else the owner's pick. Undefined means the owner stopped
- * the request while the route chose, so nothing runs. */
+ * route's choice, else the owner's pick. Undefined means nothing runs: the
+ * owner stopped the request, or the wake went stale, while the route chose. */
 export const standalonePick =
-  (delivery: Picks) => (): Promise<TurnPick | undefined> =>
-    delivery.route ? delivery.route() : Promise.resolve(ownPick(delivery));
+  (delivery: Picks) => async (): Promise<TurnPick | undefined> => {
+    if (!delivery.route) return ownPick(delivery);
+    const chosen = await delivery.route();
+    return delivery.current?.() === false ? undefined : chosen;
+  };
 
 /** The synced effort a standalone turn must run on: none when the owner
  * picked one or a model route chooses. */

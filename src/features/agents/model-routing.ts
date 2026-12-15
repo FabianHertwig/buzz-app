@@ -228,7 +228,16 @@ function routePlace(
   trigger: Trigger,
   place: SessionPlace | undefined,
 ): RoutePlace {
-  if (!place) return { thread: false, channelHistory: false };
+  // A watch or timer with no conversation runs in a community-scoped agent's
+  // shared session, so it reads and adds to that session's routed turns.
+  if (!place)
+    return {
+      ...(type.sessionControls?.scope(agent) === "community" && {
+        key: COMMUNITY_SESSION,
+      }),
+      thread: false,
+      channelHistory: false,
+    };
   const summary = deps.channelOf(agent, {
     tags: [["h", place.channelId]],
   });
