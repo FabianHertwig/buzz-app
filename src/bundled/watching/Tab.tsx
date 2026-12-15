@@ -423,6 +423,8 @@ function createAttentionComponents({
                       void action.run(() =>
                         agents.save(agent.key, {
                           attention: { [object.slug]: null },
+                          // Not one repaired since it was shown.
+                          attentionExpected: { [object.slug]: object },
                         }),
                       )
                     }

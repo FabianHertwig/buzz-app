@@ -6702,12 +6702,22 @@ export class AgentsService extends Service implements Agents {
       `${name} attention`,
       signal,
     );
-    if (channel.archived || channel.members?.includes(pubkey)) return;
-    const member = await channels.addMember(channel.id, pubkey, signal);
-    if (member.status !== "confirmed")
-      throw new Error(
-        `${name} couldn't join its attention channel: ${member.error ?? "its membership is unconfirmed"}`,
-      );
+    if (channel.archived) return;
+    if (!channel.members?.includes(pubkey)) {
+      const member = await channels.addMember(channel.id, pubkey, signal);
+      if (member.status !== "confirmed")
+        throw new Error(
+          `${name} couldn't join its attention channel: ${member.error ?? "its membership is unconfirmed"}`,
+        );
+    }
+    // A reader that found no channel before it was made reads again now,
+    // not after its backoff.
+    const reader = this.relayAttention.get(pubkey);
+    if (reader?.relay.lost()) {
+      reader.relay.dispose();
+      this.relayAttention.delete(pubkey);
+      this.update();
+    }
   }
   /** Takes the agent out of its attention channel in this community, if
    * its owner here made one. The channel and its records stay its owner's;
@@ -6957,6 +6967,7 @@ export class AgentsService extends Service implements Agents {
         }
     };
     const unbound: AddedAgent[] = [];
+    const unjoined: string[] = [];
     // A few at a time: each listing starts its agent's config channel, and a
     // whole batch at once trips the relay's rate limit.
     for (let at = 0; at < added.length; at += REMOTE_BATCH) {
@@ -6996,16 +7007,30 @@ export class AgentsService extends Service implements Agents {
       unbound.push(...left);
       // Its server runs its attention from this channel, which only its
       // owner can make (NIP-AP).
+      // One that can't join doesn't hold up the rest; Retry names it.
       for (const { pubkey, name } of added.slice(at, at + REMOTE_BATCH))
         if (!left.some((agent) => agent.pubkey === pubkey))
-          await retrying(() =>
-            this.joinAttention(binding, pubkey, name, signal),
-          );
+          try {
+            await retrying(() =>
+              this.joinAttention(binding, pubkey, name, signal),
+            );
+          } catch (error) {
+            signal.throwIfAborted();
+            console.warn(`${name} did not join its attention channel`, error);
+            unjoined.push(name);
+          }
     }
-    if (unbound.length)
-      throw new Error(
-        `${unbound.map(({ name }) => name).join(", ")} couldn't get a config channel.`,
-      );
+    const problems = [
+      ...(unbound.length
+        ? [
+            `${unbound.map(({ name }) => name).join(", ")} couldn't get a config channel.`,
+          ]
+        : []),
+      ...(unjoined.length
+        ? [`${unjoined.join(", ")} couldn't join an attention channel.`]
+        : []),
+    ];
+    if (problems.length) throw new Error(problems.join(" "));
   }
   /** Takes a self-hosted agent out of Buzz: archives it, archives its config
    * channel, then deletes its record and leaves its channels. Its server

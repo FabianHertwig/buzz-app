@@ -621,8 +621,9 @@ export function createWatchComponents({
                   )}
               </div>
             </details>
-            {/* A hosted agent's provider keeps no activity history to show. */}
-            {!readOnly && (
+            {/* A hosted agent's provider, or a self-hosted agent's server,
+                keeps its activity history; none is here to show. */}
+            {!readOnly && !agent.selfHosted && (
               <WatchActivity
                 history={history}
                 label={rowName}

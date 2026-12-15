@@ -72,6 +72,7 @@ import {
   describe,
   expect,
   it,
+  type Mock,
   type MockInstance,
   onTestFinished,
   vi,
@@ -33400,9 +33401,7 @@ it("makes a remote agent's attention channel when it has none, adding only an ag
       service.addRemoteAgents([
         { pubkey: sibling, name: "Scout", tool: "buzz.goose/goose" },
       ]),
-    ).rejects.toThrow(
-      "Scout couldn't join its attention channel: Not an agent you own",
-    );
+    ).rejects.toThrow("Scout couldn't join an attention channel.");
     expect(create).toHaveBeenCalledWith(
       expect.objectContaining({
         name: "Scout attention",
@@ -33416,8 +33415,41 @@ it("makes a remote agent's attention channel when it has none, adding only an ag
       service.addRemoteAgents([
         { pubkey: sibling, name: "Scout", tool: "buzz.goose/goose" },
       ]),
-    ).rejects.toThrow("Not an agent you own");
+    ).rejects.toThrow("Scout couldn't join an attention channel.");
     expect(create).toHaveBeenCalledTimes(1);
+  } finally {
+    coordinators.make = undefined;
+  }
+});
+
+it("keeps pairing past an agent whose attention join keeps failing, naming it for Retry", async () => {
+  const pubkeys = Array.from({ length: 4 }, (_, at) =>
+    (at + 1).toString(16).padStart(64, "0"),
+  );
+  fakeCoordinator();
+  try {
+    const { service, session } = await setup();
+    attentionChannelsOn(session);
+    const find = session.channels.findLabeled as unknown as Mock<
+      (query: { label: string }) => Promise<unknown>
+    >;
+    const found = find.getMockImplementation();
+    const tried = new Set<string>();
+    find.mockImplementation(async (query: { label: string }) => {
+      tried.add(query.label);
+      if (query.label === pubkeys[0]) throw new Error("refused");
+      return found?.(query);
+    });
+    await expect(
+      service.addRemoteAgents(
+        pubkeys.map((pubkey, at) => ({
+          pubkey,
+          name: `Agent ${at}`,
+          tool: "buzz.goose/goose",
+        })),
+      ),
+    ).rejects.toThrow("Agent 0 couldn't join an attention channel.");
+    expect(tried).toEqual(new Set(pubkeys));
   } finally {
     coordinators.make = undefined;
   }

@@ -1003,8 +1003,12 @@ it.each([undefined, "missing"])(
     fireEvent.click(
       within(repair).getByRole("button", { name: "Delete watch/check" }),
     );
+    // The watch it saw, so a server repair since then refuses the delete.
     expect(save).toHaveBeenCalledWith("membership-a", {
       attention: { "watch/check": null },
+      attentionExpected: {
+        "watch/check": expect.objectContaining({ slug: "watch/check" }),
+      },
     });
   },
 );
