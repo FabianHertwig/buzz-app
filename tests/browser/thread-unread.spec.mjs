@@ -130,6 +130,11 @@ test.describe("mentioned reply priority", () => {
     await expect(
       panel.getByText("Broadcast descendant", { exact: true }),
     ).toBeInViewport();
+    // The mention is the opening's place; the line still marks where unread
+    // starts.
+    await expect(
+      panel.getByRole("separator", { name: "New messages" }),
+    ).toBeAttached();
     await page.clock.runFor(1000);
     await expect.poll(unread).toBe(0);
   });

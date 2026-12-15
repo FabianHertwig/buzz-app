@@ -331,10 +331,10 @@ function revealedReply(navigation: PageNavigation | undefined) {
     : undefined;
 }
 /** The root an opening named: its navigation's, or else its host's. */
-function openedRoot(
+function openedRoot<Host extends string | undefined>(
   navigation: PageNavigation | undefined,
-  threadRootId: string | undefined,
-) {
+  threadRootId: Host,
+): string | Host {
   return navigation?.target.kind === "conversation" &&
     navigation.target.threadRootId
     ? navigation.target.threadRootId
@@ -1388,6 +1388,7 @@ function ThreadMessages({
   const rootTarget =
     navigation?.target.kind === "conversation" &&
     navigation.target.threadRootId === messageId;
+  const openedRootId = openedRoot(navigation, messageId);
   const verifiedRoot = useCallback(
     () => verifiedThreadRoot(view.snapshot(), messageId),
     [view, messageId],
@@ -1448,12 +1449,11 @@ function ThreadMessages({
     (!navigation || positionedVisit) &&
     snapshot.status !== "error" &&
     !snapshot.recovering;
-  // Each ordinary opening starts at the first top-level reply with unread in
-  // its branch, decided once before positioning so reading it does not move
-  // the line. Undefined while deciding.
+  // Each opening marks the first top-level reply with unread in its branch,
+  // decided once so reading it does not move the line. An ordinary opening
+  // starts there; one at a message only shows it. Undefined while deciding.
   const opening =
-    (rootTarget && !returning ? navigation?.signal : undefined) ??
-    unreadRequest;
+    (!returning ? navigation?.signal : undefined) ?? unreadRequest;
   const [boundary, setBoundary] = useState<{
     opening?: object | undefined;
     id?: string | null;
@@ -1512,8 +1512,7 @@ function ThreadMessages({
       revealSelected ||
       returning ||
       (latestRequest && positionedLatestRequest.current === latestRequest) ||
-      (navigation && !rootTarget) ||
-      (snapshot.status === "ready" && snapshot.root?.id !== messageId)
+      (snapshot.status === "ready" && snapshot.root?.id !== openedRootId)
     ) {
       setBoundary({ ...boundary, id: null });
       return;
@@ -1559,7 +1558,8 @@ function ThreadMessages({
         if (found) return found;
       }
     };
-    // A reply the opener showed the reader is revealed where it sits.
+    // A reply the opener showed the reader is revealed where it sits. An
+    // opening at a message reveals only that message's branch.
     const shown = revealReply ?? revealedReply(navigation);
     const reveal = (id: string) => {
       const ancestors = tree.ancestors(id);
@@ -1585,7 +1585,7 @@ function ThreadMessages({
     ).length;
     const unreadOlder = (threadUnread?.observedCount ?? 0) > loadedUnread;
     const readThrough =
-      since ?? session.unread.threadReadThrough(channelId, messageId);
+      since ?? session.unread.threadReadThrough(channelId, openedRootId);
     if (
       known &&
       (snapshot.canLoadMore || snapshot.limited) &&
@@ -1596,7 +1596,8 @@ function ThreadMessages({
       // per page: a read synced mid-load can move it.
       if (snapshot.canLoadMore)
         void view.loadMore(
-          () => since ?? session.unread.threadReadThrough(channelId, messageId),
+          () =>
+            since ?? session.unread.threadReadThrough(channelId, openedRootId),
         );
       // Past the page limit the first unread reply stays unknown; the one
       // the opener showed is still revealed.
@@ -1606,7 +1607,12 @@ function ThreadMessages({
       }
       return;
     }
-    const revealed = shown ?? (since !== undefined && first && nested(first));
+    const revealed =
+      shown ??
+      ((rootTarget || !navigation) &&
+        since !== undefined &&
+        first &&
+        nested(first));
     if (revealed) reveal(revealed);
     setBoundary({ ...boundary, id: first?.id ?? null });
   }, [
@@ -1620,7 +1626,7 @@ function ThreadMessages({
     navigation,
     rootTarget,
     snapshot,
-    messageId,
+    openedRootId,
     tree,
     session.unread,
     channelId,
@@ -2073,7 +2079,10 @@ function ThreadMessages({
       (!positioned.current &&
         !(snapshot.root && snapshot.direction) &&
         snapshot.status !== "ready") ||
-      (!positioned.current && unreadBoundary === undefined && !openLatest)
+      (!positioned.current &&
+        unreadBoundary === undefined &&
+        !openLatest &&
+        !revealSignal)
     )
       return;
     // Native scroll anchoring is off here, so this panel owns ordinary reading
@@ -2252,8 +2261,9 @@ function ThreadMessages({
     // Each opening's line is placed once, when decided.
     const placing = unreadBoundary !== undefined && placed.current !== boundary;
     if (placing) placed.current = boundary;
+    // A revealed message is the opening's place; its line only orients.
     const line =
-      !openLatest && placing && unreadBoundary
+      !openLatest && placing && unreadBoundary && !revealSignal
         ? element.querySelector<HTMLElement>("[data-new-messages-boundary]")
         : null;
     if (line) {
