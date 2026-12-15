@@ -24,6 +24,7 @@ import {
 import { ConfigHistoryRow } from "../../features/agents/AgentConfigHistoryRow";
 import { usePanelSplit } from "../../features/panels/usePanelSplit";
 import { AgentDetails, useSyncLine } from "./AgentDetails";
+import { ProfileArchiveNotice } from "../profiles/ProfileArchiveNotice";
 import { communityDestination } from "../../features/communities/destination";
 import { communityIcon } from "../../features/communities/community-icon";
 import { communityName } from "../../features/communities/names";
@@ -32,6 +33,7 @@ import type {
   Membership,
 } from "../../features/communities/service";
 import { PanelWorkspace } from "../../features/panels/PanelWorkspace";
+import { PaneShownScope } from "../../features/panels/pane-shown";
 import { AgentMessageButton } from "./AgentMessageButton";
 import { ProviderDialog } from "./ProviderDialog";
 // Agents, teams, and marketplace, with creation and import from their menus.
@@ -90,7 +92,7 @@ import { useRelayConnection } from "../../features/relay/react";
 import type { RelaySession } from "../../features/relay/session";
 import {
   readSnapshot,
-  type SharedDefinition,
+  type SnapshotDefinition,
 } from "../../features/agents/agent-share";
 import { useDefaultAgent } from "../../features/solo/default-agent";
 import { useBestieChoice } from "./BestieChoice";
@@ -818,6 +820,23 @@ export function AgentsPage({
       historyActive(params, route),
     );
   };
+  // This page opens only agents in its own list, and asks before leaving
+  // unsaved edits.
+  const canOpenOwned = (target: string) => !!find(profileKey(target));
+  const openOwned = (target: string) => {
+    const pubkey = profileKey(target);
+    return !!find(pubkey) && browse(pubkey);
+  };
+  const notice = (pubkey: string, hidden?: boolean) =>
+    connection.status === "ready" ? (
+      <ProfileArchiveNotice
+        session={connection.session}
+        pubkey={pubkey}
+        canOpen={canOpenOwned}
+        open={openOwned}
+        hidden={hidden}
+      />
+    ) : undefined;
   const panel = selected ? (
     selected.unfinished || selected.place === "elsewhere" ? (
       <AgentPeek
@@ -845,6 +864,7 @@ export function AgentsPage({
           }))
         }
         openSettings={openSettings}
+        notice={notice(selected.pubkey)}
       />
     ) : (
       <AgentDetails
@@ -900,11 +920,13 @@ export function AgentsPage({
             : undefined
         }
         onRemoved={() => removed(selected.pubkey)}
-        openLink={(target) => {
-          const pubkey = profileKey(target);
-          return !!find(pubkey) && browse(pubkey);
-        }}
-        canOpenLink={(target) => !!find(profileKey(target))}
+        openLink={openOwned}
+        canOpenLink={canOpenOwned}
+        notice={
+          connection.status === "ready"
+            ? (hidden) => notice(selected.pubkey, hidden)
+            : undefined
+        }
         openSettings={openSettings}
         openConversation={conversationOpener(
           navigator,
@@ -1076,24 +1098,26 @@ export function AgentsPage({
           >
             {split.handle}
             <Panel flat aria-label="Agent profile">
-              <PanelWorkspace
-                focusOnMount={false}
-                adoptSelection={panelKey(selected)}
-                value={panelKey(selected)}
-                select={() => {}}
-                items={[
-                  {
-                    id: panelKey(selected),
-                    label: selected.name,
-                    content: (
-                      <AgentSaveState value={reportUnsaved}>
-                        {panel}
-                      </AgentSaveState>
-                    ),
-                    close: closePanel,
-                  },
-                ]}
-              />
+              <PaneShownScope shown={tab === "yours"}>
+                <PanelWorkspace
+                  focusOnMount={false}
+                  adoptSelection={panelKey(selected)}
+                  value={panelKey(selected)}
+                  select={() => {}}
+                  items={[
+                    {
+                      id: panelKey(selected),
+                      label: selected.name,
+                      content: (
+                        <AgentSaveState value={reportUnsaved}>
+                          {panel}
+                        </AgentSaveState>
+                      ),
+                      close: closePanel,
+                    },
+                  ]}
+                />
+              </PaneShownScope>
             </Panel>
           </aside>
         )}
@@ -1791,6 +1815,7 @@ function AgentPeek({
   failure,
   onFailure,
   openSettings,
+  notice,
 }: {
   agents: Agents;
   agent: Agent;
@@ -1807,6 +1832,8 @@ function AgentPeek({
   failure: unknown;
   onFailure(reason: unknown): void;
   openSettings: ((section: string) => void) | undefined;
+  /** Status text under the identity, such as an archive notice. */
+  notice?: ReactNode;
 }) {
   const [finishing, setFinishing] = useState(false);
   const finish = async () => {
@@ -1834,6 +1861,7 @@ function AgentPeek({
         detail={summaryOf(agent, type)}
         onClose={onClose}
       />
+      {notice}
       {agent.place === "elsewhere" ? (
         <p className="m-0 text-body-sm text-secondary">
           {type && !type.remote ? (
@@ -2667,7 +2695,7 @@ function FileImport({
 }) {
   const input = useRef<HTMLInputElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  const [shared, setShared] = useState<SharedDefinition>();
+  const [shared, setShared] = useState<SnapshotDefinition>();
   const [error, setError] = useState("");
   const read = async (file: File) => {
     setError("");

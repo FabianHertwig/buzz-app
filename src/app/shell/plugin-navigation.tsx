@@ -26,6 +26,8 @@ export function usePluginNavigation({
   selected,
   onSelect,
   shown,
+  managePlugins,
+  managingPlugins,
 }: {
   plugins: PluginManager;
   pages: readonly RegisteredPage[];
@@ -33,6 +35,8 @@ export function usePluginNavigation({
   onSelect: (key: string) => void;
   /** Labels the sidebar shows in place of page titles, which order the pins. */
   shown?: ShownLabels | undefined;
+  managePlugins?: (() => void) | undefined;
+  managingPlugins?: boolean;
 }) {
   const { configuration, activation } = useSyncExternalStore(
     plugins.subscribe,
@@ -125,15 +129,17 @@ export function usePluginNavigation({
   );
   const allPlugins = useMemo(
     () =>
-      pins ? (
+      pins || managePlugins ? (
         <AllPlugins
           plugins={entries}
           onOpen={onSelect}
+          onManage={managePlugins}
+          managing={managingPlugins}
           onPinnedChange={pin}
           onPinnedOrderChange={reorder}
         />
       ) : undefined,
-    [pins, entries, onSelect, pin, reorder],
+    [pins, entries, onSelect, managePlugins, managingPlugins, pin, reorder],
   );
   return { pins, allPlugins };
 }
