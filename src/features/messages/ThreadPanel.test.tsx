@@ -1467,6 +1467,23 @@ it("waits for resumed rows to refresh and a failed read to recover before decidi
   ).toBeTruthy();
   expect(h.element.scrollTop).toBe(300);
 });
+it("expands the branch holding the first unread reply, below the line", () => {
+  const h = messagesHarness(ordinaryNavigation());
+  const { reply, unread } = unreadReplies(h);
+  const top = reply("read", 2);
+  const nested = { ...reply("nested unread", 4), replyParentId: top.id };
+  unread.add(nested.id);
+  h.snapshot.direction = "older";
+  h.snapshot.replies = [top, reply("later read", 3), nested];
+  h.render();
+  const line = screen.getByRole("separator", { name: "New messages" });
+  const shown = h.element.querySelector(`[data-message-id="${nested.id}"]`);
+  expect(shown).not.toBeNull();
+  expect(
+    line.compareDocumentPosition(shown as Node) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+});
 it("keeps a place the reader chose after a failed read when it recovers", () => {
   const h = messagesHarness(ordinaryNavigation());
   const { reply, unread } = unreadReplies(h);

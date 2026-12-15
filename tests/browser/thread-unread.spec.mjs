@@ -24,6 +24,69 @@ test.use({
   largeSidebar: true,
   pluginFixtures: true, // Observe the real navigation completion, not reply mount timing.
 });
+// Opens alpha's broadcast thread from its Activity row. "Broadcast
+// descendant" sits in a collapsed subthread under the thread's "Broadcast
+// reply".
+async function openBroadcastDescendant(page, app) {
+  await page.clock.install();
+  await holdReadingFocus(page);
+  await open(page, app, { cold: true });
+  const rootId = app.histories
+    .get("primary/alpha")
+    .find((row) => row.content === "Broadcast reply")
+    .tags.find(([name]) => name === "e")[1]
+    .toLowerCase();
+  const unread = () =>
+    page.evaluate(
+      (rootId) =>
+        window.fixtureRelay.snapshot().session.unread.snapshot({
+          kind: "thread",
+          channelId: "alpha",
+          rootId,
+        }).observedCount,
+      rootId,
+    );
+  await expect.poll(unread).toBeGreaterThan(0);
+  await page.locator('button[data-channel-id="alpha"]').hover();
+  const item = page
+    .getByRole("dialog", { name: "Activity in Alpha" })
+    .getByRole("button", { name: /Open unread thread from/ })
+    .filter({ hasText: "Broadcast descendant" });
+  await releaseReadingFocus(page);
+  await item.click();
+  const panel = page.getByRole("complementary", {
+    name: "Thread",
+    exact: true,
+  });
+  return { panel, unread };
+}
+
+test.describe("followed subthread reply", () => {
+  test.use({ threadUnreadDescendantMention: false });
+
+  test("opening it from Activity expands its subthread below the line and reads it", async ({
+    page,
+    app,
+  }) => {
+    const { panel, unread } = await openBroadcastDescendant(page, app);
+    const line = panel.getByRole("separator", { name: "New messages" });
+    await expect(line).toBeAttached();
+    const reply = panel.getByText("Broadcast descendant", { exact: true });
+    await expect(reply).toBeInViewport();
+    expect(
+      await line.evaluate(
+        (line, reply) =>
+          !!(
+            line.compareDocumentPosition(reply) &
+            Node.DOCUMENT_POSITION_FOLLOWING
+          ),
+        await reply.elementHandle(),
+      ),
+    ).toBe(true);
+    await page.clock.runFor(1000);
+    await expect.poll(unread).toBe(0);
+  });
+});
 test.describe("mentioned reply priority", () => {
   test.use({ threadUnreadMentions: true });
 
@@ -59,42 +122,11 @@ test.describe("mentioned reply priority", () => {
     );
   });
 
-  test("opening a subthread reply from Activity reveals and reads it", async ({
+  test("opening a thread's nested mention from Activity reveals and reads it", async ({
     page,
     app,
   }) => {
-    await page.clock.install();
-    await holdReadingFocus(page);
-    await open(page, app, { cold: true });
-    // "Broadcast descendant" replies to this thread reply, so it sits in a
-    // collapsed subthread.
-    const rootId = app.histories
-      .get("primary/alpha")
-      .find((row) => row.content === "Broadcast reply")
-      .tags.find(([name]) => name === "e")[1]
-      .toLowerCase();
-    const unread = () =>
-      page.evaluate(
-        (rootId) =>
-          window.fixtureRelay.snapshot().session.unread.snapshot({
-            kind: "thread",
-            channelId: "alpha",
-            rootId,
-          }).observedCount,
-        rootId,
-      );
-    await expect.poll(unread).toBeGreaterThan(0);
-    await page.locator('button[data-channel-id="alpha"]').hover();
-    const item = page
-      .getByRole("dialog", { name: "Activity in Alpha" })
-      .getByRole("button", { name: /Open unread thread from/ })
-      .filter({ hasText: "Broadcast descendant" });
-    await releaseReadingFocus(page);
-    await item.click();
-    const panel = page.getByRole("complementary", {
-      name: "Thread",
-      exact: true,
-    });
+    const { panel, unread } = await openBroadcastDescendant(page, app);
     await expect(
       panel.getByText("Broadcast descendant", { exact: true }),
     ).toBeInViewport();

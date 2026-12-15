@@ -1426,10 +1426,10 @@ export function ChannelInventory({
     [viewer, relay, queries, activityThread, sidebar.list, navigator, scope],
   );
   const openActivityThread = useCallback(
-    // The row previews the thread's latest unread reply: land on it, so a
-    // reply in a collapsed subthread is revealed and read.
-    (channelId: string, rootId: string, messageId: string) =>
-      openActivityMessage(channelId, messageId, rootId),
+    // A mention places the reader within the conversation; a followed
+    // thread opens at its first unread reply.
+    (channelId: string, rootId: string, mentionId: string | undefined) =>
+      openActivityMessage(channelId, mentionId ?? rootId, rootId),
     [openActivityMessage],
   );
   const openWorkingAgent = useCallback(

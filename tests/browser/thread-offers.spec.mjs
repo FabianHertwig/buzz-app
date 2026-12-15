@@ -145,7 +145,7 @@ test("a page claims a thread opened from the channel's activity card", async ({
   await unread();
   await expect(destination(page)).toBeVisible();
   expect(await drawn(page)).toEqual({ sheet: false, tab: false });
-  // The offer names the previewed reply, inside one of the roots' threads.
+  // The offer names the thread's mention, inside one of the roots' threads.
   const [{ messageId, ...seen }] = await offers(page);
   expect(messageId).toMatch(/^[a-f0-9]{64}$/);
   expect(

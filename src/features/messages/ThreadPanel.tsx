@@ -1529,8 +1529,8 @@ function ThreadMessages({
       return attention.unread || (tree.children.get(row.id) ?? []).some(unread);
     };
     const first = (tree.children.get(undefined) ?? []).find(unread);
-    // A requested read time follows a read of the whole thread, so a nested
-    // unread reply shows no new count: reveal it, as a reply target is.
+    // A collapsed branch hides its unread reply from reading, and after a
+    // requested read time even its new count: reveal it, as a reply target is.
     const nested = (row: ChannelMessage): ChannelMessage | undefined => {
       for (const child of tree.children.get(row.id) ?? []) {
         const attention = session.unread.attention(channelId, child.id, since);
@@ -1539,7 +1539,7 @@ function ThreadMessages({
         if (found) return found;
       }
     };
-    const revealed = since !== undefined && first && nested(first);
+    const revealed = first && nested(first);
     const known =
       since !== undefined || !!first || (threadUnread?.observedCount ?? 0) > 0;
     // Resumed rows show at once; with unread known, the line waits for this

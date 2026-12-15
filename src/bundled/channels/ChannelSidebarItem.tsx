@@ -78,7 +78,11 @@ type ItemProps = {
   pendingClick?:
     | RefObject<ReturnType<typeof setTimeout> | undefined>
     | undefined;
-  onOpenThread: (channelId: string, rootId: string, messageId: string) => void;
+  onOpenThread: (
+    channelId: string,
+    rootId: string,
+    mentionId: string | undefined,
+  ) => void;
   onOpenMessage: (channelId: string, messageId: string) => void;
   onOpenWorkingAgent?: (
     channelId: string,
@@ -419,7 +423,7 @@ function ChannelSidebarItemCore({
             {...(onOpenWorkingAgent ? { onOpenWorkingAgent } : {})}
             {...(onOpenAgentActivity ? { onOpenAgentActivity } : {})}
             onOpenThread={(item) =>
-              onOpenThread(item.channelId, item.rootId, item.latestMessageId)
+              onOpenThread(item.channelId, item.rootId, item.mention?.messageId)
             }
             onOpenMention={(item) =>
               onOpenMessage(item.channelId, item.messageId)
