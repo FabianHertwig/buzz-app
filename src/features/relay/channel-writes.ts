@@ -655,14 +655,16 @@ export function createChannelWrites(
       await refresh(id, { members: unique });
   }
   /** Cached discovery is not evidence for a new automatic Admin grant. A
-   * `required` profile that cannot be read is unknown, not unowned. */
-  async function freshOwnership(key: string, required = false) {
-    const events = await discovery.read(
-      [{ kinds: [0], authors: [key], limit: 1, consistency: "strong" }],
-      { signal, fresh: true, priority: "foreground" },
-    );
+   * profile required by an opening grant that cannot be read is unknown, not unowned. */
+  async function freshOwnership(key: string, evidence?: readonly RelayEvent[]) {
+    const events =
+      evidence ??
+      (await discovery.read(
+        [{ kinds: [0], authors: [key], limit: 1, consistency: "strong" }],
+        { signal, fresh: true, priority: "foreground" },
+      ));
     if (
-      required &&
+      evidence &&
       !events.some((event) => event.kind === 0 && event.pubkey === key)
     )
       throw new Error(
@@ -732,7 +734,7 @@ export function createChannelWrites(
           discovery,
           relayAuthor,
           signal,
-          (key) => freshOwnership(key, true),
+          (key, _targets, evidence) => freshOwnership(key, evidence),
         );
         signal.throwIfAborted();
         await finishRecovery(saved.event.id, recovery);

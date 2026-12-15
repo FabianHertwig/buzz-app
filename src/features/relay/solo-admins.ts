@@ -133,7 +133,11 @@ export async function promoteSoloAdmins(
   reader: RelayReader,
   relayAuthor: string,
   signal: AbortSignal,
-  owned?: (key: string, targets: readonly string[]) => Promise<() => boolean>,
+  owned?: (
+    key: string,
+    targets: readonly string[],
+    evidence: readonly RelayEvent[],
+  ) => Promise<() => boolean>,
 ) {
   const create = creation.event;
   const setup = readSoloAdminSetup(creation);
@@ -164,24 +168,35 @@ export async function promoteSoloAdmins(
       created_at: create.created_at,
     };
     const id = getEventHash({ ...template, pubkey: create.pubkey });
-    const recorded = async () =>
-      (
-        await read([
-          {
-            kinds: [9000],
-            ids: [id],
-            authors: [create.pubkey],
-            limit: 1,
-            consistency: "strong",
-          },
-        ])
-      ).some((event) => event.id === id && event.pubkey === create.pubkey);
+    const receipt = {
+      kinds: [9000],
+      ids: [id],
+      authors: [create.pubkey],
+      limit: 1,
+      consistency: "strong",
+    } as const;
+    const recorded = (events: readonly RelayEvent[]) =>
+      events.some((event) => event.id === id && event.pubkey === create.pubkey);
     // An expired grant is never sent, so whether it was recorded no longer
     // matters and a failed lookup cannot block the chat.
     if (soloAdminSetupExpired(create)) return;
     // A recorded grant remains complete even when its recipient was demoted.
-    if (await recorded()) return;
-    const ownership = await owned?.(admin, admins);
+    // Ask the writer once for this target's receipt, current profile and
+    // roster. Keep the post-publish confirmation and the next agent's
+    // preflight separate so neither can use pre-grant evidence.
+    const evidence = await read([
+      receipt,
+      { kinds: [0], authors: [admin], limit: 1, consistency: "strong" },
+      {
+        kinds: [39002],
+        authors: [relayAuthor],
+        "#d": [channel],
+        limit: 1,
+        consistency: "strong",
+      },
+    ]);
+    if (recorded(evidence)) return;
+    const ownership = await owned?.(admin, admins, evidence);
     if (!ownership?.())
       throw new GrantSkipped(
         "An opening agent is not verified as owned by the chat creator.",
@@ -192,16 +207,7 @@ export async function promoteSoloAdmins(
           "An opening agent's profile changed. Retry the opening message.",
         );
     };
-    const rosters = await read([
-      {
-        kinds: [39002],
-        authors: [relayAuthor],
-        "#d": [channel],
-        limit: 1,
-        consistency: "strong",
-      },
-    ]);
-    const roster = rosters.find(
+    const roster = evidence.find(
       (event) =>
         event.kind === 39002 &&
         event.pubkey === relayAuthor &&
@@ -227,10 +233,10 @@ export async function promoteSoloAdmins(
     } catch (error) {
       // The relay refuses a grant that crossed expiry while it was prepared.
       if (soloAdminSetupExpired(create)) return;
-      if (!(await recorded())) throw error;
+      if (!recorded(await read([receipt]))) throw error;
     }
     // An OK alone is not proof of the requested role change.
-    if (!(await recorded()))
+    if (!recorded(await read([receipt])))
       throw new Error(
         "Chat admin setup is unconfirmed. Retry the opening message.",
       );

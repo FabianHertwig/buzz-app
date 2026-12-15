@@ -497,7 +497,12 @@ export function createRelaySession(
               // Opening agents receive admin before either local wake or publication.
               const opening =
                 event.kind === 9 ? channelWrites.prepareOpening(id) : undefined;
-              if (opening) return opening;
+              if (opening)
+                return profiling.measureAsync(
+                  "send.opening",
+                  event.id,
+                  () => opening,
+                );
               const ready = channelWrites.starting(id);
               if (ready && event.kind === 9 && !waits) hearStarting(event, id);
               return ready;
