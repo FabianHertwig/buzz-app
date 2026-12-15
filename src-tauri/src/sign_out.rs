@@ -577,6 +577,11 @@ impl Startup<'_> {
         } else if marker == Some(choices) {
             if choices.wipe {
                 agents_stopped(&paths.ownership)?;
+                // A Buzz without saved plugin credentials recorded no intent.
+                // Its erase names no owner and needs none.
+                let home = paths.home.as_deref().unwrap_or_default();
+                let left = remove_credentials(slot, paths.vault_keys.as_ref(), home, None);
+                self.warning = left.or(self.warning);
             }
             finish(
                 paths,
