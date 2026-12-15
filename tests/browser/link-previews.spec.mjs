@@ -430,3 +430,96 @@ test("the viewer's own link previews end at the bubble's edge and scroll from th
     await server.close();
   }
 });
+
+test("the viewer expands and collapses a card in place, while the card can't grow itself", async ({
+  page,
+}) => {
+  const server = await createServer({
+    root: fileURLToPath(new URL("../../", import.meta.url)),
+    configFile: false,
+    envFile: false,
+    plugins: [react()],
+    logLevel: "error",
+    server: { host: "127.0.0.1", port: 0 },
+  });
+  await server.listen();
+  try {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.goto(
+      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/link-previews.html`,
+    );
+    const row = page.locator('[data-message-id="chart"]');
+    const slot = row.locator("[data-rail-slot]:has([data-chart-card])");
+    const expand = row.getByRole("button", { name: "Expand chart" });
+    await expect(expand).toBeVisible();
+    // The card asked to grow as it loaded and was refused.
+    await expect
+      .poll(() => page.evaluate(() => linkPreviewFixture.loadedExpand.length))
+      .toBeGreaterThan(0);
+    expect(
+      await page.evaluate(() => linkPreviewFixture.loadedExpand.some(Boolean)),
+    ).toBe(false);
+    await expect(slot).toHaveAttribute("data-rail-slot", "small");
+    await slot.evaluate((node) => {
+      window.chartSlot = node;
+      window.chartResizes = [];
+      const animate = node.animate.bind(node);
+      node.animate = (frames, options) => {
+        window.chartResizes.push({ frames, options });
+        return animate(frames, options);
+      };
+    });
+    const smallBox = await slot.boundingBox();
+
+    await expand.click();
+    await expect(slot).toHaveAttribute("data-rail-slot", "large");
+    // Same rail, same element: the card grew where it sat.
+    expect(
+      await slot.evaluate(
+        (node) =>
+          node === window.chartSlot &&
+          !!node.closest("[data-link-previews]") &&
+          !node.closest("[data-large-rail]"),
+      ),
+    ).toBe(true);
+    await expect(
+      row.getByRole("status").filter({ hasText: "Preview expanded" }),
+    ).toBeAttached();
+    // It eased from the small size at the pace the rail publishes.
+    const [resize] = await page.evaluate(() => window.chartResizes);
+    expect(resize.options).toEqual({
+      duration: 220,
+      easing: expect.any(String),
+    });
+    expect(Number.parseFloat(resize.frames[0].height)).toBeLessThan(
+      Number.parseFloat(resize.frames[1].height),
+    );
+    const collapse = row.getByRole("button", { name: "Collapse chart" });
+    await expect(collapse).toBeFocused();
+    await expect
+      .poll(async () => (await slot.boundingBox())?.height)
+      .toBeGreaterThan(smallBox.height * 2);
+
+    await collapse.click();
+    await expect(slot).toHaveAttribute("data-rail-slot", "small");
+    await expect(expand).toBeFocused();
+    await expect(
+      row.getByRole("status").filter({ hasText: "Preview collapsed" }),
+    ).toBeAttached();
+
+    // Keyboard activation is the viewer's click too.
+    await page.keyboard.press("Enter");
+    await expect(slot).toHaveAttribute("data-rail-slot", "large");
+    await collapse.press("Enter");
+    await expect(slot).toHaveAttribute("data-rail-slot", "small");
+
+    // Under reduced motion the card switches size without easing.
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const eased = await page.evaluate(() => window.chartResizes.length);
+    await expand.click();
+    await expect(slot).toHaveAttribute("data-rail-slot", "large");
+    expect(await page.evaluate(() => window.chartResizes.length)).toBe(eased);
+  } finally {
+    await server.close();
+  }
+});

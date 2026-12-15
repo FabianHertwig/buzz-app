@@ -272,6 +272,20 @@ export type LinkPreviewProps = Readonly<{
    * draws itself keeps the 24rem slot. Drafts in the composer keep these
    * sizes. Absent on hosts that predate it. */
   size?: "small" | "large" | undefined;
+  /** Present while a card that declared both sizes draws small in a message
+   * list. Call it from the viewer's click on the card's own control, in the
+   * click handler itself: the host switches the card to large where it sits,
+   * in the same rail, and returns true. Called any other time, such as when
+   * the card's content loads, it does nothing and returns false. The card
+   * stays mounted, so carry its content across. The host animates the slot
+   * over `--rail-resize-duration` with `--rail-resize-easing`, both set on
+   * the rail, so match those to animate the content; under reduced motion
+   * the duration is 0s. The viewer's choice lasts the session. Hosts that
+   * predate it never pass it; `ctx.conversation.cardExpansion` says this one can. */
+  expand?: (() => boolean) | undefined;
+  /** Present while a card that declared both sizes draws large in a message
+   * list. Works as `expand` does, switching to small. */
+  collapse?: (() => boolean) | undefined;
 }>;
 /** What `AttachmentRenderer.sizes` is told about an attachment. */
 export type AttachmentSummary = Readonly<{
@@ -336,8 +350,10 @@ export type LinkPreviewRenderer = Readonly<{
   rail?: true | undefined;
   /** The sizes this renderer can draw `url`'s card at. The host calls it
    * only for links this renderer claimed, where `matches` returned true and
-   * it won on `order`, once per link before the card renders, so it must be
-   * synchronous and side-effect free. Undefined means small only. Honoured
+   * it won on `order`, once per link each time the message's cards mount and
+   * never while they're drawn, so it must be synchronous and side-effect
+   * free. A renderer that learns a link wants another size can answer
+   * differently the next time the message mounts. Undefined means small only. Honoured
    * only with `rail`. A card draws large when it can only be large or
    * prefers large, and small otherwise, whatever the cards beside it draw.
    * Large cards get a rail of their own apart from the small ones, the

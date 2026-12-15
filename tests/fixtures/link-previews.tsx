@@ -11,6 +11,7 @@ import * as links from "../../src/bundled/links";
 import { LinkPreview } from "../../src/bundled/link-previews/LinkPreview";
 import { createLoader } from "../../src/bundled/link-previews/loader";
 import { wantsCard } from "../../src/bundled/link-previews/safety";
+import { RailView } from "../../src/features/messages/card-expansion";
 import channelStyles from "../../src/bundled/channels/Channels.module.css";
 import { ToastProvider } from "../../src/shared/design-system/ui/Toast";
 import "@fontsource-variable/inter/wght.css";
@@ -138,7 +139,10 @@ new MutationObserver(() => {
   const height = card?.getBoundingClientRect().height;
   if (height && heights.at(-1) !== height) heights.push(height);
 }).observe(document, { subtree: true, childList: true, attributes: true });
-Object.assign(window, { linkPreviewFixture: { asked, images, heights } });
+const loadedExpand: boolean[] = [];
+Object.assign(window, {
+  linkPreviewFixture: { asked, images, heights, loadedExpand },
+});
 
 const webPreviews: PluginModule = {
   inject: ["conversation"],
@@ -217,6 +221,39 @@ const tallCards: PluginModule = {
         ),
       });
     }
+    // Starts small and can be large; tries to grow as its content loads,
+    // which the host refuses, and grows when the viewer asks.
+    ctx.conversation.registerLinkPreview({
+      id: "chart",
+      title: "Charts",
+      matches: (url) => url.startsWith("https://chart.example.org/"),
+      order: 0,
+      rail: true,
+      sizes: () => ({ small: true, large: { aspect: 1.5 } }),
+      component: function Chart({ size, expand, collapse }) {
+        useEffect(() => {
+          const loaded = setTimeout(() => {
+            if (expand) loadedExpand.push(expand());
+          }, 50);
+          return () => clearTimeout(loaded);
+        }, [expand]);
+        return (
+          <div data-chart-card={size} style={{ height: "100%" }}>
+            Chart · {size}{" "}
+            {expand && (
+              <button type="button" onClick={expand}>
+                Expand chart
+              </button>
+            )}
+            {collapse && (
+              <button type="button" onClick={collapse}>
+                Collapse chart
+              </button>
+            )}
+          </div>
+        );
+      },
+    });
   },
 };
 const modules: Record<string, PluginModule> = {
@@ -320,6 +357,10 @@ const rows = [
     "own-wide",
     "Mine, several: https://p.example.org/ https://q.example.org/ https://r.example.org/",
   ),
+  message(
+    "chart",
+    "Chart: https://chart.example.org/sales https://s.example.org/",
+  ),
 ];
 const profiles = new Map([["a".repeat(64), { name: "Morgan" }]]);
 const directory = { status: "ready", channels: [] };
@@ -397,38 +438,40 @@ function Preview() {
           Toggle theme
         </button>
       </div>
-      {rows.map((row) => (
-        <div
-          key={row.id}
-          style={
-            row.id === "tight"
-              ? { width: 320 }
-              : ["narrow", "rooted", "second-level"].includes(row.id)
-                ? { width: 440 }
-                : {}
-          }
-        >
-          <conversation.ui.Message
-            row={row}
-            session={session}
-            viewer={row.id.startsWith("own") ? row.authorId : undefined}
-            scope={`https://preview.example:${"a".repeat(64)}`}
-            profile={{ name: "Morgan" }}
-            media={(url) =>
-              url.startsWith("https://files.example.com/") ? url : undefined
+      <RailView value="fixture">
+        {rows.map((row) => (
+          <div
+            key={row.id}
+            style={
+              row.id === "tight"
+                ? { width: 320 }
+                : ["narrow", "rooted", "second-level"].includes(row.id)
+                  ? { width: 440 }
+                  : {}
             }
-            onOpenLink={(url) => {
-              // Buzz has no panel for an ordinary page, so the browser opens it.
-              if (url === "https://a.example.org/") return false;
-              setOpened(url);
-              return true;
-            }}
-            canOpenLink={() => true}
-            day={false}
-            retry={undefined}
-          />
-        </div>
-      ))}
+          >
+            <conversation.ui.Message
+              row={row}
+              session={session}
+              viewer={row.id.startsWith("own") ? row.authorId : undefined}
+              scope={`https://preview.example:${"a".repeat(64)}`}
+              profile={{ name: "Morgan" }}
+              media={(url) =>
+                url.startsWith("https://files.example.com/") ? url : undefined
+              }
+              onOpenLink={(url) => {
+                // Buzz has no panel for an ordinary page, so the browser opens it.
+                if (url === "https://a.example.org/") return false;
+                setOpened(url);
+                return true;
+              }}
+              canOpenLink={() => true}
+              day={false}
+              retry={undefined}
+            />
+          </div>
+        ))}
+      </RailView>
       <p role="status" aria-label="Opened link">
         {opened}
       </p>

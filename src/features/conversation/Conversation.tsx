@@ -28,6 +28,7 @@ import {
 import { MediaReviewViewer } from "../messages/MediaReviewViewer";
 import { ForwardMessageProvider } from "../messages/ForwardMessage";
 import { ThreadPanel, type ThreadPanelProps } from "../messages/ThreadPanel";
+import { RailView } from "../messages/card-expansion";
 import type { Navigation } from "../navigation/controller";
 import { ComposerScopeProvider } from "../messages/composer-overlay";
 import { useListedChannel } from "../relay/listed-channel";
@@ -356,13 +357,15 @@ export function ConversationTimeline(
   } = useConversation();
   // Solo agents answer at top level: show existing threads, start none.
   return (
-    <ChannelTimeline
-      queries={session}
-      viewer={session.viewer}
-      startsThreads={!soloConversation}
-      {...shared}
-      {...props}
-    />
+    <RailView value="channel">
+      <ChannelTimeline
+        queries={session}
+        viewer={session.viewer}
+        startsThreads={!soloConversation}
+        {...shared}
+        {...props}
+      />
+    </RailView>
   );
 }
 

@@ -1094,8 +1094,11 @@ tall and as wide as `aspect`, its width over its height held between 0.6 and
 2 and narrowed to the column, and `prefer`, a hint that defaults to
 `"small"`. `undefined` means small only. The host calls it only for links
 this renderer claimed, where `matches` returned true and it won on `order`,
-once per link before the card renders, so it must be synchronous and
-side-effect free; the card is its final size on the first frame.
+once per link each time the message's cards mount and never while they're
+drawn, so it must be synchronous and side-effect free; the card is its final
+size on the first frame. A renderer that learns a link suits another size,
+say once its content loads, can answer differently the next time the message
+mounts, such as when the viewer comes back to the channel.
 In a sent message, a large card alone in its row grows to 40rem wide, or the
 row's width if that is less, at the same height, so fill the slot rather than
 assuming `aspect`: crop an image to it, with `object-fit: cover`, rather than
@@ -1112,6 +1115,33 @@ be large, on a surface that can't fit large, gets the host's own small link
 card instead. A large card draws its own remove control, like `SmallCard`,
 so rule 8 applies to it too. Like the rail, `sizes` needs Buzz 1.0.16, so set
 `"minBuzzVersion": "1.0.16"`.
+
+#### Expanding a card
+
+In a message list, a card that declared both sizes gets `expand` while it
+draws small and `collapse` while it draws large. Draw a control that calls
+one from its click handler. The host switches the card's slot where it sits,
+in the same rail, keeps the card mounted with the new `size`, and remembers
+the viewer's choice for the session. The call works only during the viewer's own click inside the card,
+including a button activated from the keyboard; called at any other time,
+such as when the card's content loads, it returns false and nothing changes.
+To start large, prefer large in `sizes` instead.
+
+The host eases the slot between the two sizes over the rail's
+`--rail-resize-duration` with `--rail-resize-easing`; under reduced motion the
+duration is `0s`. Content that fills the slot follows on its own. To animate
+your own content alongside, use the same variables:
+
+```css
+.picture {
+  transition: opacity var(--rail-resize-duration) var(--rail-resize-easing);
+}
+```
+
+Draw the control only while its prop is present: drafts, forwards and other
+surfaces outside a message list pass neither, and nor do older hosts.
+`ctx.conversation.cardExpansion` says at setup whether the host can expand
+cards at all.
 
 Prefer small unless the card is the thing itself, such as a video. The card
 below keeps the small slot today, but `prefer` is only a hint, so it draws

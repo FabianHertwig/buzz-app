@@ -103,6 +103,7 @@ import {
 } from "./reply-target";
 import type { PageNavigation } from "../navigation/service";
 import { messageViewKey } from "./view-key";
+import { RailView } from "./card-expansion";
 import { useKnownAgentPubkeys } from "../agents/use-known";
 import { JumpToLatestButton } from "./JumpToLatestButton";
 import { correctScrollTop } from "./scroll-correction";
@@ -269,11 +270,13 @@ export function ThreadPanel(props: ThreadPanelProps) {
             </Button>
           </p>
         )}
-        {props.retainThread && !props.subthreadId ? (
-          <RetainedThreadPanel key={viewKey} {...props} />
-        ) : (
-          <OwnedThreadPanel key={viewKey} {...props} />
-        )}
+        <RailView value={`thread:${viewKey}`}>
+          {props.retainThread && !props.subthreadId ? (
+            <RetainedThreadPanel key={viewKey} {...props} />
+          ) : (
+            <OwnedThreadPanel key={viewKey} {...props} />
+          )}
+        </RailView>
       </aside>
     </ClaimMainDraft>
   );

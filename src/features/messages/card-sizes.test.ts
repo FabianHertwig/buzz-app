@@ -16,7 +16,7 @@ const renderer = (
   }) as LinkPreviewRenderer;
 const url = "https://frames.example/1";
 const choose = (sizes: LinkPreviewRenderer["sizes"]) =>
-  cardChoice(renderer(sizes), url, url);
+  cardChoice(renderer(sizes), url, url, new WeakMap());
 
 describe("cardChoice", () => {
   it("reads what a rail renderer declares, holding the aspect", () => {
@@ -48,14 +48,17 @@ describe("cardChoice", () => {
       });
   });
 
-  it("asks once per link, and only a rail renderer", () => {
+  it("asks once per link in what it's given, and only a rail renderer", () => {
     const sizes = vi.fn(() => ({ large: { aspect: 1 } }));
     const frames = renderer(sizes);
-    cardChoice(frames, url, url);
-    cardChoice(frames, url, url);
+    const asked = new WeakMap();
+    cardChoice(frames, url, url, asked);
+    cardChoice(frames, url, url, asked);
     expect(sizes).toHaveBeenCalledTimes(1);
-    expect(cardChoice(renderer(sizes, false), url, url)).toBeUndefined();
+    expect(cardChoice(renderer(sizes, false), url, url, asked)).toBeUndefined();
     expect(sizes).toHaveBeenCalledTimes(1);
+    cardChoice(frames, url, url, new WeakMap());
+    expect(sizes).toHaveBeenCalledTimes(2);
   });
 });
 

@@ -147,6 +147,9 @@ export type Conversation = {
   /** `registerAttachment` honours `sizes`. Absent on older hosts, which give
    * every rail attachment card the small slot. */
   readonly attachmentSizes?: true;
+  /** Link preview cards get `expand` and `collapse`. Absent on older hosts,
+   * where a card keeps the size it starts at. */
+  readonly cardExpansion?: true;
   identityMarks: ContributionReader<IdentityMark>;
   registerIdentityMark(mark: IdentityMark): void;
   /** Lets a plugin keep messages a composer is about to publish; see `SendGate`. */
@@ -282,6 +285,7 @@ export class ConversationService extends Service implements Conversation {
   readonly messageOpenActions = true as const;
   readonly summaryAccessories = true as const;
   readonly attachmentSizes = true as const;
+  readonly cardExpansion = true as const;
   readonly attachments;
   private readonly attachmentEntries;
   // An accessor defined in the constructor: it reads its caller's context, and

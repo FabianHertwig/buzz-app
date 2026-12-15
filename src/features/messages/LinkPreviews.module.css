@@ -6,6 +6,13 @@
   --rail-small-height: calc(3.5rem + 2px);
   --rail-small-width: min(100%, 24rem);
   --rail-large-height: 15rem;
+  /* The pace a card the viewer expands or collapses changes size at, set
+     here for plugins to match with their own content. */
+  --rail-resize-duration: var(--duration-settle);
+  --rail-resize-easing: var(--easing-enter);
+  @media (prefers-reduced-motion: reduce) {
+    --rail-resize-duration: 0s;
+  }
 }
 /* Scrolling sideways clips the block axis too, so the inset gives focus rings
    room and the negative margin keeps the row where the cards sit. */

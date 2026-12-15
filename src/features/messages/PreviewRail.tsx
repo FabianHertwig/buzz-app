@@ -1,5 +1,4 @@
 import {
-  type CSSProperties,
   type ReactNode,
   type SyntheticEvent,
   createContext,
@@ -13,7 +12,18 @@ import { createPortal } from "react-dom";
 import type { LinkPreviewContent } from "../conversation/contracts";
 import { ScrollRow } from "../../shared/design-system/ui/ScrollRow";
 import { briefOf } from "./live-media";
+import { RailCardFrame } from "./RailCardFrame";
 import styles from "./LinkPreviews.module.css";
+
+export type Slot = "small" | Readonly<{ large: number }>;
+
+/** What a card is drawn with: its size, and the viewer's way to switch it. */
+export type RailCard = Readonly<{
+  report(content: LinkPreviewContent): void;
+  size: "small" | "large" | undefined;
+  expand?: (() => boolean) | undefined;
+  collapse?: (() => boolean) | undefined;
+}>;
 
 /** One card in a message's or draft's preview rails, whatever it previews. */
 export type RailItem = Readonly<{
@@ -21,16 +31,19 @@ export type RailItem = Readonly<{
   /** What the message carries beyond its text comes first: its attachments,
    * then its links' cards. */
   kind: "attachment" | "link";
-  /** The slot the card gets: small, large at that width over its height, or
-   * none for a card whose renderer draws its own size. Decided from what the
-   * card's renderer declares, never from what it draws, so the card is its
-   * final size on the first frame. */
-  slot: "small" | Readonly<{ large: number }> | undefined;
+  /** The slot the card starts in, which also picks its rail: small, large at
+   * that width over its height, or none for a card whose renderer draws its
+   * own size. Decided from what the card's renderer declares, never from what
+   * it draws, so the card is its final size on the first frame. */
+  slot: Slot | undefined;
+  /** The other slot its renderer declared, which the viewer can switch the
+   * card to where it sits, in the same rail. */
+  alternate?: Slot | undefined;
   /** A link's card says what it found: the rail hides empty cards beside one
    * that found something and keeps only the first when all are empty. A card
    * that never reports counts as found. Attachments take no part. */
   reports?: true | undefined;
-  render(report: (content: LinkPreviewContent) => void): ReactNode;
+  render(card: RailCard): ReactNode;
 }>;
 
 const kindOrder: Readonly<Record<RailItem["kind"], number>> = {
@@ -289,6 +302,7 @@ export function PreviewRail({
   brief,
   onDrawn,
   keepEmpty = false,
+  expansion,
 }: {
   items: readonly RailItem[];
   /** Keeps the empty small rail mounted, so a focused card that leaves while
@@ -307,6 +321,10 @@ export function PreviewRail({
   brief?: string | undefined;
   /** Told whether any card draws, for a host that lays out around the rails. */
   onDrawn?: ((drawn: boolean) => void) | undefined;
+  /** Names this message in the list it's drawn in, so the viewer can switch a
+   * card between the sizes its renderer declared. Absent, cards keep their
+   * starting size. */
+  expansion?: string | undefined;
 }) {
   const ordered = [...items].sort(
     (a, b) => kindOrder[a.kind] - kindOrder[b.kind],
@@ -319,6 +337,12 @@ export function PreviewRail({
   const { contents, reporter } = useReports();
   const empty = emptyCards(ordered, blanks, contents);
   const guardFocus = useFocusKeeper(small, large);
+  const [status, setStatus] = useState("");
+  const announce = useCallback(
+    (expanded: boolean) =>
+      setStatus(expanded ? "Preview expanded" : "Preview collapsed"),
+    [],
+  );
   const listed = ordered.some(({ kind }) => kind === "attachment")
     ? list
     : undefined;
@@ -359,28 +383,17 @@ export function PreviewRail({
   const largeItems = ordered.filter(isLarge);
   const row = { sent, align, onMedia, brief: briefed };
   // Kept mounted while hidden, so a card goes on reporting.
-  const card = (item: RailItem) => {
-    const { key, kind, slot } = item;
-    const ratio = typeof slot === "object" ? slot.large : undefined;
-    return (
-      <div
-        key={key}
-        ref={guardFocus}
-        className={slot ? `${styles.card} ${styles.slot}` : styles.card}
-        hidden={hidden(key)}
-        data-rail-item={key}
-        data-link-preview-card={kind === "link" ? key : undefined}
-        data-rail-slot={slot && (ratio === undefined ? "small" : "large")}
-        style={
-          ratio === undefined
-            ? undefined
-            : ({ "--rail-ratio": ratio } as CSSProperties)
-        }
-      >
-        {item.render(reporter(key))}
-      </div>
-    );
-  };
+  const card = (item: RailItem) => (
+    <RailCardFrame
+      key={item.key}
+      item={item}
+      scope={expansion}
+      hidden={hidden(item.key)}
+      guard={guardFocus}
+      report={reporter(item.key)}
+      onResized={announce}
+    />
+  );
   return (
     <>
       <ScrollRow
@@ -417,6 +430,11 @@ export function PreviewRail({
         >
           {largeItems.map(card)}
         </LargeRail>
+      )}
+      {expansion && (
+        <span className="sr-only" role="status">
+          {status}
+        </span>
       )}
     </>
   );

@@ -4,6 +4,7 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useState,
   useSyncExternalStore,
 } from "react";
 import { resolveMatch, type Contribution } from "../../plugins/contributions";
@@ -14,7 +15,6 @@ import {
 import { LinkDismissContext } from "../conversation/LinkLabelContext";
 import type {
   ContributionReader,
-  LinkPreviewContent,
   LinkPreviewProps,
   LinkPreviewRenderer,
   LinkPreviewSettings,
@@ -23,8 +23,9 @@ import type {
 import { useTargetOpener } from "../conversation/opener";
 import { combineStatuses, linkPreviewStatus } from "./link-preview-status";
 import type { PreviewLink } from "./preview-links";
-import { cardChoice, cardSize } from "./card-sizes";
-import { PreviewRail, type RailItem } from "./PreviewRail";
+import { RailView } from "./card-expansion";
+import { type AskedSizes, cardChoice, cardSize } from "./card-sizes";
+import { PreviewRail, type RailCard, type RailItem } from "./PreviewRail";
 import styles from "./LinkPreviews.module.css";
 
 /** A message previews this many of its links; the rest stay plain links. */
@@ -45,19 +46,17 @@ function LinkPreviewCard({
   messageId,
   registry,
   renderer,
-  size,
+  card: { size, report, expand, collapse },
   open,
   dismiss,
-  report,
 }: {
   url: string;
   messageId: string | undefined;
   registry: ContributionReader<LinkPreviewRenderer>;
   renderer: Contribution<LinkPreviewRenderer>;
-  size: LinkPreviewProps["size"];
+  card: RailCard;
   open(): boolean;
   dismiss: (() => Promise<void>) | undefined;
-  report(content: LinkPreviewContent): void;
 }) {
   const opener = useTargetOpener<LinkPreviewRenderer>(registry, renderer);
   const props = {
@@ -67,7 +66,9 @@ function LinkPreviewCard({
     dismiss,
     report,
     ...(size ? { size } : {}),
-  };
+    ...(expand ? { expand } : {}),
+    ...(collapse ? { collapse } : {}),
+  } satisfies Omit<LinkPreviewProps, "messageId">;
   if (renderer.drafts) {
     const Preview = renderer.component;
     return <Preview {...props} messageId={messageId} />;
@@ -170,16 +171,22 @@ function useRendererStates(
   return { statusOf, sectionOf };
 }
 
-/** The slot a ready card gets, from what its renderer declares. */
-function linkSlot(
+/** The slot a ready card starts in and the other one it declared, from what
+ * its renderer declares. */
+function linkSlots(
   renderer: Contribution<LinkPreviewRenderer>,
   url: string,
-): RailItem["slot"] {
-  const choice = cardChoice(renderer, url, url);
-  if (!choice) return undefined;
-  return cardSize(choice) === "large" && choice.large !== undefined
-    ? { large: choice.large }
-    : "small";
+  asked: AskedSizes,
+): Pick<RailItem, "slot" | "alternate"> {
+  const choice = cardChoice(renderer, url, url, asked);
+  if (!choice) return { slot: undefined };
+  const large =
+    choice.large === undefined ? undefined : { large: choice.large };
+  if (!large) return { slot: "small" };
+  if (!choice.small) return { slot: large };
+  return cardSize(choice) === "large"
+    ? { slot: large, alternate: "small" }
+    : { slot: "small", alternate: large };
 }
 
 type LinkRegistry = ContributionReader<LinkPreviewRenderer>;
@@ -249,24 +256,23 @@ function cardItem(
   card: Pick<
     ComponentProps<typeof LinkPreviewCard>,
     "messageId" | "open" | "dismiss"
-  > & { reader: ContributionReader<LinkPreviewRenderer> },
+  > & { reader: ContributionReader<LinkPreviewRenderer>; asked: AskedSizes },
 ): RailItem {
   const key = contributionKey(renderer);
-  const slot = linkSlot(renderer, url);
+  const { reader, asked, ...props } = card;
   return {
     key: `${key}:${url}`,
     kind: "link",
-    slot,
+    ...linkSlots(renderer, url, asked),
     reports: true,
-    render: (report) => (
+    render: (drawn) => (
       <ContributionBoundary fallback={null} resetIdentity={key}>
         <LinkPreviewCard
-          {...card}
+          {...props}
           url={url}
-          registry={card.reader}
+          registry={reader}
           renderer={renderer}
-          size={slot && (slot === "small" ? "small" : "large")}
-          report={report}
+          card={drawn}
         />
       </ContributionBoundary>
     ),
@@ -292,6 +298,7 @@ export function useLinkPreviewItems({
     };
   }, []);
   const dismissLink = useContext(LinkDismissContext);
+  const [asked] = useState<AskedSizes>(() => new WeakMap());
   const matched = claims(links, renderers, messageId);
   const distinct = [...new Set(matched.map(({ renderer }) => renderer))];
   const { statusOf, sectionOf } = useRendererStates(
@@ -313,6 +320,7 @@ export function useLinkPreviewItems({
       cardItem(claim, {
         messageId,
         reader,
+        asked,
         open: () =>
           live.current && reader.snapshot().includes(renderer)
             ? onOpenLink(url)
@@ -339,7 +347,8 @@ export function LinkPreviews({
 }: LinkSource & {
   /** The message's file and audio cards. */
   attachments?: readonly RailItem[] | undefined;
-} & Omit<ComponentProps<typeof PreviewRail>, "items" | "sent">) {
+} & Omit<ComponentProps<typeof PreviewRail>, "items" | "sent" | "expansion">) {
+  const view = useContext(RailView);
   const { items, claimed } = useLinkPreviewItems({
     links,
     messageId,
@@ -353,6 +362,7 @@ export function LinkPreviews({
       items={[...attachments, ...items]}
       keepEmpty={claimed}
       sent={messageId !== undefined}
+      expansion={view && messageId ? `${view}\n${messageId}` : undefined}
     />
   );
 }

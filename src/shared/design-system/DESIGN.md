@@ -155,7 +155,13 @@ large or prefers large, and small otherwise. Large cards get a rail of their
 own, so small cards, file and audio cards included, never sit beside one: in
 a message the large rail comes after the photos and the small rail, and in
 the composer it sits above the draft's other attachments. The size comes from what the renderers
-declare, so it is right on the first frame and never changes.
+declare, so it is right on the first frame and never changes on its own.
+In a message list, the viewer can switch a card that declared both sizes to
+the other one with a control the card draws. Once the viewer interacts with a card, it can break the rule above: it
+changes size where it sits, in the rail it started in, so the switch can
+animate and nothing around it jumps. The slot eases between the two sizes
+over `--rail-resize-duration` with `--rail-resize-easing`, and switches at
+once under reduced motion. The choice lasts the session.
 
 ## Introductions
 
