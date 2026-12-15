@@ -1556,8 +1556,8 @@ export function createOutbox(
         const sharedMigrations = await storage.load({ readOnly: true });
         countElsewhere(sharedMigrations);
         if (check() === false) return undefined;
-        const enqueueMigration = (replacing?: string) =>
-          enqueue(input, recovery, undefined, {
+        const enqueueMigration = (replacing?: string, receipt = recovery) =>
+          enqueue(input, receipt, undefined, {
             sharedMigrations,
             continuesBatch,
             ...(replacing ? { replacing } : {}),
@@ -1586,7 +1586,21 @@ export function createOutbox(
             !renew.canReplace({ ...saved, delivery: local.delivery })
           )
             throw error;
-          next = enqueueMigration(renew.id);
+          // A batch can keep its receipt when this save retires the old event.
+          // Keep an explicit root ID if another pending batch still names it.
+          const reuseReceipt =
+            recovery.key.startsWith(migrationBatchRecoveryPrefix) &&
+            saved.recovery.key.startsWith(migrationBatchRecoveryPrefix) &&
+            (saved.recovery.value !== "1" ||
+              !sharedMigrations.some(
+                (item) =>
+                  item.recovery?.key.startsWith(migrationBatchRecoveryPrefix) &&
+                  item.recovery.value === saved.event.id,
+              ));
+          next = enqueueMigration(
+            renew.id,
+            reuseReceipt ? saved.recovery : recovery,
+          );
         }
         await next.persisted;
         return next.id;
