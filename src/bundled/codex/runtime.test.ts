@@ -198,6 +198,7 @@ function fixture(
   const release = { status: "unsubscribed" };
   let options: HostProcessOptions | undefined;
   let thread = 0;
+  const threadIds = { prefix: "thread" };
   const sent: Wire[] = [];
   const modelIds: [string, string] = ["test-model", "deep-model"];
   const voiceCatalog = { v3: ["cove", "maple"] as string[] | undefined };
@@ -310,7 +311,9 @@ function fixture(
           },
         };
       if (request.method === "thread/start")
-        result = { thread: { id: `thread-${++thread}`, cwd: params.cwd } };
+        result = {
+          thread: { id: `${threadIds.prefix}-${++thread}`, cwd: params.cwd },
+        };
       if (request.method === "thread/resume")
         result = { thread: { id: params.threadId, cwd: params.cwd } };
       // Ids follow `complete`'s index, so a refused start still takes one.
@@ -848,6 +851,7 @@ function fixture(
     adopted,
     launcher,
     process,
+    threadIds,
     sent,
     modelIds,
     voiceCatalog,
@@ -2067,14 +2071,102 @@ it("reopens the shared server after it exits", async () => {
 });
 it("restarts the shared server between turns once Buzz has switched Codex releases", async () => {
   const f = fixture();
+  const replacement = fixture();
   await f.runtime.run(f.delivery("@Codex first"));
   await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
   await f.complete(0, "FIRST");
   await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(1));
-  f.launcher.runsOutdatedRelease.mockResolvedValue(true);
+  f.launcher.runsOutdatedRelease.mockImplementation(
+    async (process) => process === f.process,
+  );
+  f.spawn.mockImplementationOnce(replacement.spawn);
   await f.runtime.run(f.delivery("@Codex second"));
   await vi.waitFor(() => expect(servers(f)).toHaveLength(2));
   f.runtime.dispose();
+  replacement.runtime.dispose();
+});
+it.each([false, true])(
+  "hands off new work and waits for the old thread's process to exit (custom environment: %s)",
+  async (own) => {
+    const f = fixture();
+    const replacement = fixture();
+    replacement.threadIds.prefix = "replacement";
+    if (own) env.own.add(pubkey);
+    f.process.end.mockResolvedValue(undefined);
+    f.process.kill.mockResolvedValue(undefined);
+    const resumes = () =>
+      replacement.sent.filter((wire) => wire.method === "thread/resume");
+    try {
+      await f.runtime.run(f.delivery("first"));
+      await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+      f.launcher.runsOutdatedRelease.mockImplementation(
+        async (process) => process === f.process,
+      );
+      f.spawn.mockImplementationOnce(replacement.spawn);
+      await f.runtime.run(f.delivery("independent", "7".repeat(64)));
+      await vi.waitFor(() => expect(replacement.starts()).toHaveLength(1));
+      expect(f.process.end).not.toHaveBeenCalled();
+      expect(f.starts()).toHaveLength(1);
+      if (own) expect(servers(f)[1]?.[1]?.envAgent).toBe(pubkey);
+      await f.complete(0, "FIRST FINISHED");
+      await vi.waitFor(() => expect(f.process.end).toHaveBeenCalled());
+      const configReads = () =>
+        replacement.sent.filter((wire) => wire.method === "config/read").length;
+      const before = configReads();
+      await f.runtime.run(f.delivery("continue first"));
+      await replacement.complete(0, "INDEPENDENT FINISHED");
+      await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(configReads()).toBeGreaterThan(before));
+      expect(resumes()).toHaveLength(0);
+      f.exits.resolve(0);
+      await vi.waitFor(() => expect(replacement.starts()).toHaveLength(2));
+      expect(resumes()[0]?.params).toMatchObject({ threadId: "thread-1" });
+      await replacement.complete(1, "RESUMED");
+      expect(contents(f.publish)).toEqual([
+        "FIRST FINISHED",
+        "INDEPENDENT FINISHED",
+        "RESUMED",
+      ]);
+    } finally {
+      f.exits.resolve(0);
+      f.runtime.dispose();
+      replacement.runtime.dispose();
+    }
+  },
+);
+it("rechecks the managed release after a pending app-server launch", async () => {
+  const f = fixture();
+  const replacement = fixture();
+  const spawning = deferred<void>();
+  const resume = deferred<void>();
+  const spawn = f.spawn.getMockImplementation();
+  if (!spawn) throw new Error("Missing app-server fixture");
+  f.spawn.mockImplementationOnce(async (id, options) => {
+    spawning.resolve();
+    await resume.promise;
+    return spawn(id, options);
+  });
+  try {
+    await f.runtime.run(f.delivery("requested during launch"));
+    await spawning.promise;
+    await f.runtime.run(f.delivery("also during launch", "7".repeat(64)));
+    f.launcher.runsOutdatedRelease.mockImplementation(
+      async (process) => process === f.process,
+    );
+    f.spawn.mockImplementationOnce(replacement.spawn);
+    resume.resolve();
+    await vi.waitFor(() => expect(replacement.starts()).toHaveLength(2));
+    expect(servers(f)).toHaveLength(2);
+    expect(f.starts()).toHaveLength(0);
+    expect(f.process.end).toHaveBeenCalledOnce();
+    await replacement.complete(0, "FIRST");
+    await replacement.complete(1, "SECOND");
+    expect(contents(f.publish)).toEqual(["FIRST", "SECOND"]);
+  } finally {
+    resume.resolve();
+    f.runtime.dispose();
+    replacement.runtime.dispose();
+  }
 });
 it("posts Codex's last message when a mention's turn never reached Buzz", async () => {
   const f = fixture();
@@ -10422,6 +10514,60 @@ function join(
     d.agent,
   );
 }
+
+it("keeps an open voice seat and its turns on the former release", async () => {
+  vi.stubGlobal("RTCPeerConnection", class {});
+  const f = fixture();
+  const other = second(f);
+  const replacement = fixture();
+  replacement.threadIds.prefix = "replacement";
+  const typed = f.delivery("typed with voice");
+  const { config } = scoped(typed, "channel");
+  f.huddleChannels.add("channel");
+  const connection = await join(f, typed, {
+    config,
+    conversation: { channelId: "channel" },
+  });
+  try {
+    f.launcher.runsOutdatedRelease.mockImplementation(
+      async (process) => process === f.process,
+    );
+    f.spawn.mockImplementationOnce(replacement.spawn);
+    await f.runtime.run(other.delivery("new work"));
+    await vi.waitFor(() => expect(replacement.starts()).toHaveLength(1));
+    expect(f.process.end).not.toHaveBeenCalled();
+    f.emit({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "spoken" } },
+    });
+    const result = await f.tool(
+      "send",
+      { text: "VOICE REPLY", audience: "everyone" },
+      0,
+      { threadId: "thread-1", turnId: "spoken" },
+    );
+    expect(result?.result).toMatchObject({ success: true });
+    f.emit({
+      method: "turn/completed",
+      params: {
+        threadId: "thread-1",
+        turn: { id: "spoken", status: "completed" },
+      },
+    });
+    await f.runtime.run({ ...typed, config });
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+    expect(f.starts()[0]?.params).toMatchObject({ threadId: "thread-1" });
+    await f.complete(0, "TYPED REPLY");
+    await connection.close();
+    await vi.waitFor(() => expect(f.process.end).toHaveBeenCalledOnce());
+    expect(contents(f.publish)).toEqual(["VOICE REPLY", "TYPED REPLY"]);
+    await replacement.complete(0, "OTHER REPLY");
+  } finally {
+    await connection.close();
+    f.runtime.dispose();
+    replacement.runtime.dispose();
+  }
+});
 
 it.each(["conversation", "standalone", "community wake", "preview"])(
   "does not revive disposed local work after %s inspection",
