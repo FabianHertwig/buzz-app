@@ -69,6 +69,7 @@ vi.mock("./ChannelBody", () => ({
     holding,
     inlineTarget,
     intro,
+    latestRequest,
     marksRead,
     onOpenThread,
     trailing,
@@ -76,6 +77,7 @@ vi.mock("./ChannelBody", () => ({
     holding?: boolean;
     intro?: import("react").ReactNode;
     inlineTarget?: { messageId: string };
+    latestRequest?: AbortSignal;
     marksRead?: boolean;
     onOpenThread(id: string, root: string, intent?: "reply"): void;
     trailing?: { content(state: object): import("react").ReactNode };
@@ -85,6 +87,7 @@ vi.mock("./ChannelBody", () => ({
       <div
         data-holding={holding}
         data-target={inlineTarget?.messageId}
+        data-latest={latestRequest ? !latestRequest.aborted : undefined}
         data-marks-read={marksRead}
       >
         {intro}
@@ -621,6 +624,37 @@ it("a conversation tab opens at its message once the reader finds it", () => {
   expect(body).toHaveAttribute("data-holding", "false");
   expect(body).toHaveAttribute("data-target", "post");
   expect(body).toHaveAttribute("data-marks-read", "true");
+});
+
+it("a plain reopen of a conversation tab opened at a message moves it to its latest messages", () => {
+  const c = openingAt([{ id: "post" }]);
+  const tab = {
+    id: "conversation:beta",
+    kind: "conversation" as const,
+    channelId: "beta",
+    messageId: "post",
+    revealRequest: 1,
+  };
+  const mounted = render(<ConversationTab {...c.props} tab={tab} />);
+  c.settle();
+  const body = screen.getByText("Conversation content");
+  expect(body).toHaveAttribute("data-target", "post");
+  expect(body).not.toHaveAttribute("data-latest");
+  // As a DM row in Activity opens the DM a reaction row there opened.
+  mounted.rerender(
+    <ConversationTab
+      {...c.props}
+      tab={{
+        id: tab.id,
+        kind: tab.kind,
+        channelId: "beta",
+        revealRequest: 1,
+        focusRequest: 1,
+      }}
+    />,
+  );
+  expect(body).not.toHaveAttribute("data-target");
+  expect(body).toHaveAttribute("data-latest", "true");
 });
 
 it("a released composer stays held until the reader shows it is the target's", () => {

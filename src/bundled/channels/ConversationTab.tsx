@@ -73,6 +73,24 @@ type ConversationTabProps = {
   /** A sheet drawn over this view's composer, such as an inline thread. */
   sheet?: ReactNode;
 };
+/** A plain open of an already-mounted conversation tab, one that names no
+ * message, shows its latest messages, as a fresh open does. Without it the
+ * timeline stays wherever an earlier open at a message left it. The tab's
+ * first focus request is its own opening, not a reopen. */
+function useReopenLatest(focusRequest: number | undefined, plain: boolean) {
+  const mountedFocus = useRef(focusRequest);
+  const reopened =
+    plain && focusRequest !== mountedFocus.current ? focusRequest : undefined;
+  const [request, setRequest] = useState<AbortSignal>();
+  useEffect(() => {
+    if (!reopened) return;
+    const opening = new AbortController();
+    setRequest(opening.signal);
+    return () => opening.abort();
+  }, [reopened]);
+  return request;
+}
+
 /** Each secondary conversation retains its own editing and media-review scope. */
 export function ConversationTab({
   tab,
@@ -134,6 +152,7 @@ export function ConversationTab({
   const target = opening?.messageId && asked ? opening.messageId : undefined;
   const revealRequest = target ? asked : undefined;
   const threadReveal = tab.kind === "thread" ? asked : undefined;
+  const reopenLatest = useReopenLatest(focusRequest, !!opening && !target);
   const inTimeline = useMessageOpening(
     session.channels,
     channel.id,
@@ -263,7 +282,9 @@ export function ConversationTab({
                   <ChannelBody
                     intro={intro}
                     trailing={trailing}
-                    latestRequest={active ? latestRequest : undefined}
+                    latestRequest={
+                      active ? (latestRequest ?? reopenLatest) : undefined
+                    }
                     viewer={session.viewer}
                     cached={!!channel.cached}
                     // The composer below mounts TypingIndicator for a live channel.
