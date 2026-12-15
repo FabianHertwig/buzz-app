@@ -5,7 +5,10 @@ import type { RelayData } from "../../features/relay/service";
 import type { Navigation } from "../../features/navigation/controller";
 import { readView, writeView } from "../../shared/view-state";
 import { ONBOARDING_INSTRUCTIONS } from "./onboarding";
+import { wssOrigin } from "../../features/communities/destination";
 import { savedBestie } from "./saved";
+
+const FIRST_JOIN_TIMEOUT_MS = 10_000;
 
 export type FirstHostedType =
   | Readonly<{ status: "ready"; type: RegisteredAgentType }>
@@ -16,15 +19,19 @@ const CHECKING: FirstHostedType = { status: "checking" };
 const opened = "bestie-first-join.v1";
 
 /** The hosted type that can make the owner's first agent now: one whose
- * provider welcomes first agents, can choose a new agent's settings, and is
- * ready for this account. A provider
+ * provider welcomes first agents, can tell a new customer's first join, can
+ * choose a new agent's settings, and is ready for this account. A provider
  * still checking may become ready; any other leaves first setup manual. */
 export function firstHostedType(
   types: readonly RegisteredAgentType[],
 ): FirstHostedType {
   let checking = false;
   for (const type of types) {
-    if (!type.remote?.welcome || !type.provider || !type.startingConfig)
+    if (
+      !type.remote?.welcome?.firstJoin ||
+      !type.provider ||
+      !type.startingConfig
+    )
       continue;
     const { readiness } = type.provider.snapshot();
     if (readiness === "ready") return { status: "ready", type };
@@ -36,7 +43,7 @@ export function firstHostedType(
 const subscribeProviders =
   (types: readonly RegisteredAgentType[]) => (listener: () => void) => {
     const stops = types.flatMap((type) =>
-      type.remote?.welcome && type.provider && type.startingConfig
+      type.remote?.welcome?.firstJoin && type.provider && type.startingConfig
         ? [type.provider.subscribe(listener)]
         : [],
     );
@@ -76,15 +83,35 @@ export async function firstAgentConfig(
     : config;
 }
 
+/** Whether the provider confirms `community` as a new customer's first join,
+ * where their first agent is set up without asking. Unknown is no. */
+export async function confirmedFirstJoin(
+  type: RegisteredAgentType,
+  community: string,
+) {
+  try {
+    return (
+      (await type.remote?.welcome?.firstJoin?.({
+        community: wssOrigin(community),
+        signal: AbortSignal.timeout(FIRST_JOIN_TIMEOUT_MS),
+      })) === true
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Opens Bestie once per community and account when the owner has no agent
- * and no saved choice, and a hosted provider can make their first agent, so
- * it is set up there without their asking. */
+ * and no saved choice, and the hosted provider confirms this join as a new
+ * customer's first, so their first agent is set up there without asking. */
 export function openOnFirstJoin(
   relay: RelayData,
   agents: Pick<Agents, "types" | "subscribe">,
   navigation: Pick<Navigation, "open">,
 ) {
   const bestie = savedBestie(relay);
+  const asked = new Set<string>();
+  let disposed = false;
   let session = relay.snapshot().session;
   let release: (() => void) | undefined;
   let stopChoices: (() => void) | undefined;
@@ -114,7 +141,8 @@ export function openOnFirstJoin(
     if (readView<unknown>(scope, opened, null) === true) return;
     // Only an account that never chose, or removed, a Bestie.
     if (!bestie.known() || bestie.snapshot() || bestie.recorded()) return;
-    if (firstHostedType(types).status !== "ready") return;
+    const found = firstHostedType(types);
+    if (found.status !== "ready") return;
     const choices = session.agentChoices;
     if (!release) {
       release = choices.retain();
@@ -129,6 +157,25 @@ export function openOnFirstJoin(
       return;
     }
     if (!read.complete || read.error || read.identities.length) return;
+    const origin = snapshot.origin;
+    if (!origin || asked.has(scope)) return;
+    asked.add(scope);
+    const askedIn = session;
+    void confirmedFirstJoin(found.type, origin).then((eligible) => {
+      const now = relay.snapshot();
+      // The answer is for the account and community it was asked about.
+      if (
+        disposed ||
+        !eligible ||
+        now.scope !== scope ||
+        now.session !== askedIn
+      )
+        return;
+      openBestie(scope);
+    });
+  };
+  const openBestie = (scope: string) => {
+    if (readView<unknown>(scope, opened, null) === true) return;
     if (!writeView(scope, opened, true)) return;
     release?.();
     stopChoices?.();
@@ -145,6 +192,7 @@ export function openOnFirstJoin(
   const stopAgents = agents.subscribe(reconcile);
   reconcile();
   return () => {
+    disposed = true;
     stopBestie();
     stopRelay();
     stopAgents();

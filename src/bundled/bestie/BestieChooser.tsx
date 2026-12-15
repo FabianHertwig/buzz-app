@@ -11,7 +11,10 @@ import { matchPerson, peopleSearch } from "../../features/search/person-match";
 import { avatarMedia } from "../../shared/avatar-source";
 import { publicKeyLabels } from "../../shared/identity/public-key";
 import type { RelaySession } from "../../features/relay/session";
-import { chooseDefaultAgent } from "../../features/solo/default-agent";
+import {
+  chooseDefaultAgent,
+  savedAgentStore,
+} from "../../features/solo/default-agent";
 import { BestieIcon } from "../../shared/design-system/icons";
 import { Button } from "../../shared/design-system/ui/Button";
 import { EmptyState } from "../../shared/design-system/ui/EmptyState";
@@ -33,7 +36,11 @@ import {
 } from "./owner-welcome";
 import { rememberWelcomedChat } from "./chat";
 import { EmptyBestieAvatar } from "./EmptyBestieAvatar";
-import { firstAgentConfig, useFirstHostedType } from "./first-agent";
+import {
+  confirmedFirstJoin,
+  firstAgentConfig,
+  useFirstHostedType,
+} from "./first-agent";
 
 const message = (reason: unknown) =>
   reason instanceof Error ? reason.message : String(reason);
@@ -78,9 +85,11 @@ export function BestieChooser({
   const [claiming, setClaiming] = useState(false);
   const [error, setError] = useState("");
   // An eligible owner's first agent is set up without their asking.
-  const [automatic, setAutomatic] = useState<"idle" | "running" | "failed">(
-    "idle",
-  );
+  // "asking" while the provider says whether this is a new customer's first
+  // join; "declined" leaves first setup to the owner.
+  const [automatic, setAutomatic] = useState<
+    "idle" | "asking" | "running" | "failed" | "declined"
+  >("idle");
   const settingUpNow = useRef(false);
   const hosted = useFirstHostedType(types);
   const [remote, setRemote] = useState<{
@@ -289,12 +298,22 @@ export function BestieChooser({
   const setUp = async (type: RegisteredAgentType) => {
     if (settingUpNow.current) return;
     settingUpNow.current = true;
-    setAutomatic("running");
+    setAutomatic("asking");
     setError("");
+    const unchanged = holdBestie(session, scope);
     try {
+      if (!community || !(await confirmedFirstJoin(type, community))) {
+        setAutomatic("declined");
+        return;
+      }
+      // A choice made or removed meanwhile is the owner's, and stays.
+      if (!unchanged()) return setAutomatic("declined");
+      setAutomatic("running");
       const claimed = await claimedAgent();
-      if (await continueWith(claimed, true)) return setAutomatic("idle");
-      beforeCreating.current = holdBestie(session, scope);
+      if (await continueWith(claimed, true, unchanged))
+        return setAutomatic("idle");
+      if (!unchanged()) return setAutomatic("declined");
+      beforeCreating.current = unchanged;
       const agent = await agents
         .create({
           type: type.key,
@@ -344,39 +363,54 @@ export function BestieChooser({
     !shownError &&
     !created &&
     !refreshing &&
-    automatic === "idle";
+    (automatic === "idle" || automatic === "declined");
   const first = firstAgent && !choices.identities.length && !title;
-  const settingUp =
-    automatic === "running" ||
-    (first && hosted.status !== "none") ||
-    (automatic === "failed" && !created);
+  // Only an owner who never chose, or removed, a Bestie is set up without
+  // asking.
+  const automaticFirst =
+    first &&
+    automatic === "idle" &&
+    !savedAgentStore(session, scope).recorded() &&
+    hosted.status !== "none";
+  const checking = automatic === "asking" || automaticFirst;
+  const settingUp = automatic === "running" || automatic === "failed";
   // biome-ignore lint/correctness/useExhaustiveDependencies: setUp reads this render's state; the conditions decide when it starts.
   useEffect(() => {
-    if (first && hosted.status === "ready") void setUp(hosted.type);
-  }, [first, hosted]);
+    if (automaticFirst && hosted.status === "ready") void setUp(hosted.type);
+  }, [automaticFirst, hosted]);
   return (
     <>
       <EmptyState
-        icon={firstAgent || settingUp ? <EmptyBestieAvatar /> : <BestieIcon />}
+        icon={
+          firstAgent || settingUp || checking ? (
+            <EmptyBestieAvatar />
+          ) : (
+            <BestieIcon />
+          )
+        }
         title={
           title ??
-          (settingUp
-            ? automatic === "failed"
-              ? "Your agent isn’t ready yet"
-              : "Setting up your agent"
-            : firstAgent
-              ? "Create your first agent"
-              : "Choose your agent")
+          (checking
+            ? "Getting started"
+            : settingUp
+              ? automatic === "failed"
+                ? "Your agent isn’t ready yet"
+                : "Setting up your agent"
+              : firstAgent
+                ? "Create your first agent"
+                : "Choose your agent")
         }
         description={
           description ??
-          (settingUp
-            ? automatic === "failed"
-              ? "Try again to finish setting up your agent."
-              : "Your agent will be ready in a moment."
-            : firstAgent
-              ? "Buzz is better with your agents. Create one to get started."
-              : "Choose the agent you want close at hand. It gets a pinned chat and is selected for new Solo chats.")
+          (checking
+            ? "Checking your account…"
+            : settingUp
+              ? automatic === "failed"
+                ? "Try again to finish setting up your agent."
+                : "Your agent will be ready in a moment."
+              : firstAgent
+                ? "Buzz is better with your agents. Create one to get started."
+                : "Choose the agent you want close at hand. It gets a pinned chat and is selected for new Solo chats.")
         }
         action={
           <div className="flex w-full max-w-sm flex-col items-center gap-3">
@@ -385,11 +419,15 @@ export function BestieChooser({
                 Getting your agent ready…
               </p>
             )}
-            {!firstAgent && !settingUp && !available.length && !pending && (
-              <p className="m-0 text-body-sm text-secondary">
-                {chooseInstruction}
-              </p>
-            )}
+            {!firstAgent &&
+              !settingUp &&
+              !checking &&
+              !available.length &&
+              !pending && (
+                <p className="m-0 text-body-sm text-secondary">
+                  {chooseInstruction}
+                </p>
+              )}
             {(available.length > 0 || pending) && (
               <Combobox.Root
                 items={items}
@@ -460,6 +498,7 @@ export function BestieChooser({
             )}
             {!firstAgent &&
               !settingUp &&
+              !checking &&
               !available.length &&
               !pending &&
               !shownError && (
@@ -478,7 +517,7 @@ export function BestieChooser({
               </p>
             )}
             <div className="flex flex-wrap justify-center gap-2">
-              {!reserved && !settingUp && (
+              {!reserved && !settingUp && !checking && (
                 <Button
                   variant={available.length ? "outline" : "prominent"}
                   size={available.length ? "sm" : "md"}

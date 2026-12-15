@@ -367,7 +367,7 @@ describe("an eligible owner's first join", () => {
    * Bestie, whose provider answers `claim` for the owner's welcome. */
   const joined = async (
     claim: Record<string, unknown> = {},
-    { signedIn = false } = {},
+    { signedIn = false, newCustomer = true } = {},
   ) => {
     vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
     const sent: { path: string; body: Record<string, unknown> }[] = [];
@@ -381,6 +381,8 @@ describe("an eligible owner's first join", () => {
         if (path === "attest-agent") return { status: 1 };
         if (path === "update-agent") return {};
         if (path === "get-owner-welcome") return claim;
+        if (path === "claim-first-join")
+          return newCustomer ? { eligible: true } : {};
         if (path === "get-model-catalog")
           return {
             models: [
@@ -460,5 +462,20 @@ describe("an eligible owner's first join", () => {
     await vi.waitFor(() =>
       expect(h.navigation).toHaveBeenCalledExactlyOnceWith(bestiePage),
     );
+  });
+  it("leaves a returning customer where they joined, and their own creation still works", async () => {
+    const { h, sent } = await joined({}, { newCustomer: false });
+    await vi.waitFor(() => expect(sent("claim-first-join")).toHaveLength(1));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    });
+    expect(h.navigation).not.toHaveBeenCalled();
+    renderPage(h);
+    const create = await screen.findByRole("button", {
+      name: "Create an agent",
+    });
+    expect(sent("register-agent")).toEqual([]);
+    await userEvent.setup().click(create);
+    expect(screen.getByRole("dialog", { name: "Create agent" })).toBeVisible();
   });
 });

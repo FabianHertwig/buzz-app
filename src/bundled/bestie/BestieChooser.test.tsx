@@ -23,6 +23,7 @@ import type { RelaySession } from "../../features/relay/session";
 import {
   chooseDefaultAgent,
   clearDefaultAgent,
+  savedAgentStore,
 } from "../../features/solo/default-agent";
 import { useFirstAgentWelcome } from "./FirstAgentWelcome";
 import { BestieChooser } from "./BestieChooser";
@@ -102,6 +103,7 @@ function fixture(
   }),
 ) {
   let selectable = initial;
+  let savedChoice: string | null | undefined;
   const listeners = new Set<() => void>();
   const makeSnapshot = () =>
     ({
@@ -122,7 +124,7 @@ function fixture(
     }) as const;
   let choices: AgentChoicesSnapshot = makeSnapshot();
   const session = {
-    mainAgent: { read: async () => undefined, write: vi.fn(write) },
+    mainAgent: { read: async () => savedChoice, write: vi.fn(write) },
     agentChoices: {
       snapshot: () => choices,
       subscribe: (listener: () => void) => {
@@ -144,6 +146,15 @@ function fixture(
   return {
     session,
     agents,
+    /** Reads the account's Bestie as removed, as the page does before its
+     * chooser opens. */
+    recordRemoval: async () => {
+      savedChoice = null;
+      const saved = savedAgentStore(session, scope);
+      const stop = saved.subscribe(() => {});
+      await waitFor(() => expect(saved.recorded()).toBe(true));
+      stop();
+    },
     update: (patch: Partial<typeof choices>) => {
       choices = { ...choices, ...patch };
       for (const listener of listeners) listener();
@@ -1149,11 +1160,15 @@ it("keeps a Bestie chosen after creation started, even when the adopted agent ar
 const eligibleType = (
   read: () => Promise<typeof claim | undefined> = async () => undefined,
   readiness: "ready" | "checking" | "attention" = "ready",
+  newCustomer = true,
 ) => {
   const listeners = new Set<() => void>();
   let state = { readiness };
+  const type = welcomeType(read);
+  const firstJoin = vi.fn(async () => newCustomer);
   return {
-    ...welcomeType(read),
+    ...type,
+    remote: { welcome: { ...type.remote.welcome, firstJoin } },
     title: "Hosted",
     startingConfig: async () => ({ model: "default" }),
     adopt: (carry: { instructions?: string }, config: object) => ({
@@ -1288,8 +1303,11 @@ it("waits for a checking provider, then sets the first agent up once it is ready
   appearsOnRead(f, 1);
   f.mount();
   expect(
-    screen.getByRole("heading", { name: "Setting up your agent" }),
+    screen.getByRole("heading", { name: "Getting started" }),
   ).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "Create an agent" }),
+  ).not.toBeInTheDocument();
   expect(document.body).not.toHaveTextContent(/bestie/i);
   expect(f.agents.create).not.toHaveBeenCalled();
   type.becomes("ready");
@@ -1336,4 +1354,44 @@ it("sets up one first agent even when its setup starts twice, as in Strict Mode"
     expect(f.session.mainAgent?.write).toHaveBeenCalledWith(pollen),
   );
   expect(f.agents.create).toHaveBeenCalledTimes(1);
+});
+
+it("leaves a returning customer's first setup to them, even through the signup screen, and manual creation still works", async () => {
+  const type = eligibleType(undefined, "ready", false);
+  const f = fixture(async () => {}, [], "hosted", [type]);
+  f.mount();
+  const create = await screen.findByRole("button", { name: "Create an agent" });
+  expect(type.remote.welcome.firstJoin).toHaveBeenCalledWith(
+    expect.objectContaining({ community: "wss://community.example" }),
+  );
+  expect(f.agents.create).not.toHaveBeenCalled();
+  expect(f.session.mainAgent?.write).not.toHaveBeenCalled();
+  await userEvent.setup().click(create);
+  expect(
+    screen.getByRole("button", { name: "Finish creation" }),
+  ).toHaveAttribute("data-first-agent", "true");
+  expect(type.remote.welcome.firstJoin).toHaveBeenCalledTimes(1);
+});
+
+it("asks a provider that can't confirm a first join nothing, and sets nothing up", async () => {
+  const type = eligibleType();
+  type.remote.welcome.firstJoin.mockRejectedValue(new Error("offline"));
+  const f = fixture(async () => {}, [], "hosted", [type]);
+  f.mount();
+  expect(
+    await screen.findByRole("button", { name: "Create an agent" }),
+  ).toBeVisible();
+  expect(f.agents.create).not.toHaveBeenCalled();
+});
+
+it("keeps a Bestie removal: an owner who removed theirs sets the first agent up themselves", async () => {
+  const type = eligibleType();
+  const f = fixture(async () => {}, [], "hosted", [type]);
+  await f.recordRemoval();
+  f.mount();
+  expect(
+    await screen.findByRole("button", { name: "Create an agent" }),
+  ).toBeVisible();
+  expect(type.remote.welcome.firstJoin).not.toHaveBeenCalled();
+  expect(f.agents.create).not.toHaveBeenCalled();
 });

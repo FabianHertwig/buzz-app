@@ -31,12 +31,16 @@ function joined({
   saved = undefined as string | null | undefined,
   identities = [] as readonly { pubkey: string }[],
   readiness = "ready" as "ready" | "checking" | "attention",
+  newCustomer = true as boolean | (() => Promise<boolean>),
 } = {}) {
   const hosted = provider(readiness);
+  const firstJoin = vi.fn(async () =>
+    typeof newCustomer === "function" ? newCustomer() : newCustomer,
+  );
   const types = [
     {
       key: "test/hosted",
-      remote: { welcome: { claim: vi.fn(), enqueue: vi.fn() } },
+      remote: { welcome: { claim: vi.fn(), enqueue: vi.fn(), firstJoin } },
       startingConfig: async () => ({}),
       provider: hosted,
     },
@@ -62,7 +66,13 @@ function joined({
       refresh: vi.fn(),
     },
   };
-  let snapshot = { status: "ready", scope: SCOPE, viewer: VIEWER, session };
+  let snapshot = {
+    status: "ready",
+    scope: SCOPE,
+    origin: "https://community.example",
+    viewer: VIEWER,
+    session,
+  };
   const relay = {
     snapshot: () => snapshot,
     subscribe: (listener: () => void) => {
@@ -77,7 +87,16 @@ function joined({
   };
   return {
     hosted,
+    firstJoin,
     navigation,
+    leave() {
+      snapshot = {
+        ...snapshot,
+        scope: `wss://elsewhere.example:${VIEWER}`,
+        origin: "https://elsewhere.example",
+      };
+      for (const listener of relayListeners) listener();
+    },
     reconnect() {
       snapshot = { ...snapshot, session: { ...session } };
       for (const listener of relayListeners) listener();
@@ -102,6 +121,9 @@ it("opens Bestie once on an eligible owner's first join, even after reconnecting
   const community = joined();
   const stop = await community.start();
   expect(community.navigation.open).toHaveBeenCalledExactlyOnceWith(bestiePage);
+  expect(community.firstJoin).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ community: "wss://community.example" }),
+  );
   community.reconnect();
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(community.navigation.open).toHaveBeenCalledTimes(1);
@@ -113,7 +135,11 @@ it("waits for the hosted provider to be ready for this account", async () => {
   const stop = await community.start();
   expect(community.navigation.open).not.toHaveBeenCalled();
   community.hosted.becomes("ready");
-  expect(community.navigation.open).toHaveBeenCalledExactlyOnceWith(bestiePage);
+  await vi.waitFor(() =>
+    expect(community.navigation.open).toHaveBeenCalledExactlyOnceWith(
+      bestiePage,
+    ),
+  );
   stop();
 });
 
@@ -125,9 +151,39 @@ it.each([
     case: "can't use hosted agents",
     setup: { readiness: "attention" as const },
   },
+  {
+    case: "is a returning customer, whatever screen they signed in through",
+    setup: { newCustomer: false },
+  },
+  {
+    case: "has a provider that can't say",
+    setup: { newCustomer: () => Promise.reject(new Error("offline")) },
+  },
 ])("leaves an owner who $case where they are", async ({ setup }) => {
   const community = joined(setup);
   const stop = await community.start();
+  expect(community.navigation.open).not.toHaveBeenCalled();
+  stop();
+});
+
+it("ignores a provider's answer once the owner has left that community", async () => {
+  let answer!: (eligible: boolean) => void;
+  const answers = [
+    new Promise<boolean>((resolve) => {
+      answer = resolve;
+    }),
+    Promise.resolve(false),
+  ];
+  const community = joined({
+    newCustomer: () => answers.shift() ?? Promise.resolve(false),
+  });
+  const stop = await community.start();
+  community.leave();
+  answer(true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(community.firstJoin).toHaveBeenLastCalledWith(
+    expect.objectContaining({ community: "wss://elsewhere.example" }),
+  );
   expect(community.navigation.open).not.toHaveBeenCalled();
   stop();
 });

@@ -415,6 +415,8 @@ export function builderlabType(
           pinned(signal, (signal) =>
             client.enqueueOwnerWelcome(welcome, signal),
           ),
+        firstJoin: ({ community, signal }) =>
+          pinned(signal, (signal) => client.claimFirstJoin(community, signal)),
         reserveSolo: ({ signal, ...reservation }) =>
           pinned(signal, (signal) =>
             client.reserveOwnerSolo(reservation, signal),

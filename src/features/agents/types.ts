@@ -1486,6 +1486,14 @@ export type RemoteAgentType = Readonly<{
       }> &
         ({ channel: string; solo?: never } | { solo: string; channel?: never }),
     ): Promise<WelcomeClaim>;
+    /** Whether the provider confirms the owner is a new customer whose first
+     * agent is set up in `community` without asking. The provider binds the
+     * first community it is asked about once, so retries and other devices get
+     * the same answer. False when it declines or predates this. Call it only
+     * once the owner's join of `community` is confirmed. */
+    firstJoin?(
+      input: Readonly<{ community: string; signal: AbortSignal }>,
+    ): Promise<boolean>;
     /** Reserves the id of the owner's private Solo with `pubkey`, the same
      * one for every call and device. Resolves with no answer when the
      * provider has no Solo welcome, so the DM welcome is used instead. */

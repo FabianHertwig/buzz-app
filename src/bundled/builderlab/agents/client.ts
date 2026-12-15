@@ -788,6 +788,33 @@ export function createAgentClient(
       if (result.use_existing === true) throw existingAgent(result);
       return ownerWelcome(result);
     },
+    /** Whether the provider sets the owner's first agent up in `community`
+     * without asking: only a new customer's first community, the same answer
+     * on every retry and device. False from a provider that predates it. */
+    async claimFirstJoin(
+      community: string,
+      signal: AbortSignal,
+    ): Promise<boolean> {
+      try {
+        const result = await request(
+          "claim-first-join",
+          { community_url: community },
+          signal,
+          true,
+        );
+        return result.eligible === true;
+      } catch (reason) {
+        if (
+          reason instanceof Error &&
+          "status" in reason &&
+          (reason.status === 404 ||
+            reason.status === 405 ||
+            reason.status === 501)
+        )
+          return false;
+        throw reason;
+      }
+    },
     /** Reserves the owner's Solo for `pubkey`, or resolves with no answer
      * from a provider that predates it. Another agent may already hold it. */
     async reserveOwnerSolo(
