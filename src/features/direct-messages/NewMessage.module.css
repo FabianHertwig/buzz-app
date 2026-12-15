@@ -45,7 +45,7 @@
 .toField:focus-within {
   border-radius: var(--radius-control);
 }
-.recipientHeader[data-appearance="field"] {
+.recipientHeader:is([data-appearance="field"], [data-appearance="inline"]) {
   padding: 0;
   border-bottom: 0;
 }

@@ -30,3 +30,11 @@
   inset-inline: 0;
   bottom: 0;
 }
+
+/* Who the chat is with: a row resting on the composer, sharing its edges,
+   with its text set in from them as the composer's notices are. */
+.to {
+  width: min(calc(100% - 2 * var(--space-4)), var(--buzz-message-width, 52rem));
+  margin: 0 auto var(--space-2);
+  padding-inline: var(--space-3);
+}

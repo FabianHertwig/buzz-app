@@ -86,6 +86,7 @@ export function RecipientPicker({
   searchOnly = false,
   maxRecipients = 8,
   appearance = "header",
+  placeholders,
   channelOptions = noChannels,
   selectedChannel,
   onChannelChange,
@@ -106,8 +107,11 @@ export function RecipientPicker({
   /** Keep results closed until a search is typed. */
   searchOnly?: boolean;
   maxRecipients?: number;
-  /** A panel's header row, or a filled control inside a dialog form. */
-  appearance?: "header" | "field";
+  /** A panel's header row, a filled control inside a dialog form, or a bare
+   * row that sits directly above a composer. */
+  appearance?: "header" | "field" | "inline";
+  /** The field's prompts where it takes more than people, such as agents. */
+  placeholders?: { empty: string; more: string } | undefined;
   channelOptions?: readonly RecipientChannel[];
   selectedChannel?: RecipientChannel | undefined;
   onChannelChange?(channel: RecipientChannel | undefined): void;
@@ -625,10 +629,10 @@ export function RecipientPicker({
               selected.length
                 ? atLimit
                   ? `${maxRecipients} ${maxRecipients === 1 ? "person" : "people"} selected`
-                  : "Add another person…"
+                  : (placeholders?.more ?? "Add another person…")
                 : channelOptions.length
                   ? "Find a person or channel…"
-                  : "Find a person…"
+                  : (placeholders?.empty ?? "Find a person…")
             }
             value={query}
             disabled={disabled}

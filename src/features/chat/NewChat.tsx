@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { hostComposerProvenance } from "../messages/mention-draft";
 import { sendWithOwnerMentions } from "../relay/owner-mentions";
 import { startingChatTitle } from "../solo/chat-title";
@@ -10,6 +16,12 @@ import { DraftSlot } from "../solo/draft-slot";
 import { CHAT_LABEL } from "./labels";
 import type { MentionPicks } from "../relay/messages";
 import { WorkspaceControl } from "../solo/WorkspaceControl";
+import { RecipientPicker } from "../direct-messages/RecipientPicker";
+import { recipientView, type Recipient } from "../direct-messages/usePeople";
+import {
+  useVerifiedNames,
+  withVerifiedNames,
+} from "../profiles/useVerifiedNames";
 import {
   REPLIES_HERE_LABEL,
   REPLIES_THREAD_LABEL,
@@ -20,7 +32,6 @@ import type { RelaySession } from "../relay/session";
 import { readView, writeView } from "../../shared/view-state";
 import { knownAgentPubkeys } from "../agents/known";
 import { MessageComposer } from "../messages/MessageComposer";
-import { NoRecipientNotice } from "../messages/NoRecipientNotice";
 import { reserveChatMentions } from "../messages/mention-admission";
 import { composerMarkdown } from "../messages/composer-markdown";
 import { draftTokens, signMessageTokens } from "../messages/message-tokens";
@@ -136,6 +147,58 @@ function NewChatEditor({
     setSelectedProject(project);
     writeView(scope, projectKey, project);
   };
+  // Who is in the chat: people and agents. The text no longer decides; an
+  // untouched draft starts with the default agent here.
+  const toKey = `${draftKey}:to`;
+  const [to, setTo] = useState<readonly Recipient[] | null>(() => {
+    const saved = readView<unknown>(scope, toKey, null);
+    return Array.isArray(saved)
+      ? saved.filter(
+          (item): item is Recipient =>
+            !!item &&
+            typeof item.pubkey === "string" &&
+            typeof item.name === "string",
+        )
+      : null;
+  });
+  const people = useMemo<readonly Recipient[]>(
+    () =>
+      to ??
+      (defaultAgent
+        ? [
+            {
+              pubkey: defaultAgent.pubkey,
+              name: defaultAgent.name,
+              isAgent: true,
+            },
+          ]
+        : []),
+    [to, defaultAgent],
+  );
+  const changeTo = (next: Recipient[]) => {
+    if (busy) return;
+    setTo(next);
+    writeView(scope, toKey, next.map(recipientView));
+  };
+  const verified = useVerifiedNames(session, people);
+  const profiles = useSyncExternalStore(
+    session.profiles.subscribe,
+    session.profiles.snapshot,
+  );
+  const labels = useMemo(
+    () =>
+      withVerifiedNames(
+        people.map((person) => {
+          const current = profiles.get(person.pubkey);
+          return current && !current.verified
+            ? { ...person, name: current.name }
+            : person;
+        }),
+        verified,
+        profiles,
+      ),
+    [people, verified, profiles],
+  );
   const [error, setError] = useState<string>();
   const submitting = useRef(false);
   const mounted = useRef(true);
@@ -158,16 +221,27 @@ function NewChatEditor({
     submitting.current = true;
     setBusy(true);
     setError(undefined);
-    // Everyone tagged joins: people and agents alike.
+    // Everyone in To joins, and anyone tagged in the text, so a tag still
+    // reaches its agent. Only the text's tags go out as tags: an untagged
+    // message is Smart routing's to deliver.
     const tagged = addressed ?? mentionDraft(draft).recipients;
-    const members = [...new Set(tagged.map((item) => item.pubkey))];
+    const textTags = [...new Set(tagged.map((item) => item.pubkey))];
+    const everyone = [
+      ...people.map(({ pubkey, name, isAgent }) => ({
+        pubkey,
+        name,
+        ...(isAgent ? { agent: true as const } : {}),
+      })),
+      ...tagged,
+    ];
+    const members = [...new Set(everyone.map((item) => item.pubkey))];
     // Agents answer in threads when people are in it from the start.
     const known = knownAgentPubkeys(
       session.profiles.snapshot(),
       session.agentChoices.snapshot(),
     );
     const replies = startingReplies(
-      tagged.filter(
+      [...new Map(everyone.map((item) => [item.pubkey, item])).values()].filter(
         (item) =>
           item.pubkey !== session.viewer &&
           !item.agent &&
@@ -175,7 +249,7 @@ function NewChatEditor({
       ).length,
     );
     // The next new chat starts with the agent this one did.
-    const startedWith = tagged.find(
+    const startedWith = everyone.find(
       (item) => item.agent || item.pubkey === defaultAgent?.pubkey,
     )?.pubkey;
     const name = startingChatTitle(
@@ -233,13 +307,13 @@ function NewChatEditor({
         signMessageTokens(draftTokens(draft), () =>
           sendWithOwnerMentions(
             session,
-            explicitRecipientIds?.filter((id) => members.includes(id)),
+            explicitRecipientIds?.filter((id) => textTags.includes(id)),
             () =>
               Object.keys(firstPicks).length
                 ? session.messages.send(
                     channelId,
                     text,
-                    members,
+                    textTags,
                     uploaded,
                     undefined,
                     [],
@@ -248,7 +322,7 @@ function NewChatEditor({
                 : session.messages.send(
                     channelId,
                     text,
-                    members,
+                    textTags,
                     ...(uploaded.length ? [uploaded] : []),
                   ),
           ),
@@ -273,6 +347,7 @@ function NewChatEditor({
       writeView(scope, composerKey, "");
       writeView(scope, `${composerKey}:agents`, null);
       writeView(scope, projectKey, null);
+      writeView(scope, toKey, null);
       draftEdited(undefined);
       if (mounted.current) {
         onStarted(channelId);
@@ -307,6 +382,30 @@ function NewChatEditor({
       header={<h2 className="sr-only">New chat</h2>}
     >
       <div data-new-chat-start="" className={styles.start}>
+        <div className={styles.to}>
+          <RecipientPicker
+            session={session}
+            scope={scope}
+            selected={[...people]}
+            labels={labels}
+            disabled={busy}
+            appearance="inline"
+            placeholders={{
+              empty: "Add people or agents…",
+              more: "Add another…",
+            }}
+            onChange={changeTo}
+            initiallyOpen={false}
+            onComplete={() =>
+              prompt.current
+                ?.querySelector<HTMLElement>(
+                  'textarea, [contenteditable="true"]',
+                )
+                ?.focus()
+            }
+            onTyped={() => {}}
+          />
+        </div>
         <div data-new-chat-prompt="" ref={prompt}>
           <MessageComposer
             evidenceOwner={hostComposerProvenance}
@@ -320,12 +419,6 @@ function NewChatEditor({
             label="Start a chat"
             inviteAgents
             textTagsOnly
-            untaggedNotice={
-              <div className={styles.noticeAnchor}>
-                <NoRecipientNotice />
-              </div>
-            }
-            defaultMention={defaultAgent}
             trailingTool={
               session.sidebarPreferences ? (
                 <WorkspaceControl
