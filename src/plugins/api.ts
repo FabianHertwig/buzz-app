@@ -67,6 +67,11 @@ export type PluginManifest = Readonly<{
       )[];
       /** Directory prefixes such as `/v1/`, ending in `/`. */
       pathPrefixes?: readonly string[];
+      /** Lowercase names of the request headers the plugin may set, besides
+       * `accept`, `accept-language`, `content-type` and the `if-*` conditions
+       * other than `if-range`. Range, forwarding, credential and
+       * method- or path-override headers can't be declared. */
+      requestHeaders?: readonly string[];
     }>[];
     /** Separate authority access; ordinary HTTPS grants never authorize a session. */
     federatedIdentity?: Readonly<{

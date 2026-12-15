@@ -174,6 +174,7 @@ fn slot(id: &str, origin: &str) -> SecretSlot {
         scheme: "Bearer".into(),
         methods: Vec::new(),
         path_prefixes: Vec::new(),
+        request_headers: Vec::new(),
     }
 }
 fn api() -> SecretSlot {

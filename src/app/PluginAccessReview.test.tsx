@@ -489,6 +489,20 @@ it.each([
     true,
     "Changed",
   ],
+  [
+    "an added request header",
+    [slot({ requestHeaders: ["x-one"] })],
+    [slot({ requestHeaders: ["x-one", "x-two"] })],
+    true,
+    "Changed",
+  ],
+  [
+    "a removed request header",
+    [slot({ requestHeaders: ["x-one"] })],
+    [slot()],
+    false,
+    "Changed",
+  ],
   ["a strict origin subset", [slot(both)], [slot()], false, "Changed"],
   [
     "a new method restriction",

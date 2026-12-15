@@ -83,8 +83,9 @@ struct Prepared {
     body: Option<String>,
 }
 impl Prepared {
-    /// Whether `slot` declares this request's origin, method and directory,
-    /// and the caller didn't send the credential's header itself.
+    /// Whether `slot` declares this request's origin, method, directory and
+    /// every header the caller set, which can't be the credential's own.
+    /// `Accept-Encoding` is Buzz's by now, whatever the caller sent.
     fn allowed_by(&self, slot: &SecretSlot) -> Result<(), String> {
         let path = self.url.path();
         if !slot
@@ -97,6 +98,10 @@ impl Prepared {
                     .iter()
                     .any(|p| path.starts_with(p.as_str())))
             || self.headers.contains_key(&slot.header)
+            || !self.headers.keys().all(|name| {
+                name == reqwest::header::ACCEPT_ENCODING
+                    || slot.allows_request_header(name.as_str())
+            })
         {
             return Err(UNDECLARED.into());
         }
@@ -106,9 +111,10 @@ impl Prepared {
 
 /// `raw` is spelled one way: `https://`, an authority, then a path with no
 /// dot segment, empty segment, `;`, malformed escape or escaped `.`, `/`,
-/// `\`, `?`, `#`, `%`, `;` or control byte, and no fragment. URL parsing
-/// would quietly normalize these, and servers decode them differently; some
-/// read `;` as starting path parameters.
+/// `\`, `?`, `#`, `%`, `;` or control byte, and no fragment. Its segments
+/// decode to UTF-8 without a character that resembles that punctuation. URL
+/// parsing would quietly normalize these, and servers decode them
+/// differently; some read `;` as starting path parameters.
 fn plainly_spelled(raw: &str) -> bool {
     let Some(rest) = raw
         .get(..8)
@@ -139,19 +145,31 @@ fn plainly_spelled(raw: &str) -> bool {
 }
 
 fn plain_escapes(segment: &[u8]) -> bool {
+    let mut text = Vec::with_capacity(segment.len());
     let mut at = 0;
     while at < segment.len() {
         if segment[at] == b'%' {
             let decoded = segment.get(at + 1..at + 3).and_then(decode);
             match decoded {
-                Some(b) if !b.is_ascii_control() && !b"./\\?#%;".contains(&b) => at += 3,
+                Some(b) if !b.is_ascii_control() && !b"./\\?#%;".contains(&b) => {
+                    text.push(b);
+                    at += 3;
+                }
                 _ => return false,
             }
         } else {
+            text.push(segment[at]);
             at += 1;
         }
     }
-    true
+    // Some servers read an overlong encoding, a dot leader or a fullwidth,
+    // small or vertical form as the ASCII punctuation it resembles.
+    std::str::from_utf8(&text).is_ok_and(|text| {
+        !text.chars().any(|c| {
+            matches!(c, '\u{2024}'..='\u{2026}' | '\u{fe10}'..='\u{fe19}'
+                | '\u{fe50}'..='\u{fe6b}' | '\u{ff01}'..='\u{ff5e}')
+        })
+    })
 }
 
 fn prepare(request: &HostRequest) -> Result<Prepared, String> {
@@ -582,6 +600,11 @@ mod tests {
             "https://api.example.test/v1/%0a",
             "https://api.example.test/v1/%zz",
             "https://api.example.test/v1/%2",
+            "https://api.example.test/v1/%C0%AE%C0%AE/admin",
+            "https://api.example.test/v1/%E9",
+            "https://api.example.test/v1/%EF%BC%8E%EF%BC%8E/admin",
+            "https://api.example.test/v1/\u{ff0e}\u{ff0e}/admin",
+            "https://api.example.test/v1/\u{2025}/admin",
             "https://api.example.test/v1//items",
             "https://api.example.test/v1\\items",
             "https://api.example.test/v1/items#top",
@@ -602,6 +625,7 @@ mod tests {
             scheme: "Bearer".into(),
             methods: vec!["GET".into()],
             path_prefixes: vec!["/v1/".into()],
+            request_headers: vec!["x-example-version".into()],
         };
         let check = |url: &str, method: &str, header: Option<&str>| {
             let mut request = HostRequest {
@@ -618,7 +642,19 @@ mod tests {
             prepare(&request)?.allowed_by(&slot)
         };
         assert!(check("https://api.example.test/v1/items", "GET", None).is_ok());
-        assert!(check("https://API.example.test:443/v1/", "GET", Some("x-api-key")).is_ok());
+        // A header every slot allows, the one this slot declares, and Buzz's own.
+        for header in ["Accept", "X-Example-Version", "accept-encoding"] {
+            assert!(
+                check("https://API.example.test:443/v1/", "GET", Some(header)).is_ok(),
+                "{header}"
+            );
+        }
+        for header in ["x-api-key", "range", "x-http-method-override", "x-other"] {
+            assert!(
+                check("https://api.example.test/v1/items", "GET", Some(header)).is_err(),
+                "{header}"
+            );
+        }
         for (url, method, header) in [
             ("https://api.example.test/v10/items", "GET", None),
             ("https://api.example.test/v1", "GET", None),

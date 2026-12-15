@@ -2427,6 +2427,7 @@ fn saved_slot() -> buzzodz_plugins::secret_slots::SecretSlot {
         scheme: "Bearer".into(),
         methods: Vec::new(),
         path_prefixes: Vec::new(),
+        request_headers: Vec::new(),
     }
 }
 /// This launch's credentials, as its native app issues them.

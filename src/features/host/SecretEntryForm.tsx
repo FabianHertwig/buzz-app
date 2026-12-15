@@ -106,6 +106,8 @@ export function SecretEntryForm({ entry }: { entry: CredentialEntry }) {
             <code>
               {policy.header}: {policy.scheme ? `${policy.scheme} ` : ""}…
             </code>
+            {policy.requestHeaders.length > 0 &&
+              ` · Plugin may also set ${policy.requestHeaders.join(", ")}`}
           </p>
         </details>
         <Field label={context.slot.label} error={error}>

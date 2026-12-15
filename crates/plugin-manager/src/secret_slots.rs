@@ -11,9 +11,50 @@ const MAX_PATH_PREFIXES: usize = 16;
 const MAX_LABEL_BYTES: usize = 80;
 const MAX_SCHEME_BYTES: usize = 32;
 const MAX_PATH_PREFIX_BYTES: usize = 256;
+const MAX_REQUEST_HEADERS: usize = 16;
 /// The methods `host.request` sends.
 const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 const HEADERS: &[&str] = &["authorization", "x-api-key"];
+/// Request headers a plugin may set on any credential request.
+const BASE_REQUEST_HEADERS: &[&str] = &[
+    "accept",
+    "accept-language",
+    "content-type",
+    "if-match",
+    "if-modified-since",
+    "if-none-match",
+    "if-unmodified-since",
+];
+/// Request headers no slot can declare: Buzz or the connection sets them,
+/// they carry a credential, or a server or proxy may take them for another
+/// method, path, range or client than the request's own.
+const DENIED_REQUEST_HEADERS: &[&str] = &[
+    "accept-encoding",
+    "authorization",
+    "connection",
+    "content-length",
+    "cookie",
+    "forwarded",
+    "host",
+    "if-range",
+    "keep-alive",
+    "range",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "via",
+    "x-api-key",
+    "x-method-override",
+    "x-real-ip",
+];
+const DENIED_REQUEST_HEADER_PREFIXES: &[&str] = &[
+    "proxy-",
+    "x-forwarded-",
+    "x-http-method",
+    "x-original-",
+    "x-rewrite-",
+];
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -31,6 +72,10 @@ pub struct SecretSlot {
     /// Directory prefixes ending in `/`; empty allows every path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path_prefixes: Vec<String>,
+    /// Lowercase names of the request headers the plugin may set, besides
+    /// the few every slot allows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_headers: Vec<String>,
 }
 
 impl SecretSlot {
@@ -59,7 +104,17 @@ impl SecretSlot {
                 field(item.as_bytes());
             }
         }
+        // Hashed only when declared, so a slot without any keeps its digest.
+        for header in sorted(&self.request_headers) {
+            field(header.as_bytes());
+        }
         hex::encode(digest.finalize())
+    }
+
+    /// Whether the plugin may set request header `name`, in lowercase, on a
+    /// request that carries this slot's credential.
+    pub fn allows_request_header(&self, name: &str) -> bool {
+        BASE_REQUEST_HEADERS.contains(&name) || self.request_headers.iter().any(|h| h == name)
     }
 }
 
@@ -80,6 +135,16 @@ fn valid_path_prefix(prefix: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_graphic() && !b"%\\?#;".contains(&b))
         && !prefix.split('/').any(|part| matches!(part, "." | ".."))
+}
+
+fn declarable_header(name: &str) -> bool {
+    !name.is_empty()
+        && token(name)
+        && !name.bytes().any(|b| b.is_ascii_uppercase())
+        && !DENIED_REQUEST_HEADERS.contains(&name)
+        && !DENIED_REQUEST_HEADER_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
 fn unique(items: &[String], valid: impl Fn(&str) -> bool) -> bool {
@@ -113,6 +178,8 @@ pub(crate) fn validate(host: &HostGrants) -> Result<()> {
             || !unique(&slot.methods, |method| METHODS.contains(&method))
             || slot.path_prefixes.len() > MAX_PATH_PREFIXES
             || !unique(&slot.path_prefixes, valid_path_prefix)
+            || slot.request_headers.len() > MAX_REQUEST_HEADERS
+            || !unique(&slot.request_headers, declarable_header)
         {
             return Err("Invalid secret slot declaration".into());
         }
@@ -165,7 +232,8 @@ mod tests {
     fn accepts_and_round_trips_declared_slots() {
         let restricted = with(json!({
             "id": "raw", "label": "Raw key", "origins": ORIGINS, "header": "x-api-key",
-            "scheme": "", "methods": ["POST", "GET"], "pathPrefixes": ["/v1/", "/"]
+            "scheme": "", "methods": ["POST", "GET"], "pathPrefixes": ["/v1/", "/"],
+            "requestHeaders": ["x-example-version", "idempotency-key"]
         }));
         let declared = manifest(json!([slot(), restricted]));
         let parsed = parse(&declared).unwrap();
@@ -198,6 +266,13 @@ mod tests {
             with(json!({"methods": ["GET", "GET"]})),
             with(json!({"pathPrefixes": ["/v1/", "/v1/"]})),
             with(json!({"pathPrefixes": [long]})),
+            with(json!({"requestHeaders": ["X-Example"]})),
+            with(json!({"requestHeaders": ["x-example", "x-example"]})),
+            with(json!({"requestHeaders": ["range"]})),
+            with(json!({"requestHeaders": ["authorization"]})),
+            with(json!({"requestHeaders": ["x-http-method-override"]})),
+            with(json!({"requestHeaders": ["x-forwarded-host"]})),
+            with(json!({"requestHeaders": ["x-original-url"]})),
             with(json!({"value": "secret"})),
         ] {
             assert!(
@@ -260,6 +335,8 @@ mod tests {
                    "header": "X-API-Key"}),
             json!({"origins": ORIGINS, "methods": ["GET", "POST"], "pathPrefixes": ["/a/", "/b/"],
                    "scheme": ""}),
+            json!({"origins": ORIGINS, "methods": ["GET", "POST"], "pathPrefixes": ["/a/", "/b/"],
+                   "requestHeaders": ["x-example-version"]}),
         ] {
             assert_ne!(hash(with(changed.clone())), base, "{changed}");
         }

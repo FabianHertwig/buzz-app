@@ -17,6 +17,7 @@ export function slotPolicy(slot: SecretSlot) {
     scheme: slot.scheme,
     methods: [...(slot.methods ?? [])].sort(),
     pathPrefixes: [...(slot.pathPrefixes ?? [])].sort(),
+    requestHeaders: [...(slot.requestHeaders ?? [])].sort(),
   };
 }
 

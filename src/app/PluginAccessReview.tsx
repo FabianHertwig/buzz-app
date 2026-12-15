@@ -31,6 +31,7 @@ function slotCovered(slot: SecretSlot, previous: readonly SecretSlot[]) {
     next.header === old.header &&
     next.scheme === old.scheme &&
     next.origins.every((origin) => old.origins.includes(origin)) &&
+    next.requestHeaders.every((name) => old.requestHeaders.includes(name)) &&
     (old.methods.length === 0 ||
       (next.methods.length > 0 &&
         next.methods.every((method) => old.methods.includes(method)))) &&
@@ -243,6 +244,12 @@ function hostDeclarations(
                 "the credential alone"
               )}
             </p>
+            {policy.requestHeaders.length > 0 && (
+              <>
+                <p className="mb-1 mt-2">Headers the plugin may also set:</p>
+                <CodeList items={policy.requestHeaders} />
+              </>
+            )}
           </>
         ),
       };
