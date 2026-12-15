@@ -430,7 +430,13 @@ test("an exact linked reply stays readable when its parent is outside loaded his
 });
 
 test.describe("touch branch controls", () => {
-  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+  // A read peer thread: an unread nested reply would open its own branch.
+  test.use({
+    hasTouch: true,
+    viewport: { width: 390, height: 844 },
+    threadUnreadOwnedRoot: false,
+    threadUnreadDescendantMention: false,
+  });
   test("expands with a visible touch target and removes it once open", async ({
     page,
     app,
@@ -450,7 +456,6 @@ test.describe("touch branch controls", () => {
       exact: true,
     });
     const summary = panel.getByRole("button", { name: /^View 1 reply/ });
-    await expect(summary).toContainText("(1 new)");
     await summary.tap();
     await expect(summary).toHaveCount(0);
     await expect(
