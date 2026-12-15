@@ -32824,6 +32824,78 @@ it("binds encrypted record access to an issued plugin and a live agent tool call
   }
 });
 
+it("reads an owner's record on the owner binding and rejects a read that a reconnect outlives", async () => {
+  const desktop = vi.mocked(tauri.isTauri).mockReturnValue(true);
+  const coordinate = {
+    address: "22222222-2222-4222-8222-222222222222",
+    label: "plugin-data-example",
+  };
+  let hold: Promise<typeof coordinate> | undefined;
+  let located = 0;
+  const locate = vi.mocked(tauri.invoke).mockImplementation(async (command) => {
+    if (command !== "relay_agent_plugin_record") return coordinate;
+    located += 1;
+    const held = hold;
+    hold = undefined;
+    return held ?? coordinate;
+  });
+  const findLabeled = vi.fn(async () => []);
+  try {
+    const f = await setup({
+      extend({ session }) {
+        Object.assign(session, {
+          snapshotRead: async () => [],
+          relayAuthor: viewer,
+          configArtifactWriter: {},
+        });
+        Object.assign(session.channels, { findLabeled });
+      },
+    });
+    const agent = await f.service.create({
+      type: "example/echo",
+      name: "Worker",
+    });
+    const plugin = f.ctx
+      .extend({
+        pluginOwner: issuedOwner(
+          Object.freeze({ id: "example.records", revision: "one" }),
+        ),
+      })
+      .plugin(() => {});
+    await plugin.await();
+    const records = plugin.ctx.agents.createPluginRecords?.();
+    if (!records) throw new Error("Expected desktop plugin storage");
+    const signal = new AbortController().signal;
+
+    await expect(
+      records.readOwner(agent.key, "draft", signal),
+    ).resolves.toBeUndefined();
+    expect(findLabeled).toHaveBeenCalledWith(
+      { creator: viewer, label: coordinate.label },
+      expect.objectContaining({ consistency: "strong" }),
+    );
+
+    const held = runnerGate<typeof coordinate>();
+    hold = held.promise;
+    const stale = records.readOwner(agent.key, "draft", signal);
+    await vi.waitFor(() => expect(located).toBe(2));
+    f.recover();
+    held.resolve(coordinate);
+    await expect(stale).rejects.toThrow(
+      "The plugin storage binding is no longer active",
+    );
+    expect(findLabeled).toHaveBeenCalledOnce();
+
+    await expect(
+      records.readOwner(agent.key, "draft", signal),
+    ).resolves.toBeUndefined();
+    expect(findLabeled).toHaveBeenCalledTimes(2);
+  } finally {
+    locate.mockRestore();
+    desktop.mockRestore();
+  }
+});
+
 it("checks a provider operation and admits one exact proposal from a consumer tool", async () => {
   const f = await setup();
   await f.service.create({ type: "example/echo", name: "Worker" });
