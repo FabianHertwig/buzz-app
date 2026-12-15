@@ -1157,3 +1157,31 @@ it("keeps automatic adoption of the provider's first agent on progress through o
   await act(async () => saved.resolve());
   expect(f.agents.create).not.toHaveBeenCalled();
 });
+
+it("leaves a failed automatic save on its error and an enabled Try again, which opens the same agent", async () => {
+  const type = eligibleType();
+  let writes = 0;
+  const f = fixture(
+    async () => {
+      if (++writes === 1) throw new Error("Couldn't save your agent");
+    },
+    [],
+    "hosted",
+    [type],
+  );
+  appearsOnRead(f, 1);
+  f.mount();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    /couldn't be saved/,
+  );
+  const retry = screen.getByRole("button", { name: "Try again" });
+  expect(retry).toBeEnabled();
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  for (const name of ["Create an agent", "Create agent"])
+    expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+  await userEvent.setup().click(retry);
+  await waitFor(() => expect(writes).toBe(2));
+  expect(f.session.mainAgent?.write).toHaveBeenLastCalledWith(pollen);
+  expect(f.agents.create).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+});
