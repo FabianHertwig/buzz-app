@@ -260,6 +260,8 @@ const relayInfo = vi.hoisted(() => ({
   max: undefined as number | undefined,
   /** When set, the NIP-11 read waits for it. */
   gate: undefined as Promise<void> | undefined,
+  /** When set, the relay advertises no `head` mode. */
+  noHead: false,
 }));
 vi.mock("../relay/native", async (actual) => {
   const native = await actual<typeof import("../relay/native")>();
@@ -273,7 +275,7 @@ vi.mock("../relay/native", async (actual) => {
             artifacts: {
               version: 1,
               revision_kind: 45010,
-              modes: ["current", "head"],
+              modes: relayInfo.noHead ? ["current"] : ["current", "head"],
               sync: { version: 1, max_events: relayInfo.max },
             },
           })),
@@ -22166,33 +22168,52 @@ it("shows a self-hosted agent's attention from the relay and saves its owner's e
   ).rejects.toThrow("Attention changed");
 });
 
-it("stops a self-hosted agent's relay attention when a later check finds its relay can't hold it", async () => {
-  fakeCoordinator();
-  onTestFinished(() => {
-    coordinators.make = undefined;
-  });
-  const f = await relayAttentionSetup({ selfHosted: true });
-  await f.seed("interest/default", { type: "interest", instructions: "Hi." });
-  await vi.waitFor(() =>
-    expect(f.service.find(bot)?.attention["interest/default"]).toBeDefined(),
-  );
-  // A pairing on the same binding reads its relay's NIP-11 afresh: now 499.
-  relayInfo.max = 499;
-  await f.service
-    .addRemoteAgents([{ pubkey: bot, name: "Bot", tool: "buzz.goose/goose" }])
-    .catch(() => {});
-  await vi.waitFor(() =>
-    expect(f.service.find(bot)?.attentionProblem).toMatch(
-      /can't store attention/,
-    ),
-  );
-  await expect(
-    f.service.save(bot, {
-      attention: { "interest/x": { type: "interest", instructions: "X" } },
-    }),
-  ).rejects.toThrow();
-  expect(f.ownerWrites).toHaveLength(0);
-});
+it.each([
+  [
+    "at 499",
+    () => {
+      relayInfo.max = 499;
+    },
+  ],
+  [
+    "without head",
+    () => {
+      relayInfo.noHead = true;
+    },
+  ],
+])(
+  "stops a self-hosted agent's relay attention when a later check finds its relay can't hold it (%s)",
+  async (_, downgrade) => {
+    onTestFinished(() => {
+      relayInfo.noHead = false;
+    });
+    fakeCoordinator();
+    onTestFinished(() => {
+      coordinators.make = undefined;
+    });
+    const f = await relayAttentionSetup({ selfHosted: true });
+    await f.seed("interest/default", { type: "interest", instructions: "Hi." });
+    await vi.waitFor(() =>
+      expect(f.service.find(bot)?.attention["interest/default"]).toBeDefined(),
+    );
+    // A pairing on the same binding reads its relay's NIP-11 afresh.
+    downgrade();
+    await f.service
+      .addRemoteAgents([{ pubkey: bot, name: "Bot", tool: "buzz.goose/goose" }])
+      .catch(() => {});
+    await vi.waitFor(() =>
+      expect(f.service.find(bot)?.attentionProblem).toMatch(
+        /can't store attention/,
+      ),
+    );
+    await expect(
+      f.service.save(bot, {
+        attention: { "interest/x": { type: "interest", instructions: "X" } },
+      }),
+    ).rejects.toThrow();
+    expect(f.ownerWrites).toHaveLength(0);
+  },
+);
 
 it.each([
   [true, 500],
