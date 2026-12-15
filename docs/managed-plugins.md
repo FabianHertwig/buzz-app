@@ -51,6 +51,26 @@ fetches `<url>.sig` for a [signature](#signed-policies); a `404` means unsigned.
 file, when there is one, replaces the packaged policy completely. Serve the policy with
 little or no edge caching. Leave this unset for OSS builds.
 
+### Publisher catalog
+
+Desktop distributors can set `BUZZ_BUILD_PLUGIN_CATALOG_URL` at build time to an
+Artifactory lookup such as
+`https://plugins.example.org/artifactory/api/storage/plugins/catalog/?lastModified`.
+When Settings shows URL recommendations, Buzz reads the lookup's JSON `uri`
+and fetches only the filename from the corresponding repository directory on
+the configured HTTPS host. Neither request follows redirects.
+
+Publish UTF-8 JSON (up to 8 MiB) as `catalog-<sha256>.json` or
+`catalog-<sha256>-<revision>.json`. The digest of the file and optional
+12-character revision use lowercase hexadecimal. A version 1 catalog has
+`schemaVersion: 1` and a `plugins` array. Each listing supplies `id`, `name`,
+`description` (or `tagline`) and an `artifact` with `url` and `sha256`.
+
+A name and description appear only for a matching plugin ID and artifact
+SHA-256. The policy still supplies the download URL and pin for review.
+Without a matching listing or when the catalog is unavailable, the row
+continues to show the plugin ID and source.
+
 ### Install-only recommendations
 
 A distributor can select advisory entries that bootstrap a plugin but should not govern

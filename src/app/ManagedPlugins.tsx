@@ -5,6 +5,7 @@ import { InlineHeader } from "../shared/design-system/ui/Header";
 import { PreferenceRow } from "../shared/design-system/ui/PreferenceRow";
 import { SettingsGroup } from "../shared/design-system/ui/SettingsGroup";
 import { Switch } from "../shared/design-system/ui/Switch";
+import { artifactKey, publisherCatalog } from "../plugins/publisher-catalog";
 import { gitScope } from "../plugins/git-scope";
 import { installOnly, offeredManaged } from "../plugins/managed";
 import type { PluginManager } from "../plugins/manager";
@@ -63,6 +64,33 @@ export function ManagedPlugins({
 }) {
   const [reviewingId, setReviewingId] = useState<string>();
   const trigger = useRef<HTMLElement | null>(null);
+  const rows =
+    managed?.status === "ready"
+      ? managed.plugins.filter((entry) => offeredManaged(entry, managed.source))
+      : [];
+  const [listings, setListings] =
+    useState<ReturnType<typeof publisherCatalog>>();
+  const load =
+    plugins.imports && rows.some((entry) => "sha256" in entry)
+      ? plugins.publisherCatalog
+      : undefined;
+  useEffect(() => {
+    if (!load) return;
+    let active = true;
+    void load()
+      .then(publisherCatalog)
+      .then(
+        (result) => {
+          if (active) setListings(result);
+        },
+        () => {
+          if (active) setListings(undefined);
+        },
+      );
+    return () => {
+      active = false;
+    };
+  }, [load]);
   if (!plugins.imports || !managed) return null;
   const source = managed.status === "ready" ? managed.source : "";
   const reviewingEntry =
@@ -100,10 +128,6 @@ export function ManagedPlugins({
       onClose={() => setReviewingId(undefined)}
     />
   ) : null;
-  const rows =
-    managed.status === "ready"
-      ? managed.plugins.filter((entry) => offeredManaged(entry, managed.source))
-      : [];
   const section =
     managed.status === "loading" ? (
       <section
@@ -168,37 +192,56 @@ export function ManagedPlugins({
         />
         {rows.length > 0 && (
           <SettingsGroup>
-            {rows.map((entry) => (
-              <PreferenceRow
-                key={entry.id}
-                title={entry.id}
-                subtitle={
-                  entry.state === "other"
-                    ? `Installed from a different source. Remove it to review the recommended version. ${location(entry)}`
-                    : `${entry.state === "outdated" ? "Update recommended. " : ""}${location(entry)}`
-                }
-                trailing={
-                  entry.state === "other" ? undefined : (
-                    <Button
-                      size="sm"
-                      variant={
-                        entry.state === "missing" ? "prominent" : "subtle"
-                      }
-                      disabled={busy}
-                      aria-label={`${entry.state === "missing" ? "Review and install" : "Review update"} ${entry.id}`}
-                      onClick={(event) => {
-                        trigger.current = event.currentTarget;
-                        setReviewingId(entry.id);
-                      }}
-                    >
-                      {entry.state === "missing"
-                        ? "Review and install"
-                        : "Review update"}
-                    </Button>
-                  )
-                }
-              />
-            ))}
+            {rows.map((entry) => {
+              const listing =
+                "sha256" in entry
+                  ? listings?.get(artifactKey(entry))
+                  : undefined;
+              const title = listing
+                ? `${listing.name} (${entry.id})`
+                : entry.id;
+              const detail =
+                entry.state === "other"
+                  ? `Installed from a different source. Remove it to review the recommended version. ${location(entry)}`
+                  : `${entry.state === "outdated" ? "Update recommended. " : ""}${location(entry)}`;
+              return (
+                <PreferenceRow
+                  key={entry.id}
+                  title={title}
+                  subtitle={
+                    listing?.description ? (
+                      <>
+                        {listing.description}
+                        <br />
+                        {detail}
+                      </>
+                    ) : (
+                      detail
+                    )
+                  }
+                  trailing={
+                    entry.state === "other" ? undefined : (
+                      <Button
+                        size="sm"
+                        variant={
+                          entry.state === "missing" ? "prominent" : "subtle"
+                        }
+                        disabled={busy}
+                        aria-label={`${entry.state === "missing" ? "Review and install" : "Review update"} ${title}`}
+                        onClick={(event) => {
+                          trigger.current = event.currentTarget;
+                          setReviewingId(entry.id);
+                        }}
+                      >
+                        {entry.state === "missing"
+                          ? "Review and install"
+                          : "Review update"}
+                      </Button>
+                    )
+                  }
+                />
+              );
+            })}
           </SettingsGroup>
         )}
         {managed.problems.length > 0 && (

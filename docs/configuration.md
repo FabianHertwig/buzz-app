@@ -31,6 +31,7 @@ token or other secret in one**. Open-source builds leave them all unset.
 | `BUZZ_BUILDERLAB_APPS_DOMAIN` | The Apps cookie domain for in-app SSO, for Builderlab deployments other than the public one. Empty disables SSO. |
 | `BUZZ_BUILDERLAB_APPS_CONTROL_PLANE` | The Apps control plane origin, for deployments the built-in table doesn't list. |
 | `BUZZ_BUILD_MANAGED_PLUGINS_URL` | An `https` URL of a version 1 [managed plugin policy](managed-plugins.md#packaged-policy), used when no `managed-plugins.json` exists. |
+| `BUZZ_BUILD_PLUGIN_CATALOG_URL` | Optional HTTPS lookup URL for [publisher names and descriptions](managed-plugins.md#publisher-catalog) in desktop recommendations. |
 | `BUZZ_BUILD_INSTALL_ONLY_RECOMMENDATIONS` | JSON source/id selectors for [install-only plugin recommendations](managed-plugins.md#install-only-recommendations), including local and cached policies. |
 | `BUZZ_BUILD_RELAY_POLICY` | A [relay trust policy](#relay-trust-policy): the pinned community and the additional relays allowed. Vite and Cargo read it only from the build command's environment. |
 | `BUZZ_BUILD_REPOSITORY_ACCESS` | Default [repository access rules](repository-access.md#default-rules). |

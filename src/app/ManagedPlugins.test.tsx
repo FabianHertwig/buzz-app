@@ -228,6 +228,31 @@ it("reviews a URL recommendation from its pinned artifact without Git", async ()
     }),
   );
   Object.assign(manager.imports, { url });
+  const artifact = { url: "https://publisher.example.org/plugin.json", sha256 };
+  Object.assign(manager, {
+    publisherCatalog: async () =>
+      JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          {
+            id: manifest.id,
+            name: "Project notes",
+            description: "Keep notes together.",
+            artifact,
+          },
+          {
+            id: "other.plugin",
+            name: "Other plugin",
+            artifact: { ...artifact, sha256: "b".repeat(64) },
+          },
+          {
+            id: "example.older",
+            name: "Other release",
+            artifact,
+          },
+        ],
+      }),
+  });
   show(
     manager,
     ready([
@@ -237,15 +262,27 @@ it("reviews a URL recommendation from its pinned artifact without Git", async ()
         sha256,
         state: "missing",
       },
+      {
+        id: "example.older",
+        url: "https://cdn.example.com/older.json",
+        sha256: "b".repeat(64),
+        state: "missing",
+      },
     ]),
     [],
     { strict: true },
   );
+  const subtitle = await screen.findByText(/Keep notes together/);
   expect(
-    screen.getByText("https://cdn.example.com/example.managed.json"),
-  ).toBeVisible();
+    screen.getByRole("button", { name: "Review and install example.older" }),
+  ).toBeEnabled();
+  expect(subtitle).toHaveTextContent(
+    "https://cdn.example.com/example.managed.json",
+  );
   fireEvent.click(
-    screen.getByRole("button", { name: "Review and install example.managed" }),
+    screen.getByRole("button", {
+      name: "Review and install Project notes (example.managed)",
+    }),
   );
   const dialog = await screen.findByRole("dialog", {
     name: "Review Managed example Plugin access",

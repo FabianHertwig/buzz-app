@@ -178,13 +178,17 @@ export function createPluginStorage(bundledCatalog: () => Catalog["plugins"]) {
     readModule,
     reloadPlugin,
     refreshManaged,
+    publisherCatalog: desktop
+      ? () => invoke<string | null>("plugin_marketplace_catalog")
+      : undefined,
     imports,
   };
 }
 export type PluginStorage = Omit<
   ReturnType<typeof createPluginStorage>,
-  "imports" | "refreshManaged"
+  "imports" | "refreshManaged" | "publisherCatalog"
 > & {
   imports?: PluginImports | undefined;
+  publisherCatalog?: (() => Promise<string | null>) | undefined;
   refreshManaged?: (() => Promise<StorageResult>) | undefined;
 };

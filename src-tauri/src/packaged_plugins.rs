@@ -121,3 +121,85 @@ async fn read(
     }
     Ok(body)
 }
+
+/// The build fixes the origin and directory. Only take a pinned filename from the lookup.
+#[tauri::command]
+pub async fn plugin_marketplace_catalog() -> Result<Option<String>, String> {
+    use sha2::{Digest, Sha256};
+
+    let Some(endpoint) = option_env!("BUZZ_BUILD_PLUGIN_CATALOG_URL").filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let mut url = reqwest::Url::parse(endpoint).map_err(|_| "Invalid plugin catalog URL")?;
+    let directory = url
+        .path()
+        .strip_prefix("/artifactory/api/storage/")
+        .ok_or("Invalid plugin catalog directory")?
+        .to_owned();
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(TIMEOUT)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let lookup = client
+        .get(url.clone())
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let lookup: serde_json::Value =
+        serde_json::from_slice(&read(lookup, 16 * 1024, "Catalog lookup exceeds 16 KiB").await?)
+            .map_err(|e| e.to_string())?;
+    let name = lookup["uri"]
+        .as_str()
+        .and_then(|uri| uri.rsplit('/').next())
+        .ok_or("Missing plugin catalog filename")?;
+    let pin = catalog_pin(name).ok_or("Invalid plugin publisher feed filename")?;
+    url.set_query(None);
+    url.set_path(&format!("/artifactory/{directory}{name}"));
+    let response = client.get(url).send().await.map_err(|e| e.to_string())?;
+    let body = read(
+        response,
+        8 * 1024 * 1024,
+        "Plugin publisher feed exceeds 8 MiB",
+    )
+    .await?;
+    if hex::encode(Sha256::digest(&body)) != pin {
+        return Err("Plugin publisher feed does not match its published SHA-256".into());
+    }
+    String::from_utf8(body).map(Some).map_err(|e| e.to_string())
+}
+
+fn catalog_pin(name: &str) -> Option<&str> {
+    let filename = name.strip_prefix("catalog-")?.strip_suffix(".json")?;
+    let lower_hex = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    };
+    let hash = match filename.split_once('-') {
+        Some((hash, revision)) if revision.len() == 12 && lower_hex(revision) => hash,
+        Some(_) => return None,
+        None => filename,
+    };
+    (hash.len() == 64 && lower_hex(hash)).then_some(hash)
+}
+
+#[test]
+fn catalog_filenames_require_a_full_digest_and_optional_revision() {
+    let hash = "a".repeat(64);
+    for suffix in ["", "-0123456789ab"] {
+        assert_eq!(
+            catalog_pin(&format!("catalog-{hash}{suffix}.json")),
+            Some(hash.as_str())
+        );
+    }
+    for invalid in [
+        "abcd",
+        &format!("{hash}-"),
+        &format!("{hash}-../other"),
+        &"g".repeat(64),
+    ] {
+        assert_eq!(catalog_pin(&format!("catalog-{invalid}.json")), None);
+    }
+}

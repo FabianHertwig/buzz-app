@@ -174,6 +174,7 @@ fn native_command_permissions_isolate_webviews() {
         "plugin_import_discard",
         "plugin_catalog",
         "plugin_managed_refresh",
+        "plugin_marketplace_catalog",
         "plugin_change",
         "plugin_reload",
         "plugin_module",

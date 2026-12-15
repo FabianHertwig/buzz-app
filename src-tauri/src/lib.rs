@@ -910,6 +910,7 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         plugin_import_discard,
         plugin_catalog,
         plugin_managed_refresh,
+        packaged_plugins::plugin_marketplace_catalog,
         plugin_change,
         plugin_reload,
         plugin_module,
