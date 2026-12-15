@@ -1,5 +1,9 @@
 import * as React from "react";
-import { attentionOf, type WatchObject } from "../../features/agents/attention";
+import {
+  attentionOf,
+  interestSlug,
+  type WatchObject,
+} from "../../features/agents/attention";
 import { relayOrigin } from "../../features/communities/destination";
 import { relayPartition } from "../../features/relay/partition";
 import {
@@ -423,8 +427,12 @@ function createAttentionComponents({
                       void action.run(() =>
                         agents.save(agent.key, {
                           attention: { [object.slug]: null },
-                          // Not one repaired since it was shown.
-                          attentionExpected: { [object.slug]: object },
+                          // Still stray: neither it nor its Interest was
+                          // repaired since it was shown.
+                          attentionExpected: {
+                            [object.slug]: object,
+                            [interestSlug(object.value.interest_id)]: null,
+                          },
                         }),
                       )
                     }

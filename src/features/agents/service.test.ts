@@ -1306,6 +1306,21 @@ it("rejects a stale interest pause without overwriting a newer edit", async () =
   expect(service.find(bot)?.attention).toEqual(before);
 });
 
+it("refuses a stray watch's delete once its Interest is back", async () => {
+  const { service } = await setup();
+  await service.create({ type: "example/echo", name: "Echo" });
+  const watch = service.find(bot)?.attention["watch/channel"];
+  if (!watch) throw new Error("fixture");
+  // Shown stray, then its Interest was restored with the watch unchanged.
+  await expect(
+    service.save(bot, {
+      attentionExpected: { "watch/channel": watch, "interest/default": null },
+      attention: { "watch/channel": null },
+    }),
+  ).rejects.toThrow(/changed/);
+  expect(service.find(bot)?.attention["watch/channel"]).toEqual(watch);
+});
+
 it("rejects deleting a displayed interest when a new child was added without saving a partial deletion", async () => {
   const { service } = await setup();
   await service.create({ type: "example/echo", name: "Echo" });

@@ -472,7 +472,10 @@ function changed(record: AgentRecord, change: AgentChange): AgentRecord {
   for (const [slug, expected] of Object.entries(
     change.attentionExpected ?? {},
   )) {
-    if (JSON.stringify(record.attention[slug]) !== JSON.stringify(expected))
+    if (
+      JSON.stringify(record.attention[slug] ?? null) !==
+      JSON.stringify(expected)
+    )
       throw new Error("Attention changed. Review it and try again.");
   }
   let next = record;

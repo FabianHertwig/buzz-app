@@ -1008,6 +1008,7 @@ it.each([undefined, "missing"])(
       attention: { "watch/check": null },
       attentionExpected: {
         "watch/check": expect.objectContaining({ slug: "watch/check" }),
+        [`interest/${interest_id}`]: null,
       },
     });
   },
