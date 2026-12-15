@@ -64,6 +64,13 @@ import {
   existingFolder,
   startingFolder,
 } from "../../features/agents/conversation-folders";
+import {
+  hasFolderFallback,
+  resolveTurnFolder,
+  TurnFolderError,
+  type TurnFolder,
+  type TurnFolderErrorCode,
+} from "../../features/agents/turn-folder-fallback";
 import type {
   Agent,
   AgentHandle,
@@ -206,6 +213,7 @@ type Request = {
   agent: AgentHandle;
   settings: Config;
   conversation: Conversation;
+  folderFallback?: true;
   /** Presentation scope, independent of the harness session and reply routing. */
   activityScope: string;
   /** A plugin's wake, for which `event` is its local anchor. */
@@ -246,7 +254,7 @@ type Request = {
   superseded?: () => void;
   /** Takes a title for a new Solo chat; see `Delivery.named`. */
   named?: (title: string) => void;
-  failActivity(reason: string): void;
+  failActivity(reason: string, code?: TurnFolderErrorCode): void;
   /** Given again after a reload stopped its turn partway. */
   resumed?: true;
   /** Notes plugins left for this turn, taken when its input is first built:
@@ -282,6 +290,7 @@ type Saved = {
   gateway?: GatewayBinding;
 };
 type Active = {
+  folderFallback?: true;
   /** The server this turn runs on; steering must reach the same process. */
   rpc: AppServer;
   threadId?: string;
@@ -780,6 +789,7 @@ export class CodexRuntime {
     private readonly routes?: CodexRoutes,
     /** Buzz's Codex home and files there, which only the desktop app has. */
     private readonly launcher?: CodexHome,
+    private readonly probeDirectory?: Host["probeDirectory"],
   ) {
     // Saved bindings and execution pointers are what `sessions` lists. An
     // `add` can keep another program's value once it settles.
@@ -840,7 +850,8 @@ export class CodexRuntime {
     agent: AgentKey,
     conversation: Readonly<{ channelId: string; root?: string }>,
     settings: Config,
-  ): Promise<{ cwd: string; home?: string }> {
+    folderFallback?: true,
+  ): Promise<TurnFolder> {
     const assigned =
       settings.scope === "community"
         ? undefined
@@ -850,6 +861,18 @@ export class CodexRuntime {
             conversation.channelId,
             conversation.root,
           );
+    if (assigned && folderFallback && this.probeDirectory) {
+      if (!absoluteWorkspace(assigned))
+        throw new TurnFolderError("assigned-folder-unavailable");
+      const place = await resolveTurnFolder(
+        this.probeDirectory,
+        assigned,
+        settings.workspace,
+      );
+      return place.home
+        ? { ...place, home: await this.workspace(place.home) }
+        : place;
+    }
     const workspace = await this.workspace(settings.workspace);
     if (!assigned) return { cwd: workspace };
     return {
@@ -2859,6 +2882,17 @@ export class CodexRuntime {
       channel?.dm || topLevel ? undefined : (route?.parent ?? rootOf(event));
     const root =
       route?.parent ?? (settings.scope === "channel" ? undefined : toolRoot);
+    const conversation = { channelId, ...(root ? { root } : {}) };
+    const folderFallback =
+      trigger.type === "mention" &&
+      this.probeDirectory &&
+      (await hasFolderFallback(
+        this.storage,
+        { scope: reads.scope, event: trigger.event, owner: agent.owner },
+        { agent: agent.key, conversation },
+      ));
+    if (folderFallback && (huddle || settings.scope === "community"))
+      throw new TurnFolderError("folder-fallback-target-changed");
     delivery.signal.throwIfAborted();
     const conversationKey = scopedKey(settings.scope, channelId, root);
     await rememberCommunitySource(
@@ -2888,6 +2922,8 @@ export class CodexRuntime {
       );
 
     if (await this.inspect?.(agent.key)) {
+      if (folderFallback)
+        throw new TurnFolderError("folder-fallback-target-changed");
       if (
         settings.scope !== "community" &&
         this.folder(reads.scope, agent.key, channelId, root)
@@ -2940,8 +2976,8 @@ export class CodexRuntime {
     });
     const answered = (stopped?: boolean) =>
       finishActivity(stopped ? { ok: true, stopped: true } : { ok: true });
-    const failActivity = (error: string) =>
-      finishActivity({ ok: false, error });
+    const failActivity = (error: string, errorCode?: TurnFolderErrorCode) =>
+      finishActivity({ ok: false, error, ...(errorCode ? { errorCode } : {}) });
     delivery.workingUntil(replied);
     // Codex makes one more model call after a final send before its turn
     // ends; the agent is done working on this request once it has replied.
@@ -2967,14 +3003,14 @@ export class CodexRuntime {
           threadReference(event)?.rootId ??
           (channel?.dm ? channelId : event.id)),
       conversation: {
-        channelId,
+        ...conversation,
         name: channel?.name ?? channelId,
         ...(settings.scope === "community" ? { community: true } : {}),
-        ...(root ? { root } : {}),
         ...(route ? { sourceRoot: route.root } : {}),
         ...(topLevel ? { topLevel } : {}),
         ...(topLevel && !solo && !huddle ? { threadReplies: true } : {}),
       },
+      ...(folderFallback ? { folderFallback: true } : {}),
       team: delivery.team ?? "",
       ...(delivery.session ? { session: delivery.session } : {}),
       ...(delivery.sessionContext
@@ -3004,6 +3040,11 @@ export class CodexRuntime {
         : {}),
     };
     if (!validWorkspace(settings.workspace)) {
+      if (folderFallback) {
+        const failure = new TurnFolderError("fallback-workspace-unavailable");
+        failActivity(failure.message, failure.code);
+        return;
+      }
       failActivity(
         "Choose an absolute workspace path or ~/.buzz in Codex settings first.",
       );
@@ -3109,6 +3150,8 @@ export class CodexRuntime {
               if (
                 active.finished ||
                 active.stopped ||
+                request.folderFallback ||
+                active.folderFallback ||
                 (!communityLane && !request.solo !== !active.reply.solo) ||
                 (request.model && request.model !== active.model) ||
                 (request.effort && request.effort !== active.effort) ||
@@ -3277,7 +3320,10 @@ export class CodexRuntime {
       );
     const handed = handoff.done.catch((error) => {
       entry.waiting.delete(request);
-      request.failActivity(message(error));
+      request.failActivity(
+        message(error),
+        error instanceof TurnFolderError ? error.code : undefined,
+      );
       throw error;
     });
     if (!handoff.deferred && !admittedDeferred) return handed;
@@ -3813,15 +3859,10 @@ export class CodexRuntime {
             return;
           }
         }
-        try {
-          await entry.after;
-          // A rerun waits for the retired Huddle seat to let go of the lane.
-          while (await this.execute(request, key, current, entry, next))
-            await current.voice?.rejectedSpeechClosing;
-        } catch (error) {
-          request.failActivity(message(error));
-          throw error;
-        }
+        await entry.after;
+        // A rerun waits for the retired Huddle seat to let go of the lane.
+        while (await this.execute(request, key, current, entry, next))
+          await current.voice?.rejectedSpeechClosing;
       })
       // Messages that joined a turn that never began queue on their own.
       .finally(() => next.begin());
@@ -3829,9 +3870,15 @@ export class CodexRuntime {
     this.status(request.agent.key, key, "Starting");
     // Agents can deliver follow-ups and other conversations immediately.
     void job
-      .catch(async (error) => {
+      .catch(async (failure) => {
         entry.waiting.delete(request);
-        request.failActivity(message(error));
+        const error = request.folderFallback
+          ? new TurnFolderError("fallback-session-unavailable")
+          : failure;
+        request.failActivity(
+          message(error),
+          error instanceof TurnFolderError ? error.code : undefined,
+        );
         const reason = `Codex could not start: ${message(error)}.`;
         this.status(request.agent.key, key, "Needs attention", reason);
         await this.publish(request, reason).catch((failure) =>
@@ -4569,14 +4616,19 @@ export class CodexRuntime {
     const { settings, agent } = request;
     // The process host expands ~/… and creates the directory; Codex's RPC needs
     // an absolute path rather than shell-style home notation.
-    const { cwd: workspace, home } = await this.conversationPlace(
+    const {
+      cwd: workspace,
+      home,
+      fallback,
+    } = await this.conversationPlace(
       request.scope,
       agent.key,
       request.conversation,
       settings,
+      request.folderFallback,
     );
     signal.throwIfAborted();
-    const saved = entry.saved[key];
+    const saved = fallback ? undefined : entry.saved[key];
     const existing = resumable(saved, agent.protection);
     const prepared = await this.prepare(
       rpc,
@@ -4634,11 +4686,19 @@ export class CodexRuntime {
       };
       bind(resuming ? "resume" : "new_generation");
       type Started = { thread: { id: string; cwd: string } };
-      const start = () =>
-        rpc.request<Started>("thread/start", {
+      const start = async () => {
+        if (
+          fallback &&
+          (await this.probeDirectory?.(workspace).catch(() => null)) !==
+            workspace
+        )
+          throw new TurnFolderError("fallback-workspace-unavailable");
+        signal.throwIfAborted();
+        return rpc.request<Started>("thread/start", {
           ...params,
           dynamicTools: dynamicTools(added),
         });
+      };
       const resume = (threadId: string) =>
         rpc.request<Started>("thread/resume", {
           ...params,
@@ -4693,6 +4753,8 @@ export class CodexRuntime {
         await this.save(request, entry, key, accepted);
       }
       threadId = started.thread.id;
+      if (fallback && started.thread.cwd !== workspace)
+        throw new TurnFolderError("fallback-workspace-unavailable");
       bridge?.bind(threadId);
       server.threads.set(threadId, agent.key);
       bindStartup(rpc, threadId, agent.pubkey, prepared.mcp);
@@ -4712,6 +4774,7 @@ export class CodexRuntime {
       );
       return {
         threadId,
+        fallback,
         workspace,
         params,
         model,
@@ -4861,6 +4924,7 @@ export class CodexRuntime {
     let explain: (() => string | undefined) | undefined;
     let turnFailed = false;
     let turnMayBeRunning = adopted !== undefined;
+    let fallback: true | undefined;
     /** The voice seat whose thread this turn runs on, if any. */
     let seat: Lane["voice"];
     let notice = request.gatewayFallback?.notice;
@@ -4912,6 +4976,8 @@ export class CodexRuntime {
       const loaded =
         seat?.loaded ??
         (await this.loadThread(request, entry, key, signal, server, rpc));
+      fallback = loaded.fallback;
+      if (fallback) active.folderFallback = true;
       // A typed turn on a seat's thread still runs on its own picks.
       const { model, effort } =
         seat && adopted === undefined
@@ -5118,7 +5184,7 @@ export class CodexRuntime {
         for (const event of earlyActions) reportAction(event);
         earlyActions.length = 0;
         // A conversation new to this agent: name its Solo chat meanwhile.
-        if (request.named && !saved && !server.protection)
+        if (request.named && !saved && !server.protection && !fallback)
           void this.offerTitle(
             rpc,
             request.named,
@@ -5130,17 +5196,18 @@ export class CodexRuntime {
               console.warn("Codex could not title the chat", error);
           });
         // Empty threads have no resumable rollout until a user turn is accepted.
-        await this.save(request, entry, key, {
-          threadId,
-          workspace,
-          at: Date.now(),
-          ...(tools ? { tools } : {}),
-          ...(agent.protection
-            ? { protection: agent.protection.stateKey }
-            : {}),
-          ...(saving ? { sections: saving } : {}),
-          ...(binding ? { gateway: binding } : {}),
-        });
+        if (!fallback)
+          await this.save(request, entry, key, {
+            threadId,
+            workspace,
+            at: Date.now(),
+            ...(tools ? { tools } : {}),
+            ...(agent.protection
+              ? { protection: agent.protection.stateKey }
+              : {}),
+            ...(saving ? { sections: saving } : {}),
+            ...(binding ? { gateway: binding } : {}),
+          });
         ready();
         this.status(agent.key, key, "Working");
       }
@@ -5172,16 +5239,27 @@ export class CodexRuntime {
         for (const taken of active.requests) taken.answered();
         this.status(agent.key, key, "Idle", notice);
       }
-    } catch (error) {
+    } catch (failure) {
+      const error =
+        request.folderFallback &&
+        !active.turnId &&
+        !signal.aborted &&
+        !(failure instanceof TurnFolderError)
+          ? new TurnFolderError("fallback-session-unavailable")
+          : failure;
       turnFailed = true;
       // Refused before any turn began, it took nothing in.
-      if (error instanceof Refused && !active.turnId) restoreNotes(request);
+      if (failure instanceof Refused && !active.turnId) restoreNotes(request);
       const ended = active.finished;
       const drainingWake = waitForNative && signal.aborted;
       if (!drainingWake) active.finished = true;
       notReady(error);
       await active.steering;
-      for (const taken of active.requests) taken.failActivity(message(error));
+      for (const taken of active.requests)
+        taken.failActivity(
+          message(error),
+          error instanceof TurnFolderError ? error.code : undefined,
+        );
       // Other agents share the server, so even a stopped agent interrupts
       // its turn rather than ending the process.
       if (
@@ -5235,6 +5313,7 @@ export class CodexRuntime {
       }
       if (!signal.aborted) {
         const reset =
+          !fallback &&
           error instanceof TurnFailed &&
           shouldResetCodexThread(error.turnError);
         if (reset) {
@@ -5273,7 +5352,7 @@ export class CodexRuntime {
       for (const taken of active.requests)
         taken.failActivity("Codex ended without a final reply");
       // A turn Codex took in has ended, however it ended.
-      if (active.turnId && !entry.abort.signal.aborted)
+      if (!fallback && active.turnId && !entry.abort.signal.aborted)
         this.touch(request, entry, key);
       if (active.restoringVoicePolicy) await active.restoringVoicePolicy;
       else if (

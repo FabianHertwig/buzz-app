@@ -12,7 +12,11 @@ import { useState, type ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { readView, writeView } from "../../shared/view-state";
 import type { SeenStore } from "../../shared/design-system/ui/EducationHint";
-import { SidebarCardResize, useSidebarCardSize } from "./SidebarCardResize";
+import {
+  SidebarCardResize,
+  useSidebarCardSize,
+  useSidebarCardWindow,
+} from "./SidebarCardResize";
 import { SeenContext, sidebarTourKey } from "./seen-context";
 
 const ROW = 32;
@@ -919,4 +923,60 @@ it("falls back to stops() when leaving rows overlap reflowed survivors", () => {
   // Base stops([0, 32, 0, 32, 64]) = [32, 64, 32, 64, 96]: cap 64px, 2 shown.
   expect(list.style.maxHeight).toBe("64px");
   expect(screen.getByRole("separator")).toHaveAttribute("aria-valuenow", "2");
+});
+
+it("exposes windowLimit while clipped and resets expansion after grip hover and blur", () => {
+  function Probe() {
+    const limit = useSidebarCardWindow();
+    const ids = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9"];
+    return (
+      <>
+        {ids.map((id, index) => (
+          <div
+            key={id}
+            data-card-row=""
+            data-window-limit={index === 0 ? (limit ?? "full") : undefined}
+          >
+            {id}
+          </div>
+        ))}
+      </>
+    );
+  }
+  render(
+    <SidebarCardResize
+      label="Channels"
+      size={5}
+      onResize={vi.fn()}
+      onToggle={vi.fn()}
+      windowable
+    >
+      <Probe />
+    </SidebarCardResize>,
+  );
+  const rows = [...document.querySelectorAll<HTMLElement>("[data-card-row]")];
+  const list = rows[0]?.parentElement as HTMLElement;
+  for (const [index, row] of rows.entries()) {
+    row.getBoundingClientRect = () =>
+      ({ top: index * 32, bottom: (index + 1) * 32 }) as DOMRect;
+  }
+  list.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
+  Object.defineProperty(list, "scrollHeight", {
+    value: rows.length * 32,
+    configurable: true,
+  });
+  resized();
+  const probe = document.querySelector<HTMLElement>("[data-window-limit]");
+  const grip = screen.getByRole("separator");
+  expect(probe).toHaveAttribute("data-window-limit", "7");
+
+  fireEvent.pointerEnter(grip);
+  expect(probe).toHaveAttribute("data-window-limit", "full");
+  fireEvent.pointerLeave(grip);
+  expect(probe).toHaveAttribute("data-window-limit", "7");
+
+  fireEvent.focus(grip);
+  expect(probe).toHaveAttribute("data-window-limit", "full");
+  fireEvent.blur(grip);
+  expect(probe).toHaveAttribute("data-window-limit", "7");
 });
