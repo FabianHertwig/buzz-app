@@ -2184,6 +2184,16 @@ it.each([
       t.onPublish(() => {});
       // A crash leaves the journal at the last save before shutdown.
       const restarted = t.openWindow(journalAtClose);
+      t.onJournalSave((next) => {
+        const saved = t.records().find((item) => item.event.id === publishedId);
+        const updated = next.find((item) => item.event.id === publishedId);
+        if (
+          saved?.delivery === "sending" &&
+          updated?.delivery === "unknown" &&
+          !updated.acknowledged
+        )
+          throw new Error("Journal still holds the interrupted delivery");
+      });
       await t.ready(restarted);
       expect(
         t.records().find((item) => item.event.id === publishedId)?.delivery,
