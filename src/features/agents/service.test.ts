@@ -21863,6 +21863,8 @@ async function relayAttentionSetup(
     /** Listed as self-hosted instead: its server runs it, and this device
      * keeps no record of it. */
     selfHosted?: true;
+    /** False: its relay's NIP-11 can't hold attention. */
+    held?: false;
   } = {},
 ) {
   const relayKey = generateSecretKey();
@@ -21896,6 +21898,13 @@ async function relayAttentionSetup(
   let members = [viewer, bot];
   const followers = new Set<(events: readonly RelayEvent[]) => void>();
   const ownerWrites: RelayEvent[] = [];
+  // Its relay can hold attention, unless a test says it can't.
+  if (options.selfHosted) {
+    relayInfo.max = options.held === false ? 499 : 500;
+    onTestFinished(() => {
+      relayInfo.max = undefined;
+    });
+  }
   const storage = options.storage ?? (memoryStorage() as AgentStore);
   const saved = await storage.get(`buzz.agent.v1:${bot}`);
   if (!options.selfHosted)
@@ -22131,6 +22140,23 @@ it("shows a self-hosted agent's attention from the relay and saves its owner's e
       },
     }),
   ).rejects.toThrow("Attention changed");
+});
+
+it("shows a self-hosted agent's attention as unstorable where its relay can't hold it, and saves none", async () => {
+  const f = await relayAttentionSetup({ selfHosted: true, held: false });
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.attentionProblem).toMatch(
+      /can't store attention/,
+    ),
+  );
+  await expect(
+    f.service.save(bot, {
+      attention: {
+        "interest/other": { type: "interest", instructions: "No." },
+      },
+    }),
+  ).rejects.toThrow();
+  expect(f.ownerWrites).toHaveLength(0);
 });
 
 it("keeps a relay agent's source completion when the relay refuses its removal", async () => {
@@ -33281,10 +33307,10 @@ it("adds a batch a few at a time, waiting out the relay's rate limit", async () 
       busiest = Math.max(busiest, fresh.length);
       for (const { pubkey } of fresh) {
         // The first agent stays limited past the attaches its group's listing
-        // writes start, into the batch's own retry.
+        // writes and its relay check start, into the batch's own retry.
         const tries = (attempts.get(pubkey) ?? 0) + 1;
         attempts.set(pubkey, tries);
-        if (pubkey === pubkeys[0] && tries <= 4)
+        if (pubkey === pubkeys[0] && tries <= 5)
           failed.set(
             pubkey,
             tries === 1
