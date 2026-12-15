@@ -15,6 +15,7 @@ import {
   FixedDirectMessage,
   knownAgent,
 } from "./mention-admission";
+import { rememberPrivateHistory } from "../solo/private-history";
 import { undoAgentAdd } from "./agent-add-undo";
 import { canAddMembers } from "../channel-members/members";
 import { channelText } from "../channels/channel-icon";
@@ -134,7 +135,7 @@ export function useOutsideMentions({
   const isPrivate = useListedChannel(
     session.channels,
     channelId,
-    (channel) => !!channel?.private,
+    (channel) => !!channel?.private || channel?.visibility === "private",
   );
   useSyncExternalStore(
     session.agentChoices.subscribe,
@@ -159,6 +160,10 @@ export function useOutsideMentions({
   const relay = undoSession(session);
   const undoable = !!relay && !dm;
   const own = members && canAdd ? ownAgents(session) : undefined;
+  function outsideReader(key: string, agents: ReadonlySet<string> | undefined) {
+    const owner = session.profiles.owner?.(key);
+    return owner ? owner !== session.viewer : !agents?.has(key);
+  }
   // The owner's agents from other communities are brought in at send, where
   // that can add them.
   const elsewhere = new Set(
@@ -325,6 +330,15 @@ export function useOutsideMentions({
     const failed = join.filter(
       (_, index) => results[index]?.status === "rejected",
     );
+    if (
+      (channel.private || channel.visibility === "private") &&
+      join.some(
+        (person, index) =>
+          results[index]?.status === "fulfilled" &&
+          outsideReader(person.pubkey, mine),
+      )
+    )
+      rememberPrivateHistory(session.scope, channelId);
     const added = granted.filter((person) => !failed.includes(person));
     const where = channelText({ ...channel, name: channelName });
     let announced = false;
@@ -441,6 +455,8 @@ export function useOutsideMentions({
                       {" "}
                       This channel is private, so they'll see its full history,
                       including every thread and the Canvas.
+                      {outsideReader(person.pubkey, own) &&
+                        " You won’t be able to make it Public or View only, even after removal."}
                     </span>
                   ) : null}
                 </>

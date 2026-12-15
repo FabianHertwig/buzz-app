@@ -159,6 +159,7 @@ import {
 } from "react";
 import {
   draftAudience,
+  privateDraftReaders,
   widerAudienceThan,
   unverifiedAudience,
 } from "../solo/private-history";
@@ -1666,10 +1667,9 @@ function Composer({
     ) {
       const readers = hasDraftContent(next, attachments.store.snapshot().length)
         ? (valueRef.current.privateReaders ??
-          draftAudience(mentionChannel(session, channelId)))
+          privateDraftReaders(mentionChannel(session, channelId)))
         : undefined;
-      if (readers && readers !== "public")
-        next = { ...next, privateReaders: readers };
+      if (readers) next = { ...next, privateReaders: readers };
       else if (next.privateReaders) {
         next = { ...next };
         delete next.privateReaders;

@@ -1791,15 +1791,20 @@ export function ChannelMembersDialog({
       rest > 0 ? [...shown, `${rest} more`] : shown,
     );
   };
+  const [invitation, setInvitation] = useState<{
+    people: readonly string[];
+    done?: string;
+  }>();
   // Suffix search scans the whole roster; redo it only when the keys change.
   const candidateKeyList = [...candidates.keys()].join(":");
   const keys = useMemo(
     () =>
       publicKeyLabels([
         ...members,
+        ...(invitation?.people ?? []),
         ...(candidateKeyList ? candidateKeyList.split(":") : []),
       ]),
-    [members, candidateKeyList],
+    [members, candidateKeyList, invitation],
   );
   // A naming plugin is optional: same-named rows still need a visible difference.
   const baseShownNames = useMemo(() => {
@@ -1850,10 +1855,6 @@ export function ChannelMembersDialog({
     return () => cancelAnimationFrame(frame);
   }, [memberKey, offering]);
   const [dmChoice, setDmChoice] = useState<string>();
-  const [invitation, setInvitation] = useState<{
-    people: readonly string[];
-    done?: string;
-  }>();
   const privateReader = useCallback(
     (key: string) => {
       if (
@@ -1907,7 +1908,13 @@ export function ChannelMembersDialog({
           }
           await memberActions.change(change, signal);
         } else await session.memberAdministration.run(channelId, change);
-        if (grantsHistory(change))
+        if (
+          grantsHistory(change) ||
+          (change.role === "remove" &&
+            change.expectedRole !== "writer" &&
+            channel?.visibility === "private" &&
+            privateReader(change.pubkey))
+        )
           rememberPrivateHistory(session.scope, channelId);
         return !signal.aborted;
       } catch (error) {
@@ -1925,7 +1932,7 @@ export function ChannelMembersDialog({
         }
       }
     },
-    [memberActions, session, channelId, grantsHistory],
+    [memberActions, session, channelId, grantsHistory, channel, privateReader],
   );
   const admit = useCallback(
     async (key: string) => {

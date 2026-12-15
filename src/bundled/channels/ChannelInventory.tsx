@@ -2523,6 +2523,11 @@ export function ChannelInventory({
         (candidate) => candidate.dataset.channelId === channelId,
       );
       if (row) return row;
+      const id = CSS.escape(channelId);
+      const solo = list?.querySelector<HTMLElement>(
+        `[data-solo-destination-id="${id}"]:not([inert] *), [data-solo-menu-id="${id}"] button:not([inert] *)`,
+      );
+      if (solo) return solo;
       const { channelSectionKey: sectionFor, collapsed } =
         rowFocusState.current;
       const sectionKey = sectionFor(channelId);
@@ -3804,11 +3809,7 @@ export function ChannelInventory({
             signal={chatTool.visit}
             trigger={{
               get current() {
-                return (
-                  activeChannelRows(sidebar.list.current).find(
-                    (row) => row.dataset.channelId === chatTool.channel.id,
-                  ) ?? null
-                );
+                return rowFocusTarget(chatTool.channel.id) ?? null;
               },
             }}
             close={() => setChatTool(undefined)}

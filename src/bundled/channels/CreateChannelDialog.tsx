@@ -109,7 +109,7 @@ function OpenCreateChannelDialog({
     DEFAULT_TEMPORARY_CHANNEL_TTL_SECONDS,
   );
   const [privateChannel, setPrivateChannel] = useState(false);
-  const [created, setCreated] = useState(false);
+  const created = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [groupId, setGroupId] = useState("");
@@ -261,7 +261,6 @@ function OpenCreateChannelDialog({
     setDescription("");
     setLifetime("ongoing");
     setTemporaryTtl(DEFAULT_TEMPORARY_CHANNEL_TTL_SECONDS);
-    setCreated(false);
     setPrivateChannel(false);
     setPrivacyChoice(undefined);
     setConfirmDiscard(false);
@@ -335,7 +334,7 @@ function OpenCreateChannelDialog({
           : {}),
       });
       if (mounted.current) {
-        setCreated(true);
+        created.current = true;
         onOpenChange(false);
       }
     } catch (reason) {
@@ -410,7 +409,9 @@ function OpenCreateChannelDialog({
           : "Close channel creation"
       }
       initialFocus={input}
-      finalFocus={created ? false : finalFocus}
+      finalFocus={() =>
+        created.current ? false : (finalFocus?.current ?? true)
+      }
       actions={
         confirmDiscard ? (
           <>

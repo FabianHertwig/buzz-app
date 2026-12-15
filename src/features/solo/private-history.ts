@@ -6,6 +6,13 @@ import type { ChannelSummary } from "../relay/contracts";
 export const unverifiedAudience =
   "Can’t verify who can read this message yet. Try sending again when the chat reconnects.";
 
+// The last private roster is a baseline for typing through a reconnect.
+// Only current metadata can authorize the actual send.
+export function privateDraftReaders(chat: ChannelSummary | undefined) {
+  if (chat?.visibility === "private" && chat.channelType !== "dm")
+    return chat.members ?? [];
+}
+
 export function draftAudience(chat: ChannelSummary | undefined) {
   if (!chat || chat.channelType === "dm") return;
   const visibility = currentVisibility(chat);

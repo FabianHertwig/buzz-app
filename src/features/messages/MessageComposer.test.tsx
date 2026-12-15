@@ -879,7 +879,13 @@ it("holds a private draft for newly admitted readers and checks again on confirm
     },
   });
   const input = h.input();
+  // Reconnecting preserves the last private roster but cannot authorize a send.
+  Object.assign(chat, { metadataCached: true });
   h.fill("For the original readers");
+  h.submit();
+  expect(h.messages.send).not.toHaveBeenCalled();
+  expect(await screen.findByText(/Can’t verify who can read/)).toBeVisible();
+  Object.assign(chat, { metadataCached: undefined });
   chat.members = [...chat.members, second.pubkey];
   h.submit();
   const confirm = () => screen.getByRole("button", { name: "Send anyway" });
