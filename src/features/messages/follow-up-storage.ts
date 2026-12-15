@@ -14,6 +14,7 @@ import type { ComposerToken } from "./composer-token";
 import { messageTokenTags } from "./message-tokens";
 
 export type FollowUpMessage = {
+  privateReaders?: readonly string[];
   channelId: string;
   forward?: ForwardReference;
   text: string;
@@ -236,6 +237,7 @@ function valid(value: unknown): value is SavedFollowUp {
     (v.held === undefined || v.held === true || v.held === "sending") &&
     Number.isFinite(v.createdAt) &&
     strings(v.recipients) &&
+    (v.privateReaders === undefined || strings(v.privateReaders)) &&
     (v.explicitRecipientIds === undefined ||
       (strings(v.explicitRecipientIds) &&
         v.explicitRecipientIds.length <= 32 &&

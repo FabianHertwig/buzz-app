@@ -1,3 +1,8 @@
+import {
+  draftAudience,
+  widerAudienceThan,
+  unverifiedAudience,
+} from "../solo/private-history";
 import type { RelaySession } from "../relay/session";
 import type { OutboxRecovery, OutgoingEvent } from "../relay/outbox";
 import { followUpMessage } from "./follow-up-message";
@@ -38,6 +43,8 @@ type Entry = {
   beforePublish?(): void;
   onSend?(id: string): void;
   error?: string;
+  /** A manual Send can accept just the wider audience this row warned about. */
+  warnedReaders?: readonly string[] | "public";
 };
 const queues = new WeakMap<RelaySession, ReturnType<typeof createQueue>>();
 /** Rows this window's Outbox may still deliver from memory each hold a Web
@@ -782,6 +789,27 @@ function createQueue(session: RelaySession) {
           );
           return;
         }
+      }
+      const original = entry.message?.privateReaders;
+      if (original) {
+        const current = draftAudience(
+          session.channels
+            .list()
+            .channels.find((chat) => chat.id === entry.channelId),
+        );
+        if (!current) throw new Error(unverifiedAudience);
+        const allowed = requested.has(entry.id)
+          ? (entry.warnedReaders ?? original)
+          : original;
+        if (widerAudienceThan(session, current, allowed)) {
+          entry.warnedReaders = current;
+          throw new Error(
+            current === "public"
+              ? "Everyone in the community can now read this message. Choose Send to share it."
+              : "New members can now read this message. Choose Send to share it.",
+          );
+        }
+        delete entry.warnedReaders;
       }
       entry.beforePublish?.();
       requested.get(entry.id)?.();

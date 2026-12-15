@@ -729,7 +729,12 @@ function SoloDraftEditor({
       } catch (reason) {
         // The chat still starts; its own composer keeps the message to send.
         console.warn("Solo first message waits in its chat", reason);
-        writeView(scope, `draft:${channelId}`, draft);
+        writeView(scope, `draft:${channelId}`, {
+          ...draft,
+          privateReaders: session.viewer
+            ? [session.viewer, ...members]
+            : members,
+        });
         transferAttachmentDraft(
           files,
           attachmentDraft(

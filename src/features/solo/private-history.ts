@@ -1,6 +1,34 @@
 import { readView, writeView } from "../../shared/view-state";
 import type { RelaySession } from "../relay/session";
+import { currentVisibility } from "./labels";
 import type { ChannelSummary } from "../relay/contracts";
+
+export const unverifiedAudience =
+  "Can’t verify who can read this message yet. Try sending again when the chat reconnects.";
+
+export function draftAudience(chat: ChannelSummary | undefined) {
+  if (!chat || chat.channelType === "dm") return;
+  const visibility = currentVisibility(chat);
+  if (visibility === "public") return "public" as const;
+  if (visibility === "private") return chat.members;
+}
+
+export function widerAudienceThan(
+  session: Pick<RelaySession, "viewer" | "profiles">,
+  readers: readonly string[] | "public",
+  previous: readonly string[] | "public",
+) {
+  if (previous === "public" || readers === previous) return false;
+  if (readers === "public") return true;
+  const allowed = new Set(previous);
+  return readers.some(
+    (key) =>
+      !allowed.has(key) &&
+      (!session.viewer ||
+        (key !== session.viewer &&
+          session.profiles.owner?.(key) !== session.viewer)),
+  );
+}
 
 // Only a hint. The relay also knows about people who joined on other devices.
 export function rememberPrivateHistory(scope: string, id: string) {

@@ -828,6 +828,40 @@ const outsideNotice = () =>
 const addSwitch = (name: string) =>
   screen.getByRole("switch", { name: `Add ${name} when I send` });
 
+it("keeps a file-only private thread draft’s audience through a remembered mention and remount", async () => {
+  const h = mount();
+  h.setProfiles(new Map([[first.pubkey, { name: "Honey", isAgent: true }]]));
+  const chat = {
+    id: "channel",
+    name: "General",
+    channelType: "stream" as const,
+    visibility: "private" as const,
+    members: [first.pubkey],
+  };
+  const list = { status: "ready" as const, channels: [chat] };
+  const upload = vi.fn(async () => uploadDescriptor());
+  h.retarget({
+    threadRootId: "channel-id",
+    threadSeed: startedSeed([first.pubkey]),
+    session: {
+      ...h.session,
+      attachments: { upload },
+      channels: { ...h.session.channels, list: () => list },
+    },
+  });
+  expect(h.input()).toHaveValue("@Honey ");
+  fireEvent.change(screen.getByLabelText("Choose attachments"), {
+    target: { files: [new NodeFile(["notes"], "notes.txt")] },
+  });
+  chat.members = [...chat.members, second.pubkey];
+  h.remount();
+  h.submit();
+  expect(await screen.findByRole("alertdialog")).toHaveTextContent(
+    "New members",
+  );
+  expect(h.messages.reply).not.toHaveBeenCalled();
+});
+
 it("holds a private draft for newly admitted readers and checks again on confirmation", async () => {
   const h = mount();
   const chat = {
@@ -18305,6 +18339,7 @@ it.each([
   "removed",
   "converted",
   "compacting",
+  "wider",
 ] as const)(
   "revalidates a queued Solo follow-up when the chat is %s at completion",
   async (mode) => {
@@ -18317,6 +18352,10 @@ it.each([
     let members = [first.pubkey];
     let activity = snapshot();
     const channel = {
+      get members() {
+        return members;
+      },
+      visibility: "private" as const,
       id: "channel",
       channelType: "solo",
       creator: "viewer",
@@ -18388,7 +18427,8 @@ it.each([
         "true",
       );
     }
-    if (mode === "removed") members = [];
+    if (mode === "wider") members = [...members, second.pubkey];
+    else if (mode === "removed") members = [];
     else if (mode === "converted") {
       channel.channelType = "group";
       h.retarget({ ownSoloConversation: false });
@@ -18399,6 +18439,14 @@ it.each([
       activity = snapshot();
       for (const listener of listeners) listener();
     });
+    if (mode === "wider") {
+      await screen.findByText(/New members can now read this message/);
+      expect(h.messages.send).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+      expect(h.input()).toHaveValue("Keep typing");
+      return;
+    }
     if (mode !== "available") {
       await screen.findByText(
         mode === "compacting"

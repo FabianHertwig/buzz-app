@@ -2783,9 +2783,10 @@ it("a first message that can't go out waits in the new chat's composer with its 
   await user.click(screen.getByRole("button", { name: "Send message" }));
   await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
   const [id] = onStarted.mock.calls[0] ?? [];
-  expect(readView("test", `draft:${id}`, null)).toEqual(
-    taggedDraft("See attached"),
-  );
+  expect(readView("test", `draft:${id}`, null)).toEqual({
+    ...taggedDraft("See attached"),
+    privateReaders: [test.session.viewer, "a".repeat(64)],
+  });
   expect(
     attachmentDraft(test.session, `test:draft:${id}`, id)
       .snapshot()

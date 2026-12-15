@@ -157,7 +157,11 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { currentVisibility } from "../solo/labels";
+import {
+  draftAudience,
+  widerAudienceThan,
+  unverifiedAudience,
+} from "../solo/private-history";
 import { fullSession, type ComposerSession } from "./composer-session";
 import { sendWithOwnerMentions } from "../relay/owner-mentions";
 import {
@@ -702,6 +706,7 @@ function routedKey(agents: readonly MentionRecipient[]) {
 /** No text, mention, chat card or GIF: nothing the user has put in yet. */
 function untouchedDraft(draft: MentionDraft) {
   return (
+    !draft.privateReaders &&
     !draft.text &&
     !draft.recipients.length &&
     !draft.chatCards?.length &&
@@ -725,27 +730,6 @@ function sameAttachmentSelection(
     left.length === right.length &&
     left.every((item, index) => item.id === right[index]?.id)
   );
-}
-
-function draftAudience(session: ComposerSession, id: string) {
-  const chat = mentionChannel(session, id);
-  if (!chat || chat.channelType === "dm") return;
-  const visibility = currentVisibility(chat);
-  return visibility === "public"
-    ? ("public" as const)
-    : visibility === "private"
-      ? chat.members
-      : undefined;
-}
-
-function wider(
-  readers: readonly string[] | "public",
-  previous: readonly string[] | "public",
-) {
-  if (previous === "public" || readers === previous) return false;
-  if (readers === "public") return true;
-  const allowed = new Set(previous);
-  return readers.some((key) => !allowed.has(key));
 }
 
 function Composer({
@@ -1090,7 +1074,9 @@ function Composer({
     // A follow-up an earlier release saved is this composer's prefill, not
     // the user's draft: history seeds it now, and the first save replaces it.
     const saved = restoreChatLinks(
-      legacyFollowupDraft(stored) ? mentionDraft("") : stored,
+      !stored.privateReaders && legacyFollowupDraft(stored)
+        ? mentionDraft("")
+        : stored,
     );
     // An own Solo chat alone with agents seeds its toolbar, not the text.
     const source =
@@ -1679,7 +1665,8 @@ function Composer({
       !submission
     ) {
       const readers = hasDraftContent(next, attachments.store.snapshot().length)
-        ? (valueRef.current.privateReaders ?? draftAudience(session, channelId))
+        ? (valueRef.current.privateReaders ??
+          draftAudience(mentionChannel(session, channelId)))
         : undefined;
       if (readers && readers !== "public")
         next = { ...next, privateReaders: readers };
@@ -4143,15 +4130,14 @@ function Composer({
       return;
     }
     const original = replaced ? undefined : valueRef.current.privateReaders;
-    const readers = original && draftAudience(session, channelId);
+    const readers =
+      original && draftAudience(mentionChannel(session, channelId));
     if (original) {
       if (!readers) {
-        setError(
-          "Can’t verify who can read this draft. Refresh the chat before sending.",
-        );
+        setError(unverifiedAudience);
         return;
       }
-      if (wider(readers, consent?.readers ?? original)) {
+      if (widerAudienceThan(session, readers, consent?.readers ?? original)) {
         setWiderAudience({
           human,
           at,
@@ -4467,10 +4453,11 @@ function Composer({
       // membership change. Allow the additions approved by this send.
       function checkAudience(sender: ComposerSession) {
         if (!readers || readers === "public") return;
-        const latest = draftAudience(sender, channelId);
+        const latest = draftAudience(mentionChannel(sender, channelId));
+        if (!latest) throw new Error(unverifiedAudience);
         if (
-          !latest ||
-          (latest !== readers && wider(latest, [...readers, ...recipients]))
+          latest !== readers &&
+          widerAudienceThan(sender, latest, [...readers, ...recipients])
         )
           throw new Error(
             "The audience changed. Review the draft and send again.",
@@ -4740,8 +4727,12 @@ function Composer({
           if (gate) throw new Error(gate.refuse);
           return publishNow(uploaded, session);
         }
+        checkAudience(host);
         const message = {
           channelId,
+          ...(readers && readers !== "public"
+            ? { privateReaders: [...new Set([...readers, ...recipients])] }
+            : {}),
           ...(captured.forward ? { forward: captured.forward } : {}),
           text: content,
           recipients,
@@ -4770,7 +4761,6 @@ function Composer({
                 throw new Error(
                   "Wait for compaction to finish, or interrupt it.",
                 );
-              checkAudience(host);
               return send.publish(recovery);
             },
             onSend: (id) => {
