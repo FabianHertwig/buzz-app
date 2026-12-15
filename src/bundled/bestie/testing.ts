@@ -32,10 +32,10 @@ import type { RelaySnapshot } from "../../features/relay/service";
 import { createRelaySession } from "../../features/relay/session";
 import { createLocalAgents } from "../../features/agents/local";
 import {
+  answer,
   bounds,
+  createdChannel,
   keypair,
-  metadata,
-  roster,
   signed,
 } from "../../features/relay/testing";
 import { SettingsCardsService } from "../../features/settings/service";
@@ -351,58 +351,4 @@ export async function bestieFixture(
     agent: remote.pubkey,
     session: () => owner.session,
   };
-}
-
-/** The stored events a relay answers `filters` with: the newest of each
- * replaceable address, matching kind, author, id and tag filters. */
-function answer(stored: readonly NostrEvent[], filters: readonly ReadFilter[]) {
-  const replaceable = (kind: number) => kind >= 30000 && kind < 40000;
-  const address = (event: NostrEvent) =>
-    `${event.kind}:${event.pubkey}:${event.tags.find(([tag]) => tag === "d")?.[1] ?? ""}`;
-  const current = new Map<string, NostrEvent>();
-  for (const event of stored) {
-    const key = replaceable(event.kind) ? address(event) : event.id;
-    const held = current.get(key);
-    if (!held || held.created_at <= event.created_at) current.set(key, event);
-  }
-  const matches = (filter: ReadFilter, event: NostrEvent) =>
-    (!filter.kinds || filter.kinds.includes(event.kind)) &&
-    (!filter.authors || filter.authors.includes(event.pubkey)) &&
-    (!filter.ids || filter.ids.includes(event.id)) &&
-    (filter.since === undefined || event.created_at >= filter.since) &&
-    (filter.until === undefined || event.created_at <= filter.until) &&
-    Object.entries(filter).every(
-      ([key, values]) =>
-        !key.startsWith("#") ||
-        !Array.isArray(values) ||
-        event.tags.some(
-          ([tag, value]) => tag === key.slice(1) && values.includes(value),
-        ),
-    );
-  return [...current.values()].filter((event) =>
-    filters.some((filter) => matches(filter, event)),
-  );
-}
-
-/** The metadata and roster a relay publishes for the channel `create`
- * makes: its creator and the members it names. */
-function createdChannel(
-  relay: ReturnType<typeof keypair>,
-  create: NostrEvent,
-): NostrEvent[] {
-  const tag = (name: string) =>
-    create.tags.find(([key]) => key === name)?.[1] ?? "";
-  const id = tag("h");
-  const labels = create.tags.filter(([key]) => key === "t");
-  const members = create.tags.flatMap(([key, value]) =>
-    key === "p" && value ? [value] : [],
-  );
-  return [
-    metadata(relay, id, tag("name"), create.created_at, [
-      ["t", tag("channel_type") || "stream"],
-      ...labels,
-      ...(tag("visibility") === "private" ? [["private"]] : []),
-    ]),
-    roster(relay, id, [create.pubkey, ...members], create.created_at),
-  ];
 }
