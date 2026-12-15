@@ -101,6 +101,10 @@ export function createMessages(
   ) => Promise<
     { row: ChannelMessage; events: readonly EventData[] } | undefined
   >,
+  /** The channel's member agents. A pick may name one without a mention: a
+   * model tag wakes no one, and a turn that wakes it (such as a routed
+   * delivery of this message) reads the pick. */
+  memberAgents: (channelId: string) => readonly string[] = () => [],
 ) {
   const writer = (
     kind: number,
@@ -209,7 +213,11 @@ export function createMessages(
   ) => {
     const entries = Object.entries(picks);
     const addressed = entries.length
-      ? [...mentions, ...unmentionedRecipients(channelId)]
+      ? [
+          ...mentions,
+          ...unmentionedRecipients(channelId),
+          ...memberAgents(channelId),
+        ]
       : mentions;
     return entries.flatMap(([key, { model, effort }]) => {
       if (

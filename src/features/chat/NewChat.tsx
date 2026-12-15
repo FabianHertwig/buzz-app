@@ -304,12 +304,12 @@ function NewChatEditor({
         );
       }
       void ready.catch(() => {});
-      // Model and effort ride the message as tags, which the relay layer
-      // accepts only for agents it addresses: those tagged in the text. A pick
-      // for an agent only in To is dropped for now.
+      // Model and effort go to the chat's agents, tagged or only in To: the
+      // chat is listed with these members from the start above, so the
+      // message accepts a pick for any of them.
       const firstPicks: MentionPicks = Object.fromEntries(
         Object.entries(picks ?? {}).filter(([pubkey]) =>
-          textTags.includes(pubkey),
+          members.includes(pubkey),
         ),
       );
       try {

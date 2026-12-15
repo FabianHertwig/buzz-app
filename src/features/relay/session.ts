@@ -162,6 +162,7 @@ import {
   browserThreadFollows,
   type ThreadFollowStorage,
 } from "./thread-follows";
+import { knownAgentPubkeys } from "../agents/known";
 import { createMessages, replyInvocationIntents } from "./messages";
 import { createOwnerMentionStore } from "./owner-mentions";
 import { retryRead } from "./read-retry";
@@ -1948,6 +1949,20 @@ export function createRelaySession(
       ? channel.members.filter((key) => key !== transport.viewer)
       : [];
   }
+  /** The channel's member agents, as this device lists it now. A chat this
+   * device is starting is listed with the members its create names. */
+  function memberAgents(channelId: string): readonly string[] {
+    const channel = channels.queries
+      .list()
+      .channels.find((item) => item.id === channelId);
+    const known = knownAgentPubkeys(
+      profiles.queries.snapshot(),
+      agentChoices.snapshot(),
+    );
+    return (channel?.members ?? []).filter(
+      (key) => key !== transport?.viewer && known.has(key),
+    );
+  }
   function validateMentions(channelId: string, pubkeys: readonly string[]) {
     if (!pubkeys.length) return;
     const channel = channels.queries
@@ -3695,6 +3710,7 @@ export function createRelaySession(
               return row && { row, events };
             }
           : undefined,
+        memberAgents,
       ),
       /** UI eligibility only; signing/publication recheck the same role proof. */
       canRetry(event: Pick<EventData, "kind" | "tags">) {
