@@ -1391,6 +1391,7 @@ fn only_the_built_entry_document_is_the_entry() {
     for other in [
         "http://localhost:1430/secret-entry.html",
         "https://example.org/secret-entry.html",
+        "https://tauri.localhost/secret-entry.html",
     ] {
         assert!(!is_document(&url::Url::parse(other).unwrap()), "{other}");
     }

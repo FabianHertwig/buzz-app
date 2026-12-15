@@ -118,6 +118,8 @@ export function SecretEntryForm({ entry }: { entry: CredentialEntry }) {
             autoCapitalize="off"
             autoCorrect="off"
             autoFocus
+            onChange={untracked}
+            onKeyDown={untracked}
           />
         </Field>
       </div>
@@ -129,6 +131,12 @@ export function SecretEntryForm({ entry }: { entry: CredentialEntry }) {
       </div>
     </form>
   );
+}
+
+/** Base UI's field would copy what is typed into its own state on a change
+ * after an error and on Enter, where clearing the input doesn't reach it. */
+function untracked(event: { preventBaseUIHandler(): void }) {
+  event.preventBaseUIHandler();
 }
 
 function clearField(input: RefObject<HTMLInputElement | null>) {
