@@ -308,8 +308,10 @@ function NewChatEditor({
       // chat is listed with these members from the start above, so the
       // message accepts a pick for any of them.
       const firstPicks: MentionPicks = Object.fromEntries(
-        Object.entries(picks ?? {}).filter(([pubkey]) =>
-          members.includes(pubkey),
+        Object.entries(picks ?? {}).filter(
+          // Kept to agents the relay layer knows as agents, by the same
+          // lookup it checks, so a pick never fails the first send.
+          ([pubkey]) => members.includes(pubkey) && known.has(pubkey),
         ),
       );
       try {
