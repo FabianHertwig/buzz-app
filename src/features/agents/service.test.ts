@@ -22260,6 +22260,27 @@ it.each([
   },
 );
 
+it("lets owner edits through again once a replacement owner session finds its relay can hold attention", async () => {
+  const f = await relayAttentionSetup({ selfHosted: true, held: false });
+  await f.seed("interest/default", { type: "interest", instructions: "Hi." });
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.attentionProblem).toMatch(
+      /can't store attention/,
+    ),
+  );
+  // Same service and origin; only the owner session changes.
+  f.connect(false);
+  relayInfo.max = 500;
+  f.connect(true);
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.attention["interest/default"]).toBeDefined(),
+  );
+  await f.service.save(bot, {
+    attention: { "interest/x": { type: "interest", instructions: "X" } },
+  });
+  expect(f.ownerWrites).toHaveLength(1);
+});
+
 it("ignores a retired owner session's late support answer after its replacement finds the relay can't hold attention", async () => {
   let open = () => {};
   const supportGate = new Promise<void>((resolve) => {
