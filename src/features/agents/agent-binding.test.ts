@@ -7,6 +7,7 @@ import type { AttentionValue } from "./attention";
 import { attentionD, revision } from "./attention-relay";
 import type { AgentReads, MemoryListing } from "./reads";
 import { ownerReads, readyAgentReads } from "./reads";
+import { attentionSupported } from "../../headless/attention-storage";
 import { connectAgent } from "./service";
 import { setup } from "./service-setup";
 import {
@@ -545,27 +546,44 @@ it("loads attention stored on the relay through its own connection, and runs its
   expect(signed).not.toHaveBeenCalled();
 });
 
-it("never syncs or runs attention on the relay through a connection whose relay lacks attention support", async () => {
-  const storage = memoryStorage() as AgentStore;
-  await storage.set(
-    `buzz.agent.v1:${bot}`,
-    JSON.stringify({
-      pubkey: bot,
-      attention: {},
-      config: { reply: "ok" },
-      attentionStorage: "relay",
-      attentionEnabled: true,
-    }),
-  );
-  const f = await setup({
-    storage,
-    identities: agents.slice(0, 1).map((a) => ({ ...a })),
+/** A relay's NIP-11 attention support, as the host reads it at startup. */
+const support = (sync: Record<string, unknown>, modes = ["head"]) =>
+  attentionSupported({
+    supported_extensions: ["nip-cl", "nip-ar"],
+    artifacts: {
+      version: 1,
+      revision_kind: 45010,
+      modes,
+      sync: { version: 1, max_events: 500, ...sync },
+    },
   });
-  await vi.waitFor(() => expect(f.service.snapshot().running).toHaveLength(1));
-  const mine = own(bot);
-  const sync = vi.fn();
-  Object.assign(mine.session.channels, {
-    findLabeled: async () => [
+it.each([
+  ["a sync limit of 499", support({ max_events: 499 }), false],
+  ["no head reads", support({}, ["latest"]), false],
+  ["full support", support({}), true],
+])(
+  "an already synced agent on a relay with %s syncs and reads for its writes only with support",
+  async (_, attentionSupported, synced) => {
+    const storage = memoryStorage() as AgentStore;
+    await storage.set(
+      `buzz.agent.v1:${bot}`,
+      JSON.stringify({
+        pubkey: bot,
+        attention: {},
+        config: { reply: "ok" },
+        attentionStorage: "relay",
+        attentionEnabled: true,
+      }),
+    );
+    const f = await setup({
+      storage,
+      identities: agents.slice(0, 1).map((a) => ({ ...a })),
+    });
+    await vi.waitFor(() =>
+      expect(f.service.snapshot().running).toHaveLength(1),
+    );
+    const mine = own(bot);
+    const findLabeled = vi.fn(async () => [
       {
         id: "5e1f2a3b-4c5d-4e6f-8a7b-9c0d1e2f3a4b",
         name: "Attention",
@@ -575,29 +593,60 @@ it("never syncs or runs attention on the relay through a connection whose relay 
         labels: ["agent-attention", bot],
         members: [viewer, bot],
       },
-    ],
-  });
-  // Config can still sync on it; only attention is unsupported.
-  Object.assign(mine.session, {
-    configArtifactWriter: { kinds: [45010], sign: vi.fn(), publish: vi.fn() },
-    relayAuthor: getPublicKey(generateSecretKey()),
-    snapshotRead: async () => [],
-    artifactSync: true,
-    artifacts: { follow: () => () => {}, sync },
-  });
-  connectAgent(
-    f.service,
-    { key: bot, owner: viewer, pubkey: bot },
-    { ...mine, attentionSupported: false },
-  );
-  await vi.waitFor(() =>
-    expect(f.service.find(bot)?.attentionProblem).toBe(
-      "This community can't store attention",
-    ),
-  );
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  expect(sync).not.toHaveBeenCalled();
-});
+    ]);
+    Object.assign(mine.session.channels, { findLabeled });
+    const sync = vi.fn(() => ({
+      snapshot: () => ({ status: "live", events: [] }),
+      subscribe: () => () => {},
+      dispose: () => {},
+    }));
+    // Config can still sync on it; only attention may be unsupported.
+    Object.assign(mine.session, {
+      configArtifactWriter: { kinds: [45010], sign: vi.fn(), publish: vi.fn() },
+      relayAuthor: getPublicKey(generateSecretKey()),
+      snapshotRead: async () => [],
+      artifactSync: true,
+      artifacts: { follow: () => () => {}, sync },
+    });
+    connectAgent(
+      f.service,
+      { key: bot, owner: viewer, pubkey: bot },
+      { ...mine, attentionSupported },
+    );
+    // An agent's own write first reads its set fresh (Writing attention).
+    const write = () =>
+      (
+        f.service as unknown as {
+          change(
+            key: string,
+            apply: (saved: unknown) => unknown,
+            saved: undefined,
+            writer: "agent",
+            checked: true,
+          ): Promise<unknown>;
+        }
+      ).change(bot, (saved) => saved, undefined, "agent", true);
+    if (synced) {
+      await vi.waitFor(() =>
+        expect(f.service.find(bot)?.attentionProblem).toBeUndefined(),
+      );
+      const reads = sync.mock.calls.length;
+      await write();
+      expect(sync.mock.calls.length).toBeGreaterThan(reads);
+    } else {
+      await vi.waitFor(() =>
+        expect(f.service.find(bot)?.attentionProblem).toBe(
+          "This community can't store attention",
+        ),
+      );
+      await expect(write()).rejects.toThrow(
+        "This community can't store attention",
+      );
+      expect(findLabeled).not.toHaveBeenCalled();
+      expect(sync).not.toHaveBeenCalled();
+    }
+  },
+);
 
 it("is no method a plugin scope can reach on the agents service", async () => {
   const f = await setup({
