@@ -11,6 +11,7 @@ import {
   AgentsService,
   connectAgent as runAsItself,
 } from "../features/agents/service";
+import { registerDecideTool } from "../features/decisions/agent-tool";
 import type { SyncedTeam } from "../features/agents/team-config";
 import { provideBundledFileWrites } from "../features/host/service";
 import { bundledOwner } from "../plugins/provenance";
@@ -20,6 +21,7 @@ import { watchArchive } from "./archive-watch";
 import { readConfig } from "./config-reader";
 import { AgentStore, StoreLocked } from "./agent-store";
 import { attentionOnRelay } from "./attention-storage";
+import { hostDecisions } from "./decisions";
 import { fileStorage } from "./file-storage";
 import { fileStore } from "./file-store";
 import { type HostedAgent, headlessNative } from "./native";
@@ -90,6 +92,12 @@ export async function run(root: string) {
   });
   ctx.provide("navigation", { open: () => {}, dismiss: () => {} });
   const native = headlessNative(() => agents, root);
+  const decisions = hostDecisions(ctx, relay);
+  console.log(
+    decisions
+      ? "Decisions: Jev with BUZZ_TYPESAFE_API_KEY"
+      : "Decisions: off; message watch classifiers let matching messages through",
+  );
   const state = fileStore(join(root, "state.json"));
   await attentionOnRelay(
     state,
@@ -109,7 +117,7 @@ export async function run(root: string) {
     state,
     () => Promise.reject(new Error("Agents are paired from the Buzz app")),
     undefined,
-    undefined,
+    decisions,
     (agent) => bindings.get(agent.pubkey)?.() ?? {},
   );
   const config = service.headlessConfig();
@@ -141,6 +149,15 @@ export async function run(root: string) {
       inject: ["agents"],
       apply: (scope: Context) => scope.agents.controlAttention(),
     });
+  if (decisions)
+    ctx
+      .extend({ pluginOwner: bundledOwner({ id: "buzz.agents" }) } as never)
+      .plugin({
+        name: "buzz.decisions-tool",
+        inject: ["agents", "decisions"],
+        apply: (scope: Context) =>
+          registerDecideTool(scope.agents, scope.decisions),
+      });
   for (const [id, harness] of [
     ["buzz.goose", goose],
     ["buzz.codex", codex],
