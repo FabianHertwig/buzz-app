@@ -1495,7 +1495,10 @@ function batchSetup(
   return {
     session,
     dispose,
-    openWindow: () => openOwner().session,
+    openWindow(saved?: readonly OutgoingEvent[]) {
+      if (saved) records = saved;
+      return openOwner().session;
+    },
     id,
     agent,
     published,
@@ -2149,7 +2152,8 @@ it.each([
         throw new Error("Window closed during publish");
       });
       const initial = Promise.allSettled(start());
-      let interrupted: OutgoingEvent | undefined;
+      let journalAtClose: readonly OutgoingEvent[];
+      let publishedId: string;
       try {
         const event = await Promise.race([
           received.promise,
@@ -2159,7 +2163,8 @@ it.each([
             );
           }),
         ]);
-        interrupted = t.records().find((item) => item.event.id === event.id);
+        journalAtClose = t.records();
+        publishedId = event.id;
         t.dispose();
       } finally {
         publishing.resolve();
@@ -2167,6 +2172,9 @@ it.each([
       expect(
         (await initial).every((result) => result.status === "rejected"),
       ).toBe(true);
+      const interrupted = journalAtClose.find(
+        (item) => item.event.id === publishedId,
+      );
       assert(interrupted?.signed);
       expect(interrupted.delivery).toBe("sending");
       if (interrupt === "signed expiry") {
@@ -2174,8 +2182,12 @@ it.each([
         vi.setSystemTime((interrupted.event.created_at + 16 * 60) * 1000);
       }
       t.onPublish(() => {});
-      const restarted = t.openWindow();
+      // A crash leaves the journal at the last save before shutdown.
+      const restarted = t.openWindow(journalAtClose);
       await t.ready(restarted);
+      expect(
+        t.records().find((item) => item.event.id === publishedId)?.delivery,
+      ).toBe("sending");
       await Promise.all(
         start(restarted, outboxRetry ? interrupted.event.id : undefined),
       );
