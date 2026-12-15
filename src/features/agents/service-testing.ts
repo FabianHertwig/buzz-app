@@ -334,6 +334,11 @@ export function fakeRelay(origin = "https://relay.example.test") {
         for (const listener of statuses) listener();
       }
     },
+    /** Drops or restores the socket inside the same session. */
+    socket(next: "retrying" | "connected") {
+      status = next;
+      for (const listener of statuses) listener();
+    },
     emit: (batch: LiveBatch) => {
       for (const listener of batch.replay ? replays : [...live, ...replays])
         listener(batch);

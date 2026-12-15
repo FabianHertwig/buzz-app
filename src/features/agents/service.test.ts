@@ -104,6 +104,7 @@ import {
   type StandaloneTurn,
   type Trigger,
   type TurnResult,
+  connectAgent,
   fromOwner,
   HOSTED_INSTRUCTIONS_CHANGED,
   teamPrompt,
@@ -26457,6 +26458,54 @@ it.each([true, false])(
     expect(run).toHaveBeenCalledTimes(member ? 1 : 0);
   },
 );
+
+it("releases a held watch once its own connection is replaced by one that confirms the roster", async () => {
+  const { service, run } = await setup();
+  await service.create({ type: "example/echo", name: "Echo" });
+  const destination = "11111111-1111-1111-1111-111111111111";
+  const own = (cached: boolean) => {
+    const fake = fakeRelay("https://relay.example.test");
+    fake.signIn(bot);
+    const { session, scope } = fake.relay.snapshot();
+    const list = session.channels.list();
+    vi.spyOn(session.channels, "list").mockImplementation(() => ({
+      ...list,
+      channels: [
+        ...list.channels,
+        {
+          id: destination,
+          name: "Destination",
+          members: [viewer, bot],
+          ...(cached ? { cached: true as const } : {}),
+        },
+      ],
+    }));
+    return {
+      session,
+      scope: scope ?? "",
+      relay: fake.relay,
+      origin: "https://relay.example.test",
+      fake,
+    };
+  };
+  const watch = service.find(bot)?.attention["watch/channel"]?.value;
+  if (watch?.type !== "event") throw new Error("fixture");
+  await service.save(bot, {
+    attentionEnabled: true,
+    attention: { "watch/channel": { ...watch, channel: destination } },
+  });
+  const agent = { key: bot, owner: viewer, pubkey: bot };
+  const first = own(true);
+  connectAgent(service, agent, first);
+  first.fake.emit({ channelId: channel, events: [deploy("held")] });
+  await settle();
+  expect(run).not.toHaveBeenCalled();
+  // The replacement already knows the roster, so no roster change comes.
+  connectAgent(service, agent, own(false));
+  await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+  await settle();
+  expect(run).toHaveBeenCalledTimes(1);
+});
 
 it.each(["other-channel", "missing"])(
   "does not deliver Attention to a root outside its channel (%s)",

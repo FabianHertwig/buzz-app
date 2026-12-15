@@ -86,6 +86,7 @@ import {
   presenceText,
   type CommunityRefusal,
   BROKER_REFUSAL_HEADER,
+  RELAY_FILTER_REFUSAL,
 } from "./http-admission";
 import { yieldToHost } from "./yield";
 import { clientMetrics } from "../developer/client-metrics";
@@ -595,6 +596,8 @@ async function readResponseError(response: Response) {
  * proxy page with that status (a VPN still reconnecting) is an outage. */
 async function relayReadError(response: Response) {
   const failure = await readApiFailure(response);
+  if (response.status === 400 && failure.error === RELAY_FILTER_REFUSAL)
+    return new ReadError("invalid-request", failure.error, response.status);
   return new ReadError(
     failure.denied ? "denied" : "unavailable",
     failure.error,

@@ -38,7 +38,13 @@ test("cold opening bypasses held DM labels; warm switching paints without a head
         filter.kinds?.includes(0) &&
         filter.authors?.some((id) => app.participants.includes(id)),
     );
-  app.relay.holdProfiles(app.participants);
+  // Hold one label batch, not all three: each held read keeps one of
+  // Chromium's six connections to the host, so holding every batch can stall
+  // the preferences retry until the reads' deadline aborts them. One held
+  // batch still checks the bypass end to end; channel-opening.test.ts
+  // ("selecting an already queued background catch-up promotes it without
+  // releasing profiles") owns its edge cases.
+  app.relay.holdProfiles(app.participants.slice(0, 1));
   app.relay.holdEose("alpha");
   app.relay.holdEose("beta");
   // Establish a cold target deterministically: let the actual label reads go

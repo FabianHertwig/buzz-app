@@ -131,6 +131,7 @@ function communityRefusal(
 const MAX_ERROR_BYTES = 4096;
 export const LEGACY_ARTIFACT_VIEW_ERROR =
   'artifact must be "current", "history" or "head"';
+export const RELAY_FILTER_REFUSAL = "invalid filters";
 /** Only a correlated relay quota reason becomes a shared API cooldown. Local
  * broker concurrency 429 and arbitrary response text must not impersonate it. */
 export function apiFailure(status: number, value: unknown): ApiFailure {
@@ -141,6 +142,16 @@ export function apiFailure(status: number, value: unknown): ApiFailure {
   const reason = typeof body.error === "string" ? body.error : "";
   if (status === 400 && reason === LEGACY_ARTIFACT_VIEW_ERROR)
     return { error: reason };
+  // Keep a fixed reason through broker normalization. Relay details can echo
+  // filter values, so do not forward them to callers.
+  if (
+    status === 400 &&
+    (reason === RELAY_FILTER_REFUSAL ||
+      reason.startsWith("invalid filters: ") ||
+      reason === "too many explicit channels" ||
+      reason === "mixed search and non-search filters not supported")
+  )
+    return { error: RELAY_FILTER_REFUSAL };
   if (status === 429 && /^rate-limited: quota exceeded(?:;|$)/.test(reason)) {
     const hint = /^rate-limited: quota exceeded; retry in (\d+)s$/.exec(reason);
     const seconds = hint ? Number(hint[1]) : 60;

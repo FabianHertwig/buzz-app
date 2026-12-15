@@ -32,7 +32,7 @@ import {
   createLocalAgentActivity,
   stepText,
 } from "../../features/agents/local-activity";
-import { ownerReads, readyOwnerReads } from "../../features/agents/reads";
+import { ownerReads, readyAgentReads } from "../../features/agents/reads";
 import { ReadError } from "../../features/relay/errors";
 import {
   localStore,
@@ -193,6 +193,7 @@ function fixture(
   },
   resolveDirectory?: ConstructorParameters<typeof CodexRuntime>[14],
   routes?: ConstructorParameters<typeof CodexRuntime>[16],
+  readyReads?: ConstructorParameters<typeof CodexRuntime>[15],
   probeDirectory?: ConstructorParameters<typeof CodexRuntime>[18],
 ) {
   let terminals = remainingTerminals;
@@ -577,7 +578,7 @@ function fixture(
     security?.host,
     security?.handle,
     resolveDirectory,
-    undefined,
+    readyReads,
     routes,
     launcher,
     probeDirectory,
@@ -4311,8 +4312,30 @@ it("gives the workflow reason for its owner's workflow mention that doesn't name
   expect(f.spawn).not.toHaveBeenCalled();
 });
 
+/** A fixture whose `readyReads`, passed to its constructor, a test sets
+ * once the runtime exists. */
+function readyFixture() {
+  type ReadyReads = NonNullable<ConstructorParameters<typeof CodexRuntime>[15]>;
+  let ready: ReadyReads = async () => undefined;
+  const f = fixture(
+    [],
+    undefined,
+    false,
+    {},
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    (...args) => ready(...args),
+  );
+  return Object.assign(f, { ready: (next: ReadyReads) => (ready = next) });
+}
+
 it("waits for a workflow mention's community, not for its owner's", async () => {
-  const f = fixture();
   const relay = keypair();
   const replacement = {
     snapshot: () => ({
@@ -4321,7 +4344,21 @@ it("waits for a workflow mention's community, not for its owner's", async () => 
     }),
   } as unknown as RelayData;
   const readyReads = vi.fn(async () => ownerReads(replacement, pubkey));
-  Object.assign(f.runtime, { readyReads });
+  const f = fixture(
+    [],
+    undefined,
+    false,
+    {},
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    readyReads,
+  );
   await f.runtime.run(f.delivery("owner"));
   expect(readyReads).not.toHaveBeenCalled();
   await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
@@ -4351,7 +4388,7 @@ it("waits for a workflow mention's community, not for its owner's", async () => 
 });
 
 it("waits after a reconnect until a workflow mention's DM is typed, then answers in the DM's session", async () => {
-  const f = fixture();
+  const f = readyFixture();
   const relay = keypair();
   const origin = "https://relay.example";
   // The community the turn later reads through is the one the wait ended on.
@@ -4383,19 +4420,15 @@ it("waits after a reconnect until a workflow mention's DM is typed, then answers
       return () => void services.delete(listener);
     },
   } as unknown as RelayData;
-  Object.assign(f.runtime, {
-    readyReads: (
-      agent: AgentHandle,
-      signal: AbortSignal,
-      channelId: string | undefined,
-    ) =>
-      readyOwnerReads(
+  f.ready(
+    (agent: AgentHandle, signal: AbortSignal, channelId: string | undefined) =>
+      readyAgentReads(
         community,
         { ...agent, relay: "wss://relay.example" },
         signal,
         channelId,
       ),
-  });
+  );
   const prepare: NonNullable<Delivery["prepareSession"]> = vi.fn(
     async () => undefined,
   );
@@ -4466,7 +4499,7 @@ it("waits after a reconnect until a workflow mention's DM is typed, then answers
 });
 
 it("ignores a workflow mention whose agent was replaced during the wait", async () => {
-  const f = fixture();
+  const f = readyFixture();
   const relay = keypair();
   const ask = f.delivery("@Codex workflow");
   const event = eventDto(
@@ -4482,11 +4515,9 @@ it("ignores a workflow mention whose agent was replaced during the wait", async 
     }),
   );
   let live = true;
-  Object.assign(f.runtime, {
-    readyReads: async () => {
-      live = false;
-      return f.runtime["reads"](pubkey);
-    },
+  f.ready(async () => {
+    live = false;
+    return f.runtime["reads"](pubkey);
   });
   const ignored = vi.fn();
   await f.runtime.run({
@@ -9593,7 +9624,9 @@ function handoverBudgets() {
 
 /** A remote conversation whose New the test holds, and a workflow's mention
  * in it with `readyReads` on both sides. */
-async function heldRemoteNew(readyReads: ReturnType<typeof vi.fn>) {
+async function heldRemoteNew(
+  readyReads: NonNullable<ConstructorParameters<typeof CodexRuntime>[15]>,
+) {
   const guests: ReturnType<typeof fixture>[] = [];
   const f = fixture(
     [],
@@ -9607,6 +9640,12 @@ async function heldRemoteNew(readyReads: ReturnType<typeof vi.fn>) {
       guests.push(guest);
       return guestTarget(guest);
     },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    readyReads,
   );
   const relay = keypair();
   const replacement = {
@@ -9616,7 +9655,6 @@ async function heldRemoteNew(readyReads: ReturnType<typeof vi.fn>) {
     }),
   } as unknown as RelayData;
   const reads = ownerReads(replacement, pubkey);
-  Object.assign(f.runtime, { readyReads });
   const invocation = "d".repeat(64);
   const placement = { root, parent: invocation };
   const first = {
@@ -11027,6 +11065,7 @@ describe("a conversation given its own folder", () => {
       undefined,
       undefined,
       resolveDirectory,
+      undefined,
       undefined,
       probeDirectory,
     );
@@ -15754,4 +15793,68 @@ it("lists the owner's servers for Settings as a launch reads them, keeping the n
   expect(f.sent.find((wire) => wire.method === "config/read")?.params).toEqual({
     cwd: "/work/space",
   });
+});
+
+it("runs a workflow turn on a session signed in as the agent itself", async () => {
+  const relay = keypair();
+  const ready = deferred<void>();
+  const own = {
+    snapshot: () => ({
+      ...f.snapshot,
+      session: { ...f.snapshot.session, workflowAuthority: relay.pubkey },
+    }),
+    subscribe: () => () => {},
+  } as unknown as RelayData;
+  const f = fixture(
+    [],
+    undefined,
+    false,
+    {},
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (agent, signal, channelId) => {
+      await ready.promise;
+      return readyAgentReads(
+        own,
+        { ...agent, relay: "wss://relay.example" },
+        signal,
+        channelId,
+      );
+    },
+  );
+  // Only the agent's own session carries the workflow's signer.
+  Object.assign(f.snapshot, {
+    viewer: pubkey,
+    origin: "https://relay.example",
+    scope: `https://relay.example:${pubkey}`,
+  });
+  const ask = f.delivery("@Codex workflow");
+  const event = eventDto(
+    signed(relay, {
+      kind: 9,
+      content: "@Codex workflow",
+      tags: [
+        ["h", "channel"],
+        ["p", pubkey],
+        ["buzz:workflow", "true"],
+        ["buzz:workflow-owner", owner],
+        ["buzz:workflow-mention", pubkey],
+      ],
+    }),
+  );
+  const run = f.runtime.run({ ...ask, trigger: { type: "mention", event } });
+  for (let tick = 0; tick < 10; tick += 1)
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  // No turn starts until the agent's own session is ready.
+  expect(f.starts()).toHaveLength(0);
+  ready.resolve();
+  await run;
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  await f.complete();
 });
