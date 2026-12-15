@@ -67,27 +67,32 @@ export class AgentStore {
   async lock(): Promise<() => Promise<void>> {
     await mkdir(this.root, { recursive: true });
     const path = join(this.root, ".lock");
-    const file = await open(path, "wx").catch(
-      async (error: NodeJS.ErrnoException) => {
-        if (error.code !== "EEXIST") throw error;
-        // A lock whose process is gone was left by a killed pair or remove;
-        // one naming this process that it doesn't hold was left by a `run`
-        // that died with the same container PID.
-        const pid = Number(await readFile(path, "utf8").catch(() => ""));
-        if (pid === process.pid ? held.has(path) : alive(pid))
-          throw new StoreLocked();
-        await rm(path, { force: true });
-        return open(path, "wx").catch((again: NodeJS.ErrnoException) => {
-          throw again.code === "EEXIST" ? new StoreLocked() : again;
-        });
-      },
-    );
-    await file.writeFile(String(process.pid));
-    await file.close();
+    // This process's own claim, made first, so a lock file naming it that it
+    // doesn't hold was left by a `run` that died with the same container PID.
+    if (held.has(path)) throw new StoreLocked();
     held.add(path);
-    return async () => {
+    try {
+      const file = await open(path, "wx").catch(
+        async (error: NodeJS.ErrnoException) => {
+          if (error.code !== "EEXIST") throw error;
+          // A lock whose process is gone was left by a killed pair or remove.
+          const pid = Number(await readFile(path, "utf8").catch(() => ""));
+          if (pid !== process.pid && alive(pid)) throw new StoreLocked();
+          await rm(path, { force: true });
+          return open(path, "wx").catch((again: NodeJS.ErrnoException) => {
+            throw again.code === "EEXIST" ? new StoreLocked() : again;
+          });
+        },
+      );
+      await file.writeFile(String(process.pid));
+      await file.close();
+    } catch (error) {
       held.delete(path);
+      throw error;
+    }
+    return async () => {
       await rm(path, { force: true });
+      held.delete(path);
     };
   }
 

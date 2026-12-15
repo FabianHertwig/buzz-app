@@ -181,3 +181,11 @@ it("test_lock_naming_this_process_is_taken_over", async () => {
   const release = await new AgentStore(root).lock();
   await release();
 });
+
+it("test_lock_held_here_refuses_another_store_on_the_same_root", async () => {
+  const root = await temp();
+  const release = await new AgentStore(root).lock();
+  await expect(new AgentStore(root).lock()).rejects.toBeInstanceOf(StoreLocked);
+  await release();
+  await (await new AgentStore(root).lock())();
+});
