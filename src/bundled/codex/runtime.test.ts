@@ -2201,14 +2201,42 @@ it.each([false, true])(
       const configReads = () =>
         replacement.sent.filter((wire) => wire.method === "config/read").length;
       const before = configReads();
-      await f.runtime.run(f.delivery("continue first"));
+      const interruptible = vi.fn<NonNullable<Delivery["interruptible"]>>();
+      await f.runtime.run({
+        ...f.delivery("STOPPED_HANDOFF"),
+        interruptible,
+      });
       await replacement.complete(0, "INDEPENDENT FINISHED");
       await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(2));
       await vi.waitFor(() => expect(configReads()).toBeGreaterThan(before));
       expect(resumes()).toHaveLength(0);
+      const stop = interruptible.mock.calls[0]?.[0];
+      if (!stop) throw new Error("Missing Stop handler");
+      let stopped = false;
+      const stopping = stop();
+      void stopping.then(
+        () => {
+          stopped = true;
+        },
+        () => {},
+      );
+      await vi.waitFor(() => expect(stopped).toBe(true));
+      await expect(f.workingUntil.mock.calls.at(-1)?.[0]).resolves.toEqual({
+        ok: true,
+        stopped: true,
+      });
+      const afterStop = configReads();
+      await f.runtime.run(f.delivery("CONTINUE_FIRST"));
+      await vi.waitFor(() => expect(configReads()).toBeGreaterThan(afterStop));
+      expect(replacement.starts()).toHaveLength(1);
+      expect(resumes()).toHaveLength(0);
       f.exits.resolve(0);
       await vi.waitFor(() => expect(replacement.starts()).toHaveLength(2));
       expect(resumes()[0]?.params).toMatchObject({ threadId: "thread-1" });
+      expect(inputText(replacement.starts()[1])).toContain("CONTINUE_FIRST");
+      expect(inputText(replacement.starts()[1])).not.toContain(
+        "STOPPED_HANDOFF",
+      );
       await replacement.complete(1, "RESUMED");
       expect(contents(f.publish)).toEqual([
         "FIRST FINISHED",

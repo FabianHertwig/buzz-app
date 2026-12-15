@@ -355,7 +355,7 @@ type Lane = {
   steering: Promise<void>;
   /** How many of them are still being placed. */
   behind: number;
-  /** Work that has left the queue but has not started a native turn. */
+  /** Work that has left the queue but has not submitted its native turn. */
   admission?: { request: TextRequest; abort: AbortController };
   active?: Active;
   voice?: {
@@ -3805,13 +3805,11 @@ export class CodexRuntime {
     const lane = entry.lanes.get(key);
     const active = lane?.active;
     const admission = lane?.admission;
-    if (
-      admission?.request === request &&
-      (!active || active.finished || !active.requests.includes(request))
-    ) {
+    if (admission?.request === request) {
       admission.abort.abort(new Error("The owner stopped the turn"));
       request.current = () => false;
       request.answered(true);
+      this.status(request.agent.key, key, "Stopped");
       return Promise.resolve();
     }
     if (!active?.requests.includes(request) || active.finished)
@@ -5326,6 +5324,10 @@ export class CodexRuntime {
           // Application context is a developer message that updates on each turn.
           additionalContext,
         };
+        // After submission, Stop must interrupt the native turn, even if
+        // its start reply has not arrived yet.
+        signal.throwIfAborted();
+        if (admission) delete lane.admission;
         // A lost start reply can leave an accepted turn running without its ID.
         turnMayBeRunning = true;
         const turn = await rpc
@@ -5438,12 +5440,15 @@ export class CodexRuntime {
     } catch (error) {
       turnFailed = true;
       // Refused before any turn began, it took nothing in.
-      if (error instanceof Refused && !active.turnId) restoreNotes(request);
+      if (admission?.aborted || (error instanceof Refused && !active.turnId))
+        restoreNotes(request);
       const ended = active.finished;
-      const drainingWake = waitForNative && signal.aborted;
+      const drainingWake =
+        waitForNative && signal.aborted && !admission?.aborted;
       if (!drainingWake) active.finished = true;
       notReady(error);
       await active.steering;
+      if (admission?.aborted) return;
       for (const taken of active.requests) taken.failActivity(message(error));
       // Other agents share the server, so even a stopped agent interrupts
       // its turn rather than ending the process.
