@@ -16010,9 +16010,9 @@ it("a labelled mentions edit is one chip, sent as `@label` with each member once
   expect(h.input()).toHaveValue("@Crew ");
   expect(
     screen.getByRole("img", {
-      name: "Group Crew, 2 recipients: Honey · rcaj, Honey · 04hu",
+      name: "Group Crew, includes Honey · rcaj and Honey · 04hu",
     }),
-  ).toHaveTextContent("@Crew · 2");
+  ).toHaveTextContent(/^@Crew$/);
   act(() => void h.commands().insertMention(first));
   h.submit();
   await waitFor(() => expect(h.messages.send).toHaveBeenCalled());
@@ -16033,7 +16033,7 @@ it("a selection offset inside a group chip keeps it one chip that notifies every
   fireEvent(document, new Event("selectionchange"));
   expect(
     screen.getByRole("img", {
-      name: "Group Crew, 2 recipients: Honey · rcaj, Honey · 04hu",
+      name: "Group Crew, includes Honey · rcaj and Honey · 04hu",
     }),
   ).toBeVisible();
   h.submit();
@@ -16173,7 +16173,7 @@ it("a group chip is muted while every member stays a reference, and normal once 
   h.fill("!Crew");
   offerCrew(h, [first, second]);
   await h.user.keyboard("{Enter}");
-  const chip = "Group Crew, 2 recipients: Honey · rcaj, Honey · 04hu";
+  const chip = "Group Crew, includes Honey · rcaj and Honey · 04hu";
   expect(
     within(h.input()).getByRole("img", {
       name: `${chip}, not in this channel, won't be notified`,
@@ -16219,6 +16219,35 @@ it("a person in a chip and also mentioned alone is one reference outside a DM", 
   expect(h.messages.send).toHaveBeenCalledOnce();
   expect(h.messages.send.mock.calls[0]?.[2]).toEqual([second.pubkey]);
   expect(h.messages.send.mock.calls[0]?.at(-1)).toEqual([first.pubkey]);
+});
+it("names a group's members and the DM it is outside when no member will be notified", async () => {
+  const h = mount();
+  const list = {
+    status: "ready",
+    channels: [
+      {
+        id: "channel",
+        channelType: "dm",
+        members: ["d".repeat(64), second.pubkey],
+        participants: [second.pubkey],
+      },
+    ],
+  };
+  Object.assign(h.session, {
+    channels: { list: () => list, subscribeList: () => () => {} },
+    outbox: { ...h.session.outbox, supports: () => true },
+  });
+  h.fill("!Crew");
+  offerCrew(h, [
+    { pubkey: "c".repeat(64), name: "Ann" },
+    { pubkey: "e".repeat(64), name: "Cy" },
+  ]);
+  await h.user.keyboard("{Enter}");
+  expect(
+    within(h.input()).getByRole("img", { name: /^Group Crew/ }),
+  ).toHaveAccessibleName(
+    "Group Crew, includes Ann and Cy, not in this DM, won't be notified",
+  );
 });
 it.each(["disabled", "retarget", "unmount"])(
   "revokes batch commands after %s",
@@ -21647,7 +21676,7 @@ it.each([
     if (holds) {
       expect(group.content).toBe(`@${label} `);
       expect(group.chips).toEqual([
-        `Group ${label}, 2 recipients: Honey · rcaj, Honey · 04hu`,
+        `Group ${label}, includes Honey · rcaj and Honey · 04hu`,
       ]);
     } else {
       expect(group).toEqual(await pickSent({ mentions: members }));
@@ -21668,7 +21697,7 @@ it.each(["eng-oncall", "a-b-c"])(
       screen
         .queryAllByRole("img")
         .map((node) => node.getAttribute("aria-label")),
-    ).toEqual([`Group ${label}, 2 recipients: Honey · rcaj, Honey · 04hu`]);
+    ).toEqual([`Group ${label}, includes Honey · rcaj and Honey · 04hu`]);
     h.submit();
     await waitFor(() => expect(h.messages.send).toHaveBeenCalled());
     expect(h.messages.send.mock.calls[0]?.[1]).toBe(`@${label} `);
@@ -22455,7 +22484,7 @@ it("undoing and redoing a group pick brings back one chip with the same members"
   const chips = () =>
     screen.queryAllByRole("img").map((node) => node.getAttribute("aria-label"));
   const picked = chips();
-  expect(picked).toEqual(["Group Crew, 2 recipients: Mary Jane, Wes"]);
+  expect(picked).toEqual(["Group Crew, includes Mary Jane and Wes"]);
   act(() => h.input().undo(false));
   expect(chips()).toEqual([]);
   act(() => h.input().undo(true));

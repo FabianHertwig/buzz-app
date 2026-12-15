@@ -53,7 +53,7 @@ export function InlineChip({
   face?: ChipFace;
   /** Optional host-owned distinction; never part of the address or authored name. */
   qualifier?:
-    | { text: string; accessibleLabel: string; reveal?: boolean }
+    | { text?: string; accessibleLabel: string; reveal?: boolean }
     | undefined;
   /**
    * An inert rendering for places where even a preview would compete with the
@@ -134,7 +134,7 @@ export function InlineChip({
         ) : null}
         {face.label}
       </span>
-      {qualifier ? (
+      {qualifier?.text ? (
         <span
           className="inline-chip-qualifier"
           data-reveal={qualifier.reveal || undefined}

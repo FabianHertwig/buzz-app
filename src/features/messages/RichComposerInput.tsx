@@ -127,12 +127,10 @@ const TokenChip = memo(function TokenChip({
 const GroupChip = memo(function GroupChip({
   label,
   names,
-  count,
   muted,
 }: {
   label: string;
   names: string;
-  count: number;
   muted: string | undefined;
 }) {
   return (
@@ -140,10 +138,7 @@ const GroupChip = memo(function GroupChip({
       address={{ kind: "person", id: label }}
       kindName="Group"
       face={{ label, loading: false, resolved: true }}
-      qualifier={{
-        text: `· ${count}`,
-        accessibleLabel: `${count} ${count === 1 ? "recipient" : "recipients"}: ${names}`,
-      }}
+      qualifier={{ accessibleLabel: `includes ${names}` }}
       muted={muted}
       interactive={false}
     />
@@ -447,10 +442,13 @@ export function RichComposerInput({
             content: (
               <GroupChip
                 label={group.label}
-                names={group.members
-                  .map((item) => labels.get(item.pubkey) ?? item.name)
-                  .join(", ")}
-                count={group.members.length}
+                names={new Intl.ListFormat(undefined, {
+                  type: "conjunction",
+                }).format(
+                  group.members.map(
+                    (item) => labels.get(item.pubkey) ?? item.name,
+                  ),
+                )}
                 muted={
                   muted &&
                   group.members.every((item) => muted.includes(item.pubkey))
