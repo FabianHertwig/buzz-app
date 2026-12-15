@@ -1,3 +1,5 @@
+import { useAccessAction } from "./AccessDialog";
+import { chatConversion } from "../../features/solo/conversion";
 import { useSoloNavigation } from "../../features/channel-navigation/solo-navigation-react";
 import { useSyncExternalStore, type ReactNode } from "react";
 import { conversionLabel } from "../../features/solo/conversion";
@@ -73,6 +75,7 @@ export function SoloChatMenuItems({
   const assigned = snapshot.data?.assignments?.[channel.id];
   const grouped = groups.some((group) => group.id === assigned);
   // Archived chats keep only what still applies, including Unarchive.
+  const access = useAccessAction(session, channel);
   const active = !channel.archived;
   return (
     <>
@@ -142,13 +145,13 @@ export function SoloChatMenuItems({
       <MenuSeparator />
       {active && (
         <MenuItem
-          disabled={!canShareConversation(session, channel)}
-          onClick={onShare}
+          disabled={!access && !canShareConversation(session, channel)}
+          onClick={access?.open ?? onShare}
         >
           <MenuIcon>
             <ShareIcon size={14} />
           </MenuIcon>
-          Share access
+          {access?.label ?? "Share access"}
         </MenuItem>
       )}
       {includeChannelControls && (
@@ -159,6 +162,7 @@ export function SoloChatMenuItems({
       )}
       {active &&
         !regions.managed.has(channel.id) &&
+        (!access || chatConversion(session, channel.id)) &&
         onConvert &&
         canConvertToChannel(session, channel) && (
           <MenuItem onClick={onConvert}>

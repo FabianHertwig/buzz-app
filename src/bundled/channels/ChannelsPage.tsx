@@ -1,3 +1,4 @@
+import { AccessButton } from "./AccessDialog";
 import { viewerMember } from "../../features/relay/membership";
 import { splitPartition } from "../../features/relay/partition";
 import { useChannelHistoryFocus } from "./useChannelHistoryFocus";
@@ -4109,6 +4110,9 @@ function ChannelWorkspace({
                     actions={
                       <>
                         {drawer.launchers}
+                        {current && (
+                          <AccessButton session={queries} channel={current} />
+                        )}
                         {channelHeaderMenu(settingsTrigger)}
                         {current && hasChannelPanel && !showingChannelPanel && (
                           <span className={panelStyles.paneToggle}>

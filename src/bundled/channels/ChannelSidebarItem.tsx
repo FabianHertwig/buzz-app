@@ -349,6 +349,7 @@ function ChannelSidebarItemCore({
         ) : ChatIconComponent ? (
           <ContributionBoundary fallback={<Icon size={16} />}>
             <ChatIconComponent
+              channel={channel}
               session={session}
               channelId={channel.id}
               fallback={<Icon size={16} />}

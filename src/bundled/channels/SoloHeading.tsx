@@ -1,3 +1,4 @@
+import { AccessButton } from "./AccessDialog";
 import type { Conversation } from "../../features/conversation/service";
 import { prepareSoloMove } from "../../features/channel-navigation/solo-navigation";
 import { useSoloNavigation } from "../../features/channel-navigation/solo-navigation-react";
@@ -155,6 +156,7 @@ export function SoloToolbar({
               signal={signal}
             />
           )}
+          <AccessButton session={session} channel={channel} />
           {children}
         </>
       )}

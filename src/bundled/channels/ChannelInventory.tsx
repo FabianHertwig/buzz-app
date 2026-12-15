@@ -1,3 +1,5 @@
+import { useChatIcon } from "./useChatIcon";
+import { AccessMenuItem } from "./AccessDialog";
 import {
   newMessageTarget,
   starredMessageTarget,
@@ -628,10 +630,8 @@ export function ChannelInventory({
         : registeredSections,
     [chatsOnly, registeredSections],
   );
-  const chatIcon = useSyncExternalStore(
-    chatIcons?.subscribe ?? noSubscription,
-    () => chatIcons?.snapshot()[0]?.component,
-  );
+  const chatIcon = useChatIcon(chatIcons);
+  const channelIconProvider = useChatIcon(chatIcons, true);
   const chatMenuEntries = useSyncExternalStore(
     chatMenus?.subscribe ?? noSubscription,
     () => chatMenus?.snapshot(),
@@ -1849,6 +1849,7 @@ export function ChannelInventory({
       (channel.channelType === "stream" || channel.channelType === "forum")
     )
       actions.push(
+        <AccessMenuItem key="access" session={queries} channel={channel} />,
         <TeamRowControlMenuItems
           key="team-row-controls"
           session={queries}
@@ -3206,7 +3207,10 @@ export function ChannelInventory({
                                   chatIcon={
                                     channel.channelType === "solo"
                                       ? chatIcon
-                                      : undefined
+                                      : channel.channelType === "stream" ||
+                                          channel.channelType === "forum"
+                                        ? channelIconProvider
+                                        : undefined
                                   }
                                   rowContributions={rowContributions}
                                   onHiddenChange={setRowHidden}

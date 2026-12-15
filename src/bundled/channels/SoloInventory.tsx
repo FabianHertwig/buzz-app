@@ -1,3 +1,4 @@
+import { useChatIcon } from "./useChatIcon";
 import { useSoloRowActivation } from "../../features/channel-navigation/useSoloRowActivation";
 import { SpringLoadedNavigationItem } from "../../features/channel-navigation/SpringLoadedNavigationItem";
 import { useSpringLoaded } from "../../features/messages/spring-loaded-drag";
@@ -161,10 +162,7 @@ export function SoloInventory({
     session.agentActivity.workingSnapshot,
     session.agentActivity.workingSnapshot,
   );
-  const ChatIcon = useSyncExternalStore(
-    chatIcons?.subscribe ?? noSubscription,
-    () => chatIcons?.snapshot()[0]?.component,
-  );
+  const ChatIcon = useChatIcon(chatIcons);
   const menus = useSyncExternalStore(
     chatMenus?.subscribe ?? noSubscription,
     () => chatMenus?.snapshot(),
@@ -643,7 +641,12 @@ function SoloConversationRow({
           {...springLoaded}
           icon={
             Icon ? (
-              <Icon session={session} channelId={id} fallback={chatIcon} />
+              <Icon
+                channel={channel}
+                session={session}
+                channelId={id}
+                fallback={chatIcon}
+              />
             ) : (
               chatIcon
             )

@@ -369,6 +369,9 @@ if that desktop app is up and running.
 - **Chats** are **Ongoing** or **Temporary**, which archive after a while
   without messages. The model picker beside Send changes the model for that
   chat. Sharing a chat with a channel shares its whole history.
+  A plugin can provide the same sharing dialog in the chat header and the
+  sidebar context menu. The globe means everyone in this community can read
+  the chat. The lock means only members can read it.
   If Buzz chooses an automatic title while you’re renaming the chat in the
   same session, you can still save the name you typed.
 - **Link a PR to a chat.** With the GitHub plugin on, open a PR message's
