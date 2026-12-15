@@ -256,7 +256,11 @@ vi.mock("./community-config", async (original) => {
   };
 });
 /** The relay's NIP-11, once a test gives one; until then discovery fails. */
-const relayInfo = vi.hoisted(() => ({ max: undefined as number | undefined }));
+const relayInfo = vi.hoisted(() => ({
+  max: undefined as number | undefined,
+  /** When set, the NIP-11 read waits for it. */
+  gate: undefined as Promise<void> | undefined,
+}));
 vi.mock("../relay/native", async (actual) => {
   const native = await actual<typeof import("../relay/native")>();
   return {
@@ -264,7 +268,7 @@ vi.mock("../relay/native", async (actual) => {
     nativeRelayInfo: (...args: Parameters<typeof native.nativeRelayInfo>) =>
       relayInfo.max === undefined
         ? native.nativeRelayInfo(...args)
-        : Promise.resolve({
+        : Promise.resolve(relayInfo.gate).then(() => ({
             supported_extensions: ["nip-cl", "nip-ar"],
             artifacts: {
               version: 1,
@@ -272,7 +276,7 @@ vi.mock("../relay/native", async (actual) => {
               modes: ["current", "head"],
               sync: { version: 1, max_events: relayInfo.max },
             },
-          }),
+          })),
   };
 });
 vi.mock("./relay-removal", async (actual) => ({
@@ -21879,6 +21883,8 @@ async function relayAttentionSetup(
     /** Listed as self-hosted instead: its server runs it, and this device
      * keeps no record of it. */
     selfHosted?: true;
+    /** Its relay's NIP-11 answers only once this settles. */
+    supportGate?: Promise<void>;
     /** False: its relay's NIP-11 can't hold attention. */
     held?: false;
   } = {},
@@ -21917,8 +21923,10 @@ async function relayAttentionSetup(
   // Its relay can hold attention, unless a test says it can't.
   if (options.selfHosted) {
     relayInfo.max = options.held === false ? 499 : 500;
+    relayInfo.gate = options.supportGate;
     onTestFinished(() => {
       relayInfo.max = undefined;
+      relayInfo.gate = undefined;
     });
   }
   const storage = options.storage ?? (memoryStorage() as AgentStore);
@@ -22157,6 +22165,58 @@ it("shows a self-hosted agent's attention from the relay and saves its owner's e
     }),
   ).rejects.toThrow("Attention changed");
 });
+
+it.each([
+  [true, 500],
+  [false, 499],
+])(
+  "holds a self-hosted agent's attention until its relay's support is known after its listing (supported: %s)",
+  async (supported, _max) => {
+    let open = () => {};
+    const supportGate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const f = await relayAttentionSetup({
+      selfHosted: true,
+      ...(!supported && { held: false as const }),
+      supportGate,
+    });
+    await f.seed("interest/default", { type: "interest", instructions: "Hi." });
+    await vi.waitFor(() => expect(f.service.find(bot)?.selfHosted).toBe(true));
+    // Listed before its relay answered: nothing read, no edit sent.
+    expect(f.service.find(bot)?.attention).toEqual({});
+    await expect(
+      f.service.save(bot, {
+        attention: { "interest/x": { type: "interest", instructions: "X" } },
+      }),
+    ).rejects.toThrow();
+    expect(f.ownerWrites).toHaveLength(0);
+    open();
+    if (supported) {
+      await vi.waitFor(() =>
+        expect(
+          f.service.find(bot)?.attention["interest/default"],
+        ).toBeDefined(),
+      );
+      await f.service.save(bot, {
+        attention: { "interest/x": { type: "interest", instructions: "X" } },
+      });
+      expect(f.ownerWrites).toHaveLength(1);
+    } else {
+      await vi.waitFor(() =>
+        expect(f.service.find(bot)?.attentionProblem).toMatch(
+          /can't store attention/,
+        ),
+      );
+      await expect(
+        f.service.save(bot, {
+          attention: { "interest/x": { type: "interest", instructions: "X" } },
+        }),
+      ).rejects.toThrow();
+      expect(f.ownerWrites).toHaveLength(0);
+    }
+  },
+);
 
 it("shows a self-hosted agent's attention as unstorable where its relay can't hold it, and saves none", async () => {
   const f = await relayAttentionSetup({ selfHosted: true, held: false });
