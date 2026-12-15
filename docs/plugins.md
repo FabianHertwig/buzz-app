@@ -158,6 +158,10 @@ would exceed it is refused until you clear another credential.
   finish signing out. An older build may still miss the marker in that case.
   If that build signs out separately before the erase reaches it, Buzz
   warns you to request the erase again so it can protect any newer data.
+  A sign-out that an older build starts records no saved plugin credentials.
+  A newer Buzz that finishes its erase deletes every identity's; its plain
+  sign-out, or an erase the older build finished itself, leaves them in the
+  store.
   Sign out and erase is unavailable while `.buzz-foundation` is a link.
 - If the human key or other required data couldn't be removed, Buzz stops
   before opening the account. The next launch retries the unfinished work.
