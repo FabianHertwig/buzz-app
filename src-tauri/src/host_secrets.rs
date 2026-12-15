@@ -1525,7 +1525,8 @@ fn token() -> Result<String, String> {
 /// Whether `url` is the built entry document, exactly.
 pub(crate) fn is_document(url: &url::Url) -> bool {
     let local = if cfg!(windows) {
-        matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost")
+        // No window here opts in to Tauri's HTTPS scheme.
+        url.scheme() == "http" && url.host_str() == Some("tauri.localhost")
     } else {
         url.scheme() == "tauri" && url.host_str() == Some("localhost")
     };

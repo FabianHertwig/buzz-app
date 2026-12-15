@@ -1821,7 +1821,25 @@ impl Manager {
         self.safe_mode
     }
     pub fn catalog(&self) -> Result<Catalog> {
-        let registry = self.lock().and_then(|_lock| self.read())?;
+        let lock = self.lock()?;
+        let registry = self.read()?;
+        let bundled = bundled_manifests_for(self.gateway);
+        // A bundled plugin starts enabled, and a new build changes its slots,
+        // without a management action, so its policies are recorded here.
+        // Best effort, like disabling: the catalog stays readable.
+        let declared: Vec<_> = bundled
+            .iter()
+            .filter(|manifest| bundled_enabled(&registry, &manifest.id))
+            .map(|manifest| (manifest.id.clone(), slot_policies(manifest)))
+            .collect();
+        let recorded = self.credentials().and_then(|credentials| {
+            let error = |error| format!("Couldn't check saved credentials: {error}");
+            credentials.authorize_declared(&declared).map_err(error)
+        });
+        if let Err(error) = recorded {
+            eprintln!("buzz: {error}");
+        }
+        drop(lock);
         self.catalog_slots
             .lock()
             .map_err(err)?
@@ -1831,7 +1849,7 @@ impl Manager {
                     .get(id)
                     .is_some_and(|p| p.current == *revision)
             });
-        let mut plugins: Vec<PluginInfo> = bundled_manifests_for(self.gateway)
+        let mut plugins: Vec<PluginInfo> = bundled
             .into_iter()
             .map(|manifest| {
                 let enabled = bundled_enabled(&registry, &manifest.id);
@@ -5167,6 +5185,42 @@ mod tests {
                     .collect();
                 assert_eq!(cards, [(ORG_ID.to_string(), false)]);
             });
+        }
+    }
+
+    #[test]
+    fn a_bundled_plugin_returning_to_an_earlier_slot_policy_brings_no_credential_back() {
+        // A build's bundled plugin, with a slot for `origin` if any.
+        let cards = |origin: Option<&str>| {
+            let mut listed = org_cards();
+            if let Some(origin) = origin {
+                listed[0]["manifest"]["host"] = serde_json::json!({
+                    "commands": [], "networkOrigins": [origin], "secrets": [{
+                        "id": "api", "label": "API key", "origins": [origin],
+                        "header": "authorization", "scheme": "Bearer"}]
+                });
+            }
+            listed
+        };
+        let first = cards(Some("https://one.example"));
+        let slot: super::secret_slots::SecretSlot =
+            serde_json::from_value(first[0]["manifest"]["host"]["secrets"][0].clone()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let manager = Manager::open(Some(temp.path().into()), "p", false).unwrap();
+        let vault = test_vault(&manager);
+        let profile = manager.credentials().unwrap();
+        let owner = "a".repeat(64);
+        let read = || vault.read(&owner, &profile, ORG_ID, &slot).map(drop);
+        // The next build changes the slot's policy, or drops the slot.
+        for next in [cards(Some("https://two.example")), cards(None)] {
+            super::with_org_plugins(first.clone(), || manager.catalog().unwrap());
+            vault
+                .save(&owner, &profile, ORG_ID, &slot, b"sk-test-DUMMY")
+                .unwrap();
+            assert!(read().is_ok());
+            super::with_org_plugins(next, || manager.catalog().unwrap());
+            super::with_org_plugins(first.clone(), || manager.catalog().unwrap());
+            assert!(matches!(read(), Err(secret_vault::Error::Missing)));
         }
     }
 
