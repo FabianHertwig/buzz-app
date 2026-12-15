@@ -38,6 +38,7 @@ import {
 import { ProfileButton } from "./ProfileButton";
 import { CommunityShortcuts } from "./CommunityShortcuts";
 import { MarkAllReadShortcut } from "./MarkAllReadShortcut";
+import { UnsentPurgeNotice } from "./UnsentPurgeNotice";
 import type { Appearance } from "../../shared/theme/service";
 import { PageSearch, type SearchServices } from "./PageSearch";
 import { FindInPage } from "./FindInPage";
@@ -566,6 +567,7 @@ function AppShellContent({
         </div>
       </div>
       {creation}
+      <UnsentPurgeNotice communities={communities} />
       {searchServices && (
         <>
           <MarkAllReadShortcut

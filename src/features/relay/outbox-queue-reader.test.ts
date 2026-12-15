@@ -113,7 +113,7 @@ function create(storage: Journal, queueStorage: SendQueueStorage) {
     viewer.pubkey,
     { sign: async (event) => signed(viewer, event), publish: async () => {} },
     storage,
-    { queueStorage },
+    { queueStorage, sendQueue: false },
   );
   owners.push(owner);
   return owner;

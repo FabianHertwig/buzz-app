@@ -16,6 +16,8 @@ import type { RelayEvent } from "./events";
 import { byteSize } from "./budget";
 import { formatItemTimestamp } from "../../shared/datetime";
 import { LIVE_CANVAS_BYTES } from "../channel-templates/canvas-limits.ts";
+import { memorySendQueueStorage } from "./send-queue-storage";
+import { EXPIRED_RETENTION_MS } from "./send-queue";
 import {
   bounds,
   flush,
@@ -37,10 +39,13 @@ function memoryStorage(): OutboxStorage {
   };
 }
 const owners: ReturnType<typeof createRelaySession>[] = [];
+/** A kind the journal still owns: typed content goes to the send queue. */
+const JOURNAL_KIND = 1;
 function setup(
   storage = memoryStorage(),
   timeoutMs = 10000,
   backgroundReads?: number,
+  queueStorage = memorySendQueueStorage(),
 ) {
   const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
   const query = vi.spyOn(wire.transport, "query");
@@ -67,6 +72,7 @@ function setup(
     { ...wire.transport, writer: { sign, publish } },
     {
       outboxStorage: storage,
+      sendQueueStorage: queueStorage,
       deliveryTimeoutMs: timeoutMs,
       ...(backgroundReads ? { backgroundReads } : {}),
     },
@@ -76,6 +82,8 @@ function setup(
   assert.exists(outbox);
   const send = (content = "hello") =>
     outbox.send({ kind: 9, content, tags: [["h", "c"]] });
+  const sendJournal = (content = "hello") =>
+    outbox.send({ kind: JOURNAL_KIND, content, tags: [["h", "c"]] });
   async function open() {
     owner.session.channels.ensureList();
     wire
@@ -118,6 +126,7 @@ function setup(
     ...owner,
     outbox,
     send,
+    sendJournal,
     open,
     signNext,
     sign,
@@ -150,13 +159,10 @@ it("renders one local event immediately across channel, sidebar, and filtered pl
   assert.exists(publication);
   publication.resolve();
   await flush();
-  expect(h.outbox.snapshot()[0]?.delivery).toBe("accepted");
+  expect(h.outbox.snapshot()).toHaveLength(0);
   stale.respond([]);
   await refreshing;
   expect(view.snapshot().events).toHaveLength(1);
-  h.next().respond([event]);
-  await flush(); // Internal sent-vs-seen confirmation.
-  expect(h.outbox.snapshot()).toHaveLength(0);
   const latest = view.refresh();
   h.next().respond([event]);
   await latest;
@@ -193,7 +199,7 @@ it("a relay echo before publish ACK wins over a late failure and never duplicate
 it("a send held back before the relay saw it fails without being refused", async () => {
   const h = setup();
   await h.open();
-  h.send();
+  h.sendJournal();
   await h.signNext();
   const publication = h.publications.shift();
   assert.exists(publication);
@@ -219,7 +225,8 @@ it("publishes an artifact deletion with only the supplied envelope tags", async 
 });
 it("failed sends remain retryable, and retry republishes exactly the same signed event", async () => {
   const storage = memoryStorage();
-  const before = setup(storage);
+  const queue = memorySendQueueStorage();
+  const before = setup(storage, 10000, undefined, queue);
   await before.open();
   const id = before.send();
   const event = await before.signNext();
@@ -230,7 +237,7 @@ it("failed sends remain retryable, and retry republishes exactly the same signed
   expect(before.outbox.snapshot()[0]?.refused).toBe(true);
   // The refusal survives a restart.
   before.dispose();
-  const h = setup(storage);
+  const h = setup(storage, 10000, undefined, queue);
   await h.open();
   expect(h.session.channels.window("c").rows[0]).toMatchObject({
     delivery: "failed",
@@ -248,8 +255,6 @@ it("failed sends remain retryable, and retry republishes exactly the same signed
   const publication = h.publications.shift();
   assert.exists(publication);
   publication.resolve();
-  await flush();
-  h.next().respond([event]);
   await flush();
   expect(h.outbox.snapshot()).toHaveLength(0);
 });
@@ -293,7 +298,7 @@ it.each([
 it("a duplicate refusal of anything but a reaction stays failed for its caller to verify", async () => {
   const h = setup();
   await h.open();
-  const id = h.send();
+  const id = h.sendJournal();
   await h.signNext();
   const publication = h.publications.shift();
   assert.exists(publication);
@@ -322,7 +327,7 @@ it("drops duplicate reaction refusals that an earlier version saved, and keeps o
     return { event: reaction, signed: reaction, ...refusal };
   });
   const message = signed(viewer, {
-    kind: 9,
+    kind: JOURNAL_KIND,
     content: "taken channel",
     tags: [["h", "c"]],
   });
@@ -398,13 +403,13 @@ it("at the pending limit, clears expired sends that hold no unsent text", async 
       : item,
   );
   const clearing = "Clearing sends too old to retry. Try again in a moment.";
-  expect(() => h.send()).toThrow(clearing);
+  expect(() => h.sendJournal()).toThrow(clearing);
   await flush();
   // Nothing was removed from storage, and the taken row still counts.
   expect(records).toHaveLength(256);
-  expect(() => h.send()).toThrow(clearing);
+  expect(() => h.sendJournal()).toThrow(clearing);
   await flush();
-  const id = h.send();
+  const id = h.sendJournal();
   await flush();
   const kept = [unsent.id, draft.id, recent.id, id];
   expect(h.outbox.snapshot().map((item) => item.event.id)).toEqual(kept);
@@ -422,7 +427,7 @@ it("at the pending limit, clears expired sends that hold no unsent text", async 
 it("persists before publish, restores uncertain writes without auto-sending, and retries using the same event ID", async () => {
   const storage = memoryStorage();
   const first = setup(storage);
-  const id = first.send();
+  const id = first.sendJournal();
   const event = await first.signNext();
   expect((await storage.load())[0]?.signed?.id).toBe(id);
   first.dispose();
@@ -488,7 +493,7 @@ it("reports a send as unsaved while its save is pending or failed, until a later
       if (full) throw new Error("disk full");
     },
   });
-  const failed = h.send();
+  const failed = h.sendJournal();
   expect(h.outbox.unsaved?.()).toBe(true);
   await flush();
   expect(h.outbox.snapshot()[0]).toMatchObject({
@@ -498,7 +503,7 @@ it("reports a send as unsaved while its save is pending or failed, until a later
   expect(h.outbox.unsaved?.()).toBe(true);
   // Each save writes every visible record, so the next one saves both.
   full = false;
-  h.send();
+  h.sendJournal();
   await flush();
   expect(h.outbox.unsaved?.()).toBe(false);
 });
@@ -518,7 +523,7 @@ it("read-only sessions have no outbox capability", () => {
 it("times out a non-cooperating publisher as unknown, then reconciles a relay observation", async () => {
   vi.useFakeTimers();
   const h = setup(memoryStorage(), 100);
-  const id = h.send();
+  const id = h.sendJournal();
   await vi.advanceTimersByTimeAsync(0);
   const signature = h.signatures.shift();
   assert.exists(signature);
@@ -533,9 +538,6 @@ it("times out a non-cooperating publisher as unknown, then reconciles a relay ob
     item.filters[0]?.ids?.includes(id),
   );
   assert.exists(confirmation);
-  const names = h.pending.find((item) => item.filters[0]?.kinds?.includes(0));
-  assert.exists(names); // Local-send enrichment is still held, not released for the test.
-  expect(names.signal?.aborted).toBe(false);
   expect(
     h.query.mock.calls.find(([filters]) => filters[0]?.ids?.includes(id))?.[3],
   ).toBe("foreground");
@@ -545,18 +547,15 @@ it("times out a non-cooperating publisher as unknown, then reconciles a relay ob
   h.dispose();
   expect(vi.getTimerCount()).toBe(0);
 });
-it("confirms an accepted send ahead of held author enrichment, but retries in background", async () => {
+it("confirms an accepted send in the foreground, then retries in background", async () => {
   vi.useFakeTimers();
   const h = setup(undefined, undefined, 1);
-  const id = h.send();
+  const id = h.sendJournal();
   await vi.advanceTimersByTimeAsync(0);
   const signature = h.signatures.shift();
   assert.exists(signature);
-  const event = signed(viewer, signature.event);
-  signature.resolve(event);
+  signature.resolve(signed(viewer, signature.event));
   await vi.advanceTimersByTimeAsync(0);
-  const names = h.next();
-  expect(names.filters[0]?.kinds).toEqual([0]);
   const publication = h.publications.shift();
   assert.exists(publication);
   publication.resolve();
@@ -564,23 +563,16 @@ it("confirms an accepted send ahead of held author enrichment, but retries in ba
   const first = h.next();
   expect(first.filters).toEqual([{ ids: [id], limit: 1 }]);
   expect(h.query.mock.calls.at(-1)?.[3]).toBe("foreground");
-  expect(names.signal?.aborted).toBe(false);
   first.respond([]);
-  await vi.advanceTimersByTimeAsync(501);
-  expect(h.pending).toHaveLength(0); // Retry yields to the still-held background name read.
-  names.respond([]);
-  await vi.advanceTimersByTimeAsync(0);
-  for (const delay of [1500, 4000, 10000, null]) {
+  for (const delay of [500, 1500, 4000, 10000]) {
+    await vi.advanceTimersByTimeAsync(delay);
     const retry = h.next();
     expect(retry.filters).toEqual([{ ids: [id], limit: 1 }]);
     expect(h.query.mock.calls.at(-1)?.[3]).toBe("background");
     retry.respond([]);
-    await vi.advanceTimersByTimeAsync(delay ?? 20000);
   }
+  await vi.advanceTimersByTimeAsync(20000);
   expect(h.pending).toHaveLength(0);
-  expect(
-    h.query.mock.calls.filter(([filters]) => filters[0]?.ids?.includes(id)),
-  ).toHaveLength(5);
   expect(h.outbox.snapshot()[0]?.delivery).toBe("accepted");
   expect(h.publish).toHaveBeenCalledTimes(1);
 });
@@ -745,7 +737,7 @@ it("optimistic profile edits reach the shared profile directory without a channe
 
 it("releases delivery slots on verified echoes even when publishers never acknowledge", async () => {
   const h = setup();
-  const ids = Array.from({ length: 4 }, (_, i) => h.send(`queued ${i}`));
+  const ids = Array.from({ length: 4 }, (_, i) => h.sendJournal(`queued ${i}`));
   const events = [await h.signNext(), await h.signNext(), await h.signNext()];
   expect(h.publish).toHaveBeenCalledTimes(3);
   expect(h.sign).toHaveBeenCalledTimes(3);
@@ -770,7 +762,7 @@ it("never commits a pre-hydration snapshot after a first send times out", async 
   let hydrate!: (records: readonly OutgoingEvent[]) => void;
   const saves: (readonly OutgoingEvent[])[] = [];
   const restored = signed(viewer, {
-    kind: 9,
+    kind: JOURNAL_KIND,
     content: "older pending",
     tags: [["h", "c"]],
   });
@@ -786,7 +778,7 @@ it("never commits a pre-hydration snapshot after a first send times out", async 
     },
     100,
   );
-  h.send();
+  h.sendJournal();
   await vi.advanceTimersByTimeAsync(101);
   expect(h.outbox.snapshot()[0]?.delivery).toBe("failed");
   hydrate([{ event: restored, signed: restored, delivery: "unknown" }]);
@@ -803,9 +795,9 @@ it("never commits a pre-hydration snapshot after a first send times out", async 
 it("bounds sending time from enqueue, including when all delivery slots are occupied", async () => {
   vi.useFakeTimers();
   const h = setup(memoryStorage(), 100);
-  for (let index = 0; index < 3; index++) h.send(`blocking ${index}`);
+  for (let index = 0; index < 3; index++) h.sendJournal(`blocking ${index}`);
   await vi.advanceTimersByTimeAsync(50);
-  const queued = h.send("waiting for a slot");
+  const queued = h.sendJournal("waiting for a slot");
   await vi.advanceTimersByTimeAsync(101);
   expect(
     h.outbox.snapshot().find((item) => item.event.id === queued)?.delivery,
@@ -819,7 +811,7 @@ it("bounds sending time from enqueue, including when all delivery slots are occu
 it("confirms only matching pending IDs from a mixed, reordered observation batch", async () => {
   const viewer = keypair();
   const event = (content: string) =>
-    signed(viewer, { kind: 9, tags: [["h", "c"]], content });
+    signed(viewer, { kind: JOURNAL_KIND, tags: [["h", "c"]], content });
   const [first, second, pending, unrelated] = [
     event("first"),
     event("second"),
@@ -871,7 +863,7 @@ it.each(["unknown", "accepted"] as const)(
   async (prior) => {
     const storage = memoryStorage();
     const h = setup(storage);
-    const id = h.send();
+    const id = h.sendJournal();
     await h.signNext();
     const first = h.publications.shift();
     assert.exists(first);
@@ -905,7 +897,7 @@ it("storage failure before a retry dispatch cannot erase prior uncertainty", asy
       if (fail) throw new Error("disk full");
     },
   });
-  const id = h.send();
+  const id = h.sendJournal();
   await h.signNext();
   const first = h.publications.shift();
   assert.exists(first);
@@ -924,7 +916,7 @@ it("storage failure before a retry dispatch cannot erase prior uncertainty", asy
 it("a queued retry deadline preserves unknown evidence without another dispatch", async () => {
   vi.useFakeTimers();
   const event = signed(viewer, {
-    kind: 9,
+    kind: JOURNAL_KIND,
     content: "prior send",
     tags: [["h", "c"]],
   });
@@ -935,7 +927,7 @@ it("a queued retry deadline preserves unknown evidence without another dispatch"
     },
     100,
   );
-  for (let i = 0; i < 3; i++) h.send(`occupy ${i}`);
+  for (let i = 0; i < 3; i++) h.sendJournal(`occupy ${i}`);
   h.outbox.retry(event.id);
   await vi.advanceTimersByTimeAsync(0);
   expect(h.sign).toHaveBeenCalledTimes(3);
@@ -975,7 +967,7 @@ for (const outcome of [
     const notified = vi.fn();
     owner.outbox.observeSend((event) => () => notified(event));
     const id = owner.outbox.send({
-      kind: 9,
+      kind: JOURNAL_KIND,
       content: "wake",
       tags: [["h", "c"]],
     });
@@ -1051,7 +1043,8 @@ it("a failing delivered observer cannot turn a confirmed send into failure", asy
   try {
     owner.outbox.send({ kind: 9, content: "hello", tags: [] });
     await vi.waitFor(() => expect(next).toHaveBeenCalledOnce());
-    expect(owner.outbox.snapshot()[0]?.delivery).toBe("accepted");
+    expect(owner.outbox.snapshot()).toEqual([]);
+    expect(owner.local.snapshot()[0]?.delivery).toBe("seen");
   } finally {
     owner.dispose();
   }
@@ -1143,7 +1136,7 @@ it.each(["commit", "reject", "echo"] as const)(
   "serializes delayed dismissal with concurrent intent: %s",
   async (outcome) => {
     const event = signed(viewer, {
-      kind: 40003,
+      kind: JOURNAL_KIND,
       content: "Retained edit",
       tags: [["e", "a".repeat(64)]],
     });
@@ -1205,7 +1198,7 @@ it.each(["commit", "reject", "echo"] as const)(
       owner.outbox.retry(event.id);
       expect(owner.outbox.snapshot()).toEqual([pending]);
       const nextId = owner.outbox.send({
-        kind: 9,
+        kind: JOURNAL_KIND,
         content: "Concurrent intent",
         tags: [["h", "c"]],
       });
@@ -1384,7 +1377,7 @@ it("keeps unsent Canvas saves from using up ordinary message capacity", async ()
   expect(byteSize(await storage.load())).toBeGreaterThan(2 * 1024 * 1024);
   const h = setup(storage);
   await vi.waitFor(() => expect(h.outbox.snapshot()).toHaveLength(4));
-  const id = h.send("still deliverable");
+  const id = h.sendJournal("still deliverable");
   await h.signNext();
   await vi.waitFor(async () =>
     expect(
@@ -1414,7 +1407,7 @@ it("refuses a Canvas past its allowance, at admission, without blocking messages
   expect(h.outbox.snapshot()).toHaveLength(7);
   // Signing the admitted canvases stays inside the allowance.
   for (let i = 0; i < 3; i++) await h.signNext();
-  const id = h.send("still deliverable");
+  const id = h.sendJournal("still deliverable");
   await vi.waitFor(async () => {
     const saved = await storage.load();
     expect(saved.filter((item) => item.signed?.kind === 40100)).toHaveLength(3);
@@ -1465,7 +1458,7 @@ it("keeps a full outbox loadable when a replacement's journal write fails", asyn
   });
   const messages = Array.from({ length: 255 }, (_, i) =>
     signed(viewer, {
-      kind: 9,
+      kind: JOURNAL_KIND,
       content: `m${i}`,
       tags: [["h", "c"]],
       created_at: 1700000000 + i,
@@ -1529,9 +1522,9 @@ it("never saves a replacement beside the entry it retires, even from a queued wr
   const h = setup(storage);
   await vi.waitFor(() => expect(h.outbox.snapshot()).toHaveLength(1));
   hold = true;
-  h.send("first");
+  h.sendJournal("first");
   await vi.waitFor(() => expect(hold).toBe(false));
-  h.send("queued before the swap");
+  h.sendJournal("queued before the swap");
   const replacing = h.outbox.replace?.(
     { kind: 40100, content: "new", tags: [["h", "c"]] },
     [old.id],
@@ -1554,7 +1547,7 @@ it("lets only one replacement claim a failed entry at the pending limit", async 
   });
   const messages = Array.from({ length: 255 }, (_, i) =>
     signed(viewer, {
-      kind: 9,
+      kind: JOURNAL_KIND,
       content: `m${i}`,
       tags: [["h", "c"]],
       created_at: 1700000000 + i,
@@ -1679,7 +1672,7 @@ it("refuses a message past its allowance without blocking a Canvas", async () =>
   let refused = false;
   for (let i = 0; i < 100 && !refused; i++)
     try {
-      h.send("m".repeat(30 * 1024));
+      h.sendJournal("m".repeat(30 * 1024));
     } catch (error) {
       expect(String(error)).toMatch("Outbox storage is full");
       refused = true;
@@ -1742,8 +1735,8 @@ it("restores a journal with every allowance exactly full", async () => {
   // Confirmed retention counts records alone; each allowance also counts
   // its `[]` and every record's comma.
   const journal = [
-    ...fill(9, 0, 16, 8 * MiB, "seen"),
-    ...fill(9, 100, 4, 2 * MiB - 2 - 4, "unknown"),
+    ...fill(JOURNAL_KIND, 0, 16, 8 * MiB, "seen"),
+    ...fill(JOURNAL_KIND, 100, 4, 2 * MiB - 2 - 4, "unknown"),
     ...fill(40100, 200, 8, 4 * MiB - 2 - 8, "unknown"),
   ];
   expect(byteSize(journal)).toBeGreaterThan(14 * MiB);
@@ -1752,7 +1745,7 @@ it("restores a journal with every allowance exactly full", async () => {
   const h = setup(storage);
   await vi.waitFor(() => expect(h.outbox.snapshot()).toHaveLength(12));
   // Both allowances are full: one more of either kind is refused.
-  expect(() => h.send("x")).toThrow("Outbox storage is full");
+  expect(() => h.sendJournal("x")).toThrow("Outbox storage is full");
   expect(() =>
     h.outbox.send({ kind: 40100, content: "x", tags: [["h", "c"]] }),
   ).toThrow("Outbox storage is full");
@@ -1763,7 +1756,7 @@ it("keeps a full message allowance's signing and delivery errors from blocking a
   await h.open();
   const ids: string[] = [];
   try {
-    for (;;) ids.push(h.send("m".repeat(30 * 1024)));
+    for (;;) ids.push(h.sendJournal("m".repeat(30 * 1024)));
   } catch (error) {
     expect(String(error)).toMatch("Outbox storage is full");
   }
@@ -1804,7 +1797,7 @@ it("keeps a full Canvas allowance's signing and delivery errors from blocking me
   await vi.waitFor(() =>
     expect(h.outbox.snapshot().every((item) => item.error)).toBe(true),
   );
-  const id = h.send("still deliverable");
+  const id = h.sendJournal("still deliverable");
   await vi.waitFor(async () =>
     expect((await storage.load()).some((item) => item.event.id === id)).toBe(
       true,
@@ -1840,7 +1833,7 @@ it("admits sends made before the journal loads without blocking the other allowa
   expect(() =>
     h.outbox.send({ kind: 40100, content: "x", tags: [["h", "y"]] }),
   ).toThrow("Outbox storage is full");
-  const id = h.send("still deliverable");
+  const id = h.sendJournal("still deliverable");
   await vi.waitFor(() => {
     expect(saved.some((item) => item.event.id === early)).toBe(true);
     expect(saved.some((item) => item.event.id === id)).toBe(true);
@@ -1849,7 +1842,7 @@ it("admits sends made before the journal loads without blocking the other allowa
 it("restores a stored row at its saved size", async () => {
   const storage = memoryStorage();
   const h = setup(storage);
-  const id = h.send("pending");
+  const id = h.sendJournal("pending");
   await h.signNext();
   const row = async () =>
     (await storage.load()).find((item) => item.event.id === id);
@@ -1860,7 +1853,7 @@ it("restores a stored row at its saved size", async () => {
   h.dispose();
   const restored = setup(storage);
   await vi.waitFor(() => expect(restored.outbox.snapshot()).toHaveLength(1));
-  restored.send("another");
+  restored.sendJournal("another");
   await vi.waitFor(async () => expect(await storage.load()).toHaveLength(2));
   expect(byteSize(await row())).toBe(byteSize(before));
   restored.dispose();
@@ -1933,7 +1926,11 @@ it("resolves a held receipt on local journal commit with every relay delivery sl
     },
   });
   await h.open();
-  const others = [h.send("one"), h.send("two"), h.send("three")];
+  const others = [
+    h.sendJournal("one"),
+    h.sendJournal("two"),
+    h.sendJournal("three"),
+  ];
   for (const _ of others) await h.signNext();
   expect(h.publications.map(({ event }) => event.id)).toEqual(others);
 
@@ -1971,7 +1968,11 @@ it("publishes a held send only after its hold, without delaying other sends", as
   expect(hold).toHaveBeenCalledExactlyOnceWith(id);
   expect(h.publish).not.toHaveBeenCalled();
   // Held, it takes no delivery slot: three other sends publish meanwhile.
-  const others = [h.send("one"), h.send("two"), h.send("three")];
+  const others = [
+    h.sendJournal("one"),
+    h.sendJournal("two"),
+    h.sendJournal("three"),
+  ];
   for (const _ of others) await h.signNext();
   expect(h.publications.map(({ event }) => event.id)).toEqual(others);
   release();
@@ -2104,7 +2105,7 @@ it("can dismiss a waiting send while its hold is pending", async () => {
 });
 it("restores an entry saved before held sends existed and retries it as before", async () => {
   const event = signed(viewer, {
-    kind: 9,
+    kind: JOURNAL_KIND,
     content: "saved earlier",
     tags: [["h", "c"]],
   });
@@ -2210,3 +2211,44 @@ it.each([
     expect(authRefusal(error)).toBe(words);
   },
 );
+
+it("announces unsent messages removed after 30 days, even before anyone listens", async () => {
+  const event = signed(viewer, {
+    kind: 9,
+    content: "Long expired",
+    tags: [["h", "c"]],
+    created_at: Math.floor((Date.now() - EXPIRED_RETENTION_MS) / 1000) - 1,
+  });
+  const queueStorage = memorySendQueueStorage();
+  const row = {
+    id: event.id,
+    lane: "channel:c",
+    class: "content",
+    state: "expired",
+    attempts: 1,
+    nextAttemptAt: 0,
+    deadline: 0,
+    event,
+    createdAt: Date.now() - EXPIRED_RETENTION_MS - 1,
+  };
+  await queueStorage.write({ insert: [row] });
+  const owner = createOutbox(
+    viewer.pubkey,
+    { sign: async (template) => signed(viewer, template), publish: vi.fn() },
+    { load: () => [], save() {} },
+    { queueStorage },
+  );
+  try {
+    await owner.outbox.ready();
+    const announced = vi.fn();
+    owner.outbox.observePurged?.(announced);
+    // Announced once the removal commits.
+    await vi.waitFor(() =>
+      expect(announced).toHaveBeenCalledExactlyOnceWith(1),
+    );
+    expect(owner.outbox.snapshot()).toEqual([]);
+    expect(queueStorage.rows()).toEqual([]);
+  } finally {
+    owner.dispose();
+  }
+});

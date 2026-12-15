@@ -1141,6 +1141,16 @@ computer running Buzz, then select **Retry upload**.
 
 ### A conversation change didn't send
 
+- **Not sent.** under a message: **Retry** sends it again, and **Discard from
+  this device** removes it. A message still sending can be discarded too; if
+  an earlier attempt reached the relay, it may already have been sent. Buzz
+  says so if it is being sent right now; try again in a moment.
+- A message can't be sent more than 15 minutes after you wrote it. **Retry**
+  then sends it again as a new message.
+- Once one needs **Retry**, the composer shows how many messages in the
+  conversation are unsent.
+- A message that couldn't be sent is removed from this device 30 days after
+  you wrote it, and Buzz says how many it removed.
 - Retry a failed reaction with **Retry reaction** on its message.
 - For an expired member invitation, add the person again from **People**.
 - If a new chat's opening message didn't send, use **Retry** on it. After 15

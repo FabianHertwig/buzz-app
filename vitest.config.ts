@@ -45,6 +45,8 @@ export default defineConfig({
   define: {
     "import.meta.env.VITE_BUZZ_COMMUNITY_ALIASES":
       JSON.stringify(fixtureAliases),
+    // Tests cover the send queue; a test of the journal alone turns it off.
+    "import.meta.env.VITE_BUZZ_SEND_QUEUE": JSON.stringify("1"),
   },
   test: {
     maxWorkers,

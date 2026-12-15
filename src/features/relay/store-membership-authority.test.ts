@@ -3102,6 +3102,12 @@ it("keeps the failed send of a channel whose joined writer read failed, though a
   const gate = new Promise<void>((resolve) => {
     release = resolve;
   });
+  // The restored sends load only once the shared read is in flight, so the
+  // sweep that waits for them joins it.
+  let loaded!: () => void;
+  const loading = new Promise<void>((resolve) => {
+    loaded = resolve;
+  });
   const metadataOf = (
     filters: readonly import("./events").ReadFilter[],
     id: string,
@@ -3133,7 +3139,7 @@ it("keeps the failed send of a channel whose joined writer read failed, though a
     },
     {
       outboxStorage: {
-        load: () => records,
+        load: () => loading.then(() => records),
         save: (saved: readonly OutgoingEvent[]) => {
           records = structuredClone(saved);
         },
@@ -3141,10 +3147,13 @@ it("keeps the failed send of a channel whose joined writer read failed, though a
     },
   );
   try {
+    owner.session.channels.ensureList();
+    for (let tick = 0; tick < 20; tick++) await flush();
     const shared = owner.session.channels
       .settleMembership?.([first], { consistency: "strong" })
       .catch(() => {});
-    owner.session.channels.ensureList();
+    for (let tick = 0; tick < 20; tick++) await flush();
+    loaded();
     for (let tick = 0; tick < 60; tick++) await flush();
     await shared;
     for (let tick = 0; tick < 20; tick++) await flush();

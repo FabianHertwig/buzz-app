@@ -185,6 +185,9 @@ export default defineConfig(async ({ command, mode }) => {
       ? defaultOrigin
       : "";
   // Packagers may point the bundled goose's Databricks provider at a workspace.
+  const sendQueue = env.BUZZ_BUILD_SEND_QUEUE ?? "";
+  if (!["", "0", "1"].includes(sendQueue))
+    throw new Error("BUZZ_BUILD_SEND_QUEUE must be 0 or 1.");
   const databricksHost = env.BUZZ_DATABRICKS_HOST?.trim() ?? "";
   if (databricksHost) {
     const url = URL.canParse(databricksHost) ? new URL(databricksHost) : null;
@@ -310,6 +313,9 @@ export default defineConfig(async ({ command, mode }) => {
       "import.meta.env.VITE_BUZZ_BUILDERLAB_APPS_CONTROL_PLANE":
         JSON.stringify(appsControlPlane),
       "import.meta.env.VITE_BUZZ_OPEN_RELAY": JSON.stringify(openOrigin),
+      "import.meta.env.VITE_BUZZ_SEND_QUEUE": JSON.stringify(
+        sendQueue === "1" ? "1" : "0",
+      ),
       "import.meta.env.VITE_BUZZ_DATABRICKS_HOST":
         JSON.stringify(databricksHost),
       "import.meta.env.VITE_BUZZ_MOBILE_APP_IOS_URL": JSON.stringify(mobileIos),

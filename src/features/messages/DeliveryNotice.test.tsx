@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { DeliveryNotice } from "./DeliveryNotice";
 import type { ChannelMessage } from "../relay/contracts";
-import { OLD_EVENT_NOT_FOUND } from "../relay/outbox";
+import { OLD_EVENT_NOT_FOUND, SENDING_NOW } from "../relay/outbox";
 import { READ_STATE_TIMESTAMP_REFUSAL } from "../relay/read-state-host";
 import { TOO_OLD_TO_RETRY } from "./delivery";
 
@@ -37,8 +37,9 @@ it.each(["sending", "accepted", "unknown", "failed"] as const)(
       <DeliveryNotice row={{ ...row, delivery }} retry={vi.fn()} />,
     );
     const canRetry = delivery === "unknown" || delivery === "failed";
+    // An unsent message says so in sight; an unconfirmed one leaves it to Retry.
     expect(screen.getByRole("status").classList.contains("sr-only")).toBe(
-      canRetry,
+      delivery === "unknown",
     );
     expect(!!screen.queryByRole("button", { name: "Retry" })).toBe(canRetry);
   },
@@ -55,9 +56,7 @@ it("offers Retry as soon as a pending send fails, and stays quiet while unconfir
   view.rerender(
     <DeliveryNotice row={{ ...pending, delivery: "failed" }} retry={retry} />,
   );
-  expect(screen.getByRole("status")).toHaveTextContent(
-    "Couldn’t send this message.",
-  );
+  expect(screen.getByRole("status")).toHaveTextContent("Not sent.");
   expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
   view.rerender(
     <DeliveryNotice row={{ ...pending, delivery: "unknown" }} retry={retry} />,
@@ -75,7 +74,7 @@ it("explains a refused retry and stops offering it until the delivery changes", 
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));
   expect(retry).toHaveBeenCalledOnce();
   expect(screen.getByRole("status")).toHaveTextContent(
-    "Couldn’t send this message. Retry this from the plugin that sent it.",
+    "Not sent. Retry this from the plugin that sent it.",
   );
   expect(screen.getByRole("status")).not.toHaveClass("sr-only");
   expect(
@@ -85,6 +84,49 @@ it("explains a refused retry and stops offering it until the delivery changes", 
     <DeliveryNotice row={{ ...row, delivery: "unknown" }} retry={retry} />,
   );
   expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+});
+
+it("discards an unsent message from this device, and says why a discard failed", async () => {
+  const discard = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("This message changed in another window."))
+    .mockResolvedValueOnce(undefined);
+  render(
+    <DeliveryNotice
+      row={{ ...row, delivery: "failed" }}
+      retry={vi.fn()}
+      discard={discard}
+    />,
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: "Discard from this device" }),
+  );
+  expect(
+    await screen.findByText(/This message changed in another window\./),
+  ).toBeInTheDocument();
+  expect(discard).toHaveBeenCalledWith(row.id);
+});
+
+it("offers Discard on a message still sending, and says when it is being sent right now", async () => {
+  const discard = vi
+    .fn()
+    .mockRejectedValueOnce(new Error(SENDING_NOW))
+    .mockResolvedValueOnce(undefined);
+  render(
+    <DeliveryNotice
+      row={{ ...row, delivery: "sending" }}
+      retry={vi.fn()}
+      discard={discard}
+    />,
+  );
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "Delivery not yet confirmed.",
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: "Discard from this device" }),
+  );
+  expect(await screen.findByText(new RegExp(SENDING_NOW))).toBeInTheDocument();
+  expect(discard).toHaveBeenCalledWith(row.id);
 });
 
 it("shows why a message this device refused as too old can't be retried, with no Retry", () => {
