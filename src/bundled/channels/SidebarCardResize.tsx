@@ -626,6 +626,12 @@ export function SidebarCardResize({
               let pointerY = startY;
               // How far the list has auto-scrolled under the pointer.
               let carried = 0;
+              // Reversing a drag must also hold the space we scrolled into
+              // while the card was growing past the end of the list.
+              const holdAt = (height: number) => {
+                const grown = Math.max(0, carried - roomBelow);
+                setHoldEnd(surface, held + Math.max(0, start + grown - height));
+              };
               let next = start;
               let frame: number | undefined;
               // Where the edge follows the pointer to, with any auto-scroll.
@@ -652,20 +658,17 @@ export function SidebarCardResize({
                   (wanted - velocity) * (1 - Math.exp(-elapsed / ease));
                 const room =
                   velocity > 0
-                    ? next < max
+                    ? next < max && (pointerY > startY || carried < roomBelow)
                     : velocity < 0 && next > min && startScroll + carried > 0;
                 const moving = room && Math.abs(velocity) > settleSpeed;
                 if (moving) {
                   exact += velocity * elapsed;
-                  // Shrinking holds the list height fixed. Only carry scroll
-                  // the list can actually make, even in the bottom edge zone.
-                  if (pointerY <= startY) exact = Math.min(exact, roomBelow);
                   const pixel = window.devicePixelRatio || 1;
                   carried = Math.round(exact * pixel) / pixel;
                 } else velocity = 0;
                 next = edgeAt();
                 rows.style.maxHeight = `${next}px`;
-                setHoldEnd(surface, held + Math.max(0, start - next));
+                holdAt(next);
                 if (!moving && wanted === 0) {
                   last = undefined;
                   return;
@@ -697,10 +700,7 @@ export function SidebarCardResize({
                 const end = settles ? nearest(ends, next) : start;
                 // Hold room for the glide too, so settling upward doesn't slide
                 // the nav down either.
-                setHoldEnd(
-                  surface,
-                  held + Math.max(0, start - Math.min(next, end)),
-                );
+                holdAt(Math.min(next, end));
                 stop.current?.();
                 if (!settles) return apply(rows, size);
                 const target = through(ends, end);
