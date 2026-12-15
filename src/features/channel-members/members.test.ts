@@ -1962,6 +1962,13 @@ it.each([
     interrupt: "shared bytes",
   },
   {
+    applyAll: true,
+    count: 120,
+    outboxRetry: true,
+    hasSuccessor: false,
+    interrupt: "upgrade bytes",
+  },
+  {
     applyAll: false,
     count: 144,
     outboxRetry: true,
@@ -2001,6 +2008,7 @@ it.each([
   async ({ applyAll, count, outboxRetry, hasSuccessor, interrupt }) => {
     const signedRestart =
       interrupt === "signed" || interrupt === "signed expiry";
+    const upgradedJournal = interrupt === "upgrade bytes";
     const recipients = people(
       interrupt === "sign" && !outboxRetry
         ? 4
@@ -2013,6 +2021,16 @@ it.each([
       for (let index = 0; index < count; index++) {
         const predecessor =
           hasSuccessor && index === 1 ? records[0] : undefined;
+        // This older journal has only about 3 KiB left for a message.
+        const sourceLength = upgradedJournal
+          ? index === 28
+            ? 29_600
+            : index > 0 && index < 28
+              ? 30 * 1024
+              : 0
+          : index > 1 && index <= (count > 144 ? 25 : 18)
+            ? 30 * 1024
+            : 0;
         const event = signed(viewer, {
           kind: 9000,
           content: "",
@@ -2026,9 +2044,7 @@ it.each([
             ["role", "member"],
             [
               "migration",
-              index > 1 && index <= (count > 144 ? 25 : 18)
-                ? "m".repeat(30 * 1024)
-                : "example-import",
+              sourceLength ? "m".repeat(sourceLength) : "example-import",
             ],
             ["client-id", crypto.randomUUID()],
           ],
@@ -2108,7 +2124,7 @@ it.each([
       const rows = t.records();
       const current = rows.find((item) => item.event.id === event.id);
       expect(current?.recovery).toBeDefined();
-      if (interrupt === "shared bytes") {
+      if (interrupt === "shared bytes" || upgradedJournal) {
         swappedAtFirstPublish ??= rows.some(
           (item) => item.event.id === original.event.id && item.acknowledged,
         );
@@ -2288,8 +2304,9 @@ it.each([
       expect(t.published.at(-1)?.id).toBe(unfinished);
     } else await Promise.all(start());
     expect(t.members()).toEqual(expect.arrayContaining(recipients));
-    if (interrupt === "shared bytes") {
+    if (interrupt === "shared bytes" || upgradedJournal)
       expect(swappedAtFirstPublish).toBe(true);
+    if (interrupt === "shared bytes") {
       expect(t.records().filter((item) => item.event.kind === 9)).toEqual(
         structuredClone(messages),
       );

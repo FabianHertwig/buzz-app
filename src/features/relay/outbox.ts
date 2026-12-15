@@ -353,18 +353,9 @@ export function createOutbox(
     for (const item of items) {
       let size = sizes.get(item);
       if (size === undefined) {
-        const recovery = item.recovery;
-        // A migration batch can acquire its original event ID on renewal.
-        const lineage =
-          recovery?.value === "1" &&
-          recovery.key.startsWith(migrationBatchRecoveryPrefix) &&
-          item.event.kind === 9000 &&
-          migrationSource(item.event.tags) !== undefined
-            ? item.event.id.length - 1
-            : 0;
         size =
           2 * byteSize(unsigned(item.event)) +
-          (recovery ? byteSize(recovery) + 16 + lineage : 0) +
+          (item.recovery ? byteSize(item.recovery) + 16 : 0) +
           LIFECYCLE_BYTES;
         sizes.set(item, size);
       }
@@ -372,6 +363,16 @@ export function createOutbox(
     }
     return total;
   };
+  const migrationPendingBytes = (items: readonly OutgoingEvent[]) =>
+    items.reduce((size, item) => {
+      // Reserve space for the root event ID in the migration budget.
+      if (
+        item.recovery?.value === "1" &&
+        item.recovery.key.startsWith(migrationBatchRecoveryPrefix)
+      )
+        return size + item.event.id.length - 1;
+      return size;
+    }, pendingSize(items).messages);
   /** Refuse what an allowance cannot hold, before it joins the outbox. */
   const admit = (
     items: readonly OutgoingEvent[],
@@ -1228,8 +1229,8 @@ export function createOutbox(
         : [];
       if (
         migrations.length > Math.max(countLimit, previous.length) ||
-        pendingSize(migrations).messages >
-          Math.max(byteLimit, pendingSize(previous).messages)
+        migrationPendingBytes(migrations) >
+          Math.max(byteLimit, migrationPendingBytes(previous))
       )
         throw new MigrationBudgetFull();
     }
