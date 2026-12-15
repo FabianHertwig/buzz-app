@@ -816,7 +816,8 @@ export type Trigger =
 /** An unaddressed wake with no default posting destination. A harness can
  * retain it in the agent's community session. */
 export type StandaloneTurn<Config = unknown> = Readonly<{
-  /** The watch's or timer's delivery. */
+  /** The watch's or timer's delivery. Its `model` and `effort`, or its
+   * `route`, say what the turn runs on, as for any turn it starts. */
   delivery: Delivery<Config>;
   /** Names the turn, for status views. */
   key: string;

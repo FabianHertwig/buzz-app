@@ -15,6 +15,11 @@ import {
   rememberCommunitySource,
   sessionSource,
 } from "../../features/agent-harness/session-scope";
+import {
+  keptEffort,
+  standaloneOptions,
+  standalonePick,
+} from "../../features/agent-harness/standalone";
 // Turns Agents deliveries into goose turns. Each agent of this type runs in
 // its own `goose-acp` process; a delivery becomes a prompt in the harness format,
 // sent to the agent's ACP session for its conversation; a watch or timer wake
@@ -1388,7 +1393,12 @@ export class GooseRuntime {
       signal.throwIfAborted();
       if (settings.scope === "community")
         return { ok: false, error: COMMUNITY_FORWARDING_UNSUPPORTED };
+      // A forwarded turn always starts one: its route chooses now.
+      const chosen = await abortable(standalonePick(delivery)(), signal);
+      if (!chosen) return { ok: true };
+      const kept = keptEffort(delivery);
       const done = this.forward(entry, agent.key, key, gateway, {
+        ...chosen,
         prompt: async () => {
           if (delivery.current?.() === false) return undefined;
           const text = await prompt();
@@ -1398,7 +1408,7 @@ export class GooseRuntime {
         },
         title: sessionTitle(entry.name, key),
         signal,
-        ...(delivery.synced?.effort ? { kept: delivery.synced.effort } : {}),
+        ...(kept ? { kept } : {}),
       });
       this.notify();
       return done.finally(() => this.notify());
@@ -1464,9 +1474,9 @@ export class GooseRuntime {
                     delivered: () =>
                       entry.project.resolve(undefined, NO_PROJECT),
                     current: () => !signal.aborted && delivery.current(),
-                    ...(delivery.synced?.effort
-                      ? { kept: delivery.synced.effort }
-                      : {}),
+                    // A new turn in the shared session is routed; one
+                    // folded into a running turn keeps that turn's picks.
+                    ...standaloneOptions(delivery),
                   },
                 );
                 if (result.ok && result.answered) answered();
@@ -1491,9 +1501,7 @@ export class GooseRuntime {
               signal,
               title: sessionTitle(entry.name, key),
               current: delivery.current,
-              ...(delivery.synced?.effort
-                ? { kept: delivery.synced.effort }
-                : {}),
+              ...standaloneOptions(delivery),
             },
           );
     this.notify();

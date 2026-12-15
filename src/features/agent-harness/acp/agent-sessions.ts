@@ -1220,7 +1220,8 @@ export class AgentSessions<S = unknown> {
   /** Runs one turn in a new session, then closes it. `label` names it in the
    * snapshot. It gives up, and stops the turn, once `signal` aborts.
    * `prompt` is asked for the turn's text once the session is open, so a turn
-   * that should no longer run by then returns undefined and sends nothing. */
+   * that should no longer run by then returns undefined and sends nothing.
+   * `model`, `effort`, `kept` and `route` are as `deliver` takes them. */
   async runOnce(
     label: string,
     /** Given the session's pinned snapshot, when it has one. */
@@ -1229,12 +1230,18 @@ export class AgentSessions<S = unknown> {
       signal,
       title,
       current,
+      model,
+      effort,
       kept,
+      route,
     }: Readonly<{
       signal?: AbortSignal;
       current?: () => boolean;
       title?: string;
+      model?: string;
+      effort?: string;
       kept?: string;
+      route?: TurnRoute;
     }> = {},
   ): Promise<Settled> {
     if (this.disposed) return this.stopped;
@@ -1245,7 +1252,7 @@ export class AgentSessions<S = unknown> {
     // Pinned like a conversation's, but never an owner: it saves nothing.
     const pinned = this.options.pin?.();
     const claim = pinned && { epoch: 0, pinned };
-    const turn = this.turn(claim, undefined, undefined, undefined, undefined);
+    const turn = this.turn(claim, model, effort, undefined, route);
     const lease = pinned && this.options.process.hold?.(pinned.generation);
     const opening = this.open(
       key,

@@ -283,10 +283,12 @@ record keeps it beside `config` the same way. A catalog share keeps it as
 `model_route` and an exported snapshot as `modelRoute`, with no `model`. Older
 versions run the harness's default. A model saved by an older version takes
 the agent off the route. Before each turn it starts
-while idle in a conversation, Buzz asks `router.select` for one of the
-harness's models and a thinking level. A turn that steers a running one keeps
-its pick, and a failure or no answer within 30 seconds uses the route's
-fallback. The router can ask for the conversation's earlier messages
+while idle in a conversation, and before each watch or timer turn it runs on
+its own, Buzz asks `router.select` for one of the harness's models and a
+thinking level. A model its owner picked on the message that woke it wins over
+the route. A turn that steers a running one keeps its pick, and so does a
+watch or timer turn folded into the community session's running turn. A
+failure or no answer within 30 seconds uses the route's fallback. The router can ask for the conversation's earlier messages
 (`request.history()`) and for what Buzz already holds about the turn
 (`request.context()`): what started it, the agent's instructions, skills and
 workspace, attached files, and the conversation's last routed pick with when

@@ -1952,6 +1952,46 @@ describe("GooseRuntime", () => {
     goose()?.turns[0]?.finish();
   });
 
+  it("runs a timer's one-off turn on its model route's pick", async () => {
+    const written: string[] = [];
+    const f = setup({
+      wrap: (spawn) => async (id, options) => {
+        const process = await spawn(id, options);
+        return {
+          ...process,
+          write: (data: string) => {
+            written.push(data);
+            return process.write(data);
+          },
+        };
+      },
+    });
+    const config = {
+      ...DEFAULT_CONFIG,
+      provider: "openai",
+      model: "route:auto-balanced",
+    };
+    const route = vi.fn(async () => ({ model: "o3" }));
+    const done = f.runtime.runOnce({
+      delivery: { agent: f.agent, channelId: channel, config, route },
+      key: "timer/daily",
+      signal: new AbortController().signal,
+      prompt: async () => "Post the daily summary.",
+    } as unknown as Parameters<GooseRuntime["runOnce"]>[0]);
+    await vi.waitFor(() => expect(f.goose()?.turns).toHaveLength(1));
+    expect(route).toHaveBeenCalledTimes(1);
+    expect(written.some((data) => data.includes("route:"))).toBe(false);
+    expect(
+      written.some(
+        (data) =>
+          data.includes('"method":"session/set_config_option"') &&
+          data.includes('"o3"'),
+      ),
+    ).toBe(true);
+    f.goose()?.turns[0]?.finish();
+    await done;
+  });
+
   it("sends nothing when its model route's choice was stopped", async () => {
     const { deliver, goose } = setup();
     const config = { ...DEFAULT_CONFIG, model: "route:auto-balanced" };

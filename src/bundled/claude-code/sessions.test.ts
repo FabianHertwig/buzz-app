@@ -1014,6 +1014,37 @@ it("runs a one-off turn in a new session that is never saved", async () => {
   expect(store.get("timer/a #1")).toBeUndefined();
 });
 
+it("runs a one-off turn on the pick it asks for once it has its prompt", async () => {
+  const { pool, claudes } = sessions();
+  const prompt = vi.fn(() => "wake");
+  const pick = vi.fn(async () => {
+    expect(prompt).toHaveBeenCalled();
+    return { model: "haiku", effort: "low" };
+  });
+  await expect(
+    pool.runOnce("timer/a", prompt, undefined, undefined, pick),
+  ).resolves.toEqual({ ok: true });
+  const claude = claudes().find((process) => process.prompts.includes("wake"));
+  expect(claude?.models).toEqual(["haiku"]);
+  expect(claude?.efforts).toEqual(["low"]);
+  expect(pick).toHaveBeenCalledTimes(1);
+});
+
+it("sends nothing for a one-off turn whose pick was stopped", async () => {
+  const { pool, claudes } = sessions();
+  await expect(
+    pool.runOnce(
+      "timer/a",
+      () => "wake",
+      undefined,
+      undefined,
+      async () => undefined,
+    ),
+  ).resolves.toEqual({ ok: true });
+  expect(claudes().flatMap((process) => process.prompts)).toEqual([]);
+  expect(claudes().every((process) => process.killed)).toBe(true);
+});
+
 it("tells which one-off turn a new session was started for", async () => {
   const started = vi.fn();
   const { pool } = sessions({ started });

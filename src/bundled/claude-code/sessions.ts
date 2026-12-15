@@ -652,12 +652,14 @@ export class AgentSessions {
    * a process is ready, so a turn that should no longer run by then returns
    * undefined and sends nothing. It settles only when its process has exited,
    * so it shows as working while it may still be working. `attribute` sets
-   * its attribution, with nothing saved to bind. */
+   * its attribution, with nothing saved to bind. `pick` is asked for the
+   * turn's model and effort once it has its text; undefined sends nothing. */
   async runOnce(
     label: string,
     prompt: () => string | undefined | Promise<string | undefined>,
     signal?: AbortSignal,
     attribute?: Attribute,
+    pick: () => Promise<TurnPick | undefined> = async () => ({}),
   ): Promise<Settled> {
     if (this.disposed) return { ok: false, error: "Claude was stopped" };
     if (signal?.aborted) return { ok: false, error: message(signal.reason) };
@@ -689,6 +691,8 @@ export class AgentSessions {
       this.once.set(key, live);
       const text = await abortable(Promise.resolve(prompt()), signal);
       if (text === undefined || this.disposed) return { ok: true };
+      const chosen = await abortable(pick(), signal);
+      if (!chosen || this.disposed) return { ok: true };
       if (attribute)
         await abortable(attribute(live.process, undefined), signal);
       const note = live.process.mcp
@@ -698,7 +702,7 @@ export class AgentSessions {
           )
         : "";
       return await abortable(
-        live.process.send(note ? `${note}\n\n${text}` : text),
+        live.process.send(note ? `${note}\n\n${text}` : text, chosen),
         signal,
       );
     } catch (error) {

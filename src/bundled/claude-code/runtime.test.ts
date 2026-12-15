@@ -1614,6 +1614,25 @@ it("refuses a watch's standalone turn on a synced effort its model lacks", async
   expect(claudes().some((process) => process.prompts.length)).toBe(true);
   runtime.dispose();
 });
+it("runs a watch's standalone turn on its model route's pick, not its synced effort", async () => {
+  const { runtime, claudes, agent } = setup();
+  const config = { ...DEFAULT_CONFIG, model: "haiku", effort: "medium" };
+  runtime.sync([{ pubkey: self, config } as Agent]);
+  const route = vi.fn(async () => ({ model: "opus", effort: "high" }));
+  await expect(
+    runtime.runOnce({
+      delivery: { agent, config, synced: { effort: "medium" }, route },
+      key: "watch",
+      signal: new AbortController().signal,
+      prompt: () => "check the build",
+    } as unknown as Parameters<typeof runtime.runOnce>[0]),
+  ).resolves.toMatchObject({ ok: true });
+  const ran = claudes().find((process) => process.prompts.length);
+  expect(ran?.models).toEqual([expect.stringContaining("opus")]);
+  expect(ran?.efforts).toEqual(["high"]);
+  expect(route).toHaveBeenCalledTimes(1);
+  runtime.dispose();
+});
 it("checks a watch's synced effort against a model synced during the check", async () => {
   let start!: () => void;
   const starting = new Promise<void>((resolve) => {

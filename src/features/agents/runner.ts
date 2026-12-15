@@ -4413,28 +4413,24 @@ export class AgentRunners {
         signal,
       );
       const owned = await pickFor(job.trigger, agent, type);
-      // A watch or timer run as a standalone turn keeps its own picks: the
-      // harness starts it on its default, so no route chooses for it.
-      const runsAlone = !addressed(trigger) && !anchor && !!type.runOnce;
-      const choose = runsAlone
-        ? undefined
-        : await this.host.route?.(
-            agent,
-            type,
-            trigger,
-            trigger.type === "mention"
-              ? {
-                  channelId: job.channelId ?? channelOf(trigger.event) ?? "",
-                  root:
-                    threadReference(trigger.event)?.rootId ?? trigger.event.id,
-                }
-              : anchor && {
-                  channelId: anchor.channel,
-                  ...(anchor.root ? { root: anchor.root } : {}),
-                },
-            owned,
-            signal,
-          );
+      // A watch or timer run as a standalone turn is routed too: its harness
+      // asks the route as the one-off turn starts.
+      const choose = await this.host.route?.(
+        agent,
+        type,
+        trigger,
+        trigger.type === "mention"
+          ? {
+              channelId: job.channelId ?? channelOf(trigger.event) ?? "",
+              root: threadReference(trigger.event)?.rootId ?? trigger.event.id,
+            }
+          : anchor && {
+              channelId: anchor.channel,
+              ...(anchor.root ? { root: anchor.root } : {}),
+            },
+        owned,
+        signal,
+      );
       // The harness's Stop for this request, once it offers one.
       let harnessStop: (() => Promise<void>) | undefined;
       let selecting = false;

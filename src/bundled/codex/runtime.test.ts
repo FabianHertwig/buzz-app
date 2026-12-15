@@ -3595,6 +3595,34 @@ it("starts a routed turn on its route's choice, and nothing when it was stopped"
   // The next turn Codex starts is the plain one.
   expect(JSON.stringify(f.starts()[1]?.params)).toContain("@Codex next");
 });
+it("runs a watch's one-off turn on its model route's choice", async () => {
+  const f = fixture();
+  f.attention.on = true;
+  const watch = {
+    type: "event",
+    enabled: true,
+    interest_id: "default",
+    since: 0,
+    channels: "all",
+    kinds: [9],
+  } as const;
+  f.objects.set("watch/deploys", watch);
+  const base = f.delivery("someone else's message");
+  if (base.trigger.type !== "mention") throw new Error("Expected mention");
+  const event = { ...base.trigger.event, pubkey: "f".repeat(64) };
+  const route = vi.fn(async () => ({ model: "deep-model", effort: "xhigh" }));
+  f.wake({
+    ...base,
+    route,
+    trigger: { type: "watch", event, slug: "watch/deploys", watch },
+  });
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  expect(route).toHaveBeenCalledTimes(1);
+  expect(f.starts()[0]?.params).toMatchObject({
+    model: "deep-model",
+    effort: "xhigh",
+  });
+});
 it("shows a saved route no router offers as Codex's default", async () => {
   const f = fixture();
   const agent = {

@@ -4675,6 +4675,75 @@ it("lets the owner stop a model route while it chooses, running nothing", async 
   expect(asked?.aborted).toBe(true);
 });
 
+it("lets a model route choose for a timer run as a standalone turn", async () => {
+  vi.useFakeTimers({ now: 1_000_000 });
+  try {
+    const turns: StandaloneTurn<Config>[] = [];
+    const { service, ctx, run } = await setup({
+      currentModel: "route:auto",
+      runOnce: async (turn) => {
+        turns.push(turn);
+        return { ok: true };
+      },
+    });
+    const select = vi.fn(async (_request: ModelRouteRequest) => ({
+      model: "deep",
+      effort: "max",
+    }));
+    ctx
+      .extend({
+        pluginOwner: bundledOwner(
+          Object.freeze({ id: "org.example", revision: "bundled" }),
+        ),
+      })
+      .agents.registerModelRouter({
+        id: "router",
+        routes: (harness) =>
+          harness === "echo"
+            ? { routes: [{ id: "auto", label: "Auto" }] }
+            : undefined,
+        select,
+      });
+    await service.create({ type: "example/echo", name: "Echo" });
+    await service.save(bot, { attentionEnabled: true });
+    await service.save(bot, {
+      attention: {
+        "watch/tick": {
+          type: "timer",
+          interest_id: "default",
+          prompt: "Check the build",
+          enabled: true,
+          interval_secs: 60,
+          armed_at: 1_000,
+          max_occurrences: 1,
+          expires_at: null,
+        },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    const { delivery } = turns[0] ?? {};
+    // Nothing is chosen until the harness starts the one-off turn.
+    expect(delivery?.model).toBeUndefined();
+    expect(select).not.toHaveBeenCalled();
+    await expect(delivery?.route?.()).resolves.toEqual({
+      model: "deep",
+      effort: "max",
+    });
+    expect(select).toHaveBeenCalledWith(
+      expect.objectContaining({ harness: "echo", route: "auto" }),
+    );
+    const [request] = select.mock.calls[0] ?? [];
+    expect(request?.prompt).toBe("Check the build");
+    await expect(request?.context()).resolves.toMatchObject({
+      trigger: "timer",
+    });
+    expect(run).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("gives a model route the turn's context and its conversation's last routed turn", async () => {
   const earlier = (
     id: string,

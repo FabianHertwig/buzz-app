@@ -68,6 +68,7 @@ import {
   startingFolder,
 } from "../../features/agents/conversation-folders";
 import { soloChat } from "../../features/agents/solo-chat";
+import { standaloneOptions } from "../../features/agent-harness/standalone";
 import { sessionPrompts } from "../../features/agents/session-prompts";
 import { localStore, type AgentStore } from "../../features/agents/store";
 import type { Host } from "../../features/host/service";
@@ -716,7 +717,7 @@ export class AcpRuntime {
       {
         signal,
         current: delivery.current,
-        ...(delivery.synced?.effort ? { kept: delivery.synced.effort } : {}),
+        ...standaloneOptions(delivery),
       },
     );
     this.notify();
