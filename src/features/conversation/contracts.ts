@@ -530,7 +530,7 @@ export type ConversationExtensions = Readonly<{
   composerDefaults?: ContributionReader<ComposerDefault>;
 }>;
 /** Who a conversation's top-level composer starts addressed to, such as the
- * agent that leads a channel. While the composer holds nothing the viewer
+ * agent a channel is assigned to. While the composer holds nothing the viewer
  * typed, edited or attached, Buzz tags this recipient instead of the agents
  * the viewer's latest top-level message notified, and tags it again after a
  * send that left the next message addressed to no one. Until the viewer
@@ -791,7 +791,7 @@ export type ComposerCompletion = Readonly<{
 export type PageTabTarget = {
   channelId: string;
   threadId?: string;
-  /** Invocation branch within threadId, for a page-owned task conversation. */
+  /** Invocation branch within threadId, for a page-owned conversation. */
   subthreadId?: string;
   messageId?: string;
   unreadSince?: number;
@@ -910,7 +910,7 @@ export type ConversationWorkspaceProps = {
   replyHold?: boolean;
   /** Who the workspace's main composer, in the thread or channel that
    * `target` names, starts addressed to: a pubkey, such as the agent working
-   * on the page's task. It is treated like a `ComposerDefault`, ahead of any
+   * on the page's subject. It is treated like a `ComposerDefault`, ahead of any
    * plugin's: the composer tags it while it holds nothing the viewer typed,
    * edited or attached, follows a changed value, and tags it again after a
    * send that addressed no one. A saved draft keeps its own recipients.

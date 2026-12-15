@@ -747,17 +747,17 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     if (!event && !soloChannelMetadata(metadata as RelayEvent))
       throw new Error("thread is required outside a Solo chat.");
     const same = channel === context.channel;
-    const task =
+    const routed =
       event &&
       ((same && !!context.sourceRoot && event.id === context.root) ||
-        client.isTaskThread?.(channel, event.id));
-    const root = event && (task ? event.id : rootOf(event));
+        client.isRoutedSubthread?.(channel, event.id));
+    const root = event && (routed ? event.id : rootOf(event));
     // A conversation with no thread is the whole channel, unless the host
     // says this channel's threads have sessions of their own.
     const rootless = same && !context.root && !context.wholeChannel;
     const apart = rootless ? client.threadsApart?.(channel) : undefined;
     const whole =
-      !task && (context.wholeChannel || (!context.root && apart !== true));
+      !routed && (context.wholeChannel || (!context.root && apart !== true));
     if (same && (whole || root === context.root))
       throw new Error(
         rootless && client.threadsApart && apart === undefined
@@ -887,7 +887,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       );
     const audienceTags = [...audienceOf(args), ...requestOf(args)];
     const thread = reply ? await tools.threadTags(reply, channel) : [];
-    // The thread a reply joins: its reply link, which names the task
+    // The thread a reply joins: its reply link, which names the routed
     // subthread rather than the physical root.
     const joined = thread.find(([, , , marker]) => marker === "reply")?.[1];
     return post(tools, channel, args, thread, audienceTags, joined);
@@ -919,10 +919,10 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
             ["e", parent, "", "reply"],
           ],
       audienceTags,
-      // Under the task message, or any message below it, the reply is in
-      // the task's own subthread. Unsure is no.
+      // Under the routed subthread's anchor, or any message below it, the
+      // reply is in that subthread. Unsure is no.
       parent === context.root ||
-        (target && (await tools.inTaskSubthread(target, channel)))
+        (target && (await tools.inRoutedSubthread(target, channel)))
         ? context.root
         : root,
     );
@@ -1195,7 +1195,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       if (!channel) throw new Error("channel is required here.");
       const sourceRoot = root === context.root ? context.sourceRoot : undefined;
       if (sourceRoot && channel !== context.channel)
-        throw new Error("The task thread is in a different channel.");
+        throw new Error("The routed subthread is in a different channel.");
       max = bound(limit, 100, 500);
       // The root comes on the first page only, apart from the replies' limit
       // and cursor.
@@ -1204,7 +1204,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
           kinds: THREAD,
           "#h": [channel],
           "#e": [sourceRoot ?? root],
-          // The task anchor may also be returned by the physical reply query.
+          // The subthread anchor may also be returned by the physical reply query.
           limit: max + (sourceRoot ? 2 : 1),
           ...cursor,
         },
@@ -1267,7 +1267,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       scope.root ? `thread ${scope.root} in ${channel}` : `channel ${channel}`,
       ...lines,
       ...(branch?.incomplete
-        ? ["Some replies could not be verified as part of this task."]
+        ? ["Some replies could not be verified as part of this subthread."]
         : []),
       last && found.length > max
         ? `Older ${noun} remain; continue with ${JSON.stringify({ ...more, before: last.created_at, before_id: last.id })}`
@@ -2561,35 +2561,37 @@ class Tools {
   /** The e-tag of a `send` reply to `parent`: a reply to any message in a
    * thread is a reply to the thread's root. */
   async threadTags(parent: string, channel: string) {
-    const { channel: taskChannel, root: anchor, sourceRoot } = this.context;
+    const { channel: routedChannel, root: anchor, sourceRoot } = this.context;
     const target = parent === anchor ? undefined : await this.event(parent);
     if (anchor && sourceRoot) {
-      const taskTags = [
+      const subthreadTags = [
         ["e", sourceRoot, "", "root"],
         ["e", anchor, "", "reply"],
       ];
       if (!target) {
-        if (channel !== taskChannel)
-          throw new Error("The task thread is in a different channel.");
-        return taskTags;
+        if (channel !== routedChannel)
+          throw new Error("The routed subthread is in a different channel.");
+        return subthreadTags;
       }
-      const inTask = await this.inTaskSubthread(target, channel);
-      if (inTask) return taskTags;
-      if (inTask === undefined)
-        throw new Error("Could not verify the task reply's parent thread.");
+      const inSubthread = await this.inRoutedSubthread(target, channel);
+      if (inSubthread) return subthreadTags;
+      if (inSubthread === undefined)
+        throw new Error(
+          "Could not verify that the reply's parent is in the routed subthread.",
+        );
     }
     return [["e", target ? rootOf(target) : parent, "", "reply"]];
   }
 
-  /** Whether `target`, in `channel`, sits in the session's task subthread:
+  /** Whether `target`, in `channel`, sits in the session's routed subthread:
    * under its anchor message rather than elsewhere in the physical thread.
    * Undefined when the relay could not show the whole branch. */
-  async inTaskSubthread(target: BuzzEvent, channel: string) {
-    const { channel: taskChannel, root: anchor, sourceRoot } = this.context;
+  async inRoutedSubthread(target: BuzzEvent, channel: string) {
+    const { channel: routedChannel, root: anchor, sourceRoot } = this.context;
     if (
       !anchor ||
       !sourceRoot ||
-      channel !== taskChannel ||
+      channel !== routedChannel ||
       tag(target, "h") !== channel ||
       threadReference(target)?.rootId !== sourceRoot
     )

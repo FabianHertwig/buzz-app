@@ -1714,7 +1714,7 @@ export class AgentsService extends Service implements Agents {
           throw new Error("The community session is not ready");
         return snapshot.session.profiles.verifiedAuthority?.();
       },
-      isTaskThread: (agent, channelId, root) =>
+      isRoutedSubthread: (agent, channelId, root) =>
         this.sessionAdmissions.routed(agent.key, agent.type, {
           channelId,
           root,

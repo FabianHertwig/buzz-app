@@ -508,6 +508,43 @@ wire body), for a withdrawal that would drop `message-data`, for a message that
 shows its agent owner's edit, and when the read fails. It resolves to the
 edit's event ID; delivery follows the outbox like any edit.
 
+### Send a message that waits for the relay
+
+`session.outbox.send` fails a message when the relay does not answer within
+the attempt's deadline, and a person then presses Retry. A send that no one is
+watching, such as a prompt a plugin queues for an agent from a background job,
+can use `session.outbox.sendWaiting` on hosts that have it:
+
+```ts
+const { outbox } = ctx.relay.snapshot().session;
+const id = outbox?.sendWaiting
+  ? outbox.sendWaiting(input, recovery, active)
+  : outbox?.send(input, recovery, active);
+```
+
+The arguments are those of `send`. The host saves the message on the device
+and returns its event ID without a relay call. Before publishing, it runs the
+same checks as `send`: for a message that addresses people, the channel must
+be writable here and everyone addressed must be a member, both in what this
+device knows and in a membership list read from the relay for this attempt.
+While the relay cannot answer, the message stays `sending`, the host asks
+again with backoff, and nothing is published. It becomes `failed` only on a
+definite answer, such as: someone addressed is not a member, this device
+cannot tell that the channel is writable, the relay denies the read or
+refuses the event, or `active()` returns false. `dismiss` removes a message
+that is still waiting, and it is never published after that; pass the
+message's `recovery` when it has one. Once the checks pass, the message is
+published once and follows the outbox like any send.
+
+The event keeps the time it was queued, and a relay refuses an event older
+than 15 minutes. A message that waits that long becomes `failed` without being
+published; queue a new one if it still matters. After a reload the entry is
+restored like any unconfirmed send and does not publish by itself; `retry`
+makes it wait again, inside the same 15 minutes. A restored entry that
+reaches the limit stays unconfirmed, because its earlier attempt may have
+arrived; after the limit, `retry` is an ordinary send. Older hosts omit
+`sendWaiting`.
+
 ### Customize a thread-title gutter mark
 
 On hosts with `ctx.conversation.registerGutterMark`, a plugin can supply a kind

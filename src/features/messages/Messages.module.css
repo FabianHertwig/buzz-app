@@ -5311,9 +5311,20 @@ html[data-keyboard-navigation]
 }
 
 /* Virtua's layout containment gives every item its own stacking context.
-   A seam's overflowing mark must paint and hit-test above adjacent messages. */
+   A seam's overflowing mark must paint and hit-test above adjacent messages.
+   Keep the item wrapper transparent to pointers so a divider-led gutter item
+   below cannot intercept events over an earlier seam mark, and restore
+   hit-testing on the mark and its expanded tray unless Virtua suppresses list
+   pointers while scrolling. */
 .feed ol > li:has([data-gutter-run]) {
   z-index: 2;
+  pointer-events: none;
+}
+.feed
+  ol:not([style*="pointer-events: none"])
+  [data-gutter-run]
+  > :is([data-gutter-side], [data-gutter-tray]) {
+  pointer-events: auto;
 }
 
 /* A message's photos and videos in rows of the rail's large height, which

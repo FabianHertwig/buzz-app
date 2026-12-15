@@ -171,6 +171,7 @@ import {
   PublishRejected,
   browserOutboxStorage,
   createOutbox,
+  PublishDeferred,
   type OutboxStorage,
   type OutgoingEvent,
 } from "./outbox";
@@ -497,8 +498,9 @@ export function createRelaySession(
             onReceipt: (event, message) => workflows.receipt(event, message),
             // A chat this device is starting takes its events once the relay
             // has its create; its local agents hear its owner's messages now.
-            // The start's own create and member adds never wait.
-            holdPublish: (event) => {
+            // The start's own create and member adds never wait. A waiting
+            // send can still be withdrawn, so its agents hear only its echo.
+            holdPublish: (event, waits) => {
               if (event.kind === 9007 || event.kind === 9000) return;
               const id = event.tags.find(([name]) => name === "h")?.[1];
               if (!id) return;
@@ -507,10 +509,10 @@ export function createRelaySession(
                 event.kind === 9 ? channelWrites.prepareOpening(id) : undefined;
               if (opening) return opening;
               const ready = channelWrites.starting(id);
-              if (ready && event.kind === 9) hearStarting(event, id);
+              if (ready && event.kind === 9 && !waits) hearStarting(event, id);
               return ready;
             },
-            preparePublish: async (event, signal) => {
+            preparePublish: async (event, signal, waits) => {
               validateChannelWrite(event);
               workflows.validate(event);
               if (event.kind === 40100) {
@@ -523,6 +525,7 @@ export function createRelaySession(
               const checkMentions = await prepareMentionPublication(
                 event,
                 signal,
+                waits,
               );
               return () => {
                 validateChannelWrite(event);
@@ -2122,16 +2125,21 @@ export function createRelaySession(
     // Publication still reads the roster fresh (preflightMentions).
     const partners = dmPartners(channelId);
     const addressesPartnerOnly = pubkeys.every((key) => partners.includes(key));
+    const refresh = "Refresh channel membership before mentioning anyone";
     if (
       closed ||
       !channels.canWrite(channelId) ||
       !channel?.members ||
-      channel.archived ||
-      (transport?.subscribe &&
-        liveSnapshot.status !== "connected" &&
-        !addressesPartnerOnly)
+      channel.archived
     )
-      throw new Error("Refresh channel membership before mentioning anyone");
+      throw new Error(refresh);
+    // The stream returns on its own, so a waiting send can check again later.
+    if (
+      transport?.subscribe &&
+      liveSnapshot.status !== "connected" &&
+      !addressesPartnerOnly
+    )
+      throw new PublishDeferred(refresh);
     if (pubkeys.some((key) => !hasMember(channel.members, key)))
       throw new Error(
         "A selected recipient is no longer a channel member; remove them or refresh membership",
@@ -2251,9 +2259,12 @@ export function createRelaySession(
       recipients.map((tag) => tag[1] ?? ""),
     );
   }
+  /** `waits`: the send repeats a check that has no answer yet, so only a
+   * definite answer rejects it. Every other send is rejected either way. */
   async function prepareMentionPublication(
     event: RelayEvent,
     signal: AbortSignal,
+    waits: boolean,
   ) {
     if (event.kind !== 9 || !event.tags.some(([name]) => name === "p")) return;
     // A stream may have missed membership changes. Neither AUTH nor a cached
@@ -2261,37 +2272,43 @@ export function createRelaySession(
     const generation = liveGeneration;
     const epoch = accessEpoch;
     const cleared = cacheClearEpoch;
+    const rejected = (error: unknown) =>
+      waits && error instanceof PublishDeferred
+        ? error
+        : new PublishRejected(
+            error instanceof Error
+              ? error.message
+              : "Mention rejected before dispatch",
+          );
     try {
-      await preflightMentions(event, signal);
+      await preflightMentions(event, signal, waits);
     } catch (error) {
-      throw new PublishRejected(
-        error instanceof Error
-          ? error.message
-          : "Mention rejected before dispatch",
-      );
+      throw rejected(error);
     }
     return () => {
-      if (
-        closed ||
-        generation !== liveGeneration ||
-        epoch !== accessEpoch ||
-        cleared !== cacheClearEpoch
-      )
-        throw new PublishRejected(
-          "Channel membership changed during mention verification; retry",
-        );
       try {
+        if (
+          closed ||
+          generation !== liveGeneration ||
+          epoch !== accessEpoch ||
+          cleared !== cacheClearEpoch
+        )
+          throw new PublishDeferred(MEMBERSHIP_MOVED);
         validateMentionEvent(event);
       } catch (error) {
-        throw new PublishRejected(
-          error instanceof Error
-            ? error.message
-            : "Mention rejected before dispatch",
-        );
+        throw rejected(error);
       }
     };
   }
-  async function preflightMentions(event: EventData, signal?: AbortSignal) {
+  const MEMBERSHIP_MOVED =
+    "Channel membership changed during mention verification; retry";
+  /** `waits`: a failed read has no answer yet, and the read takes the
+   * background lane, where it never delays what a person is waiting for. */
+  async function preflightMentions(
+    event: EventData,
+    signal?: AbortSignal,
+    waits = false,
+  ) {
     validateMentionEvent(event);
     if (event.kind !== 9 || !event.tags.some(([name]) => name === "p")) return;
     if (!transport) throw new Error("Relay is unavailable");
@@ -2300,18 +2317,30 @@ export function createRelaySession(
     const epoch = accessEpoch;
     const generation = liveGeneration;
     const cleared = cacheClearEpoch;
-    const events = await requests.reader.read(
-      [
+    const events = await requests.reader
+      .read(
+        [
+          {
+            kinds: [39002],
+            consistency: "strong",
+            authors: [transport.relayAuthor],
+            "#d": [channelId],
+            limit: 1,
+          },
+        ],
         {
-          kinds: [39002],
-          consistency: "strong",
-          authors: [transport.relayAuthor],
-          "#d": [channelId],
-          limit: 1,
+          ...(signal ? { signal } : {}),
+          priority: waits ? "background" : "foreground",
+          fresh: true,
         },
-      ],
-      { ...(signal ? { signal } : {}), priority: "foreground", fresh: true },
-    );
+      )
+      .catch((error: unknown) => {
+        if (!waits || closed || signal?.aborted || !isTransientFailure(error))
+          throw error;
+        throw new PublishDeferred(
+          error instanceof Error ? error.message : "Relay read failed",
+        );
+      });
     signal?.throwIfAborted();
     if (
       closed ||
@@ -2319,9 +2348,7 @@ export function createRelaySession(
       generation !== liveGeneration ||
       cleared !== cacheClearEpoch
     )
-      throw new Error(
-        "Channel membership changed during mention verification; retry",
-      );
+      throw new PublishDeferred(MEMBERSHIP_MOVED);
     // Transport verifies signatures. Require positive evidence at this exact
     // authority/coordinate; an empty or failed read is unknown, never permission.
     const roster = events[0];

@@ -122,15 +122,15 @@ if that desktop app is up and running.
   to the main sidebar.
 - **Threads and tabs**: threads, Canvas, profiles and link panels open by default
   as a sheet over the conversation's message box; Back or **X** closes it (on a
-  page such as a task page, only **X** does: Back leaves the page). **Move to
+  plugin page with its own conversation, only **X** does: Back leaves the page). **Move to
   side panel** on the sheet moves its content into a tab on the right. To open them as tabs
   instead, set **Settings → Appearance → Open threads in** to **Side pane** or
   **Main pane**. A thread opened from the side pane, as from a link in a thread
   or canvas there or from **Pinned messages**, opens as a tab in its channel's
   side pane, not as a sheet, and a sheet already open stays. A link in a
   conversation to a thread in another channel opens that thread over the
-  conversation you are in. A page with a conversation of its own, such as a
-  task's, shows its threads, and messages it opens, in a sheet over its own
+  conversation you are in. A page with a conversation of its own, such as one a
+  plugin adds, shows its threads, and messages it opens, in a sheet over its own
   message box, so you stay on the page. A thread another page opens, such as
   a plugin's link to a message, returns you to that page when you close it.
   The channel's name at the top of a thread shown
@@ -877,11 +877,12 @@ the decision; agents can read recent decisions with `smart_routing_log`.
   **Acknowledge** and **Resolve** on a PagerDuty incident, which run as you
   through the community's sign-in server. Where a community runs a webhook
   gateway, the **Webhooks** page lists them, and its **Create a webhook**
-  keyboard shortcut creates one and shows its URL. Open a webhook you own to
-  edit its expressions, reset its signing secret or delete it. The **Webhooks**
-  button in a channel's header chooses which integrations post there and
-  filters them. Both need Buzz desktop, and creating a webhook needs the
-  community to have a sign-in server.
+  keyboard shortcut creates one and shows its URL. In **Advanced formatting**,
+  preview a **Message data expression** with a sample payload before creating
+  the webhook. Open a webhook you own to edit its expressions, reset its
+  signing secret or delete it. The **Webhooks** button in a channel's header
+  chooses which integrations post there and filters them. Both need Buzz
+  desktop, and creating a webhook needs the community to have a sign-in server.
 
 ## Troubleshooting
 

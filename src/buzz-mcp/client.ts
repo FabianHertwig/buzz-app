@@ -158,7 +158,9 @@ export interface BuzzClient {
    * cannot tell yet. Unless it says yes, a conversation with no thread is the
    * whole channel. */
   threadsApart?(channel: string): boolean | undefined;
-  /** An exact, saved task anchor for this agent. */
+  /** An exact, saved routed-subthread anchor for this agent. */
+  isRoutedSubthread?(channel: string, root: string): boolean;
+  /** @deprecated Use `isRoutedSubthread`; kept for plugins written against older hosts. */
   isTaskThread?(channel: string, root: string): boolean;
   /** Whether a mention of the agent's owner in this conversation (`root`
    * names its thread as the message's own tags do, or the message itself; a

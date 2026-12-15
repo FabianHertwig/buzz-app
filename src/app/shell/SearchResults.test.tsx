@@ -13298,13 +13298,13 @@ it("ranks a plugin's search group by its best name, exact names first, and opens
     },
   });
   const scope = { viewer: viewer.pubkey, communityOrigin: "wss://relay.test" };
-  const target = (taskId: string) => ({
+  const target = (docId: string) => ({
     version: 1 as const,
     kind: "page" as const,
-    pluginId: "example.tasks",
-    pageId: "task",
+    pluginId: "example.docs",
+    pageId: "doc",
     scope,
-    route: { version: 1, params: { taskId } },
+    route: { version: 1, params: { docId } },
   });
   const search = vi.fn(() => ({
     items: [
@@ -13314,11 +13314,11 @@ it("ranks a plugin's search group by its best name, exact names first, and opens
     ],
   }));
   const entry = {
-    key: "example.tasks/tasks",
-    pluginId: "example.tasks",
+    key: "example.docs/docs",
+    pluginId: "example.docs",
     revision: "one",
-    id: "tasks",
-    title: "Tasks",
+    id: "docs",
+    title: "Docs",
     search,
   };
   const open = vi.fn();
@@ -13343,9 +13343,9 @@ it("ranks a plugin's search group by its best name, exact names first, and opens
   );
   try {
     const { rerender } = render(results("release"));
-    const tasks = await screen.findByRole("group", { name: "Tasks" });
+    const docs = await screen.findByRole("group", { name: "Docs" });
     expect(
-      within(tasks)
+      within(docs)
         .getAllByRole("option")
         .map((option) => option.textContent),
     ).toEqual([
@@ -13356,22 +13356,22 @@ it("ranks a plugin's search group by its best name, exact names first, and opens
     const groups = within(screen.getByRole("listbox"))
       .getAllByRole("group")
       .map((group) => group.getAttribute("aria-label"));
-    expect(groups.indexOf("Tasks")).toBeLessThan(groups.indexOf("Pages"));
+    expect(groups.indexOf("Docs")).toBeLessThan(groups.indexOf("Pages"));
     fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
       key: "Enter",
     });
     expect(open).toHaveBeenCalledExactlyOnceWith(
       entry,
       expect.objectContaining({
-        pluginId: "example.tasks",
-        pageId: "task",
-        route: { version: 1, params: { taskId: "b" } },
+        pluginId: "example.docs",
+        pageId: "doc",
+        route: { version: 1, params: { docId: "b" } },
       }),
     );
     // A question for an agent asks no plugin.
     rerender(results("ask: release"));
     await waitFor(() =>
-      expect(screen.queryByRole("group", { name: "Tasks" })).toBeNull(),
+      expect(screen.queryByRole("group", { name: "Docs" })).toBeNull(),
     );
     expect(search).toHaveBeenCalledOnce();
   } finally {
@@ -13398,8 +13398,8 @@ it("leaves plugin groups and inline settings to plain text, not a filter being t
         target: {
           version: 1 as const,
           kind: "page" as const,
-          pluginId: "example.tasks",
-          pageId: "task",
+          pluginId: "example.docs",
+          pageId: "doc",
           scope,
           route: { version: 1, params: {} },
         },
@@ -13425,11 +13425,11 @@ it("leaves plugin groups and inline settings to plain text, not a filter being t
       supplements={{
         entries: [
           {
-            key: "example.tasks/tasks",
-            pluginId: "example.tasks",
+            key: "example.docs/docs",
+            pluginId: "example.docs",
             revision: "one",
-            id: "tasks",
-            title: "Tasks",
+            id: "docs",
+            title: "Docs",
             search,
           },
         ],
@@ -13443,7 +13443,7 @@ it("leaves plugin groups and inline settings to plain text, not a filter being t
   );
   try {
     const { rerender } = render(results("usage"));
-    await screen.findByRole("group", { name: "Tasks" });
+    await screen.findByRole("group", { name: "Docs" });
     expect(screen.getByRole("group", { name: "Plugins" })).toBeVisible();
     // A bare filter, before or after its picker closes, and a filter's name
     // of three or more letters, part or whole.
@@ -13451,7 +13451,7 @@ it("leaves plugin groups and inline settings to plain text, not a filter being t
       rerender(results(query));
       await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
       expect(screen.queryByRole("group", { name: "Plugins" })).toBeNull();
-      expect(screen.queryByRole("group", { name: "Tasks" })).toBeNull();
+      expect(screen.queryByRole("group", { name: "Docs" })).toBeNull();
     }
     expect(search.mock.calls.map(([{ query }]) => query)).toEqual(["usage"]);
   } finally {
@@ -13464,13 +13464,13 @@ it.each([
   {
     when: "Chats is the only exact built-in group",
     channel: "release notes",
-    order: ["Tasks", "Chats", "Channels"],
+    order: ["Docs", "Chats", "Channels"],
     opens: "plugin",
   },
   {
     when: "a channel also has the exact name",
     channel: "release",
-    order: ["Chats", "Channels", "Tasks"],
+    order: ["Chats", "Channels", "Docs"],
     opens: "chat",
   },
 ] as const)(
@@ -13504,11 +13504,11 @@ it.each([
     };
     let answer = (_: SearchSupplementResult) => {};
     const entry = {
-      key: "example.tasks/tasks",
-      pluginId: "example.tasks",
+      key: "example.docs/docs",
+      pluginId: "example.docs",
       revision: "one",
-      id: "tasks",
-      title: "Tasks",
+      id: "docs",
+      title: "Docs",
       search: () =>
         new Promise<SearchSupplementResult>((resolve) => (answer = resolve)),
     };
@@ -13550,20 +13550,20 @@ it.each([
         answer({
           items: [
             {
-              id: "task",
+              id: "doc",
               label: "Release",
               target: {
                 version: 1,
                 kind: "page",
-                pluginId: "example.tasks",
-                pageId: "task",
+                pluginId: "example.docs",
+                pageId: "doc",
                 scope,
               },
             },
           ],
         }),
       );
-      await screen.findByRole("group", { name: "Tasks" });
+      await screen.findByRole("group", { name: "Docs" });
       // Only the plugin moves, and only past a lone exact chat; the host
       // groups keep their order.
       expect(groupNames().slice(0, 3)).toEqual(order);
@@ -13613,11 +13613,11 @@ it("lets Enter on a lone exact chat go once a plugin that never answers runs out
   const asked: number[] = [];
   let changed = () => {};
   const entry = {
-    key: "example.tasks/tasks",
-    pluginId: "example.tasks",
+    key: "example.docs/docs",
+    pluginId: "example.docs",
     revision: "one",
-    id: "tasks",
-    title: "Tasks",
+    id: "docs",
+    title: "Docs",
     search: () => {
       asked.push(Date.now());
       return new Promise<SearchSupplementResult>(() => {});
@@ -13703,11 +13703,11 @@ it("opens a row of a chosen group at once while a plugin still answers a same-na
     communityOrigin: "wss://relay.test",
   };
   const entry = {
-    key: "example.tasks/tasks",
-    pluginId: "example.tasks",
+    key: "example.docs/docs",
+    pluginId: "example.docs",
     revision: "one",
-    id: "tasks",
-    title: "Tasks",
+    id: "docs",
+    title: "Docs",
     // The plugin never answers: no Enter here may wait for it.
     search: () => new Promise<SearchSupplementResult>(() => {}),
   };
@@ -13794,23 +13794,23 @@ it("keeps each plugin's group apart and drops rows whose page is gone", async ()
   });
   const entries = [
     // Still loading: it takes no name from the next plugin.
-    entry("first.tasks", "Tasks", () => new Promise(() => {})),
-    entry("second.tasks", "Tasks", () => ({
+    entry("first.docs", "Docs", () => new Promise(() => {})),
+    entry("second.docs", "Docs", () => ({
       items: [
         {
           id: "old",
           label: "Old release",
-          target: target("second.tasks", "task"),
+          target: target("second.docs", "doc"),
         },
         {
           id: "plan",
           label: "Release plan",
-          target: target("second.tasks", "task"),
+          target: target("second.docs", "doc"),
         },
         {
           id: "gone",
           label: "Release notes",
-          target: target("second.tasks", "notes"),
+          target: target("second.docs", "notes"),
         },
       ],
     })),
@@ -13846,15 +13846,11 @@ it("keeps each plugin's group apart and drops rows whose page is gone", async ()
   );
   try {
     const { rerender } = render(
-      results([
-        "second.tasks/task",
-        "second.tasks/notes",
-        "third.places/place",
-      ]),
+      results(["second.docs/doc", "second.docs/notes", "third.places/place"]),
     );
-    const tasks = await screen.findByRole("group", { name: "Tasks" });
+    const docs = await screen.findByRole("group", { name: "Docs" });
     expect(
-      within(tasks)
+      within(docs)
         .getAllByRole("option")
         .map((option) => option.textContent),
     ).toEqual([
@@ -13864,15 +13860,15 @@ it("keeps each plugin's group apart and drops rows whose page is gone", async ()
     ]);
     // The group weighs in by its best name, which leads it even when the
     // plugin listed it later.
-    expect(tasks).toHaveTextContent("Name starts with it");
+    expect(docs).toHaveTextContent("Name starts with it");
     const places = await screen.findByRole("group", { name: "Channels" });
     expect(within(places).getByRole("option")).toHaveTextContent(
       "Release hall",
     );
-    rerender(results(["second.tasks/task", "third.places/place"]));
+    rerender(results(["second.docs/doc", "third.places/place"]));
     await waitFor(() =>
       expect(
-        within(screen.getByRole("group", { name: "Tasks" })).queryByRole(
+        within(screen.getByRole("group", { name: "Docs" })).queryByRole(
           "option",
           { name: /Release notes/ },
         ),
@@ -13897,23 +13893,23 @@ it("opens no plugin row kept from before search left a conversation's scope", as
   const scope = { viewer: viewer.pubkey, communityOrigin: "wss://relay.test" };
   let calls = 0;
   const entry = {
-    key: "example.tasks/tasks",
-    pluginId: "example.tasks",
+    key: "example.docs/docs",
+    pluginId: "example.docs",
     revision: "one",
-    id: "tasks",
-    title: "Tasks",
+    id: "docs",
+    title: "Docs",
     search: () =>
       ++calls === 1
         ? {
             items: [
               {
-                id: "task",
+                id: "doc",
                 label: "Release",
                 target: {
                   version: 1 as const,
                   kind: "page" as const,
-                  pluginId: "example.tasks",
-                  pageId: "task",
+                  pluginId: "example.docs",
+                  pageId: "doc",
                   scope,
                 },
               },
@@ -13942,17 +13938,17 @@ it("opens no plugin row kept from before search left a conversation's scope", as
   );
   try {
     const { rerender } = render(results());
-    await screen.findByRole("group", { name: "Tasks" });
+    await screen.findByRole("group", { name: "Docs" });
     rerender(results("crew"));
     await waitFor(() =>
-      expect(screen.queryByRole("group", { name: "Tasks" })).toBeNull(),
+      expect(screen.queryByRole("group", { name: "Docs" })).toBeNull(),
     );
     rerender(results());
     await waitFor(() => expect(calls).toBe(2));
     fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
       key: "Enter",
     });
-    expect(screen.queryByRole("group", { name: "Tasks" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Docs" })).toBeNull();
     expect(open).not.toHaveBeenCalled();
   } finally {
     cleanup();
@@ -13972,13 +13968,13 @@ it("opens a plugin row chosen while its data refreshes only once the next answer
   });
   const scope = { viewer: viewer.pubkey, communityOrigin: "wss://relay.test" };
   const row = {
-    id: "task",
+    id: "doc",
     label: "Zebra release",
     target: {
       version: 1 as const,
       kind: "page" as const,
-      pluginId: "example.tasks",
-      pageId: "task",
+      pluginId: "example.docs",
+      pageId: "doc",
       scope,
     },
   };
@@ -13986,11 +13982,11 @@ it("opens a plugin row chosen while its data refreshes only once the next answer
   let answer = (_: SearchSupplementResult) => {};
   let calls = 0;
   const entry = {
-    key: "example.tasks/tasks",
-    pluginId: "example.tasks",
+    key: "example.docs/docs",
+    pluginId: "example.docs",
     revision: "one",
-    id: "tasks",
-    title: "Tasks",
+    id: "docs",
+    title: "Docs",
     search: () =>
       ++calls === 1
         ? { items: [row] }
@@ -14024,21 +14020,21 @@ it("opens a plugin row chosen while its data refreshes only once the next answer
     });
   try {
     const { rerender } = render(results(true));
-    await screen.findByRole("group", { name: "Tasks" });
+    await screen.findByRole("group", { name: "Docs" });
     await act(async () => {
       changed();
     });
     await waitFor(() => expect(calls).toBe(2));
     // The row stays put, marked busy, while the plugin answers again. Enter
     // on it waits for that answer.
-    expect(screen.getByRole("group", { name: "Tasks" })).toHaveTextContent(
+    expect(screen.getByRole("group", { name: "Docs" })).toHaveTextContent(
       "Searching…",
     );
     enter();
     expect(open).not.toHaveBeenCalled();
     await act(async () => answer({ items: [row] }));
     await waitFor(() => expect(open).toHaveBeenCalledOnce());
-    expect(screen.getByRole("group", { name: "Tasks" })).not.toHaveTextContent(
+    expect(screen.getByRole("group", { name: "Docs" })).not.toHaveTextContent(
       "Searching…",
     );
     // A row the next answer no longer has opens nothing.
@@ -14049,7 +14045,7 @@ it("opens a plugin row chosen while its data refreshes only once the next answer
     enter();
     await act(async () => answer({ items: [] }));
     await waitFor(() =>
-      expect(screen.queryByRole("group", { name: "Tasks" })).toBeNull(),
+      expect(screen.queryByRole("group", { name: "Docs" })).toBeNull(),
     );
     expect(open).toHaveBeenCalledOnce();
     await act(async () => {
@@ -14057,11 +14053,11 @@ it("opens a plugin row chosen while its data refreshes only once the next answer
     });
     await waitFor(() => expect(calls).toBe(4));
     await act(async () => answer({ items: [row] }));
-    await screen.findByRole("group", { name: "Tasks" });
+    await screen.findByRole("group", { name: "Docs" });
     // Its page unregistered: the only match is gone, and search says so.
     rerender(results(false));
     await waitFor(() =>
-      expect(screen.queryByRole("group", { name: "Tasks" })).toBeNull(),
+      expect(screen.queryByRole("group", { name: "Docs" })).toBeNull(),
     );
     await waitFor(() =>
       expect(screen.getByRole("group", { name: "Messages" })).toHaveTextContent(
@@ -14086,24 +14082,24 @@ it("leads a plugin group with the row that ranks it, and gives a failed group no
     },
   });
   const scope = { viewer: viewer.pubkey, communityOrigin: "wss://relay.test" };
-  const target = (taskId: string) => ({
+  const target = (docId: string) => ({
     version: 1 as const,
     kind: "page" as const,
-    pluginId: "example.tasks",
-    pageId: "task",
+    pluginId: "example.docs",
+    pageId: "doc",
     scope,
-    route: { version: 1, params: { taskId } },
+    route: { version: 1, params: { docId } },
   });
   const entry = (id: string, title: string, search: () => unknown) => ({
-    key: `example.tasks/${id}`,
-    pluginId: "example.tasks",
+    key: `example.docs/${id}`,
+    pluginId: "example.docs",
     revision: "one",
     id,
     title,
     search: search as () => SearchSupplementResult,
   });
   const open = vi.fn();
-  const tasks = entry("tasks", "Tasks", () => ({
+  const docs = entry("docs", "Docs", () => ({
     items: [
       { id: "a", label: "Ship zebra", target: target("a") },
       { id: "b", label: "Zebra notes", target: target("b") },
@@ -14121,7 +14117,7 @@ it("leads a plugin group with the row that ranks it, and gives a failed group no
         input={createRef()}
         pages={[]}
         supplements={{
-          entries: [tasks, broken],
+          entries: [docs, broken],
           scope,
           pagePresentation: () => ({ icon: ChatCircleIcon }),
           open,
@@ -14130,7 +14126,7 @@ it("leads a plugin group with the row that ranks it, and gives a failed group no
         openConversation={() => {}}
       />,
     );
-    const group = await screen.findByRole("group", { name: "Tasks" });
+    const group = await screen.findByRole("group", { name: "Docs" });
     expect(
       within(group)
         .getAllByRole("option")
@@ -14143,9 +14139,9 @@ it("leads a plugin group with the row that ranks it, and gives a failed group no
       key: "Enter",
     });
     expect(open).toHaveBeenCalledExactlyOnceWith(
-      tasks,
+      docs,
       expect.objectContaining({
-        route: { version: 1, params: { taskId: "b" } },
+        route: { version: 1, params: { docId: "b" } },
       }),
     );
     const failed = await screen.findByRole("group", { name: "Broken" });
@@ -14187,11 +14183,11 @@ it("holds Enter and offers no Ask while a plugin still answers, then opens its r
   const scope = { viewer: viewer.pubkey, communityOrigin: "wss://relay.test" };
   let answer = (_: SearchSupplementResult) => {};
   const entry = {
-    key: "example.tasks/tasks",
-    pluginId: "example.tasks",
+    key: "example.docs/docs",
+    pluginId: "example.docs",
     revision: "one",
-    id: "tasks",
-    title: "Tasks",
+    id: "docs",
+    title: "Docs",
     search: () =>
       new Promise<SearchSupplementResult>((resolve) => (answer = resolve)),
   };
@@ -14231,13 +14227,13 @@ it("holds Enter and offers no Ask while a plugin still answers, then opens its r
       answer({
         items: [
           {
-            id: "task",
+            id: "doc",
             label: "Zebra release",
             target: {
               version: 1,
               kind: "page",
-              pluginId: "example.tasks",
-              pageId: "task",
+              pluginId: "example.docs",
+              pageId: "doc",
               scope,
             },
           },
@@ -14282,11 +14278,11 @@ it("offers no Ask for a question-like query while a plugin still answers", async
   const scope = { viewer: viewer.pubkey, communityOrigin: "wss://relay.test" };
   let answer = (_: SearchSupplementResult) => {};
   const entry = {
-    key: "example.tasks/tasks",
-    pluginId: "example.tasks",
+    key: "example.docs/docs",
+    pluginId: "example.docs",
     revision: "one",
-    id: "tasks",
-    title: "Tasks",
+    id: "docs",
+    title: "Docs",
     search: () =>
       new Promise<SearchSupplementResult>((resolve) => (answer = resolve)),
   };
@@ -14337,13 +14333,13 @@ it("drops a plugin row chosen while it refreshes once the Filters guide opens", 
   });
   const scope = { viewer: viewer.pubkey, communityOrigin: "wss://relay.test" };
   const row = {
-    id: "task",
+    id: "doc",
     label: "Zebra release",
     target: {
       version: 1 as const,
       kind: "page" as const,
-      pluginId: "example.tasks",
-      pageId: "task",
+      pluginId: "example.docs",
+      pageId: "doc",
       scope,
     },
   };
@@ -14351,11 +14347,11 @@ it("drops a plugin row chosen while it refreshes once the Filters guide opens", 
   let answer = (_: SearchSupplementResult) => {};
   let calls = 0;
   const entry = {
-    key: "example.tasks/tasks",
-    pluginId: "example.tasks",
+    key: "example.docs/docs",
+    pluginId: "example.docs",
     revision: "one",
-    id: "tasks",
-    title: "Tasks",
+    id: "docs",
+    title: "Docs",
     search: () =>
       ++calls === 1
         ? { items: [row] }
@@ -14384,7 +14380,7 @@ it("drops a plugin row chosen while it refreshes once the Filters guide opens", 
         openConversation={() => {}}
       />,
     );
-    await screen.findByRole("group", { name: "Tasks" });
+    await screen.findByRole("group", { name: "Docs" });
     await act(async () => {
       changed();
     });
@@ -14423,19 +14419,19 @@ it("keeps a chosen plugin group in Peek past the Enter wait until its restarted 
     target: {
       version: 1 as const,
       kind: "page" as const,
-      pluginId: "example.tasks",
-      pageId: "task",
+      pluginId: "example.docs",
+      pageId: "doc",
       scope,
     },
   });
   let changed = () => {};
   const asked: { query: string; at: number }[] = [];
   const entry = {
-    key: "example.tasks/tasks",
-    pluginId: "example.tasks",
+    key: "example.docs/docs",
+    pluginId: "example.docs",
     revision: "one",
-    id: "tasks",
-    title: "Tasks",
+    id: "docs",
+    title: "Docs",
     search: ({ query }: { query: string }) => {
       asked.push({ query, at: Date.now() });
       if (query === "zebra") return { items: [row("a", "Zebra")] };
@@ -14477,8 +14473,8 @@ it("keeps a chosen plugin group in Peek past the Enter wait until its restarted 
   try {
     const { rerender } = render(results("zebra"));
     await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
-    fireEvent.click(screen.getByRole("button", { name: /^Tasks/ }));
-    expect(shown()).toMatch(/^Tasks/);
+    fireEvent.click(screen.getByRole("button", { name: /^Docs/ }));
+    expect(shown()).toMatch(/^Docs/);
     rerender(results("zebra release"));
     await act(async () => vi.advanceTimersByTimeAsync(0));
     const start = asked.find(({ query }) => query === "zebra release")?.at;
@@ -14492,13 +14488,13 @@ it("keeps a chosen plugin group in Peek past the Enter wait until its restarted 
     await act(async () =>
       vi.advanceTimersByTimeAsync(start + SUPPLEMENT_WAIT + 1 - Date.now()),
     );
-    expect(shown()).toMatch(/^Tasks/);
+    expect(shown()).toMatch(/^Docs/);
     await act(async () =>
       vi.advanceTimersByTimeAsync(start + 750 + 275 - Date.now()),
     );
-    expect(shown()).toMatch(/^Tasks/);
+    expect(shown()).toMatch(/^Docs/);
     expect(
-      within(screen.getByRole("group", { name: "Tasks" })).getByRole("option"),
+      within(screen.getByRole("group", { name: "Docs" })).getByRole("option"),
     ).toHaveTextContent("Zebra release");
   } finally {
     cleanup();
@@ -14523,7 +14519,7 @@ it("keeps a chosen plugin group in Peek while it answers again for the same text
     target: {
       version: 1 as const,
       kind: "page" as const,
-      pluginId: "example.tasks",
+      pluginId: "example.docs",
       pageId,
       scope,
     },
@@ -14532,11 +14528,11 @@ it("keeps a chosen plugin group in Peek while it answers again for the same text
   let answer = (_: SearchSupplementResult) => {};
   let calls = 0;
   const entry = {
-    key: "example.tasks/tasks",
-    pluginId: "example.tasks",
+    key: "example.docs/docs",
+    pluginId: "example.docs",
     revision: "one",
-    id: "tasks",
-    title: "Tasks",
+    id: "docs",
+    title: "Docs",
     search: () =>
       ++calls === 1
         ? { items: [row("old")] }
@@ -14568,21 +14564,21 @@ it("keeps a chosen plugin group in Peek while it answers again for the same text
     screen.getByRole("button", { pressed: true }).textContent ?? "";
   try {
     const { rerender } = render(results(["old", "new"]));
-    await screen.findByRole("group", { name: "Tasks" });
-    fireEvent.click(await screen.findByRole("button", { name: /^Tasks/ }));
-    expect(shown()).toMatch(/^Tasks/);
+    await screen.findByRole("group", { name: "Docs" });
+    fireEvent.click(await screen.findByRole("button", { name: /^Docs/ }));
+    expect(shown()).toMatch(/^Docs/);
     // The plugin is replacing its page: it notifies, and the old page goes.
     await act(async () => {
       changed();
     });
     await waitFor(() => expect(calls).toBe(2));
     rerender(results(["new"]));
-    expect(shown()).toMatch(/^Tasks/);
-    expect(screen.getByText("Searching Tasks…")).toBeVisible();
+    expect(shown()).toMatch(/^Docs/);
+    expect(screen.getByText("Searching Docs…")).toBeVisible();
     await act(async () => answer({ items: [row("new")] }));
-    expect(shown()).toMatch(/^Tasks/);
+    expect(shown()).toMatch(/^Docs/);
     expect(
-      within(screen.getByRole("group", { name: "Tasks" })).getByRole("option"),
+      within(screen.getByRole("group", { name: "Docs" })).getByRole("option"),
     ).toHaveTextContent("Zebra release");
   } finally {
     cleanup();
