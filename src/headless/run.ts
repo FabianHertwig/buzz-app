@@ -7,7 +7,10 @@ import * as claudeCode from "../bundled/claude-code";
 import * as codex from "../bundled/codex";
 import * as goose from "../bundled/goose";
 import type { AgentBinding } from "../features/agents/community-config";
-import { AgentsService } from "../features/agents/service";
+import {
+  AgentsService,
+  connectAgent as runAsItself,
+} from "../features/agents/service";
 import type { SyncedTeam } from "../features/agents/team-config";
 import { provideBundledFileWrites } from "../features/host/service";
 import { bundledOwner } from "../plugins/provenance";
@@ -173,7 +176,8 @@ export async function run(root: string) {
       new Promise((done) => setTimeout(done, FIRST_CONFIG_MS)),
     ]);
     console.log(`${name} (${agent.tool}) is connected`);
-    const stop = service.connectAgent(
+    const stop = runAsItself(
+      service,
       { key: agent.pubkey, owner, pubkey: agent.pubkey },
       { ...live, memoryListing: native.memoryListing(agent.pubkey) },
     );
