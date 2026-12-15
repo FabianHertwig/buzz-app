@@ -35,6 +35,20 @@ export const HOME_SIDEBAR_SECTIONS = [
   PUBLIC_CHATS_SECTION,
   "dms",
 ] as const;
+const sectionTitles: Record<string, string> = {
+  pages: "Plugins",
+  starred: "Favorites",
+  solo: "Personal",
+  channels: "Group",
+  [PUBLIC_CHATS_SECTION]: "Public",
+  dms: "Direct messages",
+};
+
+/** A home card's title, such as Plugins for the pages card. */
+export function sidebarSectionTitle(key: string) {
+  return sectionTitles[key] ?? key;
+}
+
 export const SIDEBAR_COORDINATES = [
   "channel-sections",
   "channel-stars",

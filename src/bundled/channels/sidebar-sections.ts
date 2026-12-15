@@ -7,10 +7,13 @@ import {
 import {
   SIDEBAR_PAGES_SECTION,
   PUBLIC_CHATS_SECTION,
+  sidebarSectionTitle,
   workspaceSectionOrder,
   type SidebarPreferences,
 } from "../../features/relay/sidebar-preferences";
 import { defaultSidebarSort } from "../../features/relay/sidebar-sort";
+
+export { sidebarSectionTitle };
 
 export type SidebarRowKind = "channel" | "dm" | "solo" | "forum" | "public";
 
@@ -259,20 +262,6 @@ export function compareRecent(a: ChannelSummary, b: ChannelSummary) {
   if (at !== undefined && bt === undefined) return -1;
   if (at === undefined && bt !== undefined) return 1;
   return compareName(a, b);
-}
-
-const titles: Record<string, string> = {
-  pages: "Plugins",
-  starred: "Favorites",
-  solo: "Personal",
-  channels: "Group",
-  [PUBLIC_CHATS_SECTION]: "Public",
-  dms: "Direct messages",
-};
-
-/** A home card's title, such as Plugins for the pages card. */
-export function sidebarSectionTitle(key: string) {
-  return titles[key] ?? key;
 }
 
 /** Preferences only arrange the supplied authorized roster; they never add channels. */

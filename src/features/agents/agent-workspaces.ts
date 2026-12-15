@@ -3,7 +3,10 @@ import { channelIdentity } from "../relay/channel-labels";
 import { openMetadata } from "../relay/discovery";
 import type { RelaySession } from "../relay/session";
 import { validSidebarChannelId } from "../relay/sidebar-edits";
-import { workspaceSectionOrder } from "../relay/sidebar-preferences";
+import {
+  sidebarSectionTitle,
+  workspaceSectionOrder,
+} from "../relay/sidebar-preferences";
 import { regionLabels } from "../solo/region-labels";
 import {
   loadChannelSetup,
@@ -27,16 +30,6 @@ export type AgentWorkspacesDeps = Readonly<{
   bindingOf(agent: Agent): WorkspaceBinding | undefined;
   liveMember(key: AgentKey): unknown;
 }>;
-
-/** Names of the sidebar's built-in sections, by order key. */
-const SIDEBAR_SECTION_NAMES: Readonly<Record<string, string>> = {
-  pages: "Pages",
-  solo: "Solo",
-  starred: "Starred",
-  channels: "Channels",
-  forums: "Forums",
-  dms: "Direct messages",
-};
 
 /** A workspace name, trimmed, as the New workspace dialog takes it. */
 function workspaceName(name: string) {
@@ -335,7 +328,7 @@ export function createAgentWorkspaces(
         );
         return workspaceSectionOrder(data).map((key) => ({
           key,
-          name: names.get(key) ?? SIDEBAR_SECTION_NAMES[key] ?? key,
+          name: names.get(key) ?? sidebarSectionTitle(key),
         }));
       };
       const current = entries();
