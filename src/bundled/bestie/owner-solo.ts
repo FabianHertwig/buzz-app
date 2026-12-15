@@ -3,7 +3,13 @@ import { ChatNotStarted } from "../../features/relay/channel-writes";
 import { wssOrigin } from "../../features/communities/destination";
 import { rememberWelcomedChat } from "./chat";
 import { soloVerdict } from "./solo-verdict";
-import type { OwnerWelcome } from "./owner-welcome";
+import type {
+  FirstGreeting,
+  RemoteAgentType,
+} from "../../features/agents/service";
+import { readView, writeView } from "../../shared/view-state";
+
+export type OwnerWelcome = NonNullable<RemoteAgentType["welcome"]>;
 
 export const OWNER_SOLO_TITLE = "Getting started";
 
@@ -43,12 +49,23 @@ async function ensureSolo(
   }
 }
 
-/** Creates the owner's private Solo with their first `agent` before the
- * owner types, under the id the provider reserved, and has the provider greet
- * there. Resolves with that Solo's id once the provider holds the claim, and
- * with none when the provider has no Solo welcome or another agent is the
- * owner's first, so the DM welcome applies. Repeating it, after a failure, a
- * restart or on another device, reopens the same Solo. */
+const plannedKey = (agent: string) => `bestie-first-solo.v1:${agent}`;
+
+/** The id this device makes the owner's Solo with `agent` under, the same on
+ * every retry here. Undefined when it can't be saved. */
+function plannedSolo(scope: string, agent: string) {
+  const saved = readView<unknown>(scope, plannedKey(agent), null);
+  if (typeof saved === "string") return saved;
+  const id = crypto.randomUUID();
+  return writeView(scope, plannedKey(agent), id) ? id : undefined;
+}
+
+/** Opens the owner's private Solo with their first `agent`, where its
+ * provider has it greet them once. The Solo the provider recorded, from any
+ * device, is reused; only without one is a Solo made here first. Resolves
+ * with that Solo's id once the greeting has started, and with none when the
+ * provider greets no one here, or another agent is the owner's first, so the
+ * DM applies. */
 export function openOwnerSolo({
   session,
   scope,
@@ -68,32 +85,43 @@ export function openOwnerSolo({
   const active = running.get(key);
   if (active && !active.signal.aborted) return active.work;
   const work = (async () => {
-    const reservation = await welcome.reserveSolo?.({
-      pubkey: agent,
-      community: wssOrigin(community),
-      signal,
-    });
-    if (reservation?.agent !== agent || !reservation.solo) return undefined;
-    if (soloVerdict(scope, agent, reservation.solo) === "rejected")
-      return undefined;
-    await ensureSolo(session, reservation.solo, agent, signal);
-    const claim = await welcome.enqueue({
-      pubkey: agent,
-      community: wssOrigin(community),
-      solo: reservation.solo,
-      signal,
-    });
-    if (claim.agent !== agent || claim.solo !== reservation.solo)
-      return undefined;
-    if (!rememberWelcomedChat(scope, agent, reservation.solo))
+    if (!welcome.greet) return undefined;
+    const greet = welcome.greet;
+    const ask = (solo?: string) =>
+      greet({
+        pubkey: agent,
+        community: wssOrigin(community),
+        ...(solo ? { solo } : {}),
+        signal,
+      });
+    const recorded = await ask();
+    if (!greets(recorded, agent)) return undefined;
+    const solo = recorded.solo ?? plannedSolo(scope, agent);
+    if (!solo)
       throw new Error("Your chat couldn’t be saved on this device. Try again.");
-    return reservation.solo;
+    if (soloVerdict(scope, agent, solo) === "rejected") return undefined;
+    await ensureSolo(session, solo, agent, signal);
+    const greeting = recorded.status === "started" ? recorded : await ask(solo);
+    if (!greets(greeting, agent)) return undefined;
+    if (greeting.status === "not-ready")
+      throw new Error("Your chat with your agent isn’t ready yet. Try again.");
+    if (!greeting.solo) return undefined;
+    if (!rememberWelcomedChat(scope, agent, greeting.solo))
+      throw new Error("Your chat couldn’t be saved on this device. Try again.");
+    return greeting.solo;
   })().finally(() => {
     if (running.get(key)?.work === work) running.delete(key);
   });
   running.set(key, { signal, work });
   return work;
 }
+
+/** Whether `greeting` is, or may still become, `agent`'s. */
+const greets = (greeting: FirstGreeting, agent: string) =>
+  (greeting.status === "started" ||
+    greeting.status === "existing" ||
+    greeting.status === "not-ready") &&
+  greeting.agent === agent;
 
 const sameMembers = (
   members: readonly string[] | undefined,
@@ -103,30 +131,23 @@ const sameMembers = (
   new Set(members).size === expected.length &&
   expected.every((key) => members.includes(key));
 
-/** Whether `solo` is, right now, the private Solo the provider's claim names
- * for this owner and `agent`: the claim must say so, and a strong read of the
- * relay's roster must show exactly the two of them. Neither the remembered id
- * nor the cached list is trusted. A check that cannot be made throws. */
+/** Whether `solo` is, right now, the owner's private Solo with `agent`: a
+ * strong read of the relay's roster must show exactly the two of them. Neither
+ * the remembered id nor the cached list is trusted. A check that cannot be
+ * made throws. */
 export async function verifyOwnerSolo({
   session,
-  community,
   agent,
   solo,
-  welcome,
   signal,
 }: {
   session: RelaySession;
-  community: string;
   agent: string;
   solo: string;
-  welcome: OwnerWelcome;
   signal: AbortSignal;
 }): Promise<boolean> {
-  const claim = await welcome.claim({
-    community: wssOrigin(community),
-    signal,
-  });
-  if (claim?.agent !== agent || claim.solo !== solo) return false;
+  // A Solo just made may not be listed yet, which a roster read needs.
+  await session.channels.resolve?.([solo], { signal, consistency: "strong" });
   if (
     !(await session.channels.refreshRoster?.(solo, {
       signal,

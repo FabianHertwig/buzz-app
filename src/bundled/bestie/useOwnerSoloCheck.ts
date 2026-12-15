@@ -2,27 +2,21 @@ import { useCallback, useEffect, useState } from "react";
 import type { RelaySession } from "../../features/relay/session";
 import { forgetWelcomedChat } from "./chat";
 import { verifyOwnerSolo } from "./owner-solo";
-import type { OwnerWelcome } from "./owner-welcome";
 import { setSoloVerdict } from "./solo-verdict";
 
-/** Checks the owner's remembered Solo against the provider's claim and the
- * relay's roster each time Bestie opens it and whenever Buzz regains focus. A
+/** Checks the owner's remembered Solo against the relay's roster each time Bestie opens it and whenever Buzz regains focus. A
  * Solo that fails is forgotten, so Bestie goes back to the DM; one that cannot
  * be checked stays unverified, with `error` saying so. */
 export function useOwnerSoloCheck({
   session,
   scope,
-  community,
   agent,
   solo,
-  welcome,
 }: {
   session: RelaySession;
   scope: string | undefined;
-  community: string | undefined;
   agent: string | undefined;
   solo: string | undefined;
-  welcome: OwnerWelcome | undefined;
 }) {
   const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState<string>();
@@ -39,17 +33,11 @@ export function useOwnerSoloCheck({
   useEffect(() => {
     if (!scope || !agent || !solo) return;
     setError(undefined);
-    if (!welcome || !community) {
-      setSoloVerdict(scope, agent, solo, "rejected");
-      return;
-    }
     const controller = new AbortController();
     void verifyOwnerSolo({
       session,
-      community,
       agent,
       solo,
-      welcome,
       signal: controller.signal,
     }).then(
       (verified) => {
@@ -67,6 +55,6 @@ export function useOwnerSoloCheck({
       },
     );
     return () => controller.abort();
-  }, [session, scope, community, agent, solo, welcome, attempt]);
+  }, [session, scope, agent, solo, attempt]);
   return { error, retry };
 }

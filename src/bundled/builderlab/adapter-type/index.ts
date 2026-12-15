@@ -409,17 +409,11 @@ export function builderlabType(
       },
       // Background reads and writes: neither starts browser sign-in.
       welcome: {
-        claim: ({ community, signal }) =>
-          pinned(signal, (signal) => client.ownerWelcome(community, signal)),
-        enqueue: ({ signal, ...welcome }) =>
-          pinned(signal, (signal) =>
-            client.enqueueOwnerWelcome(welcome, signal),
-          ),
         firstJoin: ({ community, signal }) =>
           pinned(signal, (signal) => client.claimFirstJoin(community, signal)),
-        reserveSolo: ({ signal, ...reservation }) =>
+        greet: ({ signal, ...greeting }) =>
           pinned(signal, (signal) =>
-            client.reserveOwnerSolo(reservation, signal),
+            client.startFirstGreeting(greeting, signal),
           ),
       },
       // Read when Attention asks; never starts sign-in, so a signed-out

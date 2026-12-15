@@ -18,7 +18,6 @@ import { readView } from "../../shared/view-state";
 import * as stable from "../../../tests/fixtures/stable-v1.0.14-unfinished/unfinished";
 import * as stableRegistration from "../../../tests/fixtures/stable-v1.0.14-registration/registration";
 import { localStore, UNFINISHED_KEY } from "../../features/agents/store";
-import { providerNamed } from "../../features/agents/provider-name";
 import { bestieFixture, cleanups, COMMUNITY } from "./testing";
 
 const native = vi.hoisted(() => ({ isTauri: () => true, invoke: vi.fn() }));
@@ -120,7 +119,7 @@ it("lets a first agent finished in Agents under a replacement key ask for its gr
         ? { status: 1, agent_id: `id-${made}`, agent_pubkey: made }
         : path === "attest-agent"
           ? { status: attests++ ? 1 : 99 }
-          : path === "update-agent" || path === "get-owner-welcome"
+          : path === "update-agent"
             ? {}
             : undefined,
   });
@@ -148,7 +147,6 @@ it("lets a first agent finished in Agents under a replacement key ask for its gr
   made = replacement;
   expect((await h.agents.finish(lost)).pubkey).toBe(replacement);
   expect(receipt(replacement)).toEqual({ channel: null });
-  expect(providerNamed(scope)).toEqual([replacement]);
 });
 
 describe("a first agent's creation retried after Stable rewrote its setup", () => {
@@ -172,7 +170,6 @@ describe("a first agent's creation retried after Stable rewrote its setup", () =
       }
       if (path === "attest-agent") return { status: attested() ? 1 : 99 };
       if (path === "update-agent") return configured() ? {} : undefined;
-      if (path === "get-owner-welcome") return {};
       return undefined;
     };
   const create = (
@@ -382,24 +379,26 @@ describe("an eligible owner's first join", () => {
   const shown = (h: Awaited<ReturnType<typeof bestieFixture>>) =>
     h.shownTarget();
   /** A signed-in Builderlab account that just joined a community with no
-   * agent and no saved Bestie. The provider reserves `solo` for the agent it
-   * holds, and answers the owner's welcome with `claim` once it is queued. */
+   * agent and no saved Bestie. The provider keeps the owner's first agent,
+   * `greeted` when another device already set it up and greeted in its Solo,
+   * and records the first Solo its greeting starts in. */
   const joined = async ({
     signedIn = false,
     newCustomer = true,
-    claim,
+    greeted,
     seed,
   }: {
     signedIn?: boolean;
     /** The provider's first-join answer, which a promise delays. */
     newCustomer?: boolean | Promise<boolean>;
-    claim?: Record<string, unknown>;
+    greeted?: { agent: string; solo: string };
     seed?: NonNullable<Parameters<typeof bestieFixture>[1]>["seed"];
   } = {}) => {
     vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
     const sent: { path: string; body: Record<string, unknown> }[] = [];
     const written: (string | null)[] = [];
-    let queued = claim;
+    let first = greeted?.agent;
+    let greetedIn = greeted?.solo;
     const h = await bestieFixture(native.invoke, {
       signedIn,
       localInventory: true,
@@ -412,31 +411,32 @@ describe("an eligible owner's first join", () => {
         const request = body as Record<string, unknown>;
         sent.push({ path, body: request });
         const registered = sent.some((s) => s.path === "register-agent");
-        if (path === "register-agent")
+        if (path === "register-agent") {
+          if (first && first !== made)
+            return { status: 7, agent_pubkey: first };
+          first = made;
           return { status: 1, agent_id: `id-${made}`, agent_pubkey: made };
+        }
         if (path === "attest-agent") return { status: 1 };
         if (path === "update-agent") return {};
         if (path === "claim-first-join")
           return Promise.resolve(newCustomer).then((eligible) =>
             eligible ? { eligible: true } : {},
           );
-        if (path === "reserve-owner-solo")
-          return { agent_pubkey: request.agent_pubkey, solo_id: solo };
-        if (path === "enqueue-owner-welcome") {
-          queued = {
-            state: "PENDING",
-            agent_pubkey: request.agent_pubkey,
-            channel_id: request.solo_id,
-            solo_id: request.solo_id,
-          };
-          return queued;
+        if (path === "start-first-greeting") {
+          if (request.agent_pubkey !== first)
+            return { status: 3, agent_pubkey: first };
+          if (!greetedIn && typeof request.solo_id === "string")
+            greetedIn = request.solo_id;
+          return greetedIn
+            ? { status: 1, agent_pubkey: first, solo_id: greetedIn }
+            : { status: 4, agent_pubkey: first };
         }
-        if (path === "get-owner-welcome") return queued ?? {};
         if (path === "list-agents")
           return {
             status: 1,
             agents: [
-              ...(registered
+              ...(registered && first === made
                 ? [
                     {
                       agent_id: `id-${made}`,
@@ -446,7 +446,7 @@ describe("an eligible owner's first join", () => {
                     },
                   ]
                 : []),
-              ...(claim
+              ...(greeted
                 ? [
                     {
                       agent_id: "id-welcomed",
@@ -483,6 +483,8 @@ describe("an eligible owner's first join", () => {
       h,
       written,
       sent: (path: string) => sent.filter((s) => s.path === path),
+      /** The Solo the provider greeted the owner in. */
+      greetedIn: () => greetedIn,
       /** The Solos this device asked the relay to create. */
       created: () =>
         h
@@ -498,8 +500,8 @@ describe("an eligible owner's first join", () => {
     return render(<Page />);
   };
 
-  it("opens their first hosted agent's reserved Solo with no clicks", async () => {
-    const { h, sent, written, created } = await joined();
+  it("opens their first hosted agent's Solo with no clicks, greeted there once", async () => {
+    const { h, sent, written, created, greetedIn } = await joined();
     // Joining lands elsewhere; the navigation alone opens Bestie.
     await vi.waitFor(() =>
       expect(h.navigation).toHaveBeenCalledExactlyOnceWith(bestiePage),
@@ -524,33 +526,32 @@ describe("an eligible owner's first join", () => {
         }),
       },
     ]);
-    expect(JSON.stringify(sent("update-agent"))).toContain(
-      "buzz:bestie/onboarding",
-    );
+    // Its onboarding comes from the provider's greeting, not its instructions.
+    expect(JSON.stringify(sent("update-agent"))).not.toContain("onboarding");
     expect(JSON.stringify(sent("update-agent"))).toContain("model-a");
     // The saved agent, the Solo on screen and the Solo the provider greets
     // in are one and the same.
     expect(written).toEqual([made]);
-    expect(sent("reserve-owner-solo").map((s) => s.body.agent_pubkey)).toEqual([
-      made,
+    const greeted = greetedIn();
+    expect(created()).toEqual([greeted]);
+    expect(sent("start-first-greeting").map((s) => s.body)).toEqual([
+      { agent_pubkey: made, community_url: "wss://community.example" },
+      {
+        agent_pubkey: made,
+        community_url: "wss://community.example",
+        solo_id: greeted,
+      },
     ]);
-    expect(sent("enqueue-owner-welcome").map((s) => s.body.solo_id)).toEqual([
-      solo,
-    ]);
-    expect(created()).toEqual([solo]);
-    expect(welcomedChat(relayPartition(COMMUNITY, h.viewer), made)).toBe(solo);
+    expect(welcomedChat(relayPartition(COMMUNITY, h.viewer), made)).toBe(
+      greeted,
+    );
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
   }, 15_000);
 
-  it("opens the first agent another device set up, in its Solo, and registers nothing", async () => {
+  it("opens the first agent another device set up, in the Solo it greeted in, making no other", async () => {
     const { h, sent, written, created } = await joined({
-      claim: {
-        state: "SENT",
-        agent_pubkey: welcomed,
-        channel_id: solo,
-        solo_id: solo,
-      },
+      greeted: { agent: welcomed, solo },
       // The other device listed its agent and made the Solo.
       seed: (owner) => [
         signed(owner, {
@@ -592,13 +593,20 @@ describe("an eligible owner's first join", () => {
     expect(welcomedChat(relayPartition(COMMUNITY, h.viewer), welcomed)).toBe(
       solo,
     );
+    // The provider names the agent it holds as their first, which opens in
+    // the Solo it greeted in.
     expect(sent("register-agent")).toEqual([]);
+    expect(
+      sent("start-first-greeting").every(
+        (s) => s.body.agent_pubkey === welcomed,
+      ),
+    ).toBe(true);
     expect(created()).toEqual([]);
   }, 15_000);
 
-  it("replaces Messages with the reserved Solo when a late answer finds the join untouched", async () => {
+  it("replaces Messages with the agent's Solo when a late answer finds the join untouched", async () => {
     const answer = deferred<boolean>();
-    const { h, sent, written, created } = await joined({
+    const { h, sent, written, created, greetedIn } = await joined({
       newCustomer: answer.promise,
     });
     await vi.waitFor(() => expect(sent("claim-first-join")).toHaveLength(1));
@@ -628,8 +636,10 @@ describe("an eligible owner's first join", () => {
       ),
     ).toBeVisible();
     expect(written).toEqual([made]);
-    expect(created()).toEqual([solo]);
-    expect(welcomedChat(relayPartition(COMMUNITY, h.viewer), made)).toBe(solo);
+    expect(created()).toEqual([greetedIn()]);
+    expect(welcomedChat(relayPartition(COMMUNITY, h.viewer), made)).toBe(
+      greetedIn(),
+    );
   }, 15_000);
 
   it("keeps the page the owner opened while the answer was late, and sets nothing up", async () => {

@@ -4,11 +4,15 @@ import type { RegisteredAgentType } from "../../features/agents/types";
 import type { RelayData } from "../../features/relay/service";
 import type { Navigation } from "../../features/navigation/controller";
 import { readView, writeView } from "../../shared/view-state";
-import { ONBOARDING_INSTRUCTIONS } from "./onboarding";
 import { wssOrigin } from "../../features/communities/destination";
+import type { RelaySession } from "../../features/relay/session";
+import { savedAgentStore } from "../../features/solo/default-agent";
 import { savedBestie } from "./saved";
 
-const FIRST_JOIN_TIMEOUT_MS = 10_000;
+/** How long a provider's first-agent call may take before it is given up on. */
+export const FIRST_AGENT_TIMEOUT_MS = 10_000;
+const REFRESH_ATTEMPTS = 3;
+const REFRESH_DELAY_MS = 1_000;
 
 export type FirstHostedType =
   | Readonly<{ status: "ready"; type: RegisteredAgentType }>
@@ -19,7 +23,7 @@ const CHECKING: FirstHostedType = { status: "checking" };
 const opened = "bestie-first-join.v1";
 
 /** The hosted type that can make the owner's first agent now: one whose
- * provider welcomes first agents, can tell a new customer's first join, can
+ * provider greets first agents, can tell a new customer's first join, can
  * choose a new agent's settings, and is ready for this account. A provider
  * still checking may become ready; any other leaves first setup manual. */
 export function firstHostedType(
@@ -69,18 +73,15 @@ export function useFirstHostedType(
 }
 
 /** A first agent's starting settings on `type`: what its creation form would
- * suggest, with the onboarding instructions. */
-export async function firstAgentConfig(
+ * suggest. Its onboarding comes from its provider's greeting. */
+export function firstAgentConfig(
   type: RegisteredAgentType,
   signal: AbortSignal,
 ) {
-  const config = await (type.startingConfig?.(signal) ??
-    Promise.reject(
-      new Error(`${type.title} can’t set up an agent by itself.`),
-    ));
-  return type.adopt
-    ? type.adopt({ instructions: ONBOARDING_INSTRUCTIONS }, config)
-    : config;
+  return (
+    type.startingConfig?.(signal) ??
+    Promise.reject(new Error(`${type.title} can’t set up an agent by itself.`))
+  );
 }
 
 /** Whether the provider confirms `community` as a new customer's first join,
@@ -93,7 +94,7 @@ export async function confirmedFirstJoin(
     return (
       (await type.remote?.welcome?.firstJoin?.({
         community: wssOrigin(community),
-        signal: AbortSignal.timeout(FIRST_JOIN_TIMEOUT_MS),
+        signal: AbortSignal.timeout(FIRST_AGENT_TIMEOUT_MS),
       })) === true
     );
   } catch {
@@ -179,4 +180,40 @@ export function openOnFirstJoin(
     stopAgents();
     stopProviders();
   };
+}
+
+/** Whether `agent` is selectable after a fresh read of the account's agents,
+ * reading again a few times after a short delay: an agent another device just
+ * made may take a moment to appear. */
+export async function selectableAfterRefresh(
+  session: RelaySession,
+  agent: string,
+) {
+  for (let attempt = 1; ; attempt++) {
+    await session.agentChoices.refresh(true, { fresh: true });
+    if (
+      session.agentChoices
+        .snapshot()
+        .selectable.some((choice) => choice.pubkey === agent)
+    )
+      return true;
+    if (attempt === REFRESH_ATTEMPTS) return false;
+    await new Promise((resolve) => setTimeout(resolve, REFRESH_DELAY_MS));
+  }
+}
+
+/** Holds the saved Bestie, `agent` or else the current one: the check says
+ * whether it is still that one with no choice or removal made here since, so
+ * an automatic choice may replace it. */
+export function holdBestie(
+  session: RelaySession,
+  scope: string,
+  agent = savedAgentStore(session, scope).snapshot(),
+) {
+  const bestie = savedAgentStore(session, scope);
+  const revision = bestie.revision();
+  return () =>
+    bestie.snapshot() === agent &&
+    bestie.revision() === revision &&
+    !bestie.saving();
 }

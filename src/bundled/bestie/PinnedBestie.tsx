@@ -65,21 +65,18 @@ export function PinnedBestie({
     : undefined;
   const channels = useChannelRoster(session.channels);
   const welcomed = useWelcomedChat(scope, saved);
-  const welcome = useAgent(agents, saved ?? "")?.type?.remote?.welcome;
   const solo = channels.channels.find(
     (item) => item.id === welcomed && item.channelType === "solo",
   )?.id;
   const check = useOwnerSoloCheck({
     session,
     scope,
-    community: connection.origin,
     agent: saved,
     solo,
-    welcome,
   });
   const verdict = useSoloVerdict(scope, saved, solo);
   // The Solo stands in for the DM only while this run has checked it against
-  // the provider's claim and the relay's roster; until then nothing opens.
+  // the relay's roster; until then nothing opens.
   const checking = !!solo && verdict === undefined;
   // Match promotion: incomplete discovery cannot strand a verified existing DM.
   // Only a selectable agent below may open a conversation that is missing.

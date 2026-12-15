@@ -1,4 +1,3 @@
-import { followProviderName } from "../../features/agents/provider-name";
 import type { ReactNode } from "react";
 import type { PluginModule } from "../../plugins/api";
 import type { Navigation } from "../../features/navigation/controller";
@@ -60,13 +59,9 @@ export const apply: PluginModule["apply"] = (ctx) => {
     }),
   );
   // A first agent whose setup ends outside the chooser, as with Finish setup,
-  // still asks for its greeting once it is Bestie, and shows the name its
-  // provider gives it, which may already differ when another device made it.
+  // still asks for its greeting once it is Bestie.
   ctx.effect(() =>
-    ctx.agents.onFirstAgent((scope, agent) => {
-      followProviderName(scope, agent);
-      return rememberFirstAgent(scope, agent);
-    }),
+    ctx.agents.onFirstAgent((scope, agent) => rememberFirstAgent(scope, agent)),
   );
   // An eligible owner's first join opens Bestie, which sets their first
   // hosted agent up and opens its conversation.

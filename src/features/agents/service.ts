@@ -133,15 +133,8 @@ import {
   type AgentHookContext,
   type AgentHookDispatchOptions,
 } from "./hooks";
+import { ownerReads, readyOwnerReads, type AgentReads } from "./reads";
 import {
-  ownerReads,
-  profileNames,
-  readyOwnerReads,
-  type AgentReads,
-} from "./reads";
-import { providerNamed, subscribeProviderNamed } from "./provider-name";
-import {
-  AdoptExistingAgent,
   adoption,
   AgentNotFound,
   retireAdoptions,
@@ -431,8 +424,6 @@ const serializable = (value: unknown) => {
 };
 /** Bounds one cleanup attempt, whose relay steps otherwise wait on the outbox. */
 const CLEANUP_TIMEOUT_MS = 60_000;
-/** How long a first agent's check for one already claimed may take. */
-const CLAIM_TIMEOUT_MS = 10_000;
 /** How long this device's own relay attention writes show before a set
  * from the relay must show them. */
 const WRITTEN_MS = 60_000;
@@ -713,12 +704,6 @@ function listingsOf(events: readonly EventData[], viewer: string) {
   return freezeArray(listings);
 }
 /** A picture as a record carries it: an HTTPS image URL, never inline data. */
-/** The name an agent's provider published for it in its profile, once read
- * and valid; never a placeholder made from its key. */
-const providerName = (session: RelaySession, pubkey: string) => {
-  const profile = session.profiles?.snapshot().get(pubkey);
-  return profile ? profileNames(profile, pubkey)?.display_name : undefined;
-};
 const recordPicture = (value: unknown) => {
   const source = avatarSource(value);
   return source?.startsWith("https:") ? source : undefined;
@@ -4077,7 +4062,7 @@ export class AgentsService extends Service implements Agents {
     const community = wssOrigin(binding.origin);
     if (firstAgent) {
       await this.recover(type, remote, name, binding);
-      await this.assertFirstAgentWanted(remote, binding, community, wanted);
+      this.assertFirstAgentWanted(binding, wanted);
     }
     const {
       pubkey,
@@ -4163,36 +4148,11 @@ export class AgentsService extends Service implements Agents {
   /** Before a first agent's request goes out, whether its owner still needs
    * it, as an earlier try or a recovery may have changed that. It stops, its
    * request kept to recover later, when the caller has gone or the owner has
-   * another agent, and ends in the agent another device was already claimed
-   * for them. */
-  private async assertFirstAgentWanted(
-    remote: RemoteAgentType,
-    binding: Binding,
-    community: string,
-    wanted?: AbortSignal,
-  ) {
+   * another agent. */
+  private assertFirstAgentWanted(binding: Binding, wanted?: AbortSignal) {
     wanted?.throwIfAborted();
-    const claim = await remote.welcome
-      ?.claim({
-        community,
-        signal: AbortSignal.any([
-          binding.controller.signal,
-          AbortSignal.timeout(CLAIM_TIMEOUT_MS),
-        ]),
-      })
-      .catch(() => undefined);
-    const winner =
-      claim &&
-      adoption(new AdoptExistingAgent(claim.agent, undefined, claim.channel));
-    if (winner) {
-      // The winner is adopted only once its greeting can be asked for later.
-      this.greetingSaved(binding.scope, winner.pubkey);
-      throw winner;
-    }
-    const choices = binding.session.agentChoices;
-    if (choices.snapshot().selectable.length)
+    if (binding.session.agentChoices.snapshot().selectable.length)
       throw new Error("You already have an agent here. Choose it instead.");
-    wanted?.throwIfAborted();
   }
 
   private assertNewKey(pubkey: unknown, binding: Pick<Binding, "viewer">) {
@@ -7550,17 +7510,13 @@ export class AgentsService extends Service implements Agents {
     const listings = this.rowsOf(origin);
     const types = new Map(this.types().map((type) => [type.key, type]));
     const relay = wssOrigin(binding.origin);
-    const named = providerNamed(binding.scope);
     const shown: Agent[] = [];
     for (const row of listings)
       if (row.runtime && row.name && !here.has(row.pubkey))
         shown.push(
           this.show({
             pubkey: row.pubkey,
-            name:
-              (types.get(row.runtime)?.remote && named.includes(row.pubkey)
-                ? providerName(binding.session, row.pubkey)
-                : undefined) ?? row.name,
+            name: row.name,
             ...(row.picture ? { picture: row.picture } : {}),
             type: row.runtime,
             owner: binding.viewer,
@@ -8797,7 +8753,6 @@ export class AgentsService extends Service implements Agents {
         stopLive: this.listen(live.session, origin, connection),
       };
       if (live) {
-        this.followProviderNames(live);
         replyInvocationIntents.set(
           live.session,
           this.sessionAdmissions.invocationIntent,
@@ -8817,49 +8772,6 @@ export class AgentsService extends Service implements Agents {
       this.refreshCore(origin);
       void this.startConfig(origin, entry.binding);
     }
-  }
-
-  /** Lists the agents whose provider-published names the owner follows under
-   * those names, and again when one changes. Reads their profiles, once for
-   * each change of who is followed; writes nothing. */
-  private followProviderNames({
-    scope,
-    session,
-    controller,
-  }: Pick<Binding, "scope" | "session" | "controller">) {
-    const state = () =>
-      JSON.stringify(
-        providerNamed(scope).map((pubkey) => [
-          pubkey,
-          providerName(session, pubkey),
-        ]),
-      );
-    let followed = "";
-    let last = state();
-    const check = () => {
-      const agents = providerNamed(scope);
-      if (JSON.stringify(agents) !== followed) {
-        followed = JSON.stringify(agents);
-        if (agents.length)
-          void session.profiles?.ensure(agents, "background").catch(() => {});
-      }
-      const next = state();
-      if (next === last) return;
-      last = next;
-      this.update();
-    };
-    const stops = [
-      session.profiles?.subscribe(check),
-      subscribeProviderNamed(scope, check),
-    ];
-    controller.signal.addEventListener(
-      "abort",
-      () => {
-        for (const stop of stops) stop?.();
-      },
-      { once: true },
-    );
-    check();
   }
 
   /** Brings up the community's config channels when config sync is on and

@@ -78,8 +78,7 @@ let provider: Array<{ path: string; body: unknown }>;
 let eligible: Promise<boolean>;
 let services: AppServices | undefined;
 const made = "a1".repeat(32);
-const solo = "55555555-5555-4555-8555-555555555555";
-let queued: Record<string, unknown> | undefined;
+let greetedIn: string | undefined;
 
 const signedIn = {
   status: "signed-in",
@@ -112,7 +111,7 @@ const catalogPlugin = (id: string, name: string) => ({
 beforeEach(() => {
   stored = { [relayA]: [], [relayB]: [] };
   provider = [];
-  queued = undefined;
+  greetedIn = undefined;
   eligible = Promise.resolve(true);
   vi.useFakeTimers({ shouldAdvanceTime: true });
   vi.stubEnv("VITE_BUZZ_LIVE", "0");
@@ -329,18 +328,17 @@ async function providerAnswer(request: { path: string; body?: string }) {
     return http(200, { status: 1, agent_id: `id-${made}`, agent_pubkey: made });
   if (path === "attest-agent") return http(200, { status: 1 });
   if (path === "update-agent") return http(200, {});
-  if (path === "reserve-owner-solo")
-    return http(200, { agent_pubkey: body?.agent_pubkey, solo_id: solo });
-  if (path === "enqueue-owner-welcome") {
-    queued = {
-      state: "PENDING",
-      agent_pubkey: body?.agent_pubkey,
-      channel_id: body?.solo_id,
-      solo_id: body?.solo_id,
-    };
-    return http(200, queued);
+  // The provider records the first Solo the greeting starts in, once.
+  if (path === "start-first-greeting") {
+    if (!greetedIn && typeof body?.solo_id === "string")
+      greetedIn = body.solo_id;
+    return http(
+      200,
+      greetedIn
+        ? { status: 1, agent_pubkey: made, solo_id: greetedIn }
+        : { status: 4, agent_pubkey: made },
+    );
   }
-  if (path === "get-owner-welcome") return http(200, queued ?? {});
   if (path === "get-model-catalog")
     return http(200, {
       models: [
@@ -410,7 +408,7 @@ async function joinB() {
   return current;
 }
 
-it("replaces Messages with the first agent's reserved Solo when the late answer finds the join untouched", async () => {
+it("replaces Messages with the first agent's Solo when the late answer finds the join untouched", async () => {
   const answer = deferred<boolean>();
   eligible = answer.promise;
   const current = await joinB();
@@ -430,13 +428,17 @@ it("replaces Messages with the first agent's reserved Solo when the late answer 
     pluginId: "buzz.bestie",
     pageId: "bestie",
   });
-  // The conversation on screen is the Solo the provider reserved and greets.
+  // The conversation on screen is the Solo made here, where the provider
+  // greets once.
+  const solo = greetedIn;
   expect(timelines()).toEqual([solo]);
-  expect(asked("reserve-owner-solo").map((p) => p.body)).toEqual([
+  expect(asked("start-first-greeting").map((p) => p.body)).toEqual([
     { agent_pubkey: made, community_url: "wss://relay-b.example" },
-  ]);
-  expect(asked("enqueue-owner-welcome").map((p) => p.body)).toEqual([
-    expect.objectContaining({ agent_pubkey: made, solo_id: solo }),
+    {
+      agent_pubkey: made,
+      community_url: "wss://relay-b.example",
+      solo_id: solo,
+    },
   ]);
   expect(
     published(9007).map((event) => event.tags.find(([t]) => t === "h")?.[1]),

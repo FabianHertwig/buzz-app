@@ -9,7 +9,6 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { AdoptExistingAgent } from "../../features/agents/adopt-existing-agent";
 import { agentAvatars } from "../../features/agents/avatar-packs";
 import userEvent from "@testing-library/user-event";
 import type { RegisteredPanel } from "../../features/panels/service";
@@ -40,17 +39,14 @@ import {
 import type { RelayEvent } from "../../features/relay/events";
 import {
   chooseDefaultAgent,
-  clearDefaultAgent,
   setDefaultAgent,
 } from "../../features/solo/default-agent";
 import { setThreadPlacementPreference } from "../../features/messages/thread-preferences";
 import { readView, writeView } from "../../shared/view-state";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
-import { providerNamed } from "../../features/agents/provider-name";
 import { SOLO_LABEL } from "../../features/solo/labels";
 import { rememberFirstAgent } from "./FirstAgentWelcome";
-import type { OwnerWelcome } from "./owner-welcome";
-import { welcomedChat } from "./chat";
+import type { OwnerWelcome } from "./owner-solo";
 import { PinnedBestie } from "./PinnedBestie";
 import { bestieInlineTarget, bestieRoute, bestieThreadTarget } from "./routes";
 import { BestieNavigationProvider } from "../../app/shell/BestieNavigation";
@@ -140,59 +136,6 @@ function deferred() {
   });
   return { promise, resolve };
 }
-/** The provider's side of a Solo claim's onboarding: it applies the owner's
- * signed command messages, from any device, and reports the result. */
-function soloProvider() {
-  const order = ["AVATAR", "CHANNELS", "INVITE"];
-  const state = {
-    status: "ACTIVE" as "ACTIVE" | "COMPLETED" | "OPTED_OUT",
-    revision: 1,
-    answered: [] as string[],
-  };
-  const posted: {
-    channelId: string;
-    text: string;
-    mentions: readonly string[];
-    tags: readonly (readonly string[])[];
-  }[] = [];
-  let held: (() => void)[] | undefined;
-  const apply = (tags: readonly (readonly string[])[]) => {
-    const [, action, step] = tags.find(([name]) => name === "onboarding") ?? [];
-    if (state.status !== "ACTIVE") return;
-    if (action === "stop") state.status = "OPTED_OUT";
-    else if ((action === "skip" || action === "done") && step)
-      state.answered.push(step);
-    state.revision += 1;
-    if (order.every((item) => state.answered.includes(item)))
-      state.status = "COMPLETED";
-  };
-  return {
-    posted,
-    apply,
-    hold() {
-      held = [];
-    },
-    release() {
-      const pending = held ?? [];
-      held = undefined;
-      for (const run of pending) run();
-    },
-    receive(message: (typeof posted)[number]) {
-      posted.push(message);
-      if (held) held.push(() => apply(message.tags));
-      else apply(message.tags);
-    },
-    progress() {
-      const next = order.find((step) => !state.answered.includes(step));
-      return {
-        status: state.status,
-        revision: state.revision,
-        ...(next ? { next } : {}),
-      };
-    },
-  };
-}
-
 async function fixture({
   failed = false,
   localFailed = false,
@@ -483,8 +426,6 @@ async function fixture({
     messages: {
       ...owner.session.messages,
       send,
-      sendTagged: (...args: Parameters<typeof sendTagged>) =>
-        sendTagged(...args),
     },
     channelWrites: { ...owner.session.channelWrites, start, resumeStart },
   };
@@ -534,48 +475,24 @@ async function fixture({
     },
     navigation: { open: vi.fn() },
   } as unknown as ConversationHostServices;
-  const enqueue = vi.fn<OwnerWelcome["enqueue"]>(
-    async ({ pubkey, channel, solo: id }) => ({
-      agent: pubkey,
-      ...(channel ? { channel } : {}),
-      ...(id ? { solo: id } : {}),
-      state: "pending",
-    }),
-  );
-  const reserveSolo = vi.fn<NonNullable<OwnerWelcome["reserveSolo"]>>(
-    async ({ pubkey }) => ({ agent: pubkey, solo: pollenSolo }),
-  );
-  const provider = soloProvider();
-  const claim = vi.fn<OwnerWelcome["claim"]>(async () =>
-    solo
-      ? {
-          agent: pollen,
-          solo: pollenSolo,
-          state: "SENT",
-          onboarding: provider.progress(),
-        }
-      : undefined,
-  );
-  const sendTagged = vi.fn(
-    (
-      channelId: string,
-      text: string,
-      mentions: readonly string[],
-      tags: readonly (readonly string[])[],
-    ) => {
-      provider.receive({ channelId, text, mentions, tags });
-      return "c".repeat(64);
+  // Beekeeper records the first Solo greeted in, once, for every device.
+  let greetedIn: string | undefined;
+  const greet = vi.fn<NonNullable<OwnerWelcome["greet"]>>(
+    async ({ pubkey, solo: id }) => {
+      if (pubkey !== pollen) return { status: "existing", agent: pollen };
+      if (greetedIn)
+        return { status: "started", agent: pollen, solo: greetedIn };
+      if (!id) return { status: "not-ready", agent: pollen };
+      greetedIn = id;
+      return { status: "started", agent: pollen, solo: id };
     },
   );
+  if (solo) vi.spyOn(crypto, "randomUUID").mockReturnValue(pollenSolo);
   const hostedTypes = [
     {
       key: "test/hosted",
       remote: {
-        welcome: {
-          claim,
-          enqueue,
-          ...(solo ? { reserveSolo } : {}),
-        },
+        ...(solo ? { welcome: { greet } } : {}),
         ...(provenance ? { provenance } : {}),
       },
     },
@@ -598,10 +515,7 @@ async function fixture({
     find: (pubkey: string) => (hosted ? hostedAgents.get(pubkey) : undefined),
   } as unknown as Agents;
   return {
-    enqueue,
-    claim,
-    provider,
-    reserveSolo,
+    greet,
     start,
     resumeStart,
     addDM: dm,
@@ -793,14 +707,7 @@ it("shows the local welcome only at known history start and keeps real history i
 
 describe("a first hosted agent", () => {
   const welcomed = `bestie-owner-welcome.v2:${pollen}`;
-  async function hostedFirst() {
-    const f = await fixture({ hosted: true });
-    rememberFirstAgent(f.scope, pollen);
-    f.choose(pollen);
-    return f;
-  }
-
-  describe("whose provider reserves the owner's Solo", () => {
+  describe("whose provider greets the owner in their Solo", () => {
     it("makes it before the owner types and has the provider greet there, not in a DM", async () => {
       const f = await fixture({ hosted: true, solo: true });
       rememberFirstAgent(f.scope, pollen);
@@ -815,14 +722,13 @@ describe("a first hosted agent", () => {
         true,
       );
       expect(f.open).not.toHaveBeenCalled();
-      expect(f.enqueue).toHaveBeenCalledExactlyOnceWith(
+      expect(f.greet).toHaveBeenLastCalledWith(
         expect.objectContaining({
           pubkey: pollen,
           community: "wss://test.example",
           solo: pollenSolo,
         }),
       );
-      expect(f.enqueue.mock.calls[0]?.[0]).not.toHaveProperty("channel");
       expect(f.send).not.toHaveBeenCalled();
       expect(readView(f.scope, welcomed, null)).toBe(pollenSolo);
     });
@@ -838,255 +744,6 @@ describe("a first hosted agent", () => {
       await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
       expect(f.start).toHaveBeenCalledOnce();
       expect(f.open).not.toHaveBeenCalled();
-    });
-
-    describe("its optional setup", () => {
-      async function mounted() {
-        const f = await fixture({ hosted: true, solo: true });
-        rememberFirstAgent(f.scope, pollen);
-        f.choose(pollen);
-        f.mount();
-        await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
-        await screen.findByRole("region", { name: "Set up Buzz" }, slow);
-        return f;
-      }
-      const focus = () =>
-        act(() => void window.dispatchEvent(new Event("focus")));
-
-      it("posts exactly the signed owner message for a press, shows the next step only once the provider does, and posts nothing unpressed", async () => {
-        const f = await mounted();
-        expect(f.provider.posted).toEqual([]);
-
-        await userEvent.click(
-          screen.getByRole("button", { name: "Skip the avatar step" }),
-        );
-
-        expect(f.provider.posted).toEqual([
-          {
-            channelId: pollenSolo,
-            text: "Skip the avatar step.",
-            mentions: [pollen],
-            tags: [["onboarding", "skip", "AVATAR"]],
-          },
-        ]);
-        expect(
-          await screen.findByRole(
-            "button",
-            { name: "Skip the channels step" },
-            slow,
-          ),
-        ).toBeVisible();
-        expect(f.provider.posted).toHaveLength(1);
-      });
-
-      it("keeps the strip pending while the provider has not applied the command", async () => {
-        const f = await mounted();
-        f.provider.hold();
-        await userEvent.click(screen.getByRole("button", { name: "Later" }));
-
-        await act(() => new Promise((resolve) => setTimeout(resolve, 2_500)));
-        const strip = screen.getByRole("region", { name: "Set up Buzz" });
-        expect(within(strip).getByRole("status")).toHaveTextContent("Saving…");
-        expect(
-          within(strip).getByRole("button", { name: "Skip the avatar step" }),
-        ).toBeDisabled();
-
-        f.provider.release();
-        await waitFor(
-          () =>
-            expect(within(strip).queryByRole("status")).not.toBeInTheDocument(),
-          slow,
-        );
-        expect(f.provider.posted).toHaveLength(1);
-      });
-
-      it("follows the provider across devices: a step answered or setup stopped elsewhere shows here on focus", async () => {
-        const f = await mounted();
-
-        f.provider.apply([["onboarding", "skip", "AVATAR"]]);
-        focus();
-        await screen.findByRole(
-          "button",
-          { name: "Skip the channels step" },
-          slow,
-        );
-
-        f.provider.apply([["onboarding", "stop"]]);
-        focus();
-        await waitFor(
-          () =>
-            expect(
-              screen.queryByRole("region", { name: "Set up Buzz" }),
-            ).not.toBeInTheDocument(),
-          slow,
-        );
-        expect(f.provider.posted).toEqual([]);
-      });
-
-      it("previews a public channel only when asked, and the preview opens as an ordinary conversation target", async () => {
-        const f = await fixture({ hosted: true, solo: true });
-        rememberFirstAgent(f.scope, pollen);
-        f.choose(pollen);
-        f.provider.apply([["onboarding", "skip", "AVATAR"]]);
-        const announcements = {
-          id: "66666666-6666-4666-8666-666666666666",
-          name: "announcements",
-          channelType: "stream" as const,
-          readOnly: true as const,
-        };
-        const realGet = f.session.channels.get?.bind(f.session.channels);
-        Object.assign(f.session.channels, {
-          searchPublic: async () => ({
-            channels: [announcements],
-            partial: false,
-          }),
-          matchPublic: () => [announcements],
-          get: (id: string) =>
-            id === announcements.id ? announcements : realGet?.(id),
-        });
-        const open = vi.fn(f.navigator.open);
-        render(f.element({ renderedNavigator: { ...f.navigator, open } }));
-        const setup = await screen.findByRole(
-          "region",
-          { name: "Set up Buzz" },
-          slow,
-        );
-        await userEvent.click(
-          await within(setup).findByRole("button", { name: "Search channels" }),
-        );
-        await userEvent.type(
-          within(setup).getByRole("searchbox", {
-            name: "Search public channels",
-          }),
-          "ann",
-        );
-        expect(open).not.toHaveBeenCalled();
-        await userEvent.click(
-          await within(setup).findByRole("button", {
-            name: "Preview #announcements",
-          }),
-        );
-        expect(open).toHaveBeenCalledExactlyOnceWith(
-          expect.objectContaining({
-            kind: "conversation",
-            channelId: announcements.id,
-          }),
-        );
-        expect(f.provider.posted).toEqual([]);
-      });
-
-      it("hands over to the invite settings only once confirmed, leaves the step open, and completes it on the explicit done message", async () => {
-        const f = await fixture({ hosted: true, solo: true });
-        rememberFirstAgent(f.scope, pollen);
-        f.choose(pollen);
-        f.provider.apply([["onboarding", "skip", "AVATAR"]]);
-        f.provider.apply([["onboarding", "skip", "CHANNELS"]]);
-        const open = vi.fn(f.navigator.open);
-        render(f.element({ renderedNavigator: { ...f.navigator, open } }));
-        const setup = await screen.findByRole(
-          "region",
-          { name: "Set up Buzz" },
-          slow,
-        );
-
-        expect(
-          await within(setup).findByRole("button", {
-            name: "I’m done inviting",
-          }),
-        ).toBeVisible();
-        cleanup();
-        render(f.element({ renderedNavigator: { ...f.navigator, open } }));
-        const remounted = await screen.findByRole(
-          "region",
-          { name: "Set up Buzz" },
-          slow,
-        );
-        await within(remounted).findByRole("button", {
-          name: "I’m done inviting",
-        });
-        expect(f.provider.posted).toEqual([]);
-        await userEvent.click(
-          await within(remounted).findByRole("button", {
-            name: "Invite teammates",
-          }),
-        );
-        await screen.findByRole("alertdialog");
-        expect(open).not.toHaveBeenCalled();
-        await userEvent.click(
-          screen.getByRole("button", { name: "Open invite settings" }),
-        );
-        expect(open).toHaveBeenCalledExactlyOnceWith(
-          expect.objectContaining({
-            kind: "settings",
-            section: "buzz.moderation/membership",
-          }),
-        );
-        expect(f.provider.posted).toEqual([]);
-        expect(f.provider.progress().next).toBe("INVITE");
-        expect(
-          within(remounted).getByRole("button", {
-            name: "Skip the invite step",
-          }),
-        ).toBeVisible();
-
-        await userEvent.click(
-          within(remounted).getByRole("button", { name: "I’m done inviting" }),
-        );
-        expect(f.provider.posted).toEqual([
-          {
-            channelId: pollenSolo,
-            text: "I'm done inviting.",
-            mentions: [pollen],
-            tags: [["onboarding", "done", "INVITE"]],
-          },
-        ]);
-        await waitFor(
-          () =>
-            expect(
-              screen.queryByRole("region", { name: "Set up Buzz" }),
-            ).not.toBeInTheDocument(),
-          slow,
-        );
-      });
-
-      it("ends the strip when onboarding completes, and writes no device-local setup key", async () => {
-        const f = await mounted();
-        for (const step of ["AVATAR", "CHANNELS", "INVITE"])
-          f.provider.apply([["onboarding", "skip", step]]);
-        focus();
-        await waitFor(
-          () =>
-            expect(
-              screen.queryByRole("region", { name: "Set up Buzz" }),
-            ).not.toBeInTheDocument(),
-          slow,
-        );
-        expect(
-          Object.keys(localStorage).filter((key) =>
-            key.includes("owner-setup"),
-          ),
-        ).toEqual([]);
-      });
-    });
-
-    it("checks the Solo against the claim and the relay's roster each time it opens, and falls back to the DM when either no longer holds", async () => {
-      const f = await fixture({ hosted: true, solo: true });
-      rememberFirstAgent(f.scope, pollen);
-      f.choose(pollen);
-      f.mount();
-      await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
-      expect(f.claim).toHaveBeenCalled();
-      cleanup();
-
-      f.claim.mockResolvedValue({
-        agent: fizz,
-        solo: pollenSolo,
-        state: "SENT",
-      });
-      f.mount();
-      await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
-      await waitFor(() => expect(f.open).toHaveBeenCalled());
-      expect(readView(f.scope, welcomed, null)).not.toBe(pollenSolo);
     });
 
     it("stops treating the Solo as Bestie when its roster gains a member", async () => {
@@ -1129,9 +786,7 @@ describe("a first hosted agent", () => {
       f.mount();
       await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
       expect(f.start).toHaveBeenCalledOnce();
-      expect(f.enqueue.mock.calls.every(([input]) => "solo" in input)).toBe(
-        true,
-      );
+      expect(f.open).not.toHaveBeenCalled();
     });
 
     it("keeps the DM welcome out of the Solo, even when the owner reselects Bestie meanwhile", async () => {
@@ -1148,9 +803,6 @@ describe("a first hosted agent", () => {
       cleanup();
       f.mount();
       await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
-      expect(f.enqueue.mock.calls.every(([input]) => "solo" in input)).toBe(
-        true,
-      );
       expect(readView(f.scope, welcomed, null)).toBe(pollenSolo);
       expect(readView(f.scope, "solo:default-agent", null)).toBe(pollen);
     });
@@ -1159,24 +811,18 @@ describe("a first hosted agent", () => {
       const f = await fixture({ hosted: true, solo: true });
       rememberFirstAgent(f.scope, pollen);
       await chooseDefaultAgent(f.session, f.scope, pollen);
-      f.enqueue.mockResolvedValue({
-        agent: fizz,
-        channel: fizzDM,
-        state: "sent",
-      });
+      f.greet.mockResolvedValue({ status: "existing", agent: fizz });
       f.mount();
       await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
-      await waitFor(() => expect(f.enqueue).toHaveBeenCalled());
-      cleanup();
-      f.mount();
-      await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
+      await waitFor(() => expect(f.open).toHaveBeenCalled());
+      expect(f.start).not.toHaveBeenCalled();
       expect(readView(f.scope, "solo:default-agent", null)).toBe(pollen);
-      await waitFor(() => expect(f.enqueue).toHaveBeenCalledTimes(2));
     });
 
-    it("keeps the owner out of a DM and offers Try again when the reservation fails", async () => {
+    it("keeps the owner out of a DM and offers Try again when the provider can't be reached", async () => {
       const f = await fixture({ hosted: true, solo: true });
-      f.reserveSolo.mockRejectedValue(new Error("Provider unreachable"));
+      const answer = f.greet.getMockImplementation();
+      f.greet.mockRejectedValue(new Error("Provider unreachable"));
       rememberFirstAgent(f.scope, pollen);
       f.choose(pollen);
       f.mount();
@@ -1185,699 +831,11 @@ describe("a first hosted agent", () => {
       ).toBeVisible();
       expect(f.open).not.toHaveBeenCalled();
       expect(f.start).not.toHaveBeenCalled();
-      f.reserveSolo.mockResolvedValue({ agent: pollen, solo: pollenSolo });
+      if (answer) f.greet.mockImplementation(answer);
       await userEvent.click(screen.getByRole("button", { name: "Try again" }));
       await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
       expect(f.start).toHaveBeenCalledOnce();
     });
-  });
-
-  it("has its provider greet the verified DM once, with no local welcome or Say hi", async () => {
-    const f = await hostedFirst();
-    f.mount();
-    await screen.findByRole("textbox", { name: "Message Pollen" });
-    await waitFor(() => expect(f.enqueue).toHaveBeenCalledOnce());
-    await waitFor(() => expect(providerNamed(f.scope)).toEqual([pollen]));
-    expect(f.enqueue).toHaveBeenCalledWith(
-      expect.objectContaining({
-        pubkey: pollen,
-        community: "wss://test.example",
-        channel: pollenDM,
-      }),
-    );
-    expect(
-      screen.queryByRole("article", { name: "Welcome to Buzz" }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "Say hi" }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("region", { name: "Set up Buzz" }),
-    ).not.toBeInTheDocument();
-    expect(f.send).not.toHaveBeenCalled();
-    act(() => f.updateRelay({ status: "connecting" }));
-    act(() => f.updateRelay({ status: "ready" }));
-    await screen.findByRole("textbox", { name: "Message Pollen" });
-    cleanup();
-    f.mount();
-    await screen.findByRole("textbox", { name: "Message Pollen" });
-    expect(f.enqueue).toHaveBeenCalledOnce();
-  });
-
-  it.each([
-    ["proves it", true, false, 1],
-    ["names it by name alone", false, false, 0],
-    ["is still unfinished", true, true, 0],
-  ] as const)(
-    "is greeted once its setup an older build finished, only when its provider's records prove it: %s",
-    async (_, proven, unfinished, greetings) => {
-      const provenance = vi.fn(() => proven);
-      const f = await fixture({ hosted: true, provenance, unfinished });
-      f.choose(pollen);
-      f.mount();
-      await screen.findByRole("textbox", { name: "Message Pollen" });
-      if (greetings)
-        await waitFor(() => expect(f.enqueue).toHaveBeenCalledOnce());
-      cleanup();
-      f.mount();
-      await screen.findByRole("textbox", { name: "Message Pollen" });
-      expect(f.enqueue).toHaveBeenCalledTimes(greetings);
-      if (unfinished) expect(provenance).not.toHaveBeenCalled();
-      else
-        expect(provenance).toHaveBeenCalledWith({
-          pubkey: pollen,
-          community: "wss://test.example",
-        });
-    },
-  );
-
-  it("shows the older DM its provider claimed for this agent once it verifies", async () => {
-    const f = await hostedFirst();
-    const greetedDM = "44444444-4444-4444-8444-444444444444";
-    f.addDM(pollen, greetedDM, [["created_at", "1600000000"]]);
-    f.addDM(pollen, pollenDM, [["created_at", "1700000000"]]);
-    f.enqueue.mockResolvedValue({
-      agent: pollen,
-      channel: greetedDM,
-      state: "sent",
-    });
-    const user = userEvent.setup();
-    f.mount();
-    await waitFor(() =>
-      expect(f.enqueue).toHaveBeenCalledWith(
-        expect.objectContaining({ pubkey: pollen, channel: pollenDM }),
-      ),
-    );
-    await waitFor(() =>
-      expect(readView(f.scope, welcomed, null)).toBe(greetedDM),
-    );
-    await user.type(
-      await screen.findByRole("textbox", { name: "Message Pollen" }),
-      "Morning",
-    );
-    await user.click(screen.getByRole("button", { name: "Send message" }));
-    await waitFor(() =>
-      expect(f.send).toHaveBeenCalledWith(greetedDM, "Morning", [], []),
-    );
-    cleanup();
-    f.mount();
-    await screen.findByRole("textbox", { name: "Message Pollen" });
-    expect(f.enqueue).toHaveBeenCalledOnce();
-  });
-
-  it.each([
-    ["archived", [["archived", "true"]]],
-    ["not verified here", undefined],
-  ])(
-    "keeps the current DM and asks again on a later visit while the claimed DM is %s",
-    async (_, tags) => {
-      const f = await hostedFirst();
-      const greetedDM = "44444444-4444-4444-8444-444444444444";
-      if (tags) f.addDM(pollen, greetedDM, tags);
-      f.enqueue.mockResolvedValue({
-        agent: pollen,
-        channel: greetedDM,
-        state: "sent",
-      });
-      const user = userEvent.setup();
-      f.mount();
-      await waitFor(() => expect(f.enqueue).toHaveBeenCalledOnce());
-      await user.type(
-        await screen.findByRole("textbox", { name: "Message Pollen" }),
-        "Morning",
-      );
-      await user.click(screen.getByRole("button", { name: "Send message" }));
-      await waitFor(() =>
-        expect(f.send).toHaveBeenCalledWith(pollenDM, "Morning", [], []),
-      );
-      expect(readView(f.scope, welcomed, null)).toBeNull();
-      cleanup();
-      f.mount();
-      await waitFor(() => expect(f.enqueue).toHaveBeenCalledTimes(2));
-    },
-  );
-
-  it("keeps the provider welcome retryable when the greeted DM can't be saved", async () => {
-    const f = await hostedFirst();
-    const greetedDM = "44444444-4444-4444-8444-444444444444";
-    f.addDM(pollen, greetedDM, [["created_at", "1600000000"]]);
-    f.addDM(pollen, pollenDM, [["created_at", "1700000000"]]);
-    f.enqueue.mockResolvedValue({
-      agent: pollen,
-      channel: greetedDM,
-      state: "sent",
-    });
-    const set = Storage.prototype.setItem;
-    const full = vi
-      .spyOn(Storage.prototype, "setItem")
-      .mockImplementation(function (this: Storage, key, value) {
-        if (key.includes("bestie-owner-welcome")) throw new Error("full");
-        return set.call(this, key, value);
-      });
-    f.mount();
-    await waitFor(() => expect(f.enqueue).toHaveBeenCalledOnce());
-    await screen.findByRole("textbox", { name: "Message Pollen" });
-    expect(readView(f.scope, welcomed, null)).toBeNull();
-    cleanup();
-    full.mockRestore();
-    f.mount();
-    await waitFor(() => expect(f.enqueue).toHaveBeenCalledTimes(2));
-    await waitFor(() =>
-      expect(readView(f.scope, welcomed, null)).toBe(greetedDM),
-    );
-  });
-
-  it("asks the provider again for the DM Bestie shows after the first one changed, not only for the one it first showed", async () => {
-    const f = await hostedFirst();
-    const second = "44444444-4444-4444-8444-444444444444";
-    f.addDM(pollen, pollenDM, [["created_at", "1700000000"]]);
-    f.addDM(pollen, second, [["created_at", "1600000000"]]);
-    f.enqueue.mockRejectedValueOnce(new Error("timed out"));
-    f.mount();
-    await waitFor(() => expect(f.enqueue).toHaveBeenCalledOnce());
-    await screen.findByRole("textbox", { name: "Message Pollen" });
-    cleanup();
-    const list = f.session.channels.list();
-    f.setChannelList({
-      ...list,
-      channels: list.channels.map((channel) =>
-        channel.id === pollenDM ? { ...channel, archived: true } : channel,
-      ),
-    });
-    f.mount();
-    await waitFor(() =>
-      expect(f.enqueue).toHaveBeenLastCalledWith(
-        expect.objectContaining({ pubkey: pollen, channel: second }),
-      ),
-    );
-    expect(f.enqueue).toHaveBeenCalledTimes(2);
-  });
-
-  it("revalidates a receipt from before claimed DMs were verified, greeting once", async () => {
-    const f = await hostedFirst();
-    const greetedDM = "44444444-4444-4444-8444-444444444444";
-    f.addDM(pollen, greetedDM, [["created_at", "1600000000"]]);
-    f.addDM(pollen, pollenDM, [["created_at", "1700000000"]]);
-    writeView(f.scope, `bestie-owner-welcome.v1:${pollen}`, pollenDM);
-    f.enqueue.mockResolvedValue({
-      agent: pollen,
-      channel: greetedDM,
-      state: "sent",
-    });
-    const user = userEvent.setup();
-    f.mount();
-    await waitFor(() => expect(f.enqueue).toHaveBeenCalledOnce());
-    await waitFor(() =>
-      expect(readView(f.scope, welcomed, null)).toBe(greetedDM),
-    );
-    await user.type(
-      await screen.findByRole("textbox", { name: "Message Pollen" }),
-      "Morning",
-    );
-    await user.click(screen.getByRole("button", { name: "Send message" }));
-    await waitFor(() =>
-      expect(f.send).toHaveBeenCalledWith(greetedDM, "Morning", [], []),
-    );
-    cleanup();
-    f.mount();
-    await screen.findByRole("textbox", { name: "Message Pollen" });
-    expect(f.enqueue).toHaveBeenCalledOnce();
-  });
-
-  it("keeps the page and sidebar on the same DM as the greeted DM's roster changes", async () => {
-    const f = await hostedFirst();
-    const greetedDM = "44444444-4444-4444-8444-444444444444";
-    f.addDM(pollen, greetedDM, [["created_at", "1600000000"]]);
-    f.addDM(pollen, pollenDM, [["created_at", "1700000000"]]);
-    writeView(f.scope, welcomed, greetedDM);
-    const page: RegisteredPage = {
-      id: "bestie",
-      key: "buzz.bestie/bestie",
-      pluginId: "buzz.bestie",
-      revision: "bundled",
-      title: "Bestie",
-      component: () => null,
-    };
-    function Promotion() {
-      return (
-        <output aria-label="promoted DM">
-          {useBestieConversation(f.session) ?? "none"}
-        </output>
-      );
-    }
-    render(
-      <BestieNavigationProvider pages={[page]} relay={f.relay}>
-        <Promotion />
-        {f.element()}
-      </BestieNavigationProvider>,
-      { reactStrictMode: true },
-    );
-    const user = userEvent.setup();
-    async function sendsTo(channel: string) {
-      await waitFor(() =>
-        expect(screen.getByLabelText("promoted DM")).toHaveTextContent(channel),
-      );
-      f.send.mockClear();
-      await user.type(
-        await screen.findByRole("textbox", { name: "Message Pollen" }),
-        "Morning",
-      );
-      await user.click(screen.getByRole("button", { name: "Send message" }));
-      await waitFor(() =>
-        expect(f.send).toHaveBeenCalledWith(channel, "Morning", [], []),
-      );
-    }
-    await sendsTo(greetedDM);
-    act(() => f.changeRoster(greetedDM, [f.viewer, pollen, fizz]));
-    await sendsTo(pollenDM);
-    act(() => f.changeRoster(greetedDM, [f.viewer, pollen]));
-    await sendsTo(greetedDM);
-    expect(f.enqueue).not.toHaveBeenCalled();
-  });
-
-  it("keeps the Bestie when another device's claimed agent greeted a DM, which the owner can then choose", async () => {
-    const f = await hostedFirst();
-    const greetedDM = "55555555-5555-4555-8555-555555555555";
-    f.addDM(fizz, greetedDM, [["created_at", "1600000000"]]);
-    f.addDM(fizz, fizzDM, [["created_at", "1700000000"]]);
-    f.enqueue.mockResolvedValue({
-      agent: fizz,
-      channel: greetedDM,
-      state: "sent",
-    });
-    const user = userEvent.setup();
-    f.mount();
-    expect(
-      await screen.findByRole("textbox", { name: "Message Pollen" }),
-    ).toBeVisible();
-    await waitFor(() => expect(welcomedChat(f.scope, fizz)).toBe(greetedDM));
-    act(() => f.choose(fizz));
-    await user.type(
-      await screen.findByRole("textbox", { name: "Message Fizz" }),
-      "Morning",
-    );
-    await user.click(screen.getByRole("button", { name: "Send message" }));
-    await waitFor(() =>
-      expect(f.send).toHaveBeenCalledWith(greetedDM, "Morning", [], []),
-    );
-  });
-
-  it("keeps the Bestie when another device already claimed another agent", async () => {
-    const f = await hostedFirst();
-    f.enqueue.mockResolvedValue({
-      agent: fizz,
-      channel: fizzDM,
-      state: "sent",
-    });
-    f.mount();
-    await waitFor(() => expect(welcomedChat(f.scope, fizz)).toBe(fizzDM));
-    expect(
-      await screen.findByRole("textbox", { name: "Message Pollen" }),
-    ).toBeVisible();
-    expect(f.enqueue).toHaveBeenCalledOnce();
-    expect(readView(f.scope, welcomed, null)).toBeNull();
-    cleanup();
-    f.mount();
-    expect(
-      await screen.findByRole("textbox", { name: "Message Pollen" }),
-    ).toBeVisible();
-    expect(
-      screen.queryByRole("article", { name: "Welcome to Buzz" }),
-    ).not.toBeInTheDocument();
-    expect(f.enqueue).toHaveBeenCalledOnce();
-    expect(f.send).not.toHaveBeenCalled();
-  });
-
-  it("settles once the claimed agent appears on a later inventory read, keeping the Bestie, then stops", async () => {
-    const f = await hostedFirst();
-    f.hide(fizz);
-    let reads = 0;
-    const refresh = f.session.agentChoices.refresh.bind(f.session.agentChoices);
-    vi.spyOn(f.session.agentChoices, "refresh").mockImplementation(
-      async (...args) => {
-        await refresh(...args);
-        if (++reads === 2) f.reveal(fizz);
-      },
-    );
-    f.enqueue.mockImplementation(async () => {
-      reads = 0;
-      return { agent: fizz, channel: fizzDM, state: "sent" };
-    });
-    f.mount();
-    await waitFor(() => expect(welcomedChat(f.scope, fizz)).toBe(fizzDM), slow);
-    expect(reads).toBe(2);
-    expect(
-      await screen.findByRole("textbox", { name: "Message Pollen" }),
-    ).toBeVisible();
-    expect(f.enqueue).toHaveBeenCalledOnce();
-    expect(providerNamed(f.scope)).toEqual([pollen, fizz]);
-    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
-  });
-
-  it("keeps the Bestie when another device made the first agent and has no claim yet, which then asks for its greeting once chosen", async () => {
-    const f = await hostedFirst();
-    f.hide(fizz);
-    let reads = 0;
-    const refresh = f.session.agentChoices.refresh.bind(f.session.agentChoices);
-    vi.spyOn(f.session.agentChoices, "refresh").mockImplementation(
-      async (...args) => {
-        await refresh(...args);
-        if (++reads === 2) f.reveal(fizz);
-      },
-    );
-    f.enqueue.mockRejectedValue(new AdoptExistingAgent(fizz));
-    f.mount();
-    await screen.findByRole("textbox", { name: "Message Pollen" });
-    await waitFor(() => expect(reads).toBe(2), slow);
-    expect(f.enqueue).toHaveBeenCalledWith(
-      expect.objectContaining({ pubkey: pollen, channel: pollenDM }),
-    );
-    expect(providerNamed(f.scope)).toEqual([pollen, fizz]);
-    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
-    cleanup();
-    act(() => f.choose(fizz));
-    f.mount();
-    await screen.findByRole("textbox", { name: "Message Fizz" });
-    await waitFor(() => expect(f.enqueue).toHaveBeenCalledTimes(2));
-    expect(f.enqueue).toHaveBeenLastCalledWith(
-      expect.objectContaining({ pubkey: fizz, channel: fizzDM }),
-    );
-  });
-
-  it("leaves a Bestie chosen while the welcome was pending", async () => {
-    const f = await hostedFirst();
-    let answer!: (reason: unknown) => void;
-    f.enqueue.mockImplementation(
-      () => new Promise((_, reject) => (answer = reject)),
-    );
-    const refresh = vi.spyOn(f.session.agentChoices, "refresh");
-    f.mount();
-    await waitFor(() => expect(f.enqueue).toHaveBeenCalledOnce());
-    act(() => f.choose(libraryOnly));
-    refresh.mockClear();
-    await act(async () => answer(new AdoptExistingAgent(fizz)));
-    await waitFor(() => expect(refresh).toHaveBeenCalled());
-    await act(async () => {});
-    expect(readView(f.scope, "solo:default-agent", null)).toBe(libraryOnly);
-  });
-
-  it.each(["choice", "removal"])(
-    "leaves a Bestie %s still saving to the account when the welcome answers",
-    async (change) => {
-      let record: string | null = null;
-      let held: Promise<void> | undefined;
-      const f = await fixture({
-        hosted: true,
-        account: {
-          read: async () => record,
-          write: async (agent) => {
-            await held;
-            record = agent;
-          },
-        },
-      });
-      rememberFirstAgent(f.scope, pollen);
-      await chooseDefaultAgent(f.session, f.scope, pollen);
-      let answer!: (reason: unknown) => void;
-      f.enqueue.mockImplementation(
-        () => new Promise((_, reject) => (answer = reject)),
-      );
-      f.mount();
-      await waitFor(() => expect(f.enqueue).toHaveBeenCalledOnce());
-      const save = deferred();
-      held = save.promise;
-      const saving =
-        change === "choice"
-          ? chooseDefaultAgent(f.session, f.scope, libraryOnly)
-          : clearDefaultAgent(f.session, f.scope);
-      const refresh = vi.spyOn(f.session.agentChoices, "refresh");
-      await act(async () => answer(new AdoptExistingAgent(fizz)));
-      await waitFor(() => expect(refresh).toHaveBeenCalled());
-      await act(async () => {});
-      held = undefined;
-      save.resolve();
-      await act(async () => {
-        await saving;
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-      const expected = change === "choice" ? libraryOnly : null;
-      expect(record).toBe(expected);
-      expect(readView(f.scope, "solo:default-agent", null)).toBe(expected);
-    },
-  );
-
-  it("leaves a Bestie chosen again after another while the welcome was pending", async () => {
-    let record: string | null = null;
-    const f = await fixture({
-      hosted: true,
-      account: {
-        read: async () => record,
-        write: async (agent) => {
-          record = agent;
-        },
-      },
-    });
-    rememberFirstAgent(f.scope, pollen);
-    await chooseDefaultAgent(f.session, f.scope, pollen);
-    let answer!: (reason: unknown) => void;
-    f.enqueue.mockImplementation(
-      () => new Promise((_, reject) => (answer = reject)),
-    );
-    f.mount();
-    await waitFor(() => expect(f.enqueue).toHaveBeenCalledOnce());
-    await act(async () => {
-      await chooseDefaultAgent(f.session, f.scope, libraryOnly);
-      await chooseDefaultAgent(f.session, f.scope, pollen);
-    });
-    const refresh = vi.spyOn(f.session.agentChoices, "refresh");
-    await act(async () => answer(new AdoptExistingAgent(fizz)));
-    await waitFor(() => expect(refresh).toHaveBeenCalled());
-    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
-    expect(record).toBe(pollen);
-    expect(readView(f.scope, "solo:default-agent", null)).toBe(pollen);
-  });
-
-  describe("an explicit Bestie choice made while the welcome was pending", () => {
-    const record = { value: null as string | null };
-    const start = async () => {
-      record.value = null;
-      const f = await fixture({
-        hosted: true,
-        account: {
-          read: async () => record.value,
-          write: async (agent) => {
-            record.value = agent;
-          },
-        },
-      });
-      rememberFirstAgent(f.scope, pollen);
-      await chooseDefaultAgent(f.session, f.scope, pollen);
-      return f;
-    };
-    const reselect = async (f: Awaited<ReturnType<typeof start>>) => {
-      let resolve!: (claim: {
-        agent: string;
-        channel: string;
-        state: string;
-      }) => void;
-      let reject!: (reason: unknown) => void;
-      f.enqueue.mockImplementationOnce(
-        () =>
-          new Promise((done, fail) => {
-            resolve = done;
-            reject = fail;
-          }),
-      );
-      f.mount();
-      await waitFor(() => expect(f.enqueue).toHaveBeenCalledOnce());
-      await act(async () => {
-        await chooseDefaultAgent(f.session, f.scope, libraryOnly);
-        await chooseDefaultAgent(f.session, f.scope, pollen);
-      });
-      return { resolve, reject };
-    };
-    const full = () => {
-      const set = Storage.prototype.setItem;
-      return vi
-        .spyOn(Storage.prototype, "setItem")
-        .mockImplementation(function (this: Storage, key, value) {
-          if (key.includes("bestie-owner-welcome")) throw new Error("full");
-          return set.call(this, key, value);
-        });
-    };
-    const winner = { agent: fizz, channel: fizzDM, state: "sent" };
-
-    it("is never undone by a later visit while that welcome is unsettled", async () => {
-      const f = await start();
-      const blocked = full();
-      const answer = (await reselect(f)).resolve;
-      await act(async () => answer(winner));
-      await act(async () => new Promise((resolve) => setTimeout(resolve, 20)));
-      expect(record.value).toBe(pollen);
-      blocked.mockRestore();
-      cleanup();
-      f.enqueue.mockResolvedValue(winner);
-      f.mount();
-      await waitFor(() => expect(f.enqueue).toHaveBeenCalledTimes(2));
-      await act(async () => new Promise((resolve) => setTimeout(resolve, 20)));
-      expect(record.value).toBe(pollen);
-      expect(readView(f.scope, "solo:default-agent", null)).toBe(pollen);
-    });
-
-    it.each([
-      [
-        "the claimed agent is still unavailable",
-        async (f: Awaited<ReturnType<typeof start>>) => {
-          f.hide(fizz);
-          return {
-            fail: (answer: Awaited<ReturnType<typeof reselect>>) =>
-              answer.resolve(winner),
-            recover: () => f.reveal(fizz),
-          };
-        },
-      ],
-      [
-        "the request fails",
-        async () => ({
-          fail: (answer: Awaited<ReturnType<typeof reselect>>) =>
-            answer.reject(new Error("offline")),
-          recover: () => {},
-        }),
-      ],
-      [
-        "reading the inventory fails",
-        async (f: Awaited<ReturnType<typeof start>>) => {
-          const refresh = vi
-            .spyOn(f.session.agentChoices, "refresh")
-            .mockRejectedValue(new Error("inventory down"));
-          return {
-            fail: (answer: Awaited<ReturnType<typeof reselect>>) =>
-              answer.resolve(winner),
-            recover: () => refresh.mockRestore(),
-          };
-        },
-      ],
-    ])(
-      "survives a failed attempt, so the next visit doesn't replace it when %s",
-      async (_, route) => {
-        const f = await start();
-        const { fail, recover } = await route(f);
-        const answer = await reselect(f);
-        await act(async () => fail(answer));
-        await act(async () => new Promise((r) => setTimeout(r, 2_500)));
-        expect(record.value).toBe(pollen);
-        recover();
-        cleanup();
-        f.enqueue.mockResolvedValue(winner);
-        f.mount();
-        await waitFor(() => expect(f.enqueue).toHaveBeenCalledTimes(2));
-        await act(async () => new Promise((r) => setTimeout(r, 50)));
-        expect(record.value).toBe(pollen);
-        expect(readView(f.scope, "solo:default-agent", null)).toBe(pollen);
-      },
-      15_000,
-    );
-
-    it("stays tied to the unresolved welcome when a retry runs in a different verified DM", async () => {
-      const f = await start();
-      const second = "44444444-4444-4444-8444-444444444444";
-      f.addDM(pollen, pollenDM, [["created_at", "1700000000"]]);
-      f.addDM(pollen, second, [["created_at", "1600000000"]]);
-      const answer = await reselect(f);
-      await act(async () => answer.reject(new Error("offline")));
-      await act(async () => new Promise((r) => setTimeout(r, 20)));
-      cleanup();
-      const list = f.session.channels.list();
-      f.setChannelList({
-        ...list,
-        channels: list.channels.map((channel) =>
-          channel.id === pollenDM ? { ...channel, archived: true } : channel,
-        ),
-      });
-      f.enqueue.mockResolvedValue(winner);
-      f.mount();
-      await waitFor(() =>
-        expect(f.enqueue).toHaveBeenLastCalledWith(
-          expect.objectContaining({ channel: second }),
-        ),
-      );
-      await act(async () => new Promise((r) => setTimeout(r, 50)));
-      expect(record.value).toBe(pollen);
-      expect(f.open.mock.calls.map(([keys]) => keys[0])).not.toContain(fizz);
-    });
-
-    it("ends with that welcome, so a later explicit choice is honoured", async () => {
-      const f = await start();
-      const answer = (await reselect(f)).resolve;
-      await act(async () => answer(winner));
-      await act(async () => new Promise((resolve) => setTimeout(resolve, 20)));
-      expect(record.value).toBe(pollen);
-      cleanup();
-      await chooseDefaultAgent(f.session, f.scope, libraryOnly);
-      f.mount();
-      await act(async () => new Promise((resolve) => setTimeout(resolve, 50)));
-      expect(f.enqueue).toHaveBeenCalledOnce();
-      expect(record.value).toBe(libraryOnly);
-      cleanup();
-      await chooseDefaultAgent(f.session, f.scope, pollen);
-      f.mount();
-      await act(async () => new Promise((resolve) => setTimeout(resolve, 50)));
-      expect(f.enqueue).toHaveBeenCalledOnce();
-      expect(record.value).toBe(pollen);
-    });
-  });
-
-  it("asks again on a later visit while the claimed agent is still missing", async () => {
-    const f = await hostedFirst();
-    f.hide(fizz);
-    let reads = 0;
-    const refresh = f.session.agentChoices.refresh.bind(f.session.agentChoices);
-    vi.spyOn(f.session.agentChoices, "refresh").mockImplementation(
-      async (...args) => {
-        await refresh(...args);
-        reads++;
-      },
-    );
-    f.enqueue.mockResolvedValue({
-      agent: fizz,
-      channel: fizzDM,
-      state: "sent",
-    });
-    f.mount();
-    await waitFor(() => expect(reads).toBe(3), slow);
-    expect(
-      await screen.findByRole("textbox", { name: "Message Pollen" }),
-    ).toBeVisible();
-    cleanup();
-    f.reveal(fizz);
-    f.mount();
-    await waitFor(() => expect(welcomedChat(f.scope, fizz)).toBe(fizzDM));
-    expect(
-      await screen.findByRole("textbox", { name: "Message Pollen" }),
-    ).toBeVisible();
-    expect(f.enqueue).toHaveBeenCalledTimes(2);
-  });
-
-  it("keeps the DM open without an error when the provider's answer is lost, and asks again on a later visit", async () => {
-    const f = await hostedFirst();
-    f.enqueue.mockRejectedValueOnce(
-      new DOMException("The operation timed out.", "TimeoutError"),
-    );
-    f.mount();
-    await waitFor(() => expect(f.enqueue).toHaveBeenCalledOnce());
-    expect(
-      await screen.findByRole("textbox", { name: "Message Pollen" }),
-    ).toBeVisible();
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    // The provider may have greeted it anyway, and been renamed there.
-    expect(providerNamed(f.scope)).toEqual([pollen]);
-    cleanup();
-    f.mount();
-    await waitFor(() => expect(f.enqueue).toHaveBeenCalledTimes(2));
-    cleanup();
-    f.mount();
-    await screen.findByRole("textbox", { name: "Message Pollen" });
-    expect(f.enqueue).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -1889,17 +847,17 @@ it("does not ask a provider to greet a local first agent, a hosted one not just 
   expect(
     await screen.findByRole("article", { name: "Welcome to Buzz" }),
   ).toBeVisible();
-  expect(local.enqueue).not.toHaveBeenCalled();
+  expect(local.greet).not.toHaveBeenCalled();
   cleanup();
-  const hosted = await fixture({ hosted: true, existing: true });
+  const hosted = await fixture({ hosted: true, existing: true, solo: true });
   hosted.choose(pollen);
   hosted.mount();
   await screen.findByRole("textbox", { name: "Message Pollen" });
-  expect(hosted.enqueue).not.toHaveBeenCalled();
+  expect(hosted.greet).not.toHaveBeenCalled();
   cleanup();
   // A build before provider welcomes kept only this receipt for a first
   // agent of any harness, and showed it the local welcome.
-  const upgraded = await fixture({ hosted: true });
+  const upgraded = await fixture({ hosted: true, solo: true });
   writeView(upgraded.scope, `bestie-first-agent.v1:${pollen}`, {
     channel: null,
   });
@@ -1908,7 +866,7 @@ it("does not ask a provider to greet a local first agent, a hosted one not just 
   expect(
     await screen.findByRole("article", { name: "Welcome to Buzz" }),
   ).toBeVisible();
-  expect(upgraded.enqueue).not.toHaveBeenCalled();
+  expect(upgraded.greet).not.toHaveBeenCalled();
 });
 
 it("reuses an existing DM and its ordinary draft after leaving and reopening Bestie", async () => {

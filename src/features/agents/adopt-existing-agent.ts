@@ -5,12 +5,10 @@ const PUBKEY = /^[0-9a-f]{64}$/;
  * this request, so the caller adopts that agent instead of making another. */
 export class AdoptExistingAgent extends Error {
   /** `request` is the creation request whose answer named the winner, when
-   * Buzz keeps that answer pending until it is adopted. `channel` is the DM
-   * the provider greeted the owner in, when its claim names one. */
+   * Buzz keeps that answer pending until it is adopted. */
   constructor(
     readonly pubkey: string,
     readonly request?: string,
-    readonly channel?: string,
   ) {
     super("Your agent from another device is already set up.");
     this.name = "AdoptExistingAgent";

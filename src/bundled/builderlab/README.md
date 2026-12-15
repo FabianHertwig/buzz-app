@@ -153,22 +153,15 @@ the Agent Activity plugin, which owns the feed.
 Create sends the chosen picture with registration, and Beekeeper publishes it at
 attestation. Renaming or changing the picture republishes the agent's profile
 through Beekeeper's `update-agent-profile`.
-For a first agent's welcome the hosted type offers Beekeeper's
-`get-owner-welcome` (the agent already claimed for the owner in a community)
-and `enqueue-owner-welcome` (claims the agent's DM; an existing claim for the
-same owner and community wins, so the answer may name another agent). Both are
-background calls that never start sign-in, and a provider without them, or
-any failure, only means Beekeeper sends no greeting. Beekeeper sends the
-greeting, renames the agent when the owner replies “Call yourself <name>”, and
-offers a setup step. When the provider also has `reserve-owner-solo`, Bestie asks
-it for the owner's private Solo before the owner types, makes that Solo under
-the id the provider returns (the same one for every call and device, so a retry,
-a restart or a second device reopens it), and enqueues the welcome with
-`solo_id` instead of a DM `channel_id`; a provider without the route, or
-one naming another agent, keeps the DM welcome. For a Solo claim
-`get-owner-welcome` also returns a read-only `onboarding` object (status, next
-step, revision, goal) that the desktop shows and never writes: the owner's
-progress changes only through owner-signed `onboarding` messages in the Solo. A first agent's registration carries `first_agent` and the
+For a new customer's first agent the hosted type offers Beekeeper's
+`claim-first-join` (whether this join is their first, set up without asking)
+and `start-first-greeting` (has the first agent greet the owner in their
+private Solo, once: the answer names the agent and Solo it greets in, which may
+be another device's, and without a `solo_id` it only names the one recorded).
+Both are background calls that never start sign-in, and a provider without
+them, or any failure, only means no automatic setup or greeting. The greeting
+is one ordinary turn of the agent, which then helps the owner get set up with
+its own tools. A first agent's registration carries `first_agent` and the
 community, which Beekeeper reserves per owner and community when it supports
 it, so a second device adopts the first device's agent (`USE_EXISTING` on
 register, `FIRST_AGENT_TAKEN` on attest); without that support two agents can

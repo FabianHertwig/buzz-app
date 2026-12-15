@@ -9,7 +9,7 @@ const key = (scope: string, agent: string, solo: string) =>
   JSON.stringify([scope, agent, solo]);
 
 /** What this run of Buzz last found when it checked the owner's Solo against
- * the provider's claim and the relay's roster. Held in memory only, so every
+ * the relay's roster. Held in memory only, so every
  * start checks again. */
 export function setSoloVerdict(
   scope: string,

@@ -836,66 +836,42 @@ it("refuses instructions the provider cannot take, and an agent it does not list
   );
 });
 
-it("adopts the owner's first agent from an enqueue answering use_existing, writing nothing for it", async () => {
+it("asks Beekeeper for the first join and greeting, never starting sign-in", async () => {
   const h = await fixture();
-  const winner = "ab".repeat(32);
-  h.request.mockResolvedValueOnce(
-    response({ use_existing: true, agent_pubkey: winner }),
-  );
-  await expect(
-    h.remote.welcome?.enqueue({
-      pubkey,
-      community: provision.community,
-      channel: "dm-1",
-      signal: new AbortController().signal,
-    }),
-  ).rejects.toMatchObject({ name: "AdoptExistingAgent", pubkey: winner });
-  expect(h.request).toHaveBeenCalledOnce();
-  expect(h.bodies()).toEqual([
-    {
-      agent_pubkey: pubkey,
-      community_url: provision.community,
-      channel_id: "dm-1",
-    },
-  ]);
-});
-it("claims and enqueues the owner's welcome through Beekeeper, never starting sign-in", async () => {
-  const h = await fixture();
-  const claim = {
-    agent_pubkey: pubkey,
-    channel_id: "dm-1",
-    state: "pending",
-  };
-  h.request.mockResolvedValue(response(claim));
+  const solo = "55555555-5555-4555-8555-555555555555";
+  h.request
+    .mockResolvedValueOnce(response({ eligible: true }))
+    .mockResolvedValueOnce(
+      response({ status: 1, agent_pubkey: pubkey, solo_id: solo }),
+    );
   const signal = new AbortController().signal;
   expect(
-    await h.remote.welcome?.claim({ community: provision.community, signal }),
-  ).toEqual({ agent: pubkey, channel: "dm-1", state: "pending" });
-  expect(
-    await h.remote.welcome?.enqueue({
-      pubkey,
+    await h.remote.welcome?.firstJoin?.({
       community: provision.community,
-      channel: "dm-1",
       signal,
     }),
-  ).toEqual({ agent: pubkey, channel: "dm-1", state: "pending" });
+  ).toBe(true);
+  expect(
+    await h.remote.welcome?.greet?.({
+      pubkey,
+      community: provision.community,
+      solo,
+      signal,
+    }),
+  ).toEqual({ status: "started", agent: pubkey, solo });
   expect(h.bodies()).toEqual([
     { community_url: provision.community },
-    {
-      agent_pubkey: pubkey,
-      community_url: provision.community,
-      channel_id: "dm-1",
-    },
+    { agent_pubkey: pubkey, community_url: provision.community, solo_id: solo },
   ]);
   h.request.mockClear();
   h.session.signOut();
   const acquire = vi.spyOn(h.session, "ensureSignedIn");
-  const welcome = { community: provision.community, signal };
-  await expect(h.remote.welcome?.claim(welcome)).rejects.toThrow(
-    "Sign in to Builderlab first.",
-  );
   await expect(
-    h.remote.welcome?.enqueue({ ...welcome, pubkey, channel: "dm-1" }),
+    h.remote.welcome?.greet?.({
+      pubkey,
+      community: provision.community,
+      signal,
+    }),
   ).rejects.toThrow("Sign in to Builderlab first.");
   expect(acquire).not.toHaveBeenCalled();
   expect(h.request).not.toHaveBeenCalled();

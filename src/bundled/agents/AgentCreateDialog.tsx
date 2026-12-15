@@ -294,7 +294,6 @@ export function AgentCreateDialog({
   onCreate,
   update,
   openSettings,
-  hostedInstructions,
   hostedName,
   firstAgent,
   onAdopted,
@@ -311,9 +310,6 @@ export function AgentCreateDialog({
   onCreate?(input: NewAgent): Promise<Agent>;
   /** Opens a Settings section, such as Agent setup. */
   openSettings?: ((section: string) => void) | undefined;
-  /** Instructions a new agent starts with on a remote (hosted) harness when
-   * nothing else supplies them. */
-  hostedInstructions?: string | undefined;
   /** A name a new agent starts with when the form opens on a remote (hosted)
    * harness and nothing else supplies one. */
   hostedName?: string | undefined;
@@ -394,16 +390,11 @@ export function AgentCreateDialog({
   };
   /** The agent's settings in `item`, or a new agent's defaults, with the
    * requested instructions. */
-  const hostedEdited = useRef(false);
   const seed = (item: RegisteredAgentType | undefined, initial = true) => {
     if (!update) {
       const config = startingConfig(item);
       const instructions =
-        (initial ? request?.instructions : undefined) ??
-        draft?.instructions ??
-        (item?.remote && !hostedEdited.current
-          ? hostedInstructions
-          : undefined);
+        (initial ? request?.instructions : undefined) ?? draft?.instructions;
       return instructions && item?.adopt
         ? item.adopt({ instructions }, config)
         : config;
@@ -581,26 +572,12 @@ export function AgentCreateDialog({
   /** `item`'s config for the agent, carrying the owner's edits, including an
    * explicit clear, across harnesses. */
   const carried = (item: RegisteredAgentType) => {
-    const kept =
-      update || !type?.carry ? undefined : type.carry(config).instructions;
-    // An owner's edit or clear of hosted instructions outlasts harness
-    // choices. A type that carries nothing shows no edit.
-    if (
-      hostedInstructions &&
-      type?.remote &&
-      type.carry &&
-      kept !== hostedInstructions
-    )
-      hostedEdited.current = true;
     // A creation request seeds only the first harness, not later choices.
     const next = seed(item, false);
-    // Unedited hosted instructions stay with hosted harnesses.
-    if (hostedInstructions && kept === hostedInstructions) return next;
+    const kept =
+      update || !type?.carry ? undefined : type.carry(config).instructions;
     const instructions =
-      kept ||
-      ((draft || request || hostedEdited.current) && type?.carry
-        ? ""
-        : undefined);
+      kept || ((draft || request) && type?.carry ? "" : undefined);
     return instructions !== undefined && item.adopt
       ? item.adopt({ instructions }, next)
       : next;

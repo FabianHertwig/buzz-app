@@ -1378,7 +1378,7 @@ export type RemoteAgentType = Readonly<{
   /** Retires the first agent's request saved in `community`, under whatever
    * name it was submitted with and which may have registered without its
    * response arriving, once that community's first agent was adopted from
-   * another device's claim instead. It names no agent to wait for, so nothing
+   * another device instead. It names no agent to wait for, so nothing
    * is left to keep it pending. */
   retire?(input: Readonly<{ community: string }>): void;
   /** Ends the signed-in account's pending adoptions of `pubkey` in
@@ -1466,26 +1466,10 @@ export type RemoteAgentType = Readonly<{
       }>,
     ): Promise<void>;
   }>;
-  /** Has the provider greet the owner first in their DM with an agent, and
-   * one claim per owner and community so devices share a single agent. A
-   * provider without it, or that fails, only means no greeting. */
+  /** A new customer's first agent: whether the provider sets it up without
+   * asking, and the greeting it starts in their private Solo. A provider
+   * without it, or that fails, only means no automatic setup or greeting. */
   welcome?: Readonly<{
-    /** The agent already claimed for the owner in `community`, if any. */
-    claim(
-      input: Readonly<{ community: string; signal: AbortSignal }>,
-    ): Promise<WelcomeClaim | undefined>;
-    /** Claims `pubkey`'s DM `channel`, or the private Solo `solo` reserved
-     * by {@link reserveSolo}, for the owner's welcome, and resolves with the
-     * claim actually kept: an existing claim for this owner and community
-     * wins, so its agent may not be `pubkey`. */
-    enqueue(
-      input: Readonly<{
-        pubkey: string;
-        community: string;
-        signal: AbortSignal;
-      }> &
-        ({ channel: string; solo?: never } | { solo: string; channel?: never }),
-    ): Promise<WelcomeClaim>;
     /** Whether the provider confirms the owner is a new customer whose first
      * agent is set up in `community` without asking. The provider binds the
      * first community it is asked about once, so retries and other devices get
@@ -1494,16 +1478,18 @@ export type RemoteAgentType = Readonly<{
     firstJoin?(
       input: Readonly<{ community: string; signal: AbortSignal }>,
     ): Promise<boolean>;
-    /** Reserves the id of the owner's private Solo with `pubkey`, the same
-     * one for every call and device. Resolves with no answer when the
-     * provider has no Solo welcome, so the DM welcome is used instead. */
-    reserveSolo?(
+    /** Has the owner's first agent `pubkey` greet them in their private Solo
+     * `solo`, once for every device: the answer names the agent and Solo the
+     * greeting is for, which may be another device's. Without `solo`, it only
+     * names the Solo already recorded, if any. */
+    greet?(
       input: Readonly<{
         pubkey: string;
         community: string;
+        solo?: string;
         signal: AbortSignal;
       }>,
-    ): Promise<SoloReservation | undefined>;
+    ): Promise<FirstGreeting>;
   }>;
   /** Shows its owner the agent's attention as its provider holds and runs it.
    * Without it, its agents show no attention. */
@@ -1527,29 +1513,15 @@ export type RemoteAgentType = Readonly<{
     input: Readonly<{ pubkey: string; community: string; signal: AbortSignal }>,
   ): Promise<void>;
 }>;
-/** A hosted provider's welcome for an owner: the agent and DM it will greet
- * them in, and where that is. */
-export type WelcomeClaim = Readonly<{
-  agent: string;
-  state: string;
-}> &
-  Readonly<{
-    channel?: string;
-    solo?: string;
-    /** A Solo claim's onboarding progress, which the provider alone changes. */
-    onboarding?: OwnerOnboarding;
-  }>;
-/** Where the owner is in a Solo claim's onboarding, as the provider holds it. */
-export type OwnerOnboarding = Readonly<{
-  status: "ACTIVE" | "COMPLETED" | "OPTED_OUT";
-  /** The first step still open, such as "AVATAR". */
-  next?: string;
-  revision: number;
-  goal?: string;
+/** What a first greeting came to: `started` now or earlier, `existing` when
+ * another agent or Solo holds it, `not-ready` while the Solo is not yet the
+ * private two-member chat, `ineligible` for a returning customer and `denied`
+ * when the agent's turn was not admitted. */
+export type FirstGreeting = Readonly<{
+  status: "started" | "existing" | "not-ready" | "ineligible" | "denied";
+  agent?: string;
+  solo?: string;
 }>;
-/** The agent that holds the owner's Solo in a community, and the Solo's id
- * when it holds one: another agent may already be the owner's first. */
-export type SoloReservation = Readonly<{ agent: string; solo?: string }>;
 /** A hosted agent's attention as its provider shows it to the owner:
  * `shown` false when the provider shows none to this owner, as when it denies
  * the read. Otherwise its Interests and watches by slug, as an agent here

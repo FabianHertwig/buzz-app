@@ -53,8 +53,6 @@ import {
 } from "../../features/messages/view-layer";
 import { MessageManagementStatus } from "../../features/messages/MessageManagement";
 import type { Navigation } from "../../features/navigation/controller";
-import { MEMBERSHIP_SECTION } from "../../features/communities/CommunityPickerItem";
-import type { OpenTarget } from "../../features/navigation/targets";
 import type { PageNavigation } from "../../features/navigation/service";
 import { targetKey } from "../../features/navigation/targets";
 import { buzzLinkTarget } from "../../features/navigation/buzz-links";
@@ -94,12 +92,6 @@ import {
   useFirstAgentWelcome,
   useProviderGreets,
 } from "./FirstAgentWelcome";
-import { useOwnerWelcome } from "./owner-welcome";
-import { OwnerSetup } from "./OwnerSetup";
-import { useOwnerOnboarding } from "./owner-onboarding";
-import { commandMessage } from "./onboarding-command";
-import type { CommandSender } from "./useOnboardingRun";
-import { useWelcomedChat } from "./chat";
 import styles from "./PinnedBestie.module.css";
 
 /** Bestie owns its pinned destination; Messages owns conversation tabs and readers. */
@@ -131,11 +123,7 @@ export function BestieConversation({
   const bestie = agent.name;
   const welcome = useFirstAgentWelcome(scope, agent.pubkey, channel.id);
   const greets = useProviderGreets(scope, agent.pubkey);
-  const greetedSolo =
-    useWelcomedChat(scope, agent.pubkey) === channel.id &&
-    channel.channelType === "solo";
   const hosted = useAgent(agents, agent.pubkey);
-  const remote = hosted?.type?.remote?.welcome;
   // A first agent whose setup an older build finished is greeted once its
   // provider's records prove it, never by its name alone.
   const proves = hosted?.type?.remote?.provenance;
@@ -149,47 +137,8 @@ export function BestieConversation({
     )
       rememberFirstAgent(scope, agent.pubkey);
   }, [greets, finished, proves, scope, agent.pubkey]);
-  const provider = greets ? remote : undefined;
-  const onboarding = useOwnerOnboarding({
-    welcome: remote,
-    community,
-    agent: agent.pubkey,
-    solo: greetedSolo ? channel.id : undefined,
-  });
-  const commands = useMemo<CommandSender>(
-    () => ({
-      send(command) {
-        const { text, tags } = commandMessage(command);
-        return session.messages.sendTagged(
-          channel.id,
-          text,
-          [agent.pubkey],
-          tags,
-        );
-      },
-      retry(eventId) {
-        session.outbox?.retry(eventId);
-      },
-      failure(eventId) {
-        const item = session.outbox
-          ?.snapshot()
-          .find((entry) => entry.event.id === eventId);
-        return item?.delivery === "failed"
-          ? (item.error ?? "Couldn’t send that.")
-          : undefined;
-      },
-    }),
-    [session, channel.id, agent.pubkey],
-  );
-  useOwnerWelcome({
-    session,
-    scope,
-    community,
-    agent: agent.pubkey,
-    channel:
-      channel.channelType === "dm" && !channel.cached ? channel.id : undefined,
-    welcome: provider,
-  });
+  // Its provider writes the first message instead of the local welcome.
+  const providerGreets = greets && !!hosted?.type?.remote?.welcome?.greet;
   const settingsTrigger = useRef<HTMLButtonElement>(null);
   const membersTrigger = useRef<HTMLElement | null>(null);
   const [membersOpen, setMembersOpen] = useState(false);
@@ -381,14 +330,6 @@ export function BestieConversation({
         ...(entry.rootId && { rootId: entry.rootId }),
       }),
     );
-  };
-  const setupScope = {
-    viewer: session.viewer ?? "",
-    communityOrigin: scope.slice(0, -65),
-  };
-  const openTarget = (target: OpenTarget) => {
-    if (session.viewer && ownsCurrentVisit())
-      openFromTab(navigator, target, "main");
   };
   const openLink = (url: string, pane?: "main" | "side") => {
     if (!session.viewer) return false;
@@ -841,7 +782,7 @@ export function BestieConversation({
                                 <MessageManagementStatus />
                                 <ChannelBody
                                   intro={
-                                    welcome && !provider ? (
+                                    welcome && !providerGreets ? (
                                       <FirstAgentWelcome
                                         name={bestie}
                                         picture={agent.picture}
@@ -855,34 +796,6 @@ export function BestieConversation({
                                   marksRead
                                   onOpenThread={openThread}
                                 />
-                                {greetedSolo && (
-                                  <OwnerSetup
-                                    session={session}
-                                    scope={scope}
-                                    agentKey={agent.pubkey}
-                                    onPreview={(channelId) =>
-                                      openTarget({
-                                        version: 1,
-                                        kind: "conversation",
-                                        scope: setupScope,
-                                        channelId,
-                                      })
-                                    }
-                                    onOpenInvite={() =>
-                                      openTarget({
-                                        version: 1,
-                                        kind: "settings",
-                                        section: MEMBERSHIP_SECTION,
-                                        scope: setupScope,
-                                      })
-                                    }
-                                    progress={onboarding.progress}
-                                    refresh={onboarding.refresh}
-                                    commands={commands}
-                                    agent={hosted?.agent}
-                                    agents={agents}
-                                  />
-                                )}
                                 <ConversationComposer
                                   label={`Message ${called(bestie)}`}
                                   shown={

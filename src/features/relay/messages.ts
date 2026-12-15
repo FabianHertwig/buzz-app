@@ -653,27 +653,6 @@ export function createMessages(
         ...(recovery ? [recovery] : []),
       );
     },
-    /** A message that also carries `tags`, such as an owner's signed onboarding
-     * command, which a provider reads from the event itself. */
-    sendTagged(
-      channelId: string,
-      content: string,
-      mentions: readonly string[],
-      tags: readonly (readonly string[])[],
-    ) {
-      const template = messageTemplate(
-        channelId,
-        content,
-        mentions,
-        [],
-        [],
-        {},
-      );
-      return writer(9, channelId).send({
-        ...template,
-        tags: [...template.tags, ...tags.map((tag) => [...tag])],
-      });
-    },
     /** The unsigned message `send` would publish, for a scheduled send. */
     sendTemplate(
       channelId: string,

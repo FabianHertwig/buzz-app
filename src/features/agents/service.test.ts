@@ -1,5 +1,4 @@
 import { createHuddleVoices } from "../huddle/voice";
-import { followProviderName } from "./provider-name";
 import * as stable from "../../../tests/fixtures/stable-v1.0.14-unfinished/unfinished";
 import { AdoptExistingAgent, AgentNotFound } from "./adopt-existing-agent";
 import {
@@ -18857,14 +18856,11 @@ describe("first-agent adoption", () => {
     const lost = "d".repeat(64);
     const entries = (storage: ReturnType<typeof memoryStorage>) =>
       JSON.parse(storage.getItem("buzz.agents.unfinished.v1") ?? "{}").agents;
-    const start = async (claim?: string, storage = memoryStorage()) => {
+    const start = async (storage = memoryStorage()) => {
       const h = await setup({ storage });
       const { type, remote } = cloud();
       const recover = vi.fn(async () => ({ pubkey: lost }));
-      const claimed = vi.fn(async () =>
-        claim ? { agent: claim, channel: "dm", state: "queued" } : undefined,
-      );
-      Object.assign(remote, { recover, welcome: { claim: claimed } });
+      Object.assign(remote, { recover });
       h.plugin.agents.register(type);
       return { ...h, remote, recover, storage };
     };
@@ -18910,23 +18906,17 @@ describe("first-agent adoption", () => {
     });
 
     describe("on a retry after a restart", () => {
-      const restart = async (claim?: string) => {
+      const restart = async () => {
         const before = await start();
         before.remote.provision.mockRejectedValueOnce(new Error("offline"));
         await expect(first(before)).rejects.toThrow("offline");
-        const after = await start(claim, before.storage);
+        const after = await start(before.storage);
         after.recover.mockResolvedValue(undefined as never);
         await vi.waitFor(() =>
           expect(after.service.find(lost)?.unfinished).toBe(true),
         );
         return after;
       };
-
-      it("still converges on a winner", async () => {
-        const h = await restart(winner);
-        await expect(first(h)).rejects.toMatchObject({ pubkey: winner });
-        expect(h.remote.provision).not.toHaveBeenCalled();
-      });
 
       it("still sends nothing once the first agent is no longer wanted", async () => {
         const h = await restart();
@@ -18950,7 +18940,7 @@ describe("first-agent adoption", () => {
             JSON.stringify({ ...saved, agents: saved.agents.reverse() }),
           );
         }
-        const again = await start(undefined, h.storage);
+        const again = await start(h.storage);
         await vi.waitFor(() =>
           expect(again.service.find(lost)?.unfinished).toBe(true),
         );
@@ -18981,16 +18971,10 @@ describe("first-agent adoption", () => {
     });
 
     it("converges on the first agent another device won, leaving the recovered one to finish", async () => {
-      const h = await start(winner);
+      const h = await start();
+      h.remote.provision.mockRejectedValueOnce(new AdoptExistingAgent(winner));
       await expect(first(h)).rejects.toMatchObject({ pubkey: winner });
-      expect(h.remote.provision).not.toHaveBeenCalled();
       expect(h.service.find(lost)?.unfinished).toBe(true);
-      const again = await start();
-      again.remote.provision.mockRejectedValueOnce(
-        new AdoptExistingAgent(winner),
-      );
-      await expect(first(again)).rejects.toMatchObject({ pubkey: winner });
-      expect(again.service.find(lost)?.unfinished).toBe(true);
     });
 
     it("tells the provider's preparation when the first agent is no longer wanted, before it can register", async () => {
@@ -19591,49 +19575,6 @@ describe("a first agent's greeting marker, saved by the Bestie listener", () => 
   );
 
   it.each(markers)(
-    "has a claimed winner adopted only once its %s marker is saved, keeping the DM it greeted, on a retry after a restart",
-    async (marker) => {
-      const failing = browserStorage();
-      failing.push(marker);
-      const storage = memoryStorage();
-      const claimed = (h: Awaited<ReturnType<typeof process>>) =>
-        Object.assign(h.remote, {
-          welcome: {
-            claim: vi.fn(async () => ({
-              agent: winner,
-              channel: "dm-1",
-              state: "sent",
-            })),
-            enqueue: vi.fn(),
-          },
-        });
-      const before = await process(storage);
-      claimed(before);
-      await expect(
-        before.service.create({
-          type: "example/cloud",
-          name: "My agent",
-          firstAgent: true,
-        }),
-      ).rejects.toThrow("greeting");
-      expect(before.remote.provision).not.toHaveBeenCalled();
-
-      failing.length = 0;
-      const after = await process(storage);
-      claimed(after);
-      await expect(
-        after.service.create({
-          type: "example/cloud",
-          name: "My agent",
-          firstAgent: true,
-        }),
-      ).rejects.toMatchObject({ pubkey: winner, channel: "dm-1" });
-      expect(greets(winner)).toBe(true);
-      expect(after.remote.provision).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each(markers)(
     "has the provider's winner adopted only once its %s marker is saved, on a retry after a restart",
     async (marker) => {
       const failing = browserStorage();
@@ -19860,83 +19801,6 @@ it("renames a hosted agent through its provider and relists it; its settings are
   await expect(service.save(hostedKey, { config: {} })).rejects.toThrow(
     /through its provider/,
   );
-});
-
-it("shows a followed hosted agent under its newest verified profile name, writing no listing", async () => {
-  const storage = new Map<string, string>();
-  vi.stubGlobal("localStorage", {
-    getItem: (key: string) => storage.get(key) ?? null,
-    setItem: (key: string, value: string) => storage.set(key, value),
-    removeItem: (key: string) => storage.delete(key),
-  });
-  vi.stubGlobal("window", {
-    addEventListener() {},
-    removeEventListener() {},
-  });
-  try {
-    const known = new Map<string, { name: string }>();
-    const listeners = new Set<() => void>();
-    const publish = (pubkey: string, name?: string) => {
-      if (name) known.set(pubkey, { name });
-      else known.delete(pubkey);
-      for (const listener of listeners) listener();
-    };
-    const { service, plugin } = await setup({
-      extend: ({ session }) => {
-        Object.assign(session, {
-          profiles: {
-            snapshot: () => new Map(known),
-            subscribe: (listener: () => void) => {
-              listeners.add(listener);
-              return () => listeners.delete(listener);
-            },
-            ensure: vi.fn(async () => {}),
-          },
-        });
-      },
-    });
-    const { type, remote } = cloud();
-    plugin.agents.register(type);
-    const other = "d".repeat(64);
-    await service.create({ type: "example/cloud", name: "My agent" });
-    remote.provision.mockResolvedValueOnce({ pubkey: other });
-    await service.create({ type: "example/cloud", name: "Helper" });
-    await settle();
-    const listings = records.publish.mock.calls.length;
-    const name = (pubkey: string) => service.find(pubkey)?.name;
-    publish(hostedKey, "Juniper");
-    publish(other, "Different");
-    expect([name(hostedKey), name(other)]).toEqual(["My agent", "Helper"]);
-    followProviderName(`https://relay.example.test:${viewer}`, hostedKey);
-    expect([name(hostedKey), name(other)]).toEqual(["Juniper", "Helper"]);
-    // The Bestie choices and shortcut read this same snapshot, over the
-    // owner's own record of it under its listing name.
-    const choices = createAgentChoices({
-      scope: `https://relay.example.test:${viewer}`,
-      library: createAgentLibrary(async () => ({
-        definitions: [],
-        identities: [{ pubkey: hostedKey, name: "My agent" }],
-      })).queries,
-      native: {
-        snapshot: service.local,
-        subscribe: service.subscribe,
-        refresh: () => service.refresh(),
-      },
-      signal: new AbortController().signal,
-    });
-    await choices.refresh();
-    const choice = (pubkey: string) =>
-      choices.snapshot().identities.find((agent) => agent.pubkey === pubkey);
-    expect(choice(hostedKey)?.name).toBe("Juniper");
-    publish(hostedKey, "Sunny");
-    expect(name(hostedKey)).toBe("Sunny");
-    expect(choice(hostedKey)?.name).toBe("Sunny");
-    publish(hostedKey);
-    expect(name(hostedKey)).toBe("My agent");
-    expect(records.publish).toHaveBeenCalledTimes(listings);
-  } finally {
-    vi.unstubAllGlobals();
-  }
 });
 
 it("refuses to remove a hosted agent's picture, but still renames one that has none", async () => {

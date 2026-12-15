@@ -45,8 +45,7 @@ export function useWelcomedChat(
 /** The verified one-to-one DM with this Bestie, `preferred` while it is one,
  * else the most recent. The private Solo the Bestie's provider greeted the
  * owner in counts only as `preferred`, and only once `soloVerified`: this run
- * checked it against the provider's claim and the relay's roster. Other Solo
- * chats stay separate. */
+ * checked it against the relay's roster. Other Solo chats stay separate. */
 export function bestieChat(
   channels: readonly ChannelSummary[],
   viewer: string | undefined,

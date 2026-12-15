@@ -583,7 +583,7 @@ mod tests {
         use super::*;
 
         #[tokio::test]
-        async fn bundled_builderlab_forwards_both_owner_welcome_routes() {
+        async fn bundled_builderlab_forwards_both_first_join_routes() {
             use super::super::super::{
                 config::Config,
                 tests::{record, Memory},
@@ -598,7 +598,7 @@ mod tests {
                 return;
             };
             let mut config = Config::parse_list(servers).unwrap().remove(0);
-            let routes = ["get-owner-welcome", "enqueue-owner-welcome"]
+            let routes = ["claim-first-join", "start-first-greeting"]
                 .map(|route| format!("{}v3/beekeeper/{route}", config.api_base_path));
             let temp = tempfile::tempdir().unwrap();
             let manager =

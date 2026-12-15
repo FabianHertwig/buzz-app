@@ -4,11 +4,7 @@ import { retryRead } from "../../../features/relay/read-retry";
 import { abortable } from "../../../features/agent-harness/session-scope";
 import { invoke } from "@tauri-apps/api/core";
 import { nativeIdentityEnabled } from "../../../features/identity/service";
-import type {
-  OwnerOnboarding,
-  SoloReservation,
-  WelcomeClaim,
-} from "../../../features/agents/service";
+import type { FirstGreeting } from "../../../features/agents/service";
 import {
   AdoptExistingAgent,
   AgentNotFound,
@@ -117,55 +113,6 @@ const PUBKEY = /^[0-9a-f]{64}$/;
 const named = (value: unknown) =>
   typeof value === "string" && value ? value : undefined;
 
-const ONBOARDING_STATUSES = ["ACTIVE", "COMPLETED", "OPTED_OUT"] as const;
-
-/** Protobuf JSON carries an int64 as a string. */
-const revision = (value: unknown) => {
-  const number = typeof value === "string" ? Number(value) : value;
-  return typeof number === "number" && Number.isSafeInteger(number)
-    ? number
-    : undefined;
-};
-
-function onboardingOf(value: unknown): OwnerOnboarding | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const { status, next_step: next, goal } = value as Record<string, unknown>;
-  const counted = revision((value as Record<string, unknown>).revision) ?? 0;
-  const known = ONBOARDING_STATUSES.find((item) => item === status);
-  if (!known) return undefined;
-  return {
-    status: known,
-    revision: counted,
-    ...(typeof next === "string" && next ? { next } : {}),
-    ...(typeof goal === "string" && goal ? { goal } : {}),
-  };
-}
-
-function ownerWelcome(result: Record<string, unknown>): WelcomeClaim {
-  const { agent_pubkey: agent, state } = result;
-  const channel = named(result.channel_id);
-  const solo = named(result.solo_id);
-  const onboarding = onboardingOf(result.onboarding);
-  if (typeof agent !== "string" || !PUBKEY.test(agent) || !(channel || solo))
-    throw new Error("Builderlab returned an invalid welcome.");
-  // Protobuf JSON can omit an enum's default value.
-  return {
-    agent,
-    state: state === undefined ? "" : String(state),
-    ...(channel ? { channel } : {}),
-    ...(solo ? { solo } : {}),
-    ...(onboarding ? { onboarding } : {}),
-  };
-}
-
-function soloReservation(result: Record<string, unknown>): SoloReservation {
-  const { agent_pubkey: agent } = result;
-  if (typeof agent !== "string" || !PUBKEY.test(agent))
-    throw new Error("Builderlab returned an invalid Solo reservation.");
-  const solo = named(result.solo_id);
-  return { agent, ...(solo ? { solo } : {}) };
-}
-
 export const MAX_INSTRUCTIONS_LENGTH = 20_000;
 const AGENT_NAME = /^[\w .-]{1,64}$/;
 const INVALID_NAME =
@@ -190,6 +137,14 @@ function resultStatus(value: unknown) {
 /** Whether a protobuf status is `number` or a name ending in `suffix`. */
 const statusIs = (value: unknown, number: number, suffix: string) =>
   value === number || (typeof value === "string" && value.endsWith(suffix));
+
+const GREETING_STATUSES = [
+  [1, "STARTED", "started"],
+  [2, "NOT_ELIGIBLE", "ineligible"],
+  [3, "USE_EXISTING", "existing"],
+  [4, "SOLO_NOT_READY", "not-ready"],
+  [5, "DENIED", "denied"],
+] as const;
 
 const USE_EXISTING = 7;
 const FIRST_AGENT_TAKEN = 12;
@@ -336,7 +291,6 @@ export function createAgentClient(
       | "get-agent-turn-status"
       | "list-agent-sessions"
       | "get-agent-session-messages"
-      | "get-owner-welcome"
       | "get-agent-attention",
     body: unknown,
     signal: AbortSignal,
@@ -748,46 +702,6 @@ export function createAgentClient(
         signal,
       );
     },
-    /** The agent already claimed to greet the owner in `community`, if any. */
-    async ownerWelcome(
-      community: string,
-      signal: AbortSignal,
-    ): Promise<WelcomeClaim | undefined> {
-      const result = await readRequest(
-        "get-owner-welcome",
-        { community_url: community },
-        signal,
-      );
-      return Object.keys(result).length ? ownerWelcome(result) : undefined;
-    },
-    /** Claims the agent's DM for the owner's welcome. Resolves with the claim
-     * kept, which an earlier one for this owner and community outranks, and
-     * rejects with {@link AdoptExistingAgent} when another agent is the
-     * owner's first agent there but has no claim yet. */
-    async enqueueOwnerWelcome(
-      welcome: Readonly<{
-        pubkey: string;
-        community: string;
-        channel?: string;
-        solo?: string;
-      }>,
-      signal: AbortSignal,
-    ): Promise<WelcomeClaim> {
-      const result = await request(
-        "enqueue-owner-welcome",
-        {
-          agent_pubkey: welcome.pubkey,
-          community_url: welcome.community,
-          ...(welcome.solo
-            ? { solo_id: welcome.solo }
-            : { channel_id: welcome.channel }),
-        },
-        signal,
-        true,
-      );
-      if (result.use_existing === true) throw existingAgent(result);
-      return ownerWelcome(result);
-    },
     /** Whether the provider sets the owner's first agent up in `community`
      * without asking: only a new customer's first community, the same answer
      * on every retry and device. False from a provider that predates it. */
@@ -815,35 +729,35 @@ export function createAgentClient(
         throw reason;
       }
     },
-    /** Reserves the owner's Solo for `pubkey`, or resolves with no answer
-     * from a provider that predates it. Another agent may already hold it. */
-    async reserveOwnerSolo(
-      reservation: Readonly<{ pubkey: string; community: string }>,
+    /** Starts the owner's first agent's greeting in their private Solo, once:
+     * the provider names the agent and Solo it greets in, which may be
+     * another device's. */
+    async startFirstGreeting(
+      greeting: Readonly<{ pubkey: string; community: string; solo?: string }>,
       signal: AbortSignal,
-    ): Promise<SoloReservation | undefined> {
-      try {
-        return soloReservation(
-          await request(
-            "reserve-owner-solo",
-            {
-              agent_pubkey: reservation.pubkey,
-              community_url: reservation.community,
-            },
-            signal,
-            true,
-          ),
-        );
-      } catch (reason) {
-        if (
-          reason instanceof Error &&
-          "status" in reason &&
-          (reason.status === 404 ||
-            reason.status === 405 ||
-            reason.status === 501)
-        )
-          return undefined;
-        throw reason;
-      }
+    ): Promise<FirstGreeting> {
+      const result = await request(
+        "start-first-greeting",
+        {
+          agent_pubkey: greeting.pubkey,
+          community_url: greeting.community,
+          ...(greeting.solo ? { solo_id: greeting.solo } : {}),
+        },
+        signal,
+        true,
+      );
+      const status = GREETING_STATUSES.find(([number, suffix]) =>
+        statusIs(result.status, number, suffix),
+      )?.[2];
+      const agent = named(result.agent_pubkey);
+      const solo = named(result.solo_id);
+      if (!status || (agent !== undefined && !PUBKEY.test(agent)))
+        throw new Error("Builderlab returned an invalid greeting.");
+      return {
+        status,
+        ...(agent ? { agent } : {}),
+        ...(solo ? { solo } : {}),
+      };
     },
     async delete(
       agent: Pick<RemoteAgent, "id">,

@@ -1,66 +1,77 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
+import type { FirstGreeting } from "../../features/agents/service";
 import { ChatNotStarted } from "../../features/relay/channel-writes";
 import type { RelaySession } from "../../features/relay/session";
-import { readView } from "../../shared/view-state";
-import { openOwnerSolo } from "./owner-solo";
-import type { OwnerWelcome } from "./owner-welcome";
+import { clearView, readView } from "../../shared/view-state";
+import { type OwnerWelcome, openOwnerSolo } from "./owner-solo";
 
 afterEach(() => localStorage.clear());
 
 const agent = "b".repeat(64);
 const other = "c".repeat(64);
-const solo = "55555555-5555-4555-8555-555555555555";
 const scope = "https://test.example:viewer";
 const welcomed = `bestie-owner-welcome.v2:${agent}`;
+const planned = `bestie-first-solo.v1:${agent}`;
 
-function device({
-  listed = false,
-  resumed,
-  refused = false,
-  appearsOnRecheck = false,
-}: {
-  listed?: boolean;
-  resumed?: Promise<void>;
-  refused?: boolean;
-  appearsOnRecheck?: boolean;
-} = {}) {
-  let exists = listed;
-  let refusedOnce = false;
-  const start = vi.fn(() => ({
+/** A community's Solos, shared by every device of the owner. */
+function relay() {
+  return new Set<string>();
+}
+
+function device(
+  solos = relay(),
+  {
+    resumed,
+    refused = false,
+  }: { resumed?: Promise<void>; refused?: boolean } = {},
+) {
+  const start = vi.fn((id: string) => ({
     create: "",
     ready: refused
-      ? Promise.reject(new ChatNotStarted("exists")).finally(() => {
-          refusedOnce = true;
-        })
-      : Promise.resolve().then(() => {
-          exists = true;
-        }),
+      ? Promise.reject(new ChatNotStarted("exists"))
+      : Promise.resolve().then(() => void solos.add(id)),
   }));
   const session = {
     channels: {
-      resolve: vi.fn(async () => {
-        if (appearsOnRecheck && refusedOnce) exists = true;
-      }),
-      get: (id: string) => (exists && id === solo ? { id } : undefined),
+      resolve: vi.fn(async () => {}),
+      get: (id: string) => (solos.has(id) ? { id } : undefined),
     },
     channelWrites: { start, resumeStart: vi.fn(() => resumed) },
   } as unknown as RelaySession;
-  return { session, start };
+  return { session, start, solos };
 }
 
-function provider(
-  reserved: Awaited<ReturnType<NonNullable<OwnerWelcome["reserveSolo"]>>>,
-) {
-  return {
-    claim: vi.fn(),
-    reserveSolo: vi.fn(async () => reserved),
-    enqueue: vi.fn<OwnerWelcome["enqueue"]>(async ({ pubkey, solo: id }) => ({
-      agent: pubkey,
-      ...(id ? { solo: id } : {}),
-      state: "pending",
-    })),
-  } satisfies OwnerWelcome;
+/** A provider that records the first agent's Solo once, as Beekeeper does. */
+function provider(first = agent) {
+  let recorded: string | undefined;
+  const greet = vi.fn(
+    async ({
+      pubkey,
+      solo,
+    }: Parameters<
+      NonNullable<OwnerWelcome["greet"]>
+    >[0]): Promise<FirstGreeting> => {
+      if (pubkey !== first)
+        return {
+          status: "existing",
+          agent: first,
+          ...(recorded ? { solo: recorded } : {}),
+        };
+      if (recorded)
+        return {
+          status: solo && solo !== recorded ? "existing" : "started",
+          agent,
+          solo: recorded,
+        };
+      if (!solo) return { status: "not-ready", agent };
+      recorded = solo;
+      return { status: "started", agent, solo };
+    },
+  );
+  return { greet, recorded: () => recorded } satisfies OwnerWelcome & {
+    recorded(): string | undefined;
+  };
 }
 
 const open = (
@@ -77,10 +88,11 @@ const open = (
     signal,
   });
 
-it("starts the reserved Solo with the agent, then has the provider greet there", async () => {
+it("makes the owner's private Solo with the agent, then has the provider greet there", async () => {
   const d = device();
-  const welcome = provider({ agent, solo });
-  await expect(open(d, welcome)).resolves.toBe(solo);
+  const welcome = provider();
+  const solo = await open(d, welcome);
+  expect(solo).toBe(welcome.recorded());
   expect(d.start).toHaveBeenCalledExactlyOnceWith(
     solo,
     "Getting started",
@@ -88,88 +100,106 @@ it("starts the reserved Solo with the agent, then has the provider greet there",
     undefined,
     true,
   );
-  expect(welcome.enqueue).toHaveBeenCalledExactlyOnceWith(
+  expect(welcome.greet).toHaveBeenLastCalledWith(
     expect.objectContaining({ pubkey: agent, solo }),
   );
   expect(readView(scope, welcomed, null)).toBe(solo);
 });
 
-it("reopens a Solo that exists already, as a retry or a second device finds it", async () => {
-  const d = device({ listed: true });
-  const welcome = provider({ agent, solo });
-  await expect(open(d, welcome)).resolves.toBe(solo);
-  await expect(open(d, welcome)).resolves.toBe(solo);
-  expect(d.start).not.toHaveBeenCalled();
-  expect(welcome.enqueue).toHaveBeenCalledTimes(2);
+it("opens the Solo another device already greeted in, making none of its own", async () => {
+  const solos = relay();
+  const welcome = provider();
+  const first = await open(device(solos), welcome);
+  localStorage.clear();
+
+  const second = device(solos);
+  await expect(open(second, welcome)).resolves.toBe(first);
+  expect(second.start).not.toHaveBeenCalled();
+  expect(solos.size).toBe(1);
 });
 
-it("makes one Solo across a retry after a failed start, and across a restart", async () => {
+it("adopts the Solo the provider kept when two devices made one at once", async () => {
+  const solos = relay();
+  const welcome = provider();
+  // Both devices ask before either Solo is recorded.
+  welcome.greet.mockImplementationOnce(async () => ({
+    status: "not-ready",
+    agent,
+  }));
+  const a = await open(device(solos), welcome);
+  clearView(scope, welcomed, planned);
+  welcome.greet.mockImplementationOnce(async () => ({
+    status: "not-ready",
+    agent,
+  }));
+
+  await expect(open(device(solos), welcome)).resolves.toBe(a);
+  expect(welcome.recorded()).toBe(a);
+});
+
+it("makes one Solo across a retry after a failed greeting", async () => {
   const d = device();
-  const welcome = provider({ agent, solo });
-  welcome.enqueue.mockRejectedValueOnce(new Error("offline"));
+  const welcome = provider();
+  welcome.greet
+    .mockImplementationOnce(async () => ({ status: "not-ready", agent }))
+    .mockRejectedValueOnce(new Error("offline"));
   await expect(open(d, welcome)).rejects.toThrow("offline");
-  await expect(open(d, welcome)).resolves.toBe(solo);
-  expect(welcome.reserveSolo).toHaveBeenCalledTimes(2);
+  const solo = await open(d, welcome);
   expect(d.start).toHaveBeenCalledOnce();
-});
-
-it("waits for a create saved before a restart instead of making another", async () => {
-  const d = device({ resumed: Promise.resolve() });
-  await expect(open(d, provider({ agent, solo }))).resolves.toBe(solo);
-  expect(d.start).not.toHaveBeenCalled();
-});
-
-it("accepts the Solo another device made while this create was refused", async () => {
-  const d = device({ refused: true, appearsOnRecheck: true });
-  await expect(open(d, provider({ agent, solo }))).resolves.toBe(solo);
-});
-
-it("rethrows a refused create when no Solo exists", async () => {
-  const d = device({ refused: true });
-  await expect(open(d, provider({ agent, solo }))).rejects.toBeInstanceOf(
-    ChatNotStarted,
+  expect(d.start).toHaveBeenCalledWith(
+    solo,
+    expect.anything(),
+    [agent],
+    undefined,
+    true,
   );
 });
 
-it("falls back to the DM welcome for a provider without Solos or one naming another agent", async () => {
-  for (const reserved of [
-    undefined,
-    { agent: other, solo },
-    { agent },
-  ] as const) {
-    const d = device();
-    const welcome = provider(reserved);
-    await expect(open(d, welcome)).resolves.toBeUndefined();
-    expect(d.start).not.toHaveBeenCalled();
-    expect(welcome.enqueue).not.toHaveBeenCalled();
-  }
-  const d = device();
-  const { reserveSolo: _, ...old } = provider({ agent, solo });
-  await expect(open(d, old)).resolves.toBeUndefined();
+it("waits for a create saved before a restart instead of making another", async () => {
+  const d = device(relay(), { resumed: Promise.resolve() });
+  await expect(open(d, provider())).resolves.toBeDefined();
   expect(d.start).not.toHaveBeenCalled();
+});
+
+it("rethrows a refused create when no Solo exists", async () => {
+  const d = device(relay(), { refused: true });
+  await expect(open(d, provider())).rejects.toBeInstanceOf(ChatNotStarted);
+});
+
+it("says so when the provider can't see the Solo as the private two-member chat yet", async () => {
+  const d = device();
+  const welcome = provider();
+  welcome.greet.mockResolvedValue({ status: "not-ready", agent });
+  await expect(open(d, welcome)).rejects.toThrow("isn’t ready yet");
   expect(readView(scope, welcomed, null)).toBeNull();
 });
 
-it("does not remember a Solo when the provider keeps another claim", async () => {
+it("falls back to the DM when another agent is the owner's first, the owner is not new, or no provider greets", async () => {
+  for (const answer of [
+    { status: "existing", agent: other },
+    { status: "ineligible" },
+    { status: "denied", agent },
+  ] as const) {
+    const d = device();
+    const welcome = provider();
+    welcome.greet.mockResolvedValue(answer);
+    await expect(open(d, welcome)).resolves.toBeUndefined();
+    expect(d.start).not.toHaveBeenCalled();
+  }
   const d = device();
-  const welcome = provider({ agent, solo });
-  welcome.enqueue.mockResolvedValueOnce({
-    agent,
-    channel: "dm-1",
-    state: "pending",
-  });
-  await expect(open(d, welcome)).resolves.toBeUndefined();
+  await expect(open(d, {})).resolves.toBeUndefined();
+  expect(d.start).not.toHaveBeenCalled();
   expect(readView(scope, welcomed, null)).toBeNull();
 });
 
 it("shares one run between overlapping callers, and starts a fresh one once the first is cancelled", async () => {
   const d = device();
-  const welcome = provider({ agent, solo });
+  const welcome = provider();
   const first = new AbortController();
   const a = open(d, welcome, first.signal);
   const b = open(d, welcome, first.signal);
   expect(b).toBe(a);
-  await a;
+  const solo = await a;
   expect(d.start).toHaveBeenCalledOnce();
   first.abort();
   await expect(open(d, welcome)).resolves.toBe(solo);
@@ -178,7 +208,7 @@ it("shares one run between overlapping callers, and starts a fresh one once the 
 
 it("does not report the Solo as remembered when its receipt can't be saved, and the next try finishes without starting another", async () => {
   const d = device();
-  const welcome = provider({ agent, solo });
+  const welcome = provider();
   const set = Storage.prototype.setItem;
   const full = vi
     .spyOn(Storage.prototype, "setItem")
@@ -189,7 +219,7 @@ it("does not report the Solo as remembered when its receipt can't be saved, and 
   await expect(open(d, welcome)).rejects.toThrow("couldn’t be saved");
   expect(readView(scope, welcomed, null)).toBeNull();
   full.mockRestore();
-  await expect(open(d, welcome)).resolves.toBe(solo);
+  const solo = await open(d, welcome);
   expect(readView(scope, welcomed, null)).toBe(solo);
   expect(d.start).toHaveBeenCalledOnce();
 });

@@ -51,10 +51,6 @@ import {
   resetModelRoutesForTests,
   setModelRouters,
 } from "../../features/agents/model-routes";
-import type { RelayData } from "../../features/relay/service";
-import { builderlabType } from "../builderlab/adapter-type";
-import { createAgentClient } from "../builderlab/agents/client";
-import { createTestSession } from "../builderlab/test-helpers";
 import { AgentCreateDialog } from "./AgentCreateDialog";
 import { AdoptExistingAgent } from "../../features/agents/adopt-existing-agent";
 import { Select } from "../../shared/design-system/ui/Select";
@@ -203,7 +199,7 @@ function setup(
   create: (input: NewAgent) => Promise<Agent> = async () => made,
   community?: string,
   request?: AgentCreationRequest,
-  hosted?: { instructions: string; name: string },
+  hostedName?: string,
   first?: { onAdopted(adopted: { pubkey: string }): void },
 ) {
   const agents = {
@@ -222,8 +218,7 @@ function setup(
       onCreated={onCreated}
       onClose={onClose}
       {...(request && { request })}
-      hostedInstructions={hosted?.instructions}
-      hostedName={hosted?.name}
+      hostedName={hostedName}
       {...(first && { firstAgent: true as const, onAdopted: first.onAdopted })}
     />,
   );
@@ -2249,7 +2244,7 @@ const carrying = (
   }),
 });
 
-it("starts a hosted agent with a temporary name and instructions, keeping an owner’s clear across harness switches", async () => {
+it("starts a hosted agent with a temporary name", async () => {
   const { agents, dialog, user } = setup(
     [
       carrying("test/hosted", "Hosted", true),
@@ -2258,77 +2253,14 @@ it("starts a hosted agent with a temporary name and instructions, keeping an own
     undefined,
     undefined,
     undefined,
-    { instructions: "Greet once.", name: "My agent" },
+    "My agent",
   );
-  const pick = async (name: string) => {
-    await user.click(within(dialog).getByRole("combobox", { name: "Harness" }));
-    await user.click(await screen.findByRole("option", { name }));
-  };
   expect(within(dialog).getByLabelText("Name")).toHaveValue("My agent");
-  expect(within(dialog).getByLabelText("Instructions")).toHaveValue(
-    "Greet once.",
-  );
-  await pick("Local");
-  expect(within(dialog).getByLabelText("Instructions")).toHaveValue("");
-  await pick("Hosted");
-  const instructions = within(dialog).getByLabelText("Instructions");
-  expect(instructions).toHaveValue("Greet once.");
-  await user.clear(instructions);
-  await pick("Local");
-  await pick("Hosted");
-  expect(within(dialog).getByLabelText("Instructions")).toHaveValue("");
   await user.click(createButton());
   await user.click(screen.getByRole("button", { name: "Let’s go" }));
   expect(agents.create).toHaveBeenCalledWith(
-    expect.objectContaining({
-      name: "My agent",
-      type: "test/hosted",
-      config: { notes: "start", instructions: "" },
-    }),
+    expect.objectContaining({ name: "My agent", type: "test/hosted" }),
   );
-});
-
-it("keeps Builderlab's instructions untouched, edited or cleared across a switch to a local harness and back", async () => {
-  vi.stubEnv("VITE_BUZZ_BUILDERLAB_URL", "https://builderlab.example");
-  const session = createTestSession(async () => {
-    throw new Error("Not signed in");
-  });
-  const relay = {
-    snapshot: () => ({ status: "disconnected", generation: 0 }),
-    subscribe: () => () => {},
-  } as unknown as RelayData;
-  const builderlab: RegisteredAgentType = {
-    ...builderlabType(createAgentClient(session), session, relay),
-    key: "builderlab/builderlab",
-    pluginId: "builderlab",
-    revision: "test",
-  };
-  const { dialog, user } = setup(
-    [builderlab, carrying("test/local", "Local", false)],
-    undefined,
-    undefined,
-    undefined,
-    { instructions: "Greet once.", name: "My agent" },
-  );
-  const instructions = () =>
-    within(dialog).getByRole("textbox", { name: /^Instructions/ });
-  const roundTrip = async () => {
-    for (const name of ["Local", "Builderlab"]) {
-      await user.click(
-        within(dialog).getByRole("combobox", { name: "Harness" }),
-      );
-      await user.click(await screen.findByRole("option", { name }));
-    }
-  };
-  await roundTrip();
-  expect(instructions()).toHaveValue("Greet once.");
-  await user.clear(instructions());
-  await user.type(instructions(), "Be brief.");
-  await roundTrip();
-  expect(instructions()).toHaveValue("Be brief.");
-  await user.clear(instructions());
-  await roundTrip();
-  expect(instructions()).toHaveValue("");
 });
 
 it("fills an empty, untouched name when switching to a hosted harness, and keeps a typed one", async () => {
@@ -2336,7 +2268,7 @@ it("fills an empty, untouched name when switching to a hosted harness, and keeps
     carrying("test/local", "Local", false),
     carrying("test/hosted", "Hosted", true),
   ];
-  const hosted = { instructions: "Greet once.", name: "My agent" };
+  const hosted = "My agent";
   const pick = async (
     user: ReturnType<typeof setup>["user"],
     dialog: HTMLElement,
@@ -2370,7 +2302,7 @@ it("marks only a hosted creation as the first agent, and hands an adopted agent 
   const winner = "9".repeat(64);
   const hostedType = carrying("test/hosted", "Hosted", true);
   const localType = carrying("test/local", "Local", false);
-  const hosted = { instructions: "Greet once.", name: "My agent" };
+  const hosted = "My agent";
   const adopted = setup(
     [hostedType, localType],
     async () => {

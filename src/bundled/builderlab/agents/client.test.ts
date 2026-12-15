@@ -1172,58 +1172,85 @@ it.each([
     }),
   );
 });
-const claimed = {
-  agent_pubkey: row.agent_pubkey,
-  channel_id: "dm-1",
-  state: "pending",
-};
-it("reads the owner's welcome claim for a community, and none as an empty answer", async () => {
+it("starts the first greeting in a Solo and reads the provider's answer", async () => {
   const h = await fixture();
-  vi.mocked(h.host.request).mockResolvedValueOnce(response(claimed));
-  expect(await h.client.ownerWelcome("wss://agent.example", h.signal)).toEqual({
-    agent: row.agent_pubkey,
-    channel: "dm-1",
-    state: "pending",
-  });
-  expect(h.host.request).toHaveBeenLastCalledWith(
-    expect.objectContaining({
-      url: "https://builderlab.example/api/goose/v3/beekeeper/get-owner-welcome",
-      body: JSON.stringify({ community_url: "wss://agent.example" }),
+  const solo = "55555555-5555-4555-8555-555555555555";
+  vi.mocked(h.host.request).mockResolvedValueOnce(
+    response({
+      status: "START_FIRST_GREETING_STATUS_STARTED",
+      agent_pubkey: row.agent_pubkey,
+      solo_id: solo,
     }),
   );
-  vi.mocked(h.host.request).mockResolvedValueOnce(response({}));
   expect(
-    await h.client.ownerWelcome("wss://agent.example", h.signal),
-  ).toBeUndefined();
+    await h.client.startFirstGreeting(
+      { pubkey: row.agent_pubkey, community: "wss://agent.example", solo },
+      h.signal,
+    ),
+  ).toEqual({ status: "started", agent: row.agent_pubkey, solo });
+  expect(h.host.request).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      url: "https://builderlab.example/api/goose/v3/beekeeper/start-first-greeting",
+      body: JSON.stringify({
+        agent_pubkey: row.agent_pubkey,
+        community_url: "wss://agent.example",
+        solo_id: solo,
+      }),
+    }),
+  );
+  vi.mocked(h.host.request).mockResolvedValueOnce(
+    response({ status: 3, agent_pubkey: viewer, solo_id: solo }),
+  );
+  expect(
+    await h.client.startFirstGreeting(
+      { pubkey: row.agent_pubkey, community: "wss://agent.example" },
+      h.signal,
+    ),
+  ).toEqual({ status: "existing", agent: viewer, solo });
+  expect(h.host.request).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      body: JSON.stringify({
+        agent_pubkey: row.agent_pubkey,
+        community_url: "wss://agent.example",
+      }),
+    }),
+  );
 });
-it("gives up a welcome lookup the provider never answers once its signal aborts", async () => {
+it("rejects an invalid greeting answer and a provider without the route", async () => {
+  const h = await fixture();
+  const greeting = {
+    pubkey: row.agent_pubkey,
+    community: "wss://agent.example",
+  };
+  vi.mocked(h.host.request).mockResolvedValueOnce(response({}));
+  await expect(h.client.startFirstGreeting(greeting, h.signal)).rejects.toThrow(
+    "invalid greeting",
+  );
+  vi.mocked(h.host.request).mockResolvedValueOnce(
+    response({
+      status: "START_FIRST_GREETING_STATUS_USE_EXISTING",
+      agent_pubkey: "B",
+    }),
+  );
+  await expect(h.client.startFirstGreeting(greeting, h.signal)).rejects.toThrow(
+    "invalid greeting",
+  );
+  vi.mocked(h.host.request).mockResolvedValue(response({}, 404));
+  await expect(h.client.startFirstGreeting(greeting, h.signal)).rejects.toThrow(
+    "HTTP 404",
+  );
+});
+it("gives up a greeting the provider never answers once its signal aborts", async () => {
   const h = await fixture();
   vi.mocked(h.host.request).mockReturnValue(new Promise(() => {}));
   const controller = new AbortController();
-  const lookup = h.client.ownerWelcome(
-    "wss://agent.example",
+  const greeting = h.client.startFirstGreeting(
+    { pubkey: row.agent_pubkey, community: "wss://agent.example" },
     controller.signal,
   );
-  const enqueue = h.client.enqueueOwnerWelcome(
-    {
-      pubkey: row.agent_pubkey,
-      community: "wss://agent.example",
-      channel: "dm-1",
-    },
-    controller.signal,
-  );
-  await vi.waitFor(() => expect(h.host.request).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(h.host.request).toHaveBeenCalledOnce());
   controller.abort(new DOMException("Timed out", "TimeoutError"));
-  const outcome = (call: Promise<unknown>) =>
-    Promise.race([
-      call.then(
-        () => "answered",
-        (error: unknown) => (error as Error).name,
-      ),
-      new Promise((resolve) => setTimeout(resolve, 100, "still waiting")),
-    ]);
-  expect(await outcome(lookup)).toBe("TimeoutError");
-  expect(await outcome(enqueue)).toBe("TimeoutError");
+  await expect(greeting).rejects.toMatchObject({ name: "TimeoutError" });
 });
 it("keeps an aborted profile save pending until its HTTP write settles", async () => {
   const h = await fixture();
@@ -1249,197 +1276,6 @@ it("keeps an aborted profile save pending until its HTTP write settles", async (
   expect(settled).toBe(false);
   answer(response({}));
   await expect(save).rejects.toThrow();
-});
-it("enqueues the owner's welcome and returns the claim the provider kept", async () => {
-  const h = await fixture();
-  const kept = {
-    ...claimed,
-    agent_pubkey: "ef".repeat(32),
-    channel_id: "dm-2",
-  };
-  vi.mocked(h.host.request).mockResolvedValueOnce(response(kept));
-  expect(
-    await h.client.enqueueOwnerWelcome(
-      {
-        pubkey: row.agent_pubkey,
-        community: "wss://agent.example",
-        channel: "dm-1",
-      },
-      h.signal,
-    ),
-  ).toEqual({ agent: "ef".repeat(32), channel: "dm-2", state: "pending" });
-  expect(h.host.request).toHaveBeenLastCalledWith(
-    expect.objectContaining({
-      url: "https://builderlab.example/api/goose/v3/beekeeper/enqueue-owner-welcome",
-      body: JSON.stringify({
-        agent_pubkey: row.agent_pubkey,
-        community_url: "wss://agent.example",
-        channel_id: "dm-1",
-      }),
-    }),
-  );
-});
-it("reads a Solo claim, and enqueues for a reserved Solo by its id instead of a DM", async () => {
-  const h = await fixture();
-  const solo = "55555555-5555-4555-8555-555555555555";
-  vi.mocked(h.host.request).mockResolvedValueOnce(
-    response({
-      agent_pubkey: row.agent_pubkey,
-      solo_id: solo,
-      state: "pending",
-    }),
-  );
-  expect(
-    await h.client.enqueueOwnerWelcome(
-      { pubkey: row.agent_pubkey, community: "wss://agent.example", solo },
-      h.signal,
-    ),
-  ).toEqual({ agent: row.agent_pubkey, solo, state: "pending" });
-  expect(h.host.request).toHaveBeenLastCalledWith(
-    expect.objectContaining({
-      body: JSON.stringify({
-        agent_pubkey: row.agent_pubkey,
-        community_url: "wss://agent.example",
-        solo_id: solo,
-      }),
-    }),
-  );
-  vi.mocked(h.host.request).mockResolvedValueOnce(
-    response({ agent_pubkey: row.agent_pubkey, solo_id: solo }),
-  );
-  expect(await h.client.ownerWelcome("wss://agent.example", h.signal)).toEqual({
-    agent: row.agent_pubkey,
-    solo,
-    state: "",
-  });
-});
-it("reads a Solo claim's onboarding progress, ignoring fields it does not know", async () => {
-  const h = await fixture();
-  vi.mocked(h.host.request).mockResolvedValueOnce(
-    response({
-      agent_pubkey: row.agent_pubkey,
-      solo_id: "55555555-5555-4555-8555-555555555555",
-      onboarding: {
-        status: "ACTIVE",
-        steps: [{ step: "NAME", status: "DONE", extra: true }],
-        next_step: "AVATAR",
-        revision: "3",
-        goal: "plan a trip",
-        later_field: 1,
-      },
-    }),
-  );
-  expect(
-    (await h.client.ownerWelcome("wss://agent.example", h.signal))?.onboarding,
-  ).toEqual({
-    status: "ACTIVE",
-    next: "AVATAR",
-    revision: 3,
-    goal: "plan a trip",
-  });
-  vi.mocked(h.host.request).mockResolvedValueOnce(
-    response({
-      agent_pubkey: row.agent_pubkey,
-      solo_id: "55555555-5555-4555-8555-555555555555",
-      onboarding: { status: "COMPLETED", revision: 9 },
-    }),
-  );
-  expect(
-    (await h.client.ownerWelcome("wss://agent.example", h.signal))?.onboarding,
-  ).toEqual({ status: "COMPLETED", revision: 9 });
-  vi.mocked(h.host.request).mockResolvedValueOnce(
-    response({ ...claimed, onboarding: { status: "SOMETHING_NEW" } }),
-  );
-  expect(
-    (await h.client.ownerWelcome("wss://agent.example", h.signal))?.onboarding,
-  ).toBeUndefined();
-  vi.mocked(h.host.request).mockResolvedValueOnce(response(claimed));
-  expect(
-    (await h.client.ownerWelcome("wss://agent.example", h.signal))?.onboarding,
-  ).toBeUndefined();
-});
-it("reserves the owner's Solo, naming the agent that holds it, and reads a provider without the route as none", async () => {
-  const h = await fixture();
-  const solo = "55555555-5555-4555-8555-555555555555";
-  const reservation = {
-    pubkey: row.agent_pubkey,
-    community: "wss://agent.example",
-  };
-  vi.mocked(h.host.request).mockResolvedValueOnce(
-    response({ solo_id: solo, agent_pubkey: row.agent_pubkey }),
-  );
-  expect(await h.client.reserveOwnerSolo(reservation, h.signal)).toEqual({
-    agent: row.agent_pubkey,
-    solo,
-  });
-  expect(h.host.request).toHaveBeenLastCalledWith(
-    expect.objectContaining({
-      url: "https://builderlab.example/api/goose/v3/beekeeper/reserve-owner-solo",
-      body: JSON.stringify({
-        agent_pubkey: row.agent_pubkey,
-        community_url: "wss://agent.example",
-      }),
-    }),
-  );
-  vi.mocked(h.host.request).mockResolvedValueOnce(
-    response({ use_existing: true, agent_pubkey: viewer }),
-  );
-  expect(await h.client.reserveOwnerSolo(reservation, h.signal)).toEqual({
-    agent: viewer,
-  });
-  vi.mocked(h.host.request).mockResolvedValue(response({}, 404));
-  expect(
-    await h.client.reserveOwnerSolo(reservation, h.signal),
-  ).toBeUndefined();
-  vi.mocked(h.host.request).mockResolvedValue(response({}, 500));
-  await expect(
-    h.client.reserveOwnerSolo(reservation, h.signal),
-  ).rejects.toThrow("HTTP 500");
-  vi.mocked(h.host.request).mockResolvedValue(response({ solo_id: solo }));
-  await expect(
-    h.client.reserveOwnerSolo(reservation, h.signal),
-  ).rejects.toThrow("invalid Solo reservation");
-});
-it("names the owner's first agent when the provider answers use_existing without a claim", async () => {
-  const h = await fixture();
-  const welcome = {
-    pubkey: row.agent_pubkey,
-    community: "wss://agent.example",
-    channel: "dm-1",
-  };
-  vi.mocked(h.host.request).mockResolvedValueOnce(
-    response({ use_existing: true, agent_pubkey: viewer }),
-  );
-  await expect(
-    h.client.enqueueOwnerWelcome(welcome, h.signal),
-  ).rejects.toMatchObject({ name: "AdoptExistingAgent", pubkey: viewer });
-  vi.mocked(h.host.request).mockResolvedValueOnce(
-    response({ use_existing: true, agent_pubkey: "B" }),
-  );
-  await expect(h.client.enqueueOwnerWelcome(welcome, h.signal)).rejects.toThrow(
-    "invalid existing agent",
-  );
-});
-it("rejects an invalid welcome and a provider without the route", async () => {
-  const h = await fixture();
-  const welcome = {
-    pubkey: row.agent_pubkey,
-    community: "wss://agent.example",
-    channel: "dm-1",
-  };
-  vi.mocked(h.host.request).mockResolvedValueOnce(
-    response({ channel_id: "dm-1" }),
-  );
-  await expect(h.client.enqueueOwnerWelcome(welcome, h.signal)).rejects.toThrow(
-    "invalid welcome",
-  );
-  vi.mocked(h.host.request).mockResolvedValue(response({}, 404));
-  await expect(h.client.enqueueOwnerWelcome(welcome, h.signal)).rejects.toThrow(
-    "HTTP 404",
-  );
-  await expect(
-    h.client.ownerWelcome("wss://agent.example", h.signal),
-  ).rejects.toThrow("HTTP 404");
 });
 it("does not update the profile to an invalid name", async () => {
   const h = await fixture();
