@@ -10,6 +10,7 @@ import { AlertDialog } from "../../shared/design-system/ui/AlertDialog";
 import { Button } from "../../shared/design-system/ui/Button";
 import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
 import { PreferenceRow } from "../../shared/design-system/ui/PreferenceRow";
+import { Select } from "../../shared/design-system/ui/Select";
 import { AttentionStatus, StaticStatus } from "./AttentionStatus";
 import {
   createHostedAttention,
@@ -328,6 +329,11 @@ function createAttentionComponents({
     readOnly?: boolean;
   }) {
     const action = useAction();
+    const controllers = React.useSyncExternalStore(
+      agents.subscribe,
+      () => agents.snapshot().controllers ?? noControllers,
+      () => agents.snapshot().controllers ?? noControllers,
+    );
     const find = (id: string) => channels.find((channel) => channel.id === id);
     const name = (id: string) => find(id)?.name ?? `Channel ${id.slice(0, 8)}`;
     const { interests, watches, orphans } = attentionOf(agent.attention);
@@ -359,6 +365,60 @@ function createAttentionComponents({
                   : `Let ${agent.name} watch for updates and check in on a schedule. Runs while Buzz is open on this device.`
               }
             />
+            {!readOnly &&
+              agents.setController &&
+              (controllers.length > 0 || agent.controller) && (
+                <PreferenceRow
+                  title="Controller"
+                  subtitle={controllerSubtitle(
+                    agent,
+                    controllers.find(({ id }) => id === agent.controller),
+                  )}
+                  trailing={(label) => (
+                    <Select
+                      label="Controller"
+                      describedBy={label["aria-describedby"]}
+                      variant="compact"
+                      value={agent.controller ?? ""}
+                      groups={[
+                        {
+                          label: "",
+                          options: [
+                            { value: "", label: "Attention" },
+                            // With its id, so no plugin passes for another,
+                            // or for the built-in choice.
+                            ...controllers.map(({ id, title }) => ({
+                              value: id,
+                              label: `${title} (${id})`,
+                            })),
+                            ...(agent.controller &&
+                            !controllers.some(
+                              ({ id }) => id === agent.controller,
+                            )
+                              ? [
+                                  {
+                                    value: agent.controller,
+                                    label: `${agent.controller} (unavailable)`,
+                                  },
+                                ]
+                              : []),
+                          ],
+                        },
+                      ]}
+                      disabled={action.pending}
+                      onValueChange={(controller) =>
+                        void action.run(
+                          () =>
+                            agents.setController?.(
+                              agent.key,
+                              controller || null,
+                            ) ?? Promise.resolve(),
+                        )
+                      }
+                    />
+                  )}
+                />
+              )}
           </section>
         </SettingsGroup>
         {agent.attentionProblem && (
@@ -645,6 +705,26 @@ function createAttentionComponents({
     );
   }
   return { WatchingTab };
+}
+
+const noControllers: readonly never[] = [];
+
+/** The picker's subtitle: the chosen controller's own description, then
+ * always the host's word on what a controller may do as the agent. */
+function controllerSubtitle(
+  agent: Pick<Agent, "name" | "controller" | "protection">,
+  chosen: Readonly<{ description?: string }> | undefined,
+) {
+  const what =
+    agent.controller && !chosen
+      ? `${agent.name}'s controller isn't available, so Buzz decides its wakes.`
+      : (chosen?.description ??
+        `What decides whether each wake starts a turn for ${agent.name}.`);
+  const authority = agent.protection
+    ? `With tool protection on, a plugin's controller can't call tools as ${agent.name}.`
+    : `A plugin's controller can act as ${agent.name} while it decides.`;
+  const scope = `The choice applies to ${agent.name} in every community on this device.`;
+  return `${what} ${authority} ${scope}`;
 }
 
 export function createTab(

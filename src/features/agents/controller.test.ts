@@ -1,4 +1,6 @@
+import { Context } from "@deepseek-ai/cordis";
 import { afterEach, expect, it, vi } from "vitest";
+import { PluginRuntime } from "../../plugins/runtime";
 import type { RelayEvent } from "../relay/events";
 import {
   type ControllerDecision,
@@ -1021,6 +1023,9 @@ it("registers a plugin's controller under a qualified id, once", async () => {
   const { id } = register(harness, () => ({ type: "default" }));
   expect(id).toMatch(/\/test$/);
   expect(harness.service.controllers()).toEqual([{ id, title: "Test" }]);
+  expect(harness.service.snapshot().controllers).toEqual([
+    { id, title: "Test" },
+  ]);
   expect(() =>
     installed(harness).registerController({
       id: "test",
@@ -2995,4 +3000,89 @@ it("confirms cancelling a timer its controller is deciding only once that is sav
   expect(route).toHaveBeenCalledTimes(1);
   expect(harness.run).not.toHaveBeenCalled();
   await harness.ctx.fiber.dispose();
+});
+
+it("leaves nothing registered when a view throws as it hears of a controller", async () => {
+  const harness = await setup();
+  let once = true;
+  harness.service.subscribe(() => {
+    if (!once) return;
+    once = false;
+    throw new Error("view broke");
+  });
+  const route = () => ({ type: "default" }) as const;
+  expect(() =>
+    installed(harness).registerController({ id: "test", title: "Test", route }),
+  ).toThrow(/view broke/);
+  expect(harness.service.controllers()).toEqual([]);
+  // Its id is free again.
+  installed(harness).registerController({ id: "test", title: "Test", route });
+  expect(harness.service.controllers()).toEqual([
+    { id: "example.v3/test", title: "Test" },
+  ]);
+});
+
+it("lets another plugin start when a view throws at a new controller list", async () => {
+  // Plugin status from the real runtime, on a root of its own: it tells
+  // each listener in turn as a plugin starts and turns active, and a throw
+  // stops the rest, `start` included.
+  const runtimeRoot = new Context();
+  const runtime = new PluginRuntime(runtimeRoot, async () => ({
+    inject: [],
+    apply: () => {},
+  }));
+  const info = (id: string) =>
+    ({
+      manifest: { id, name: id, apiVersion: 1 },
+      source: "external",
+      revision: "one",
+      enabled: true,
+      previous: null,
+      reloadable: true,
+    }) as never;
+  const managed = new Set(["example.v3", "example.b"]);
+  const harness = await setup({
+    pluginActive: ((id: string, revision: string) =>
+      managed.has(id) ? runtime.isActive(id, revision) : true) as () => boolean,
+    subscribePlugin: (listener) => runtime.subscribe(listener),
+  });
+  const cleanup: (() => void)[] = [];
+  try {
+    // A view that throws at every new controller list, as the picker sees
+    // one: by reference, so a fresh array of the same entries counts.
+    let seen = harness.service.snapshot().controllers;
+    let throws = 0;
+    const unsubscribe = harness.service.subscribe(() => {
+      const now = harness.service.snapshot().controllers;
+      if (now === seen) return;
+      seen = now;
+      throws++;
+      throw new Error("view broke");
+    });
+    cleanup.push(unsubscribe);
+    // A registers a controller and turns active: the list it brings is new.
+    installed(harness).registerController({
+      id: "a",
+      title: "A",
+      route: () => ({ type: "default" }),
+    });
+    runtime.reconcile([info("example.v3")]);
+    await vi.waitFor(() =>
+      expect(runtime.snapshot()["example.v3"]?.status).toBe("active"),
+    );
+    expect(throws).toBe(1);
+    // B, with no controller, starts after it, its list A's own.
+    runtime.reconcile([info("example.v3"), info("example.b")]);
+    await vi.waitFor(() =>
+      expect(runtime.snapshot()["example.b"]?.status).toBe("active"),
+    );
+    expect(throws).toBe(1);
+    expect(harness.service.controllers().map(({ id }) => id)).toEqual([
+      "example.v3/a",
+    ]);
+  } finally {
+    for (const stop of cleanup) stop();
+    await runtime.dispose();
+    await runtimeRoot.fiber.dispose();
+  }
 });

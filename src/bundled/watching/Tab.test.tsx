@@ -16,6 +16,8 @@ import { stubAnimationPlays } from "../../features/profiles/avatar-animation-tes
 import { AgentSaveState } from "../../features/agents/AgentSaveButton";
 import type { Context } from "../../plugins/author";
 import { createTab, describe } from "./Tab";
+import { relayOrigin } from "../../features/communities/destination";
+import { relayPartition } from "../../features/relay/partition";
 import { apply } from "./index";
 import { AttentionSonar } from "./AttentionSonar";
 
@@ -2209,5 +2211,131 @@ it("hides a hosted agent's tab once its provider stops showing its attention", a
     await waitFor(() => expect(tab.when(hostedAgent)).toBe(false));
   } finally {
     now.mockRestore();
+  }
+});
+
+it("shows the controller picker while a plugin registers a controller or one is chosen, and sets the choice", async () => {
+  const user = (await import("@testing-library/user-event")).default.setup();
+  const { setup } = await import("../../features/agents/service-setup");
+  const { bot } = await import("../../features/agents/service-testing");
+  const { CONTROLLER_PREFIX } = await import("../../features/agents/store");
+  const { bundledOwner, issuedOwner } = await import(
+    "../../plugins/provenance"
+  );
+  const harness = await setup();
+  await harness.service.create({ type: "example/echo", name: "Ada" });
+  // Each controller from a plugin scope of its own, disposed when this ends.
+  const scopes: { dispose(): unknown }[] = [];
+  const register = (
+    id: string,
+    controller: Parameters<typeof harness.service.registerController>[0],
+  ) => {
+    const scope = harness.ctx
+      .extend({ pluginOwner: issuedOwner({ id, revision: "one" }) })
+      .plugin({
+        inject: ["agents"],
+        apply: (plugin: typeof harness.ctx) =>
+          plugin.agents.registerController?.(controller),
+      });
+    scopes.push(scope);
+  };
+  // The tab as Buzz shows it: the bundled Attention plugin's scope.
+  const agents = harness.ctx.extend({
+    pluginOwner: bundledOwner({ id: "buzz.watching", revision: "bundled" }),
+  }).agents;
+  // The agent's own community.
+  const agent = harness.service.find(bot);
+  if (!agent) throw new Error("No agent");
+  const disconnected = {
+    status: "disconnected",
+    origin: relayOrigin(agent.relay),
+    viewer: agent.owner,
+    scope: relayPartition(relayOrigin(agent.relay), agent.owner),
+  };
+  const ctx = {
+    react: React,
+    agents,
+    relay: { snapshot: () => disconnected, subscribe: () => () => {} },
+  } as unknown as Context;
+  try {
+    render(React.createElement(createTab(ctx), { agent: { key: bot } }));
+    expect(screen.queryByRole("combobox", { name: "Controller" })).toBeNull();
+    const route = () => ({ type: "default" }) as const;
+    act(() =>
+      register("example.v3", {
+        id: "attention",
+        title: "Attention v3",
+        description: "Routes wakes to functions.",
+        route,
+      }),
+    );
+    const picker = await screen.findByRole("combobox", { name: "Controller" });
+    expect(picker.textContent).toContain("Attention");
+    await user.click(picker);
+    await user.click(
+      await screen.findByRole("option", {
+        name: "Attention v3 (example.v3/attention)",
+      }),
+    );
+    // Saved, and shown as chosen.
+    await waitFor(() =>
+      expect(harness.storage.get(`${CONTROLLER_PREFIX}${bot}`)).toBe(
+        "example.v3/attention",
+      ),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("combobox", { name: "Controller" }).textContent,
+      ).toContain("Attention v3 (example.v3/attention)"),
+    );
+    // The picker is described by the plugin's description and the host's own
+    // disclosure after it, which no description replaces.
+    const described = () => {
+      const picker = screen.getByRole("combobox", { name: "Controller" });
+      return (
+        document.getElementById(picker.getAttribute("aria-describedby") ?? "")
+          ?.textContent ?? ""
+      );
+    };
+    expect(described()).toContain("Routes wakes to functions.");
+    expect(
+      described().replace("Routes wakes to functions.", "").trim(),
+    ).not.toBe("");
+    // Chosen but not registered now, the choice still shows, so the owner can
+    // clear it; another plugin's controller named like the built-in choice
+    // still reads apart from it.
+    await act(() => agents.setController?.(bot, "example.gone/attention"));
+    act(() =>
+      register("example.other", { id: "look", title: "Attention", route }),
+    );
+    const combobox = await screen.findByRole("combobox", {
+      name: "Controller",
+    });
+    await waitFor(() =>
+      expect(combobox.textContent).toContain("(unavailable)"),
+    );
+    // Unavailable, it is still described, the host's disclosure included.
+    expect(described()).not.toBe("");
+    expect(described()).not.toContain("Routes wakes to functions.");
+    await user.click(combobox);
+    expect(
+      (await screen.findAllByRole("option")).map(
+        (option) => option.textContent,
+      ),
+    ).toEqual([
+      "Attention",
+      "Attention v3 (example.v3/attention)",
+      "Attention (example.other/look)",
+      "example.gone/attention (unavailable)",
+    ]);
+    // Picking the built-in choice clears the saved one.
+    await user.click(screen.getByRole("option", { name: /^Attention$/ }));
+    await waitFor(() =>
+      expect(harness.storage.get(`${CONTROLLER_PREFIX}${bot}`)).toBeNull(),
+    );
+  } finally {
+    cleanup();
+    for (const scope of scopes) await scope.dispose();
+    await harness.ctx.fiber.dispose();
   }
 });

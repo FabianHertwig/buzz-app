@@ -218,7 +218,8 @@ of counting as `default`, for a controller that replaces classifiers.
 The host lists what is registered with `ctx.agents.controllers()`, once the
 registering plugin is active. Only Buzz's own views choose an agent's
 controller, stored as `<plugin id>/<id>`; a plugin can't choose for the
-owner, since the controller calls tools as the agent. An agent with no controller, one whose controller
+owner, since the controller calls tools as the agent: the owner picks it on
+the agent's Attention tab. An agent with no controller, one whose controller
 isn't registered now, or one whose Attention is off gets built-in delivery.
 
 `route({ agent, trigger, signal, tools })` answers one of:
