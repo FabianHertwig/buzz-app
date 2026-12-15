@@ -879,8 +879,12 @@ the decision; agents can read recent decisions with `smart_routing_log`.
   gateway, the **Webhooks** page lists them, and its **Create a webhook**
   keyboard shortcut creates one and shows its URL. In **Advanced formatting**,
   preview a **Message data expression** with a sample payload before creating
-  the webhook. Open a webhook you own to edit its expressions, reset its
-  signing secret or delete it. The **Webhooks** button in a channel's header
+  the webhook. An optional **Mentions expression** lists hex pubkeys to
+  notify, and an optional **Thread key expression** posts a delivery as a
+  thread reply under the message its group key created. If that group does
+  not exist or has expired, the delivery is skipped. Open a webhook you own
+  to edit its expressions, reset its signing secret or delete it. The
+  **Webhooks** button in a channel's header
   chooses which integrations post there and filters them. Both need Buzz
   desktop, and creating a webhook needs the community to have a sign-in server.
 
