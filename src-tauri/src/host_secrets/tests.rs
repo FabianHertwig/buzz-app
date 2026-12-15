@@ -14,6 +14,8 @@ pub(crate) struct FakeKeys {
     released: Condvar,
     waiting: Mutex<usize>,
     updating: Mutex<usize>,
+    /// Serializes updates, as the real store's per-account lock does.
+    serial: Mutex<()>,
 }
 impl FakeKeys {
     pub(crate) fn hold(&self, held: bool) {
@@ -47,6 +49,7 @@ impl secret_vault::Keys for FakeKeys {
     fn update(&self, account: &str, change: secret_vault::Change<'_>) -> secret_vault::Result<()> {
         *self.updating.lock().unwrap() += 1;
         self.prompt();
+        let serial = self.serial.lock().unwrap();
         let saved = self.items.lock().unwrap().get(account).cloned();
         let changed = change(saved.as_deref(), &mut |value| {
             self.items
@@ -55,6 +58,7 @@ impl secret_vault::Keys for FakeKeys {
                 .insert(account.into(), value.to_vec());
             Ok(())
         });
+        drop(serial);
         *self.updating.lock().unwrap() -= 1;
         changed
     }

@@ -1884,6 +1884,7 @@ it("keeps a side tab's failed move recoverable after switching tabs", async () =
     undefined,
     {
       writable: true,
+      starWritable: true,
       snapshot: () => current,
       subscribe: (listener: () => void) => {
         listeners.add(listener);
@@ -1910,7 +1911,9 @@ it("keeps a side tab's failed move recoverable after switching tabs", async () =
   );
   (await screen.findByRole("menuitem", { name: "Move to" })).focus();
   await h.user.keyboard("{ArrowRight}");
-  await h.user.click(await screen.findByRole("menuitem", { name: "Work" }));
+  await h.user.click(
+    await screen.findByRole("menuitemradio", { name: "Work" }),
+  );
   expect(await screen.findByText("Chat wasn’t moved")).toBeVisible();
   // Gamma's toolbar unmounts, but the page still owns its recovery.
   await h.user.click(screen.getByRole("tab", { name: "Beta" }));
@@ -1980,6 +1983,7 @@ it("keeps a newer header move recoverable after an earlier one succeeds", async 
     undefined,
     {
       writable: true,
+      starWritable: true,
       snapshot: () => current,
       subscribe: (listener: () => void) => {
         listeners.add(listener);
@@ -2003,7 +2007,7 @@ it("keeps a newer header move recoverable after an earlier one succeeds", async 
     );
     (await screen.findByRole("menuitem", { name: "Move to" })).focus();
     await h.user.keyboard("{ArrowRight}");
-    await h.user.click(await screen.findByRole("menuitem", { name }));
+    await h.user.click(await screen.findByRole("menuitemradio", { name }));
   };
   await moveTo("Work");
   await moveTo("Home");
