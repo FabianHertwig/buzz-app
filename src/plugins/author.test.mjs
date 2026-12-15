@@ -344,10 +344,18 @@ export function apply(ctx: Context) {
   sidebar?.register(section);
   const card: SidebarCardContribution = {
     id: "chart", title: "Chart", icon: createElement("span"),
+    padding: false,
     component: ({ Row, open, target }: SidebarCardBodyProps) =>
       createElement("div", null, createElement(Row, { label: "Open", trailing: "2", destination: { version: 1, kind: "home" } }), target.kind === "home" ? null : createElement("button", { type: "button", onClick: () => open({ version: 1, kind: "home" }) })),
   };
   sidebar?.registerCard?.(card);
+  const headerlessUnpaddedCard: SidebarCardContribution = {
+    id: "scene", title: "Scene", header: false, padding: false,
+    component: () => createElement("div"),
+  };
+  sidebar?.registerCard?.(headerlessUnpaddedCard);
+  // @ts-expect-error padding must be false or omitted.
+  sidebar?.registerCard?.({ id: "bad-padding", title: "Bad", padding: true, component: () => null });
   const soloNav: SoloNavigation | undefined = ctx.reflect.get("soloNavigation");
   if (soloNav && sidebar?.soloRegionCards) {
     const handle = soloNav.registerSource({
@@ -367,6 +375,8 @@ export function apply(ctx: Context) {
     sidebar.registerCard?.(soloCard);
     // @ts-expect-error A Solo region card cannot also set component.
     sidebar.registerCard?.({ id: "bad-solo", title: "Bad", soloRegion: handle, component: () => null });
+    // @ts-expect-error A Solo region card cannot set padding.
+    sidebar.registerCard?.({ id: "bad-solo-padding", title: "Board", soloRegion: handle, padding: false });
   }
   // @ts-expect-error A card's body is a component.
   sidebar?.registerCard?.({ id: "bad", title: "Bad", icon: null });
@@ -592,10 +602,16 @@ export function apply(ctx: Context) {
       join(dir, "plugin-status-consumer.ts"),
       `
 import type {
+  ActivePane,
+  CommandId,
+  Commands,
   Context,
+  KeymapScopeHandler,
   PluginInstallationArtifactHash,
   PluginInstaller,
   PluginUpdateBatchOutcome,
+  UiContext,
+  UiContextSnapshot,
   UrlPluginUpdateOffer,
 } from "@buzz/author";
 type OptionalArtifactHash = {} extends Pick<
@@ -650,6 +666,19 @@ export function observePlugin(ctx: Context) {
     isActive: () => true,
     subscribe: () => () => {},
   };
+  const commands: Commands = ctx.commands;
+  const cmdId: CommandId = "search.global";
+  const ran: boolean = commands.run(cmdId);
+  const canRun: boolean = commands.canRun(cmdId);
+  const ids: readonly CommandId[] = commands.ids();
+  const uiContext: UiContext = ctx.uiContext;
+  const uiSnap: UiContextSnapshot = uiContext.snapshot();
+  const pane: ActivePane = uiSnap.activePane;
+  const stopUi: () => void = uiContext.subscribe(() => {});
+  const scopeHandler: KeymapScopeHandler = (event) => event.key === "j";
+  const popScope: () => void = ctx.shortcuts.pushScope(scopeHandler);
+  stopUi();
+  popScope();
   void [
     active,
     settled,
@@ -658,6 +687,10 @@ export function observePlugin(ctx: Context) {
     availableHash,
     absentHash,
     unavailableHash,
+    ran,
+    canRun,
+    ids,
+    pane,
   ];
   // @ts-expect-error A revision is a string, not a generation number.
   ctx.pluginStatus.isActive(id, 1);

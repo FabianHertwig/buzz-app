@@ -200,8 +200,8 @@ it("dispatches a Datadog alert to its own renderer and expands the description",
   expect(screen.queryByText(/Line 8/)).toBeNull();
 });
 
-const layout = (payload: unknown) =>
-  JSON.stringify({ schema: "card-layout", version: "1", payload });
+const layout = (payload: unknown, version = "1") =>
+  JSON.stringify({ schema: "card-layout", version, payload });
 
 it("renders a card from a layout in an integration source's message-data", () => {
   const { matches, component: Card } = renderer("card-layout");
@@ -378,6 +378,112 @@ it("shows each action's destination host", () => {
   expect(
     screen.getByRole("link", { name: "Acknowledge" }).getAttribute("title"),
   ).toBe("pager.example.org");
+});
+
+const resolveButton = layout(
+  {
+    blocks: [
+      { type: "header", text: "PagerDuty", reference: "#PABC123" },
+      {
+        type: "actions",
+        items: [
+          {
+            type: "button",
+            label: "Resolve",
+            action: {
+              id: "pagerduty.incident.resolve",
+              payload: { incidentId: "PABC123" },
+            },
+          },
+        ],
+      },
+    ],
+  },
+  "2",
+);
+
+it("shows a v2 action button as unavailable without a sign-in server", () => {
+  const { matches, component: Card } = renderer("card-layout");
+  const input = message(resolveButton);
+  expect(matches(input)).toBe(true);
+  expect(matches({ ...input, forward: {} } as Message)).toBe(false);
+  render(<Card message={input} canOpen={() => false} open={() => false} />);
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", { name: "Resolve #PABC123" })
+      .disabled,
+  ).toBe(true);
+});
+
+it("runs a v2 action on the community's sign-in server, only for a trusted source", async () => {
+  const registerMessage = vi.fn<(value: Renderer) => void>();
+  const request = vi.fn(async () => ({
+    status: 200,
+    headers: {},
+    body: JSON.stringify({ action: "pagerduty.incident.resolve" }),
+  }));
+  let owned = false;
+  apply({
+    conversation: { registerMessage },
+    panels: { register: vi.fn() },
+    host: {},
+    pages: { register: vi.fn(() => () => {}) },
+    shortcuts: { register: vi.fn() },
+    navigation: { open: vi.fn() },
+    effect: () => {},
+    federatedIdentity: {
+      apiAvailable: true,
+      request,
+      forCommunity: () => ({
+        snapshot: () => ({ revision: "a" }),
+        recheck: async () => ({
+          revision: "a",
+          status: "signed-in",
+          authority: {
+            apiBasePath: "/api/",
+            communityHosts: ["relay.example.org"],
+          },
+        }),
+      }),
+    },
+    relay: {
+      snapshot: () => ({
+        status: "ready",
+        origin: "wss://relay.example.org",
+        session: {
+          profiles: {
+            event: () => ({ tags: [["t", "buzz:integration-source"]] }),
+            owner: () => (owned ? OWNER : undefined),
+          },
+        },
+      }),
+      subscribe: () => () => {},
+    },
+  } as unknown as Context);
+  const Card = registerMessage.mock.calls.find(
+    ([entry]) => entry.id === "card-layout",
+  )?.[0].component;
+  if (!Card) throw new Error("Renderer did not register");
+  render(
+    <Card
+      message={message(resolveButton)}
+      canOpen={() => false}
+      open={() => false}
+    />,
+  );
+  const button = screen.getByRole("button", { name: "Resolve #PABC123" });
+  fireEvent.click(button);
+  expect(request).not.toHaveBeenCalled();
+  owned = true;
+  fireEvent.click(button);
+  await vi.waitFor(() =>
+    expect(screen.getByRole("status").textContent).toBe("Action applied."),
+  );
+  expect(request).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      path: "/api/v3/actions",
+      relay: "https://relay.example.org",
+    }),
+  );
 });
 
 it("ignores message data over 16 KiB", () => {

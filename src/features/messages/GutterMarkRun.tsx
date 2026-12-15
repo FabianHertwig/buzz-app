@@ -318,7 +318,6 @@ export function GutterMarkRun({
     );
   const title = (row: ChannelMessage) =>
     threadTitleText(row.content, row.attachments);
-  /** The matching mark's destination first, then the host thread. */
   /** Whether the matching mark opened its own destination. */
   const openMark = (row: ChannelMessage) => {
     try {
@@ -333,6 +332,7 @@ export function GutterMarkRun({
       return false;
     }
   };
+  /** The matching mark's destination first, then the host thread. */
   const openRow = (row: ChannelMessage) => {
     if (!openMark(row)) onOpenThread?.(row.id, row.id);
   };
@@ -657,8 +657,6 @@ export function GutterMarkRun({
         if (!item) return null;
         const contribution = matchingGutterMark(contributions, item);
         const faces = gutterFaces(items);
-        // A single thread with a destination opens it instead of the tray.
-        const opensMark = items.length === 1 && !!contribution?.open;
         const overflow = gutterOverflow(items, faces);
         return (
           <PreviewCard
@@ -691,7 +689,7 @@ export function GutterMarkRun({
                 }
                 className={styles.mark}
                 style={{ "--gutter-slide": `${gap[side]}px` } as CSSProperties}
-                aria-expanded={opensMark && !expanded ? undefined : expanded}
+                aria-expanded={expanded}
                 aria-controls={expanded ? trayId : undefined}
                 aria-label={
                   items.length === 1
@@ -710,8 +708,6 @@ export function GutterMarkRun({
                     return;
                   }
                   setPreview(undefined);
-                  // A refused destination expands, like a plain thread.
-                  if (opensMark && openMark(item)) return;
                   onToggle();
                 }}
               >
@@ -770,7 +766,12 @@ export function GutterMarkRun({
         );
       })}
       {expanded && (
-        <section id={trayId} className={styles.tray} aria-label={updatesLabel}>
+        <section
+          id={trayId}
+          className={styles.tray}
+          data-gutter-tray=""
+          aria-label={updatesLabel}
+        >
           {rows.map((row) => (
             <div key={row.id}>{renderHistory(row, titleOpener(row.id))}</div>
           ))}

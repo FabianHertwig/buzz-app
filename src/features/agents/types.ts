@@ -567,7 +567,15 @@ export type AgentHandle = Readonly<{
    * so a handoff from that conversation into a thread reaches another;
    * undefined while the channel is not known here yet. */
   threadsApart?(channel: string): boolean | undefined;
+  /** Whether `root` in `channel` is a saved routed-subthread anchor for this agent. */
+  isRoutedSubthread?(channel: string, root: string): boolean;
+  /** @deprecated Use `isRoutedSubthread`; kept for plugins written against older hosts. */
   isTaskThread?(channel: string, root: string): boolean;
+  /** On a run's handle only: as `BuzzClient.quietOwnerMentions`. */
+  quietOwnerMentions?(
+    channel: string,
+    root?: string,
+  ): Readonly<{ hint?: string }> | undefined;
   /** Rechecks an operation lifetime after channel startup, before signing. */
   publish(
     event: AgentEventTemplate,
@@ -842,7 +850,7 @@ export type Delivery<Config = unknown> = Readonly<{
   /** What a plugin's placement hook answered for this mention, which
    * `place` already follows. For hosts and tests that send no `place`. */
   placement?: MentionPlacement;
-  /** Resolve an opt-in task subthread after authority and chat-scope checks. */
+  /** Resolve an opt-in routed subthread after authority and chat-scope checks. */
   routeConversation?(
     placement: Readonly<{
       source: AgentSessionSource;
@@ -962,7 +970,7 @@ export type SessionPlace = Readonly<{
   channelId: string;
   root?: string;
   community?: true;
-  /** Host-resolved invocation task, independent of the agent's default scope. */
+  /** Host-resolved routed subthread for this invocation, independent of the agent's default scope. */
   isolated?: true;
 }>;
 export type SessionState = "idle" | "active" | "compacting" | "unavailable";
@@ -1398,10 +1406,46 @@ export type RemoteAgentType = Readonly<{
       }>,
     ): Promise<void>;
   }>;
+  /** Shows its owner the agent's attention as its provider holds and runs it.
+   * Without it, its agents show no attention. */
+  attention?: Readonly<{
+    read(
+      input: Readonly<{
+        pubkey: string;
+        community: string;
+        signal: AbortSignal;
+      }>,
+    ): Promise<HostedAttention>;
+    /** Names the account and sign-in `read` answers for, or undefined while
+     * there is none, when nothing is read. An answer holds only for the name
+     * it was read under. Absent, the provider has one session. */
+    session?(): string | undefined;
+    /** Calls `listener` when `session()` may answer differently. */
+    subscribe?(listener: () => void): () => void;
+  }>;
   /** Stops it and deletes its key. An agent already gone counts as removed. */
   remove(
     input: Readonly<{ pubkey: string; community: string; signal: AbortSignal }>,
   ): Promise<void>;
+}>;
+/** A hosted agent's attention as its provider shows it to the owner:
+ * `shown` false when the provider shows none to this owner, as when it denies
+ * the read. Otherwise its Interests and watches by slug, as an agent here
+ * holds them, the ones it could not read, and its timers' run state by slug. */
+export type HostedAttention =
+  | Readonly<{ shown: false }>
+  | Readonly<{
+      shown: true;
+      attention: Readonly<Record<string, AttentionObject>>;
+      skipped?: Readonly<Record<string, SkippedObject>>;
+      timers: Readonly<Record<string, TimerState>>;
+    }>;
+/** A read of a hosted agent's attention, good only for its `key`: the
+ * provider's session, and the agent's type and membership in its community.
+ * Once any of them changes, `read` rejects with an AbortError. */
+export type HostedAttentionRead = Readonly<{
+  key: string;
+  read(signal?: AbortSignal): Promise<HostedAttention>;
 }>;
 /** A hosted agent's instructions, read and replaced through its provider. */
 export type HostedInstructions = Readonly<{
@@ -2101,6 +2145,10 @@ export type Agents = {
    * the agent is hosted here and its provider offers them. Each call stops
    * with the agent's community connection. */
   hostedInstructions(agent: AgentKey): HostedInstructions | undefined;
+  /** Reads a hosted agent's attention through its provider; undefined unless
+   * the agent is hosted here and set up, its provider offers it and has a
+   * session. Each read stops with the agent's community connection. */
+  hostedAttention(agent: AgentKey): HostedAttentionRead | undefined;
   /** Session controls are available only in the copy holding this agent. */
   sessionState(agent: AgentKey, place: SessionPlace): SessionState;
   session(

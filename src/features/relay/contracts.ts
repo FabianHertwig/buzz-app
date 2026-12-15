@@ -233,6 +233,8 @@ export type ChannelMessage = Readonly<{
   threadRootId?: string | undefined;
   /** Immediate signed reply target; separate from the canonical thread root. */
   replyParentId?: string | undefined;
+  /** A signed reply marked to appear in the channel timeline. */
+  channelBroadcast?: true;
   /** Exact signed media target for a timecoded reply. */
   mediaTargetUrl?: string | undefined;
   sentFromThread?:
@@ -458,7 +460,12 @@ export interface ChannelQueries {
    * each channel's `activityKnown` report progress. Absent when the session
    * reads no activity. */
   demandActivity?(): () => void;
-  subscribeList(listener: () => void): () => void;
+  /** `traffic: false` skips the refreshes that move only what messages move,
+   * previews and activity times, for listeners that read neither. */
+  subscribeList(
+    listener: () => void,
+    options?: Readonly<{ traffic?: boolean }>,
+  ): () => void;
   window(channelId: string): ChannelWindow;
   subscribeWindow(channelId: string, listener: () => void): () => void;
   ensureList(): void;

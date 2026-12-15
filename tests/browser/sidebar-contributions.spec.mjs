@@ -317,6 +317,121 @@ test.describe("plugin sidebar contributions", () => {
     },
   );
 
+  appTest(
+    "renders unpadded headerless and titled cards flush against the card edges",
+    async ({ page, app }) => {
+      await page.addInitScript(() => {
+        window.fixtureUnpaddedCards = true;
+      });
+      await page.goto(app.origin);
+      await openPage(page, "Messages");
+
+      const headerlessCard = page.locator(
+        '[data-sidebar-section="plugin:fixture.sidebar-sections/bleed-scene"]',
+      );
+      const headerlessBody = headerlessCard.locator(
+        '[data-bleed-body="headerless"]',
+      );
+      await headerlessBody.scrollIntoViewIfNeeded();
+      await expect(headerlessBody).toBeVisible();
+      const headerlessCardBox = await headerlessCard.boundingBox();
+      const headerlessBodyBox = await headerlessBody.boundingBox();
+      if (!headerlessCardBox || !headerlessBodyBox)
+        throw new Error("Headerless unpadded card bounds unavailable");
+      expect(Math.abs(headerlessBodyBox.x - headerlessCardBox.x)).toBeLessThan(
+        1,
+      );
+      expect(Math.abs(headerlessBodyBox.y - headerlessCardBox.y)).toBeLessThan(
+        1,
+      );
+      expect(
+        Math.abs(
+          headerlessBodyBox.x +
+            headerlessBodyBox.width -
+            (headerlessCardBox.x + headerlessCardBox.width),
+        ),
+      ).toBeLessThan(1);
+      expect(
+        Math.abs(
+          headerlessBodyBox.y +
+            headerlessBodyBox.height -
+            (headerlessCardBox.y + headerlessCardBox.height),
+        ),
+      ).toBeLessThan(1);
+
+      const titledCard = page.locator(
+        '[data-sidebar-section="plugin:fixture.sidebar-sections/bleed-titled"]',
+      );
+      const titledSummary = titledCard.locator("summary");
+      const titledBody = titledCard.locator('[data-bleed-body="titled"]');
+      await titledBody.scrollIntoViewIfNeeded();
+      await expect(titledSummary).toBeVisible();
+      await expect(titledBody).toBeVisible();
+      const titledCardBox = await titledCard.boundingBox();
+      const titledSummaryBox = await titledSummary.boundingBox();
+      const titledBodyBox = await titledBody.boundingBox();
+      if (!titledCardBox || !titledSummaryBox || !titledBodyBox)
+        throw new Error("Titled unpadded card bounds unavailable");
+      // Header stays inset from the card's top and side edges.
+      expect(titledSummaryBox.x).toBeGreaterThan(titledCardBox.x);
+      expect(titledSummaryBox.y).toBeGreaterThan(titledCardBox.y);
+      // Body sits below the header and flush with left, right, and bottom edges.
+      expect(titledBodyBox.y).toBeGreaterThan(
+        titledSummaryBox.y + titledSummaryBox.height,
+      );
+      expect(Math.abs(titledBodyBox.x - titledCardBox.x)).toBeLessThan(1);
+      expect(
+        Math.abs(
+          titledBodyBox.x +
+            titledBodyBox.width -
+            (titledCardBox.x + titledCardBox.width),
+        ),
+      ).toBeLessThan(1);
+      expect(
+        Math.abs(
+          titledBodyBox.y +
+            titledBodyBox.height -
+            (titledCardBox.y + titledCardBox.height),
+        ),
+      ).toBeLessThan(1);
+
+      // Collapsing hides the body while keeping the header framed.
+      await titledSummary.click();
+      await expect(titledBody).toBeHidden();
+      const collapsedCardBox = await titledCard.boundingBox();
+      const collapsedSummaryBox = await titledSummary.boundingBox();
+      if (!collapsedCardBox || !collapsedSummaryBox)
+        throw new Error("Collapsed titled card bounds unavailable");
+      expect(
+        collapsedCardBox.y +
+          collapsedCardBox.height -
+          (collapsedSummaryBox.y + collapsedSummaryBox.height),
+      ).toBeGreaterThan(0);
+
+      // Dragging an unpadded headerless card keeps its preview aligned to the
+      // card width rather than overhanging by the host padding on each side.
+      await headerlessBody.scrollIntoViewIfNeeded();
+      await expect(headerlessBody).toBeInViewport({ ratio: 1 });
+      const dragCardBox = await headerlessCard.boundingBox();
+      if (!dragCardBox)
+        throw new Error("Headerless unpadded card bounds unavailable for drag");
+      const grabX = dragCardBox.x + dragCardBox.width / 2;
+      const grabY = dragCardBox.y + dragCardBox.height / 2;
+      await page.mouse.move(grabX, grabY);
+      await page.mouse.down();
+      await page.mouse.move(grabX, grabY - 12, { steps: 3 });
+      await expect(headerlessCard).toHaveAttribute("data-section-dragging");
+      const previewBox = await page
+        .locator("[data-card-drag-preview]")
+        .boundingBox();
+      await page.mouse.up();
+      await expect(page.locator("[data-section-dragging]")).toHaveCount(0);
+      if (!previewBox) throw new Error("Unpadded drag preview is unavailable");
+      expect(Math.abs(previewBox.x - dragCardBox.x)).toBeLessThan(1);
+      expect(Math.abs(previewBox.width - dragCardBox.width)).toBeLessThan(1);
+    },
+  );
+
   appTest.describe("failed section icon recovery", () => {
     appTest.use({ expectedSidebarIconFailure: true });
 
@@ -660,10 +775,10 @@ appTest.describe("independent workspace controls", () => {
       // Native workspace disclosure inside Items stays independent of unified Work.
       const itemsWork = items.locator('[data-solo-workspace="work"]');
       await itemsWork
-        .getByRole("button", { name: "Hide tasks in Work", exact: true })
+        .getByRole("button", { name: "Hide docs in Work", exact: true })
         .click();
       await expect(
-        itemsWork.getByRole("button", { name: "Work task", exact: true }),
+        itemsWork.getByRole("button", { name: "Work item", exact: true }),
       ).toBeHidden();
       await expect(
         workGroup.getByRole("button", { name: "Beta", exact: true }),
@@ -727,7 +842,7 @@ appTest.describe("independent workspace controls", () => {
       // Work stays collapsed inside Items while unified Work stays open; keyboard reopens it.
       const reloadedItemsWork = items.locator('[data-solo-workspace="work"]');
       const showWork = reloadedItemsWork.getByRole("button", {
-        name: "Show tasks in Work",
+        name: "Show docs in Work",
         exact: true,
       });
       await expect(showWork).toHaveAttribute("aria-expanded", "false");
@@ -738,7 +853,7 @@ appTest.describe("independent workspace controls", () => {
       await page.keyboard.press("Enter");
       await expect(
         reloadedItemsWork.getByRole("button", {
-          name: "Work task",
+          name: "Work item",
           exact: true,
         }),
       ).toBeVisible();
@@ -827,7 +942,7 @@ appTest.describe("sidebar refresh", () => {
 
   // A repaint can change visible rows while scrollTop stays the same.
   appTest(
-    "keeps visible Solo rows in place when a task moves above them",
+    "keeps visible Solo rows in place when an item moves above them",
     async ({ page, app }) => {
       await page.goto(`${app.origin}/?solo-region-fixture`);
       await openPage(page, "Messages");
@@ -857,7 +972,7 @@ appTest.describe("sidebar refresh", () => {
           '[data-sidebar-section="solo"] [data-solo-destination-id]',
         ),
       ).toHaveCount(0);
-      // A contributed task can have a compact link inside its full-width row.
+      // A contributed item can have a compact link inside its full-width row.
       await rows.evaluateAll((links) => {
         for (const link of links)
           link.style.clipPath = "inset(0 calc(100% - 72px) 0 0)";
@@ -1432,6 +1547,123 @@ appTest.describe("Solo header accessories", () => {
     });
   });
 
+  appTest.describe("Non-expandable Team rows", () => {
+    appTest.use({
+      savedSidebar: false,
+      channelNames: { alpha: "accounts", beta: "Beta", gamma: "handbook" },
+    });
+
+    appTest(
+      "keeps the channel icon visible on hover while retaining create and row controls",
+      async ({ page, app }, testInfo) => {
+        await admitChatStarts(page);
+        await page.goto(
+          `${app.origin}/?solo-region-fixture&team-row-channel-group&team-row-controls&team-row-non-expandable`,
+        );
+        await openPage(page, "Messages");
+
+        const expandable = page.locator(
+          '[data-team-row-channel-group="alpha"]',
+        );
+        const nonExpandable = page.locator(
+          '[data-team-row-channel-group="gamma"]',
+        );
+        const accountsRow = expandable.getByRole("button", {
+          name: "accounts",
+          exact: true,
+        });
+        const handbookRow = nonExpandable.getByRole("button", {
+          name: "handbook",
+          exact: true,
+        });
+        const accountsIcon = expandable.locator("[data-channel-row-icon]");
+        const handbookIcon = nonExpandable.locator("[data-channel-row-icon]");
+        const accountsDisclosure = expandable.locator("[data-solo-disclosure]");
+        const handbookCreate = nonExpandable.getByRole("button", {
+          name: "New doc in handbook",
+        });
+        const handbookOwner = nonExpandable.getByRole("button", {
+          name: "Open owner: gamma",
+        });
+        const handbookActions = nonExpandable.getByRole("button", {
+          name: "Actions for handbook",
+        });
+
+        // Move selection off the Team rows so both rest unselected.
+        await page.getByRole("button", { name: "Beta", exact: true }).click();
+        await page.mouse.move(0, 0);
+
+        // Non-expandable row has no disclosure and no body even when expanded={true}.
+        await expect(
+          nonExpandable.locator("[data-solo-disclosure]"),
+        ).toHaveCount(0);
+        await expect(
+          nonExpandable.getByRole("button", { name: "Linked doc" }),
+        ).toHaveCount(0);
+
+        // Hovering the non-expandable row keeps its channel icon visible while
+        // revealing + and keeping its row control clickable (both themes).
+        const teamCard = page.locator('[data-sidebar-section="channels"]');
+        for (const mode of ["light", "dark"]) {
+          await page.evaluate(
+            (next) =>
+              document.documentElement.setAttribute("data-color-mode", next),
+            mode,
+          );
+          await handbookRow.hover({ position: { x: 40, y: 8 } });
+          await expect(handbookIcon).toBeVisible();
+          await expect(handbookCreate).toBeVisible();
+          await expect(handbookOwner).toBeVisible();
+          await teamCard.screenshot({
+            path: testInfo.outputPath(
+              `team-row-non-expandable-hover-${mode}-${testInfo.project.name}.png`,
+            ),
+          });
+
+          // Hovering the expandable sibling still swaps its icon for the chevron.
+          await accountsRow.hover({ position: { x: 40, y: 8 } });
+          await expect(accountsIcon).toBeHidden();
+          await expect(accountsDisclosure).toBeVisible();
+          await teamCard.screenshot({
+            path: testInfo.outputPath(
+              `team-row-expandable-hover-${mode}-${testInfo.project.name}.png`,
+            ),
+          });
+        }
+
+        // Actions menu and keyboard focus on the non-expandable row also keep its icon visible.
+        await handbookRow.hover({ position: { x: 40, y: 8 } });
+        await handbookActions.click();
+        const menu = page.getByRole("menu", { name: "Actions for handbook" });
+        await expect(menu).toBeVisible();
+        await expect(handbookIcon).toBeVisible();
+        await page.keyboard.press("Escape");
+        await expect(menu).toBeHidden();
+
+        await handbookRow.focus();
+        await expect(handbookIcon).toBeVisible();
+
+        // Create action and row control both work on the non-expandable row.
+        await handbookRow.hover({ position: { x: 40, y: 8 } });
+        await handbookCreate.click();
+        await expect(page.getByLabel("Created docs")).toHaveText("1");
+        await handbookOwner.click();
+        await expect(handbookOwner).toHaveAttribute("aria-current", "page");
+
+        // Expandable sibling still expands and collapses normally.
+        await accountsRow.hover({ position: { x: 40, y: 8 } });
+        await accountsDisclosure.click();
+        await expect(
+          expandable.getByRole("button", { name: "Open case" }),
+        ).toBeVisible();
+        await accountsDisclosure.click();
+        await expect(
+          expandable.getByRole("button", { name: "Open case" }),
+        ).toBeHidden();
+      },
+    );
+  });
+
   // Real hit testing catches an accessory covered by the workspace selection
   // target. Text truncation, the trailing swap and focus use browser layout.
   appTest(
@@ -1453,7 +1685,9 @@ appTest.describe("Solo header accessories", () => {
       ]) {
         const group = sidebar.locator(selector);
         const heading = group.getByRole("button", { name: title, exact: true });
-        const disclosure = group.getByRole("button", { name: /tasks/i });
+        const disclosure = group.getByRole("button", {
+          name: /\b(items|docs)\b/i,
+        });
         await heading.hover();
         expect((await heading.boundingBox())?.x).toBeLessThan(
           (await disclosure.boundingBox())?.x,
@@ -1480,7 +1714,7 @@ appTest.describe("Solo header accessories", () => {
           title: "Work",
           accessory: "Mark Work workspace",
           activity: "3m",
-          task: "Workspace task",
+          item: "Workspace item",
           create: "New doc",
         },
         {
@@ -1488,13 +1722,13 @@ appTest.describe("Solo header accessories", () => {
           title: "Alpha",
           accessory: "Mark Alpha channel",
           activity: "1d",
-          task: "Channel task",
+          item: "Channel item",
           create: "Log call",
         },
       ];
 
       const workspaceDisclosure = headers[0].group.getByRole("button", {
-        name: "Hide tasks and chats in Work",
+        name: "Hide docs and chats in Work",
       });
       await workspaceDisclosure.click();
       for (const theme of ["light", "dark"]) {
@@ -1508,10 +1742,12 @@ appTest.describe("Solo header accessories", () => {
           title,
           accessory,
           activity,
-          task,
+          item,
           create,
         } of headers) {
-          const disclosure = group.getByRole("button", { name: /tasks/i });
+          const disclosure = group.getByRole("button", {
+            name: /\b(items|docs)\b/i,
+          });
           const action = group.getByRole("button", { name: accessory });
           const heading = group.getByRole("button", {
             name: title,
@@ -1534,7 +1770,7 @@ appTest.describe("Solo header accessories", () => {
               ),
             );
           await expect(disclosure).toHaveAttribute("aria-expanded", "false");
-          await expect(group.getByRole("button", { name: task })).toBeHidden();
+          await expect(group.getByRole("button", { name: item })).toBeHidden();
           await action.scrollIntoViewIfNeeded();
           await page.mouse.move(0, 0);
           await resize.focus();
@@ -2012,7 +2248,9 @@ appTest.describe("Solo header accessories", () => {
         const group = sidebar.locator(selector);
         const heading = group.getByRole("button", { name: title, exact: true });
         const action = group.getByRole("button", { name: /open .* summary/i });
-        const disclosure = group.getByRole("button", { name: /tasks/i });
+        const disclosure = group.getByRole("button", {
+          name: /\b(items|docs)\b/i,
+        });
         const marker = heading.locator(`:scope > svg.tabler-icon-${icon}`);
         await expect(marker).toHaveCount(1);
         await expect(marker).toBeVisible();
@@ -2162,7 +2400,7 @@ appTest.describe("Solo header accessories", () => {
         const sidebar = page.getByRole("complementary", { name: "Sidebar" });
         const workspace = sidebar.locator('[data-solo-workspace="work"]');
         const disclosure = workspace.getByRole("button", {
-          name: /tasks and chats in Work/,
+          name: /docs and chats in Work/,
         });
         const chat = sidebar.getByRole("button", {
           name: "Gamma",
@@ -2259,13 +2497,13 @@ appTest.describe("Team-row tiles", () => {
       );
       await expect(page.locator("[data-solo-channel-group]")).toHaveCount(0);
       await expect(
-        page.getByRole("button", { name: "Toggle alpha tasks" }),
+        page.getByRole("button", { name: "Toggle alpha items" }),
       ).toHaveCount(0);
       await expect(
-        page.getByRole("button", { name: "Channel task" }),
+        page.getByRole("button", { name: "Channel item" }),
       ).toHaveCount(0);
       // Its dot sits on the tile's lower half and says why.
-      await expect(alpha).toHaveAccessibleDescription("2 tasks need you");
+      await expect(alpha).toHaveAccessibleDescription("2 items to review");
       const dot = team.locator("[data-tile-attention]");
       await expect(dot).toHaveCount(1);
       const tile = await alpha.boundingBox();
@@ -2277,7 +2515,7 @@ appTest.describe("Team-row tiles", () => {
       expect(mark.x + mark.width).toBeLessThanOrEqual(tile.x + tile.width + 1);
       await alpha.hover();
       await expect(page.getByRole("tooltip")).toHaveText(
-        "Alpha · 2 tasks need you",
+        "Alpha · 2 items to review",
       );
 
       // A hidden row leaves no cell: every grid cell holds a tile.

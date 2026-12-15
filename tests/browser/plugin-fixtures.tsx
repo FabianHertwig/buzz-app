@@ -100,6 +100,8 @@ declare global {
     fixtureSidebarRecovery?: boolean;
     /** Adds a tall sidebar card registered without a header. */
     fixtureHeaderlessCard?: boolean;
+    /** Adds headerless and titled sidebar cards registered with `padding: false`. */
+    fixtureUnpaddedCards?: boolean;
     delayFixture?: { started: boolean; release?: () => void };
     stopFixtureDependency?: () => Promise<void>;
     startFixtureDependency?: () => void;
@@ -479,6 +481,45 @@ export const fixturePlugins: readonly BundledPlugin[] = [
             header: false,
             component: AgendaCardFixture,
           });
+        if (window.fixtureUnpaddedCards) {
+          ctx.reflect.get("sidebarSections")?.registerCard?.({
+            id: "bleed-scene",
+            title: "Scene",
+            header: false,
+            padding: false,
+            component: () => (
+              <div
+                data-bleed-body="headerless"
+                style={{
+                  minHeight: "7rem",
+                  background: "var(--surface-sidebar-selected)",
+                  color: "var(--text-sidebar-selected)",
+                  padding: "var(--space-3)",
+                }}
+              >
+                Headerless bleed
+              </div>
+            ),
+          });
+          ctx.reflect.get("sidebarSections")?.registerCard?.({
+            id: "bleed-titled",
+            title: "Live preview",
+            padding: false,
+            component: () => (
+              <div
+                data-bleed-body="titled"
+                style={{
+                  minHeight: "6rem",
+                  background: "var(--surface-sidebar-selected)",
+                  color: "var(--text-sidebar-selected)",
+                  padding: "var(--space-3)",
+                }}
+              >
+                Titled bleed
+              </div>
+            ),
+          });
+        }
       },
     },
   },
@@ -684,8 +725,8 @@ export const fixturePlugins: readonly BundledPlugin[] = [
                   hold?: boolean;
                   /** The message the trailing card is about. */
                   source?: WorkspaceMessageTarget;
-                  /** Each task gets its own workspace, as a task page does. */
-                  task?: string;
+                  /** Each item gets its own workspace, as an item page does. */
+                  item?: string;
                 })
               : undefined;
           // A page confirming its target holds replies until it releases them.
@@ -722,13 +763,13 @@ export const fixturePlugins: readonly BundledPlugin[] = [
               trailing: _,
               aside: __,
               hold: ___,
-              task: ____,
+              item: ____,
               source: _____,
               ...target
             } = params;
             return target;
           }, [params]);
-          // Approving removes the card in place, as a plugin's decision does.
+          // Approving removes the card in place, as a plugin's own card does.
           const [approved, setApproved] = useState<string>();
           const workspace = useRef<ConversationWorkspaceHandle>(null);
           const source = params?.source;
@@ -787,8 +828,8 @@ export const fixturePlugins: readonly BundledPlugin[] = [
               <div style={{ flex: 1, minHeight: 0 }}>
                 <Workspace
                   id={
-                    params.task
-                      ? `reader-fixture:${params.task}`
+                    params.item
+                      ? `reader-fixture:${params.item}`
                       : "reader-fixture"
                   }
                   session={connection.session}

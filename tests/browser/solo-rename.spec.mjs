@@ -66,15 +66,15 @@ for (const variant of [
     await expect(title).toBeVisible();
     const header = title.locator("xpath=ancestor::*[@data-solo-menu-id][1]");
     await header
-      .getByRole("button", { name: "Hide tasks and chats in Work" })
+      .getByRole("button", { name: "Hide docs and chats in Work" })
       .click();
     await expect(title).not.toHaveAttribute("aria-current", "page");
     await expect(
-      sidebar(page).getByRole("button", { name: "Workspace task" }),
+      sidebar(page).getByRole("button", { name: "Workspace item" }),
     ).toBeHidden();
     await header.scrollIntoViewIfNeeded();
     const toggle = header.getByRole("button", {
-      name: "Show tasks and chats in Work",
+      name: "Show docs and chats in Work",
     });
     const point = await header.evaluate((row) => {
       const bounds = row.getBoundingClientRect();
@@ -133,7 +133,7 @@ for (const variant of [
     await expect(title).not.toHaveAttribute("aria-current", "page");
     await toggle.click();
     await expect(
-      sidebar(page).getByRole("button", { name: "Workspace task" }),
+      sidebar(page).getByRole("button", { name: "Workspace item" }),
     ).toBeVisible();
     await expect(title).not.toHaveAttribute("aria-current", "page");
     await actions.click();

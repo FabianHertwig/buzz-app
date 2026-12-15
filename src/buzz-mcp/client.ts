@@ -158,10 +158,26 @@ export interface BuzzClient {
    * cannot tell yet. Unless it says yes, a conversation with no thread is the
    * whole channel. */
   threadsApart?(channel: string): boolean | undefined;
-  /** An exact, saved task anchor for this agent. */
+  /** An exact, saved routed-subthread anchor for this agent. */
+  isRoutedSubthread?(channel: string, root: string): boolean;
+  /** @deprecated Use `isRoutedSubthread`; kept for plugins written against older hosts. */
   isTaskThread?(channel: string, root: string): boolean;
+  /** Whether a mention of the agent's owner in this conversation (`root`
+   * names its thread as the message's own tags do, or the message itself; a
+   * top-level post has none; the host resolves it further through the
+   * ancestry it holds) would stay quiet for the owner, because a plugin made
+   * agents quiet there, keeps their mentions quiet and classes this agent as
+   * an agent: then the plugin's hint, if it gave one. Undefined when the
+   * mention would count, or the host can't tell. */
+  quietOwnerMentions?(
+    channel: string,
+    root?: string,
+  ): Readonly<{ hint?: string }> | undefined;
   /** The agent's owner, as its host records it. */
   readonly owner?: string | undefined;
+  /** The community's normalized HTTPS origin, when known, for parsing
+   * same-community HTTPS `/open/` links. */
+  readonly communityOrigin?: string | undefined;
   /** Trusted connection authorities, never inferred from query results. */
   readonly relayAuthor?: string | undefined;
   /** Without `relayAuthor`: learns the relay's key when a people search first

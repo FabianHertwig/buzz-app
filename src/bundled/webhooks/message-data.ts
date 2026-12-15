@@ -22,10 +22,7 @@ export function httpsUrl(value: unknown): string | undefined {
   }
 }
 
-export function parseMessageData(
-  message: Message,
-  schema: string,
-): Record<string, unknown> | undefined {
+export function parseMessageDataEnvelope(message: Message, schema: string) {
   if (message.messageData === undefined || message.forward) return;
   let data: unknown;
   try {
@@ -35,10 +32,18 @@ export function parseMessageData(
   }
   return record(data) &&
     data.schema === schema &&
-    data.version === "1" &&
+    typeof data.version === "string" &&
     record(data.payload)
-    ? data.payload
+    ? { version: data.version, payload: data.payload }
     : undefined;
+}
+
+export function parseMessageData(
+  message: Message,
+  schema: string,
+): Record<string, unknown> | undefined {
+  const data = parseMessageDataEnvelope(message, schema);
+  return data?.version === "1" ? data.payload : undefined;
 }
 
 export const INTEGRATION_SOURCE_TAG = "buzz:integration-source";

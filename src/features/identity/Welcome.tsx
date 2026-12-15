@@ -68,6 +68,7 @@ import { InviteCodeField } from "./InviteCodeField";
 import { Invited } from "./Invited";
 import styles from "./IdentitySetup.module.css";
 import { parseFirstRunAccountSeed } from "./first-run-seed";
+import type { RepairEligibility } from "./identity-actions";
 import { JoinCommunity } from "./JoinCommunity";
 import { KeyImport } from "./KeyImport";
 import { KeyLost } from "./KeyLost";
@@ -319,6 +320,25 @@ export function Welcome({
   // user lane. Cleared by Start over and on the landing.
   const [linked, setLinked] = useState<string>();
   const [switchError, setSwitchError] = useState<string>();
+  const [repairing, setRepairing] = useState(false);
+  const [repairError, setRepairError] = useState<{
+    attempt: SetupSnapshot;
+    message: string;
+  }>();
+  const repairGeneration = useRef(0);
+  const repairAbort = useRef<AbortController | null>(null);
+  const resetRepair = useCallback(() => {
+    repairGeneration.current++;
+    repairAbort.current?.abort();
+    repairAbort.current = null;
+    setRepairError(undefined);
+    setRepairing(false);
+  }, []);
+  useEffect(() => {
+    // A repair failure belongs to one setup snapshot, never the next attempt.
+    void progress;
+    resetRepair();
+  }, [progress, resetRepair]);
   // The communities that key owns; `undefined` until found, or when the list failed.
   const [owned, setOwned] = useState<readonly OwnedCommunity[]>();
   // The destinations saved to the account, read with the account check and
@@ -392,7 +412,126 @@ export function Welcome({
   // Set for a user with no profile yet once the relay admits the key; the
   // gate lifts when it exits.
   const [profileStep, setProfileStep] = useState<ProfileStepState>();
+  // Offer replacement only while the workflow/key that requested its backup
+  // check still owns the result. No key is removed without later confirmation.
+  const askToReplace = useCallback(
+    async (
+      onDevice: string,
+      current: () => boolean = () => true,
+    ): Promise<Resting | undefined> => {
+      const backedUp = await identity.backedUp(onDevice).catch(() => false);
+      if (!current()) return;
+      setReplacingKeyKept(false);
+      setReplacingHaveKey(false);
+      setReplacingBackedUp(backedUp);
+      return { status: "paused", at: "replace-key" };
+    },
+    [identity],
+  );
   const viewer = state.status === "ready" ? state.viewer : undefined;
+  const [repairAvailability, setRepairAvailability] = useState<{
+    attempt: SetupSnapshot;
+    account: FirstRunAccount;
+    revision: string | undefined;
+    pending: boolean;
+    eligibility?: RepairEligibility | { state: "unknown" };
+  }>();
+  const [repairRead, setRepairRead] = useState(0);
+  useEffect(() => {
+    void repairRead;
+    const account = reads.current;
+    if (
+      progress.status !== "failed" ||
+      !viewer ||
+      progress.repairPubkey !== viewer ||
+      auth.status !== "signed-in" ||
+      login.snapshot().status !== "signed-in" ||
+      repairing ||
+      session?.deviceBound ||
+      !account?.repair ||
+      !account.repairEligibility
+    )
+      return;
+    let active = true;
+    const revision = session?.revision;
+    const heldRevision = login.credential().revision;
+    const current = () => {
+      const key = identity.snapshot();
+      return (
+        active &&
+        setup.snapshot() === progress &&
+        reads.current === account &&
+        login.snapshot().status === "signed-in" &&
+        login.credential().revision === heldRevision &&
+        key.status === "ready" &&
+        key.viewer === viewer &&
+        (!federatedIdentity ||
+          federatedIdentity.snapshot().revision === revision)
+      );
+    };
+    setRepairAvailability((before) => ({
+      attempt: progress,
+      account,
+      revision,
+      pending: true,
+      ...(before?.attempt === progress &&
+      before.account === account &&
+      before.revision === revision &&
+      before.eligibility
+        ? { eligibility: before.eligibility }
+        : {}),
+    }));
+    void account.repairEligibility(viewer).then(
+      async (eligibility) => {
+        if (!current()) return;
+        if (progress.bound && eligibility.state === "unavailable") {
+          const rest = await askToReplace(viewer, current);
+          if (rest && current()) await setup.start([], rest);
+          return;
+        }
+        if (current())
+          setRepairAvailability({
+            attempt: progress,
+            account,
+            revision,
+            eligibility,
+            pending: false,
+          });
+      },
+      () => {
+        if (current())
+          setRepairAvailability({
+            attempt: progress,
+            account,
+            revision,
+            eligibility: { state: "unknown" },
+            pending: false,
+          });
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [
+    progress,
+    viewer,
+    auth.status,
+    session?.revision,
+    session?.deviceBound,
+    repairing,
+    repairRead,
+    identity,
+    federatedIdentity,
+    login,
+    setup,
+    askToReplace,
+  ]);
+  const repairState =
+    repairAvailability?.attempt === progress &&
+    repairAvailability.account === reads.current &&
+    repairAvailability.revision === session?.revision
+      ? repairAvailability.eligibility
+      : undefined;
   // A key on this device on the landing a failed setup left to.
   const keyLanding = !!viewer && leftSetup;
   const inApp =
@@ -415,6 +554,7 @@ export function Welcome({
     mounted.current = true;
     return () => {
       mounted.current = false;
+      repairAbort.current?.abort();
     };
   }, []);
   /** The owner's fence: still shown, and `entry` still the journal's record. */
@@ -929,7 +1069,27 @@ export function Welcome({
                 try {
                   await current.bind(here.viewer);
                 } catch (error) {
-                  if (boundElsewhere(error)) return askToReplace(here.viewer);
+                  if (boundElsewhere(error)) {
+                    if (
+                      !(error instanceof Error) ||
+                      !("repairPubkey" in error) ||
+                      error.repairPubkey !== here.viewer ||
+                      !current.repairEligibility
+                    )
+                      return askToReplace(here.viewer);
+                    error.message =
+                      "This key could not be linked to this account.";
+                    try {
+                      if (
+                        (await current.repairEligibility(here.viewer)).state ===
+                        "unavailable"
+                      )
+                        return askToReplace(here.viewer);
+                    } catch {
+                      // Unknown eligibility is not proof this key should be replaced.
+                      // Keep it and let the failed step offer a read-only recheck.
+                    }
+                  }
                   throw error;
                 }
                 return { next: afterLink };
@@ -960,18 +1120,6 @@ export function Welcome({
   const settled: SetupStep = {
     label: "Preparing your identity…",
     run: async () => ({ status: "done" }),
-  };
-  /**
-   * Another account's key is here, and replacing it is always the user's
-   * call. With a confirmed backup, that key can be restored by signing in to
-   * its account. Without one, Replace waits until the key is revealed or
-   * copied, as Settings' Remove from device does.
-   */
-  const askToReplace = async (onDevice: string): Promise<Resting> => {
-    setReplacingKeyKept(false);
-    setReplacingHaveKey(false);
-    setReplacingBackedUp(await identity.backedUp(onDevice).catch(() => false));
-    return { status: "paused", at: "replace-key" };
   };
   /**
    * Starts sign-in in a fresh browser tab, replacing one still waiting. A
@@ -1192,6 +1340,7 @@ export function Welcome({
    */
   const backHoldingLink = () => leaveFor(true);
   const leaveFor = (holdLink: boolean, keyKept = keyLanding) => {
+    resetRepair();
     const link =
       holdLink && finding && fromLink.current
         ? { community: finding, code: inviteCode }
@@ -1689,12 +1838,15 @@ export function Welcome({
             onBack={() =>
               back("welcome-back", restorable ? "restore" : "import")
             }
-            onStartOver={() => {
+            unpairing={current.unpairing}
+            key={session?.revision}
+            onStartOver={(mode) => {
+              if (mode === "unavailable") return;
               setLinked(undefined);
               setOwned(undefined);
               void setup.start([
                 createKey(identity),
-                unlinkKey(identity, current, linked),
+                unlinkKey(identity, current, linked, mode),
                 link,
                 backUpKey,
                 ...offerCreation(),
@@ -2225,8 +2377,118 @@ export function Welcome({
       ) : progress.status === "failed" ? (
         <Failure
           title="Couldn’t finish setup"
-          error={progress.error}
+          error={
+            repairError && repairError.attempt === progress
+              ? repairError.message
+              : progress.error
+          }
           reference={progress.reference}
+          busy={repairing ? "read" : undefined}
+          onRepair={
+            auth.status === "signed-in" &&
+            viewer &&
+            progress.repairPubkey === viewer &&
+            repairAvailability?.attempt === progress &&
+            repairAvailability.account === reads.current &&
+            repairAvailability.revision === session?.revision &&
+            (repairState?.state === "eligible" ||
+              repairState?.state === "waiting") &&
+            reads.current?.repair &&
+            !session?.deviceBound
+              ? () => {
+                  const account = reads.current;
+                  const attempt = setup.snapshot();
+                  if (
+                    !account?.repair ||
+                    repairing ||
+                    repairAbort.current !== null ||
+                    login.snapshot().status !== "signed-in" ||
+                    repairAvailability?.pending ||
+                    repairState?.state !== "eligible" ||
+                    repairAvailability?.attempt !== attempt ||
+                    repairAvailability.account !== account ||
+                    attempt.status !== "failed" ||
+                    attempt.repairPubkey !== viewer
+                  )
+                    return;
+                  const generation = ++repairGeneration.current;
+                  const controller = new AbortController();
+                  repairAbort.current = controller;
+                  const heldRevision = login.credential().revision;
+                  const current = () =>
+                    mounted.current &&
+                    repairGeneration.current === generation &&
+                    reads.current === account &&
+                    setup.snapshot() === attempt;
+                  setRepairing(true);
+                  setRepairError(undefined);
+                  void account
+                    .repair(viewer, current, {
+                      signal: controller.signal,
+                      adopted: (session) => {
+                        if (
+                          !mounted.current ||
+                          !login.adoptRevision(heldRevision, session.revision)
+                        ) {
+                          // An abandoned first-run owner must not leave its late
+                          // renewal behind, or sign out a newer unrelated one.
+                          if (federatedIdentity)
+                            void releaseFirstRunSession(
+                              federatedIdentity,
+                              session.revision,
+                            ).catch(() => {});
+                        }
+                      },
+                    })
+                    .then(
+                      () => {
+                        if (current()) {
+                          resetRepair();
+                          void setup.retry();
+                        }
+                      },
+                      (error: unknown) => {
+                        if (current())
+                          setRepairError({
+                            attempt,
+                            message:
+                              error instanceof Error
+                                ? error.message
+                                : "Could not re-pair this identity.",
+                          });
+                      },
+                    )
+                    .finally(() => {
+                      if (repairAbort.current === controller)
+                        repairAbort.current = null;
+                      if (
+                        mounted.current &&
+                        repairGeneration.current === generation
+                      )
+                        setRepairing(false);
+                    });
+                }
+              : undefined
+          }
+          repairWait={
+            repairState?.state === "waiting" ? repairState.message : undefined
+          }
+          repairChecking={repairAvailability?.pending}
+          repairNotice={
+            repairState?.state === "unknown"
+              ? "Could not check re-pair availability. Check again before choosing an action."
+              : undefined
+          }
+          onCheckRepair={
+            auth.status === "signed-in" &&
+            viewer &&
+            progress.repairPubkey === viewer &&
+            !session?.deviceBound &&
+            (repairState?.state === "waiting" ||
+              repairState?.state === "unknown")
+              ? () => setRepairRead((value) => value + 1)
+              : undefined
+          }
           note={
             blocked
               ? UNLINKED_NOTE
@@ -2244,7 +2506,10 @@ export function Welcome({
           onRetry={
             progress.unsupportedBackup || stuck
               ? undefined
-              : () => void setup.retry()
+              : () => {
+                  resetRepair();
+                  void setup.retry();
+                }
           }
           onContinue={
             progress.unsupportedBackup
@@ -2343,6 +2608,11 @@ function Failure({
   onRetry,
   onContinue,
   onSwitchAccount,
+  onRepair,
+  repairWait,
+  repairChecking,
+  repairNotice,
+  onCheckRepair,
   signedInAs,
   busy,
 }: {
@@ -2368,6 +2638,12 @@ function Failure({
   onContinue?: (() => void) | undefined;
   /** Offers Use a different account, keeping the saved key. */
   onSwitchAccount?: (() => void) | undefined;
+  /** Explicit re-pair after a refused link; eligibility and fresh purpose login precede signing. */
+  onRepair?: (() => void) | undefined;
+  repairWait?: string | undefined;
+  repairChecking?: boolean | undefined;
+  repairNotice?: string | undefined;
+  onCheckRepair?: (() => void) | undefined;
   /** An invite was asked for: who Buzz is signed in as, in case it's the wrong identity. */
   signedInAs?: { viewer: string; name?: string | undefined } | undefined;
   /** Which action is in flight: Try again's read, or the code's claim. */
@@ -2409,6 +2685,37 @@ function Failure({
       )}
       {publicKey && <PublicKeyPanel publicKey={publicKey} />}
       {next}
+      {(onRepair || onCheckRepair) && (
+        <div>
+          <p className="text-body-sm">
+            {repairWait ||
+              repairNotice ||
+              "Previously unpaired this device’s key? Re-pair it with a fresh browser sign-in. A permanently retired key cannot be re-paired."}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {onRepair && (
+              <Button
+                disabled={!!busy || repairWait !== undefined || repairChecking}
+                aria-description={repairWait}
+                onClick={onRepair}
+              >
+                Re-pair identity
+              </Button>
+            )}
+            {onCheckRepair && (
+              <Button
+                variant="ghost"
+                disabled={!!busy || repairChecking}
+                loading={!!repairChecking}
+                focusableWhenDisabled
+                onClick={onCheckRepair}
+              >
+                Check re-pair availability
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
       {/* Footer order: secondary first, primary last. */}
       <div data-onboarding-actions="">
         {onBack && (
