@@ -104,11 +104,11 @@ export async function confirmedFirstJoin(
 /** Opens Bestie once per community and account when the owner has no saved
  * choice and the hosted provider confirms this join as a new customer's
  * first, so their first agent is set up, or the one it holds opened, there
- * without asking. */
+ * without asking. A late answer leaves a page the owner opened meanwhile. */
 export function openOnFirstJoin(
   relay: RelayData,
   agents: Pick<Agents, "types" | "subscribe">,
-  navigation: Pick<Navigation, "open">,
+  navigation: Pick<Navigation, "open" | "snapshot">,
 ) {
   const bestie = savedBestie(relay);
   const asked = new Set<string>();
@@ -131,27 +131,33 @@ export function openOnFirstJoin(
     )
       return;
     if (readView<unknown>(scope, opened, null) === true) return;
-    // Only an account that never chose, or removed, a Bestie.
-    if (!bestie.known() || bestie.snapshot() || bestie.recorded()) return;
+    if (!untouched()) return;
     const found = firstHostedType(types);
     if (found.status !== "ready") return;
     const origin = snapshot.origin;
     if (!origin || asked.has(scope)) return;
     asked.add(scope);
     const askedIn = session;
+    const visit = navigation.snapshot().attempt.id;
     void confirmedFirstJoin(found.type, origin).then((eligible) => {
       const now = relay.snapshot();
-      // The answer is for the account and community it was asked about.
+      // The answer is for the account and community it was asked about, and
+      // a page the owner opened or a choice they made meanwhile stays.
       if (
         disposed ||
         !eligible ||
         now.scope !== scope ||
-        now.session !== askedIn
+        now.session !== askedIn ||
+        navigation.snapshot().attempt.id !== visit ||
+        !untouched()
       )
         return;
       openBestie(scope);
     });
   };
+  // Only an account that never chose, or removed, a Bestie.
+  const untouched = () =>
+    bestie.known() && !bestie.snapshot() && !bestie.recorded();
   const openBestie = (scope: string) => {
     if (readView<unknown>(scope, opened, null) === true) return;
     if (!writeView(scope, opened, true)) return;

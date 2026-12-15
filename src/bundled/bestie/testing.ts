@@ -24,6 +24,7 @@ import {
   createMemoryHistory,
   homeTarget,
 } from "../../features/navigation/history";
+import type { OpenTarget } from "../../features/navigation/targets";
 import { PagesService } from "../../features/pages/service";
 import { PanelsService } from "../../features/panels/service";
 import { relayPartition } from "../../features/relay/partition";
@@ -62,6 +63,7 @@ export async function bestieFixture(
     };
     /** Answers Builderlab agent endpoints, such as `register-agent`, by name,
      * given the request's JSON body. */
+    /** The provider's answer for `path`, or undefined for the default. */
     builderlab?: (path: string, body: unknown) => unknown;
     /** The owner's key, kept across a restart. */
     identity?: ReturnType<typeof keypair>;
@@ -94,7 +96,7 @@ export async function bestieFixture(
   federated.request.mockImplementation(async ({ path: route, body }) => {
     const url = `https://builderlab.example${route}`;
     const path = route.split("/").at(-1) ?? "";
-    const answered = options.builderlab?.(
+    const answered = await options.builderlab?.(
       path,
       typeof body === "string" ? JSON.parse(body) : body,
     );
@@ -322,6 +324,14 @@ export async function bestieFixture(
     navigation: open,
     /** The page the navigation shows now, as the app's shell would render it,
      * completing the visit to it. */
+    /** Opens `target` as the shell does, outside the plugins' navigation. */
+    navigate: (target: OpenTarget) => host.navigation.open(target),
+    /** Resolves the shown visit to `target` within its attempt, as a page
+     * settling on its default does. */
+    resolveShown: (target: OpenTarget) =>
+      host.resolve(host.navigation.snapshot().attempt, target),
+    /** What the navigation shows now. */
+    shownTarget: () => host.navigation.snapshot().entry.target,
     shownPage: () => {
       const { attempt, entry } = host.navigation.snapshot();
       const target = entry.target;

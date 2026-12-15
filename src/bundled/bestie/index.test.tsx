@@ -4,6 +4,7 @@ import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { composerDOMFixture } from "../../features/messages/composer-testing";
+import { communityDestination } from "../../features/communities/destination";
 import { deferred } from "../builderlab/test-helpers";
 import type { Agent } from "../../features/agents/service";
 import {
@@ -372,6 +373,14 @@ describe("an eligible owner's first join", () => {
     pluginId: "buzz.bestie",
     pageId: "bestie",
   };
+  const messagesPage = {
+    version: 1,
+    kind: "page",
+    pluginId: "buzz.channels",
+    pageId: "channels",
+  } as const;
+  const shown = (h: Awaited<ReturnType<typeof bestieFixture>>) =>
+    h.shownTarget();
   /** A signed-in Builderlab account that just joined a community with no
    * agent and no saved Bestie. The provider reserves `solo` for the agent it
    * holds, and answers the owner's welcome with `claim` once it is queued. */
@@ -382,7 +391,8 @@ describe("an eligible owner's first join", () => {
     seed,
   }: {
     signedIn?: boolean;
-    newCustomer?: boolean;
+    /** The provider's first-join answer, which a promise delays. */
+    newCustomer?: boolean | Promise<boolean>;
     claim?: Record<string, unknown>;
     seed?: NonNullable<Parameters<typeof bestieFixture>[1]>["seed"];
   } = {}) => {
@@ -407,7 +417,9 @@ describe("an eligible owner's first join", () => {
         if (path === "attest-agent") return { status: 1 };
         if (path === "update-agent") return {};
         if (path === "claim-first-join")
-          return newCustomer ? { eligible: true } : {};
+          return Promise.resolve(newCustomer).then((eligible) =>
+            eligible ? { eligible: true } : {},
+          );
         if (path === "reserve-owner-solo")
           return { agent_pubkey: request.agent_pubkey, solo_id: solo };
         if (path === "enqueue-owner-welcome") {
@@ -463,6 +475,9 @@ describe("an eligible owner's first join", () => {
         return undefined;
       },
     });
+    // The shell opens Messages on the joined community before any plugin
+    // hears of it.
+    void h.navigate(messagesPage);
     if (!signedIn) await h.signIn();
     return {
       h,
@@ -580,6 +595,62 @@ describe("an eligible owner's first join", () => {
     expect(sent("register-agent")).toEqual([]);
     expect(created()).toEqual([]);
   }, 15_000);
+
+  it("replaces Messages with the reserved Solo when a late answer finds the join untouched", async () => {
+    const answer = deferred<boolean>();
+    const { h, sent, written, created } = await joined({
+      newCustomer: answer.promise,
+    });
+    await vi.waitFor(() => expect(sent("claim-first-join")).toHaveLength(1));
+    // Messages settles on its default conversation within the same visit.
+    const general = {
+      version: 1,
+      kind: "conversation",
+      scope: {
+        viewer: h.viewer,
+        communityOrigin: communityDestination(COMMUNITY).url,
+      },
+      channelId: "66666666-6666-4666-8666-666666666666",
+    } as const;
+    expect(h.resolveShown(general)).toBe(true);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(shown(h)).toMatchObject(general);
+    await act(async () => answer.resolve(true));
+    await vi.waitFor(() => expect(shown(h)).toMatchObject(bestiePage));
+    renderShown(h);
+    expect(
+      await screen.findByRole(
+        "textbox",
+        { name: "Message your agent" },
+        { timeout: 8_000 },
+      ),
+    ).toBeVisible();
+    expect(written).toEqual([made]);
+    expect(created()).toEqual([solo]);
+    expect(welcomedChat(relayPartition(COMMUNITY, h.viewer), made)).toBe(solo);
+  }, 15_000);
+
+  it("keeps the page the owner opened while the answer was late, and sets nothing up", async () => {
+    const answer = deferred<boolean>();
+    const { h, sent, written } = await joined({ newCustomer: answer.promise });
+    await vi.waitFor(() => expect(sent("claim-first-join")).toHaveLength(1));
+    const chosen = {
+      version: 1,
+      kind: "settings",
+      section: "appearance",
+    } as const;
+    void h.navigate(chosen);
+    await act(async () => answer.resolve(true));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(shown(h)).toMatchObject(chosen);
+    expect(h.navigation).not.toHaveBeenCalled();
+    expect(sent("register-agent")).toEqual([]);
+    expect(written).toEqual([]);
+  });
 
   it("opens Bestie for an owner already signed in when the plugins start", async () => {
     const { h } = await joined({ signedIn: true });
