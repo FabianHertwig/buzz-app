@@ -44,7 +44,7 @@ for (const cachedStartup of [false, true]) {
       // warm layout that this journey optionally restores on startup.
       await expect(
         sidebar.locator('[data-sidebar-section="solo"]').getByRole("button", {
-          name: "New Solo chat",
+          name: "New personal chat",
           exact: true,
         }),
       ).toBeEnabled();

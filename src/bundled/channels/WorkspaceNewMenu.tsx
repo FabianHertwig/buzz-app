@@ -2,7 +2,8 @@ import { type ReactNode, type RefObject, useRef, useState } from "react";
 import {
   ChatCircleIcon,
   ChatsCircleIcon,
-  HashIcon,
+  GlobeIcon,
+  UsersIcon,
 } from "../../shared/design-system/icons";
 import type { ButtonProps } from "../../shared/design-system/ui/Button";
 import { MenuItem } from "../../shared/design-system/ui/Menu";
@@ -11,16 +12,22 @@ import { readView, writeView } from "../../shared/view-state";
 import { ContributionBoundary } from "../../features/conversation/ContributionBoundary";
 
 const labels = {
-  chat: "New chat",
-  channel: "New channel",
+  chat: "New personal chat",
+  group: "New group chat",
+  channel: "New public chat",
   dm: "New DM",
 } as const;
 
 export type WorkspaceNewAction = keyof typeof labels;
-const actions = ["chat", "channel", "dm"] as const;
-const icons = { chat: ChatCircleIcon, channel: HashIcon, dm: ChatsCircleIcon };
+const actions = ["chat", "group", "channel", "dm"] as const;
+const icons = {
+  chat: ChatCircleIcon,
+  group: UsersIcon,
+  channel: GlobeIcon,
+  dm: ChatsCircleIcon,
+};
 const builtIn = (value: unknown): value is WorkspaceNewAction =>
-  value === "chat" || value === "channel" || value === "dm";
+  typeof value === "string" && Object.hasOwn(labels, value);
 
 function builtInItem(action: WorkspaceNewAction): WorkspaceCreateItem {
   const Icon = icons[action];
@@ -45,6 +52,7 @@ export function WorkspaceNewMenu({
   id,
   name,
   channelAvailable,
+  groupAvailable,
   dmAvailable,
   createItems = [],
   menuAnchor,
@@ -55,6 +63,7 @@ export function WorkspaceNewMenu({
   id: string;
   name: string;
   channelAvailable: boolean;
+  groupAvailable: boolean;
   dmAvailable: boolean;
   /** Contributed items in menu order. */
   createItems?: readonly WorkspaceCreateItem[] | undefined;
@@ -80,7 +89,11 @@ export function WorkspaceNewMenu({
   const primary = useRef<HTMLButtonElement>(null);
   const enabled = (choice: WorkspaceNewAction) =>
     choice === "chat" ||
-    (choice === "channel" ? channelAvailable : dmAvailable);
+    (choice === "group"
+      ? groupAvailable
+      : choice === "channel"
+        ? channelAvailable
+        : dmAvailable);
   const pick = (choice: string) => {
     const trigger = (menuAnchor ?? primary).current;
     if (!trigger) return;

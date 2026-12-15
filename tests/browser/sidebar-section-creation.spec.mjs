@@ -23,14 +23,14 @@ test("Team offers empty-workspace creation with keyboard focus, emoji and confir
   await page.goto(app.origin);
   await openPage(page, "Messages");
   const trigger = page.getByRole("button", {
-    name: "More actions for Team",
+    name: "More actions for Group",
     exact: true,
   });
   await trigger.focus();
   await page.keyboard.press("Enter");
   await expect(
     page
-      .getByRole("menu", { name: "More actions for Team", exact: true })
+      .getByRole("menu", { name: "More actions for Group", exact: true })
       .getByRole("menuitem"),
   ).toHaveText(["Sort", "Filter", "Create workspace", "Move up", "Move down"]);
   await page

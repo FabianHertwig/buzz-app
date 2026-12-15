@@ -310,7 +310,7 @@ function OpenCreateChannelDialog({
       )
         throw new Error(
           groupsReady
-            ? "This workspace is no longer available. Choose another workspace or Team."
+            ? "This workspace is no longer available. Choose another workspace or the default section."
             : "Wait for saved workspaces to load, then try again.",
         );
       await onCreate({
@@ -528,7 +528,10 @@ function OpenCreateChannelDialog({
                 {
                   label: "",
                   options: [
-                    { value: "", label: "Team" },
+                    {
+                      value: "",
+                      label: privateChannel ? "Group" : "Public",
+                    },
                     ...(groupId && !destination
                       ? [{ value: groupId, label: "Saved workspace" }]
                       : []),

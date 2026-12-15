@@ -465,10 +465,10 @@ export function SidebarSection({
       {createChannel && (
         <IconButton
           size="compact"
-          aria-label="Create channel"
+          aria-label="New public chat"
           title={
             createChannel.available
-              ? "Create channel"
+              ? "New public chat"
               : "Channel creation unavailable"
           }
           disabled={!createChannel.available}

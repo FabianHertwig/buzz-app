@@ -13990,6 +13990,50 @@ describe("a turn closing or reloading the app stopped", () => {
     });
   });
 
+  it("keeps personal New chat mentions at top level until someone else joins", async () => {
+    const { session, run, emit } = await setup({ identities: [echo] });
+    const members = [viewer, bot];
+    Object.assign(session.agentChoices, {
+      snapshot: () => ({ identities: [{ pubkey: bot, managed: true }] }),
+    });
+    Object.assign(session, {
+      viewer,
+      profiles: {
+        snapshot: () => new Map(),
+        owner: (key: string) => (key === other ? sibling : undefined),
+      },
+    });
+    vi.spyOn(session.channels, "get").mockImplementation((id) =>
+      id === channel
+        ? {
+            id,
+            name: "Personal",
+            channelType: "stream",
+            visibility: "private",
+            creator: viewer,
+            members: [...members],
+            labels: ["buzz.chat"],
+            ...(members.length === 2 ? { pending: true as const } : {}),
+          }
+        : undefined,
+    );
+    const send = (text: string) => {
+      const event = ownerMessage(channel, text, nowSeconds(), [["p", bot]]);
+      emit({ events: [event], channelId: channel });
+      return event;
+    };
+    send("First prompt");
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+    expect(run.mock.calls[0]?.[0].place).toEqual({ channel, topLevel: true });
+    members.push(other);
+    const shared = send("Now shared");
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2));
+    expect(run.mock.calls[1]?.[0].place).toMatchObject({
+      channel,
+      root: shared.id,
+    });
+  });
+
   it("resumes a placed mention in the place, and with the notes, its first turn was given", async () => {
     const first = await setup({ identities: [echo], resumes: true });
     await first.ctx

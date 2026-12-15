@@ -761,7 +761,7 @@ it.each([false, true])(
     );
     await user.click(screen.getByRole("button", { name: /^Planning/ }));
     const choices = screen.getAllByRole("button", {
-      name: "New chat in Work",
+      name: combined ? "New personal chat in Work" : "New chat in Work",
     });
     const create =
       choices.find((choice) => choice.textContent === "New chat") ?? choices[0];

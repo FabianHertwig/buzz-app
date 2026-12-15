@@ -9,6 +9,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ComponentProps,
   type ReactNode,
 } from "react";
@@ -32,7 +33,7 @@ import type { Navigation } from "../navigation/controller";
 import { ComposerScopeProvider } from "../messages/composer-overlay";
 import { useListedChannel } from "../relay/listed-channel";
 import type { ConversationKind } from "./contracts";
-import { ownSolo } from "../solo/labels";
+import { ownSolo, personalChat } from "../solo/labels";
 import { useSoloHasPeople } from "../solo/people";
 import {
   ConversationHost,
@@ -48,6 +49,7 @@ type Conversation = Pick<
 > &
   ConversationInteractions & {
     soloConversation: boolean;
+    personalConversation: boolean;
     ownSoloConversation: boolean;
     /** For details policies, from the same relay-confirmed channel; unset
      * until its type is known. */
@@ -280,6 +282,28 @@ function Provider({
 }) {
   const id = channel?.id;
   const soloConversation = channel?.channelType === "solo";
+  const stream = channel?.channelType === "stream" ? id : undefined;
+  const subscribe = useCallback(
+    (changed: () => void) => {
+      if (!stream) return () => {};
+      const channels = session.channels.subscribeList(changed, {
+        traffic: false,
+      });
+      const agents = session.agentChoices.subscribe(changed);
+      const profiles = session.profiles.subscribe(changed);
+      return () => {
+        channels();
+        agents();
+        profiles();
+      };
+    },
+    [session, stream],
+  );
+  const personalConversation = useSyncExternalStore(
+    subscribe,
+    () => !!stream && personalChat(session.channels.get?.(stream), session),
+    () => false,
+  );
   const conversationKind = conversationKindOf(channel?.channelType);
   const ownSoloConversation = ownSolo(channel, session.viewer);
   const value = useMemo(
@@ -292,6 +316,7 @@ function Provider({
             channelId: id,
             channelName,
             soloConversation,
+            personalConversation,
             ownSoloConversation,
             conversationKind,
             onOpenLink,
@@ -306,6 +331,7 @@ function Provider({
       id,
       channelName,
       soloConversation,
+      personalConversation,
       ownSoloConversation,
       conversationKind,
       onOpenLink,
@@ -351,15 +377,16 @@ export function ConversationTimeline(
   const {
     session,
     soloConversation,
+    personalConversation,
     ownSoloConversation: _,
     ...shared
   } = useConversation();
-  // Solo agents answer at top level: show existing threads, start none.
+  // Keep existing threads readable even when new replies go to the timeline.
   return (
     <ChannelTimeline
       queries={session}
       viewer={session.viewer}
-      startsThreads={!soloConversation}
+      startsThreads={!soloConversation && !personalConversation}
       {...shared}
       {...props}
     />

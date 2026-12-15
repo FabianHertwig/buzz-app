@@ -613,7 +613,7 @@ it.each([true, false])(
     await user.click(screen.getByRole("button", { name: "Create channel" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       groupsReady
-        ? "This workspace is no longer available. Choose another workspace or Team."
+        ? "This workspace is no longer available. Choose another workspace or the default section."
         : "Wait for saved workspaces to load, then try again.",
     );
     expect(onCreate).not.toHaveBeenCalled();

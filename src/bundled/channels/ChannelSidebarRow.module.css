@@ -54,7 +54,7 @@
   .row {
     --row-action-reserve: var(--sidebar-row-action-size);
   }
-  .row[data-row-action="solo"]:not([data-working]):has(> [data-solo-shared]) {
+  .row[data-row-action]:not([data-working]):has(> [data-solo-shared]) {
     --row-action-reserve: 0px;
   }
   .row :is([data-channel-row-action], [data-solo-row-action]) {
@@ -77,7 +77,7 @@
     :is([data-channel-row-action], [data-solo-row-action]) {
     transition: opacity var(--sidebar-action-hover-timing, 0s);
   }
-  .row[data-row-action="solo"] > [data-solo-shared] {
+  .row[data-row-action] > [data-solo-shared] {
     transition: visibility var(--sidebar-action-hover-duration, 0s) step-end;
   }
   /* The revealed menu covers Shared. Separate rules: the build wraps a list of
@@ -86,7 +86,7 @@
     visibility: hidden;
     transition: none;
   }
-  .row[data-row-action="solo"]:hover > [data-solo-shared] {
+  .row[data-row-action]:hover > [data-solo-shared] {
     visibility: hidden;
     transition: none;
   }

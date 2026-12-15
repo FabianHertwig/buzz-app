@@ -1,6 +1,10 @@
 import { canonicalDetailsName } from "./channel-details-protocol";
 import { exactLifecycleTag } from "./channel-lifecycle-protocol";
-import { channelIdentityUnsupported, channelLabelTags } from "./channel-labels";
+import {
+  channelIdentityUnsupported,
+  channelLabelTags,
+  NEW_CHAT_LABEL,
+} from "./channel-labels";
 import { SOLO_NAMED_LABEL, SOLO_LABEL } from "../solo/labels";
 import type { Outbox, OutboxRecovery } from "./outbox";
 import type { RelayWriter } from "./transport";
@@ -882,7 +886,10 @@ export function createChannelWrites(
       members: readonly string[] = [],
       active?: () => boolean,
       labels: readonly string[] = soloChatLabels(named),
-      recovery?: OutboxRecovery,
+      options: {
+        recovery?: OutboxRecovery | undefined;
+        visibility?: "private" | "public";
+      } = {},
     ) {
       writer();
       identifier(id);
@@ -903,18 +910,21 @@ export function createChannelWrites(
           tags: [
             ["h", id],
             ["name", title],
-            ["visibility", "private"],
+            [
+              "visibility",
+              options.visibility === "public" ? "open" : "private",
+            ],
             ["channel_type", "stream"],
             ...(ttlSeconds !== undefined ? [["ttl", String(ttlSeconds)]] : []),
             ...channelLabelTags(labels),
             ...[...new Set(members)].map((key) => ["p", key]),
           ],
         },
-        recovery,
+        options.recovery,
         active,
       );
     },
-    /** Starts a private chat whose create names its `members`. It lists at once
+    /** Starts a chat whose create names its `members`. It lists at once
      * as pending; `ready` settles once the relay OKs the create, which adds the
      * members (block/buzz#8421), and a background read then confirms the chat.
      * The chat's own events publish after `ready` (see `starting`). A refused
@@ -929,7 +939,11 @@ export function createChannelWrites(
        * exists; nothing waits for it, and a failure leaves a working chat. */
       setup?: { canvas: string; apply(): Promise<unknown> },
       options?: { active?: () => boolean } & (
-        | { channelType: "stream" }
+        | {
+            channelType: "stream";
+            fromNewChat?: boolean;
+            visibility?: "private" | "public";
+          }
         | {
             channelType?: "solo";
             labels?: readonly string[];
@@ -938,7 +952,15 @@ export function createChannelWrites(
       ),
     ) {
       const stream = options?.channelType === "stream";
-      const labels = stream ? [] : soloChatLabels(named, options?.labels);
+      const visibility =
+        stream && !options.fromNewChat
+          ? (options.visibility ?? "private")
+          : "private";
+      const labels = stream
+        ? options.fromNewChat && channelIdentity
+          ? [NEW_CHAT_LABEL]
+          : []
+        : soloChatLabels(named, options?.labels);
       const recovery = stream
         ? undefined
         : soloAdminRecovery(id, members, options?.admins);
@@ -952,10 +974,11 @@ export function createChannelWrites(
         members,
         options?.active,
         labels,
-        recovery,
+        { recovery, visibility },
       );
       channels.start?.({
         id,
+        visibility,
         name: title,
         members,
         labels,

@@ -4842,6 +4842,8 @@ it("answers a placed mention where the matching wake goes, framed as the owner's
     expect(text).toContain("<buzz-event>");
     expect(wokenText).not.toContain("<buzz-event>");
     if ("topLevel" in place) {
+      expect(answer.tags).toContainEqual(["h", "channel"]);
+      expect(answer.tags?.some(([key]) => key === "e")).toBe(false);
       expect(text).toContain(TOP_LEVEL_MENTION_PROMPT);
       expect(text).not.toContain("Interest");
     }

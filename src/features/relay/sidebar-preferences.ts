@@ -25,11 +25,14 @@ import type { RelayReader } from "./reader.ts";
 export const WORKSPACE_COORDINATE = "channel-workspaces";
 export const WORKSPACE_SORT_COORDINATE = "channel-workspace-sort";
 export const WORKSPACE_FILTER_COORDINATE = "channel-workspace-filter";
+// Keep the original wire keys for saved order, sort and filters. Older
+// clients accept this retired card and omit it from their sidebar.
+export const PUBLIC_CHATS_SECTION = "forums";
 export const HOME_SIDEBAR_SECTIONS = [
   "starred",
   "solo",
   "channels",
-  "forums",
+  PUBLIC_CHATS_SECTION,
   "dms",
 ] as const;
 export const SIDEBAR_COORDINATES = [
@@ -392,9 +395,7 @@ export function projectWorkspaceGroups(workspaces: unknown): SidebarGroups {
 export function workspaceSectionOrder(
   groups: Pick<SidebarGroups, "sections" | "sectionOrder"> | undefined,
 ): readonly string[] {
-  const [starred, solo, ...rest] = HOME_SIDEBAR_SECTIONS;
-  // Forums list under Channels; "forums" stays valid in saved preferences.
-  const otherHomes = rest.filter((key) => key !== "forums");
+  const [starred, solo, ...otherHomes] = HOME_SIDEBAR_SECTIONS;
   const home = [solo, ...otherHomes];
   const defaults = [
     SIDEBAR_PAGES_SECTION,
@@ -418,6 +419,10 @@ export function workspaceSectionOrder(
   );
   const insertion = lastWorkspace + 1 || order.indexOf(starred) + 1;
   order.splice(insertion, 0, ...newWorkspaces);
+  // Older layouts have no slot for the Public section.
+  const group = order.indexOf("channels");
+  if (group >= 0 && available.delete(PUBLIC_CHATS_SECTION))
+    order.splice(group + 1, 0, PUBLIC_CHATS_SECTION);
   return [...order, ...home.filter((key) => available.has(key))];
 }
 

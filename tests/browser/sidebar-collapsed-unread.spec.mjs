@@ -138,9 +138,9 @@ test("collapsed headings follow unread, confirmed mute and read changes", async 
   await move.press("ArrowRight");
   await page
     .getByRole("menu", { name: "Move Beta to workspace", exact: true })
-    .getByRole("menuitemradio", { name: "Team", exact: true })
+    .getByRole("menuitemradio", { name: "Public", exact: true })
     .click();
-  const team = page.locator('[data-sidebar-section="channels"]');
+  const team = page.locator('[data-sidebar-section="forums"]');
   const unfiled = team.locator('button[data-channel-id="beta"]');
   await expect(unfiled).toBeVisible();
   // The old row can still take up space during the move and shift Team.
@@ -150,7 +150,7 @@ test("collapsed headings follow unread, confirmed mute and read changes", async 
   // A renamable heading's click waits out a double-click before it collapses,
   // and Enter cancels that wait, so let the collapse land first.
   await expect(unfiled).toBeHidden();
-  await expect(teamSummary.getByText("Team", { exact: true })).toHaveCSS(
+  await expect(teamSummary.getByText("Public", { exact: true })).toHaveCSS(
     "color",
     await ink("text-navigation-unread"),
   );

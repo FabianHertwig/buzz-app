@@ -4578,8 +4578,9 @@ export function createChannelStore(
         id: channel.id,
         name: channel.name,
         channelType: soloLabels(channel.labels) ? "solo" : "stream",
-        private: true,
-        visibility: "private",
+        ...(channel.visibility === "public"
+          ? { visibility: "public" as const }
+          : { private: true, visibility: "private" as const }),
         members: publishStable(
           [...new Set([transport.viewer, ...channel.members])].sort(),
         ),

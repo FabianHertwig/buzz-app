@@ -1,17 +1,30 @@
 import type { ChannelSummary } from "../../features/relay/contracts";
 import {
+  personalChat,
+  onlyOwnAgents,
+  type ChatSession,
+} from "../../features/solo/labels";
+import {
   SIDEBAR_PAGES_SECTION,
+  PUBLIC_CHATS_SECTION,
   workspaceSectionOrder,
   type SidebarPreferences,
 } from "../../features/relay/sidebar-preferences";
 import { defaultSidebarSort } from "../../features/relay/sidebar-sort";
 
-export type SidebarRowKind = "channel" | "dm" | "solo" | "forum";
+export type SidebarRowKind = "channel" | "dm" | "solo" | "forum" | "public";
 
-const anyRow: readonly SidebarRowKind[] = ["solo", "channel", "forum", "dm"];
+const anyRow: readonly SidebarRowKind[] = [
+  "solo",
+  "channel",
+  "forum",
+  "dm",
+  "public",
+];
 const homeRows: Partial<Record<string, readonly SidebarRowKind[]>> = {
   solo: ["solo"],
   channels: ["channel", "forum"],
+  [PUBLIC_CHATS_SECTION]: ["public"],
   dms: ["dm"],
 };
 
@@ -21,13 +34,14 @@ export function sidebarDropRowKinds(key: string): readonly SidebarRowKind[] {
     : (homeRows[key] ?? []);
 }
 
-export function sidebarRowKind(channel: ChannelSummary): SidebarRowKind {
+export function sidebarRowKind(channel: ChannelSummary) {
   const kind = channel.channelType;
   return kind === "solo" || kind === "dm" || kind === "forum"
     ? kind
     : "channel";
 }
 
+/** The channel's controls follow its kind regardless of the card it occupies. */
 export function sidebarHome(channel: ChannelSummary) {
   const kind = sidebarRowKind(channel);
   return kind === "channel" || kind === "forum"
@@ -35,6 +49,24 @@ export function sidebarHome(channel: ChannelSummary) {
     : kind === "dm"
       ? "dms"
       : kind;
+}
+
+/** Filing never grants access. Keep public rows out of the private cards
+ * even while their retained metadata is being refreshed. */
+export function sidebarPlacement(
+  channel: ChannelSummary,
+  session?: ChatSession,
+) {
+  if (channel.channelType === "dm") return "dms";
+  if (channel.visibility === "public") return PUBLIC_CHATS_SECTION;
+  if (channel.channelType === "solo") {
+    if (!session) return "solo";
+    if (channel.creator && channel.creator !== session.viewer)
+      return "channels";
+    if (!channel.members?.length && !channel.visibility) return "solo";
+    return onlyOwnAgents(channel, session) ? "solo" : "channels";
+  }
+  return session && personalChat(channel, session) ? "solo" : "channels";
 }
 
 export function contributedSidebarSectionKey(key: string) {
@@ -232,8 +264,9 @@ export function compareRecent(a: ChannelSummary, b: ChannelSummary) {
 const titles: Record<string, string> = {
   pages: "Plugins",
   starred: "Favorites",
-  solo: "Solo",
-  channels: "Team",
+  solo: "Personal",
+  channels: "Group",
+  [PUBLIC_CHATS_SECTION]: "Public",
   dms: "Direct messages",
 };
 
@@ -252,6 +285,7 @@ export function sidebarSections<T extends ChannelSummary>(
   dormantAssignments: ReadonlySet<string> = new Set(),
   /** Include the orderable Plugins section for sidebar-placed pages. */
   pages = false,
+  placement: (channel: ChannelSummary) => string = sidebarPlacement,
 ) {
   const groups = new Map(
     preferences?.sections.map((group) => [group.id, group]),
@@ -259,12 +293,13 @@ export function sidebarSections<T extends ChannelSummary>(
   const stars = new Set(preferences?.starred);
   const rowsBySection = new Map<string, T[]>();
   for (const channel of channels) {
+    const home = placement(channel);
     if (
       channel.archived ||
       (channel.channelType === "dm"
         ? hiddenDms.has(channel.id)
         : channel.hidden) ||
-      (chatsOnly && channel.channelType !== "solo")
+      (chatsOnly && home !== "solo")
     )
       continue;
     const destination = dormantAssignments.has(channel.id)
@@ -274,7 +309,7 @@ export function sidebarSections<T extends ChannelSummary>(
       ? "starred"
       : destination && groups.has(destination)
         ? `group:${destination}`
-        : sidebarHome(channel);
+        : home;
     const rows = rowsBySection.get(key);
     if (rows) rows.push(channel);
     else rowsBySection.set(key, [channel]);

@@ -19,7 +19,7 @@ test.use({
   historyCounts: { alpha: 20, beta: 20 },
   // These journeys follow unread past the viewport and cards' edges in A to Z
   // order, so unread stays in place rather than rising to each card's top.
-  initialSidebarSort: { channels: "alpha", dms: "alpha" },
+  initialSidebarSort: { forums: "alpha", dms: "alpha" },
 });
 test.beforeEach(async ({ page, app }) => {
   await page.addInitScript(
@@ -595,7 +595,7 @@ test("resizing, collapsed groups and new unread evidence update only the display
   await expect(row(page, "dm-090").getByRole("img")).toHaveCount(1);
   await expect(cue(page, "below")).toBeVisible();
   // Messages behind the Team heading sit above the DMs in this scrollport.
-  const team = list(page).locator('[data-sidebar-section="channels"]');
+  const team = list(page).locator('[data-sidebar-section="forums"]');
   const channelsSummary = team.locator("summary");
   await channelsSummary.click();
   await expect(cue(page, "below")).toBeVisible();
@@ -616,7 +616,7 @@ test("resizing, collapsed groups and new unread evidence update only the display
   await channelsSummary.focus();
   await page.keyboard.press("Tab");
   await expect(
-    list(page).getByRole("button", { name: "More actions for Team" }),
+    list(page).getByRole("button", { name: "More actions for Public" }),
   ).toBeFocused();
   await page.keyboard.press("Tab");
   // Disabled header actions are skipped; traversal still reaches rows only

@@ -1,5 +1,56 @@
 import { viewerMember } from "../relay/membership.ts";
+import { NEW_CHAT_LABEL } from "../relay/channel-labels.ts";
 import type { ChannelSummary } from "../relay/contracts.ts";
+import type { RelaySession } from "../relay/session";
+
+export type ChatSession = Pick<
+  RelaySession,
+  "viewer" | "agentChoices" | "profiles"
+>;
+
+/** Only the creator's private New chat with a known roster of their own
+ * agents is flat. Moving the row never changes reply placement or access. */
+export function personalChat(
+  channel: ChannelSummary | undefined,
+  session: ChatSession,
+): boolean {
+  return (
+    channel?.channelType === "stream" &&
+    !!channel.labels?.includes(NEW_CHAT_LABEL) &&
+    channel.creator === session.viewer &&
+    onlyOwnAgents(channel, session)
+  );
+}
+
+/** A retained visibility can change while the channel reconnects. */
+export function currentVisibility(channel: ChannelSummary) {
+  return channel.cached || channel.metadataCached || channel.metadataPending
+    ? undefined
+    : channel.visibility;
+}
+
+/** Unknown members never qualify a private stream as just you and your agents. */
+export function onlyOwnAgents(channel: ChannelSummary, session: ChatSession) {
+  const viewer = session.viewer;
+  if (
+    !viewer ||
+    currentVisibility(channel) !== "private" ||
+    !channel.members?.includes(viewer) ||
+    !viewerMember(channel, viewer)
+  )
+    return false;
+  const { identities } = session.agentChoices.snapshot();
+  return channel.members.every((key) => {
+    if (key === viewer) return true;
+    const owner = session.profiles.owner?.(key);
+    if (owner) return owner === viewer;
+    // This device's local and hosted identities are scoped to the viewer.
+    // A library listing alone says nothing about ownership.
+    return identities.some(
+      (agent) => agent.pubkey === key && (agent.managed || agent.messageable),
+    );
+  });
+}
 
 /** Presentation provenance in the relay's existing NIP-CL labels, never access. */
 export const SOLO_NAMED_LABEL = "buzz.session.named";

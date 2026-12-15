@@ -3,6 +3,8 @@ import {
   starredMessageTarget,
   workspaceMessageTarget,
 } from "../../features/channel-navigation/new-message-route";
+import { NEW_CHAT_LABEL } from "../../features/relay/channel-labels";
+import { NewGroupChat } from "../../features/solo/NewGroupChat";
 import { WorkspaceNewMenu } from "./WorkspaceNewMenu";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { SoloRegionCard, visibleSoloRegions } from "./SoloRegions";
@@ -51,7 +53,7 @@ import {
   type RegisteredCreateAction,
   soloNavigationFor,
 } from "../../features/channel-navigation/solo-navigation";
-import { eligibleSolo } from "../../features/solo/labels";
+import { currentVisibility, eligibleSolo } from "../../features/solo/labels";
 import { WorkspaceSettings } from "../../features/solo/WorkspaceSettings";
 import {
   resetNewChatProject,
@@ -66,13 +68,17 @@ import { SpringLoadedNavigationItem } from "../../features/channel-navigation/Sp
 import {
   DEFAULT_ACTIVE_WINDOW_SECONDS,
   SIDEBAR_PAGES_SECTION,
+  PUBLIC_CHATS_SECTION,
   workspaceSectionOrder,
   type SidebarFilterMode,
 } from "../../features/relay/sidebar-preferences";
 import type { RelayData } from "../../features/relay/service";
 import type { Agents } from "../../features/agents/service";
 import type { RelaySession } from "../../features/relay/session";
-import { useChannelRoster } from "../../features/relay/react";
+import {
+  useChannelRoster,
+  useProfileGeneration,
+} from "../../features/relay/react";
 import { useMentionArchives } from "../../features/messages/use-mention-archives";
 import type { Navigation } from "../../features/navigation/controller";
 import type { OpenTarget } from "../../features/navigation/targets";
@@ -167,7 +173,8 @@ import { useSidebarFilters } from "./useSidebarFilters";
 import {
   sidebarSections,
   contributedSidebarSectionKey,
-  sidebarHome,
+  sidebarPlacement,
+  sidebarSectionTitle,
   sidebarDropRowKinds,
   orderContributedSidebarSections,
   placeContributedSidebarCards,
@@ -666,6 +673,33 @@ export function ChannelInventory({
     contributedRows?.settled ?? noPendingPlugins,
   );
   const preferences = useSidebarPreferences(queries.sidebarPreferences);
+  // A signed ownership proof may settle without changing the profile's
+  // display fields. Subscribe to the classification itself, as the open
+  // conversation does, so an unrelated name change leaves the roster alone.
+  const subscribeOwners = useCallback(
+    (changed: () => void) => {
+      const profiles = queries.profiles.subscribe(changed);
+      const choices = queries.agentChoices.subscribe(changed);
+      return () => {
+        profiles();
+        choices();
+      };
+    },
+    [queries],
+  );
+  const personalRows = useSyncExternalStore(subscribeOwners, () =>
+    JSON.stringify(
+      queries.channels
+        .list()
+        .channels.flatMap((channel) =>
+          sidebarPlacement(channel, queries) === "solo" ? [channel.id] : [],
+        ),
+    ),
+  );
+  const homeFor = useMemo(() => {
+    void personalRows;
+    return (channel: ChannelSummary) => sidebarPlacement(channel, queries);
+  }, [queries, personalRows]);
   const sectionSort = useCallback(
     (key: string): SidebarSortMode => {
       const saved =
@@ -715,13 +749,13 @@ export function ChannelInventory({
     return (channel: ChannelSummary) => {
       if (stars.has(channel.id)) return needsActivity("starred");
       const assigned = data?.assignments[channel.id];
-      const home = sidebarHome(channel);
+      const home = homeFor(channel);
       if (assigned && groupIds.has(assigned)) {
         return needsActivity(`group:${assigned}`) || needsActivity(home);
       }
       return needsActivity(home);
     };
-  }, [pluginSorted, preferences.data, sectionSort]);
+  }, [pluginSorted, preferences.data, sectionSort, homeFor]);
   const list = useChannelRoster(queries.channels, {
     activity: activityChannel,
     preview: pluginSorted,
@@ -824,6 +858,37 @@ export function ChannelInventory({
     profiles: dmProfiles,
     dmAgents,
   } = useChannelLabels(list.channels, queries.profiles, queries.names);
+  // DMs request participant profiles. A private chat created on another
+  // device may be the only place we encounter an agent's signed profile.
+  // Only a roster change or a cache clear should retry evicted profiles.
+  const profileGeneration = useProfileGeneration(queries.profiles);
+  useEffect(() => {
+    if (!viewer || cached) return;
+    void profileGeneration;
+    const missing = new Set<string>();
+    const limit = Math.min(1024, queries.profiles.limit?.() ?? 1024);
+    for (const channel of list.channels) {
+      if (
+        channel.hidden ||
+        channel.archived ||
+        channel.creator !== viewer ||
+        currentVisibility(channel) !== "private" ||
+        !(
+          channel.channelType === "solo" ||
+          channel.labels?.includes(NEW_CHAT_LABEL)
+        ) ||
+        sidebarPlacement(channel, queries) === "solo"
+      )
+        continue;
+      for (const key of channel.members ?? []) {
+        if (key !== viewer && !queries.profiles.event?.(key)) missing.add(key);
+        if (missing.size >= limit) break;
+      }
+      if (missing.size >= limit) break;
+    }
+    if (missing.size)
+      void queries.profiles.ensure([...missing], "background").catch(() => {});
+  }, [queries, list.channels, viewer, cached, profileGeneration]);
   const unreadDmPreviews = useMemo(
     () => unreadPreviews(channels, dmProfiles, queries.media),
     [channels, dmProfiles, queries.media],
@@ -875,10 +940,10 @@ export function ChannelInventory({
         : sectionId
           ? `group:${sectionId}`
           : channel
-            ? sidebarHome(channel)
+            ? homeFor(channel)
             : "channels";
     },
-    [queries, regions.managed],
+    [queries, regions.managed, homeFor],
   );
   const archiveConnected = useSyncExternalStore(
     queries.live.subscribe,
@@ -1011,8 +1076,10 @@ export function ChannelInventory({
         new Set<string>(JSON.parse(activeDraftSections)),
         regions.managed,
         hasPages,
+        homeFor,
       ),
     [
+      homeFor,
       hasPages,
       sidebarChannels,
       preferences.data,
@@ -1094,11 +1161,26 @@ export function ChannelInventory({
   // their unified sidebar placement.
   const composedChatSections = new Set<string>();
   if (composesChats) {
-    composedChatSections.add("solo");
+    // Plugin composition understands only legacy Solo rows. Keep a mixed
+    // personal card, or a legacy chat now shared elsewhere, in one renderer.
+    if (
+      !cards.some(({ key, rows }) =>
+        rows.some((row) =>
+          key === "solo"
+            ? row.channelType !== "solo"
+            : (key === "channels" || key === PUBLIC_CHATS_SECTION) &&
+              row.channelType === "solo",
+        ),
+      )
+    )
+      composedChatSections.add("solo");
     const mixed = new Set(
       sidebarChannels.flatMap((channel) => {
         const workspace = preferences.data?.assignments[channel.id];
-        return workspace && channel.channelType !== "solo" ? [workspace] : [];
+        return workspace &&
+          (channel.channelType !== "solo" || homeFor(channel) !== "solo")
+          ? [workspace]
+          : [];
       }),
     );
     for (const { key } of sections)
@@ -1176,6 +1258,15 @@ export function ChannelInventory({
         setChatTool({ channel, kind, visit });
     });
   };
+  const [groupChat, setGroupChat] =
+    useState<Pick<SoloDraft, "project" | "starred">>();
+  const groupTrigger = useRef<HTMLButtonElement>(null);
+  const canCreateGroup =
+    !cached &&
+    !!viewer &&
+    viewer === queries.viewer &&
+    splitPartition(scope)?.viewer === viewer &&
+    queries.channelWrites.available;
   const [createChannelOpen, setCreateChannelOpen] = useState(false);
   const createChannelTrigger = useRef<HTMLButtonElement>(null);
   const removedRowFocus = useRef<
@@ -1892,7 +1983,7 @@ export function ChannelInventory({
         ? sectionKey.slice("group:".length)
         : undefined;
       const starred = sectionKey === "starred";
-      const home = sidebarHome(channel);
+      const home = homeFor(channel);
       actions.push(
         <MenuSubmenu key="move-channel">
           <MenuSubmenuTrigger>
@@ -1962,8 +2053,7 @@ export function ChannelInventory({
                 <MenuIcon>
                   <ChatCircleIcon size={14} />
                 </MenuIcon>
-                {sections.find((section) => section.key === home)?.title ??
-                  "Unfiled"}
+                {sidebarSectionTitle(home)}
               </MenuRadioItem>
             </MenuRadioGroup>
             <MenuSeparator />
@@ -2609,6 +2699,7 @@ export function ChannelInventory({
       scope={scope}
       id={placement.project ?? "starred"}
       name={name}
+      groupAvailable={canCreateGroup}
       channelAvailable={queries.channelCreation.available}
       dmAvailable={queries.directMessages.available}
       // Contributed items need a Solo binding, which a cached or offline
@@ -2638,7 +2729,10 @@ export function ChannelInventory({
             report(error);
           }
         } else if (action === "chat") newChat(placement);
-        else if (action === "channel") {
+        else if (action === "group") {
+          groupTrigger.current = trigger;
+          setGroupChat(placement);
+        } else if (action === "channel") {
           createChannelTrigger.current = trigger;
           setInitialStarred(!!placement.starred);
           setInitialGroup(placement.project ?? "");
@@ -2957,10 +3051,22 @@ export function ChannelInventory({
                           ) : section.key === "solo" ? (
                             <IconButton
                               size="compact"
-                              aria-label="New Solo chat"
-                              title="New chat"
+                              aria-label="New personal chat"
+                              title="New personal chat"
                               icon={<PlusIcon size={15} strokeWidth={2.5} />}
                               onClick={() => newChat()}
+                            />
+                          ) : section.key === "channels" ? (
+                            <IconButton
+                              size="compact"
+                              aria-label="New group chat"
+                              title="New group chat"
+                              disabled={!canCreateGroup}
+                              icon={<PlusIcon size={15} strokeWidth={2.5} />}
+                              onClick={(event) => {
+                                groupTrigger.current = event.currentTarget;
+                                setGroupChat({});
+                              }}
                             />
                           ) : null
                         }
@@ -2972,7 +3078,7 @@ export function ChannelInventory({
                           )
                         }
                         createChannel={
-                          section.key === "channels"
+                          section.key === PUBLIC_CHATS_SECTION
                             ? {
                                 available: queries.channelCreation.available,
                                 open: (trigger) => {
@@ -3248,6 +3354,7 @@ export function ChannelInventory({
                                   actionsMenuHandle={actionsMenuHandle}
                                   actionsMenuOpen={rowActionsOpen}
                                   sectionKey={section.key}
+                                  home={homeFor(channel)}
                                   selectFrame={
                                     regions.managed.has(channel.id)
                                       ? undefined
@@ -3677,6 +3784,35 @@ export function ChannelInventory({
             close={() => {
               setCreatingFor(undefined);
               if (mounted.current) creatingFor.surface?.focus();
+            }}
+          />
+        )}
+        {groupChat && (
+          <NewGroupChat
+            session={queries}
+            navigator={navigator}
+            current={() => relay.snapshot().session === queries}
+            available={canCreateGroup}
+            close={() => setGroupChat(undefined)}
+            finalFocus={groupTrigger}
+            onCreated={async (id) => {
+              try {
+                if (groupChat.project)
+                  await queries.sidebarPreferences.assign(
+                    id,
+                    groupChat.project,
+                  );
+                else if (groupChat.starred)
+                  await queries.sidebarPreferences.setStar(id, true);
+              } catch {
+                if (relay.snapshot().session === queries)
+                  notify(
+                    "Chat created, but its sidebar placement couldn’t be saved.",
+                    "error",
+                  );
+              }
+              if (mounted.current && relay.snapshot().session === queries)
+                sidebar.toggle(channelSectionKey(id), true);
             }}
           />
         )}

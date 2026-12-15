@@ -1,6 +1,7 @@
 import { useSyncExternalStore, type ReactNode } from "react";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
+import { currentVisibility, onlyOwnAgents } from "../../features/solo/labels";
 import { avatarMedia } from "../../shared/avatar-source";
 import {
   GlobeIcon,
@@ -37,6 +38,12 @@ function PersonalIcon({ session, channel }: Props) {
     session.profiles.snapshot,
   );
   const others = channel.members?.filter((key) => key !== session.viewer);
+  if (
+    channel.channelType === "stream" &&
+    channel.members?.length &&
+    !onlyOwnAgents(channel, session)
+  )
+    return <SharedPrivate />;
   if (
     !session.viewer ||
     !others?.length ||
@@ -89,9 +96,11 @@ function PersonalIcon({ session, channel }: Props) {
 export function ChatRowIcon({
   session,
   channel,
+  showParticipants = channel.channelType === "solo",
   provider: Provider,
   fallback,
 }: Props & {
+  showParticipants?: boolean;
   provider?: ChatIconContribution["component"] | undefined;
   fallback: ReactNode;
 }) {
@@ -100,14 +109,15 @@ export function ChatRowIcon({
     (channel.channelType === "solo" ||
       channel.channelType === "forum" ||
       channel.channelType === "stream");
+  const visibility = currentVisibility(channel);
   const icon =
-    !chat || channel.cached || channel.metadataCached || !channel.visibility ? (
+    !chat || !visibility ? (
       fallback
-    ) : channel.visibility === "public" ? (
+    ) : visibility === "public" ? (
       <span title="Public · Everyone in this community can read">
         <GlobeIcon size={16} />
       </span>
-    ) : channel.channelType === "solo" ? (
+    ) : showParticipants ? (
       <PersonalIcon session={session} channel={channel} />
     ) : (
       <SharedPrivate />

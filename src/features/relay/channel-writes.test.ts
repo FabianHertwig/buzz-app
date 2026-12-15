@@ -1697,6 +1697,7 @@ describe("starting a Solo chat", () => {
     );
     expect(test.channels.start).toHaveBeenCalledExactlyOnceWith({
       id,
+      visibility: "private",
       name: "Work",
       members: [agent],
       labels: [SOLO_LABEL],

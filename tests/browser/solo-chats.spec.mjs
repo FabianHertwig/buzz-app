@@ -380,7 +380,7 @@ test("dragging a chat between a workspace and Solo saves and reloads like Move t
   await expect(inProject("Alpha")).toBeVisible();
   const work = (await published(1))[id];
 
-  await drag("Alpha", "Solo");
+  await drag("Alpha", "Personal");
   await expect(chat("Alpha")).toBeFocused();
   await expect(inProject("Alpha")).toHaveCount(0);
   expect(await published(2)).toEqual({});
@@ -833,7 +833,7 @@ test("explicit conversion moves the same conversation from Solo to Messages and 
   ).toHaveCount(0);
   await expect(
     sidebar.locator(
-      `[data-sidebar-section="channels"] [data-channel-id="${id}"]`,
+      `[data-sidebar-section="forums"] [data-channel-id="${id}"]`,
     ),
   ).toBeVisible();
   await expect(

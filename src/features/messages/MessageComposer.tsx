@@ -420,6 +420,7 @@ export type MessageComposerProps = {
   label?: string | undefined;
   placeholder?: string | undefined;
   soloConversation?: boolean | undefined;
+  personalConversation?: boolean | undefined;
   ownSoloConversation?: boolean | undefined;
   /** Seeds an empty draft, or an unaddressed submission that requires a recipient. */
   defaultMention?: MentionRecipient | undefined;
@@ -756,6 +757,7 @@ function Composer({
   disabled: requestedDisabled = false,
   submission,
   soloConversation,
+  personalConversation = false,
   ownSoloConversation = false,
   defaultMention: pageDefaultMention,
   shown = true,
@@ -844,7 +846,11 @@ function Composer({
   // A DM or Solo chat is one conversation; elsewhere a top-level message
   // starts a thread of its own.
   const startsThread =
-    !threadRootId && !solo && channelType !== "dm" && channelType !== "solo";
+    !threadRootId &&
+    !personalConversation &&
+    !solo &&
+    channelType !== "dm" &&
+    channelType !== "solo";
   const host = fullSession(session);
   const agentChoices = inviteAgents || solo;
   // A top-level composer whose page supplies no default takes the first
@@ -1065,7 +1071,9 @@ function Composer({
     // An own Solo chat alone with agents seeds its toolbar, not the text.
     const source =
       threadSeed ??
-      (seedsFromWindow && !(ownSoloConversation && agentsOnly && !withPeople)
+      (seedsFromWindow &&
+      !personalConversation &&
+      !(ownSoloConversation && agentsOnly && !withPeople)
         ? windowSeed()
         : undefined);
     if (!source || submission || !untouchedDraft(saved))
@@ -1797,7 +1805,9 @@ function Composer({
   // A member not yet known to be an agent (say, an unloaded profile) is a
   // person: routing stays off and mentions in the text decide.
   const routing =
-    solo && !withPeople && agentsOnly && !editing.target && !replacing;
+    (personalConversation || (solo && !withPeople && agentsOnly)) &&
+    !editing.target &&
+    !replacing;
   /** A Solo chat only references a person outside it: that tag notifies
    * nobody, so it neither replaces the toolbar's agents nor joins them. Until
    * the session has read all its agents, an outside name may be the viewer's
@@ -3619,8 +3629,9 @@ function Composer({
     // while unfocused: a retained editor keeps its caret when focused later.
     input.current?.setSelectionRange(seed.text.length, seed.text.length);
   });
-  // Alone in a Solo chat, a send addresses agents; with people it is a conversation.
-  const needsRecipient = (requireMention || solo) && !withPeople;
+  // Don't send a follow-up into an empty room while the agent picker loads.
+  const needsRecipient =
+    personalConversation || ((requireMention || solo) && !withPeople);
   const recipientHint = routing
     ? "Choose an agent to send"
     : submission
@@ -4196,6 +4207,20 @@ function Composer({
           fromPill,
         ));
       } else if (recipients.length) {
+        // A restored toolbar pick is neither an invitation nor a reference
+        // in the text. Don't silently drop part of the selected audience.
+        if (personalConversation && fromPill) {
+          const members = mentionChannel(session, channelId)?.members;
+          const missing = recipients.find(
+            (key) =>
+              !members?.includes(key) &&
+              !captured.recipients.some((item) => item.pubkey === key),
+          );
+          if (missing)
+            throw new Error(
+              "A selected agent isn’t in this chat. Add it or mention it in the message before sending.",
+            );
+        }
         // An agent only an earlier Buzz runs would not answer; offer it here first.
         const lookup = oldAgents.find(captured.recipients);
         const old = lookup instanceof Promise ? await lookup : lookup;

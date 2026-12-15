@@ -221,7 +221,7 @@ import {
   type RelayEvent,
 } from "../relay/events";
 import { relayPartition } from "../relay/partition";
-import { FLAT_CHAT_LABEL } from "../solo/labels";
+import { FLAT_CHAT_LABEL, personalChat } from "../solo/labels";
 import { threadReference } from "../relay/thread-reference";
 import { agentSender as classedAsAgent } from "../relay/quiet-agents";
 import {
@@ -1170,7 +1170,10 @@ export class AgentsService extends Service implements Agents {
           !snapshot.cached
         ) {
           const chat = snapshot.session.channels.get?.(channel);
-          if (!chat?.metadataCached && chat?.labels?.includes(FLAT_CHAT_LABEL))
+          if (
+            personalChat(chat, snapshot.session) ||
+            (!chat?.metadataCached && chat?.labels?.includes(FLAT_CHAT_LABEL))
+          )
             return { ...answer, placement: { topLevel: true } };
         }
         return answer;

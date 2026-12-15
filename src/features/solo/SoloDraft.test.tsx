@@ -325,7 +325,7 @@ it("uses restored explicit mentions, not a separate picker", async () => {
     undefined,
     false,
     undefined,
-    { channelType: "stream" },
+    { channelType: "stream", fromNewChat: true },
   );
   expect(test.channelWrites.addAgents).not.toHaveBeenCalled();
   expect(test.messages.send).toHaveBeenCalledWith(id, "@Outside agent Help", [
@@ -354,7 +354,10 @@ it("includes workspace agents as members without granting Admin", async () => {
     "a".repeat(64),
     "b".repeat(64),
   ]);
-  expect(startOptions(test)).toEqual({ channelType: "stream" });
+  expect(startOptions(test)).toEqual({
+    channelType: "stream",
+    fromNewChat: true,
+  });
   expect(test.messages.send.mock.calls[0]?.[2]).toEqual(["a".repeat(64)]);
 });
 
@@ -368,7 +371,10 @@ it("sends to a shared opening agent without requesting Admin", async () => {
   render(<SoloDraft session={test.session} scope="test" onStarted={vi.fn()} />);
   await userEvent.click(screen.getByRole("button", { name: "Send message" }));
   await waitFor(() => expect(test.messages.send).toHaveBeenCalledOnce());
-  expect(startOptions(test)).toEqual({ channelType: "stream" });
+  expect(startOptions(test)).toEqual({
+    channelType: "stream",
+    fromNewChat: true,
+  });
   expect(test.messages.send.mock.calls[0]?.[2]).toEqual(["b".repeat(64)]);
 });
 type User = ReturnType<typeof userEvent.setup>;
@@ -516,7 +522,7 @@ it("a refused start gives its prompt, files and settings back to a blank New cha
     undefined,
     true,
     undefined,
-    { channelType: "stream" },
+    { channelType: "stream", fromNewChat: true },
   );
   expect(test.messages.send).toHaveBeenLastCalledWith(
     retry,
@@ -918,7 +924,7 @@ it("keeps the chosen agent through draft remount, first send, refused-start reco
     undefined,
     false,
     undefined,
-    { channelType: "stream" },
+    { channelType: "stream", fromNewChat: true },
   );
   expect(test.messages.send).toHaveBeenLastCalledWith(retry, "Hello", [
     "b".repeat(64),
@@ -1432,7 +1438,7 @@ it.each([true, false])(
       undefined,
       false,
       undefined,
-      { channelType: "stream" },
+      { channelType: "stream", fromNewChat: true },
     );
     expect(test.messages.send).toHaveBeenCalledWith(
       id,
@@ -2632,6 +2638,7 @@ it.each(["remember", "off"])(
       expect(f.channelWrites.create).toHaveBeenCalledOnce();
       expect((f.channelWrites.start.mock.calls[0] as unknown[])[6]).toEqual({
         channelType: "stream",
+        fromNewChat: true,
       });
       const id = started.mock.calls[0]?.[0];
       expect(readView("first-followup", `draft:${id}`, null)).toEqual({
@@ -3813,7 +3820,7 @@ it("shows an editable ordinary source link and sends it to the pill's default ag
     undefined,
     false,
     undefined,
-    { channelType: "stream" },
+    { channelType: "stream", fromNewChat: true },
   );
   expect(t.messages.send).toHaveBeenCalledWith(
     id,
@@ -4015,7 +4022,7 @@ function soloDraftWithInventory(
         undefined,
         false,
         undefined,
-        { channelType: "stream" },
+        { channelType: "stream", fromNewChat: true },
       );
       expect(test.messages.send).toHaveBeenCalledWith(id, "@Aaron hi", [
         aaron.pubkey,

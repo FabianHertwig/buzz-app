@@ -4,9 +4,11 @@ import {
   useSyncExternalStore,
   type ComponentProps,
 } from "react";
+import { privacyConsequence } from "../../bundled/channels/ChannelPrivacyConfirmation";
 import { ChannelTextField } from "../../bundled/channels/ChannelTextField";
 import { Button } from "../../shared/design-system/ui/Button";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
+import { Switch } from "../../shared/design-system/ui/Switch";
 import { knownAgentPubkeys } from "../agents/known";
 import { agentUnavailable } from "../agents/choices";
 import { conversationTarget } from "../channel-navigation/routes";
@@ -30,18 +32,21 @@ export function NewGroupChat({
   available,
   close,
   finalFocus,
+  onCreated,
 }: {
   session: RelaySession;
   navigator: Navigation;
   current(): boolean;
   available: boolean;
   close(): void;
+  onCreated?(id: string): Promise<void>;
   finalFocus: ComponentProps<typeof Dialog>["finalFocus"];
 }) {
   const input = useRef<HTMLInputElement>(null);
   const create = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(true);
   const [name, setName] = useState("");
+  const [isPublic, setPublic] = useState(false);
   const [people, setPeople] = useState<Recipient[]>([]);
   const [typed, setTyped] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -57,7 +62,7 @@ export function NewGroupChat({
   );
   const title = canonicalDetailsName(name);
   const canCreate =
-    available && !!title && people.length > 0 && !typed && !busy;
+    available && !!title && (isPublic || people.length > 0) && !typed && !busy;
   const closing = useRef(false);
   function dismiss() {
     closing.current = true;
@@ -97,11 +102,12 @@ export function NewGroupChat({
         undefined,
         true,
         undefined,
-        { channelType: "stream" },
+        { channelType: "stream", visibility: isPublic ? "public" : "private" },
       );
       started = true;
       await ready;
       if (
+        !isPublic &&
         people.some((person) => !person.isAgent && !agents.has(person.pubkey))
       )
         rememberPrivateHistory(session.scope, id);
@@ -120,6 +126,7 @@ export function NewGroupChat({
       );
       return;
     }
+    await onCreated?.(id);
     if (!input.current || closing.current) return;
     if (current()) {
       const result = await navigator.open(
@@ -144,7 +151,13 @@ export function NewGroupChat({
       }}
       dismissOnOutsideClick={false}
       title="New group chat"
-      description="This chat starts private. Members can read and post. Once another person joins, you can’t make it public, even if they leave."
+      description={
+        <span aria-live="polite">
+          {isPublic
+            ? privacyConsequence("public")
+            : "Only members can read and post. Once another person joins a private chat, you can’t make it public, even if they leave."}
+        </span>
+      }
       initialFocus={input}
       finalFocus={finalFocus}
       actions={
@@ -158,7 +171,7 @@ export function NewGroupChat({
             disabled={!canCreate}
             onClick={() => void submit()}
           >
-            Create chat
+            {isPublic ? "Create public chat" : "Create chat"}
           </Button>
         </>
       }
@@ -171,6 +184,12 @@ export function NewGroupChat({
           value={name}
           onChange={setName}
           disabled={busy}
+        />
+        <Switch
+          label="Public"
+          checked={isPublic}
+          disabled={busy}
+          onCheckedChange={setPublic}
         />
         <RecipientPicker
           session={session}

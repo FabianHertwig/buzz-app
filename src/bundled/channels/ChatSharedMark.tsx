@@ -1,7 +1,11 @@
 import { useSyncExternalStore } from "react";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
-import { ownSolo } from "../../features/solo/labels";
+import {
+  currentVisibility,
+  onlyOwnAgents,
+  ownSolo,
+} from "../../features/solo/labels";
 import { avatarMedia } from "../../shared/avatar-source";
 import { UsersIcon } from "../../shared/design-system/icons";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
@@ -94,7 +98,21 @@ export function ChatSharedMark({
 }) {
   // Ownership is shown inside the chat, not as a mark on its row.
   const shared = useSharedWithPeople(session, channel);
-  if (!channel || !shared) return null;
+  if (!channel) return null;
+  // A private chat can include someone
+  // else's agents. Its roster is enough, including before names have loaded.
+  if (channel.channelType === "stream") {
+    const visibility = currentVisibility(channel);
+    if (!visibility) return null;
+    if (visibility === "public")
+      return (
+        <span id={soloSharedMarkId(channel.id)} hidden>
+          Public · Everyone in this community can read
+        </span>
+      );
+    if (!channel.members?.length || onlyOwnAgents(channel, session))
+      return null;
+  } else if (!shared) return null;
   return (
     <span data-solo-shared="">
       <UsersIcon size={16} aria-hidden="true" />

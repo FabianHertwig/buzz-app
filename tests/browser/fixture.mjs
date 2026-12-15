@@ -2510,7 +2510,14 @@ export const test = base.extend({
                           ["name", name],
                           ["t", "stream"],
                           ...event.tags.filter(([key]) => key === "t"),
-                          ["private"],
+                          [
+                            event.tags.some(
+                              ([key, value]) =>
+                                key === "visibility" && value === "open",
+                            )
+                              ? "public"
+                              : "private",
+                          ],
                           ["P", viewer],
                         ],
                         "",

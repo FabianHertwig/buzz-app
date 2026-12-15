@@ -85,9 +85,20 @@ if that desktop app is up and running.
   - **Channels**: community channels where you exchange messages, with threads via
     **Reply**. Channels have permissions.
   - Select **New chat** above the sidebar and start typing. The first send
-    creates a private channel with threads. **Continue writing** returns to the open draft.
-    Use **+ → New group chat** to name a private chat and add people or agents
-    before sending a message. Once someone besides you or your own agents joins
+    creates a private channel in **Personal**. While it’s just you and
+    your agents, replies stay in the main conversation. Adding someone else
+    moves it to **Group** and enables threads. Opening it to everyone
+    moves it to **Public** and enables threads. Favorites and custom
+    sections keep their chats when access changes.
+    On older relays without channel labels, New chat starts in Group
+    with threads. **Continue writing** returns to the open draft.
+    Each section’s **+** starts that kind of chat. **New group chat** lets you
+    name a private chat and add people or agents before sending a message.
+    Turn on **Public** to let everyone in the community read the full history.
+    You can still add people and agents when creating a public chat.
+    **New public chat** opens channel creation with public access selected.
+    A custom section can create and hold all three kinds of chat and DMs.
+    Once someone besides you or your own agents joins
     a private chat, it can’t be made public, even if they leave.
     **+ → New section** creates a sidebar section to organize conversations.
     In older **Solo** chats, **Reply in thread** can enable threads without changing access.
@@ -158,9 +169,9 @@ if that desktop app is up and running.
   the text.
 - **Left Sidebar**: a stack of cards. The **Plugins** card includes your pinned
   plugin pages. Open **All plugins** to find other pages, pin or unpin a plugin,
-  or reorder your pins. Then come **Solo**,
+  or reorder your pins. Then come **Personal**,
   **Favorites**, your workspaces (which organize groups of channels/chats/dms),
-  **Team** and **Direct messages**, with "new" buttons for creating more of the
+  **Group**, **Public** and **Direct messages**, with "new" buttons for creating more of the
   same. Cards that plugins add, including extra Solo sections, start at the
   bottom. Drag a card to move it, or choose **Move up** / **Move down** in its
   menu. Plugin cards and extra Solo sections keep their position on this device.

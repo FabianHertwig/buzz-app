@@ -1,3 +1,5 @@
+import { NEW_CHAT_LABEL } from "../../features/relay/channel-labels";
+import { PUBLIC_CHATS_SECTION } from "../../features/relay/sidebar-preferences";
 import { ChatRowIcon } from "./ChatIcon";
 import type { ChatIcon } from "../../features/conversation/service";
 import type { Navigation } from "../../features/navigation/controller";
@@ -94,6 +96,7 @@ type ItemProps = {
   onHideDm?: (id: string) => void;
   menuEnabled?: boolean;
   sectionKey?: string | undefined;
+  home?: string | undefined;
   /** Frames the select surface alone, like the context menu. */
   selectFrame?:
     | ComponentType<{
@@ -191,6 +194,7 @@ function ChannelSidebarItemCore({
   menuEnabled,
   sectionKey,
   selectFrame: SelectFrame,
+  home,
   onOpenMenu,
   actionsMenuHandle,
   actionsMenuOpen = false,
@@ -259,6 +263,10 @@ function ChannelSidebarItemCore({
   const Icon = channelIcon(channel);
   const tiled = useContext(SidebarCardDisplayContext) === "icons";
   const solo = channel.channelType === "solo";
+  const showSharing =
+    solo ||
+    (channel.channelType === "stream" &&
+      !!channel.labels?.includes(NEW_CHAT_LABEL));
   // The row greys the agents after the name, which plain text can't, so its
   // accessible name and its tile's tooltip say so in words.
   const dmAgentsLabel =
@@ -301,15 +309,9 @@ function ChannelSidebarItemCore({
       menuAction={menuAction}
       rowActionKind={rowActionKind}
       actionMenuOpen={actionsMenuOpen}
-      sharedDescription={
-        channel.channelType === "solo"
-          ? soloSharedMarkId(channel.id)
-          : undefined
-      }
+      sharedDescription={showSharing ? soloSharedMarkId(channel.id) : undefined}
       sharedAction={
-        channel.channelType === "solo" && (
-          <ChatSharedMark session={session} channel={channel} />
-        )
+        showSharing && <ChatSharedMark session={session} channel={channel} />
       }
       working={agents.length > 0}
       ordinary={ordinary}
@@ -350,6 +352,7 @@ function ChannelSidebarItemCore({
         ) : (
           <ChatRowIcon
             channel={channel}
+            showParticipants={showSharing}
             session={session}
             provider={ChatIconComponent}
             fallback={<Icon size={16} />}
@@ -452,7 +455,15 @@ function ChannelSidebarItemCore({
           <SelectFrame
             channelId={channel.id}
             sectionKey={sectionKey}
-            rowKind={sidebarRowKind(channel)}
+            rowKind={
+              home === PUBLIC_CHATS_SECTION
+                ? "public"
+                : home === "solo"
+                  ? "solo"
+                  : home === "channels"
+                    ? "channel"
+                    : sidebarRowKind(channel)
+            }
           >
             {select}
           </SelectFrame>

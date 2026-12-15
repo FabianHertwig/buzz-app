@@ -1,3 +1,4 @@
+import { PUBLIC_CHATS_SECTION } from "../relay/sidebar-preferences";
 import type { ChannelCreationInput } from "../channel-templates/setup";
 import type { Navigation } from "../navigation/controller";
 import type { RelayData } from "../relay/service";
@@ -24,7 +25,9 @@ export function revealCreatedChannel(
       ? "starred"
       : input.setup?.groupId
         ? `group:${input.setup.groupId}`
-        : "channels",
+        : input.visibility === "open"
+          ? PUBLIC_CHATS_SECTION
+          : "channels",
   );
   clientMetrics.channelIntent(channelId, window.event);
   writeView(session.scope, "selected-channel", channelId);

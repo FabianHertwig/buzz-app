@@ -40,6 +40,7 @@ const menu = (
     id="work"
     name="Work"
     channelAvailable
+    groupAvailable
     dmAvailable
     createItems={createItems}
     choose={choose}
@@ -57,8 +58,9 @@ it("keeps today's remembered pick and items without contributions", async () => 
   render(menu());
   expect(screen.getByRole("button", { name: "New DM in Work" })).toBeVisible();
   expect(await menuItems(userEvent.setup())).toEqual([
-    "New chat",
-    "New channel",
+    "New personal chat",
+    "New group chat",
+    "New public chat",
     "New DM",
   ]);
 });
@@ -74,8 +76,9 @@ it("offers the preferred contribution over a pick saved before contributions, an
   expect(await menuItems(user)).toEqual([
     "New meeting notes",
     "New doc",
-    "New chat",
-    "New channel",
+    "New personal chat",
+    "New group chat",
+    "New public chat",
     "New DM",
   ]);
 });
@@ -85,13 +88,13 @@ it("remembers a built-in pick made beside contributions, for this and older buil
   const view = render(menu([doc], choose));
   const user = userEvent.setup();
   await menuItems(user);
-  await user.click(screen.getByRole("menuitem", { name: "New channel" }));
+  await user.click(screen.getByRole("menuitem", { name: "New public chat" }));
   expect(choose).toHaveBeenCalledWith("channel", expect.any(HTMLElement));
   expect(readView(scope, "workspace-new-action:work", null)).toBe("channel");
   view.unmount();
   render(menu([doc]));
   expect(
-    screen.getByRole("button", { name: "New channel in Work" }),
+    screen.getByRole("button", { name: "New public chat in Work" }),
   ).toBeVisible();
 });
 
@@ -108,10 +111,10 @@ it("remembers a contributed pick, and falls back when its plugin is gone", async
   const docOnly = render(menu([doc]));
   expect(screen.getByRole("button", { name: "New doc in Work" })).toBeVisible();
   docOnly.unmount();
-  // Builds without the item, this one or an older one, show New chat.
+  // Builds without the item, this one or an older one, show New personal chat.
   render(menu());
   expect(
-    screen.getByRole("button", { name: "New chat in Work" }),
+    screen.getByRole("button", { name: "New personal chat in Work" }),
   ).toBeVisible();
 });
 
@@ -131,7 +134,7 @@ it("keeps the latest built-in pick, even one made while no item was contributed"
   const user = userEvent.setup();
   const withDoc = render(menu([doc]));
   await menuItems(user);
-  await user.click(screen.getByRole("menuitem", { name: "New chat" }));
+  await user.click(screen.getByRole("menuitem", { name: "New personal chat" }));
   withDoc.unmount();
   const without = render(menu());
   await menuItems(user);
@@ -166,6 +169,7 @@ it("lists contributions first in the overflow-menu copy", async () => {
             id="work"
             name="Work"
             channelAvailable
+            groupAvailable
             dmAvailable
             createItems={[doc]}
             menuAnchor={anchor}
@@ -181,8 +185,9 @@ it("lists contributions first in the overflow-menu copy", async () => {
   const items = await screen.findAllByRole("menuitem");
   expect(items.map((item) => item.textContent)).toEqual([
     "New doc",
-    "New chat",
-    "New channel",
+    "New personal chat",
+    "New group chat",
+    "New public chat",
     "New DM",
   ]);
   await user.click(items[0] as HTMLElement);

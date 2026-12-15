@@ -3800,6 +3800,7 @@ it("renders native workspace controls for an independent source without consumin
     "solo",
     "group:other",
     "channels",
+    "forums",
     "group:work",
     "dms",
   ]);
@@ -4307,6 +4308,7 @@ it("moves independent workspaces across their visible neighbors when the region 
     "group:b",
     "group:c",
     "channels",
+    "forums",
     "group:a",
     "dms",
   ]);
@@ -4326,6 +4328,7 @@ it("moves independent workspaces across their visible neighbors when the region 
     "group:b",
     "group:a",
     "channels",
+    "forums",
     "group:c",
     "dms",
   ]);
@@ -4551,6 +4554,7 @@ it("keeps the workspace-hosting Solo card active when moving built-ins after syn
     muted: [] as string[],
     sectionOrder: [
       "pages",
+      "forums",
       "starred",
       "solo",
       "group:ws1",
@@ -4641,6 +4645,7 @@ it("keeps the workspace-hosting Solo card active when moving built-ins after syn
     ...savedPrefs,
     sectionOrder: [
       "pages",
+      "forums",
       "channels",
       "starred",
       "solo",
@@ -4708,6 +4713,7 @@ it("keeps the workspace-hosting Solo card active when moving built-ins after syn
       ...savedPrefs,
       sectionOrder: [
         "pages",
+        "forums",
         "channels",
         "solo",
         "group:ws1",
@@ -4731,6 +4737,7 @@ it("keeps the workspace-hosting Solo card active when moving built-ins after syn
       ...savedPrefs,
       sectionOrder: [
         "pages",
+        "forums",
         "starred",
         "solo",
         "group:ws1",

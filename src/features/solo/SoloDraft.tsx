@@ -555,7 +555,7 @@ function SoloDraftEditor({
               )),
             ],
           }
-        : { channelType: "stream" as const };
+        : { channelType: "stream" as const, fromNewChat: true };
       if (!mounted.current) return;
       // Read at Send: the region's source may have stopped since.
       const regionOwner = () => {

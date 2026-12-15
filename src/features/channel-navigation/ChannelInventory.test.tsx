@@ -1243,6 +1243,7 @@ it("preserves disabled contribution positions when active sections reorder", asy
       "solo",
       "starred",
       "channels",
+      "forums",
       "dms",
       `plugin:${c.key}`,
       solo,
@@ -1625,7 +1626,7 @@ it("lists forums under Channels and moves them into a saved group", async () => 
     ).toContainElement(row);
     expect(
       document.querySelector('[data-sidebar-section="forums"]'),
-    ).toBeNull();
+    ).not.toContainElement(row);
     fireEvent.keyDown(row, { key: "ContextMenu" });
     await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
     fireEvent.click(await screen.findByRole("menuitemradio", { name: "Work" }));
@@ -1719,7 +1720,7 @@ it.each(["ready", "error"] as const)(
   },
 );
 
-it.each(["Laptop", "Team", "Favorites"])(
+it.each(["Laptop", "Public", "Favorites"])(
   "uses only the invoking section for placement (%s)",
   async (section) => {
     vi.stubGlobal("crypto", webcrypto);
@@ -1770,11 +1771,11 @@ it.each(["Laptop", "Team", "Favorites"])(
           }),
         );
         fireEvent.click(
-          await screen.findByRole("menuitem", { name: "New channel" }),
+          await screen.findByRole("menuitem", { name: "New public chat" }),
         );
       } else {
         fireEvent.click(
-          within(header).getByRole("button", { name: "Create channel" }),
+          within(header).getByRole("button", { name: "New public chat" }),
         );
       }
       const destination = screen.queryByRole("combobox", {
@@ -1826,7 +1827,7 @@ it.each(["Laptop", "Team", "Favorites"])(
 );
 
 it.each([
-  ["New chat", { kind: "solo-draft", starred: true }],
+  ["New personal chat", { kind: "solo-draft", starred: true }],
   ["New DM", { kind: "new-message", starred: true, at: expect.any(Number) }],
 ])("%s from Favorites starts it in Favorites", async (item, params) => {
   const preferences = createSidebarPreferencesStore({
@@ -2862,34 +2863,72 @@ it("a sidebar remount does not resubmit or redirect pending work", async () => {
   expect(h.navigator.open).not.toHaveBeenCalled();
 });
 
-// The actual mounted caller owns the Solo/Team visibility boundary.
-it("keeps owned and unfiled shared Solo chats out of Team without removing access", async () => {
+it("moves a New chat when ownership proof arrives or is lost without a profile edit", async () => {
+  const h = fixture();
+  const me = h.session.viewer;
+  const agent = "b".repeat(64);
+  let owner: string | undefined;
+  const observers = new Set<() => void>();
+  const ensure = vi.fn(async () => {});
+  h.session.profiles = {
+    ...h.session.profiles,
+    ensure,
+    owner: (key) => (key === agent ? owner : undefined),
+    subscribe: (changed) => {
+      observers.add(changed);
+      return () => observers.delete(changed);
+    },
+  };
+  h.publish("beta", {
+    channelType: "stream",
+    labels: ["buzz.chat"],
+    creator: me,
+    visibility: "private",
+    members: [me, agent],
+  });
+  render(h.view("alpha"));
+  const home = () =>
+    screen
+      .getByRole("button", { name: "beta" })
+      .closest("[data-sidebar-section]")
+      ?.getAttribute("data-sidebar-section");
+  await waitFor(() => expect(home()).toBe("channels"));
+  expect(ensure).toHaveBeenCalledWith([agent], "background");
+  for (const value of [me, undefined]) {
+    act(() => {
+      owner = value;
+      for (const changed of observers) changed();
+    });
+    await waitFor(() => expect(home()).toBe(value ? "solo" : "channels"));
+  }
+  expect(ensure).toHaveBeenCalledTimes(1);
+});
+
+it("moves an unfiled personal chat to Group when a person joins", async () => {
   const h = fixture();
   h.publish("beta", {
     channelType: "solo",
-    private: true,
+    visibility: "private",
+    members: ["a".repeat(64)],
     creator: "a".repeat(64),
   });
   render(h.view("alpha", undefined, true));
   await screen.findByRole("button", { name: "gamma" });
   const team = screen
-    .getByLabelText("Team", { selector: "summary" })
+    .getByLabelText("Group", { selector: "summary" })
     .closest("[data-sidebar-section]");
   const solo = screen
-    .getByLabelText("Solo", { selector: "summary" })
+    .getByLabelText("Personal", { selector: "summary" })
     .closest("[data-sidebar-section]");
   expect(solo).toContainElement(screen.getByRole("button", { name: "beta" }));
   expect(team).not.toContainElement(
     screen.getByRole("button", { name: "beta" }),
   );
-  h.publish("beta", { creator: "b".repeat(64) });
-  expect(solo).toContainElement(screen.getByRole("button", { name: "beta" }));
-  expect(team).not.toContainElement(
+  h.publish("beta", { members: ["a".repeat(64), "b".repeat(64)] });
+  expect(team).toContainElement(screen.getByRole("button", { name: "beta" }));
+  expect(solo).not.toContainElement(
     screen.getByRole("button", { name: "beta" }),
   );
-  expect(
-    h.session.channels.list().channels.find((channel) => channel.id === "beta"),
-  ).toMatchObject({ channelType: "solo", creator: "b".repeat(64) });
   expect(h.navigator.open).not.toHaveBeenCalled();
 });
 
@@ -2991,6 +3030,7 @@ it("moves a saved group from its menu, rolls back a failed save, and retries it"
       "group:later",
       "plugin:example.plugin/c",
       "channels",
+      "forums",
       "dms",
     ]);
     read.mockRejectedValueOnce(new Error("refresh failed"));
@@ -3021,6 +3061,7 @@ it("moves a saved group from its menu, rolls back a failed save, and retries it"
         "group:later",
         "group:work",
         "channels",
+        "forums",
         "dms",
       ],
       expect.any(AbortSignal),
@@ -3035,7 +3076,7 @@ it("moves a saved group from its menu, rolls back a failed save, and retries it"
 });
 
 it.each(["star", "section", "unfiled"])(
-  "lists a shared chat with the viewer's chats, never under Team (%s)",
+  "files a shared chat under Group unless explicitly placed (%s)",
   async (placement) => {
     const data = {
       sections: [{ id: "work", name: "Work", order: 0 }],
@@ -3069,12 +3110,12 @@ it.each(["star", "section", "unfiled"])(
         ? "starred"
         : placement === "section"
           ? "group:work"
-          : "solo",
+          : "channels",
     );
   },
 );
 
-it("opening a shared chat lists it once, with the viewer's chats", async () => {
+it("opening a shared chat lists it once under Group", async () => {
   const h = fixture();
   h.publish("beta", {
     channelType: "solo",
@@ -3088,7 +3129,7 @@ it("opening a shared chat lists it once, with the viewer's chats", async () => {
   expect(rows).toHaveLength(1);
   expect(rows[0]?.closest("[data-sidebar-section]")).toHaveAttribute(
     "data-sidebar-section",
-    "solo",
+    "channels",
   );
 });
 it("promotes exactly the Bestie DM, restores prior local removal, and releases it on replacement, deletion and plugin disable", async () => {
@@ -3701,7 +3742,7 @@ it("decorates live host rows and closes menus only when their row is hidden", as
   );
   await waitFor(() =>
     expect(
-      screen.getByLabelText("Team", { selector: "summary" }),
+      screen.getByLabelText("Group", { selector: "summary" }),
     ).toHaveFocus(),
   );
 
@@ -3744,7 +3785,7 @@ it.each([
   {
     focused: "beta",
     hidden: ["alpha", "beta", "gamma"],
-    destination: "Team",
+    destination: "Group",
   },
   {
     focused: "beta",
@@ -3779,8 +3820,8 @@ it.each([
 
     expect(screen.queryByRole("button", { name: focused })).toBeNull();
     const target =
-      destination === "Team"
-        ? screen.getByLabelText("Team", { selector: "summary" })
+      destination === "Group"
+        ? screen.getByLabelText("Group", { selector: "summary" })
         : screen.getByRole("button", { name: destination });
     expect(target).toHaveFocus();
   },
@@ -3996,7 +4037,7 @@ it("composes two plugins around the preceding result", async () => {
 });
 
 it.each([
-  { sectionKey: "channels", preferenceKey: "channels", label: "Team" },
+  { sectionKey: "channels", preferenceKey: "channels", label: "Group" },
   { sectionKey: "group:work", preferenceKey: "section:work", label: "Work" },
 ])(
   "persists a plugin sort for $sectionKey across disable and re-enable",
@@ -4206,7 +4247,7 @@ it.each(["throw", "non-finite"] as const)(
         ].map((el) => el.getAttribute("data-channel-id")),
       ).toEqual(["alpha", "beta", "gamma"]);
       const user = userEvent.setup();
-      const options = await sortMenu(user, "Team");
+      const options = await sortMenu(user, "Group");
       expect(
         within(options).getByRole("menuitemradio", { name: "Broken sort" }),
       ).toHaveAttribute("aria-checked", "true");
@@ -4360,7 +4401,7 @@ it("updates decorated unread data and a selected unread sort without rewriting p
     expect(renderRow.mock.calls.map(([row]) => row.id)).toEqual(["beta"]);
     expect(order()).toEqual(["alpha", "beta", "gamma"]);
     const user = userEvent.setup();
-    await chooseView(user, "Team", "Unread first");
+    await chooseView(user, "Group", "Unread first");
     await waitFor(() => expect(order()).toEqual(["beta", "alpha", "gamma"]));
     expect(writeSort).toHaveBeenCalledOnce();
     publish(null);

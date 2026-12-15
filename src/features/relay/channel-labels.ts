@@ -3,6 +3,8 @@ import { freezeArray } from "../../shared/freeze-array.ts";
 
 /** NIP-CL channel labels: grouping hints any channel admin can set. Never trust. */
 export const MAX_CHANNEL_LABELS = 8;
+/** Created through New chat. A presentation hint, never an access grant. */
+export const NEW_CHAT_LABEL = "buzz.chat";
 const CHANNEL_TYPES = new Set(["stream", "forum", "dm", "workflow", "system"]);
 const LABEL = /^[a-z0-9.:-]{1,64}$/;
 

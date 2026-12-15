@@ -26,7 +26,7 @@ appTest(
   async ({ page, app }, testInfo) => {
     await page.goto(app.origin);
     await openPage(page, "Messages");
-    const section = page.locator('[data-sidebar-section="channels"]');
+    const section = page.locator('[data-sidebar-section="forums"]');
     const rows = section.locator("[data-channel-id]");
     const expectOrder = (ids) =>
       expect
@@ -47,7 +47,7 @@ appTest(
     await expect(
       section.locator('[data-plugin-row="decorated"] [data-channel-id="beta"]'),
     ).toBeVisible();
-    const options = await openSortMenu(page, "Team");
+    const options = await openSortMenu(page, "Public");
     await expect(
       options.getByRole("menuitemradio", { name: "Reverse name" }),
     ).toBeVisible();

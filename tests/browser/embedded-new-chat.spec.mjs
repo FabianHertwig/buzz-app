@@ -1,6 +1,6 @@
 import { generateSecretKey } from "nostr-tools";
 import { test, expect } from "./fixture.mjs";
-import { newChat, openPage } from "./navigation.mjs";
+import { clickSidebarHeadingAction, openPage } from "./navigation.mjs";
 
 test.use({
   pluginFixtures: true,
@@ -17,7 +17,10 @@ test("a native draft resumes in a plugin and starts one chat", async ({
   app,
 }) => {
   await page.goto(`${app.origin}/?new-chat-fixture`);
-  await newChat(page);
+  await openPage(page, "Messages");
+  await clickSidebarHeadingAction(
+    page.getByRole("button", { name: "New personal chat", exact: true }),
+  );
   await page
     .getByRole("textbox", { name: "Message your agents" })
     .fill("A shared draft");
@@ -46,6 +49,53 @@ test("a native draft resumes in a plugin and starts one chat", async ({
   ).event;
   expect(create.tags).toContainEqual(["channel_type", "stream"]);
   expect(create.tags).not.toContainEqual(["t", "buzz.solo"]);
+  expect(create.tags).toContainEqual(["t", "buzz.chat"]);
+  const id = create.tags.find(([tag]) => tag === "h")[1];
+  await openPage(page, "Messages");
+  const chat = page.locator(
+    `[data-sidebar-section="solo"] button[data-channel-id="${id}"]`,
+  );
+  await expect(chat).toBeVisible();
+  await chat.click();
+  const sent = app.report.publications.find(
+    ({ event }) => event.kind === 9,
+  ).event;
+  const message = page.locator(`[data-message-id="${sent.id}"]`);
+  const reply = message.getByRole("button", { name: "Reply", exact: true });
+  const pill = page.getByRole("button", { name: /Change agents$/ });
+  await expect(pill).toBeVisible();
+  await message.hover();
+  await expect(reply).toHaveCount(0);
+  const composer = page.getByRole("textbox", { name: /^Message / });
+  await composer.fill("Keep going");
+  await composer.press("Enter");
+  await expect
+    .poll(
+      () =>
+        app.report.publications.find(
+          ({ event }) => event.content === "Keep going",
+        )?.event.tags,
+    )
+    .toContainEqual(["p", app.soloAgents[0].pubkey]);
+  app.setChannelMetadata(id, [
+    ["name", "A shared draft"],
+    ["t", "stream"],
+    ["t", "buzz.chat"],
+    ["P", app.viewer],
+    ["public"],
+  ]);
+  const published = page.locator(
+    `[data-sidebar-section="forums"] button[data-channel-id="${id}"]`,
+  );
+  await expect(published.getByTitle(/Public/)).toBeVisible();
+  await expect(published).toHaveAccessibleDescription(/Public/);
+  await expect(chat).toHaveCount(0);
+  await expect(pill).toHaveCount(0);
+  await message.hover();
+  await expect(reply).toBeVisible();
+  await page.reload();
+  await openPage(page, "Messages");
+  await expect(published).toBeVisible();
   await expect
     .poll(
       () =>
@@ -56,58 +106,148 @@ test("a native draft resumes in a plugin and starts one chat", async ({
     .toBe(1);
 });
 
-test("New group chat opens a named private chat with the selected members before any message", async ({
-  page,
-  app,
-}) => {
-  const person = app.serveProfile(generateSecretKey(), { name: "Avery Chen" });
-  await page.goto(app.origin);
-  await openPage(page, "Messages");
-  await page.getByRole("button", { name: "New options", exact: true }).click();
-  await page.getByRole("menuitem", { name: "New group chat" }).click();
-  const dialog = page.getByRole("dialog", { name: "New group chat" });
-  const name = dialog.getByRole("textbox", { name: "Name" });
-  await expect(name).toBeFocused();
-  const create = dialog.getByRole("button", { name: "Create chat" });
-  await expect(create).toBeDisabled();
-  const picker = dialog.getByRole("combobox", { name: "Message recipients" });
-  await picker.fill("Avery");
-  await page.getByRole("option", { name: /Avery Chen/ }).click();
-  await picker.press("Tab");
-  await expect(create).toBeFocused();
-  await expect(create).toBeDisabled();
-  await name.fill("Launch team");
-  await picker.fill("Honey");
-  await expect(create).toBeDisabled();
-  await page.getByRole("option", { name: /Owned Honey/ }).click();
-  await create.click();
-  await expect(dialog).toBeHidden();
-  await expect(
-    page.getByRole("region", { name: "Channel message history" }),
-  ).toBeVisible();
-  const row = page
-    .getByRole("navigation", { name: "Subscribed channels" })
-    .locator('[data-sidebar-section="channels"]')
-    .getByRole("button", { name: "Launch team", exact: true });
-  await expect(row).toHaveAttribute("aria-current", "page");
-  const creates = app.report.publications.filter(
-    ({ event }) => event.kind === 9007,
-  );
-  expect(creates).toHaveLength(1);
-  const { tags } = creates[0].event;
-  expect(tags).toEqual(
-    expect.arrayContaining([
-      ["name", "Launch team"],
-      ["visibility", "private"],
-      ["channel_type", "stream"],
-    ]),
-  );
-  expect(tags.some(([tag]) => tag === "t" || tag === "ttl")).toBe(false);
-  expect(tags.filter(([tag]) => tag === "p")).toEqual([
-    ["p", person.pubkey],
-    ["p", app.soloAgents[0].pubkey],
-  ]);
-  expect(app.report.publications.some(({ event }) => event.kind === 9)).toBe(
-    false,
-  );
+for (const [visibility, section] of [
+  ["private", "channels"],
+  ["open", "forums"],
+]) {
+  test(`New group chat creates one ${visibility} chat with selected members before any message`, async ({
+    page,
+    app,
+  }) => {
+    const person = app.serveProfile(generateSecretKey(), {
+      name: "Avery Chen",
+    });
+    await page.goto(app.origin);
+    await openPage(page, "Messages");
+    await clickSidebarHeadingAction(
+      page.getByRole("button", { name: "New group chat", exact: true }),
+    );
+    const dialog = page.getByRole("dialog", { name: "New group chat" });
+    const name = dialog.getByRole("textbox", { name: "Name" });
+    await expect(name).toBeFocused();
+    const toggle = dialog.getByRole("switch", { name: "Public" });
+    await expect(toggle).not.toBeChecked();
+    const create = dialog.getByRole("button", {
+      name: /^Create (public )?chat$/,
+    });
+    await expect(create).toBeDisabled();
+    const picker = dialog.getByRole("combobox", { name: "Message recipients" });
+    await picker.fill("Avery");
+    await page.getByRole("option", { name: /Avery Chen/ }).click();
+    await picker.press("Tab");
+    await expect(create).toBeFocused();
+    await expect(create).toBeDisabled();
+    await name.fill("Launch team");
+    await picker.fill("Honey");
+    await expect(create).toBeDisabled();
+    await page.getByRole("option", { name: /Owned Honey/ }).click();
+    await toggle.click();
+    await expect(dialog).toHaveAccessibleDescription(
+      /Everyone in this community/,
+    );
+    await expect(create).toHaveAccessibleName("Create public chat");
+    if (visibility === "private") {
+      await toggle.click();
+      await expect(create).toHaveAccessibleName("Create chat");
+    }
+    await create.click();
+    await expect(dialog).toBeHidden();
+    await expect(
+      page.getByRole("region", { name: "Channel message history" }),
+    ).toBeVisible();
+    const row = page
+      .getByRole("navigation", { name: "Subscribed channels" })
+      .locator(`[data-sidebar-section="${section}"]`)
+      .getByRole("button", { name: "Launch team", exact: true });
+    await expect(row).toHaveAttribute("aria-current", "page");
+    const creates = app.report.publications.filter(
+      ({ event }) => event.kind === 9007,
+    );
+    expect(creates).toHaveLength(1);
+    const { tags } = creates[0].event;
+    expect(tags).toEqual(
+      expect.arrayContaining([
+        ["name", "Launch team"],
+        ["visibility", visibility],
+        ["channel_type", "stream"],
+      ]),
+    );
+    expect(tags.some(([tag]) => tag === "t" || tag === "ttl")).toBe(false);
+    expect(tags.filter(([tag]) => tag === "p")).toEqual([
+      ["p", person.pubkey],
+      ["p", app.soloAgents[0].pubkey],
+    ]);
+    expect(app.report.publications.some(({ event }) => event.kind === 9)).toBe(
+      false,
+    );
+    await page.reload();
+    await openPage(page, "Messages");
+    await expect(row).toBeVisible();
+  });
+}
+
+test.describe("custom chat sections", () => {
+  test.use({ savedSidebar: true });
+  test("the Public header opens public creation and a workspace keeps a group as its access changes", async ({
+    page,
+    app,
+  }) => {
+    await page.goto(app.origin);
+    await openPage(page, "Messages");
+    const headings = page.locator(
+      'summary:is([aria-label="Personal"],[aria-label="Group"],[aria-label="Public"])',
+    );
+    await expect(headings).toHaveCount(3);
+    expect(
+      await headings.evaluateAll((nodes) =>
+        nodes.map((node) => node.getAttribute("aria-label")),
+      ),
+    ).toEqual(["Personal", "Group", "Public"]);
+    await clickSidebarHeadingAction(
+      page.getByRole("button", { name: "New public chat", exact: true }),
+    );
+    const channel = page.getByRole("dialog", { name: "Create a channel" });
+    await expect(
+      channel.getByRole("switch", { name: /Private/i }),
+    ).not.toBeChecked();
+    await page.keyboard.press("Escape");
+    const work = page.locator('[data-sidebar-section="group:work"]');
+    await clickSidebarHeadingAction(
+      work.getByRole("button", { name: "New options in Work" }),
+    );
+    for (const name of [
+      "New personal chat",
+      "New group chat",
+      "New public chat",
+      "New DM",
+    ])
+      await expect(
+        page.getByRole("menuitem", { name, exact: true }),
+      ).toBeVisible();
+    await page.getByRole("menuitem", { name: "New group chat" }).click();
+    const dialog = page.getByRole("dialog", { name: "New group chat" });
+    await dialog.getByRole("textbox", { name: "Name" }).fill("Work planning");
+    await dialog
+      .getByRole("combobox", { name: "Message recipients" })
+      .fill("Honey");
+    await page.getByRole("option", { name: /Owned Honey/ }).click();
+    await dialog.getByRole("button", { name: "Create chat" }).click();
+    await expect(dialog).toBeHidden();
+    const row = work.getByRole("button", {
+      name: "Work planning",
+      exact: true,
+    });
+    await expect(row).toBeVisible();
+    const id = await row.getAttribute("data-channel-id");
+    app.setChannelMetadata(id, [
+      ["name", "Work planning"],
+      ["t", "stream"],
+      ["P", app.viewer],
+      ["public"],
+    ]);
+    await expect(row.getByTitle(/Public/)).toBeVisible();
+    await page.reload();
+    await openPage(page, "Messages");
+    await expect(row.getByTitle(/Public/)).toBeVisible();
+  });
 });

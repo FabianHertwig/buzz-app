@@ -17717,6 +17717,40 @@ function mountSoloChat(
 const pillNamed = (names: string) =>
   screen.getByRole("status", { name: `Sending to ${names}. Change agents` });
 
+it("keeps a personal follow-up in the draft if a toolbar team includes a nonmember", async () => {
+  const h = mount();
+  h.setLibrary([first, second]);
+  const list = {
+    status: "ready" as const,
+    channels: [
+      {
+        id: "channel",
+        channelType: "stream" as const,
+        members: [first.pubkey],
+      },
+    ],
+  };
+  h.retarget({
+    personalConversation: true,
+    session: {
+      ...h.session,
+      channels: { ...h.session.channels, list: () => list },
+    } as unknown as RelaySession,
+  });
+  act(() => h.commands().audience?.only([first, second]));
+  h.fill("Keep going");
+  h.submit();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "A selected agent isn’t in this chat",
+  );
+  expect(h.messages.send).not.toHaveBeenCalled();
+  expect(h.input()).toHaveTextContent("Keep going");
+  act(() => h.commands().audience?.only([first]));
+  h.submit();
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+  expect(h.messages.send.mock.calls[0]?.[2]).toEqual([first.pubkey]);
+});
+
 it("with none of your messages loaded and no main or local agent among them, the pill takes all the chat's usable agents", () => {
   mountSoloChat([first.pubkey, second.pubkey]);
   expect(pillNamed("Ada, Bea")).toBeInTheDocument();

@@ -20,12 +20,15 @@ test.describe("touch headings", () => {
     await page.goto(app.origin);
     await openPage(page, "Messages");
     const actions = page.getByRole("button", {
-      name: "More actions for Team",
+      name: "More actions for Group",
       exact: true,
     });
     await actions.tap();
     await expect(
-      page.getByRole("menu", { name: "More actions for Team", exact: true }),
+      page.getByRole("menu", {
+        name: "More actions for Group",
+        exact: true,
+      }),
     ).toBeVisible();
   });
 });
