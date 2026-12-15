@@ -2016,26 +2016,42 @@ export class CodexRuntime {
         return this.hold(server);
       // Preserve startup errors for the normal RPC callers.
       const check = server.opening.then(
-        () => this.checkRelease(server),
-        () => {},
+        async () => {
+          await this.checkRelease(server);
+          return true;
+        },
+        () => false,
       );
-      await (signal ? abortable(check, signal) : check);
+      const opened = await (signal ? abortable(check, signal) : check);
       assertLive();
-      if (!server.draining) return this.hold(server);
+      if (!opened || this.isCurrentServer(server)) return this.hold(server);
     }
   }
+  private isCurrentServer(server: Server) {
+    return server.owner
+      ? this.ownServers.get(server.owner) === server
+      : this.server === server;
+  }
   private checkRelease(server: Server): Promise<void> | undefined {
-    const current = () =>
-      server.owner
-        ? this.ownServers.get(server.owner) === server
-        : this.server === server;
     const process = server.process;
-    if (!this.launcher || this.target || !process || !current()) return;
+    if (
+      !this.launcher ||
+      this.target ||
+      !process ||
+      !this.isCurrentServer(server)
+    )
+      return;
     server.checkingRelease ??= this.launcher
       .runsOutdatedRelease(process)
-      .then((outdated) => {
-        if (outdated && current()) this.drain(server, process);
-      })
+      .then(
+        (outdated) => {
+          if (outdated && this.isCurrentServer(server))
+            this.drain(server, process);
+        },
+        (error) => {
+          if (this.isCurrentServer(server)) throw error;
+        },
+      )
       .finally(() => {
         server.checkingRelease = undefined;
       });

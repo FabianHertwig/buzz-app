@@ -2127,6 +2127,36 @@ it("reopens the shared server after it exits", async () => {
   await f.runtime.run(f.delivery("again"));
   await vi.waitFor(() => expect(servers(f)).toHaveLength(2));
 });
+it("starts on a replacement when the shared server exits during admission", async () => {
+  const f = fixture();
+  const replacement = fixture();
+  const readStarted = deferred<void>();
+  const releaseRead = deferred<boolean>();
+  f.launcher.runsOutdatedRelease.mockImplementation(async (process) => {
+    if (process !== f.process) return false;
+    readStarted.resolve();
+    return releaseRead.promise;
+  });
+  try {
+    f.runtime.warm();
+    await vi.waitFor(() => expect(servers(f)).toHaveLength(1));
+    f.spawn.mockImplementationOnce(replacement.spawn);
+    await f.runtime.run(f.delivery("work during exit"));
+    await readStarted.promise;
+    f.exits.resolve(3);
+    await f.exits.promise;
+    releaseRead.resolve(false);
+    await vi.waitFor(() => expect(replacement.starts()).toHaveLength(1));
+    expect(f.starts()).toHaveLength(0);
+    expect(contents(f.publish)).toEqual([]);
+    await replacement.complete(0, "REPLACEMENT FINISHED");
+    expect(contents(f.publish)).toEqual(["REPLACEMENT FINISHED"]);
+  } finally {
+    releaseRead.resolve(false);
+    f.runtime.dispose();
+    replacement.runtime.dispose();
+  }
+});
 it("restarts the shared server between turns once Buzz has switched Codex releases", async () => {
   const f = fixture();
   const replacement = fixture();
