@@ -1577,6 +1577,64 @@ it("ends a stopped agent's leftover shells and lets it start again only after le
     "BACK",
   ]);
 });
+it("cleans a retired agent's shells on a draining shared server", async () => {
+  const f = fixture();
+  const other = second(f);
+  const replacement = fixture();
+  const cleanup = deferred<void>();
+  let retired: Promise<void> | undefined;
+  try {
+    await f.runtime.run(other.delivery("keep working"));
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+    await f.runtime.run(f.delivery("start a dev server"));
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(2));
+    await f.complete(1, "SERVER RUNNING");
+    const cleaned = () =>
+      f.sent.filter(
+        (wire) => wire.method === "thread/backgroundTerminals/clean",
+      );
+    f.launcher.runsOutdatedRelease.mockImplementation(
+      async (process) => process === f.process,
+    );
+    f.spawn.mockImplementationOnce(replacement.spawn);
+    // Use a separate conversation so this turn starts on the new server.
+    await f.runtime.run({
+      ...f.delivery("new conversation", "8".repeat(64)),
+      agent: other.agent,
+    });
+    await vi.waitFor(() => expect(replacement.starts()).toHaveLength(1));
+
+    f.held.set("thread/backgroundTerminals/clean", cleanup.promise);
+    retired = f.runtime.retire(pubkey);
+    void retired.catch(() => {});
+    await vi.waitFor(() => expect(cleaned()).toHaveLength(1));
+    expect(cleaned()[0]?.params).toEqual({ threadId: "thread-2" });
+    expect(f.process.end).not.toHaveBeenCalled();
+    await f.complete(0, "OTHER AGENT FINISHED");
+    await vi.waitFor(() =>
+      expect(f.sent).toContainEqual(
+        expect.objectContaining({
+          method: "thread/unsubscribe",
+          params: { threadId: "thread-1" },
+        }),
+      ),
+    );
+    expect(f.process.end).not.toHaveBeenCalled();
+    cleanup.resolve();
+    await retired;
+    await f.exits.promise;
+    await replacement.complete(0, "NEW WORK FINISHED");
+    expect(contents(other.agent.publish as never)).toEqual([
+      "OTHER AGENT FINISHED",
+      "NEW WORK FINISHED",
+    ]);
+  } finally {
+    cleanup.resolve();
+    f.runtime.dispose();
+    replacement.runtime.dispose();
+    await retired?.catch(() => {});
+  }
+});
 it("rejects failed terminal cleanup and retries the same agent without ending the shared server", async () => {
   const f = fixture([{ processId: "dev-server" }]);
   const b = second(f);
@@ -2168,6 +2226,63 @@ it("rechecks the managed release after a pending app-server launch", async () =>
     replacement.runtime.dispose();
   }
 });
+it.each(["release", "environment"] as const)(
+  "retires an agent during a pending %s read without admitting its turn",
+  async (pendingRead) => {
+    const f = fixture();
+    const other = second(f);
+    const replacement = fixture();
+    const releaseRead = deferred<boolean>();
+    const sampled = deferred<void>();
+    const environmentRead = deferred<void>();
+    try {
+      await f.runtime.run(other.delivery("keep working"));
+      await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+      await f.runtime.run(f.delivery("first"));
+      await vi.waitFor(() => expect(f.starts()).toHaveLength(2));
+      await f.complete(1, "FIRST FINISHED");
+
+      f.launcher.runsOutdatedRelease.mockImplementation(async (process) => {
+        if (process !== f.process) return false;
+        sampled.resolve();
+        return releaseRead.promise;
+      });
+      await f.runtime.run(f.delivery("retired work", "8".repeat(64)));
+      await sampled.promise;
+      if (pendingRead === "environment") {
+        const asked = env.asked;
+        env.own.add(pubkey);
+        env.gate = environmentRead.promise;
+        releaseRead.resolve(true);
+        await vi.waitFor(() => expect(env.asked).toBeGreaterThan(asked));
+      }
+      await f.runtime.retire(pubkey);
+      releaseRead.resolve(true);
+      environmentRead.resolve();
+      env.gate = undefined;
+
+      f.spawn.mockImplementationOnce(replacement.spawn);
+      await f.runtime.run({
+        ...f.delivery("new work", "9".repeat(64)),
+        agent: other.agent,
+      });
+      await vi.waitFor(() => expect(replacement.starts()).toHaveLength(1));
+      expect(f.starts()).toHaveLength(2);
+      expect(servers(f)).toHaveLength(2);
+      expect(servers(f)[1]?.[1]?.envAgent).toBeUndefined();
+      expect(contents(f.publish)).toEqual(["FIRST FINISHED"]);
+      expect(f.process.end).not.toHaveBeenCalled();
+      await f.complete(0, "OTHER AGENT FINISHED");
+      await replacement.complete(0, "NEW WORK FINISHED");
+    } finally {
+      releaseRead.resolve(true);
+      environmentRead.resolve();
+      env.gate = undefined;
+      f.runtime.dispose();
+      replacement.runtime.dispose();
+    }
+  },
+);
 it("posts Codex's last message when a mention's turn never reached Buzz", async () => {
   const f = fixture();
   await f.runtime.run(f.delivery("@Codex hello"));

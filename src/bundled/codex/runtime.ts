@@ -485,6 +485,7 @@ type Server = {
   process?: HostProcess;
   uses: number;
   draining?: boolean;
+  closingRelease?: Promise<void> | undefined;
   checkingRelease?: Promise<void> | undefined;
   /** Unsubscribe can leave a resumable thread loaded until Codex closes it. */
   resumableThreads?: Set<string>;
@@ -1186,8 +1187,6 @@ export class CodexRuntime {
         control?.kind === "blocked"
           ? unattributedNotice(control.route.reason)
           : undefined;
-      const routing = this.route(this.handle(agent.key));
-      if (routing) await routing;
       const { server, release } = await this.acquire(
         this.handle(agent.key),
         signal,
@@ -1317,12 +1316,6 @@ export class CodexRuntime {
             ? [{ id: remote.model, label: remote.model, efforts: [] }]
             : [],
         };
-      }
-      const routing = this.route(handle);
-      if (routing) {
-        await routing;
-        if (this.previews.get(agent.key) !== entry)
-          throw new Error("Codex model preview is retired");
       }
       const { server, release } = await this.acquire(handle, undefined, () => {
         if (this.previews.get(agent.key) !== entry)
@@ -1562,7 +1555,7 @@ export class CodexRuntime {
         ? [
             (async () => {
               if (protectedServer) await this.shutdown(agent, protectedServer);
-              await this.stop(protectedServer ?? sharedServer, agent, entry);
+              await this.stop(sharedServer, agent, entry);
               if (!protectedServer)
                 await this.waitForSharedExit(
                   closingSharedServer ?? this.closingSharedServer,
@@ -1670,21 +1663,40 @@ export class CodexRuntime {
         ),
         ...[...entry.onces].map((once) => once.released),
       ]);
-      if (!server) return;
-      for (const [threadId, owner] of server.threads)
-        if (owner === agent) {
-          if (this.server !== server && this.ownServers.get(agent) !== server)
-            return;
-          await server.rpc
-            .request("thread/backgroundTerminals/clean", { threadId })
-            .catch((error) => {
-              // Codex closes a thread left idle, which ends its shells.
-              if (message(error) !== `thread not found: ${threadId}`)
-                throw error;
-            });
-          server.threads.delete(threadId);
-          startups.get(server.rpc)?.delete(threadId);
+      // A release can move to draining while this agent's turns settle.
+      const shared = new Set(
+        [...this.draining.keys()].filter((candidate) => !candidate.owner),
+      );
+      if (server && this.server === server) shared.add(server);
+      for (const candidate of shared) {
+        const threads = [...candidate.threads].filter(
+          ([, owner]) => owner === agent,
+        );
+        if (!threads.length || candidate.rpc.exited) continue;
+        if (candidate.closingRelease) {
+          await candidate.closingRelease;
+          continue;
         }
+        const { release } = this.hold(candidate);
+        try {
+          for (const [threadId] of threads) {
+            await candidate.rpc
+              .request("thread/backgroundTerminals/clean", { threadId })
+              .catch((error) => {
+                // Codex closes a thread left idle, which ends its shells.
+                if (
+                  !candidate.rpc.exited &&
+                  message(error) !== `thread not found: ${threadId}`
+                )
+                  throw error;
+              });
+            candidate.threads.delete(threadId);
+            startups.get(candidate.rpc)?.delete(threadId);
+          }
+        } finally {
+          release();
+        }
+      }
     })();
     return stopped;
   }
@@ -1857,7 +1869,7 @@ export class CodexRuntime {
    * ends while its read is still out; callers check `signal` after it.
    * Synchronous when there is nothing to read, so a start keeps its order. */
   private routed(
-    agent: Pick<AgentHandle, "key" | "pubkey" | "protection">,
+    agent: Pick<AgentHandle, "key" | "pubkey" | "protection"> | undefined,
     signal: AbortSignal,
   ): Promise<void> | undefined {
     const routing = this.route(agent);
@@ -1989,27 +2001,27 @@ export class CodexRuntime {
     signal?: AbortSignal,
     assertCurrent?: () => void,
   ): Promise<ServerUse> {
-    assertCurrent?.();
-    signal?.throwIfAborted();
-    let server = this.open(agent);
-    if (!this.launcher || this.target || server.protection)
-      return this.hold(server);
+    const assertLive = () => {
+      signal?.throwIfAborted();
+      if (this.disposed) throw new Error("Codex runtime is disposed");
+      assertCurrent?.();
+    };
     for (;;) {
+      assertLive();
+      const routing = signal ? this.routed(agent, signal) : this.route(agent);
+      if (routing) await routing;
+      assertLive();
+      const server = this.open(agent);
+      if (!this.launcher || this.target || server.protection)
+        return this.hold(server);
       // Preserve startup errors for the normal RPC callers.
       const check = server.opening.then(
         () => this.checkRelease(server),
         () => {},
       );
       await (signal ? abortable(check, signal) : check);
-      signal?.throwIfAborted();
-      if (this.disposed) throw new Error("Codex runtime is disposed");
-      assertCurrent?.();
+      assertLive();
       if (!server.draining) return this.hold(server);
-      const routing = this.route(agent);
-      if (routing) await (signal ? abortable(routing, signal) : routing);
-      signal?.throwIfAborted();
-      assertCurrent?.();
-      server = this.open(agent);
     }
   }
   private checkRelease(server: Server): Promise<void> | undefined {
@@ -2052,11 +2064,13 @@ export class CodexRuntime {
     if (!server.uses) this.closeDraining(server);
   }
   private closeDraining(server: Server) {
-    void server.rpc
-      .close()
-      .catch((error) =>
-        console.error("Codex could not close its previous release", error),
-      );
+    if (server.closingRelease) return;
+    const closing = server.rpc.close();
+    server.closingRelease = closing;
+    void closing.catch((error) => {
+      server.closingRelease = undefined;
+      console.error("Codex could not close its previous release", error);
+    });
   }
   private async confirmThreadReleased(
     server: Server,
@@ -2535,8 +2549,7 @@ export class CodexRuntime {
       if (!connection) throw new Error("Voice startup was interrupted");
       return connection;
     }
-    const routing = this.route(agent);
-    if (routing) await routing;
+    const entry = this.entry(agent.key, reads.scope);
     await rememberCommunitySource(
       this.storage,
       agent.key,
@@ -2544,7 +2557,7 @@ export class CodexRuntime {
       channelId,
     );
     seat.signal.throwIfAborted();
-    const entry = this.entry(agent.key, reads.scope);
+    entry.abort.signal.throwIfAborted();
     let lane = laneFor(entry, key, settings.scope === "community");
     // An ending seat closes after the typed work queued behind it; a rejoin
     // waits for that instead of being refused.
@@ -3604,12 +3617,6 @@ export class CodexRuntime {
     if (entry.abort.signal.aborted)
       return { ok: false, error: "Codex was stopped" };
     const signal = AbortSignal.any([entry.abort.signal, turnSignal]);
-    const routing = this.routed(agent, signal);
-    if (routing) await routing;
-    if (entry.abort.signal.aborted)
-      return { ok: false, error: "Codex was stopped" };
-    if (turnSignal.aborted)
-      return { ok: false, error: message(turnSignal.reason) };
     /** Why this turn ran without the Buzz context, for its Activity status. */
     let notice = delivery.gatewayFallback?.notice;
     let release!: () => void;
@@ -3627,6 +3634,8 @@ export class CodexRuntime {
     try {
       use = await this.acquire(agent, signal);
     } catch (error) {
+      if (entry.abort.signal.aborted)
+        return { ok: false, error: "Codex was stopped" };
       if (!signal.aborted)
         this.status(agent.key, key, "Needs attention", message(error));
       return { ok: false, error: message(error) };
@@ -4958,8 +4967,6 @@ export class CodexRuntime {
       ...(voiceSignal ? [voiceSignal] : []),
     ]);
     const voice = lane.voice?.ending ? undefined : lane.voice;
-    const routing = voice ? undefined : this.routed(request.agent, signal);
-    if (routing) await routing;
     let use: ServerUse | undefined;
     if (!signal.aborted) {
       // An adopted voice turn's tools are already arriving, so it can't wait.
