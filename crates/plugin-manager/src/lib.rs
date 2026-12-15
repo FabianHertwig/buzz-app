@@ -639,11 +639,18 @@ const BUILDERLAB_FI_ROUTES: &[&str] = &[
     "v3/beekeeper/get-agent-turn-status",
     "v3/beekeeper/list-agent-sessions",
     "v3/beekeeper/get-agent-session-messages",
+    "v3/beekeeper/get-agent-attention",
     "GET v1/auth/me",
     "v1/buzz/nostr-identities/current",
     "v1/buzz/nostr-identities/delete",
     "v1/buzz/nostr-identities/challenge",
     "v1/buzz/nostr-identities/verify",
+    "v1/buzz/nostr-identities/unpair",
+    "v1/buzz/nostr-identities/repair-eligibility",
+    "v1/buzz/nostr-identities/actions/start",
+    "v1/buzz/nostr-identities/actions/status",
+    "v1/buzz/nostr-identities/retire",
+    "v1/buzz/nostr-identities/agent-consents",
     "v1/buzz/nsec-backups/status",
     "v1/buzz/communities/list",
     "v1/buzz/communities/availability",
@@ -657,6 +664,37 @@ const BUILDERLAB_FI_ROUTES: &[&str] = &[
     "list-oauth-extensions",
     "delete-oauth-extension",
 ];
+/// The routes the bundled Webhooks plugin forwards with the native session.
+const WEBHOOKS_FI_ROUTES: &[&str] = &[
+    "v3/beekeeper/register-agent",
+    "v3/beekeeper/attest-agent",
+    "v3/actions",
+];
+/// A grant for `routes` on this build's sign-in server: `None` in a build
+/// that has none.
+fn federated_identity_grant(routes: &[&str]) -> Option<FederatedIdentityGrant> {
+    let descriptor = env!("BUZZ_BUILD_FEDERATED_IDENTITY_CONFIG");
+    if descriptor.is_empty() {
+        return None;
+    }
+    let config: serde_json::Value =
+        serde_json::from_str(descriptor).expect("validated FI descriptor");
+    let base = config["apiBasePath"].as_str().expect("API base");
+    Some(FederatedIdentityGrant {
+        authority: config["id"].as_str().expect("authority").into(),
+        operations: routes
+            .iter()
+            .map(|route| {
+                // Routes are POST unless they name another method.
+                let (method, route) = route.split_once(' ').unwrap_or(("POST", route));
+                AuthenticatedOperation {
+                    method: method.into(),
+                    path: format!("{base}{route}"),
+                }
+            })
+            .collect(),
+    })
+}
 /// The matching Builderlab API base path, or empty when unconfigured.
 pub const BUILDERLAB_API_BASE_PATH: &str = env!("BUZZ_BUILDERLAB_API_BASE_PATH");
 /// This build's agent gateway, from its `BUZZ_AGENT_GATEWAY` descriptor:
@@ -747,29 +785,22 @@ fn bundled_manifests_for(gateway: Option<&gateway::Native>) -> Vec<Manifest> {
     // Builderlab is reached only through the native FI session forwarder: no
     // renderer network or file access. A development broker build reaches it
     // through the broker, and a build with neither has no Builderlab.
-    let descriptor = env!("BUZZ_BUILD_FEDERATED_IDENTITY_CONFIG");
-    builderlab.host = (!descriptor.is_empty()).then(|| {
-        let config: serde_json::Value =
-            serde_json::from_str(descriptor).expect("validated FI descriptor");
-        let base = config["apiBasePath"].as_str().expect("API base");
-        HostGrants {
-            federated_identity: Some(FederatedIdentityGrant {
-                authority: config["id"].as_str().expect("authority").into(),
-                operations: BUILDERLAB_FI_ROUTES
-                    .iter()
-                    .map(|route| {
-                        // Routes are POST unless they name another method.
-                        let (method, route) = route.split_once(' ').unwrap_or(("POST", route));
-                        AuthenticatedOperation {
-                            method: method.into(),
-                            path: format!("{base}{route}"),
-                        }
-                    })
-                    .collect(),
-            }),
-            ..HostGrants::default()
-        }
+    builderlab.host = federated_identity_grant(BUILDERLAB_FI_ROUTES).map(|grant| HostGrants {
+        federated_identity: Some(grant),
+        ..HostGrants::default()
     });
+    let mut webhooks: Manifest =
+        serde_json::from_str(include_str!("../../../src/bundled/webhooks/manifest.json"))
+            .expect("webhooks manifest");
+    // Creating an integration registers its source agent with the sign-in
+    // server, and a card's action button runs there as the person who chose
+    // it, so Webhooks is granted those routes and nothing else there.
+    if let Some(grant) = federated_identity_grant(WEBHOOKS_FI_ROUTES) {
+        webhooks
+            .host
+            .get_or_insert_with(Default::default)
+            .federated_identity = Some(grant);
+    }
     let mut manifests = vec![
         serde_json::from_str(include_str!(
             "../../../src/bundled/mesh-compute/manifest.json"
@@ -778,10 +809,9 @@ fn bundled_manifests_for(gateway: Option<&gateway::Native>) -> Vec<Manifest> {
         serde_json::from_str(include_str!("../../../src/bundled/huddles/manifest.json"))
             .expect("huddles manifest"),
         builderlab,
-        serde_json::from_str(include_str!("../../../src/bundled/pairing/manifest.json"))
-            .expect("valid pairing manifest"),
         serde_json::from_str(include_str!("../../../src/bundled/diffs/manifest.json"))
             .expect("bundled diffs manifest"),
+        webhooks,
         serde_json::from_str(include_str!("../../../src/bundled/mermaid/manifest.json"))
             .expect("bundled mermaid manifest"),
         serde_json::from_str(include_str!("../../../src/bundled/charts/manifest.json"))
@@ -906,6 +936,7 @@ fn enabled_by_default(id: &str) -> bool {
         "buzz.channels"
             | "buzz.feedback"
             | "buzz.diffs"
+            | "buzz.webhooks"
             | "buzz.mermaid"
             | "buzz.identity-naming"
             | "buzz.agent-activity"
@@ -917,7 +948,6 @@ fn enabled_by_default(id: &str) -> bool {
             | "buzz.github"
             | "buzz.bestie"
             | "buzz.watching"
-            | "buzz.pairing"
             | "buzz.inbox"
             | "buzz.scheduled"
             | "buzz.repos"
@@ -949,7 +979,9 @@ fn is_bundled(id: &str) -> bool {
     bundled_manifests().iter().any(|manifest| manifest.id == id)
 }
 fn is_reserved(id: &str) -> bool {
-    BUILT_IN.contains(&id)
+    // Settings owns this ID now, and older releases still bundle it.
+    id == "buzz.pairing"
+        || BUILT_IN.contains(&id)
         || is_bundled(id)
         || RETIRED_INSTALLS.iter().any(|(old_id, _)| *old_id == id)
         || is_org_bundled(id)
@@ -2341,7 +2373,7 @@ fn valid_hash(s: &str) -> Result<()> {
     }
 }
 fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 fn read_limited(path: &Path) -> Result<String> {
     if !fs::symlink_metadata(path)
@@ -2557,9 +2589,12 @@ mod tests {
     }
 
     #[test]
-    fn retired_install_ids_are_reserved_so_they_cannot_be_installed_again() {
-        for (old_id, _) in super::RETIRED_INSTALLS {
-            assert!(super::is_reserved(old_id));
+    fn retired_plugin_ids_cannot_be_installed_from_folders_or_artifacts() {
+        for old_id in super::RETIRED_INSTALLS
+            .iter()
+            .map(|&(id, _)| id)
+            .chain(["buzz.pairing"])
+        {
             let release = Release {
                 bytes: serde_json::to_vec(&serde_json::json!({
                     "manifest": { "id": old_id, "name": "Retired", "apiVersion": 1 },
@@ -2592,7 +2627,7 @@ mod tests {
                 .unwrap()
                 .plugins
                 .iter()
-                .all(|plugin| plugin.manifest.id != *old_id));
+                .all(|plugin| plugin.manifest.id != old_id));
             assert!(
                 !manager.storage_root().join("registry.json").exists()
                     || !fs::read_to_string(manager.storage_root().join("registry.json"))
@@ -3798,6 +3833,29 @@ mod tests {
             // Plugins act with the native session, so community deletion stays on the web.
             assert!(!operations.contains(&format!("POST {base}v1/buzz/communities/delete")));
             assert_eq!(operations.len(), super::BUILDERLAB_FI_ROUTES.len());
+        }
+        let webhooks = manager.host_grants("buzz.webhooks", "bundled").unwrap();
+        assert!(webhooks.webhook_gateway);
+        assert!(!webhooks.files && webhooks.network_origins.is_empty());
+        if env!("BUZZ_BUILD_FEDERATED_IDENTITY_CONFIG").is_empty() {
+            assert!(webhooks.federated_identity.is_none());
+        } else {
+            let base = super::BUILDERLAB_API_BASE_PATH;
+            let operations: Vec<_> = webhooks
+                .federated_identity
+                .unwrap()
+                .operations
+                .iter()
+                .map(|op| format!("{} {}", op.method, op.path))
+                .collect();
+            assert_eq!(
+                operations,
+                [
+                    format!("POST {base}v3/beekeeper/register-agent"),
+                    format!("POST {base}v3/beekeeper/attest-agent"),
+                    format!("POST {base}v3/actions"),
+                ]
+            );
         }
         assert!(grants.commands.is_empty());
         assert!(manager

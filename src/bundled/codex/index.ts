@@ -43,7 +43,11 @@ export const apply: PluginModule["apply"] = (ctx) => {
   const releases =
     ctx.host.platform &&
     ctx.host.managed &&
-    managedReleases(ctx.host.platform.bind(ctx.host), ctx.host.managed);
+    managedReleases(
+      ctx.host.platform.bind(ctx.host),
+      ctx.host.managed,
+      () => launcher?.runningReleases() ?? [],
+    );
   const setup = new CodexSetup(
     spawn,
     (input) => ctx.host.request(input),
@@ -118,6 +122,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
       ),
     CODEX_ROUTES,
     launcher,
+    ctx.host.probeDirectory?.bind(ctx.host),
   );
   // Failed turns' notices link to where Codex signs in.
   runtime.explain = (notice) =>
@@ -299,6 +304,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
       ),
     id: TYPE_ID,
     conversationFolders: true,
+    turnFolderFallback: true,
     conversationSections: true,
     conversationAddsAttention: true,
     notes: true,

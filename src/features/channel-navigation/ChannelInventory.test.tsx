@@ -1482,7 +1482,7 @@ it("copies a channel link that opens the same channel", async () => {
   await copy();
   expect(await screen.findByText("Link copied.")).toBeInTheDocument();
   const [link] = writeText.mock.calls[0] ?? [];
-  expect(link).toBe("buzz://channel/beta");
+  expect(link).toBe("https://relay.test/open/channel/beta");
   expect(
     buzzLinkTarget(link, {
       viewer: "a".repeat(64),
@@ -1852,6 +1852,35 @@ it.each([
     expect(h.navigator.open).toHaveBeenCalledWith(
       expect.objectContaining({ route: { version: 1, params } }),
     );
+  } finally {
+    preferences.dispose();
+  }
+});
+
+it("keeps the unsent draft cue on a focused New chat tile in an icon card", async () => {
+  const preferences = createSidebarPreferencesStore({
+    read: async () => ({
+      sections: [],
+      assignments: {},
+      starred: ["alpha"],
+      muted: [],
+    }),
+    available: true,
+    write: async () => ({ sections: [], assignments: {} }),
+    writeStar: async () => [],
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries);
+  const scope = h.snapshot.scope;
+  assert.exists(scope);
+  writeView(scope, "solo:starred:new-draft", "Unsent idea");
+  writeView(scope, "sidebar:card-display", { starred: "icons" });
+  try {
+    render(h.view("beta"));
+    const draft = await screen.findByRole("button", { name: "New chat" });
+    act(() => draft.focus());
+    await screen.findByRole("tooltip");
+    expect(draft).toHaveAccessibleDescription(/unsent draft/i);
   } finally {
     preferences.dispose();
   }
@@ -4756,6 +4785,50 @@ it("keeps active Team drags out of the Solo row context", async () => {
   expect(screen.getByText("Solo: idle")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Solo probe row" })).toBeVisible();
   fireEvent.pointerUp(document);
+  // dnd-kit swallows clicks for 50 ms after a drag ends; let it clear before
+  // the next test clicks a channel row.
+  await act(() => new Promise((resolve) => setTimeout(resolve, 60)));
+});
+
+it("selects a channel row whose click drifts, and moves it only on a longer pull", async () => {
+  const saved: SidebarPreferences = {
+    sections: [],
+    assignments: {},
+    starred: [],
+    muted: [],
+  };
+  const preferences = createSidebarPreferencesStore({
+    available: true,
+    read: async () => saved,
+    write: async () => saved,
+    writeStar: async () => [],
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries);
+  render(h.view("alpha"));
+  const beta = await screen.findByRole("button", { name: "beta" });
+  const press = (x: number) => {
+    const down = new MouseEvent("pointerdown", {
+      bubbles: true,
+      button: 0,
+      clientX: 10,
+      clientY: 10,
+    });
+    Object.defineProperty(down, "isPrimary", { value: true });
+    fireEvent(beta, down);
+    fireEvent.pointerMove(document, { clientX: x, clientY: 10 });
+    fireEvent.pointerUp(document, { clientX: x, clientY: 10 });
+    fireEvent.click(beta);
+  };
+
+  press(18);
+  expect(h.navigator.open).toHaveBeenCalledWith(
+    expect.objectContaining({ kind: "conversation", channelId: "beta" }),
+  );
+  vi.mocked(h.navigator.open).mockClear();
+
+  press(30);
+  expect(h.navigator.open).not.toHaveBeenCalled();
 });
 
 it("keeps create-and-move focus pending until the new group slot commits", async () => {
