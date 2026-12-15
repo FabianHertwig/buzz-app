@@ -3805,6 +3805,7 @@ function ChannelWorkspace({
               ? navigation
               : undefined
           }
+          opening={inlineThread === requestedInline ? navigation : undefined}
           // A layer over the thread grows the thread to fit it.
           tall={
             !!layerTarget &&

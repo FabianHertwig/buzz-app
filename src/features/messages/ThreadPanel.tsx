@@ -175,6 +175,9 @@ export type ThreadPanelProps = {
   /** The composer-focused opening an inline thread presents, which it does
    * not route: its reply box takes focus in place of the revealed message. */
   composerOpening?: PageNavigation | undefined;
+  /** The opening an inline thread presents, whatever its focus: input since
+   * it began keeps focus where the person put it. */
+  opening?: PageNavigation | undefined;
   /** Omit to embed the thread: no header or Escape dismissal; the owner supplies both. */
   close?: (() => void) | undefined;
   /** The conversation this thread lives in, named as Inbox rows name it, when
@@ -621,6 +624,7 @@ function OwnedThreadPanel({
   navigation,
   linkNavigation,
   composerOpening,
+  opening,
   onOpenLink,
   onOpenMediaReview,
   canOpenLink,
@@ -725,6 +729,7 @@ function OwnedThreadPanel({
       navigation={navigation}
       linkNavigation={linkNavigation}
       composerOpening={composerOpening}
+      opening={opening}
       messageId={messageId}
       replyRequest={replyRequest}
       focusRequest={focusRequest}
@@ -765,6 +770,7 @@ function ThreadMessages({
   navigation,
   linkNavigation,
   composerOpening,
+  opening: presented,
   onOpenLink,
   onOpenMediaReview,
   canOpenLink,
@@ -833,6 +839,7 @@ function ThreadMessages({
   navigation?: PageNavigation | undefined;
   linkNavigation?: ThreadPanelProps["linkNavigation"];
   composerOpening?: ThreadPanelProps["composerOpening"];
+  opening?: ThreadPanelProps["opening"];
   onOpenLink(url: string, origin?: MessageLinkOrigin): boolean;
   onOpenMediaReview?: ThreadPanelProps["onOpenMediaReview"];
   canOpenLink?: ((target: string) => boolean) | undefined;
@@ -1553,10 +1560,15 @@ function ThreadMessages({
       }
     };
     // A reply the opener showed the reader is revealed where it sits.
-    const revealed =
-      revealReply ??
-      revealedReply(navigation) ??
-      (since !== undefined && first && nested(first));
+    const shown = revealReply ?? revealedReply(navigation);
+    const reveal = (id: string) => {
+      const ancestors = tree.ancestors(id);
+      setExpanded((current) =>
+        ancestors.every((id) => current.has(id))
+          ? current
+          : new Set([...current, ...ancestors]),
+      );
+    };
     const known =
       since !== undefined || !!first || (threadUnread?.observedCount ?? 0) > 0;
     // Resumed rows show at once; with unread known, the line waits for this
@@ -1586,18 +1598,16 @@ function ThreadMessages({
         void view.loadMore(
           () => since ?? session.unread.threadReadThrough(channelId, messageId),
         );
-      // Past the page limit the first unread reply stays unknown.
-      else setBoundary({ ...boundary, id: null });
+      // Past the page limit the first unread reply stays unknown; the one
+      // the opener showed is still revealed.
+      else {
+        if (shown) reveal(shown);
+        setBoundary({ ...boundary, id: null });
+      }
       return;
     }
-    if (revealed) {
-      const ancestors = tree.ancestors(revealed);
-      setExpanded((current) =>
-        ancestors.every((id) => current.has(id))
-          ? current
-          : new Set([...current, ...ancestors]),
-      );
-    }
+    const revealed = shown ?? (since !== undefined && first && nested(first));
+    if (revealed) reveal(revealed);
     setBoundary({ ...boundary, id: first?.id ?? null });
   }, [
     boundary,
@@ -1676,7 +1686,7 @@ function ThreadMessages({
     focus:
       revealFocus !== false &&
       !replyTakesFocus &&
-      !navigation?.interrupted &&
+      !(navigation ?? presented)?.interrupted &&
       // A visit that leaves focus with its opener still reveals and marks.
       !(
         navigation?.focus === "preserve" && revealSignal === navigation.signal

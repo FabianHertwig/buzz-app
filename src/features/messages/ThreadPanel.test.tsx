@@ -1154,20 +1154,30 @@ it("pages past an own or individually read reply until history or a thread-wide 
   h.unmount();
   cleanup();
 
-  // Past the page limit the first unread reply is unknown: no line.
+  // Past the page limit the first unread reply is unknown: no line. The
+  // reply the opener showed is still revealed in its branch.
   const limited = messagesHarness(ordinaryNavigation());
   const limits = unreadReplies(limited);
-  limits.unread.add("later unread");
+  const shown = {
+    ...limits.reply("shown unread", 5),
+    replyParentId: "later unread",
+  };
+  limits.unread.add("later unread").add(shown.id);
+  Object.assign(limited.props, { revealReply: shown.id });
   limited.snapshot.direction = "older";
   limited.snapshot.limited = true;
   limited.snapshot.replies = [
     limits.reply("own", 3),
     limits.reply("later unread", 4),
+    shown,
   ];
   limited.render();
   expect(limited.view.loadMore).not.toHaveBeenCalled();
   expect(screen.queryByRole("separator", { name: "New messages" })).toBeNull();
   expect(limited.element).not.toHaveAttribute("data-positioning");
+  expect(
+    limited.element.querySelector(`[data-message-id="${shown.id}"]`),
+  ).not.toBeNull();
 });
 it("leaves focus the person moved while the first unread reply loads", () => {
   const h = messagesHarness(ordinaryNavigation());
@@ -2991,6 +3001,43 @@ it("a workspace diverts a wrong-root link without replacing its confirmed reader
   expect(h.thread).toHaveBeenCalledOnce();
   expect(screen.getByRole("region", { name: "Composer" })).toBe(editor);
   expect(next.complete).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["takes focus", false],
+  ["leaves focus where the person moved it meanwhile", true],
+])("an inline opening's reply that loads late %s", async (_, interrupted) => {
+  const h = messagesHarness();
+  const reply = { ...row, id: "d".repeat(64), content: "the reply" };
+  // Inline, the opening is presented, not routed: there is no navigation.
+  const opening = { interrupted: false };
+  Object.assign(h.props as ThreadPanelProps, {
+    messageId: reply.id,
+    revealSelected: true,
+    opening,
+  });
+  h.snapshot.replies = [reply];
+  h.snapshot.targetStatus = "loading";
+  h.render();
+  const header = screen.getByRole("button", { name: "Close thread" });
+  if (interrupted) {
+    header.focus();
+    opening.interrupted = true;
+  }
+  h.snapshot.target = reply;
+  h.snapshot.targetStatus = "ready";
+  h.render();
+  const shown = () =>
+    h.element.querySelector<HTMLElement>(`[data-message-id="${reply.id}"]`);
+  await waitFor(() =>
+    expect(
+      vi
+        .mocked(HTMLElement.prototype.scrollIntoView)
+        .mock.contexts.some((context) => context === shown()),
+    ).toBe(true),
+  );
+  if (interrupted) expect(header).toHaveFocus();
+  else await waitFor(() => expect(shown()).toHaveFocus());
 });
 
 it("a retained reader reveals its exact selected message, again for each new request", async () => {
