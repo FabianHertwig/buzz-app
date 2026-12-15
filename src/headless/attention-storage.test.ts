@@ -8,7 +8,7 @@ import {
   readRecords,
   writeRecord,
 } from "../features/agents/store";
-import { attentionOnRelay } from "./attention-storage";
+import { attentionOnRelay, attentionSupported } from "./attention-storage";
 import { fileStore } from "./file-store";
 
 const a = "a".repeat(64);
@@ -28,12 +28,22 @@ const calendar = {
   interval_secs: undefined,
   schedule: { time: "09:00", time_zone: "America/New_York" },
 } as AttentionValue;
+/** A relay's NIP-11 document that supports attention on the relay. */
+const supported = (sync: Record<string, unknown> = {}, modes = ["head"]) => ({
+  supported_extensions: ["nip-cl", "nip-ar"],
+  artifacts: {
+    version: 1,
+    revision_kind: 45010,
+    modes,
+    sync: { version: 1, max_events: 500, ...sync },
+  },
+});
 const state = async () =>
   join(await mkdtemp(join(tmpdir(), "host-")), "s.json");
 
 it("test_first_start_stores_each_agent_attention_on_the_relay", async () => {
   const path = await state();
-  await attentionOnRelay(fileStore(path), [a, b]);
+  await attentionOnRelay(fileStore(path), [a, b], supported());
   const records = readRecords(fileStore(path));
   expect(records[a]?.attentionStorage).toBe("relay");
   expect(records[b]?.attentionStorage).toBe("relay");
@@ -62,7 +72,7 @@ it("test_restart_keeps_interval_and_calendar_timer_progress", async () => {
   await writeRecord(fileStore(path), record);
   // The host restarts: a new store over the same file.
   const restarted = fileStore(path);
-  await attentionOnRelay(restarted, [a]);
+  await attentionOnRelay(restarted, [a], supported());
   const read = readRecords(restarted)[a];
   expect(read?.timers).toEqual(record.timers);
   expect(Object.keys(read?.attention ?? {}).sort()).toEqual([
@@ -73,4 +83,41 @@ it("test_restart_keeps_interval_and_calendar_timer_progress", async () => {
   expect(read?.attention["watch/cal"]?.value).toEqual(
     JSON.parse(JSON.stringify(calendar)),
   );
+});
+
+it.each([
+  ["a sync limit under a full set", supported({ max_events: 499 })],
+  ["no head reads", supported({}, ["latest"])],
+  [
+    "no sync",
+    {
+      ...supported(),
+      artifacts: { version: 1, revision_kind: 45010, modes: ["head"] },
+    },
+  ],
+  ["no config channels", { ...supported(), supported_extensions: ["nip-ar"] }],
+])("test_relay_with_%s_does_not_support_attention", (_, info) => {
+  expect(attentionSupported(info)).toBe(false);
+});
+
+it("test_relay_with_a_full_set_limit_supports_attention", () => {
+  expect(attentionSupported(supported())).toBe(true);
+});
+
+it("test_unsupported_relay_leaves_local_agents_local_and_relay_agents_on_relay", async () => {
+  const path = await state();
+  await writeRecord(fileStore(path), {
+    pubkey: b,
+    config: undefined,
+    attention: {},
+    attentionStorage: "relay",
+  });
+  // A restart against a relay that no longer supports it.
+  const restarted = fileStore(path);
+  expect(
+    await attentionOnRelay(restarted, [a, b], supported({ max_events: 499 })),
+  ).toBe(false);
+  const records = readRecords(restarted);
+  expect(records[a]).toBeUndefined();
+  expect(records[b]?.attentionStorage).toBe("relay");
 });

@@ -15,7 +15,7 @@ import { registerDecideTool } from "../features/decisions/agent-tool";
 import type { SyncedTeam } from "../features/agents/team-config";
 import { provideBundledFileWrites } from "../features/host/service";
 import { bundledOwner } from "../plugins/provenance";
-import { connectAgent } from "./agent-connection";
+import { connectAgent, relayInfo } from "./agent-connection";
 import { agentSigner } from "./agent-signer";
 import { watchArchive } from "./archive-watch";
 import { readConfig } from "./config-reader";
@@ -99,10 +99,15 @@ export async function run(root: string) {
       : "Decisions: off; message watch classifiers let matching messages through",
   );
   const state = fileStore(join(root, "state.json"));
-  await attentionOnRelay(
+  const onRelay = await attentionOnRelay(
     state,
     agents.map((agent) => agent.pubkey),
+    await relayInfo(relay),
   );
+  if (!onRelay)
+    console.log(
+      "This relay doesn't support attention on the relay; agents keep theirs on this host",
+    );
   /** Each agent's config reader binding, by pubkey. */
   const bindings = new Map<string, () => AgentBinding>();
   const service = new AgentsService(
