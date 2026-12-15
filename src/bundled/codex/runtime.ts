@@ -3839,7 +3839,10 @@ export class CodexRuntime {
   }
 
   private async interruptForVoice(entry: Entry, key: string, active: Active) {
+    const admitting = entry.lanes.get(key)?.admission?.request === active.reply;
     await this.interrupt(entry, key, active.reply);
+    // A canceled admission has no native completion event to wait for.
+    if (admitting) return active.released;
     if (active.finished || !active.nativeCompleted) return;
     try {
       await withTimeout(

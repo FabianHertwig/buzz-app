@@ -14565,6 +14565,73 @@ it.each(["channel", "community"])(
   },
 );
 
+it("opens a Huddle after canceling a wake during saved-thread handoff", async () => {
+  vi.stubGlobal("RTCPeerConnection", class {});
+  const f = fixture();
+  const other = second(f);
+  const replacement = fixture();
+  replacement.threadIds.prefix = "replacement";
+  const seed = f.delivery("save the community session");
+  const { config } = scoped(seed);
+  const seat = new AbortController();
+  const wake = new AbortController();
+  let opening: ReturnType<typeof join> | undefined;
+  f.process.end.mockResolvedValue(undefined);
+  f.process.kill.mockResolvedValue(undefined);
+  f.huddleChannels.add("room");
+  try {
+    await f.runtime.run({ ...seed, config });
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+    f.launcher.runsOutdatedRelease.mockImplementation(
+      async (process) => process === f.process,
+    );
+    f.spawn.mockImplementationOnce(replacement.spawn);
+    await f.runtime.run(other.delivery("keep working on the replacement"));
+    await vi.waitFor(() => expect(replacement.starts()).toHaveLength(1));
+    await f.complete(0, "SESSION SAVED");
+    await vi.waitFor(() => expect(f.process.end).toHaveBeenCalledOnce());
+
+    const reads = () =>
+      replacement.sent.filter((wire) => wire.method === "config/read").length;
+    const before = reads();
+    const running = f.runtime.runOnce({
+      delivery: { ...seed, config },
+      key: "watch",
+      signal: wake.signal,
+      prompt: async () => "background work",
+    });
+    void running.catch(() => {});
+    await vi.waitFor(() => expect(reads()).toBeGreaterThan(before));
+    expect(replacement.starts()).toHaveLength(1);
+
+    opening = join(f, seed, { signal: seat.signal });
+    const joined = vi.fn();
+    void opening.then(joined, () => {});
+    await expect(running).resolves.toEqual({
+      ok: false,
+      error: "Codex was stopped",
+    });
+    f.exits.resolve(0);
+    await vi.waitFor(() => expect(joined).toHaveBeenCalledOnce());
+    await replacement.complete(0, "OTHER AGENT FINISHED");
+    expect(contents(other.agent.publish as never)).toEqual([
+      "OTHER AGENT FINISHED",
+    ]);
+    expect(replacement.process.end).not.toHaveBeenCalled();
+    expect(replacement.starts()).toHaveLength(1);
+  } finally {
+    seat.abort();
+    wake.abort();
+    f.exits.resolve(0);
+    await opening?.then(
+      (connection) => connection.close(),
+      () => {},
+    );
+    f.runtime.dispose();
+    replacement.runtime.dispose();
+  }
+});
+
 it.each(["wake", "typed-wake", "wake-typed", "published"])(
   "interrupts community work and queued wakes before voice admission (%s)",
   async (order) => {
