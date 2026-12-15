@@ -2933,15 +2933,18 @@ export function createChannelStore(
       const rosterAsOf = complete ? asOf : list.rosterAsOf;
       // An agent's apply never changes the list's status or error: only the
       // viewer's own discovery, live events and lookups do.
-      // An exact lookup that lands after the list failed keeps its error and
-      // retry; the pass, or the roster, recovers it.
+      // An exact lookup never decides the list's status: one that lands after
+      // the list failed keeps its error and retry, and one that lands while a
+      // retry is loading leaves it loading. The pass, or the roster, settles it.
       const failed =
         agentLookup || (exact && list.status === "error")
           ? {
               status: list.status,
               ...(list.error !== undefined ? { error: list.error } : {}),
             }
-          : { status: "ready" as const };
+          : exact && list.status === "loading"
+            ? { status: "loading" as const }
+            : { status: "ready" as const };
       setList(
         {
           ...failed,
@@ -3974,9 +3977,10 @@ export function createChannelStore(
    *   "admits a created ... channel through the store's exact read without
    *   rediscovering the roster". A member addition to a joined channel is
    *   confirmed by `refreshRoster` below, not by widening this filter.
-   * - Events apply through `applyDiscovery`, which always commits the list as
-   *   `ready`. Only resolve into a list discovery has already made ready; on an
-   *   idle, loading or error list this would publish a ready list holding just
+   * - Events apply through `applyDiscovery`, which commits the list as `ready`
+   *   (unless `exact`, which keeps an error or loading list as it is). Only
+   *   resolve into a list discovery has already made ready; on an idle,
+   *   loading or error list this would publish a ready list holding just
    *   these channels and hide a failed initial discovery. See "creates a channel
    *   during initial discovery without committing a list of only that channel";
    *   its check that every ready snapshot carries the first page's channel is
