@@ -2784,7 +2784,7 @@ fn an_unreadable_or_unsupported_recorded_sign_out_stops_the_launch_and_removes_n
 }
 
 #[test]
-fn an_older_buzz_marker_finishes_as_before_beside_saved_credentials() {
+fn an_older_buzz_marker_keeps_saved_credentials_unless_it_erases() {
     let (_dir, paths, keys) = with_credentials();
     let before = saved_items(&paths);
     mark(&paths, false, false);
@@ -2812,9 +2812,15 @@ fn an_older_buzz_marker_finishes_as_before_beside_saved_credentials() {
         read_saved(&paths, OWNER_B),
         Err(secret_vault::Error::SigningOut)
     );
-    let _instance = boot(&paths, no_agents, |_| panic!("the new key stays")).unwrap();
+    let instance = boot(&paths, no_agents, |_| panic!("the new key stays")).unwrap();
     assert!(intent(&paths).is_none() && !keys.has(OWNER_A) && keys.has(OWNER_B));
     assert_eq!(finished(&paths.finished).unwrap(), 2);
+    drop(instance);
+    // An older Buzz's erase names no owner and needs none: finishing it
+    // deletes every identity's.
+    mark(&paths, true, false);
+    let _instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
+    assert!(!paths.marker.exists() && !keys.has(OWNER_B));
 }
 
 #[test]
