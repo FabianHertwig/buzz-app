@@ -1,5 +1,4 @@
 import {
-  defaultSidebarSort,
   isSidebarSortMode,
   type SidebarSortMode,
 } from "./sidebar-sort.ts";
@@ -578,13 +577,9 @@ export function editSidebarSortRecord(
       : current;
   // Older A–Z writers tombstone with null and skip equal values. A distinct
   // alpha anchor lets their explicit choice supersede the plugin binding.
-  // Recent is always written explicitly; A–Z keeps the null tombstone, and
-  // Solo always keeps its choice.
-  const anchor = plugin
-    ? "alpha"
-    : group === "solo" || mode !== defaultSidebarSort(group)
-      ? mode
-      : null;
+  // Every other choice is written explicitly, since older versions read
+  // absence as A–Z.
+  const anchor = plugin ? "alpha" : mode;
   const next = editSidebarRecord(
     "channel-sort",
     source,
