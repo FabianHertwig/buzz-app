@@ -81,7 +81,7 @@ it("test_bad_links_are_refused", () => {
 /** Plays the app's side of one pairing over a fake relay, sending `payload`
  * as the payload event's content once the target's offer arrives. */
 async function pairWith(
-  payload: (key: Uint8Array) => string | string[],
+  payload: (key: Uint8Array) => string,
   outcome?: boolean,
 ) {
   const appKey = generateSecretKey();
@@ -140,7 +140,7 @@ async function pairWith(
             key,
           ),
         );
-        for (const content of [payload(key)].flat()) deliver(content);
+        deliver(payload(key));
       });
     },
     onopen: undefined as (() => void) | undefined,
@@ -157,7 +157,7 @@ async function pairWith(
       return socket as unknown as WebSocket;
     },
   });
-  return { stored: await paired.catch((error: Error) => error), receive, sent };
+  return { stored: await paired, receive, sent };
 }
 
 it("test_payload_under_content_bound_is_received", async () => {
@@ -174,14 +174,13 @@ it("test_payload_under_content_bound_is_received", async () => {
   expect(sent.at(-1)).toEqual({ type: "complete", success: true });
 });
 
-it("test_payload_over_content_bound_is_discarded_silently", async () => {
-  const { stored, receive, sent } = await pairWith((key) => [
+it("test_payload_over_content_bound_is_rejected_undecrypted", async () => {
+  const { stored, receive, sent } = await pairWith((key) =>
     nip44.v2.encrypt("x".repeat(8193), key),
-    nip44.v2.encrypt(JSON.stringify({ type: "abort", reason: "x" }), key),
-  ]);
-  expect(stored).toBeInstanceOf(Error);
+  );
+  expect(stored).toBe(false);
   expect(receive).not.toHaveBeenCalled();
-  expect(sent.some((message) => message.type === "complete")).toBe(false);
+  expect(sent.at(-1)).toEqual({ type: "complete", success: false });
 });
 
 it("test_unknown_outcome_sends_no_complete", async () => {

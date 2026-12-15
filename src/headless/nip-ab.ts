@@ -23,6 +23,7 @@ const HEX32 = /^[0-9a-f]{64}$/;
  * 8,192 bytes: padded to 8,192, plus 99 bytes, in base64. */
 export const MAX_CONTENT = 11_012;
 /** Stands in for a payload too large to decrypt, which is rejected. */
+const TOO_LARGE = Symbol("too large");
 const text = (value: string) => new TextEncoder().encode(value);
 const hkdf32 = (ikm: Uint8Array, salt: Uint8Array, info: string) =>
   hkdf(sha256, ikm, salt, text(info), 32);
@@ -153,7 +154,7 @@ async function pairOver(
   const seen = new Set<string>();
   let verified = false;
   let confirmed = false;
-  let buffered: string | undefined;
+  let buffered: string | typeof TOO_LARGE | undefined;
   let received = false;
   let finished = false;
   let offer: string | undefined;
@@ -186,7 +187,9 @@ async function pairOver(
       // The session timer can't cut a save short and leave keys behind.
       clearTimeout(timer);
       receiving = true;
-      const stored = await target.receive(message).catch(() => false);
+      const stored =
+        message !== TOO_LARGE &&
+        (await target.receive(message).catch(() => false));
       receiving = false;
       if (!closed && stored !== undefined) {
         const id = send({ type: "complete", success: stored });
@@ -251,8 +254,14 @@ async function pairOver(
       } catch {
         return;
       }
-      // Only a payload can be this large; it is discarded undecrypted.
-      if (event.content.length > MAX_CONTENT) return;
+      // Only a payload can be this large; it is rejected undecrypted.
+      if (event.content.length > MAX_CONTENT) {
+        if (received) return;
+        received = true;
+        seen.add(event.id);
+        buffered = TOO_LARGE;
+        return void deliver();
+      }
       let message: { type?: unknown; transcript_hash?: unknown };
       let plain: string;
       try {
