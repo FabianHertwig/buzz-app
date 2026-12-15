@@ -919,8 +919,12 @@ test("a line placed just short of the latest reply stays in view", async ({
   const reopen = async () => {
     for (let index = 0; index < 6; index++) app.reply(root.id);
     await expect(button).toHaveAccessibleName(/Observed unread replies/);
-    await virtuaIdle(page);
-    await button.click();
+    // The shorter viewport can leave the button clipped by the timeline's
+    // edge, and the click's own scroll would land in Virtua's pointer hold.
+    await button.evaluate((element) =>
+      element.scrollIntoView({ block: "center" }),
+    );
+    await clickRow(page, button);
     await expect(line).toBeVisible();
     await expect(history).not.toHaveAttribute("data-positioning");
     return measure();

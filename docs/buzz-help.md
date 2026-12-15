@@ -399,7 +399,9 @@ if that desktop app is up and running.
 - **Channels** are open (anyone can find and join them) or private (invite
   only). The member avatars in the header manage members, access and roles.
   Archived channels are read-only, and owners and admins can unarchive them.
-- **Workspaces.** Drag conversations in, or use **Move to…**. A workspace can
+- **Workspaces.** Drag conversations in, or use **Move to**: it lists
+  Favorites, then your workspaces in sidebar order, with the current place
+  filled, and **Remove from** sends a conversation back. A workspace can
   set the folders and default agents for new chats started in it. Your own
   agents running on this computer can create, rename and remove workspaces,
   move conversations into them and reorder the sidebar's sections for you.

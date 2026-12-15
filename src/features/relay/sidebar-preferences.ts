@@ -421,6 +421,19 @@ export function workspaceSectionOrder(
   return [...order, ...home.filter((key) => available.has(key))];
 }
 
+/** Workspaces in the order the sidebar shows them, for every workspace list. */
+export function orderedWorkspaces(
+  groups: Pick<SidebarGroups, "sections" | "sectionOrder"> | undefined,
+): SidebarGroups["sections"] {
+  const byKey = new Map(
+    (groups?.sections ?? []).map((group) => [`group:${group.id}`, group]),
+  );
+  return workspaceSectionOrder(groups).flatMap((key) => {
+    const group = byKey.get(key);
+    return group ? [group] : [];
+  });
+}
+
 export function validWorkspaceSectionOrder(value: unknown): value is string[] {
   return (
     Array.isArray(value) &&

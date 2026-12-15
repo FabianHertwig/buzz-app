@@ -549,7 +549,7 @@ test("collapsing a workspace waits for its rename save before hiding the editor"
   await page.goto(app.origin);
   await newChat(page);
   await row(page, alpha).click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Move to…", exact: true }).hover();
+  await page.getByRole("menuitem", { name: "Move to", exact: true }).hover();
   await page
     .getByRole("menuitem", { name: "Create new…", exact: true })
     .click();
