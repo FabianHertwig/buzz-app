@@ -1046,6 +1046,14 @@ An agent can list the wake-ups its watches and timers have running, queued or
 held in this copy of the app with `wake_list`. It can cancel a waiting event or
 timer wake-up with `wake_cancel`. The list lives in memory and is gone when the
 app quits.
+A plugin can offer an agent controller. For an agent set to one, the controller
+first decides its watch and timer wake-ups and every @mention, yours included:
+start a turn, leave it to built-in delivery, drop it, or handle it itself, for
+example by running a function. Messages a plugin delivers for you and plugin
+wake-ups don't reach it. A dropped or handled wake-up starts no session, and a timer
+occurrence handled or dropped that way still counts as used, as if it ran. If
+the controller doesn't answer, or its plugin is removed, the wake-up goes on as
+built in or starts a turn.
 **Settings → Plugins → Attention** turns it off for all your local agents;
 mentions still work.
 A remote agent's Attention runs on its host. When the host shows it to you, the

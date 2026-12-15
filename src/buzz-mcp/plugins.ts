@@ -2,6 +2,7 @@
 // asks the person using Buzz to install, update, enable or remove one. Only
 // the desktop app has plugins to manage; elsewhere the tools refuse.
 import type { PluginRequestAction } from "../plugins/requests";
+import { READ_ONLY_TOOLS } from "./read-only-tools";
 import type { BuzzClient, Context } from "./client";
 import { type BuzzToolName, TOOL_TITLES } from "./tool-titles";
 import type { Tool } from "./tools";
@@ -16,6 +17,7 @@ const tool = (
   name,
   title: TOOL_TITLES[name],
   description,
+  ...(READ_ONLY_TOOLS.has(name) ? { annotations: { readOnlyHint: true } } : {}),
   inputSchema: {
     type: "object",
     properties,

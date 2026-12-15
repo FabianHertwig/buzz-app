@@ -25,10 +25,12 @@ export type ControllerDecision =
   | Readonly<{ type: "handled"; summary?: string }>;
 
 /** The wakes a controller decides. Plugin wakes and the owner's delivered
- * mentions don't come here; timers come in a later change. */
+ * mentions don't come here. A timer brings no message: `default` or `turn`
+ * starts its turn, and `handled` means the controller did its work, such as
+ * running a function in place of the turn. */
 export type RoutedTrigger = Extract<
   Trigger,
-  { type: "mention" | "watch" | "catch-up" | "source" }
+  { type: "mention" | "watch" | "catch-up" | "source" | "timer" }
 >;
 
 export type ControllerInput = Readonly<{
@@ -38,11 +40,19 @@ export type ControllerInput = Readonly<{
     pubkey: string;
     /** The agent's community, as its relay URL. */
     relay: string;
+    /** Whether tool protection is on for the agent: its controller can't
+     * call tools then, and must not run anything for it outside that
+     * protection either. */
+    protected: boolean;
+    /** Whether tool protection is on now; check it right before running
+     * anything for the agent outside the host. */
+    protectedNow?(): boolean;
   }>;
   trigger: RoutedTrigger;
   /** Aborts when the wake is no longer wanted, its time is up, the owner
-   * chooses a controller again, custody goes to another copy of the app or
-   * the agent's runs end. A controller must not act after it aborts. */
+   * chooses a controller again, the controller is removed, custody goes to
+   * another copy of the app, the agent's runs end or it has answered. A
+   * controller must not act after it aborts. */
   signal: AbortSignal;
   /** Host only: the controller did something the agent would see, such as
    * calling tool `name`, so a failure can't count as `default`. */
@@ -61,9 +71,12 @@ export type FallbackTurn = Readonly<{
 }>;
 /** A decision as the host applies it: the controller's answer, with the turn
  * to start instead if that answer goes stale after it called tools, or the
- * host's turn because it acted and then didn't answer. */
+ * host's turn because it acted and then didn't answer. `interrupted` marks
+ * the host's stand-in when its say was ended from outside (a pause, a
+ * removal) before it answered or called anything: no verdict at all. */
 export type Decided =
-  | (ControllerDecision & Readonly<{ ifStale?: FallbackTurn }>)
+  | (ControllerDecision &
+      Readonly<{ ifStale?: FallbackTurn; interrupted?: true }>)
   | FallbackTurn;
 
 export type AgentController = Readonly<{
@@ -71,8 +84,44 @@ export type AgentController = Readonly<{
   id: string;
   title: string;
   description?: string;
+  /** What a failure, timeout or invalid answer counts as: `default`
+   * (built-in delivery, a watch's classifier included), or `turn` for a
+   * controller that replaces classifiers. */
+  failure?: "default" | "turn";
   route(
     input: ControllerInput,
+  ): Promise<ControllerDecision> | ControllerDecision;
+}>;
+
+/** A Buzz tool's answer to a controller: its text, and whether it failed. */
+export type ControllerToolResult = Readonly<{ text: string; isError: boolean }>;
+
+/** Buzz tools a plugin's controller calls as the agent, while it decides. */
+export type ControllerTools = Readonly<{
+  /** Calls Buzz tool `name` as the agent, as the agent's own session would,
+   * in `where`'s conversation when given: the agent's tool set,
+   * plugin-added tools included, except the ones only its own turns get
+   * (settings, Bestie, workspace, plugin management and handoff). A tool
+   * that needs a conversation, such as one that posts, needs `where`.
+   * Rejects once the decision's signal aborts. */
+  callTool(
+    name: string,
+    args?: Readonly<Record<string, unknown>>,
+    where?: Readonly<{ channel?: string; root?: string }>,
+  ): Promise<ControllerToolResult>;
+}>;
+
+/** A controller as a plugin registers it, with `ctx.agents.registerController`.
+ * Its `id` is local to the plugin: the host stores `<plugin id>/<id>`. */
+export type PluginController = Readonly<{
+  id: string;
+  title: string;
+  description?: string;
+  /** What its failure counts as; see `AgentController.failure`. */
+  failure?: "default" | "turn";
+  route(
+    input: Omit<ControllerInput, "acted"> &
+      Readonly<{ tools: ControllerTools }>,
   ): Promise<ControllerDecision> | ControllerDecision;
 }>;
 
@@ -85,7 +134,8 @@ export const routedTrigger = (trigger: Trigger): trigger is RoutedTrigger =>
   trigger.type === "mention" ||
   trigger.type === "watch" ||
   trigger.type === "catch-up" ||
-  trigger.type === "source";
+  trigger.type === "source" ||
+  trigger.type === "timer";
 
 /** A controller's decision, never rejecting: a failure, a timeout, an abort
  * or an invalid answer is `default`, unless the controller had already acted.
@@ -99,14 +149,27 @@ export async function decide(
 ): Promise<Decided> {
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(), timeoutMs);
-  const both = AbortSignal.any([signal, deadline.signal]);
+  // Aborted however the decision ends, so nothing it was given (its tools)
+  // works once it has answered.
+  const ended = new AbortController();
+  const both = AbortSignal.any([signal, deadline.signal, ended.signal]);
   const acted = new Set<string>();
   const turn = (why: string): FallbackTurn => ({
     type: "turn",
     note: `The agent's controller ${why} after calling ${[...acted].join(", ")}. Those calls may have taken effect: check before repeating them.`,
     fallback: true,
   });
-  const fallback = (why: string): Decided => (acted.size ? turn(why) : DEFAULT);
+  const fallback = (why: string): Decided =>
+    acted.size
+      ? turn(why)
+      : controller.failure === "turn"
+        ? // Not the host's fallback: nothing was done, so once stale it
+          // counts as `default` like any answer.
+          {
+            type: "turn",
+            note: `The agent's controller ${why}, so this wake starts a turn.`,
+          }
+        : DEFAULT;
   try {
     // Listening before `route` runs: it may end its own say as it runs,
     // such as by removing its registration.
@@ -127,10 +190,13 @@ export async function decide(
       ),
       stopped,
     ]);
-    if (answer === undefined)
-      return fallback(
-        deadline.signal.aborted ? "ran out of time" : "was stopped",
-      );
+    if (answer === undefined) {
+      if (deadline.signal.aborted) return fallback("ran out of time");
+      const stood = fallback("was stopped");
+      return !acted.size && signal.aborted && !("fallback" in stood)
+        ? { ...stood, interrupted: true }
+        : stood;
+    }
     if (!valid(answer)) return fallback("answered something invalid");
     // Kept in case the answer is stale by the time it applies, so the agent
     // still hears of the calls.
@@ -145,6 +211,7 @@ export async function decide(
     return fallback("failed");
   } finally {
     clearTimeout(timer);
+    ended.abort();
   }
 }
 

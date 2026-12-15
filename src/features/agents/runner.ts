@@ -451,6 +451,10 @@ type Job = {
   sourceCurrent?: () => boolean;
   /** The id wake_list gave it; its copies keep it, from queue to turn. */
   wake?: string;
+  /** A due timer's occurrence not yet counted: when it fell due, which its
+   * wake id names. `spendTimer` counts it, once, as it starts or as its
+   * controller's verdict applies. */
+  occurrence?: number | undefined;
   /** Links the admitted fire to its eventual harness handoff. */
   attentionFire?: string;
   guardedWake?: {
@@ -610,6 +614,9 @@ type Deciding = Readonly<{
    * once it first waits, queued behind other wakes or not, so waits run
    * side by side rather than one after another. */
   deadline?: number | undefined;
+  /** The custody generation it began in: confirmed custody lost since
+   * voids what it decided (`lostTo`). */
+  custody: number;
 };
 type Runner = {
   /** Whether recovery began before this agent's harness was available. */
@@ -735,6 +742,23 @@ type Runner = {
   /** Wakes the agent's controller is deciding, mentions and attention jobs:
    * each the one record of the controller's say over its wake. */
   readonly decisions: Set<Deciding>;
+  /** Controller verdicts on timer occurrences, by occurrence wake id, kept
+   * until the occurrence counts: a decided occurrence that can't apply yet
+   * (paused, its channel unconfirmed, a change saving) stays due rather
+   * than queued, and once it can, it applies its verdict without asking
+   * again. Only for the timer object, attention epoch and controller
+   * choice it was given under (`keptVerdict`). */
+  readonly decidedTimers: Map<
+    string,
+    {
+      object: AttentionObject;
+      epoch: number;
+      controller: AgentController;
+      choice: object | undefined;
+      registration: object | undefined;
+      decided: Decided;
+    }
+  >;
   compiled?: {
     attention: Agent["attention"];
     watches: readonly CompiledWatch[];
@@ -1625,6 +1649,7 @@ export class AgentRunners {
         }
         this.dropMentions(runner);
         this.dropWatchWork(runner);
+        runner.decidedTimers.clear();
       }
     // Turns kept for a sign-in are offered now, as a restart would offer
     // them: held again, they are checked against what is saved like any
@@ -2356,6 +2381,7 @@ export class AgentRunners {
       undecided: new Set(),
       mentionsDecided: Promise.resolve(),
       decisions: new Set(),
+      decidedTimers: new Map(),
     };
   }
   private passUnderway(runner: Runner, lane: PassLane) {
@@ -4490,6 +4516,14 @@ export class AgentRunners {
       name: agent.name,
       pubkey: agent.pubkey,
       relay: agent.relay,
+      protected: !!agent.protection,
+      // Read again before anything runs outside the host, as protection
+      // can be turned on while a controller decides.
+      // Unknown, as during a reload in place, counts as protected.
+      protectedNow: () => {
+        const now = this.host.ready(agent.key);
+        return now ? !!now.protection : true;
+      },
     };
   }
   /** Whether `controller` still decides for the agent under the choice
@@ -4535,6 +4569,7 @@ export class AgentRunners {
    * settles, as a classified one is. A controller chosen again or removed
    * loses its say too, and its wake goes on as `default`. */
   private revalidate(runner: Runner) {
+    for (const id of runner.decidedTimers.keys()) this.keptVerdict(runner, id);
     for (const deciding of runner.decisions) {
       if (this.voided(runner, deciding.job)) {
         this.cancelled.add(deciding.job);
@@ -4572,13 +4607,20 @@ export class AgentRunners {
   private async settle(runner: Runner, deciding: Deciding) {
     for (;;) {
       if (this.gone(runner, deciding)) return false;
-      if (deciding.live()) {
+      // A timer's verdict counts its occurrence, which waits for an
+      // attention change saving to land (it may rearm or remove it).
+      const saving =
+        deciding.job.trigger.type === "timer" && this.host.changing(runner.key);
+      if (deciding.live() && !saving) {
         deciding.deadline = undefined;
         return true;
       }
       deciding.deadline ??= Date.now() + CONTROLLER_DECISION_MS;
       const left = deciding.deadline - Date.now();
-      if (!this.host.agent(runner.key)?.attentionPending || left <= 0)
+      if (
+        !(saving || this.host.agent(runner.key)?.attentionPending) ||
+        left <= 0
+      )
         return false;
       await new Promise<void>((resolve) => {
         const woken = () => {
@@ -4620,6 +4662,8 @@ export class AgentRunners {
     trigger: RoutedTrigger,
     controller: AgentController,
     live: () => boolean,
+    /** Custody this copy already holds, claimed by `drain` as it took it. */
+    claimed = false,
   ) {
     const lifetime = runner.controller.signal;
     const authority = new AbortController();
@@ -4632,6 +4676,7 @@ export class AgentRunners {
       controller,
       choice: this.host.choice?.(agent),
       registration: this.host.registration?.(agent),
+      custody: this.custodyGeneration(runner.key),
       authority,
       live,
       done: () => {
@@ -4641,35 +4686,60 @@ export class AgentRunners {
     };
     runner.decisions.add(deciding);
     const decision = (async (): Promise<Decided | undefined> => {
-      const held = await this.claim(runner);
+      const held = claimed || (await this.claim(runner));
       if (held === false) this.cancelled.add(job);
       if (held === false || !(await this.settle(runner, deciding)))
         return undefined;
       if (held === undefined || !this.authorized(runner, deciding))
         return { type: "default" };
-      // Only the choice as saved, read now: what this copy loaded may be
-      // stale, as another copy may have changed it.
       // Bounded as any step is: by the decision time limit, and by its say
       // ending meanwhile.
-      let stop = () => {};
+      const bounded = (read: Promise<boolean>) => {
+        let stop = () => {};
+        return Promise.race([
+          read.catch(() => undefined),
+          new Promise<undefined>((resolve) => {
+            const end = () => resolve(undefined);
+            const timer = setTimeout(end, CONTROLLER_DECISION_MS);
+            const signal = deciding.authority.signal;
+            signal.addEventListener("abort", end, { once: true });
+            stop = () => {
+              clearTimeout(timer);
+              signal.removeEventListener("abort", end);
+            };
+          }),
+        ]).finally(() => stop());
+      };
+      // Another copy that held the agent may have run this occurrence since
+      // this copy read the record, so it is checked before the controller can
+      // act on it, as it is again before a turn's handoff. Unread, it goes on
+      // as `default`, and that later check decides.
+      if (trigger.type === "timer" && this.host.durableTimerHandoff) {
+        const { slug, timer } = trigger;
+        const moved = await bounded(
+          Promise.resolve(
+            this.adoptSavedTimer(
+              agent.key,
+              slug,
+              timerState(timer, this.host.timers(agent.key)[slug], seconds()),
+            ) ?? false,
+          ),
+        );
+        if (moved || !(await this.settle(runner, deciding))) return undefined;
+        if (moved === undefined || !this.authorized(runner, deciding))
+          return { type: "default" };
+      }
+      // Only the choice as saved, read now: what this copy loaded may be
+      // stale, as another copy may have changed it.
       const saved = this.host.choiceSaved
-        ? await Promise.race([
-            this.host.choiceSaved(agent, controller).catch(() => false),
-            new Promise<false>((resolve) => {
-              const end = () => resolve(false);
-              const timer = setTimeout(end, CONTROLLER_DECISION_MS);
-              const signal = deciding.authority.signal;
-              signal.addEventListener("abort", end, { once: true });
-              stop = () => {
-                clearTimeout(timer);
-                signal.removeEventListener("abort", end);
-              };
-            }),
-          ]).finally(() => stop())
+        ? await bounded(this.host.choiceSaved(agent, controller))
         : true;
       if (!(await this.settle(runner, deciding))) return undefined;
       if (!saved || !this.authorized(runner, deciding))
         return { type: "default" };
+      // Another save finishing ahead of those reads may have taken a timer's
+      // newer run state from the file, leaving nothing for them to take.
+      if (!this.occurrenceDue(runner, agent, job)) return undefined;
       return decide(
         controller,
         {
@@ -4691,7 +4761,7 @@ export class AgentRunners {
     decided: Decided,
   ): ControllerDecision {
     if ("fallback" in decided) return decided;
-    const { ifStale, ...answer } = decided;
+    const { ifStale, interrupted: _, ...answer } = decided;
     if (this.authorized(runner, deciding)) return answer;
     return ifStale ?? { type: "default" };
   }
@@ -4833,11 +4903,13 @@ export class AgentRunners {
     agent: Agent,
     job: Job,
     controller: AgentController,
+    /** Custody `drain` claimed as it took a due timer. */
+    claimed = false,
   ) {
     const { trigger } = job;
     if (!routedTrigger(trigger) || trigger.type === "mention")
       return this.proceed(runner, agent, job);
-    const interest = trigger.watch.interest_id;
+    const interest = interestOf(trigger) as string;
     const slots = Math.max(1, classifications(trigger));
     if (!this.fits(runner, 0, [interest], slots)) {
       if (trigger.type !== "source")
@@ -4848,6 +4920,14 @@ export class AgentRunners {
     }
     runner.classifying += slots;
     if (trigger.type === "source") this.sourceJobs.set(job, agent.key);
+    // A timer the controller may handle in place of its turn holds its
+    // Interest's lane meanwhile, as the turn would, so nothing else in that
+    // Interest runs beside it.
+    const lane = trigger.type === "timer" ? `interest/${interest}` : undefined;
+    if (lane) {
+      runner.busy.add(lane);
+      this.noteWorking();
+    }
     const count = (by: number) => {
       const next = (runner.classifyingIn.get(interest) ?? 0) + by;
       if (next) runner.classifyingIn.set(interest, next);
@@ -4865,6 +4945,7 @@ export class AgentRunners {
       trigger,
       controller,
       live,
+      claimed,
     );
     // As in `classified`: cancelled, it gives back its queue and Interest
     // room at once, and keeps its in-flight places until it settles.
@@ -4875,6 +4956,8 @@ export class AgentRunners {
       count(-1);
       runner.classifyingJobs.delete(job);
       deciding.authority.abort();
+      // A timer's wake waiting in `settle` hears its cancel at once.
+      deciding.resume?.();
     };
     let held = true;
     // Set below: classifier calls a `default` answer started.
@@ -4890,6 +4973,11 @@ export class AgentRunners {
         runner.classifying -= slots;
       };
       void classifying.then(free, free);
+      if (lane) {
+        runner.busy.delete(lane);
+        this.noteWorking();
+        void this.drain(runner);
+      }
     };
     // Listed, and classified, while its attention is read again too.
     const applies = () => this.pendingOrLive(runner, deciding);
@@ -4901,9 +4989,10 @@ export class AgentRunners {
     // A `default` answer's classifier starts as soon as it comes, on the
     // calls this job holds, so wakes classify side by side; its result
     // applies in arrival order below.
-    const classifier = trigger.watch.classifier
-      ? { ...job, trigger }
-      : undefined;
+    const classifier =
+      trigger.type !== "timer" && trigger.watch.classifier
+        ? { ...job, trigger }
+        : undefined;
     const early = decision
       .then((decided) =>
         classifier &&
@@ -4926,10 +5015,40 @@ export class AgentRunners {
       try {
         await previous;
         const decided = await decision;
-        if (!decided || !(await this.settle(runner, deciding))) return;
+        if (!decided) return;
+        // A timer's verdict is kept for its occurrence as soon as it comes,
+        // so no wait below (a slow save, a reload, a pause) throws it away:
+        // the occurrence stays due and applies it when next selected. Not
+        // kept once counted (a cancel), or after confirmed custody lost
+        // since; a replaced timer's is forgotten (`keptVerdict`).
+        const occurrence =
+          trigger.type === "timer" && job.wake && job.matched
+            ? job.wake
+            : undefined;
+        if (
+          occurrence &&
+          job.matched &&
+          job.occurrence !== undefined &&
+          this.custodyGeneration(runner.key) === deciding.custody &&
+          // A say ended from outside before it answered or did anything
+          // (a pause, a removal) gave no verdict, whatever its failure
+          // policy: the occurrence is asked again.
+          !("interrupted" in decided && decided.interrupted)
+        )
+          runner.decidedTimers.set(occurrence, {
+            object: job.matched.object,
+            epoch: job.matched.epoch,
+            controller: deciding.controller,
+            choice: deciding.choice,
+            registration: deciding.registration,
+            decided,
+          });
+        if (!(await this.settle(runner, deciding))) return;
         const verdict = this.verdict(runner, deciding, decided);
         if (verdict.type === "drop" || verdict.type === "handled") {
           this.logDecision(controller, agent, trigger, verdict);
+          // Its occurrence ran, without a turn.
+          if (trigger.type === "timer") this.timerHandled(runner, agent, job);
           return;
         }
         let next: Job | undefined =
@@ -4959,6 +5078,13 @@ export class AgentRunners {
         // Given back first, so what it held is free for the job itself.
         unreserve();
         queued = this.enqueue(runner, next);
+        // A timer's occurrence is already counted: it would have started at
+        // once with no controller, so it waits in its lane rather than be lost.
+        if (!queued && trigger.type === "timer") {
+          runner.queues.watch.push(next);
+          void this.drain(runner);
+          queued = true;
+        }
         if (!queued)
           console.warn(
             `Agent ${agent.name} could not queue a wake its controller passed`,
@@ -4972,6 +5098,34 @@ export class AgentRunners {
       }
     })();
     return true;
+  }
+  /** Removes a timer whose occurrence this job was once it is spent, as
+   * after its final turn, or after its controller handled or dropped it. */
+  private async removeSpent(agent: Agent, job: Job, custody: number) {
+    const { trigger } = job;
+    const object = job.matched?.object;
+    if (trigger.type !== "timer" || !object) return;
+    await this.reminderSave(
+      agent.key,
+      custody,
+      object.slug,
+      (record) =>
+        record.attention[object.slug] === object &&
+        timerSpent(
+          trigger.timer,
+          timerState(
+            trigger.timer,
+            record.timers?.[object.slug],
+            Math.floor(Date.now() / 1000),
+          ),
+          Math.floor(Date.now() / 1000),
+        )
+          ? setAttention(record, object.slug, null)
+          : record,
+      { slug: object.slug, head: job.matched?.revision },
+      false,
+      { actor: "automatic", reason: "Final timer turn completed" },
+    );
   }
   /** Keeps a live event of a watch catching up until it has, as Janet stages
    * them. Past Janet's bounds the watch stops waiting: what it kept goes on
@@ -5489,39 +5643,26 @@ export class AgentRunners {
       if (!next || state.nextDue < next.state.nextDue)
         next = { slug: object.slug, timer, object, state };
     }
-    const ran = next && {
-      ...next.state,
-      used: next.state.used + 1,
-      nextDue: nextOccurrence(next.timer, now),
-    };
-    if (next && ran && !this.host.durableTimerHandoff)
-      changed = {
-        ...changed,
-        [next.slug]: { seen: timers[next.slug], next: ran },
-      };
     if (Object.keys(changed).length) this.host.progress(agent.key, changed);
-    if (!next || !ran) return undefined;
+    if (!next) return undefined;
     const { slug, timer, object } = next;
     const interest = agent.attention[`interest/${timer.interest_id}`]?.value;
     return {
       wake: timerWakeId(slug, next.state.nextDue),
-      ...(this.host.durableTimerHandoff && {
-        timerHandoff: {
-          due: next.state,
-          next: {
-            ...ran,
-            delivery: "handing-off" as const,
-            [timerHandoffId]: Symbol(),
-          },
-        },
-      }),
       trigger: {
         type: "timer",
         slug,
         timer,
         ...(interest?.type === "interest" ? { interest } : {}),
-        spent: timerSpent(timer, ran, ran.nextDue),
+        // Whether this is its last occurrence, as its controller sees it;
+        // set again as it starts (`spendTimer`).
+        spent: timerSpent(
+          timer,
+          { ...next.state, used: next.state.used + 1 },
+          nextOccurrence(timer, now),
+        ),
       },
+      occurrence: next.state.nextDue,
       matched: {
         object,
         epoch: runner.epoch,
@@ -5813,6 +5954,272 @@ export class AgentRunners {
       : undefined;
   }
 
+  /** Whether a timer job's occurrence is still the one due: its timer is
+   * the same object, on and unpaused, and has neither run nor been rearmed
+   * since. Counted already, it stands as it is. */
+  private occurrenceDue(
+    runner: Runner,
+    agent: Agent,
+    job: Job,
+    /** Only what is known for sure: a listing while its attention is read
+     * again keeps it, as long as nothing replaced it. */
+    known = false,
+  ) {
+    const { trigger } = job;
+    if (trigger.type !== "timer") return true;
+    if (job.occurrence === undefined) return true;
+    if (known) {
+      if (
+        agent.attentionEnabled &&
+        agent.attention[trigger.slug] !== job.matched?.object
+      )
+        return false;
+    } else if (!this.stillCurrent(runner, job)) return false;
+    const now = seconds();
+    const state = timerState(
+      trigger.timer,
+      this.host.timers(agent.key)[trigger.slug],
+      now,
+    );
+    return (
+      state.nextDue === job.occurrence &&
+      now >= state.nextDue &&
+      !timerSpent(trigger.timer, state, now)
+    );
+  }
+  /** Whether a timer occurrence can't be counted right now, though it may
+   * be soon: a change to the agent's attention is saving, its attention
+   * isn't read (loading, or its channel unreadable), or this copy's custody
+   * isn't confirmed. */
+  private timerWaits(runner: Runner, agent: Agent) {
+    return (
+      this.host.changing(agent.key) ||
+      !agent.attentionEnabled ||
+      runner.activityClaimed === false ||
+      !runner.mayHold
+    );
+  }
+  /** The state a timer job's occurrence counts from now: "wait" when it
+   * can't count yet but may soon (`timerWaits`, or an earlier start of it is
+   * still being put back), undefined when it is gone (`occurrenceDue`). */
+  private countable(runner: Runner, agent: Agent, job: Job) {
+    const { trigger } = job;
+    if (trigger.type !== "timer") return undefined;
+    if (this.timerWaits(runner, agent)) return "wait";
+    if (!this.occurrenceDue(runner, agent, job)) return undefined;
+    const now = seconds();
+    const saved = this.host.timers(agent.key)[trigger.slug];
+    const state = timerState(trigger.timer, saved, now);
+    const object = agent.attention[trigger.slug];
+    if (object && this.retryWaits(agent.key, object, state, now)) return "wait";
+    return { saved, state };
+  }
+  /** A timer job as it starts, the one place its occurrence counts as run
+   * by a turn: still due, with its connection and delivery channel confirmed
+   * as for a newly due timer. Its next occurrence falls due an interval from
+   * now. Where handoffs are durable the job carries its count
+   * (`timerHandoff`), saved as the turn is handed off and put back if it
+   * never starts; any verdict kept for it (`decidedTimers`) lasts until it
+   * does. "wait" when it can't be counted yet but may be soon; undefined
+   * when it is gone. Either way its occurrence stays due. */
+  private spendTimer(
+    runner: Runner,
+    agent: Agent,
+    job: Job,
+  ): Job | "wait" | undefined {
+    const { trigger } = job;
+    if (trigger.type !== "timer" || job.occurrence === undefined) return job;
+    const from = this.countable(runner, agent, job);
+    if (!from || from === "wait") return from;
+    const { timer, slug } = trigger;
+    if (
+      this.host.online?.(agent) === false ||
+      (timer.channel &&
+        this.host.member(agent, { tags: [["h", timer.channel]] }) !== true)
+    )
+      return "wait";
+    const ran = {
+      ...from.state,
+      used: from.state.used + 1,
+      nextDue: nextOccurrence(timer, seconds()),
+    };
+    const durable = this.host.durableTimerHandoff;
+    if (!durable) {
+      runner.decidedTimers.delete(timerWakeId(slug, job.occurrence));
+      this.host.progress(agent.key, {
+        [slug]: { seen: from.saved, next: ran },
+      });
+    }
+    job.occurrence = undefined;
+    return {
+      ...job,
+      occurrence: undefined,
+      ...(durable && {
+        timerHandoff: {
+          due: from.state,
+          next: {
+            ...ran,
+            delivery: "handing-off" as const,
+            [timerHandoffId]: Symbol(),
+          },
+        },
+      }),
+      trigger: { ...trigger, spent: timerSpent(timer, ran, ran.nextDue) },
+    };
+  }
+  /** Counts a timer job's occurrence as run without a turn, as when it is
+   * cancelled or its controller handled it, with the wait for its save where
+   * handoffs are durable. "wait" and undefined as for `spendTimer`. */
+  private skipTimer(
+    runner: Runner,
+    agent: Agent,
+    job: Job,
+    wake: WakeSummary,
+  ): { pending?: PutBack } | "wait" | undefined {
+    const { trigger } = job;
+    if (trigger.type !== "timer" || job.occurrence === undefined) return {};
+    const from = this.countable(runner, agent, job);
+    if (!from || from === "wait") return from;
+    job.occurrence = undefined;
+    return this.skipOccurrence(
+      runner,
+      agent.key,
+      trigger.slug,
+      trigger.timer,
+      from,
+      wake,
+    );
+  }
+  /** Counts the due occurrence `from.state` as run without a turn. Saved
+   * onto the record where handoffs are durable, it stays held until it is, so
+   * reading the record meanwhile can't bring it back. */
+  private skipOccurrence(
+    runner: Runner,
+    key: AgentKey,
+    slug: string,
+    timer: TimerWatch,
+    from: { saved: TimerState | undefined; state: TimerState },
+    wake: WakeSummary,
+  ): { pending?: PutBack } {
+    const { saved, state } = from;
+    const nextDue = nextOccurrence(timer, seconds());
+    if (!this.host.durableTimerHandoff) {
+      runner.decidedTimers.delete(wake.id);
+      this.host.progress(key, {
+        [slug]: {
+          seen: saved,
+          next: { ...state, used: state.used + 1, nextDue },
+        },
+      });
+      return {};
+    }
+    const pending: PutBack = {
+      due: state,
+      skipped: true,
+      cancelled: cancelling(wake),
+    };
+    this.forgetOnceSpent(runner, pending);
+    const hold = putBackKey(key, slug);
+    this.puttingBack.set(hold, pending);
+    void this.spendCancelled(
+      runner,
+      key,
+      this.custodyGeneration(key),
+      slug,
+      pending,
+      { timer, nextDue },
+      () => {},
+    ).finally(() => {
+      if (this.puttingBack.get(hold) !== pending) return;
+      this.puttingBack.delete(hold);
+      this.wake(key);
+    });
+    return { pending };
+  }
+  /** Keeps the verdict on a skipped occurrence until it is spent: one that
+   * comes back applies it again rather than ask its controller twice. */
+  private forgetOnceSpent(runner: Runner, { cancelled }: PutBack) {
+    void cancelled?.answer.then((spent) => {
+      if (spent) runner.decidedTimers.delete(cancelled.wake.id);
+    });
+  }
+  /** The verdict kept for timer occurrence `id`, while its timer is still
+   * the object, in the attention epoch, it was given for, as `verdict`
+   * would give it now: its controller still choosing, or else its
+   * `ifStale` answer, or an acted fallback's turn. Otherwise forgotten, so
+   * the occurrence goes on as with no verdict. */
+  private keptVerdict(
+    runner: Runner,
+    id: string,
+  ): ControllerDecision | undefined {
+    const kept = runner.decidedTimers.get(id);
+    if (!kept) return undefined;
+    const agent = this.host.agent(runner.key);
+    const forget = () => {
+      runner.decidedTimers.delete(id);
+      return undefined;
+    };
+    // Not read now, nothing confirms the timer changed.
+    if (
+      agent?.attentionEnabled &&
+      (kept.epoch !== runner.epoch ||
+        agent.attention[kept.object.slug] !== kept.object)
+    )
+      return forget();
+    const { decided } = kept;
+    if ("fallback" in decided) return decided;
+    // Who decides isn't known while Attention isn't read or the agent
+    // isn't ready (a resync): kept, it applies nothing until it is.
+    if (!agent?.attentionEnabled || !this.host.ready(runner.key))
+      return undefined;
+    const { ifStale, interrupted: _, ...answer } = decided;
+    if (
+      this.stillControls(
+        runner.key,
+        kept.controller,
+        kept.choice,
+        kept.registration,
+      )
+    )
+      return answer;
+    return ifStale ?? forget();
+  }
+  /** Applies a controller verdict that runs no turn to a timer occurrence:
+   * it counts, and a spent timer goes, as after its final turn. Whether it
+   * counted; one that can't yet keeps its verdict (`decidedTimers`). */
+  private timerHandled(runner: Runner, agent: Agent, job: Job) {
+    const wake = summary(job.trigger);
+    if (!wake) return false;
+    const custody = this.custodyGeneration(agent.key);
+    const skipped = this.skipTimer(runner, agent, job, {
+      id: this.wakeId(job),
+      ...wake,
+      state: "queued",
+    });
+    if (!skipped || skipped === "wait") return false;
+    void Promise.resolve(skipped.pending?.cancelled?.answer ?? true)
+      .then((spent) =>
+        spent ? this.removeSpent(agent, job, custody) : undefined,
+      )
+      .catch((error) =>
+        console.warn("Completed subscription was not removed", error),
+      );
+    return true;
+  }
+  /** Why a cancel of an uncounted timer occurrence of Interest
+   * `interest` must be refused now, as its occurrence can't be counted:
+   * its Interest is paused, or `timerWaits`. */
+  private timerCancelRefusal(runner: Runner, agent: Agent, interest: string) {
+    if (interestPaused(agent.attention, interest))
+      return "Its Interest is paused.";
+    if (this.timerWaits(runner, agent))
+      return (
+        this.wakesPaused(runner, agent) ??
+        "An attention change is saving, or this copy's hold on the agent isn't confirmed."
+      );
+    return undefined;
+  }
+
   /** The id wake_list gives a waiting job, stable while it waits. */
   private wakeId(job: Job) {
     job.wake ??= `wake-${bytesToHex(crypto.getRandomValues(new Uint8Array(6)))}`;
@@ -5853,8 +6260,14 @@ export class AgentRunners {
     const ready = this.host.ready(key);
     const add = (job: Job, state: WakeSummary["state"], reason?: string) => {
       const wake = summary(job.trigger);
-      // One its watch's change, removal or pause voided never runs.
-      if (!wake || !this.current(runner, ready ?? agent, job)) return;
+      // One its watch's change, removal or pause voided never runs, nor a
+      // timer occurrence since rearmed or run.
+      if (
+        !wake ||
+        !this.current(runner, ready ?? agent, job) ||
+        !this.occurrenceDue(runner, ready ?? agent, job, true)
+      )
+        return;
       wakes.push({
         id: this.wakeId(job),
         ...wake,
@@ -5923,6 +6336,13 @@ export class AgentRunners {
       [...runner.active.values()].map(({ job }) => job.wake),
     );
     const due: WakeSummary[] = [];
+    // An occurrence its controller holds, or that waits in a queue, is
+    // listed there, once.
+    const pending = new Set(
+      [...runner.classifyingJobs.keys(), ...runner.queues.watch]
+        .filter((job) => job.trigger.type === "timer")
+        .map((job) => job.wake),
+    );
     for (const object of Object.values(agent.attention)) {
       const timer = object.value;
       if (timer.type !== "timer" || !timer.enabled) continue;
@@ -5969,8 +6389,10 @@ export class AgentRunners {
                         `Waits for one of the ${INTEREST_LANES} attention lanes.`,
                       ]
                     : ["queued", undefined];
+      const id = timerWakeId(object.slug, state.nextDue);
+      if (pending.has(id)) continue;
       due.push({
-        id: timerWakeId(object.slug, state.nextDue),
+        id,
         watch: object.slug.replace(/^watch\//, ""),
         interest_id: interest,
         kind: "timer",
@@ -6096,6 +6518,54 @@ export class AgentRunners {
         "invalid-operation",
         `wake ${id} is a source wake; disable its watch instead`,
       );
+    // A timer occurrence its controller is deciding, or that waits in its
+    // lane, is already counted: cancelling drops that job.
+    const pendingTimer =
+      listed?.kind === "timer"
+        ? ([...runner.classifyingJobs.keys()].find((job) => job.wake === id) ??
+          runner.queues.watch.find((job) => job.wake === id))
+        : undefined;
+    if (pendingTimer) {
+      // Cancelled, its occurrence counts as run. Whenever it can't be
+      // counted right now (`timerCancelRefusal`) the cancel is refused and
+      // the wake stays listed, so it can't run again after; one whose
+      // occurrence is no longer due is just dropped.
+      const { trigger } = pendingTimer;
+      let refused: string | undefined;
+      let pending: PutBack | undefined;
+      if (trigger.type === "timer" && pendingTimer.occurrence !== undefined) {
+        refused = this.timerCancelRefusal(
+          runner,
+          agent,
+          trigger.timer.interest_id,
+        );
+        if (!refused) {
+          const skipped = this.skipTimer(
+            runner,
+            agent,
+            pendingTimer,
+            listed as WakeSummary,
+          );
+          if (skipped === "wait")
+            refused =
+              this.wakesPaused(runner, agent) ??
+              "Its occurrence can't be counted yet.";
+          else pending = skipped?.pending;
+        }
+      }
+      if (refused)
+        throw new AttentionError(
+          "invalid-operation",
+          `can't cancel wake ${id} now: ${refused} If it is still listed once that clears, cancel it again.`,
+        );
+      this.cancelled.add(pendingTimer);
+      runner.classifyingJobs.get(pendingTimer)?.release();
+      const queued = runner.queues.watch.indexOf(pendingTimer);
+      if (queued >= 0) runner.queues.watch.splice(queued, 1);
+      this.admit(runner);
+      void this.drain(runner);
+      return { wake: listed as WakeSummary, ...(pending && { pending }) };
+    }
     if (listed?.kind === "timer") {
       const slug = `watch/${listed.watch}`;
       const timer = agent.attention[slug]?.value;
@@ -6104,63 +6574,38 @@ export class AgentRunners {
         throw new AttentionError("not-found", `no wake ${id}`);
       // Its saved progress is only this copy's to spend while its
       // attention is live and it holds the agent.
-      const paused = this.wakesPaused(runner, agent);
-      if (paused)
+      // A pending change may rearm, restart or remove it, as in dueTimer,
+      // and a paused Interest holds it.
+      const refused =
+        this.wakesPaused(runner, agent) ??
+        this.timerCancelRefusal(runner, agent, timer.interest_id);
+      if (refused)
         throw new AttentionError(
           "invalid-operation",
-          `can't cancel wake ${id} now: ${paused}`,
-        );
-      // A pending change may rearm, restart or remove it, as in dueTimer.
-      if (this.host.changing(key))
-        throw new AttentionError(
-          "invalid-operation",
-          `an attention change is saving; try cancelling wake ${id} again`,
+          `can't cancel wake ${id} now: ${refused} If it is still listed once that clears, cancel it again.`,
         );
       // One still being put back is skipped by not putting it back.
       const object = agent.attention[slug];
       const pending = this.puttingBack.get(putBackKey(key, slug));
       if (object && pending && this.putBack(key, object)) {
         pending.skipped = true;
-        pending.cancelled ??= cancelling(listed);
+        if (!pending.cancelled) {
+          pending.cancelled = cancelling(listed);
+          this.forgetOnceSpent(runner, pending);
+        }
         void this.drain(runner);
         return { wake: listed, pending };
       }
-      const now = seconds();
-      const state = timerState(timer, saved, now);
-      const nextDue = nextOccurrence(timer, now);
-      // Saved onto the record, as the occurrence stays held until it is, so
-      // reading the record meanwhile can't bring it back.
-      if (object && this.host.durableTimerHandoff) {
-        const skipped: PutBack = {
-          due: state,
-          skipped: true,
-          cancelled: cancelling(listed),
-        };
-        const hold = putBackKey(key, slug);
-        this.puttingBack.set(hold, skipped);
-        void this.spendCancelled(
-          runner,
-          key,
-          this.custodyGeneration(key),
-          slug,
-          skipped,
-          { timer, nextDue },
-          () => {},
-        ).finally(() => {
-          if (this.puttingBack.get(hold) !== skipped) return;
-          this.puttingBack.delete(hold);
-          this.wake(key);
-        });
-        return { wake: listed, pending: skipped };
-      }
-      this.host.progress(key, {
-        [slug]: {
-          seen: saved,
-          next: { ...state, used: state.used + 1, nextDue },
-        },
-      });
+      const { pending: skipped } = this.skipOccurrence(
+        runner,
+        key,
+        slug,
+        timer,
+        { saved, state: timerState(timer, saved, seconds()) },
+        listed,
+      );
       void this.drain(runner);
-      return { wake: listed };
+      return { wake: listed, ...(skipped && { pending: skipped }) };
     }
     const ready = this.host.ready(key);
     const found = ready && this.findWake(runner, ready, id);
@@ -6490,6 +6935,7 @@ export class AgentRunners {
         if (held === false) {
           this.dropMentions(runner);
           runner.queues.watch.length = 0;
+          runner.decidedTimers.clear();
         }
         break;
       }
@@ -6536,15 +6982,39 @@ export class AgentRunners {
     const attention = runner.busy.size - (runner.busy.has("mention") ? 1 : 0);
     if (attention >= INTEREST_LANES) return undefined;
     const lane = (job: Job) => `interest/${interestOf(job.trigger)}`;
-    const index = watch.findIndex((job) => !runner.busy.has(lane(job)));
-    if (index >= 0) {
-      const [queued] = watch.splice(index, 1) as [Job];
-      return { lane: lane(queued), job: this.current(runner, agent, queued) };
+    // A queued timer waits while a change to its agent's attention saves,
+    // as a newly due one does: the change may rearm or remove it.
+    for (let index = 0; index < watch.length; index++) {
+      const queued = watch[index] as Job;
+      if (runner.busy.has(lane(queued))) continue;
+      if (queued.trigger.type !== "timer") {
+        watch.splice(index, 1);
+        return { lane: lane(queued), job: this.current(runner, agent, queued) };
+      }
+      // A timer is checked again as it starts, its occurrence counting
+      // then. One that can't start now (turned off, paused, its channel
+      // unconfirmed, a change saving) leaves the queue uncounted, so it
+      // holds up nothing: its occurrence stays due, with its verdict kept
+      // (`decidedTimers`), and starts once selected again.
+      watch.splice(index, 1);
+      const started = this.spendTimer(runner, agent, queued);
+      return {
+        lane: lane(queued),
+        job:
+          started && started !== "wait"
+            ? this.current(runner, agent, started)
+            : undefined,
+      };
     }
     // A timer waits until the socket is proven after a sleep: it fired in the
     // seconds of a wake before the network was back.
     if (this.host.online?.(agent) === false) return undefined;
     // A due timer, of an Interest with nothing running or waiting.
+    // The agent's controller decides it first, as any attention wake: its
+    // occurrence counts once the verdict applies (`spend`), so it runs at
+    // most once, and a copy that loses custody meanwhile leaves it due for
+    // the next holder. With no room to decide, it starts as it always has.
+    const controller = this.host.controller?.(agent);
     const timer = this.dueTimer(
       runner,
       agent,
@@ -6552,7 +7022,33 @@ export class AgentRunners {
         !runner.busy.has(`interest/${interest}`) &&
         !watch.some((job) => interestOf(job.trigger) === interest),
     );
-    return timer && { lane: lane(timer), job: timer };
+    if (!timer) return undefined;
+    // An occurrence its controller already decided applies that verdict,
+    // never asked again; one given for a replaced timer is forgotten.
+    const kept = timer.wake && this.keptVerdict(runner, timer.wake);
+    if (kept) {
+      const verdict = kept;
+      if (verdict.type === "drop" || verdict.type === "handled")
+        return this.timerHandled(runner, agent, timer)
+          ? { lane: lane(timer), job: undefined }
+          : undefined;
+      const started = this.spendTimer(runner, agent, timer);
+      if (!started || started === "wait") return undefined;
+      return {
+        lane: lane(timer),
+        job:
+          verdict.type === "turn" && verdict.note
+            ? { ...started, note: verdict.note }
+            : started,
+      };
+    }
+    if (controller && this.routed(runner, agent, timer, controller, true))
+      return { lane: lane(timer), job: undefined };
+    // Not counted now, it stays due: nothing starts, and drain stops.
+    const started = this.spendTimer(runner, agent, timer);
+    return started && started !== "wait"
+      ? { lane: lane(timer), job: started }
+      : undefined;
   }
   /** Asks about a turn about to resume without its owner's click, when its
    * conversation went on while it waited in the queue. */
@@ -6720,6 +7216,9 @@ export class AgentRunners {
       )
         this.host.attentionCompleted?.(agent.key, job.matched.object);
       attempted = true;
+      // Started, its occurrence needs no verdict again.
+      if (trigger.type === "timer" && job.wake)
+        runner.decidedTimers.delete(job.wake);
       letGo?.();
       if (!addressed(trigger) && job.matched)
         this.host.woke?.(
@@ -7391,27 +7890,7 @@ export class AgentRunners {
         )
           await this.completeSource(agent.key, object, job.matched?.revision);
         if (trigger.type === "timer" && !stale)
-          await this.reminderSave(
-            agent.key,
-            custody,
-            object.slug,
-            (record) =>
-              record.attention[object.slug] === object &&
-              timerSpent(
-                trigger.timer,
-                timerState(
-                  trigger.timer,
-                  record.timers?.[object.slug],
-                  Math.floor(Date.now() / 1000),
-                ),
-                Math.floor(Date.now() / 1000),
-              )
-                ? setAttention(record, object.slug, null)
-                : record,
-            { slug: object.slug, head: job.matched?.revision },
-            false,
-            { actor: "automatic", reason: "Final timer turn completed" },
-          );
+          await this.removeSpent(agent, job, custody);
       })
       .catch((error) =>
         console.warn("Completed subscription was not removed", error),

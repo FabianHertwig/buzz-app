@@ -2,6 +2,7 @@ import {
   readSubthread,
   verifiedSubthreadReplyAnchors,
 } from "../features/relay/subthread";
+import { READ_ONLY_TOOLS } from "./read-only-tools";
 import { foldMessages, messageAuthor } from "../features/relay/fold";
 import {
   canClaimThreadTitle,
@@ -182,19 +183,23 @@ const tool = (
   description: string,
   properties: Readonly<Record<string, object>>,
   required: readonly string[] = [],
-  annotations?: Readonly<{ readOnlyHint: boolean; destructiveHint?: boolean }>,
-) => ({
-  name: name as string,
-  title: TOOL_TITLES[name],
-  description,
-  inputSchema: {
-    type: "object",
-    properties,
-    ...(required.length ? { required } : {}),
-    additionalProperties: false,
-  },
-  ...(annotations ? { annotations } : {}),
-});
+  given?: Readonly<{ readOnlyHint: boolean; destructiveHint?: boolean }>,
+) => {
+  const annotations =
+    given ?? (READ_ONLY_TOOLS.has(name) ? { readOnlyHint: true } : undefined);
+  return {
+    name: name as string,
+    title: TOOL_TITLES[name],
+    description,
+    inputSchema: {
+      type: "object",
+      properties,
+      ...(required.length ? { required } : {}),
+      additionalProperties: false,
+    },
+    ...(annotations ? { annotations } : {}),
+  };
+};
 
 export type Tool = ReturnType<typeof tool>;
 

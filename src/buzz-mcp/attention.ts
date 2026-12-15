@@ -11,6 +11,7 @@ import type {
   TimerWatch,
   SourceWatch,
 } from "../features/agents/attention";
+import { READ_ONLY_TOOLS } from "./read-only-tools";
 import type {
   ShownObject,
   WriteOptions,
@@ -178,6 +179,7 @@ const tool = (
   name,
   title: TOOL_TITLES[name],
   description,
+  ...(READ_ONLY_TOOLS.has(name) ? { annotations: { readOnlyHint: true } } : {}),
   inputSchema: {
     type: "object",
     properties,
@@ -348,7 +350,7 @@ ${WRITES}`,
   ),
   tool(
     "wake_cancel",
-    "Cancel one queued or held event or timer wake from wake_list. An event wake is dropped, even while its classifier checks it; a due timer occurrence is skipped and counts as used, as if it ran. Running and source wakes can't be cancelled: disable a source's watch instead.",
+    "Cancel one queued or held event or timer wake from wake_list. An event wake is dropped, even while its classifier checks it; a due timer occurrence is skipped and counts as used, as if it ran; while it can't be counted (its attention loading or changing, its Interest paused), cancelling a timer is refused: if it is still listed once that clears, cancel it again. Running and source wakes can't be cancelled: disable a source's watch instead.",
     { wake: { ...str, description: "Its wake id." }, interest: scope },
     ["wake"],
   ),

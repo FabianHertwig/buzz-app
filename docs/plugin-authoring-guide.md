@@ -204,6 +204,62 @@ resolves `{ status: "delivered" }`, which means handed to the agent, not
 finished, or `{ status: "dropped", reason }`. Older hosts omit the marker and
 deliver the wake without the guard; never send a wake to probe for support.
 
+### Agent controllers
+
+A controller decides, for each agent set to it, what happens to a wake
+before it queues: a mention, a watch match, a catch-up, a source result or
+a due timer. A timer brings no message; `handled` stands in for its turn,
+such as when the controller ran a function instead, and the occurrence
+counts as run either way.
+Check `typeof ctx.agents.registerController === "function"`; older hosts omit
+it. Register with `registerController({ id, title, description?, failure?,
+route })`. `failure: "turn"` makes a failure or timeout start a turn instead
+of counting as `default`, for a controller that replaces classifiers.
+The host lists what is registered with `ctx.agents.controllers()`, once the
+registering plugin is active. Only Buzz's own views choose an agent's
+controller, stored as `<plugin id>/<id>`; a plugin can't choose for the
+owner, since the controller calls tools as the agent. An agent with no controller, one whose controller
+isn't registered now, or one whose Attention is off gets built-in delivery.
+
+`route({ agent, trigger, signal, tools })` answers one of:
+
+- `{ type: "default" }`: go on as without a controller.
+- `{ type: "turn", note? }`: start the turn now, skipping the watch's
+  classifier.
+- `{ type: "drop", reason? }`: wake nothing.
+- `{ type: "handled", summary? }`: the controller did the work; no turn.
+
+A throw, an invalid answer or no answer within 30 seconds counts as
+`default`, or as a turn for a controller registered with `failure: "turn"`.
+If the controller already called a tool that doesn't only read, it counts
+as a turn instead, with a note saying which tools it called, so the agent
+neither misses the wake nor repeats the work. Only the copy of Buzz that
+holds the agent asks its controller. `signal` aborts at that deadline, when
+the wake is no longer wanted, when the plugin stops, when another copy takes
+the agent, when its harness or protection changes and once the controller
+answers; don't act after it aborts. A wake whose Interest is paused or whose
+watch changes meanwhile never runs, even if resumed. The host asks about
+several wakes of one agent at once and applies the answers in the order the
+wakes arrived, mentions in one order and other wakes in another, so a
+controller that keeps state must not assume it sees them one at a time.
+When the owner chooses a controller again mid-decision, even the same one,
+the decision's answer is ignored and the wake goes on as `default`, unless
+the controller had already called a tool that doesn't only read: then the
+host's turn with its note still starts. The host still owns lanes, budgets and
+delivery, so a controller cannot start more turns than the agent's settings
+allow. While deciding, `tools.callTool(name, args?, { channel?, root? })`
+calls one of the agent's tools as the agent and resolves `{ text, isError }`.
+That is the agent's tool set, plugin-added tools included, except the ones
+only its own turns get: settings, Bestie, workspace, plugin management and
+handoff. Pass `channel` (and `root`) for a tool that needs a conversation,
+such as one that posts. Tools that need a native operation proof or
+`queueMessage` aren't available to controllers yet. `agent.protected` says
+whether tool protection was on when the wake came, and
+`agent.protectedNow?.()` whether it is on now: check it right before running
+anything. A controller gets no tools for a protected agent,
+and must not run anything for it outside that protection. Calls reject once
+`signal` aborts, or once the agent no longer uses this controller.
+
 ### Queued agent messages
 
 For a quiet stream or forum post from an added tool, check both

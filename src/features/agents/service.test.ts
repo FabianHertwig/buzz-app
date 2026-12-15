@@ -26692,6 +26692,74 @@ it("runs nothing from a relay agent removed from its attention channel", async (
   expect(f.service.find(bot)?.attentionPending).toBeUndefined();
 });
 
+it("cancels no timer while its attention channel can't be read", async () => {
+  // Time runs on its own, and every tick sees it pass.
+  vi.useFakeTimers({
+    toFake: [
+      "setTimeout",
+      "clearTimeout",
+      "setInterval",
+      "clearInterval",
+      "Date",
+    ],
+    shouldAdvanceTime: true,
+  });
+  try {
+    let decided!: (decision: { type: "turn" }) => void;
+    const f = await controlledRelayAgent(({ trigger }) =>
+      trigger.type === "timer"
+        ? { type: "turn" }
+        : new Promise((resolve) => (decided = resolve)),
+    );
+    let finish = () => {};
+    f.run.mockImplementationOnce(
+      () => new Promise<void>((resolve) => (finish = resolve)),
+    );
+    await f.seed("watch/tick", {
+      type: "timer",
+      interest_id: "default",
+      prompt: "tick",
+      enabled: true,
+      interval_secs: 60,
+      // Due ten seconds on, well inside the decision time limit.
+      armed_at: Math.floor(Date.now() / 1000) - 50,
+      max_occurrences: 1,
+      expires_at: null,
+    });
+    // The watch's wake is decided first; the timer falls due meanwhile and
+    // its controller passes it, so it queues behind the watch's turn.
+    f.emit({ events: [event("w", { content: "deploy" })] });
+    await vi.waitFor(() => expect(f.routed).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(15_000);
+    await vi.waitFor(() => expect(f.routed).toHaveBeenCalledTimes(2));
+    decided({ type: "turn" });
+    await vi.waitFor(() => expect(f.run).toHaveBeenCalledTimes(1));
+    const { attention } = f.run.mock.calls[0]?.[0].agent ?? {};
+    if (!attention) throw new Error("No attention handle");
+    const queued = attention
+      .wakes()
+      .wakes.find((wake) => wake.kind === "timer");
+    expect(queued?.state).toBe("queued");
+    // Removed from its attention channel: off, with nothing loading.
+    f.members([viewer]);
+    await vi.waitFor(() =>
+      expect(f.service.find(bot)?.attentionProblem).toBeDefined(),
+    );
+    // Still listed, it can't be counted: the cancel is refused, nothing
+    // spent.
+    expect(attention.wakes().wakes.map((wake) => wake.id)).toContain(
+      queued?.id,
+    );
+    expect(() => attention.cancelWake(queued?.id ?? "")).toThrow(
+      /attention channel/,
+    );
+    expect(f.service.find(bot)?.timers?.["watch/tick"]?.used ?? 0).toBe(0);
+    finish();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("keeps a wake its controller decides through a relay resync", async () => {
   const f = await relayAttentionSetup({ enabled: true });
   await f.seed("interest/default", { type: "interest", instructions: "Hi." });
@@ -26866,6 +26934,74 @@ it("keeps a wake whose classifier's custody is answered while its set is read ag
   await vi.waitFor(() => expect(f.run).toHaveBeenCalledTimes(1));
 });
 
+it("refuses to cancel a timer's decided wake while its set is read again, and runs it once after", async () => {
+  // The clock and the timer tick only: the relay's own waits stay real.
+  vi.useFakeTimers({
+    now: 1_000_000_000,
+    toFake: ["Date", "setInterval", "clearInterval"],
+  });
+  try {
+    let answer!: (decision: { type: "turn" }) => void;
+    const f = await controlledRelayAgent(
+      ({ trigger }) =>
+        trigger.type === "mention"
+          ? { type: "turn" }
+          : new Promise((resolve) => (answer = resolve)),
+      {
+        type: "timer",
+        interest_id: "default",
+        prompt: "tick",
+        enabled: true,
+        interval_secs: 60,
+        armed_at: 1_000_000,
+        max_occurrences: 3,
+        expires_at: null,
+      },
+    );
+    f.emit({
+      events: [
+        event("hi", {
+          pubkey: viewer,
+          tags: [
+            ["h", channel],
+            ["p", bot],
+          ],
+        }),
+      ],
+    });
+    await vi.waitFor(() => expect(f.run).toHaveBeenCalledTimes(1));
+    const attention = f.run.mock.calls[0]?.[0].agent.attention;
+    if (!attention) throw new Error("No attention handle");
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    await f.reread();
+    answer({ type: "turn" });
+    await settle();
+    const held = attention.wakes().wakes.find((wake) => wake.kind === "timer");
+    expect(held).toBeDefined();
+    // Its occurrence can't be counted while the set is read: the cancel is
+    // refused, saying so, and the wake stays.
+    expect(() => attention.cancelWake(held?.id ?? "")).toThrow(/still loading/);
+    expect(attention.wakes().wakes.some((wake) => wake.id === held?.id)).toBe(
+      true,
+    );
+    await f.reload();
+    await vi.advanceTimersByTimeAsync(5_000);
+    const timerRuns = () =>
+      f.run.mock.calls.filter(
+        ([delivery]) => delivery.trigger.type === "timer",
+      );
+    await vi.waitFor(() => expect(timerRuns()).toHaveLength(1));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(timerRuns()).toHaveLength(1);
+    expect(
+      f.routed.mock.calls.filter(([input]) => input.trigger.type === "timer"),
+    ).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("lets go of every decided wake within one time limit, not one after another", async () => {
   const answers: ((decision: { type: "turn" }) => void)[] = [];
   const f = await controlledRelayAgent(
@@ -26906,6 +27042,84 @@ it("lets go of a decided wake whose set stays unread past the decision time limi
     expect(agentRestartControls(f.service).hasPendingWork()).toBe(true);
     await vi.advanceTimersByTimeAsync(31_000);
     expect(agentRestartControls(f.service).hasPendingWork()).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps a timer verdict whose controller is unknown while its set is read again", async () => {
+  // Time runs on its own, and every tick sees it pass, so stepping past
+  // the decision time limit looks like no sleep.
+  vi.useFakeTimers({
+    toFake: [
+      "setTimeout",
+      "clearTimeout",
+      "setInterval",
+      "clearInterval",
+      "Date",
+    ],
+    shouldAdvanceTime: true,
+  });
+  try {
+    let answer!: (decision: { type: "handled" }) => void;
+    let asked = 0;
+    const now = Math.floor(Date.now() / 1000);
+    const f = await controlledRelayAgent(
+      ({ trigger }) =>
+        trigger.type === "timer" && ++asked === 1
+          ? new Promise((resolve) => (answer = resolve))
+          : { type: "turn" },
+      {
+        type: "timer",
+        interest_id: "default",
+        prompt: "tick",
+        enabled: true,
+        interval_secs: 60,
+        armed_at: now,
+        max_occurrences: 1,
+        expires_at: null,
+      },
+    );
+    await vi.advanceTimersByTimeAsync(65_000);
+    await vi.waitFor(() => expect(f.routed).toHaveBeenCalledTimes(1));
+    // Answered while a change saves, its `handled` waits to apply; the set
+    // is then read again past the decision time limit, so it is kept, and
+    // nothing knows who decides until the set is back.
+    const writer = (
+      f.session as unknown as {
+        configArtifactWriter: { publish(event: RelayEvent): Promise<void> };
+      }
+    ).configArtifactWriter;
+    const publish = writer.publish;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    writer.publish = async (event) => {
+      await held;
+      return publish(event);
+    };
+    const saving = f.service
+      .save(bot, {
+        attention: {
+          "interest/default": { type: "interest", instructions: "Hello." },
+        },
+      } as never)
+      .catch(() => {});
+    answer({ type: "handled" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await f.reread();
+    await vi.advanceTimersByTimeAsync(31_000);
+    writer.publish = publish;
+    release();
+    await saving;
+    await f.reload();
+    // Back with the same controller, it applies, never asked again: the
+    // one-shot, handled, goes.
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.waitFor(() =>
+      expect(f.service.find(bot)?.attention["watch/chat"]).toBeUndefined(),
+    );
+    expect(f.routed).toHaveBeenCalledTimes(1);
+    expect(f.run).not.toHaveBeenCalled();
   } finally {
     vi.useRealTimers();
   }
