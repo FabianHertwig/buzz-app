@@ -386,7 +386,7 @@ test.describe("sidebar actions in the header", () => {
     const openMove = async () => {
       await trigger.click();
       const move = menu.getByRole("menuitem", {
-        name: "Move to…",
+        name: "Move to",
         exact: true,
       });
       await move.focus();
@@ -576,7 +576,7 @@ test.describe("dialog origin retirement", () => {
             .click({ button: "right" });
         if (action === "create") {
           await page
-            .getByRole("menuitem", { name: "Move to…", exact: true })
+            .getByRole("menuitem", { name: "Move to", exact: true })
             .focus();
           await page.keyboard.press("ArrowRight");
           await page

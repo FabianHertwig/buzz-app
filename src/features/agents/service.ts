@@ -847,6 +847,15 @@ export class AgentsService extends Service implements Agents {
   registerExecution(provider: AgentExecutionProvider) {
     this.executions.register(this.ctx, provider);
   }
+  /** The plugins running agent work: their agent types have work in a lane
+   * or a turn working, or their execution providers have open sessions.
+   * Replacing such a plugin stops that work. */
+  readonly workingPlugins = () => [
+    ...new Set([
+      ...runnersOf(this).workingPlugins(),
+      ...this.executions.inUse(),
+    ]),
+  ];
   async bindExecution(
     key: AgentKey,
     binding: Readonly<{ id: string; config?: JsonValue }>,

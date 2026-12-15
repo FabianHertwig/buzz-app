@@ -1937,7 +1937,10 @@ it("shows a disabled region's chat in Solo while leaving its saved filing dorman
     await user.keyboard("{Shift>}{F10}{/Shift}");
     const menu = await screen.findByRole("menu", { name: "Actions for Owned" });
     expect(
-      within(menu).queryByRole("menuitem", { name: "Move to…" }),
+      within(menu).getByRole("menuitem", { name: "Chat settings" }),
+    ).toBeVisible();
+    expect(
+      within(menu).queryByRole("menuitem", { name: "Move to" }),
     ).toBeNull();
     expect(preferences.queries.snapshot().data?.assignments.owned).toBe(
       "personal",
