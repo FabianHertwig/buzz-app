@@ -14,6 +14,20 @@ import { expect, it, vi } from "vitest";
 import { AgentStore, RollbackFailed, StoreLocked } from "./agent-store";
 import type { PairedBatch } from "./pairing-payload";
 
+/** A rename onto this path fails once, as a full or failing disk would. */
+const disk = vi.hoisted(() => ({ failAt: undefined as string | undefined }));
+vi.mock("node:fs/promises", async (actual) => {
+  const fs = await actual<typeof import("node:fs/promises")>();
+  return {
+    ...fs,
+    rename: async (from: string, to: string) => {
+      if (to !== disk.failAt) return fs.rename(from, to);
+      disk.failAt = undefined;
+      throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+    },
+  };
+});
+
 const batch = (owner: string, count = 2): PairedBatch => ({
   owner,
   agents: Array.from({ length: count }, (_, index) => {
@@ -130,14 +144,14 @@ it("test_failed_move_after_commit_is_unknown_and_recovered_forward", async () =>
   const root = await temp();
   const agents = new AgentStore(root);
   const paired = batch("a".repeat(64), 2);
-  const move = vi
-    .spyOn(
-      AgentStore.prototype as never as { move: () => Promise<void> },
-      "move",
-    )
-    .mockRejectedValueOnce(new Error("disk"));
+  const [first, second] = paired.agents.map(({ pubkey }) => pubkey) as [
+    string,
+    string,
+  ];
+  disk.failAt = join(root, "agents", second);
   await expect(agents.save(paired)).rejects.toBeInstanceOf(RollbackFailed);
-  move.mockRestore();
+  // The first agent stays in place: a committed batch is never rolled back.
+  expect(await readdir(join(root, "agents"))).toEqual([first]);
   await agents.recover();
   expect((await agents.list()).length).toBe(2);
   expect(await readdir(join(root, ".staging"))).toEqual([]);
