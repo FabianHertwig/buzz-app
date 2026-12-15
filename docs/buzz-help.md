@@ -758,6 +758,18 @@ quiet, your own agents can't mention you there, and they are told to ask
 another way. A message that went quiet stays quiet if its conversation leaves
 the list, until Buzz restarts. **Mark unread** still works on it.
 
+A plugin can offer a button such as **Connect** to open a private credential
+window when you click it or activate it with the keyboard. You can also choose
+**Set** or **Replace** under **Credentials** in the plugin’s details. Check
+the plugin ID and destinations before saving. Expand **Request details** for
+methods, paths and headers. A credential is 16 to 512 characters with no
+spaces. Buzz adds it only to matching
+requests from that plugin. Replacing it won’t change a request already sent.
+The window opens only in a packaged build of Buzz, not the development
+server. If a credential can't be read, **Reset saved credentials** deletes this
+identity's saved plugin credentials across its profiles in this plugin home,
+data folder and build.
+
 ## Docs
 
 Docs is a bundled plugin for live Markdown documents shared with people and
@@ -953,6 +965,21 @@ computer running Buzz, then select **Retry upload**.
 
 - **Buzz couldn't open** or **Buzz stopped working**: **Reload** or **Restart
   Buzz**. Messages and settings are safe.
+- **Signed out, but some saved plugin credentials couldn't be removed**: the
+  sign-out finished. Those credentials stay unavailable, even if you sign in
+  again, and Buzz tries to remove them each time it opens. Allow access to
+  the OS credential store and reopen Buzz.
+- **Signed out, but some saved plugin credentials may not have been removed**:
+  the sign-out finished, but some plugin credentials couldn't be removed, and
+  Buzz won't try again. Saved plugin credentials stay unavailable until Buzz
+  opens again; after that, restored storage or a later sign-in could make
+  them usable.
+- **Sign out of Buzz didn't finish**. Buzz stops before opening the account.
+  Close other copies, allow access to the OS credential store and open Buzz
+  again to retry.
+- If **another sign-out interrupted your erase**, Buzz left data in place
+  to protect a newer sign-in. Reopen Buzz and choose **Sign out and erase**
+  again if you still want to remove the local data.
 - **Buzz needs a newer version of macOS**: the Mac's web engine is older than
   Safari 17.4. Install every update in Software Update, including Safari on
   macOS 12 or 13, then reopen Buzz.
@@ -1019,7 +1046,9 @@ Keyring.
 
 For the selected community, the Dock badge counts unread conversations in
 Activity: mentions, direct messages and replies in threads you follow. It
-hides the number while Buzz is offline. When Activity has none, other unread messages show a dot; turn that off with
+hides the number while Buzz is offline. Muted conversations count only explicit
+mentions of you. When the count is zero, unread messages in unmuted
+conversations show a dot; turn that off with
 **Settings → Notifications → Show a dot for other unread messages**. An enabled
 plugin can replace the badge with its own number, and its description explains
 what the number counts. Buzz still owns badge permission.
