@@ -109,12 +109,15 @@ export function useMemberOwners(
       active = false;
     };
   }, [latest, checks]);
-  const owners = new Map<string, string>();
-  for (const [key, event] of latest) {
-    const evidence = verified.get(key);
-    if (evidence?.id === event.id && evidence.owner)
-      owners.set(key, evidence.owner);
-  }
+  const owners = useMemo(() => {
+    const result = new Map<string, string>();
+    for (const [key, event] of latest) {
+      const evidence = verified.get(key);
+      if (evidence?.id === event.id && evidence.owner)
+        result.set(key, evidence.owner);
+    }
+    return result;
+  }, [latest, verified]);
   const ownerKeys = [...new Set(owners.values())].sort().join(":");
   const [names, setNames] = useState<{
     session: RelaySession;

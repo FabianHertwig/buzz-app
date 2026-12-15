@@ -615,6 +615,10 @@ export function SidebarCardResize({
               const surface = rows.closest("nav") ?? rows;
               const grip = event.currentTarget;
               const startScroll = surface.scrollTop;
+              const roomBelow = Math.max(
+                0,
+                surface.scrollHeight - surface.clientHeight - startScroll,
+              );
               // Blank space the list already holds at its end from an earlier
               // drag; shrinking adds to it, so the nav above never slides down.
               keepHoldEnd(surface, owner);
@@ -653,6 +657,9 @@ export function SidebarCardResize({
                 const moving = room && Math.abs(velocity) > settleSpeed;
                 if (moving) {
                   exact += velocity * elapsed;
+                  // Shrinking holds the list height fixed. Only carry scroll
+                  // the list can actually make, even in the bottom edge zone.
+                  if (pointerY <= startY) exact = Math.min(exact, roomBelow);
                   const pixel = window.devicePixelRatio || 1;
                   carried = Math.round(exact * pixel) / pixel;
                 } else velocity = 0;

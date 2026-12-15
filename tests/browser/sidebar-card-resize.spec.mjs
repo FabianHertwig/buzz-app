@@ -44,6 +44,8 @@ test("shrinking the last card at the end of the list moves only its edge", async
   const from = await center(grip);
   await page.mouse.move(from.x, from.y);
   await page.mouse.down();
+  // Start slowly inside the auto-scroll band at the bottom of the list.
+  await page.mouse.move(from.x, from.y - 15, { steps: 10 });
   await page.mouse.move(from.x, from.y - 120, { steps: 8 });
   await expect
     .poll(async () => (await center(grip)).y)
