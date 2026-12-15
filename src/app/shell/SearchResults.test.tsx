@@ -11420,6 +11420,78 @@ it.each([
 
 it.each([
   {
+    match: "a word of the name starts with the text",
+    query: "launch",
+    groups: ["Channels", "Messages"],
+  },
+  {
+    match: "the name starts with the text",
+    query: "acme-mobile-la",
+    groups: ["Channels", "Messages"],
+  },
+  {
+    match: "the text is only inside a word of the name",
+    query: "obile",
+    groups: ["Messages", "Channels"],
+  },
+])(
+  "ranks a channel against a full page of message hits when $match",
+  async ({ query, groups }) => {
+    const relay = keypair(),
+      viewer = keypair();
+    const discovery = [
+      metadata(relay, "launch", "acme-mobile-launch"),
+      roster(relay, "launch", [viewer.pubkey]),
+      metadata(relay, "notes", "notes"),
+      roster(relay, "notes", [viewer.pubkey]),
+    ];
+    // A full first page of hits, so Messages answer the text strongly.
+    const hits = Array.from({ length: 20 }, (_, i) =>
+      message(viewer, "notes", `${query} note ${i}`, 1700000100 - i),
+    );
+    const owner = createRelaySession({
+      ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+      async query(filters) {
+        if (
+          filters.some(
+            (filter) =>
+              filter.search !== undefined && !filter.kinds?.includes(0),
+          )
+        )
+          return hits;
+        return discovery.filter((event) =>
+          filters.some((filter) => matchFilter(filter as Filter, event)),
+        );
+      },
+    });
+    try {
+      render(
+        <SearchResults
+          session={owner.session}
+          query={query}
+          onQueryChange={() => {}}
+          input={createRef()}
+          pages={[]}
+          openNewMessage={() => {}}
+          openConversation={() => {}}
+        />,
+      );
+      await screen.findByRole("group", { name: "Channels" });
+      await screen.findByRole("option", { name: /note 0/ });
+      expect(
+        within(screen.getByRole("listbox"))
+          .getAllByRole("group")
+          .map((group) => group.getAttribute("aria-label")),
+      ).toEqual(groups);
+    } finally {
+      cleanup();
+      owner.dispose();
+    }
+  },
+);
+
+it.each([
+  {
     name: "keeps an exactly named chat ahead of an exact agent's many chats",
     named: "chat" as const,
     groups: ["Agents", "Chats"],

@@ -112,6 +112,11 @@ full 40rem. A small card that draws itself keeps the small slot's width.
 Beside another card, or in the composer, nothing grows. A card that reports
 empty, or is hidden, doesn't count as beside.
 
+A file card that opens a preview has up to two trailing buttons: Download and
+one the renderer adds, such as Copy. They share one shape and the card's
+inset, and show on hover or keyboard focus, always on touch screens. This is
+the only rail card with two.
+
 - Draw cards with [`SmallCard`](../../features/messages/SmallCard.tsx), built
   on `ContentCard`: an optional 40px tile, a one-line title, one caption
   line, an optional status pill and at most one trailing action. Leave the

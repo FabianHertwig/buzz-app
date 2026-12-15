@@ -101,13 +101,44 @@ export type FileCardProps = Readonly<{
   onOpenLink(url: string): boolean;
   onPreview?: (() => void) | undefined;
   typeLabel?: string | undefined;
+  /** One more button on a card with `onPreview`, before Download, drawn
+   * like it, such as Copy or Show files. The renderer decides when it shows
+   * and what it does. Hosts without `FileCardComponent.supportsAction`
+   * leave it out. */
+  action?: FileCardAction | undefined;
 }>;
+export type FileCardAction = Readonly<{
+  /** The button's accessible name and tooltip. It never changes. */
+  label: string;
+  icon: ReactElement;
+}> &
+  (
+    | Readonly<{ onClick(): void; copy?: undefined }>
+    | Readonly<{
+        /** The text to copy. The host writes it and confirms it, as every
+         * host copy button does: a check and a "Copied" announcement for
+         * 1.5 seconds, or an error toast when this rejects, resolves to
+         * anything but a string, or the write fails. The button stays
+         * disabled until the promise settles, so one that never settles
+         * leaves it that way. A copy that finishes after the card is gone,
+         * after any newer copy in Buzz, or after Buzz lost focus, is dropped. */
+        copy(): string | Promise<string>;
+        onClick?: undefined;
+      }>
+  );
+/** The host's file card, as attachment renderers receive it. */
+export type FileCardComponent = ComponentType<FileCardProps> &
+  Readonly<{
+    /** Draws `FileCardProps.action`. Older hosts lack it and ignore the
+     * prop, so a renderer checks it before relying on its action. */
+    supportsAction?: true;
+  }>;
 export type AttachmentRendererProps = Readonly<{
   attachment: Attachment;
   source: string;
   placement?: "message" | "composer";
   message?: ChannelMessage | undefined;
-  FileCard?: ComponentType<FileCardProps> | undefined;
+  FileCard?: FileCardComponent | undefined;
   onRemove?: (() => void) | undefined;
   /** The slot the host draws the card in, present only when its renderer
    * sets `rail` and the card sits in a message's preview rail, as

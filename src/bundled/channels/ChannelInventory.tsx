@@ -28,6 +28,7 @@ import {
 import {
   memo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -61,6 +62,9 @@ import {
   useStarredSoloDraft,
 } from "../../features/solo/draft-projects";
 import { SpringLoadedNavigationItem } from "../../features/channel-navigation/SpringLoadedNavigationItem";
+import { SidebarCardDisplayContext } from "./SidebarCardDisplay";
+import { Avatar } from "../../shared/design-system/ui/Avatar";
+import { Tooltip } from "../../shared/design-system/ui/Tooltip";
 import {
   DEFAULT_ACTIVE_WINDOW_SECONDS,
   SIDEBAR_PAGES_SECTION,
@@ -458,6 +462,43 @@ const StubRow = memo(function StubRow({
     />
   );
 });
+
+/** The unsent New chat draft: a row, or a tile in a card shown as icons. */
+function NewChatDraftItem(
+  props: Omit<
+    ComponentProps<typeof SpringLoadedNavigationItem>,
+    "label" | "icon" | "variant"
+  >,
+) {
+  const tiled = useContext(SidebarCardDisplayContext) === "icons";
+  const item = (
+    <SpringLoadedNavigationItem
+      {...props}
+      label="New chat"
+      variant={tiled ? "avatar" : "row"}
+      icon={
+        tiled ? (
+          <Avatar
+            alt=""
+            fallback="New chat"
+            fallbackContent={<PlusIcon size={20} />}
+            fallbackSurface="accent"
+            size="fill"
+          />
+        ) : (
+          <PlusIcon size={16} />
+        )
+      }
+    />
+  );
+  return tiled ? (
+    <Tooltip content="New chat · Unsent draft" hint="dock">
+      {item}
+    </Tooltip>
+  ) : (
+    item
+  );
+}
 
 function WindowedSectionRows<T extends SectionChannel>({
   session,
@@ -1244,14 +1285,12 @@ export function ChannelInventory({
         draft?.project === currentDraft.project &&
         draft?.starred === currentDraft.starred;
       return [
-        <SpringLoadedNavigationItem
+        <NewChatDraftItem
           key={draft?.linked ?? draft?.project ?? "new-chat"}
           onSpring={() => void navigator.open(destination)}
-          label="New chat"
           aria-description="Unsent draft"
           selected={selected}
           aria-current={selected ? "page" : undefined}
-          icon={<PlusIcon size={16} />}
           onClick={() => {
             if (selected) soloDraftInput()?.focus();
             else void navigator.open(destination);

@@ -316,6 +316,9 @@ if that desktop app is up and running.
   renders inline inside that community.
 - **Web links.** Right-click a link in a message to open or copy it. When a
   plugin offers a panel action, it appears below **Copy link**.
+  Some web links, such as GitHub pages and apps, open in a Buzz panel. Turn on
+  **Settings → Appearance → Open links in your browser** to open them in your
+  default browser instead; Buzz message links still open in Buzz.
 - **Pins.** **Pin to channel** (**Pin to DM** in a DM) in a message's More
   menu adds it to the pin list, up to 250. Open **Channel actions → View
   pinned messages** to see the Pinned tab. The header pin appears when the
@@ -329,7 +332,8 @@ if that desktop app is up and running.
   plugin offers a panel action, it appears below **Copy link**. Attach files by
   pasting or dragging them in. Audio files (WAV, MP3, FLAC, M4A and others)
   convert to AAC `.m4a` and play inline; the original file isn't kept.
-  Markdown formats as you type.
+  Markdown formats as you type. Backspace on an empty last line of a quote
+  makes it a plain line.
   **Settings → Appearance → Disable formatting while typing** leaves the
   Markdown as plain characters until you send and hides the formatting toolbar.
   An emoticon typed as its own word, such as `:D`, `;)` or `<3`, becomes its
@@ -440,7 +444,9 @@ if that desktop app is up and running.
 - **GitHub code links.** A link to a file on github.com shows the file's name,
   and opening it shows the whole file highlighted in a side panel. A line or
   range link (`#L42-L60`) also gets a card with those lines under the message.
-  Private files need the `gh` CLI signed in (desktop only).
+  Private files need the `gh` CLI signed in (desktop only). Turn off
+  **Settings → Plugins → GitHub → Links → Show GitHub cards** to hide those
+  preview cards on this device; links stay clickable.
 
 - **Video speed.** The speed control opens a menu of playback speeds.
   Option-click (Alt-click) it to toggle the speed instead of picking from the

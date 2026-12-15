@@ -3742,7 +3742,22 @@ async fn upload(
     let path = directory.path().join("source");
     std::fs::write(&path, bytes).unwrap();
     let hash = upload_spool::hash_file(&path)?;
-    upload_file(host, None, url, kind, path, hash, progress).await
+    upload_file(host, None, url, (kind, None), path, hash, progress).await
+}
+
+#[test]
+fn upload_auth_signs_only_a_known_usage() {
+    assert_eq!(
+        upload_tags("hash", Some("avatar")),
+        [vec!["x", "hash"], vec!["usage", "avatar"]]
+    );
+    for rejected in [None, Some("banner"), Some("Attachment"), Some("")] {
+        assert_eq!(
+            upload_tags("hash", rejected),
+            [vec!["x", "hash"]],
+            "{rejected:?}"
+        );
+    }
 }
 
 fn upload_descriptor(bytes: &[u8]) -> serde_json::Value {
@@ -4585,7 +4600,7 @@ async fn spool_processing_cleans_after_upstream_and_conversion_failures() {
             None,
             url,
             spool,
-            (None, preparation),
+            (None, preparation, None),
             None,
             &mut cancel,
         )
@@ -4615,7 +4630,7 @@ async fn cancelled_spool_processing_never_starts_upstream_and_cleans() {
         None,
         Url::parse("https://relay.test/upload").unwrap(),
         spool,
-        (None, None),
+        (None, None, None),
         None,
         &mut cancel
     )
@@ -4700,7 +4715,7 @@ async fn converted_spool_streams_signed_output_then_removes_both_files() {
         None,
         url,
         spool,
-        (None, Some("video:avi")),
+        (None, Some("video:avi"), None),
         None,
         &mut cancel,
     )
@@ -4749,7 +4764,15 @@ async fn running_upstream_cancellation_closes_request_and_cleans_spool() {
         socket.read(&mut block).unwrap()
     });
     let host = IdentityHost::fixture();
-    let work = process_spool(&host, None, url, spool, (None, None), None, &mut cancel);
+    let work = process_spool(
+        &host,
+        None,
+        url,
+        spool,
+        (None, None, None),
+        None,
+        &mut cancel,
+    );
     tokio::pin!(work);
     tokio::select! {
         _ = ready => uploads.cancel("running"),
@@ -5154,7 +5177,7 @@ mod federated_header {
             &community.host,
             Some(&community.fi),
             community.origin.join("/upload").unwrap(),
-            Some("image/png"),
+            (Some("image/png"), None),
             path,
             hash,
             None,
@@ -5207,7 +5230,7 @@ mod federated_header {
             &community.host,
             Some(&community.fi),
             community.origin.join("/upload").unwrap(),
-            Some("image/png"),
+            (Some("image/png"), None),
             path,
             hash,
             None,
