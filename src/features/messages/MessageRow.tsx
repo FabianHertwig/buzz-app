@@ -355,15 +355,18 @@ function useCompletedMessageWork(
 }
 
 const FullMessageRow = memo(function MessageRow(props: MessageContentProps) {
-  return props.session && props.scope && props.extensions?.accessories ? (
+  const own = !!(props.session && props.scope && props.extensions?.accessories);
+  // One tree with or without a session: a row that gains or loses it, as a
+  // plugin's row does while it rechecks, keeps its content mounted, with its
+  // photos, focus and playing media.
+  return (
     <TypingPresentation
-      active
-      key={`${props.scope}:${props.row.channelId}:${props.row.id}`}
+      active={own}
+      inherit={!own}
+      key={`${props.row.channelId}:${props.row.id}`}
     >
       <MessageRowContent {...props} />
     </TypingPresentation>
-  ) : (
-    <MessageRowContent {...props} />
   );
 });
 function MessageRowContent({
@@ -1088,14 +1091,17 @@ function MessageRowContent({
       return false;
     }
   };
+  // A row that has laid its photos out as a gallery keeps that layout while
+  // it briefly can't open one, as a plugin's row does while it rechecks:
+  // another layout would mount every photo again and move the rows below.
+  const [galleryShown, setGalleryShown] = useState(false);
+  if (onOpenMediaReview && !galleryShown) setGalleryShown(true);
+  const gallery = !!onOpenMediaReview || galleryShown;
   const {
     groups: attachmentGroups,
     copiedUrls,
     drawn,
-  } = useAttachmentGroups(row, extensions, {
-    claimed,
-    gallery: !!onOpenMediaReview,
-  });
+  } = useAttachmentGroups(row, extensions, { claimed, gallery });
   const seekGroup = mediaSeek
     ? attachmentGroups.find((group) =>
         group.some((item) => item.kind === "video"),
@@ -1114,6 +1120,7 @@ function MessageRowContent({
     cached,
     keepMounted: keepRowMounted,
     onOpenMediaReview,
+    gallery,
   };
   const copiedGroups = (copied: boolean) =>
     attachmentGroups.filter(

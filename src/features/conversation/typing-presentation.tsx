@@ -163,15 +163,22 @@ const noopSubscribe = () => () => {};
 /** Mounted conversation presentation only; no data, timers, or plugin identity checks. */
 export function TypingPresentation({
   active,
+  inherit = false,
   children,
 }: {
   active: boolean;
+  /** Passes the enclosing presentation through, as leaving this out would,
+   * while keeping the tree the same shape. */
+  inherit?: boolean;
   children: ReactNode;
 }) {
+  const parent = useContext(Presentation);
   const [store] = useState(createPresentation);
   const value = useMemo(() => ({ store, active }), [store, active]);
   return (
-    <Presentation.Provider value={value}>{children}</Presentation.Provider>
+    <Presentation.Provider value={inherit ? parent : value}>
+      {children}
+    </Presentation.Provider>
   );
 }
 export function useTypingReplacement(

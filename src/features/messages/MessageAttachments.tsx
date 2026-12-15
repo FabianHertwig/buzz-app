@@ -202,6 +202,7 @@ export function MessageAttachments({
   list,
   onMedia,
   masonry = false,
+  gallery: galleryLayout = !!onOpenMediaReview,
 }: {
   row: ChannelMessage;
   /** The groups to list, from `useAttachmentGroups`. */
@@ -244,6 +245,9 @@ export function MessageAttachments({
   /** Lays a group of two or more photos, with any videos among them, out in
    * a `PhotoMasonry` when the host opens a gallery. */
   masonry?: boolean;
+  /** Lays photos out as a gallery, as a host that opens one does. Defaults to
+   * whether `onOpenMediaReview` is set. */
+  gallery?: boolean;
 }) {
   // A details message's reader takes the playback of its videos and audio
   // clips over from its row, and hands it back. A gallery's tiles never play,
@@ -329,7 +333,7 @@ export function MessageAttachments({
       media={attachmentMedia}
       // A masonry tile plays in place, unless it covers the photos left over.
       compact={
-        !!onOpenMediaReview &&
+        galleryLayout &&
         (tile === "grid" || (tile === "masonry" && overlayCount > 0))
       }
       fill={tile === "masonry"}
@@ -355,7 +359,7 @@ export function MessageAttachments({
     const own = images && !(first && drawn(first));
     // Opening the gallery is what shows the rest, so only a host with one
     // leaves any out.
-    const gallery = images && !!onOpenMediaReview;
+    const gallery = images && galleryLayout;
     // A lone photo keeps its own frame, which neither enlarges a small one
     // nor crops a panorama; videos without a photo keep their players.
     const inMasonry =
