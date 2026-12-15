@@ -6949,8 +6949,8 @@ export class AgentsService extends Service implements Agents {
         `${unbound.map(({ name }) => name).join(", ")} couldn't get a config channel.`,
       );
   }
-  /** Takes a self-hosted agent out of Buzz: archives it, deletes its record
-   * and leaves its channels, then archives its config channel. Its server
+  /** Takes a self-hosted agent out of Buzz: archives it, archives its config
+   * channel, then deletes its record and leaves its channels. Its server
    * stops it on seeing the archive. A failure keeps it listed, so Remove can
    * run again. */
   private removeSelfHosted(agent: Agent) {
