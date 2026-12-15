@@ -1333,16 +1333,20 @@ it.each([
   expect(f.session.mainAgent?.write).not.toHaveBeenCalled();
 });
 
-it("sets nothing up for an owner who already has an agent", async () => {
+it("creates nothing for an owner whose agent the provider doesn't hold, and lets them choose it", async () => {
   const type = eligibleType();
   const f = fixture(async () => {}, undefined, "hosted", [type]);
   f.mount();
   expect(
+    await screen.findByRole("combobox", { name: instruction }),
+  ).toBeInTheDocument();
+  await waitFor(() => expect(type.remote.welcome.claim).toHaveBeenCalled());
+  await act(async () => {});
+  expect(
     screen.getByRole("combobox", { name: instruction }),
   ).toBeInTheDocument();
-  await act(async () => {});
-  expect(type.remote.welcome.claim).not.toHaveBeenCalled();
   expect(f.agents.create).not.toHaveBeenCalled();
+  expect(f.session.mainAgent?.write).not.toHaveBeenCalled();
 });
 
 it("sets up one first agent even when its setup starts twice, as in Strict Mode", async () => {

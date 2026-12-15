@@ -312,7 +312,9 @@ export function BestieChooser({
       const claimed = await claimedAgent();
       if (await continueWith(claimed, true, unchanged))
         return setAutomatic("idle");
-      if (!unchanged()) return setAutomatic("declined");
+      // An owner with an agent the provider does not hold chooses it.
+      if (!unchanged() || choices.identities.length)
+        return setAutomatic("declined");
       beforeCreating.current = unchanged;
       const agent = await agents
         .create({
@@ -355,20 +357,23 @@ export function BestieChooser({
     choices.archives.status === "loading";
   const reserved = !!created && created === reservation.current.agent;
   const shownError = error || choices.error || choices.archives.error;
-  const firstAgent =
+  const settled =
     choices.complete &&
     ["ready", "unavailable"].includes(choices.archives.status) &&
-    !available.length &&
     !pending &&
     !shownError &&
     !created &&
-    !refreshing &&
+    !refreshing;
+  const firstAgent =
+    settled &&
+    !available.length &&
     (automatic === "idle" || automatic === "declined");
   const first = firstAgent && !choices.identities.length && !title;
   // Only an owner who never chose, or removed, a Bestie is set up without
   // asking.
   const automaticFirst =
-    first &&
+    settled &&
+    !title &&
     automatic === "idle" &&
     !savedAgentStore(session, scope).recorded() &&
     hosted.status !== "none";

@@ -101,9 +101,10 @@ export async function confirmedFirstJoin(
   }
 }
 
-/** Opens Bestie once per community and account when the owner has no agent
- * and no saved choice, and the hosted provider confirms this join as a new
- * customer's first, so their first agent is set up there without asking. */
+/** Opens Bestie once per community and account when the owner has no saved
+ * choice and the hosted provider confirms this join as a new customer's
+ * first, so their first agent is set up, or the one it holds opened, there
+ * without asking. */
 export function openOnFirstJoin(
   relay: RelayData,
   agents: Pick<Agents, "types" | "subscribe">,
@@ -112,9 +113,6 @@ export function openOnFirstJoin(
   const bestie = savedBestie(relay);
   const asked = new Set<string>();
   let disposed = false;
-  let session = relay.snapshot().session;
-  let release: (() => void) | undefined;
-  let stopChoices: (() => void) | undefined;
   let watched: readonly RegisteredAgentType[] = [];
   let stopProviders = () => {};
   const reconcile = () => {
@@ -125,13 +123,7 @@ export function openOnFirstJoin(
       stopProviders = subscribeProviders(types)(reconcile);
     }
     const snapshot = relay.snapshot();
-    if (snapshot.session !== session) {
-      session = snapshot.session;
-      release?.();
-      stopChoices?.();
-      release = stopChoices = undefined;
-    }
-    const { scope, viewer } = snapshot;
+    const { scope, viewer, session } = snapshot;
     if (
       snapshot.status !== "ready" ||
       !viewer ||
@@ -143,20 +135,6 @@ export function openOnFirstJoin(
     if (!bestie.known() || bestie.snapshot() || bestie.recorded()) return;
     const found = firstHostedType(types);
     if (found.status !== "ready") return;
-    const choices = session.agentChoices;
-    if (!release) {
-      release = choices.retain();
-      stopChoices = choices.subscribe(reconcile);
-    }
-    const read = choices.snapshot();
-    const archived =
-      read.archives.status === "ready" ||
-      read.archives.status === "unavailable";
-    if (read.pending || !archived) {
-      choices.ensure(true, true);
-      return;
-    }
-    if (!read.complete || read.error || read.identities.length) return;
     const origin = snapshot.origin;
     if (!origin || asked.has(scope)) return;
     asked.add(scope);
@@ -177,9 +155,6 @@ export function openOnFirstJoin(
   const openBestie = (scope: string) => {
     if (readView<unknown>(scope, opened, null) === true) return;
     if (!writeView(scope, opened, true)) return;
-    release?.();
-    stopChoices?.();
-    release = stopChoices = undefined;
     void navigation.open({
       version: 1,
       kind: "page",
@@ -197,7 +172,5 @@ export function openOnFirstJoin(
     stopRelay();
     stopAgents();
     stopProviders();
-    stopChoices?.();
-    release?.();
   };
 }

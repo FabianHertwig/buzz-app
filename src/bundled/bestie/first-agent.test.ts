@@ -143,8 +143,14 @@ it("waits for the hosted provider to be ready for this account", async () => {
   stop();
 });
 
+it("opens Bestie for an eligible owner whose first agent another device already made", async () => {
+  const community = joined({ identities: [{ pubkey: "b".repeat(64) }] });
+  const stop = await community.start();
+  expect(community.navigation.open).toHaveBeenCalledExactlyOnceWith(bestiePage);
+  stop();
+});
+
 it.each([
-  { case: "has an agent", setup: { identities: [{ pubkey: "b".repeat(64) }] } },
   { case: "saved a Bestie", setup: { saved: "b".repeat(64) } },
   { case: "removed their Bestie", setup: { saved: null } },
   {

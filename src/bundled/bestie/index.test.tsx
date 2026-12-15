@@ -11,6 +11,8 @@ import {
   clearDefaultAgent,
 } from "../../features/solo/default-agent";
 import { relayPartition } from "../../features/relay/partition";
+import { signed } from "../../features/relay/testing";
+import { welcomedChat } from "./chat";
 import { readView } from "../../shared/view-state";
 import * as stable from "../../../tests/fixtures/stable-v1.0.14-unfinished/unfinished";
 import * as stableRegistration from "../../../tests/fixtures/stable-v1.0.14-registration/registration";
@@ -363,26 +365,87 @@ it("opens the existing new-agent dialog from the chooser", async () => {
 describe("an eligible owner's first join", () => {
   const made = "a1".repeat(32);
   const welcomed = "d4".repeat(32);
-  /** A signed-in Builderlab account that joined with no agent and no saved
-   * Bestie, whose provider answers `claim` for the owner's welcome. */
-  const joined = async (
-    claim: Record<string, unknown> = {},
-    { signedIn = false, newCustomer = true } = {},
-  ) => {
+  const solo = "55555555-5555-4555-8555-555555555555";
+  const bestiePage = {
+    version: 1,
+    kind: "page",
+    pluginId: "buzz.bestie",
+    pageId: "bestie",
+  };
+  /** A signed-in Builderlab account that just joined a community with no
+   * agent and no saved Bestie. The provider reserves `solo` for the agent it
+   * holds, and answers the owner's welcome with `claim` once it is queued. */
+  const joined = async ({
+    signedIn = false,
+    newCustomer = true,
+    claim,
+    seed,
+  }: {
+    signedIn?: boolean;
+    newCustomer?: boolean;
+    claim?: Record<string, unknown>;
+    seed?: NonNullable<Parameters<typeof bestieFixture>[1]>["seed"];
+  } = {}) => {
     vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
     const sent: { path: string; body: Record<string, unknown> }[] = [];
+    const written: (string | null)[] = [];
+    let queued = claim;
     const h = await bestieFixture(native.invoke, {
       signedIn,
-      mainAgent: { read: async () => undefined, write: async () => {} },
+      localInventory: true,
+      ...(seed ? { seed } : {}),
+      mainAgent: {
+        read: async () => undefined,
+        write: async (agent) => void written.push(agent),
+      },
       builderlab: (path, body) => {
-        sent.push({ path, body: body as Record<string, unknown> });
+        const request = body as Record<string, unknown>;
+        sent.push({ path, body: request });
+        const registered = sent.some((s) => s.path === "register-agent");
         if (path === "register-agent")
           return { status: 1, agent_id: `id-${made}`, agent_pubkey: made };
         if (path === "attest-agent") return { status: 1 };
         if (path === "update-agent") return {};
-        if (path === "get-owner-welcome") return claim;
         if (path === "claim-first-join")
           return newCustomer ? { eligible: true } : {};
+        if (path === "reserve-owner-solo")
+          return { agent_pubkey: request.agent_pubkey, solo_id: solo };
+        if (path === "enqueue-owner-welcome") {
+          queued = {
+            state: "PENDING",
+            agent_pubkey: request.agent_pubkey,
+            channel_id: request.solo_id,
+            solo_id: request.solo_id,
+          };
+          return queued;
+        }
+        if (path === "get-owner-welcome") return queued ?? {};
+        if (path === "list-agents")
+          return {
+            status: 1,
+            agents: [
+              ...(registered
+                ? [
+                    {
+                      agent_id: `id-${made}`,
+                      agent_name: "Your agent",
+                      agent_pubkey: made,
+                      status: 2,
+                    },
+                  ]
+                : []),
+              ...(claim
+                ? [
+                    {
+                      agent_id: "id-welcomed",
+                      agent_name: "Your agent",
+                      agent_pubkey: welcomed,
+                      status: 2,
+                    },
+                  ]
+                : []),
+            ],
+          };
         if (path === "get-model-catalog")
           return {
             models: [
@@ -401,25 +464,41 @@ describe("an eligible owner's first join", () => {
       },
     });
     if (!signedIn) await h.signIn();
-    return { h, sent: (path: string) => sent.filter((s) => s.path === path) };
+    return {
+      h,
+      written,
+      sent: (path: string) => sent.filter((s) => s.path === path),
+      /** The Solos this device asked the relay to create. */
+      created: () =>
+        h
+          .published()
+          .filter((event) => event.kind === 9007)
+          .map((event) => event.tags.find(([tag]) => tag === "h")?.[1]),
+    };
   };
-  const bestiePage = {
-    version: 1,
-    kind: "page",
-    pluginId: "buzz.bestie",
-    pageId: "bestie",
+  /** Renders the page the navigation shows, as the app's shell does. */
+  const renderShown = (h: Awaited<ReturnType<typeof bestieFixture>>) => {
+    const Page = h.shownPage()?.component;
+    if (!Page) throw new Error("No page is shown");
+    return render(<Page />);
   };
 
-  it("opens Bestie and creates their first hosted agent with no clicks", async () => {
-    const { h, sent } = await joined();
-    // Joining lands elsewhere; nothing is rendered or clicked.
+  it("opens their first hosted agent's reserved Solo with no clicks", async () => {
+    const { h, sent, written, created } = await joined();
+    // Joining lands elsewhere; the navigation alone opens Bestie.
     await vi.waitFor(() =>
       expect(h.navigation).toHaveBeenCalledExactlyOnceWith(bestiePage),
     );
-    renderPage(h);
-    await vi.waitFor(() => expect(sent("update-agent")).not.toHaveLength(0), {
-      timeout: 5_000,
-    });
+    renderShown(h);
+    expect(
+      await screen.findByRole(
+        "textbox",
+        { name: "Message your agent" },
+        {
+          timeout: 8_000,
+        },
+      ),
+    ).toBeVisible();
     expect(sent("register-agent")).toEqual([
       {
         path: "register-agent",
@@ -434,46 +513,91 @@ describe("an eligible owner's first join", () => {
       "buzz:bestie/onboarding",
     );
     expect(JSON.stringify(sent("update-agent"))).toContain("model-a");
+    // The saved agent, the Solo on screen and the Solo the provider greets
+    // in are one and the same.
+    expect(written).toEqual([made]);
+    expect(sent("reserve-owner-solo").map((s) => s.body.agent_pubkey)).toEqual([
+      made,
+    ]);
+    expect(sent("enqueue-owner-welcome").map((s) => s.body.solo_id)).toEqual([
+      solo,
+    ]);
+    expect(created()).toEqual([solo]);
+    expect(welcomedChat(relayPartition(COMMUNITY, h.viewer), made)).toBe(solo);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
-  }, 10_000);
+  }, 15_000);
 
-  it("creates nothing when the provider already holds the owner's first agent", async () => {
-    const { h, sent } = await joined({
-      agent_pubkey: welcomed,
-      channel_id: "dm-1",
-      state: "pending",
+  it("opens the first agent another device set up, in its Solo, and registers nothing", async () => {
+    const { h, sent, written, created } = await joined({
+      claim: {
+        state: "SENT",
+        agent_pubkey: welcomed,
+        channel_id: solo,
+        solo_id: solo,
+      },
+      // The other device listed its agent and made the Solo.
+      seed: (owner) => [
+        signed(owner, {
+          kind: 30177,
+          content: JSON.stringify({ name: "Your agent" }),
+          tags: [
+            ["d", welcomed],
+            ["runtime", "block.builderlab/builderlab"],
+          ],
+        }),
+        signed(owner, {
+          kind: 9007,
+          content: "",
+          tags: [
+            ["h", solo],
+            ["name", "Getting started"],
+            ["visibility", "private"],
+            ["channel_type", "stream"],
+            ["t", "buzz.solo"],
+            ["p", welcomed],
+          ],
+        }),
+      ],
     });
     await vi.waitFor(() =>
       expect(h.navigation).toHaveBeenCalledExactlyOnceWith(bestiePage),
     );
-    renderPage(h);
-    await vi.waitFor(() =>
-      expect(sent("get-owner-welcome")).not.toHaveLength(0),
+    renderShown(h);
+    expect(
+      await screen.findByRole(
+        "textbox",
+        { name: "Message your agent" },
+        {
+          timeout: 8_000,
+        },
+      ),
+    ).toBeVisible();
+    expect(written).toEqual([welcomed]);
+    expect(welcomedChat(relayPartition(COMMUNITY, h.viewer), welcomed)).toBe(
+      solo,
     );
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    });
     expect(sent("register-agent")).toEqual([]);
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-  });
+    expect(created()).toEqual([]);
+  }, 15_000);
+
   it("opens Bestie for an owner already signed in when the plugins start", async () => {
-    const { h } = await joined({}, { signedIn: true });
+    const { h } = await joined({ signedIn: true });
     await vi.waitFor(() =>
       expect(h.navigation).toHaveBeenCalledExactlyOnceWith(bestiePage),
     );
   });
+
   it("leaves a returning customer where they joined, and their own creation still works", async () => {
-    const { h, sent } = await joined({}, { newCustomer: false });
+    const { h, sent } = await joined({ newCustomer: false });
     await vi.waitFor(() => expect(sent("claim-first-join")).toHaveLength(1));
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    });
-    expect(h.navigation).not.toHaveBeenCalled();
     renderPage(h);
+    // The chooser asks the provider too, and its no leaves first setup manual.
     const create = await screen.findByRole("button", {
       name: "Create an agent",
     });
+    expect(sent("claim-first-join")).toHaveLength(2);
+    expect(h.navigation).not.toHaveBeenCalled();
     expect(sent("register-agent")).toEqual([]);
     await userEvent.setup().click(create);
     expect(screen.getByRole("dialog", { name: "Create agent" })).toBeVisible();
