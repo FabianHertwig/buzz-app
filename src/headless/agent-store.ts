@@ -7,12 +7,16 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { bytesToHex } from "nostr-tools/utils";
 import type { PairedAgent, PairedBatch } from "./pairing-payload";
 
 /** What a removed agent's key file holds instead of its key. */
 const REMOVED = "removed";
+/** Written in a staged batch once all of it is staged: from then on the
+ * batch is finished, never rolled back, after a crash. */
+const COMMITTED = "committed";
 
 /** One agent's saved grant: who it is and what it runs. Its key sits beside
  * it in `key`, 0600; an agent counts as paired only once its key exists. */
@@ -83,9 +87,27 @@ export class AgentStore {
     return (await this.entries())[0]?.auth[1];
   }
 
-  /** Saves a checked batch, all or nothing: grants first, then keys, so a
-   * crash never leaves a key without its grant. On any failure it deletes
-   * every file of this batch and rethrows. */
+  /** Finishes the batch a crash left committed and deletes one it left
+   * uncommitted. Call while holding the lock. */
+  async recover() {
+    const staging = join(this.root, ".staging");
+    for (const name of await readdir(staging).catch(() => [])) {
+      const stage = join(staging, name);
+      const committed = await readFile(join(stage, COMMITTED)).then(
+        () => true,
+        () => false,
+      );
+      if (committed)
+        for (const pubkey of await readdir(stage))
+          if (pubkey !== COMMITTED) await this.move(stage, pubkey);
+      await rm(stage, { recursive: true, force: true });
+    }
+  }
+
+  /** Saves a checked batch, all or nothing, while holding the lock: the whole
+   * batch is staged, then marked committed, then moved into place, so a crash
+   * leaves either all of it or none of it once `recover` runs. On a failure it
+   * deletes only what it staged or moved, and rethrows. */
   async save(batch: PairedBatch) {
     const owner = await this.owner();
     if (owner && owner !== batch.owner)
@@ -97,24 +119,38 @@ export class AgentStore {
       throw new Error(
         "An agent in the batch is already on this host or was removed from it",
       );
-    const tmp = join(this.root, ".tmp");
-    await mkdir(tmp, { recursive: true });
+    const stage = join(this.root, ".staging", randomUUID());
+    const moved: string[] = [];
     try {
       for (const { secret, ...grant } of batch.agents) {
-        await mkdir(this.dir(grant.pubkey), { recursive: true, mode: 0o700 });
-        await this.place(
-          tmp,
-          grant.pubkey,
-          "grant.json",
-          JSON.stringify(grant),
-        );
+        const dir = join(stage, grant.pubkey);
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        await writeFile(join(dir, "grant.json"), JSON.stringify(grant), {
+          mode: 0o600,
+        });
+        await writeFile(join(dir, "key"), bytesToHex(secret), { mode: 0o600 });
       }
-      for (const { pubkey, secret } of batch.agents)
-        await this.place(tmp, pubkey, "key", bytesToHex(secret));
+      await writeFile(join(stage, COMMITTED), "");
+      for (const { pubkey } of batch.agents) {
+        await this.move(stage, pubkey);
+        moved.push(pubkey);
+      }
     } catch (error) {
-      await Promise.all(batch.agents.map((agent) => this.remove(agent.pubkey)));
+      await Promise.all(moved.map((pubkey) => this.remove(pubkey)));
       throw error;
+    } finally {
+      await rm(stage, { recursive: true, force: true });
     }
+  }
+
+  /** Moves a staged agent into place, unless a crash already did. */
+  private async move(stage: string, pubkey: string) {
+    await mkdir(join(this.root, "agents"), { recursive: true });
+    await rename(join(stage, pubkey), this.dir(pubkey)).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      },
+    );
   }
 
   /** Replaces the key of an agent its relay archived, so `run` never starts

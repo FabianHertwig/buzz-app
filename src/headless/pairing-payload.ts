@@ -5,7 +5,6 @@ import { authTagOwner } from "../features/agents/owner-attestation";
 /** The NIP-AB `custom` payload that hands agents to a remote host
  * (`docs/nips/NIP-AB.md`, Remote-Agent Payload, in block/buzz). */
 export const REMOTE_AGENTS_APP = "xyz.block.buzz.remote-agents";
-export const MAX_PAYLOAD_BYTES = 8192;
 export const TOOLS = [
   "buzz.goose/goose",
   "buzz.codex/codex",
@@ -29,13 +28,12 @@ const CONTROL = /\p{Cc}/u;
 const ENTRY = ["pubkey", "nsec", "auth", "name", "tool"];
 
 /** Checks the whole batch in a decrypted NIP-AB `payload` message, all or
- * nothing; throws on the first defect. The size cap covers the whole message,
- * envelope and escaping included, so its frame fits the pairing relay. */
+ * nothing; throws on the first defect. Its size was bounded before it was
+ * decrypted (`pairAsTarget`). */
 export async function readPairingPayload(
   message: string,
+  now = Math.floor(Date.now() / 1000),
 ): Promise<PairedBatch> {
-  if (new TextEncoder().encode(message).length > MAX_PAYLOAD_BYTES)
-    throw new Error("The payload is over 8,192 bytes");
   const outer: unknown = JSON.parse(message);
   if (
     !outer ||
@@ -72,6 +70,8 @@ export async function readPairingPayload(
     const signer = await authTagOwner(pubkey, auth);
     if (!signer || (owner && signer !== owner))
       throw new Error("An agent's auth tag is not signed by the batch's owner");
+    if (!usableNow(auth[2] ?? "", now))
+      throw new Error("An agent's auth tag doesn't let it work now");
     owner = signer;
     const bytes =
       typeof name === "string" ? new TextEncoder().encode(name).length : 0;
@@ -96,6 +96,18 @@ export async function readPairingPayload(
   }
   if (!owner) throw new Error("The batch has no owner");
   return { owner, agents };
+}
+
+/** Whether a tag's conditions, valid already, let the agent post any kind
+ * now: no `kind=` clause, and a time window that is open. */
+function usableNow(conditions: string, now: number) {
+  return conditions.split("&").every((clause) => {
+    if (clause === "") return true;
+    const value = Number(clause.replace(/^\D+/, ""));
+    if (clause.startsWith("created_at<")) return now < value;
+    if (clause.startsWith("created_at>")) return now > value;
+    return false;
+  });
 }
 
 function exactly(

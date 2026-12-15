@@ -7,10 +7,9 @@ import { readPairingPayload, REMOTE_AGENTS_APP } from "./pairing-payload";
 
 const ownerKey = generateSecretKey();
 
-async function entry(name = "Ada", owner = ownerKey) {
+async function entry(name = "Ada", owner = ownerKey, conditions = "") {
   const secret = generateSecretKey();
   const pubkey = getPublicKey(secret);
-  const conditions = "";
   const digest = new Uint8Array(
     await crypto.subtle.digest(
       "SHA-256",
@@ -44,15 +43,24 @@ describe("readPairingPayload", () => {
     expect(batch.agents).toHaveLength(10);
   });
 
-  it("test_envelope_over_cap_is_rejected_even_when_inner_fits", async () => {
-    const inner = JSON.stringify({
-      app: REMOTE_AGENTS_APP,
-      pad: '"'.repeat(3000),
-    });
-    expect(new TextEncoder().encode(inner).length).toBeLessThan(8192);
-    await expect(readPairingPayload(wrap(JSON.parse(inner)))).rejects.toThrow(
-      "over 8,192 bytes",
-    );
+  it("test_auth_tag_unusable_now_is_rejected", async () => {
+    const now = 1_800_000_000;
+    for (const conditions of [
+      "kind=1",
+      `created_at<${now}`,
+      `created_at>${now}`,
+      `created_at>${now - 60}&created_at<${now - 1}`,
+    ])
+      await expect(
+        readPairingPayload(
+          payload([await entry("Ada", ownerKey, conditions)]),
+          now,
+        ),
+      ).rejects.toThrow("doesn't let it work now");
+    const open = `created_at>${now - 60}&created_at<${now + 60}`;
+    await expect(
+      readPairingPayload(payload([await entry("Ada", ownerKey, open)]), now),
+    ).resolves.toBeDefined();
   });
 
   it("test_defective_batch_is_rejected_whole", async () => {

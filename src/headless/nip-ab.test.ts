@@ -1,12 +1,20 @@
 // @vitest-environment node
-import { getPublicKey } from "nostr-tools/pure";
+import * as nip44 from "nostr-tools/nip44";
+import {
+  finalizeEvent,
+  generateSecretKey,
+  getPublicKey,
+  type Event,
+} from "nostr-tools/pure";
 import { bytesToHex, hexToBytes } from "nostr-tools/utils";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
   deriveSas,
   deriveSessionId,
   deriveTranscriptHash,
   ecdhShared,
+  MAX_CONTENT,
+  pairAsTarget,
   parsePairingLink,
 } from "./nip-ab";
 
@@ -68,4 +76,106 @@ it("test_bad_links_are_refused", () => {
     `${ok}&x=${"a".repeat(2048)}`,
   ])
     expect(() => parsePairingLink(bad)).toThrow();
+});
+
+/** Plays the app's side of one pairing over a fake relay, sending `payload`
+ * as the payload event's content once the target's offer arrives. */
+async function pairWith(payload: (key: Uint8Array) => string) {
+  const appKey = generateSecretKey();
+  const pairSecret = generateSecretKey();
+  const link = parsePairingLink(
+    `nostrpair://${getPublicKey(appKey)}?secret=${bytesToHex(pairSecret)}&relay=wss://pair.example`,
+  );
+  const sent: { type: string; success?: boolean }[] = [];
+  const socket = {
+    readyState: WebSocket.OPEN,
+    close() {},
+    send(frame: string) {
+      const [type, event] = JSON.parse(frame) as [string, Event];
+      if (type !== "EVENT") return;
+      const key = nip44.v2.utils.getConversationKey(appKey, event.pubkey);
+      const message = JSON.parse(nip44.v2.decrypt(event.content, key));
+      sent.push(message);
+      // The relay takes `complete`, so the target closes without waiting.
+      if (message.type === "complete")
+        queueMicrotask(() =>
+          socket.onmessage?.({ data: JSON.stringify(["OK", event.id, true]) }),
+        );
+      if (message.type !== "offer") return;
+      const target = hexToBytes(event.pubkey);
+      const sas = deriveSas(ecdhShared(appKey, target), pairSecret);
+      const hash = deriveTranscriptHash(
+        deriveSessionId(pairSecret),
+        hexToBytes(getPublicKey(appKey)),
+        target,
+        sas.input,
+        pairSecret,
+      );
+      const deliver = (content: string) =>
+        socket.onmessage?.({
+          data: JSON.stringify([
+            "EVENT",
+            "pair",
+            finalizeEvent(
+              {
+                kind: 24134,
+                created_at: Math.floor(Date.now() / 1000),
+                tags: [["p", event.pubkey]],
+                content,
+              },
+              appKey,
+            ),
+          ]),
+        });
+      queueMicrotask(() => {
+        deliver(
+          nip44.v2.encrypt(
+            JSON.stringify({
+              type: "sas-confirm",
+              transcript_hash: bytesToHex(hash),
+            }),
+            key,
+          ),
+        );
+        deliver(payload(key));
+      });
+    },
+    onopen: undefined as (() => void) | undefined,
+    onmessage: undefined as ((event: { data: string }) => void) | undefined,
+    onerror: undefined as (() => void) | undefined,
+    onclose: undefined as (() => void) | undefined,
+  };
+  const receive = vi.fn(async () => true);
+  const paired = pairAsTarget(link, {
+    confirm: async () => true,
+    receive,
+    socket: () => {
+      queueMicrotask(() => socket.onopen?.());
+      return socket as unknown as WebSocket;
+    },
+  });
+  return { stored: await paired, receive, sent };
+}
+
+it("test_payload_under_content_bound_is_received", async () => {
+  // The largest plaintext the payload may be encrypts to exactly the bound.
+  const { stored, receive, sent } = await pairWith((key) => {
+    const plain = JSON.stringify({ type: "payload", pad: "x".repeat(8165) });
+    expect(plain).toHaveLength(8192);
+    const content = nip44.v2.encrypt(plain, key);
+    expect(content).toHaveLength(MAX_CONTENT);
+    return content;
+  });
+  expect(stored).toBe(true);
+  expect(receive).toHaveBeenCalledOnce();
+  expect(sent.at(-1)).toEqual({ type: "complete", success: true });
+});
+
+it("test_payload_over_content_bound_is_rejected_undecrypted", async () => {
+  const { stored, receive, sent } = await pairWith((key) =>
+    nip44.v2.encrypt("x".repeat(8193), key),
+  );
+  expect(stored).toBe(false);
+  expect(receive).not.toHaveBeenCalled();
+  expect(sent.at(-1)).toEqual({ type: "complete", success: false });
 });

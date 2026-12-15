@@ -32,6 +32,9 @@ export async function run(root: string) {
   const relay = process.env.BUZZ_RELAY_URL;
   if (!relay) throw new Error("Set BUZZ_RELAY_URL to the community's relay");
   const store = new AgentStore(root);
+  // A pair or remove running now recovers the store itself.
+  const release = await store.lock().catch(() => undefined);
+  if (release) await store.recover().finally(release);
   const grants = await store.list();
   if (!grants.length)
     throw new Error("No agents on this host: run `pair` first");

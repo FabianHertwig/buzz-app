@@ -58,13 +58,15 @@ async function pair(link: string | undefined) {
   });
 }
 
-/** Runs `work` holding the host lock, which Ctrl+C or SIGTERM frees too. */
+/** Runs `work` holding the host lock, which Ctrl+C or SIGTERM frees too,
+ * once the store is recovered from any interrupted save. */
 async function locked(store: AgentStore, work: () => Promise<void>) {
   const release = await store.lock();
   const interrupted = () => void release().finally(() => process.exit(130));
   process.once("SIGINT", interrupted);
   process.once("SIGTERM", interrupted);
   try {
+    await store.recover();
     await work();
   } finally {
     process.off("SIGINT", interrupted);

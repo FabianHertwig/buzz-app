@@ -1,4 +1,12 @@
-import { mkdtemp, readFile, stat } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateSecretKey, getPublicKey } from "nostr-tools/pure";
@@ -64,4 +72,56 @@ it("test_retired_agent_is_never_listed_again", async () => {
   expect(await readFile(join(root, "agents", gone ?? "", "key"), "utf8")).toBe(
     "removed",
   );
+});
+
+it("test_interrupted_batch_is_finished_only_once_committed", async () => {
+  const root = await temp();
+  const agents = new AgentStore(root);
+  const [committed, uncommitted] = [
+    batch("a".repeat(64)),
+    batch("a".repeat(64)),
+  ];
+  // As a crash leaves them: one staged and marked, one staged only.
+  for (const [name, staged, marked] of [
+    ["one", committed, true],
+    ["two", uncommitted, false],
+  ] as const) {
+    const stage = join(root, ".staging", name);
+    for (const { secret, ...grant } of staged.agents) {
+      await mkdir(join(stage, grant.pubkey), { recursive: true });
+      await writeFile(
+        join(stage, grant.pubkey, "grant.json"),
+        JSON.stringify(grant),
+      );
+      await writeFile(join(stage, grant.pubkey, "key"), "k");
+    }
+    if (marked) await writeFile(join(stage, "committed"), "");
+  }
+  // One agent of the committed batch was already moved into place.
+  const [first] = committed.agents;
+  await mkdir(join(root, "agents"), { recursive: true });
+  await rename(
+    join(root, ".staging", "one", first?.pubkey ?? ""),
+    join(root, "agents", first?.pubkey ?? ""),
+  );
+  await agents.recover();
+  expect((await agents.list()).map((grant) => grant.pubkey).sort()).toEqual(
+    committed.agents.map((agent) => agent.pubkey).sort(),
+  );
+  expect(await readdir(join(root, ".staging"))).toEqual([]);
+});
+
+it("test_failed_commit_deletes_only_its_own_entries", async () => {
+  const root = await temp();
+  const agents = new AgentStore(root);
+  const kept = batch("a".repeat(64), 1);
+  await agents.save(kept);
+  const failing = batch("a".repeat(64), 2);
+  // The second agent's place is taken by a file, so its move fails.
+  await writeFile(join(root, "agents", failing.agents[1]?.pubkey ?? ""), "x");
+  await expect(agents.save(failing)).rejects.toThrow();
+  expect((await agents.list()).map((grant) => grant.pubkey)).toEqual([
+    kept.agents[0]?.pubkey,
+  ]);
+  expect(await readdir(join(root, ".staging"))).toEqual([]);
 });
