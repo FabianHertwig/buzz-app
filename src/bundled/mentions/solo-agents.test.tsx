@@ -57,7 +57,8 @@ import {
   reserveSoloMentions,
 } from "../../features/messages/mention-admission";
 import { createProfileDirectory } from "../../features/relay/profile-directory";
-import type { RelayEvent } from "../../features/relay/events";
+import { eventDto, type RelayEvent } from "../../features/relay/events";
+import type { VerifiedProfileSink } from "../../features/relay/verified-profile";
 import {
   PROFILE_CACHE_BASE,
   PROFILE_CACHE_MAX,
@@ -65,6 +66,7 @@ import {
 import {
   keypair,
   profile,
+  signed,
   unsignedProfiles,
 } from "../../features/relay/testing";
 import { MENTION_END_KEYS } from "../../features/messages/mention-draft";
@@ -5720,16 +5722,22 @@ function rosterFixture(
     authors: readonly string[],
     signal: AbortSignal | undefined,
   ) => RelayEvent[] | Promise<RelayEvent[]> = () => [],
+  verification?: Parameters<typeof createProfileDirectory>[3],
 ) {
   const h = setup();
   const reads: { authors: readonly string[] }[] = [];
-  const directory = createProfileDirectory({
-    read: async (filters, options) => {
-      const authors = filters[0]?.authors ?? [];
-      reads.push({ authors });
-      return answer(authors, options?.signal);
+  const directory = createProfileDirectory(
+    {
+      read: async (filters, options) => {
+        const authors = filters[0]?.authors ?? [];
+        reads.push({ authors });
+        return answer(authors, options?.signal);
+      },
     },
-  });
+    undefined,
+    undefined,
+    verification,
+  );
   const list = {
     status: "ready" as const,
     channels: [
@@ -5944,6 +5952,156 @@ it("restores names in an equal-size channel after the old channel's read lands l
     hold.release();
     view.unmount();
     release?.();
+    h.dispose();
+  }
+});
+
+it("restores an evicted roster picture beneath a verified name", async () => {
+  const member = keypair();
+  const relay = keypair();
+  const picture = "https://example.org/jo.png";
+  const metadata = profile(member, { name: "Self name", picture });
+  let sink: VerifiedProfileSink | undefined;
+  const h = rosterFixture([member.pubkey], [], () => [metadata], {
+    authority: { pubkey: relay.pubkey, multipleIssuers: false },
+    subscribe(_filter, next) {
+      sink = next;
+      return () => {};
+    },
+  });
+  const view = h.mount();
+  const shown = () => h.directory.queries.snapshot().get(member.pubkey);
+  try {
+    await waitFor(() => expect(shown()?.picture).toBe(picture));
+    const projection = eventDto(
+      signed(relay, {
+        kind: 30382,
+        content: "",
+        tags: [
+          ["d", member.pubkey],
+          ["p", member.pubkey],
+          ["active", "true"],
+          ["display_name", "Jo Verified"],
+          ["username", "jo"],
+          ["issuer_label", "Example"],
+          ["verified_at", "10"],
+        ],
+        created_at: 10,
+      }),
+    );
+    act(() => {
+      if (!sink) throw new Error("Verified profile read did not start");
+      sink.event(projection);
+      sink.eose();
+    });
+    await waitFor(() =>
+      expect(shown()).toMatchObject({ name: "Jo Verified", picture }),
+    );
+    act(() => {
+      h.directory.accept(unsignedProfiles(PROFILE_CACHE_BASE, "Other "));
+      expect(shown()?.name).toBe("Jo Verified");
+      expect(shown()?.picture).toBeUndefined();
+    });
+    await waitFor(() =>
+      expect(shown()).toMatchObject({ name: "Jo Verified", picture }),
+    );
+    expect(h.reads).toHaveLength(2);
+  } finally {
+    view.unmount();
+    h.dispose();
+  }
+});
+
+it.each(["another roster", "this roster"] as const)(
+  "handles a loss from %s after its eviction falls out of the history",
+  async (source) => {
+    const member = keypair();
+    const metadata = profile(member, { name: "Jo" });
+    let page = new Map([[member.pubkey, metadata]]);
+    const h = rosterFixture([member.pubkey], [], (authors) =>
+      authors.flatMap((id) => page.get(id) ?? []),
+    );
+    let view = h.mount();
+    try {
+      await waitFor(() => expect(h.items()?.[0]?.label).toBe("Jo"));
+      view.unmount();
+      // Publish enough full caches to forget the original loss and a newer
+      // loss from this roster. Neither should mask the other reader's loss.
+      for (let i = 0; i <= 1 + PROFILE_CACHE_MAX / PROFILE_CACHE_BASE; i++) {
+        page = new Map(
+          unsignedProfiles(PROFILE_CACHE_BASE, `Other ${i} `).map((event) => [
+            event.pubkey,
+            event,
+          ]),
+        );
+        const channel =
+          i === 0 && source === "another roster" ? "second" : "parent";
+        await h.directory.queries.ensure([...page.keys()], "background", {
+          evictionSource: `mention-roster:${channel}`,
+        });
+      }
+      expect(h.directory.queries.evictions?.()).toBeGreaterThan(
+        PROFILE_CACHE_MAX,
+      );
+      expect(h.directory.queries.snapshot().has(member.pubkey)).toBe(false);
+      page = new Map([[member.pubkey, metadata]]);
+      const before = h.reads.length;
+      await act(async () => {
+        view = h.mount();
+      });
+      if (source === "another roster") {
+        expect(h.items()?.[0]?.label).toBe("Jo");
+        expect(h.reads.slice(before)).toEqual([{ authors: [member.pubkey] }]);
+      } else {
+        expect(h.reads).toHaveLength(before);
+      }
+    } finally {
+      view.unmount();
+      h.dispose();
+    }
+  },
+);
+
+it("drains a repair larger than the roster budget even without a new eviction", async () => {
+  const first = unsignedProfiles(PROFILE_CACHE_BASE, "First ");
+  const tail = profile(keypair(), { name: "Jo Tail" });
+  const firstKeys = first.map((event) => event.pubkey);
+  const secondKeys = [tail.pubkey];
+  const byKey = new Map([...first, tail].map((event) => [event.pubkey, event]));
+  let repairing = false;
+  const h = rosterFixture(firstKeys, secondKeys, (authors) =>
+    authors.flatMap((id) => {
+      // The first batch now has no metadata to load, so its completion cannot
+      // cause a new eviction to wake up the repair of the last name.
+      const metadata =
+        !repairing || id === tail.pubkey ? byKey.get(id) : undefined;
+      return metadata ? [metadata] : [];
+    }),
+  );
+  let view = h.mount();
+  try {
+    await waitFor(() =>
+      expect(h.directory.queries.snapshot().size).toBe(PROFILE_CACHE_BASE),
+    );
+    view.unmount();
+    // Lose the first channel's names to another reader, not to the second
+    // channel's own read (which would correctly be skipped on repair).
+    h.directory.accept(unsignedProfiles(PROFILE_CACHE_BASE, "Initial churn "));
+    view = h.mount("second");
+    await waitFor(() => expect(h.items()?.[0]?.label).toBe("Jo Tail"));
+    view.unmount();
+    h.directory.accept(unsignedProfiles(PROFILE_CACHE_BASE, "Other "));
+    expect(h.directory.queries.snapshot().has(tail.pubkey)).toBe(false);
+    secondKeys.unshift(...firstKeys);
+    repairing = true;
+    const before = h.reads.length;
+    view = h.mount("second");
+    await waitFor(() => expect(h.items()?.[0]?.label).toBe("Jo Tail"));
+    expect(h.reads.slice(before).flatMap(({ authors }) => authors)).toEqual(
+      secondKeys,
+    );
+  } finally {
+    view.unmount();
     h.dispose();
   }
 });

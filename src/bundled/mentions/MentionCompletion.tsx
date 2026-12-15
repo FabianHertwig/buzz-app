@@ -112,6 +112,7 @@ export function MentionCompletion({
     ids: string[];
   }>(undefined);
   const [attempt, retry] = useState(0);
+  const [repairPass, continueRepair] = useState(0);
   const handledAttempt = useRef(0);
   // A failed read reports only names still unresolved: a member loaded since
   // (by any reader) or known unnamed, or one no longer in the roster, is not.
@@ -186,11 +187,13 @@ export function MentionCompletion({
       const revision = requested.get(id);
       if (revision === undefined) continue;
       asked++;
-      if (loaded.has(id) || unnamed?.has(id)) continue;
-      const loss = session.profiles.eviction?.(id);
-      // A read under cache pressure can trade one roster name for another
-      // without creating room. Only a loss caused elsewhere restarts demand.
-      if (loss && loss.revision > revision && loss.source !== evictionSource)
+      // A verified name can stay in the snapshot without its kind-0 picture
+      // and agent metadata. Only the raw event proves that profile is resident.
+      const resident = session.profiles.event
+        ? !!session.profiles.event(id)
+        : loaded.has(id);
+      if (resident || unnamed?.has(id)) continue;
+      if (session.profiles.evictedSince?.(id, revision, evictionSource))
         repair.push(id);
     }
     const explicit = attempt !== handledAttempt.current;
@@ -198,7 +201,7 @@ export function MentionCompletion({
     const ids = explicit
       ? roster.slice(0, limit)
       : [
-          ...repair,
+          ...repair.slice(0, limit),
           ...roster
             .filter((id) => !requested.has(id) && !unnamed?.has(id))
             .slice(0, Math.max(0, limit - asked)),
@@ -216,12 +219,23 @@ export function MentionCompletion({
     // Retry is explicit: a foreground read rereads known absences. The
     // outcome belongs to the session's demand, not this keystroke's mount.
     const current = demand;
+    let active = true;
+    const finish = (failed: boolean) => {
+      settle(session, current, ids, failed);
+      // A settled repair might not evict anything. Recheck the still-eligible
+      // tail even then. If the chooser moved, its new effect owns demand.
+      if (active && !explicit && repair.length > limit)
+        continueRepair(repairPass + 1);
+    };
     void session.profiles
       .ensure(ids, explicit ? "foreground" : "background", { evictionSource })
       .then(
-        () => settle(session, current, ids, false),
-        () => settle(session, current, ids, true),
+        () => finish(false),
+        () => finish(true),
       );
+    return () => {
+      active = false;
+    };
   }, [
     session,
     channelId,
@@ -230,6 +244,7 @@ export function MentionCompletion({
     draftRoster,
     profileGeneration,
     evictions,
+    repairPass,
   ]);
   useEffect(() => {
     const members = memberKey ? memberKey.split(":") : [];

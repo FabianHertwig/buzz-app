@@ -82,9 +82,10 @@ export interface ProfileQueries {
    * cancels background reads. A response that never fit does not signal a
    * loss: rereading it immediately would not create room. */
   evictions?(): number;
-  /** Recent loss of a published profile, in evictions() units. A source tags
-   * losses caused by that caller's read, not concurrent publications. */
-  eviction?(pubkey: string): ProfileEviction | undefined;
+  /** Whether a published profile was evicted after `revision` (in evictions()
+   * units), excluding this reader's own losses. Past the bounded history it
+   * conservatively answers yes if a different reader's loss was forgotten. */
+  evictedSince?(pubkey: string, revision: number, source: string): boolean;
   /** Counts background batches cancelled when a reservation shrinks. Lets
    * readers distinguish an interrupted read from cache churn after a reply. */
   cancelledReads?(): number;
@@ -197,6 +198,11 @@ export function createProfileDirectory(
   // then report only losses of profiles that readers had actually seen.
   const lossSources = new Map<string, string>();
   const losses = new Map<string, ProfileEviction>();
+  // The newest discarded loss and the newest one from a different source.
+  // Together they answer whether any discarded loss came from another reader
+  // without keeping a growing watermark map for every channel ever visited.
+  let forgottenLoss: ProfileEviction | undefined;
+  let otherForgottenLoss: ProfileEviction | undefined;
   // Background reads a shrink cancelled; counted with evictions.
   let cancelled = 0;
   // Reservations released so far.
@@ -382,9 +388,12 @@ export function createProfileDirectory(
           source: lossSources.get(id),
         });
       }
-      for (const id of losses.keys()) {
+      for (const [id, loss] of losses) {
         if (losses.size <= PROFILE_CACHE_MAX) break;
         losses.delete(id);
+        if (forgottenLoss?.source !== loss.source)
+          otherForgottenLoss = forgottenLoss;
+        forgottenLoss = loss;
       }
       lossSources.clear();
       lastCacheEvictions = events.evictions;
@@ -774,6 +783,8 @@ export function createProfileDirectory(
     absent.clear();
     lossSources.clear();
     losses.clear();
+    forgottenLoss = undefined;
+    otherForgottenLoss = undefined;
     events.clear();
     verified?.clear();
     unnamed = new Set();
@@ -883,7 +894,12 @@ export function createProfileDirectory(
     reserve,
     limit: () => opened,
     evictions: () => evictions + cancelled,
-    eviction: (pubkey: string) => losses.get(pubkey),
+    evictedSince(pubkey: string, revision: number, source: string) {
+      const loss =
+        losses.get(pubkey) ??
+        (forgottenLoss?.source === source ? otherForgottenLoss : forgottenLoss);
+      return !!loss && loss.revision > revision && loss.source !== source;
+    },
     cancelledReads: () => cancelled,
     verifiedAuthority: () => verified?.authority(),
     verifiedChecked: () => publishedVerifiedChecked,
