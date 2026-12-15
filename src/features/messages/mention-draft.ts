@@ -1,13 +1,12 @@
-import { Fragment, Slice } from "prosemirror-model";
 import { forwardReference, type ForwardReference } from "./forward-clipboard";
 import { canonicalChatCard } from "./chat-cards";
 import { chipLabel } from "./composer-token";
 import {
-  composerSchema,
   groupLabelHolds,
   projectComposerDocument,
   readComposerDocument,
   readComposerSnapshot,
+  splitGroups,
 } from "./composer-document";
 
 export type MentionRecipient = Readonly<{
@@ -225,24 +224,11 @@ export function sentDraft(
 ) {
   if (!draft.recipients.some((item) => item.label !== undefined)) return draft;
   const doc = readComposerDocument(draft, draft.recipients);
-  const stale = projectComposerDocument(doc).tokens.filter(
-    ({ node }) =>
-      node.attrs.group &&
-      (every || !groupLabelHolds(node.attrs.group.label, people)),
+  const split = splitGroups(
+    doc,
+    (group) => every || !groupLabelHolds(group.label, people),
   );
-  if (!stale.length) return draft;
-  const split = stale.reduceRight((next, { from, to, node }) => {
-    const members: readonly MentionRecipient[] = node.attrs.group.members;
-    const chips = members.flatMap((person, index) => [
-      ...(index ? [composerSchema.text(" ", node.marks)] : []),
-      composerSchema.nodes.token.create(
-        { source: `@${person.name}`, recipient: person, editAsText: false },
-        null,
-        node.marks,
-      ),
-    ]);
-    return next.replace(from, to, new Slice(Fragment.from(chips), 0, 0));
-  }, doc);
+  if (split === doc) return draft;
   const { text, recipients, document } = projectComposerDocument(split).draft;
   return mentionDraft({
     ...draft,

@@ -2,6 +2,7 @@ import {
   Fragment,
   Schema,
   Slice,
+  type Mark,
   type Node as EditorNode,
 } from "prosemirror-model";
 import { bulletList, orderedList, listItem } from "prosemirror-schema-list";
@@ -337,6 +338,88 @@ export function groupKeeping(
   if (members.length === group.members.length) return group;
   return members.length ? { label: group.label, members } : null;
 }
+/** A group chip's members as chips with a space between. A saved member
+ * keeps the group and is not marked as picked, so a build without groups
+ * reads a mention that does not join on send. */
+function memberChips(
+  group: ComposerGroup,
+  marks: readonly Mark[],
+  saved: boolean,
+) {
+  return Fragment.from(
+    group.members.flatMap((member, index) => {
+      const { explicit, ...named } = member;
+      return [
+        ...(index ? [composerSchema.text(" ", marks)] : []),
+        composerSchema.nodes.token.create(
+          {
+            source: `@${member.name}`,
+            recipient: saved ? named : member,
+            ...(saved ? { group } : {}),
+            editAsText: false,
+          },
+          null,
+          marks,
+        ),
+      ];
+    }),
+  );
+}
+/** `doc` with each group chip that `split` admits as its members' chips. */
+export function splitGroups(
+  doc: EditorNode,
+  split: (group: ComposerGroup) => boolean,
+  saved = false,
+) {
+  const chips: { from: number; to: number; node: EditorNode }[] = [];
+  doc.descendants((node, from) => {
+    const group = composerGroup(node.attrs.group, node.attrs.source);
+    if (node.type.name === "token" && group && split(group))
+      chips.push({ from, to: from + node.nodeSize, node });
+  });
+  return chips.reduceRight(
+    (next, { from, to, node }) =>
+      next.replace(
+        from,
+        to,
+        new Slice(memberChips(node.attrs.group, node.marks, saved), 0, 0),
+      ),
+    doc,
+  );
+}
+/** `doc` with each run of saved member chips one group chip again. A run that
+ * no longer matches its group stays its members' mentions. */
+function regrouped(doc: EditorNode) {
+  const runs: { from: number; to: number; chip: EditorNode }[] = [];
+  doc.descendants((node, from, parent, index) => {
+    const group =
+      node.type.name === "token" &&
+      !!node.attrs.recipient &&
+      composerGroup(node.attrs.group, `@${node.attrs.group?.label}`);
+    if (!group || !parent) return;
+    const saved = memberChips(group, node.marks, true);
+    let to = from;
+    for (let i = 0; i < saved.childCount; i++) {
+      const next = parent.maybeChild(index + i);
+      if (!next?.eq(saved.child(i))) return;
+      to += next.nodeSize;
+    }
+    runs.push({
+      from,
+      to,
+      chip: composerSchema.nodes.token.create(
+        { source: `@${group.label}`, group, editAsText: false },
+        null,
+        node.marks,
+      ),
+    });
+  });
+  return runs.reduceRight(
+    (next, { from, to, chip }) =>
+      next.replace(from, to, new Slice(Fragment.from(chip), 0, 0)),
+    doc,
+  );
+}
 /** Whether `@label` reads as one group to whoever gets it: letters, digits
  * and spaces, a hyphen only between two of them, in which no reader binds
  * any of `people`. This app's reader matches a whole name; mobile's matches
@@ -666,6 +749,7 @@ const projections = new WeakMap<EditorNode, ReturnType<typeof project>>();
 function project(doc: EditorNode) {
   let text = "";
   let hasBlock = false;
+  let grouped = false;
   const positions = new Array<number>(doc.content.size + 1).fill(0);
   const recipients: DraftRecipient[] = [];
   const pending: PendingMention[] = [];
@@ -755,6 +839,7 @@ function project(doc: EditorNode) {
         editAsText: node.attrs.editAsText,
       });
       const group = composerGroup(node.attrs.group, node.attrs.source);
+      grouped ||= !!group;
       if (group)
         for (const { pubkey, name, explicit, agent } of group.members)
           recipients.push({
@@ -780,7 +865,10 @@ function project(doc: EditorNode) {
       text,
       recipients,
       ...(pending.length ? { pending } : {}),
-      document: { version: 1, content: doc.toJSON() },
+      document: {
+        version: 1,
+        content: (grouped ? splitGroups(doc, () => true, true) : doc).toJSON(),
+      },
     } satisfies MentionDraft,
     positions,
     tokens,
@@ -948,7 +1036,7 @@ function read(
     }
   }
   try {
-    const doc = composerSchema.nodeFromJSON(value.content);
+    const doc = regrouped(composerSchema.nodeFromJSON(value.content));
     if (doc.type !== composerSchema.nodes.doc) return;
     doc.check();
     return doc;

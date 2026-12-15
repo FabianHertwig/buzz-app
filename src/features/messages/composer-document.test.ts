@@ -850,6 +850,88 @@ it("a group chip's members keep `explicit` and `agent` through a saved draft, as
   ]);
 });
 
+it("saves a group chip as its members' mentions, which a build without groups reads and saves back", () => {
+  const ann = { pubkey: "a".repeat(64), name: "Ann" };
+  const bo = { pubkey: "b".repeat(64), name: "Bo" };
+  const group = {
+    label: "Crew",
+    members: [ann, bo].map((person) => ({
+      ...person,
+      explicit: true as const,
+    })),
+  };
+  const mention = (person: typeof ann, hint?: typeof group) => ({
+    type: "token",
+    attrs: {
+      source: `@${person.name}`,
+      recipient: person,
+      ...(hint ? { group: hint } : {}),
+      resource: null,
+      semantic: null,
+      pending: null,
+      editAsText: false,
+    },
+  });
+  const snapshot = (...content: object[]) => ({
+    version: 1 as const,
+    content: { type: "doc", content: [{ type: "paragraph", content }] },
+  });
+  const space = { type: "text", text: " " };
+  const reread = (draft: Parameters<typeof readComposerDocument>[0]) =>
+    projectComposerDocument(
+      readComposerDocument(draft, []),
+    ).draft.recipients.map(({ pubkey, label, start, end }) => [
+      pubkey,
+      label,
+      start,
+      end,
+    ]);
+  const original = doc(
+    paragraph(
+      schema.nodes.token.create({ source: "@Crew", group }),
+      schema.text(" hello"),
+    ),
+  );
+  const saved = mentionDraft(projectComposerDocument(original).draft);
+  expect(JSON.parse(JSON.stringify(saved))).toEqual({
+    text: "@Crew hello",
+    recipients: group.members.map((member) => ({
+      ...member,
+      label: "Crew",
+      start: 0,
+      end: 5,
+    })),
+    document: snapshot(mention(ann, group), space, mention(bo, group), {
+      type: "text",
+      text: " hello",
+    }),
+  });
+  expect(readComposerDocument(saved, []).eq(original)).toBe(true);
+  expect(
+    reread({
+      text: "@Ann @Bo hello there",
+      recipients: [
+        { ...ann, start: 0, end: 4 },
+        { ...bo, start: 5, end: 8 },
+      ],
+      document: snapshot(mention(ann), space, mention(bo), {
+        type: "text",
+        text: " hello there",
+      }),
+    }),
+  ).toEqual([
+    [ann.pubkey, undefined, 0, 4],
+    [bo.pubkey, undefined, 5, 8],
+  ]);
+  expect(
+    reread({
+      text: "@Ann hello",
+      recipients: [{ ...ann, start: 0, end: 4 }],
+      document: snapshot(mention(ann, group), { type: "text", text: " hello" }),
+    }),
+  ).toEqual([[ann.pubkey, undefined, 0, 4]]);
+});
+
 it("a person chip keeps `explicit` when it is rebuilt from the draft text", () => {
   const ann = { pubkey: "a".repeat(64), name: "Ann", explicit: true as const };
   const draft = mentionDraft({
