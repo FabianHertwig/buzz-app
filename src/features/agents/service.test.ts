@@ -267,18 +267,21 @@ vi.mock("../relay/native", async (actual) => {
   const native = await actual<typeof import("../relay/native")>();
   return {
     ...native,
-    nativeRelayInfo: (...args: Parameters<typeof native.nativeRelayInfo>) =>
-      relayInfo.max === undefined
+    nativeRelayInfo: (...args: Parameters<typeof native.nativeRelayInfo>) => {
+      // What the relay says when asked, even if it answers late.
+      const { max, gate, noHead } = relayInfo;
+      return max === undefined
         ? native.nativeRelayInfo(...args)
-        : Promise.resolve(relayInfo.gate).then(() => ({
+        : Promise.resolve(gate).then(() => ({
             supported_extensions: ["nip-cl", "nip-ar"],
             artifacts: {
               version: 1,
               revision_kind: 45010,
-              modes: relayInfo.noHead ? ["current"] : ["current", "head"],
-              sync: { version: 1, max_events: relayInfo.max },
+              modes: noHead ? ["current"] : ["current", "head"],
+              sync: { version: 1, max_events: max },
             },
-          })),
+          }));
+    },
   };
 });
 vi.mock("./relay-removal", async (actual) => ({
@@ -22214,6 +22217,79 @@ it.each([
     expect(f.ownerWrites).toHaveLength(0);
   },
 );
+
+it.each([
+  [
+    "at 499",
+    () => {
+      relayInfo.max = 499;
+    },
+  ],
+  [
+    "without head",
+    () => {
+      relayInfo.noHead = true;
+    },
+  ],
+] as const)(
+  "stops a self-hosted agent's relay attention when its owner session is replaced by one whose relay can't hold it (%s)",
+  async (_, downgrade) => {
+    onTestFinished(() => {
+      relayInfo.noHead = false;
+    });
+    const f = await relayAttentionSetup({ selfHosted: true });
+    await f.seed("interest/default", { type: "interest", instructions: "Hi." });
+    await vi.waitFor(() =>
+      expect(f.service.find(bot)?.attention["interest/default"]).toBeDefined(),
+    );
+    // Same service and origin; only the owner session changes.
+    f.connect(false);
+    downgrade();
+    f.connect(true);
+    await vi.waitFor(() =>
+      expect(f.service.find(bot)?.attentionProblem).toMatch(
+        /can't store attention/,
+      ),
+    );
+    await expect(
+      f.service.save(bot, {
+        attention: { "interest/x": { type: "interest", instructions: "X" } },
+      }),
+    ).rejects.toThrow();
+    expect(f.ownerWrites).toHaveLength(0);
+  },
+);
+
+it("ignores a retired owner session's late support answer after its replacement finds the relay can't hold attention", async () => {
+  let open = () => {};
+  const supportGate = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  const f = await relayAttentionSetup({ selfHosted: true, supportGate });
+  await f.seed("interest/default", { type: "interest", instructions: "Hi." });
+  await vi.waitFor(() => expect(f.service.find(bot)?.selfHosted).toBe(true));
+  // The first session's answer (500) is still on its way.
+  f.connect(false);
+  relayInfo.gate = undefined;
+  relayInfo.max = 499;
+  f.connect(true);
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.attentionProblem).toMatch(
+      /can't store attention/,
+    ),
+  );
+  open();
+  await settle();
+  expect(f.service.find(bot)?.attentionProblem).toMatch(
+    /can't store attention/,
+  );
+  await expect(
+    f.service.save(bot, {
+      attention: { "interest/x": { type: "interest", instructions: "X" } },
+    }),
+  ).rejects.toThrow();
+  expect(f.ownerWrites).toHaveLength(0);
+});
 
 it.each([
   [true, 500],
