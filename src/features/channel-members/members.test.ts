@@ -2328,78 +2328,97 @@ it.each([
   },
 );
 
-it("preserves Send after unconfirmed retries of an older migration journal", async () => {
-  const batches = Array.from({ length: 22 }, () => people(2));
-  const otherPeople = people(2);
-  const importSource = "m".repeat(30 * 1024);
-  const t = batchSetup(true, (viewer, channelId) =>
-    Array.from({ length: 120 }, (_, index) => {
-      const members = batches[index];
-      const event = signed(viewer, {
-        kind: 9000,
-        content: "",
-        created_at: Math.floor(Date.now() / 1000) - 16 * 60,
-        tags: [
-          ["h", members ? channelId : crypto.randomUUID()],
-          ...(members ?? otherPeople).map((key) => ["p", key]),
-          ["role", "member"],
-          [
-            "migration",
-            index < 27
-              ? importSource
-              : index === 27
-                ? "m".repeat(29_430)
-                : "example-import",
+it.each([1, 2])(
+  "preserves Send after unconfirmed retries of older %i-person batches",
+  async (batchSize) => {
+    const batches = Array.from({ length: 23 }, () => people(batchSize));
+    const otherPeople = people(2);
+    const importSource = "m".repeat(30 * 1024);
+    const t = batchSetup(true, (viewer, channelId) =>
+      Array.from({ length: 120 }, (_, index) => {
+        const members = batches[index];
+        const event = signed(viewer, {
+          kind: 9000,
+          content: "",
+          created_at: Math.floor(Date.now() / 1000) - 16 * 60,
+          tags: [
+            ["h", members ? channelId : crypto.randomUUID()],
+            ...(members ?? otherPeople).map((key) => ["p", key]),
+            ["role", "member"],
+            [
+              "migration",
+              index < 27
+                ? importSource
+                : index === 27
+                  ? "m".repeat(batchSize === 1 ? 31_109 : 29_430)
+                  : "example-import",
+            ],
+            ["client-id", crypto.randomUUID()],
           ],
-          ["client-id", crypto.randomUUID()],
-        ],
-      });
-      return {
-        event,
-        signed: event,
-        delivery: "unknown",
-        recovery: {
-          key: `member-add:batch:${crypto.randomUUID()}`,
-          value: "1",
-        },
-      };
-    }),
-  );
-  await t.ready();
-  const saved = t.records().slice(0, batches.length);
-  t.onPublish((event) => {
-    if (event.kind === 9000) throw new Error("Membership write unavailable");
-  });
-  for (const [index, members] of batches.entries()) {
-    const receipt = saved[index];
-    assert(receipt);
-    const results = await Promise.allSettled(
-      members.map((pubkey) =>
-        t.session.memberAdditions.add(t.id, pubkey, {
-          migration: importSource,
-          batchReceipt: receipt.event.id,
-        }),
-      ),
+        });
+        return {
+          event,
+          signed: event,
+          delivery: "unknown",
+          recovery: {
+            key: `member-add:batch:${crypto.randomUUID()}`,
+            value: "1",
+          },
+        };
+      }),
     );
-    for (const result of results) {
-      assert(result.status === "rejected");
-      expect(result.reason).toMatchObject({
-        message: "Membership write unavailable",
-      });
+    await t.ready();
+    const saved = t.records().slice(0, batches.length);
+    t.onPublish((event) => {
+      if (event.kind === 9000) throw new Error("Membership write unavailable");
+    });
+    for (const [index, members] of batches.entries()) {
+      const receipt = saved[index];
+      assert(receipt);
+      const results = await Promise.allSettled(
+        members.map((pubkey) =>
+          t.session.memberAdditions.add(t.id, pubkey, {
+            migration: importSource,
+            batchReceipt: receipt.event.id,
+          }),
+        ),
+      );
+      for (const result of results) {
+        assert(result.status === "rejected");
+        expect(result.reason).toMatchObject({
+          message: "Membership write unavailable",
+        });
+      }
     }
-  }
-  const unresolved = t.records().filter((item) => item.recovery);
-  expect(unresolved).toHaveLength(120);
-  expect(
-    unresolved.some((item) =>
-      saved.some((old) => item.event.id === old.event.id),
-    ),
-  ).toBe(false);
-  const message = t.session.messages.send(t.id, "Can still send after Retry");
-  await vi.waitFor(() =>
-    expect(t.published.some((event) => event.id === message)).toBe(true),
-  );
-});
+    const unresolved = t.records().filter((item) => item.recovery);
+    expect(unresolved).toHaveLength(120);
+    expect(
+      unresolved.some((item) =>
+        saved.some((old) => item.event.id === old.event.id),
+      ),
+    ).toBe(false);
+    const message = t.session.messages.send(t.id, "Can still send after Retry");
+    await vi.waitFor(() =>
+      expect(t.published.some((event) => event.id === message)).toBe(true),
+    );
+    if (batchSize === 1) {
+      const [pubkey] = batches[0] ?? [];
+      assert(pubkey);
+      const renewed = unresolved.find((item) =>
+        item.event.tags.some(([tag, value]) => tag === "p" && value === pubkey),
+      );
+      assert(renewed?.signed);
+      t.onPublish(() => {});
+      const restarted = t.openWindow();
+      await t.ready(restarted);
+      await restarted.memberAdditions.add(t.id, pubkey, {
+        migration: importSource,
+      });
+      expect(t.published.at(-1)?.id).toBe(renewed.event.id);
+      expect(t.members()).toContain(pubkey);
+    }
+  },
+);
 
 it("reuses the signed narrowed batch across windows and successive roster changes", async () => {
   const t = batchSetup();

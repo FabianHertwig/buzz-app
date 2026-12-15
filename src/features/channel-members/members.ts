@@ -359,6 +359,7 @@ async function addOneMember(
   const noRole = (event: Pick<RelayEvent, "tags">) =>
     !event.tags.some(([tag]) => tag === "role");
   let continuesBatch = batchReceipt !== undefined;
+  let singletonBatch: OutgoingEvent | undefined;
   let renewable: OutgoingEvent | undefined;
   const canReplace = (item: OutgoingEvent) =>
     canReplaceBatch(item, [pubkey], channel()?.members);
@@ -390,15 +391,16 @@ async function addOneMember(
       soloParticipant,
       intent,
     );
-    renewable = renewableBatchFor(
-      batches.filter(
-        (item) =>
-          (batchReceipt === undefined ||
-            (original && batchOrigin(item) === batchOrigin(original))) &&
-          item.event.tags.find(([tag]) => tag === "role")?.[1] === role,
-      ),
-      canReplace,
+    const matching = batches.filter(
+      (item) =>
+        (batchReceipt === undefined ||
+          (original && batchOrigin(item) === batchOrigin(original))) &&
+        item.event.tags.find(([tag]) => tag === "role")?.[1] === role,
     );
+    singletonBatch = matching.find(
+      (item) => item.event.tags.filter(([tag]) => tag === "p").length === 1,
+    );
+    renewable = renewableBatchFor(matching, canReplace);
   }
   const saved = journal.snapshot();
   const pending = fresh
@@ -601,6 +603,32 @@ async function addOneMember(
   if (expired)
     throw new Error("This addition expired. Add them again to send a new one.");
 
+  if (!pending && !fresh && singletonBatch) {
+    // A one-person batch already has a receipt that fits. Continue it as a
+    // batch so a replacement never needs a larger per-person recovery key.
+    const confirmed = await addMemberBatch(
+      session,
+      channelId,
+      [pubkey],
+      new Map([
+        [
+          pubkey,
+          { ...intent, batchReceipt: batchReceipt ?? singletonBatch.event.id },
+        ],
+      ]),
+      signal,
+      soloParticipant,
+      receipts,
+      sharedJournal,
+    );
+    if (!confirmed.has(pubkey))
+      throw new Error(
+        "Addition is not confirmed in the member list yet. Retry to check again.",
+      );
+    intent.confirmed = true;
+    return;
+  }
+
   const send = () => {
     check();
     const predecessor = renewable;
@@ -786,8 +814,9 @@ async function addMemberBatch(
 ): Promise<ReadonlySet<string>> {
   const confirmed = new Set<string>();
   const outbox = session.outbox;
-  if (people.length < 2 || !outbox) return confirmed;
   const { migration, batchReceipt } = intents.values().next().value ?? {};
+  const recoveringSingleton = people.length === 1 && batchReceipt !== undefined;
+  if (!outbox || (people.length < 2 && !recoveringSingleton)) return confirmed;
   const allowed = () =>
     soloParticipant
       ? canShareSoloChat(session, channelOf(session, channelId))
@@ -850,7 +879,8 @@ async function addMemberBatch(
       // can finish its exact Bot grant.
       !(soloParticipant && knownAgent(session, key)),
   );
-  if (eligible.length < 2) return confirmed;
+  if (!eligible.length || (eligible.length < 2 && !recoveringSingleton))
+    return confirmed;
   const refreshMembership = () =>
     session.channelWrites.refreshMembership(channelId, {
       interactive: migration === undefined || batchReceipt !== undefined,
@@ -1049,8 +1079,8 @@ async function addMemberBatch(
   try {
     let roster: ChannelSummary | undefined = before;
     let dispatched = false;
-    // One missing person gains nothing from a batch; the single addition sends it.
-    if ([...groups.values()].flat().length > 1)
+    // A new one-person invitation goes to the single-addition path.
+    if (recoveringSingleton || [...groups.values()].flat().length > 1)
       for (const [role, keys] of groups)
         for (let start = 0; start < keys.length; start += batchLimit) {
           // Each later write reads the roster again, so it never names someone
