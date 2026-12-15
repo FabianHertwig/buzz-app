@@ -353,6 +353,8 @@ import type {
   GatewayHarnessSource,
   HandoffSource,
   HostedAgentType,
+  HostedAttention,
+  HostedAttentionRead,
   HostedInstructions,
   Models,
   ModelSettings,
@@ -386,6 +388,16 @@ const CONVERSATION_INSTRUCTIONS_LIMIT = 8 * 1024;
 /** A hosted agent's instructions changed since the caller read them. */
 export const HOSTED_INSTRUCTIONS_CHANGED =
   "Its instructions were changed elsewhere. Check the latest, then try again.";
+/** The provider's session name; undefined when it has none or throws. */
+function attentionSession(provider: NonNullable<RemoteAgentType["attention"]>) {
+  if (!provider.session) return "";
+  try {
+    return provider.session();
+  } catch (error) {
+    console.warn("A hosted agent type's attention session failed", error);
+    return undefined;
+  }
+}
 /** Whether the binding's owner owns the agent, by the partition Yours uses. */
 function ownedBy({ owner }: Pick<AgentIdentity, "owner">, binding: Binding) {
   return binding.scope === relayPartition(binding.origin, owner);
@@ -2023,6 +2035,17 @@ export class AgentsService extends Service implements Agents {
       throw new Error(
         "A hosted agent type has provision, activate, profile and remove, and no run, models or timeoutMs",
       );
+    const attention = remote?.attention;
+    if (
+      attention !== undefined &&
+      (typeof attention?.read !== "function" ||
+        [attention.session, attention.subscribe].some(
+          (step) => step !== undefined && typeof step !== "function",
+        ))
+    )
+      throw new Error(
+        "Hosted attention needs a read function, and session and subscribe must be functions when given",
+      );
     const voice = (type as unknown as AgentType).voice;
     const models = type.models;
     const pluginId = this.ctx.pluginOwner?.id;
@@ -2057,6 +2080,15 @@ export class AgentsService extends Service implements Agents {
           }
         : {}),
     } as unknown as HostedAgentType);
+    const sessionChanged = attention?.subscribe?.bind(attention);
+    if (sessionChanged)
+      // A new state object, so views asking `hostedAttention` ask again.
+      this.ctx.effect(() =>
+        sessionChanged(() => {
+          this.state = Object.freeze({ ...this.state });
+          this.notify();
+        }),
+      );
   }
   types = () => this.contributions.snapshot();
   registerTab(tab: AgentAddedTab) {
@@ -5624,6 +5656,49 @@ export class AgentsService extends Service implements Agents {
       },
     };
   }
+  hostedAttention(pubkey: AgentKey): HostedAttentionRead | undefined {
+    const target = this.attentionTarget(pubkey);
+    const session = target && attentionSession(target.provider);
+    if (!target || session === undefined) return undefined;
+    const { agent, provider, binding } = target;
+    // Whether the agent, its provider and session, and its community's
+    // connection are still the ones this handle was made for.
+    const current = () => {
+      const now = this.attentionTarget(pubkey);
+      return (
+        now?.provider === provider &&
+        now.binding === binding &&
+        now.agent.relay === agent.relay &&
+        now.agent.type === agent.type &&
+        attentionSession(provider) === session
+      );
+    };
+    const stale = () =>
+      new DOMException(
+        "The agent's attention is no longer current",
+        "AbortError",
+      );
+    return {
+      key: JSON.stringify([session, agent.type, agent.key, agent.relay]),
+      read: async (signal) => {
+        if (!current()) throw stale();
+        let read: HostedAttention;
+        try {
+          read = await provider.read({
+            pubkey: agent.pubkey,
+            community: agent.relay,
+            signal: signal
+              ? AbortSignal.any([signal, binding.controller.signal])
+              : binding.controller.signal,
+          });
+        } catch (error) {
+          throw current() ? error : stale();
+        }
+        if (!current()) throw stale();
+        return read;
+      },
+    };
+  }
   /** Stops the hosted agent's turn in `place`; false when none was running. */
   async interrupt(
     pubkey: AgentKey,
@@ -5695,6 +5770,18 @@ export class AgentsService extends Service implements Agents {
     if (agent.unfinished) throw new Error("Finish the agent's setup first");
     if (!remote) throw new Error("No such agent on this device");
     return { agent, remote, origin, binding };
+  }
+  /** A set-up hosted agent shown now, with its attention provider and community session. */
+  private attentionTarget(pubkey: string) {
+    const agent = this.state.agents.find(
+      (entry) => entry.pubkey === pubkey && entry.place === "hosted",
+    );
+    const provider = this.types().find((entry) => entry.key === agent?.type)
+      ?.remote?.attention;
+    const binding = agent && this.bindingOf(agent);
+    return agent && !agent.unfinished && provider && binding
+      ? { agent, provider, binding }
+      : undefined;
   }
   /** A hosted agent shown now, finished or not, and its provider when its
    * type is installed: an unfinished setup's may not be. */

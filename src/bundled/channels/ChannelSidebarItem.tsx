@@ -513,6 +513,33 @@ function ChannelSidebarItemCore({
   return rendered;
 }
 
+export function useContributedSidebarRow(
+  session: RelaySession,
+  channel: ChannelSummary,
+  sectionKey: string,
+  selected: boolean,
+) {
+  const target = useMemo(
+    () => ({ kind: "channel" as const, channelId: channel.id }),
+    [channel.id],
+  );
+  const subscribe = useCallback(
+    (listener: () => void) => session.unread.subscribe(target, listener),
+    [session, target],
+  );
+  const snapshot = useCallback(
+    () => session.unread.snapshot(target),
+    [session, target],
+  );
+  const unread = useSyncExternalStore(subscribe, snapshot, snapshot);
+  const live = useLiveChannelSummary(session.channels, channel);
+  const pluginSection = pluginRowSectionKey(channel, sectionKey);
+  return useMemo(
+    () => sidebarRow(live, pluginSection, unread, selected),
+    [live, pluginSection, unread, selected],
+  );
+}
+
 function ContributedChannelRow({
   channel,
   sectionKey,
@@ -530,25 +557,7 @@ function ContributedChannelRow({
   children: ReactElement;
   onHiddenChange?: ((id: string, hidden: boolean) => () => void) | undefined;
 }) {
-  const target = useMemo(
-    () => ({ kind: "channel" as const, channelId: channel.id }),
-    [channel.id],
-  );
-  const subscribe = useCallback(
-    (listener: () => void) => session.unread.subscribe(target, listener),
-    [session, target],
-  );
-  const snapshot = useCallback(
-    () => session.unread.snapshot(target),
-    [session, target],
-  );
-  const unread = useSyncExternalStore(subscribe, snapshot, snapshot);
-  const live = useLiveChannelSummary(session.channels, channel);
-  const pluginSection = pluginRowSectionKey(channel, sectionKey);
-  const row = useMemo(
-    () => sidebarRow(live, pluginSection, unread, selected),
-    [live, pluginSection, unread, selected],
-  );
+  const row = useContributedSidebarRow(session, channel, sectionKey, selected);
   return (
     <SidebarRowRenderer
       row={row}

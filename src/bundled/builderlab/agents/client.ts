@@ -24,7 +24,9 @@ import {
   PUBKEY_ALREADY_BOUND,
   ApiFailure,
 } from "../communities/api";
+import type { HostedAttention } from "../../../features/agents/types";
 import type { LinkOutcomes } from "../link-outcomes";
+import { hostedAttention } from "./attention";
 import { managementTimestamp } from "../management-date";
 import {
   sessionTarget,
@@ -334,7 +336,8 @@ export function createAgentClient(
       | "get-agent-turn-status"
       | "list-agent-sessions"
       | "get-agent-session-messages"
-      | "get-owner-welcome",
+      | "get-owner-welcome"
+      | "get-agent-attention",
     body: unknown,
     signal: AbortSignal,
   ) {
@@ -833,6 +836,33 @@ export function createAgentClient(
           ? "Agent deletion is disabled on this server."
           : "Agent deletion was not confirmed. Retry Delete.",
       );
+    },
+    /** The agent's attention in its community, as Builderlab holds and runs
+     * it; whether to show it to this owner is Builderlab's answer, and so is
+     * a refusal of this account. */
+    async attention(
+      agent: Pick<RemoteAgent, "id">,
+      community: string,
+      signal: AbortSignal,
+    ): Promise<HostedAttention> {
+      let result: Record<string, unknown>;
+      try {
+        result = await readRequest(
+          "get-agent-attention",
+          {
+            agent_id: agent.id,
+            // Beekeeper keys attention by the community's host.
+            community: communityHost(community),
+          },
+          signal,
+        );
+      } catch (error) {
+        const status = (error as { status?: unknown } | null)?.status;
+        if (status === 401 || status === 403 || status === 404)
+          return { shown: false };
+        throw error;
+      }
+      return hostedAttention(result);
     },
     /** Stops the agent's turn in one conversation. False when nothing there
      * was running. */

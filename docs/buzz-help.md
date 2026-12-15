@@ -825,6 +825,10 @@ timer wake-up with `wake_cancel`. The list lives in memory and is gone when the
 app quits.
 **Settings → Plugins → Attention** turns it off for all your local agents;
 mentions still work.
+A remote agent's Attention runs on its host. When the host shows it to you, the
+same tab lists its Interests, watches and timers, but you can't change them:
+ask the agent instead. Buzz asks the host when you open the agent and again
+when you look after a minute, and **Retry** reads it again after an error.
 
 ## Saved
 
@@ -975,6 +979,10 @@ computer running Buzz, then select **Retry upload**.
   minutes it can't be sent, so send a new message instead. An agent that
   can't be made Admin keeps its current role; make it Admin from **Chat
   access**.
+- **Clearing sends too old to retry**: this device had too many unsent
+  changes. Buzz clears old reactions and other changes that carry no text,
+  then you can send again. Failed messages and edits stay until you retry or
+  discard them in their conversation.
 
 Diagnostics and Outbox are developer tools, not available in release builds.
 

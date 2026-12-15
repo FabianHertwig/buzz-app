@@ -27,6 +27,8 @@ const isWholeChannelRow = (row: HTMLElement) =>
 
 /** What a card makes inert past its edge (SidebarCardResize). */
 const CLIPPED = "[data-card-clipped]";
+/** A clipped row rendered as a lightweight stub past a card's edge. */
+const STUB = "[data-card-stub]";
 /** A row's copy fading out of the list: never a conversation to step to,
  * even past a card's edge. */
 const LEAVING = "[data-card-leaving]";
@@ -65,8 +67,9 @@ export function conversationRows(root: ParentNode = document) {
     )
       if (
         node.hasAttribute("hidden") ||
-        node.getAttribute("aria-hidden") === "true" ||
-        (node instanceof HTMLElement && node.style.display === "none") ||
+        (!node.matches(STUB) &&
+          (node.getAttribute("aria-hidden") === "true" ||
+            (node instanceof HTMLElement && node.style.display === "none"))) ||
         (node.hasAttribute("inert") &&
           (node.matches(LEAVING) || !node.matches(CLIPPED)))
       )
