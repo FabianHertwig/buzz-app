@@ -356,9 +356,11 @@ function createAttentionComponents({
               subtitle={
                 readOnly
                   ? `What ${agent.name} watches for and when it checks in. It runs on its host, even while Buzz is closed. Ask ${agent.name} to change it.`
-                  : agent.selfHosted
-                    ? `Let ${agent.name} watch for updates and check in on a schedule. It runs on its server, even while Buzz is closed.`
-                    : `Let ${agent.name} watch for updates and check in on a schedule. Runs while Buzz is open on this device.`
+                  : agent.selfHosted && agent.attentionProblem
+                    ? `Let ${agent.name} watch for updates and check in on a schedule.`
+                    : agent.selfHosted
+                      ? `Let ${agent.name} watch for updates and check in on a schedule. It runs on its server, even while Buzz is closed.`
+                      : `Let ${agent.name} watch for updates and check in on a schedule. Runs while Buzz is open on this device.`
               }
             />
           </section>
