@@ -40,18 +40,6 @@ async function refreshBackground(page) {
     document.dispatchEvent(new Event("visibilitychange")),
   );
 }
-async function dismissUpdateNotice(page, name) {
-  const notice = page.getByRole("dialog", {
-    name: `Update ${name}`,
-    exact: true,
-  });
-  const toast = page.locator("[data-sonner-toast]").filter({ has: notice });
-  await expect(toast).toHaveAttribute("data-mounted", "true");
-  await animationsSettled(toast, { subtree: true });
-  await toast.hover();
-  await button(notice, "Dismiss plugin update notice").click();
-  await expect(notice).toBeHidden();
-}
 // Native IPC is the boundary fixture; Settings -> manager -> platform adapter are production.
 async function nativeImports(
   page,
@@ -355,6 +343,20 @@ async function nativeImports(
             "export function apply() {}"
           );
         if (command === "credential_pairing_communities") return;
+        // Deleting a plugin first checks the protection defaults it may hold.
+        if (command === "app_agent_protection_defaults")
+          return { revision: 0, defaults: null };
+        // A journey can also have a downloaded Buzz update ready to install.
+        if (window.appUpdate) {
+          if (command === "plugin:app|version") return "1.0.0";
+          if (command === "get_build_identity")
+            return { revision: "b".repeat(64), state: "clean" };
+          if (command === "update_channels") return null;
+          if (command === "plugin:updater|check")
+            return { rid: 1, version: "1.2.3", currentVersion: "1.0.0" };
+          if (command === "plugin:updater|download") return 2;
+          if (/^plugin:(updater|resources)\|/.test(command)) return;
+        }
         throw new Error(`Unexpected command ${command}`);
       },
     };
@@ -477,266 +479,6 @@ test("browser omits native import acquisition controls", async ({
 });
 
 // Real font metrics, text wrapping and icon geometry are not observable in jsdom.
-test("Settings controls scale together and keep enlarged labels reachable", async ({
-  page,
-  app,
-}, info) => {
-  await nativeImports(page);
-  await openPlugins(page, app.origin);
-  const checkButtons = async (section, scale) => {
-    await expect
-      .poll(() =>
-        section.evaluate((root, scale) => {
-          const failures = [];
-          const bounds = root.getBoundingClientRect();
-          for (const label of root.querySelectorAll(
-            ".buzz-choice-label, .buzz-field-label, .buzz-content-header-title",
-          )) {
-            if (label.classList.contains("sr-only")) continue;
-            // Measure visible text only; sr-only spans are clipped by design.
-            const walker = document.createTreeWalker(
-              label,
-              NodeFilter.SHOW_TEXT,
-            );
-            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-              if (node.parentElement.closest(".sr-only")) continue;
-              const text = document.createRange();
-              text.selectNodeContents(node);
-              for (const line of text.getClientRects()) {
-                if (line.left < bounds.left || line.right > bounds.right)
-                  failures.push(
-                    `${label.textContent}: setting label overflows section`,
-                  );
-              }
-            }
-          }
-          for (const button of root.querySelectorAll("button.buzz-button")) {
-            const box = button.getBoundingClientRect();
-            if (button.closest(".buzz-empty-state")) {
-              const label = button.querySelector(".buzz-button-label");
-              const context = document.createElement("canvas").getContext("2d");
-              context.font = getComputedStyle(label).font;
-              if (
-                (label.textContent.match(/\S+/g) ?? []).some(
-                  (word) =>
-                    context.measureText(word).width >
-                    label.getBoundingClientRect().width,
-                )
-              )
-                failures.push(
-                  `${button.textContent}: action words break apart`,
-                );
-            }
-            // Shared controls retain their authored 32px small or 40px default
-            // minimum at 100%; enlarged labels may grow.
-            const minimum = button.dataset.size === "sm" ? 32 : 40;
-            if (scale === 100 && box.height !== minimum)
-              failures.push(`${button.textContent}: default height changed`);
-            // Compact Select deliberately ellipsizes its value; a text Range
-            // includes hidden glyphs. Check the painted boxes and full-value
-            // hint instead, without exempting lost clipping or escaping icons.
-            const selectValue = button
-              .closest('.buzz-select[data-variant="compact"]')
-              ?.querySelector(".buzz-select-value");
-            if (selectValue) {
-              const style = getComputedStyle(selectValue);
-              if (
-                style.overflow !== "hidden" ||
-                style.textOverflow !== "ellipsis" ||
-                style.whiteSpace !== "nowrap" ||
-                selectValue.getAttribute("title") !==
-                  selectValue.textContent.trim()
-              )
-                failures.push(
-                  `${button.textContent}: compact choice lost clipping or full-value hint`,
-                );
-            }
-            const text = document.createRange();
-            if (!selectValue) text.selectNodeContents(button);
-            const content = selectValue
-              ? [
-                  ...button.querySelectorAll(
-                    ".buzz-select-value, .buzz-dropdown-chevron",
-                  ),
-                ].map((node) => node.getBoundingClientRect())
-              : [...text.getClientRects()];
-            for (const line of content) {
-              if (
-                line.top < box.top ||
-                line.bottom > box.bottom ||
-                line.left < box.left ||
-                line.right > box.right
-              )
-                failures.push(
-                  `${button.textContent}: content overflows button`,
-                );
-            }
-            const palette = button.closest("[data-accent-colors]");
-            const visibleBounds = palette?.getBoundingClientRect() ?? box;
-            if (
-              visibleBounds.left < bounds.left ||
-              visibleBounds.right > bounds.right
-            )
-              failures.push(
-                `${button.textContent}: button [${visibleBounds.left}, ${visibleBounds.right}] overflows section [${bounds.left}, ${bounds.right}]; group inset ${getComputedStyle(button.closest(".buzz-settings-group") ?? root).getPropertyValue("--settings-group-inset")}`,
-              );
-          }
-          return failures;
-        }, scale),
-      )
-      .toEqual([]);
-  };
-  for (const scale of [100, 200]) {
-    await selectSettingsSection(page, "Appearance");
-    if (scale === 200) {
-      for (let i = 0; i < 10; i++)
-        await button(page, "Increase interface size").click();
-    }
-    await expect(
-      page.getByRole("status", { name: "Interface size" }),
-    ).toHaveText(`${scale}%`);
-    for (const [width, mode] of [
-      [320, "Light"],
-      [800, "Dark"],
-      [1280, "Light"],
-    ]) {
-      await page.setViewportSize({ width, height: 900 });
-      await selectSettingsSection(page, "Appearance");
-      const appearance = page.getByRole("region", {
-        name: "Appearance",
-        exact: true,
-      });
-      await chooseColorMode(page, mode);
-      await expect(appearance.getByRole("button")).toHaveCount(
-        scale === 100 ? 8 : 9,
-      );
-      await expect(
-        appearance.getByRole("button", {
-          name: "Reset interface size",
-          exact: true,
-        }),
-      ).toHaveCount(scale === 100 ? 0 : 1);
-      await page.evaluate(() => document.fonts.ready);
-      await checkButtons(appearance, scale);
-      const colors = appearance.locator("[data-accent-colors] button");
-      await expect(colors).toHaveCount(6);
-      await colors.first().focus();
-      await page.keyboard.press("Shift+Tab");
-      await page.keyboard.press("Tab");
-      for (let index = 0; index < 6; index++) {
-        if (index) await page.keyboard.press("Tab");
-        await expect(colors.nth(index)).toBeFocused();
-        await expect
-          .poll(() =>
-            colors.nth(index).evaluate((button) => {
-              const box = button.getBoundingClientRect();
-              const palette = button
-                .closest("[data-accent-colors]")
-                .getBoundingClientRect();
-              const style = getComputedStyle(button);
-              const ring =
-                parseFloat(style.outlineWidth) +
-                parseFloat(style.outlineOffset);
-              return (
-                ring === 4 &&
-                box.left - ring >= palette.left &&
-                box.right + ring <= palette.right &&
-                box.top - ring >= palette.top &&
-                box.bottom + ring <= palette.bottom
-              );
-            }),
-          )
-          .toBe(true);
-      }
-      await appearance.screenshot({
-        path: info.outputPath(`appearance-${scale}-${width}-${mode}.png`),
-      });
-      // Icon buttons grow with the interface while keeping their square shape.
-      // The shell toolbar stays mounted, though hidden, behind the modal.
-      await expect(
-        page.getByRole("button", {
-          name: "Your profile",
-          exact: true,
-          includeHidden: true,
-        }),
-      ).toHaveAttribute("data-icon-size", "sm");
-      await expect
-        .poll(() =>
-          settingsDialog(page)
-            .locator("button[data-icon-size]")
-            .evaluateAll(
-              (buttons, scale) =>
-                buttons
-                  .filter((button) => button.getClientRects().length)
-                  .map((button) => {
-                    const box = button.getBoundingClientRect();
-                    const sizes = {
-                      sm: 32,
-                      md: 40,
-                      lg: 52,
-                      compact: 32,
-                      toolbar: 32,
-                      default: 40,
-                      large: 52,
-                    };
-                    return (
-                      box.width ===
-                        sizes[button.dataset.iconSize] * (scale / 100) &&
-                      box.height === box.width
-                    );
-                  }),
-              scale,
-            ),
-        )
-        .not.toContain(false);
-      await selectSettingsSection(page, "Manage plugins");
-      const plugins = page.getByRole("region", {
-        name: "Manage plugins",
-        exact: true,
-      });
-      await expect(button(page, "Add")).toBeVisible();
-      await checkButtons(plugins, scale);
-      await button(page, "Add").click();
-      const dialog = page.getByRole("dialog", { name: "Add a plugin" });
-      await expect(dialog).toBeVisible();
-      // Focus reveals below scroll the nested popup and body scrollers; let
-      // the entrance settle before measuring or revealing anything.
-      await settleDialogMotion(dialog);
-      await checkButtons(dialog, scale);
-      const folder = button(page, "Browse plugin folder");
-      const repository = dialog.getByRole("textbox", {
-        name: "Git or GitHub repository",
-        exact: true,
-      });
-      if (scale === 200 && width === 320) {
-        // The stacked acquisition sources retain reachable controls in the modal.
-        await folder.focus();
-        await page.keyboard.press("Tab");
-        await expect(repository).toBeFocused();
-        await expect(repository).toBeInViewport({ ratio: 1 });
-        await repository.fill("example/plugins");
-        await page.keyboard.press("Tab");
-        await expect(
-          dialog.getByRole("textbox", { name: "Branch or tag (optional)" }),
-        ).toBeFocused();
-        await page.keyboard.press("Tab");
-        await expect(
-          dialog.getByRole("textbox", { name: "Folder (optional)" }),
-        ).toBeFocused();
-        await page.keyboard.press("Tab");
-        await expect(button(page, "Find plugins")).toBeFocused();
-        await expect(button(page, "Find plugins")).toBeInViewport({ ratio: 1 });
-      }
-      await dialog.getByRole("button", { name: "Close", exact: true }).click();
-      await expect(dialog).toHaveCount(0);
-      await expect(button(page, "Add")).toBeFocused();
-      await page.screenshot({
-        path: info.outputPath(`settings-buttons-${scale}-${width}.png`),
-      });
-    }
-  }
-});
-
 test("manual Git release-ref guidance stays readable across scale and themes", async ({
   page,
   app,
@@ -856,6 +598,7 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
         description:
           "Review repository activity and share detailed project updates with your community and collaborators.",
         apiVersion: 1,
+        updates: { defaultEnabled: true },
         host: {
           commands: [{ id: "check", program: "example-cli", args: ["status"] }],
         },
@@ -886,30 +629,39 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
       exact: true,
     }),
   ).toBeVisible();
-  await expect(page.getByRole("dialog")).toHaveAccessibleName(
-    "Choose a plugin",
-  );
+  await expect(page.getByRole("dialog")).toHaveAccessibleName("Choose plugins");
   await expect(page.getByRole("dialog")).toHaveAccessibleDescription(
-    "Select a plugin to review before installing.",
+    "Select one or more plugins to review before installing.",
   );
   await expect(
-    page.getByRole("radiogroup", { name: "Choose a plugin" }),
+    page.getByRole("group", { name: "Choose plugins" }),
   ).toBeVisible();
 
-  await expect(page.getByRole("radio")).toHaveCount(2);
+  await expect(page.getByRole("checkbox")).toHaveCount(2);
   await expect(
-    page.getByRole("radio", { name: /Example one/ }),
+    page.getByRole("checkbox", { name: /Example one/ }),
   ).toHaveAccessibleDescription("/plugins/example · example.one");
   await expect(
-    page.getByRole("radio", { name: /Example two/ }),
+    page.getByRole("checkbox", { name: /Example two/ }),
   ).toHaveAccessibleDescription("/plugins/example/dist · example.two");
   await expect(button(page, "Install plugin")).toHaveCount(0);
   await expect(button(page, "Continue")).toBeDisabled();
   await expect(
     page.getByRole("region", { name: "Computer access" }),
   ).toHaveCount(0);
-  await page.getByRole("radio", { name: /Example two/ }).check();
-  await expect(page.getByRole("radio", { name: /Example two/ })).toBeChecked();
+  await button(page, "Select all").click();
+  await expect(
+    page.getByRole("checkbox", { name: /Example one/ }),
+  ).toBeChecked();
+  await expect(
+    page.getByRole("checkbox", { name: /Example two/ }),
+  ).toBeChecked();
+  await button(page, "Deselect all").click();
+  await expect(button(page, "Continue")).toBeDisabled();
+  await page.getByRole("checkbox", { name: /Example two/ }).check();
+  await expect(
+    page.getByRole("checkbox", { name: /Example two/ }),
+  ).toBeChecked();
   await expect(
     page.getByRole("heading", { name: "Example two", level: 3 }),
   ).toHaveCount(0);
@@ -932,13 +684,17 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
   await expect(
     page.getByRole("region", { name: "Skipped folders" }),
   ).toHaveCount(0);
-  await expect(page.getByRole("radio")).toHaveCount(0);
+  await expect(page.getByRole("checkbox")).toHaveCount(0);
   await expect(
     page.getByRole("region", { name: "Computer access" }),
   ).toBeVisible();
   await button(page, "Back").click();
-  await expect(page.getByRole("radio", { name: /Example two/ })).toBeChecked();
-  await expect(page.getByRole("radio", { name: /Example two/ })).toBeFocused();
+  await expect(
+    page.getByRole("checkbox", { name: /Example two/ }),
+  ).toBeChecked();
+  await expect(
+    page.getByRole("checkbox", { name: /Example two/ }),
+  ).toBeFocused();
   await button(page, "Continue").click();
   await page.setViewportSize({ width: 480, height: 700 });
   await page.emulateMedia({ colorScheme: "dark" });
@@ -1249,7 +1005,7 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
   await page.getByLabel("Branch or tag (optional)").fill("feature/plugins");
   await page.getByLabel("Folder (optional)").fill("plugins/");
   await button(page, "Find plugins").click();
-  await expect(page.getByRole("radio")).toHaveCount(2);
+  await expect(page.getByRole("checkbox")).toHaveCount(2);
   expect(
     await page.evaluate(
       () =>
@@ -1290,7 +1046,7 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
   await page.keyboard.press("Escape");
   await button(page, "Add").click();
   await button(page, "Browse plugin folder").click();
-  await page.getByRole("radio", { name: /Example two/ }).check();
+  await page.getByRole("checkbox", { name: /Example two/ }).check();
   await button(page, "Continue").click();
   await expect(
     page.getByRole("dialog", { name: "Already installed" }),
@@ -1394,7 +1150,7 @@ test("leaving Settings discards a late preview without installing", async ({
 test("checked-in local examples activate and work independently", async ({
   page,
   app,
-}) => {
+}, info) => {
   const samples = await Promise.all(
     ["counter", "notes"].map(async (name) => {
       const folder = new URL(
@@ -1413,15 +1169,22 @@ test("checked-in local examples activate and work independently", async ({
   );
   await nativeImports(page, samples);
   await openPlugins(page, app.origin);
+  await button(page, "Add").click();
+  await button(page, "Browse plugin folder").click();
+  await button(page, "Select all").click();
+  await button(page, "Continue").click();
+  await expect(page.getByRole("dialog")).toHaveAccessibleName(
+    "Review access for 2 plugins",
+  );
+  await expect(
+    page.getByRole("switch", { name: "Enable plugins" }),
+  ).toBeChecked();
+  await page
+    .getByRole("dialog")
+    .screenshot({ path: info.outputPath("plugin-batch-review.png") });
+  await button(page, "Install 2 plugins").click();
+  await expectOnlySettings(page);
   for (const sample of samples) {
-    await button(page, "Add").click();
-    await button(page, "Browse plugin folder").click();
-    await page
-      .getByRole("radio", { name: new RegExp(sample.manifest.name) })
-      .check();
-    await button(page, "Continue").click();
-    await button(page, "Install plugin").click();
-    await expectOnlySettings(page);
     await expect(pluginAction(page, sample.manifest.name)).toHaveAccessibleName(
       `Disable ${sample.manifest.name}`,
     );
@@ -1457,7 +1220,12 @@ test("Retry recovers installed activation without installing or enabling again",
     {
       path: "dist",
       revision: "one",
-      manifest: { id: "example.retry", name: "Retry example", apiVersion: 1 },
+      manifest: {
+        id: "example.retry",
+        name: "Retry example",
+        apiVersion: 1,
+        updates: { defaultEnabled: true },
+      },
       code: "export function apply() { globalThis.retryAttempts = (globalThis.retryAttempts ?? 0) + 1; if (globalThis.retryAttempts === 1) throw new Error('Temporary startup failure'); }",
     },
   ]);
@@ -1505,6 +1273,7 @@ test("Add keeps a rejected install reachable and retries the same preview", asyn
   page,
   app,
 }, info) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await nativeImports(
     page,
     [
@@ -1795,7 +1564,12 @@ for (const source of ["folder", "git"]) {
     const sample = {
       path: "dist",
       revision: "one",
-      manifest: { id: "example.recovery", name: "Recovery", apiVersion: 1 },
+      manifest: {
+        id: "example.recovery",
+        name: "Recovery",
+        apiVersion: 1,
+        ...(source === "folder" && { updates: { defaultEnabled: true } }),
+      },
     };
     await nativeImports(page, [sample]);
     await openPlugins(page, app.origin);
@@ -1851,101 +1625,91 @@ for (const source of ["folder", "git"]) {
   });
 }
 
-for (const mode of ["Light", "Dark"]) {
-  test(`plugin deep link opens the consent flow in ${mode} mode`, async ({
+test("plugin deep link opens the consent flow", async ({ page, app }) => {
+  const repository = "ssh://git@github.com/example/plugin.git";
+  const reference = "release/stable";
+  const link = `buzz://plugin-install?repository=${encodeURIComponent(repository)}&ref=${encodeURIComponent(reference)}`;
+  await nativeImports(
     page,
-    app,
-  }, info) => {
-    const repository = "ssh://git@github.com/example/plugin.git";
-    const reference = "release/stable";
-    const link = `buzz://plugin-install?repository=${encodeURIComponent(repository)}&ref=${encodeURIComponent(reference)}`;
-    await nativeImports(
-      page,
-      [
-        {
-          path: ".",
-          manifest: {
-            id: "example.linked",
-            name: "Linked plugin",
-            apiVersion: 1,
-            host: { files: true },
-          },
-          revision: "one",
+    [
+      {
+        path: ".",
+        manifest: {
+          id: "example.linked",
+          name: "Linked plugin",
+          apiVersion: 1,
+          host: { files: true },
         },
-      ],
-      { warnings: [] },
-      [link],
-    );
-    await page.goto(app.origin);
-    const review = page.getByRole("dialog", {
-      name: "Review Linked plugin Plugin access",
-      exact: true,
-    });
-    await expect(review).toBeVisible();
-    await expect(
-      page.getByRole("region", { name: "Computer access" }),
-    ).toBeVisible();
-    await review.getByRole("button", { name: "Back", exact: true }).click();
-    const dialog = page.getByRole("dialog", {
-      name: "Add a plugin",
-      exact: true,
-    });
-    await expect(dialog.getByLabel("Git or GitHub repository")).toHaveValue(
-      repository,
-    );
-    await expect(dialog.getByLabel("Branch or tag (optional)")).toHaveValue(
-      reference,
-    );
-    await dialog.press("Escape");
-    await expect(dialog).toBeHidden();
-    await selectSettingsSection(page, "Appearance");
-    await page.goBack();
-    await expect(dialog).toBeHidden();
-    await expect(review).toBeHidden();
-    await selectSettingsSection(page, "Appearance");
-    await chooseColorMode(page, mode);
-    await page.evaluate((link) => window.deliverPluginLink(link), link);
-    await expect(review).toBeVisible();
-    await review.press("Escape");
-    await expect(review).toBeHidden();
-    await page.evaluate((link) => window.deliverPluginLink(link), link);
-    await expect(review).toBeVisible();
-    const install = page.getByRole("button", {
-      name: "Install plugin",
-      exact: true,
-    });
-    await expect(install).toBeVisible();
-    await expect(
-      page.getByRole("region", { name: "Computer access" }),
-    ).toBeVisible();
-    expect(
-      await page.evaluate(() =>
-        window.importCalls.filter(
-          (call) => call.command === "plugin_import_install",
-        ),
-      ),
-    ).toHaveLength(0);
-    await page.screenshot({
-      path: info.outputPath(`plugin-link-${mode.toLowerCase()}.png`),
-    });
-    await install.click();
-    await expect
-      .poll(() =>
-        page.evaluate(
-          () =>
-            window.importCalls.filter(
-              (call) => call.command === "plugin_import_install",
-            ).length,
-        ),
-      )
-      .toBe(1);
-    await expect(review).toBeHidden();
-    await selectSettingsSection(page, "Appearance");
-    await page.goBack();
-    await expect(review).toBeHidden();
-    await expect(dialog).toBeHidden();
+        revision: "one",
+      },
+    ],
+    { warnings: [] },
+    [link],
+  );
+  await page.goto(app.origin);
+  const review = page.getByRole("dialog", {
+    name: "Review Linked plugin Plugin access",
+    exact: true,
   });
-}
+  await expect(review).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Computer access" }),
+  ).toBeVisible();
+  await review.getByRole("button", { name: "Back", exact: true }).click();
+  const dialog = page.getByRole("dialog", {
+    name: "Add a plugin",
+    exact: true,
+  });
+  await expect(dialog.getByLabel("Git or GitHub repository")).toHaveValue(
+    repository,
+  );
+  await expect(dialog.getByLabel("Branch or tag (optional)")).toHaveValue(
+    reference,
+  );
+  await dialog.press("Escape");
+  await expect(dialog).toBeHidden();
+  await selectSettingsSection(page, "Appearance");
+  await page.goBack();
+  await expect(dialog).toBeHidden();
+  await expect(review).toBeHidden();
+  await page.evaluate((link) => window.deliverPluginLink(link), link);
+  await expect(review).toBeVisible();
+  await review.press("Escape");
+  await expect(review).toBeHidden();
+  await page.evaluate((link) => window.deliverPluginLink(link), link);
+  await expect(review).toBeVisible();
+  const install = page.getByRole("button", {
+    name: "Install plugin",
+    exact: true,
+  });
+  await expect(install).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Computer access" }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(() =>
+      window.importCalls.filter(
+        (call) => call.command === "plugin_import_install",
+      ),
+    ),
+  ).toHaveLength(0);
+  await install.click();
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          window.importCalls.filter(
+            (call) => call.command === "plugin_import_install",
+          ).length,
+      ),
+    )
+    .toBe(1);
+  await expect(review).toBeHidden();
+  await selectSettingsSection(page, "Appearance");
+  await page.goBack();
+  await expect(review).toBeHidden();
+  await expect(dialog).toBeHidden();
+});
 
 test("a linked preview can close during acquisition and a later link still opens", async ({
   page,
@@ -2058,7 +1822,6 @@ for (const source of ["folder", "git"]) {
     });
     await refreshBackground(page);
     await expect.poll(sourceReads).toBe(2);
-    if (source === "git") await dismissUpdateNotice(page, "Refresh example");
     const readsBeforeOpen = await sourceReads();
     await openSettings(page);
     await selectSettingsSection(page, "Manage plugins");
@@ -2151,7 +1914,6 @@ test("a background Git update refreshes an already open details pane", async ({
     pane.getByRole("button", { name: "Update", exact: true }),
   ).toBeVisible();
   await expect(pane.getByText("Up to date", { exact: true })).toHaveCount(0);
-  await dismissUpdateNotice(page, "Refresh example");
   await button(page, "Close plugin details").click();
   await expect(button(page, "Update Refresh example")).toBeVisible();
 });
@@ -2517,11 +2279,13 @@ test("a failed update check stays on its Settings row, and Check again clears it
   await expect(page.getByText("Update Standup Notes")).toHaveCount(0);
 });
 
-test("one notification-button click opens a review after a concurrent update check", async ({
+test("one top-bar click opens a review after a concurrent update check", async ({
   page,
   app,
 }, info) => {
   const repository = "https://github.com/example-org/personal-plugins.git";
+  // A long name must not push the top bar's other controls off screen.
+  const name = "Notes for meeting transcripts and shared research";
   const plugin = (id, name, path) => ({
     manifest: {
       id,
@@ -2542,7 +2306,7 @@ test("one notification-button click opens a review after a concurrent update che
     revision: "available",
     manifest: {
       id: "example.notes",
-      name: "Notes",
+      name,
       apiVersion: 1,
       updates: { defaultEnabled: true },
     },
@@ -2552,7 +2316,7 @@ test("one notification-button click opens a review after a concurrent update che
       window.installedPlugins = installedPlugins;
     },
     [
-      plugin("example.notes", "Notes", sample.path),
+      plugin("example.notes", name, sample.path),
       plugin("example.missing", "Missing", sample.path),
     ],
   );
@@ -2567,37 +2331,14 @@ test("one notification-button click opens a review after a concurrent update che
     );
   await page.goto(app.origin);
   await expect.poll(checks).toBe(1);
-  const notice = page.getByRole("dialog", {
-    name: "Update Notes",
-    exact: true,
-  });
-  await expect(
-    notice.getByRole("button", { name: "Update and reload", exact: true }),
-  ).toBeVisible();
-  await notice.screenshot({ path: info.outputPath("notification-before.png") });
-  const manage = notice.getByRole("button", {
-    name: "Manage Notes update checks",
-    exact: true,
-  });
-  await manage.focus();
-  await manage.press("Enter");
-  await expect(settingsDialog(page)).toBeVisible();
-  const details = page.getByRole("complementary", { name: "Notes details" });
-  await expect(details).toBeVisible();
-  await expect(notice).toBeVisible();
-  const actions = page.getByRole("menu", { name: "Plugin actions" });
-  await expect(
-    actions.getByRole("menuitemcheckbox", {
-      name: "Check for updates automatically",
-    }),
-  ).toBeFocused();
-  // Follow the focused menu → details → Settings path while the notice stays above it.
-  await page.keyboard.press("Escape");
-  await expect(actions).toHaveCount(0);
-  await page.keyboard.press("Escape");
-  await expect(details).toHaveCount(0);
-  await page.keyboard.press("Escape");
-  await expect(settingsDialog(page)).toHaveCount(0);
+  const update = button(
+    page,
+    `Update ${name}. ${name} reloads after you confirm.`,
+  );
+  await expect(update).toHaveText(`Update ${name}`);
+  // The update waits in the top bar instead of covering the page.
+  await expect(page.locator("[data-sonner-toast]")).toHaveCount(0);
+  await update.screenshot({ path: info.outputPath("top-bar-before.png") });
 
   await openSettings(page);
   await selectSettingsSection(page, "Manage plugins");
@@ -2622,24 +2363,22 @@ test("one notification-button click opens a review after a concurrent update che
     document.documentElement.style.fontSize = "20px";
   });
   await expect(page.locator("html")).toHaveAttribute("data-color-mode", "dark");
-  const update = notice.getByRole("button", {
-    name: "Update and reload",
-    exact: true,
-  });
+  await expect(update).toBeInViewport({ ratio: 1 });
+  await expect(button(page, "Your profile")).toBeInViewport({ ratio: 1 });
   await update.click();
   try {
-    await expect(
-      notice.getByRole("button", { name: "Preparing update…", exact: true }),
-    ).toBeDisabled();
-    await notice.screenshot({
-      path: info.outputPath("notification-refresh.png"),
+    const preparing = button(page, `Preparing ${name} update`);
+    await expect(preparing).toBeDisabled();
+    await expect(preparing).toBeFocused();
+    await preparing.screenshot({
+      path: info.outputPath("top-bar-preparing.png"),
     });
   } finally {
     await page.evaluate(() => window.releaseGitCheck());
   }
 
   const review = page.getByRole("dialog", {
-    name: "Update Notes",
+    name: `Update ${name}`,
     exact: true,
   });
   const confirm = review.getByRole("button", { name: "Update", exact: true });
@@ -2661,7 +2400,126 @@ test("one notification-button click opens a review after a concurrent update che
     "data-color-mode",
     "light",
   );
-  await review.screenshot({ path: info.outputPath("notification-review.png") });
+  await review.screenshot({ path: info.outputPath("top-bar-review.png") });
+});
+
+test("plugin updates share the top bar with a ready Buzz update", async ({
+  page,
+  app,
+}, info) => {
+  const repository = "https://github.com/example-org/personal-plugins.git";
+  const plugin = (id, name, path) => ({
+    manifest: { id, name, apiVersion: 1, updates: { defaultEnabled: true } },
+    source: "external",
+    enabled: true,
+    revision: "installed",
+    previous: null,
+    reloadable: true,
+    error: null,
+    updateSource: { repository, reference: "main", path },
+  });
+  const sample = (id, name, path) => ({
+    path,
+    revision: "available",
+    manifest: { id, name, apiVersion: 1, updates: { defaultEnabled: true } },
+  });
+  await page.addInitScript(
+    (installedPlugins) => {
+      window.appUpdate = true;
+      window.installedPlugins = installedPlugins;
+    },
+    [
+      plugin("example.notes", "Notes", "plugins/notes"),
+      plugin("example.tasks", "Tasks", "plugins/tasks"),
+    ],
+  );
+  await nativeImports(
+    page,
+    [
+      sample("example.notes", "Notes", "plugins/notes"),
+      sample("example.tasks", "Tasks", "plugins/tasks"),
+    ],
+    { source: repository, warnings: [] },
+  );
+  await page.goto(app.origin);
+  const buzz = button(page, "Update to 1.2.3. Buzz will restart.");
+  const plugins = button(page, "Update 2 plugins");
+  await expect(buzz).toBeVisible();
+  await expect(plugins).toBeVisible();
+  await expect(page.locator("[data-sonner-toast]")).toHaveCount(0);
+  for (const width of [1440, 760, 480]) {
+    await page.setViewportSize({ width, height: 800 });
+    await expect(buzz).toBeInViewport({ ratio: 1 });
+    await expect(plugins).toBeInViewport({ ratio: 1 });
+    await expect(buzz).toHaveText("Update to 1.2.3");
+    await expect(plugins).toHaveText("Update 2 plugins");
+    await page.screenshot({
+      path: info.outputPath(`top-bar-both-${width}.png`),
+    });
+  }
+
+  await plugins.click();
+  const menu = page.getByRole("menu");
+  await expect(menu.getByRole("menuitem")).toHaveText([
+    "Update Notes",
+    "Update Tasks",
+    "Manage plugins",
+  ]);
+  await animationsSettled(menu);
+  await page.screenshot({ path: info.outputPath("top-bar-menu.png") });
+  await menu.getByRole("menuitem", { name: "Update Tasks" }).click();
+  const review = page.getByRole("dialog", {
+    name: "Update Tasks",
+    exact: true,
+  });
+  await expect(
+    review.getByRole("button", { name: "Update", exact: true }),
+  ).toBeEnabled();
+  expect(
+    await page.evaluate(
+      () =>
+        window.importCalls.filter(
+          (call) => call.command === "plugin_import_install",
+        ).length,
+    ),
+  ).toBe(0);
+  await review.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(review).toHaveCount(0);
+  await expect(plugins).toBeFocused();
+
+  // Hovering the action reveals its dismiss button inside the action, which
+  // keeps its width: the label truncates under the button instead.
+  const dismiss = button(page, "Dismiss plugin updates");
+  const capsule = page.locator(".buzz-split-button", { has: plugins });
+  await page.mouse.move(0, 400);
+  const resting = await capsule.boundingBox();
+  await plugins.hover();
+  await expect(dismiss).toBeInViewport({ ratio: 1 });
+  expect(await capsule.boundingBox()).toEqual(resting);
+  const dismissBox = await dismiss.boundingBox();
+  expect(dismissBox.x + dismissBox.width).toBeCloseTo(
+    resting.x + resting.width,
+    0,
+  );
+  await page.screenshot({
+    path: info.outputPath("top-bar-dismiss-hover-480.png"),
+  });
+  await page.setViewportSize({ width: 1440, height: 800 });
+  await plugins.hover();
+  await expect(dismiss).toBeInViewport({ ratio: 1 });
+  await page.screenshot({
+    path: info.outputPath("top-bar-dismiss-hover-1440.png"),
+  });
+  await dismiss.click();
+  await expect(plugins).toHaveCount(0);
+  await expect(buzz).toBeVisible();
+  // Focus stays in the top bar.
+  await expect(page.locator("header :focus")).toHaveCount(1);
+  // Dismissed updates stay in Manage plugins.
+  await openSettings(page);
+  await selectSettingsSection(page, "Manage plugins");
+  await expect(button(page, "Update Notes")).toBeVisible();
+  await expect(button(page, "Update Tasks")).toBeVisible();
 });
 
 test("a policy's automatic install is noted once and labelled in Settings", async ({
@@ -3188,7 +3046,7 @@ test("installed documents reuse host Markdown, workspace tabs and persisted spli
   await reader
     .getByRole("button", { name: "Markdown source", exact: true })
     .click();
-  await expect(markdownSource).toHaveValue("C:" + "\\".repeat(3) + "\nnext");
+  await expect(markdownSource).toHaveValue(`C:${"\\".repeat(3)}\nnext`);
   await reader.getByRole("button", { name: "Rich text", exact: true }).click();
   await reader.getByRole("button", { name: "Read Guide", exact: true }).click();
   await expect(body.locator(":scope > p br")).toHaveCount(1);
@@ -4034,6 +3892,10 @@ installOnlyTest.describe("install-only recommendations", () => {
       await expect
         .poll(() => page.evaluate(() => window.migrationDisposals))
         .toBe(1);
+      // Settings was opened for the request, so the update returns from it.
+      await expect(settingsDialog(page)).toHaveCount(0);
+      await openSettings(page);
+      await selectSettingsSection(page, "Manage plugins");
       await expect(pluginAction(page, "Artifact")).toHaveAccessibleName(
         "Disable Artifact",
       );

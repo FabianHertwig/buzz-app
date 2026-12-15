@@ -410,4 +410,168 @@ export async function clickRow(page, locator, scroller = history(page)) {
   await expect(locator).toBeInViewport({ ratio: 1 });
   await locator.click();
 }
+/** The pages of one thread as the app receives them, in order: each
+ * request's filter, the ids of the events the relay answers it with and the
+ * paging state in that answer. `ids` and `state` are set once the answer has
+ * arrived. Call it before the thread opens. */
+export function threadReads(page, rootId) {
+  const reads = [];
+  page.on("response", async (response) => {
+    if (!response.url().endsWith("/api/relay/primary/query")) return;
+    const filter = response
+      .request()
+      .postDataJSON()
+      ?.find?.(
+        (filter) => filter.thread_window && filter["#e"]?.[0] === rootId,
+      );
+    if (!filter) return;
+    const read = { filter };
+    reads.push(read);
+    // A page that closes mid-read leaves the read without an answer.
+    const events = await response.json().catch(() => undefined);
+    if (!Array.isArray(events)) return;
+    const state = events.find((event) => event.kind === 39007);
+    if (state) read.state = JSON.parse(state.content);
+    read.ids = events.map((event) => event.id);
+  });
+  return reads;
+}
+// Scroll down by `scrollTop`, less than a scrollport at a time, until `row` is
+// in view. That is not reader input, so the app loads no older page for it,
+// and the row need not be mounted before it comes into view.
+export async function scrollDownTo(scroller, row) {
+  const shown = async () => {
+    const port = await scroller.boundingBox();
+    const box = (await row.count()) ? await row.boundingBox() : null;
+    return !!box && box.y + box.height > port.y && box.y < port.y + port.height;
+  };
+  for (let step = 0; step < 20 && !(await shown()); step++) {
+    await scroller.evaluate((element) => {
+      element.scrollTop += element.clientHeight * 0.8;
+    });
+    await settle(scroller.page(), scroller);
+  }
+  await expect(row).toBeInViewport();
+}
+/** Read `scroller` from its top to its bottom, a scrollport at a time, and
+ * require the rows that come into view to be exactly `expected`: message ids
+ * in display order, each next to its neighbours, none twice and none missing.
+ * A row counts once it is visible with height inside the scrollport, so the
+ * proof is of what a reader scrolling through would see, however many rows
+ * are mounted.
+ * `rows` selects them; narrow it when the scroller holds rows outside the
+ * sequence. Assigning `scrollTop` is not reader input, so the app loads no
+ * older page for it; a caller that needs one must ask with a gesture first. */
+export async function walkRows(scroller, expected, rows = rowSelector) {
+  // Move, let two rendering updates deliver the scroll and what it renders,
+  // then read the rows in the scrollport from top to bottom.
+  const look = (move) =>
+    scroller.evaluate(
+      async (element, [rows, move]) => {
+        const rendered = () =>
+          new Promise((resolve) => {
+            const observer = new ResizeObserver(() => {
+              observer.disconnect();
+              const channel = new MessageChannel();
+              channel.port1.onmessage = () => {
+                channel.port1.close();
+                resolve();
+              };
+              channel.port2.postMessage(null);
+            });
+            observer.observe(document.documentElement);
+          });
+        if (move === "top") element.scrollTop = 0;
+        else if (move) element.scrollTop += move;
+        await rendered();
+        await rendered();
+        const top = element.getBoundingClientRect().top + element.clientTop;
+        const shown = [];
+        for (const row of element.querySelectorAll(rows)) {
+          const rect = row.getBoundingClientRect();
+          if (
+            rect.height > 0 &&
+            rect.bottom > top &&
+            rect.top < top + element.clientHeight &&
+            row.checkVisibility({
+              visibilityProperty: true,
+              opacityProperty: true,
+            })
+          )
+            shown.push({
+              id: row.dataset.messageId,
+              top: rect.top - top,
+              bottom: rect.bottom - top,
+            });
+        }
+        return {
+          top: element.scrollTop,
+          height: element.clientHeight,
+          below:
+            element.scrollHeight - element.clientHeight - element.scrollTop,
+          shown: shown.toSorted((a, b) => a.top - b.top),
+        };
+      },
+      [rows, move],
+    );
+  // Expected rows before `next` have been in view; `from` is where the last
+  // step started.
+  let next = 0;
+  let from = -1;
+  let view;
+  // What is wrong with the current view, if anything. A view may hold no row
+  // only before the first expected one and after the last, where a scroller
+  // can show something else.
+  const through = () =>
+    view.shown.length
+      ? expected.indexOf(view.shown[0].id) + view.shown.length
+      : next;
+  const fault = () => {
+    const ids = view.shown.map((row) => row.id);
+    const first = expected.indexOf(ids[0]);
+    if (from < 0 ? view.top >= 1 : view.top <= from)
+      return `scrollTop ${view.top} did not ${from < 0 ? "reach the top" : `advance from ${from}`}`;
+    if (!ids.length && next > 0 && next < expected.length)
+      return `no row in view at ${view.top}`;
+    if (
+      ids.length &&
+      (first < 0 || ids.some((id, index) => id !== expected[first + index]))
+    )
+      return `rows in view at ${view.top} are not a run of the expected ones: ${ids.map((id) => expected.indexOf(id))}`;
+    if (first > next)
+      return `expected row ${next} was passed without coming into view`;
+    if (view.below < 1 && through() < expected.length)
+      return `the history ends after ${through()} of ${expected.length} expected rows`;
+    return "";
+  };
+  let move = "top";
+  for (let steps = 0; ; steps++) {
+    await expect
+      .poll(
+        async () => {
+          view = await look(move);
+          move = 0;
+          return fault();
+        },
+        { message: "a reader scrolling down passes every expected row once" },
+      )
+      .toBe("");
+    next = Math.max(next, through());
+    if (view.below < 1) break;
+    expect(
+      steps,
+      "the walk reaches the bottom in a bounded number of steps",
+    ).toBeLessThan(
+      16 + 8 * Math.ceil((view.top + view.height + view.below) / view.height),
+    );
+    // Step 80% of the scrollport, but never past the lowest row in view: it
+    // stays in view, so rows that render late shorten the next step instead
+    // of being skipped. Below a row that only peeks in at the top there is
+    // something other than a row; step over it.
+    const seen = Math.max(0, ...view.shown.map((row) => row.bottom));
+    const share = seen ? Math.max(0.2, seen / view.height - 0.01) : 0.8;
+    from = view.top;
+    move = Math.floor(view.height * Math.min(0.8, share));
+  }
+}
 export { activate } from "./navigation.mjs";

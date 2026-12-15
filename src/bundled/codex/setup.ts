@@ -1,14 +1,14 @@
 // Codex on this computer: Buzz's own copy, whether it is signed in, and
-// keeping that copy on the latest release. Each step runs as a declared
-// process; the copy lives apart from any `codex` the user installed, and
-// shares their `~/.codex` sign-in and settings.
+// keeping that copy on the latest release. The copy lives apart from any
+// `codex` the user installed, and shares their `~/.codex` sign-in and
+// settings.
 import { withProviderWords } from "../../features/agents/failure-words";
 import type {
   HostManaged,
-  HostProcess,
   HostRequest,
   HostResponse,
 } from "../../features/host/service";
+import type { CodexLauncher } from "./launcher";
 import { AppServer, listModels, needsSignIn, type Spawn } from "./rpc";
 
 export type CodexStatus =
@@ -41,15 +41,18 @@ export type Releases = Readonly<{
 }>;
 
 /** `releases` over the host's managed copies of the `codex` process, with
- * the lock `codex.sh` took, so older Buzz builds and this one switch one at a time. */
+ * the lock `codex.sh` took, so older Buzz builds and this one switch one at a
+ * time. Releases `running` names are kept. */
 export const managedReleases = (
   platform: () => Promise<Readonly<{ os: string; arch: string }>>,
   managed: HostManaged,
+  running: () => readonly string[] = () => [],
 ): Releases => ({
   platform,
   install: (version, url, sha256) =>
     managed.install("codex", { version, url, sha256, archive: "tar.gz" }),
-  use: (version) => managed.use("codex", version, { keep: [], lock: ".lock" }),
+  use: (version) =>
+    managed.use("codex", version, { keep: [...running()], lock: ".lock" }),
 });
 
 /** Runs a short process and returns its exit code and output. */
@@ -74,35 +77,18 @@ async function collect(spawn: Spawn, id: string, args: readonly string[]) {
 const message = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 
-/** The `count` lines a step prints, which must succeed. */
-async function printed(spawn: Spawn, id: string, count: number) {
-  const { code, stdout, stderr } = await collect(spawn, id, []);
-  const lines = stdout.trim().split("\n");
-  if (code !== 0 || lines.length < count || lines.some((line) => !line))
-    throw new Error(stderr.trim() || `Buzz's Codex ${id} is unavailable`);
-  return lines;
-}
-
-const homes = new WeakMap<Spawn, Promise<string>>();
+const homes = new WeakMap<object, Promise<string>>();
 /** Buzz's Codex home, where protected agents run as Codex's own launch does. Only
  * a success is kept: a failure is looked up again. */
-export function buzzHome(spawn: Spawn) {
-  const known = homes.get(spawn);
+export function buzzHome(launcher: Pick<CodexLauncher, "home">) {
+  const known = homes.get(launcher);
   if (known) return known;
-  const found = printed(spawn, "home", 1).then(([home = ""]) => home);
-  homes.set(spawn, found);
+  const found = launcher.home();
+  homes.set(launcher, found);
   found.catch(() => {
-    if (homes.get(spawn) === found) homes.delete(spawn);
+    if (homes.get(launcher) === found) homes.delete(launcher);
   });
   return found;
-}
-
-/** Makes Buzz's review home again, which holds only the sign-in and links to
- * the state folder, and returns both with the ChatGPT workspace a Buzz sign-in
- * recorded, while the sign-in still names it. Each review starts with it. */
-export async function reviewHome(spawn: Spawn) {
-  const [home = "", state = "", workspace] = await printed(spawn, "review", 2);
-  return { home, state, workspace };
 }
 
 export async function checkCodex(spawn: Spawn): Promise<CodexStatus> {
@@ -148,6 +134,13 @@ export async function checkCodex(spawn: Spawn): Promise<CodexStatus> {
   }
 }
 
+/** Codex's own credential failures, not an MCP server's OAuth error. */
+export function needsCodexSignIn(error: unknown) {
+  return /Missing bearer or basic authentication|Incorrect API key provided|could not be refreshed\b[^.\n]*\. Please (?:log out and )?sign in again/i.test(
+    message(error),
+  );
+}
+
 /** A failed turn's notice as the conversation reads it, in Markdown: a
  * missing or refused sign-in links to `settings`, where Codex signs in once
  * for every Codex agent. Signed out, Codex reaches OpenAI with no credentials
@@ -161,9 +154,7 @@ export async function checkCodex(spawn: Spawn): Promise<CodexStatus> {
 export function explainTurn(notice: string, settings: string) {
   const explanation = /Missing bearer or basic authentication/i.test(notice)
     ? `Codex isn't signed in. Head to [Settings](${settings}) to sign in.`
-    : /Incorrect API key provided|could not be refreshed\b[^.\n]*\. Please (?:log out and )?sign in again/i.test(
-          notice,
-        )
+    : needsCodexSignIn(notice)
       ? `OpenAI rejected Codex's sign-in. It may have expired or been revoked. Head to [Settings](${settings}) to sign in again.`
       : undefined;
   if (!explanation) return notice;
@@ -179,6 +170,9 @@ const pinned =
   (id, options) =>
     spawn(id, { ...options, version });
 
+/** A release test that failed on Codex's own sign-in. */
+class SignInNeeded extends Error {}
+
 /** A downloaded release must start and answer the protocol Buzz drives it
  * with, listing its models without a turn, before any session uses it. */
 async function testRelease(spawn: Spawn, version: string) {
@@ -190,9 +184,17 @@ async function testRelease(spawn: Spawn, version: string) {
     throw new Error(stderr.trim() || "it did not report its version");
   const rpc = new AppServer();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // A provider with its own key isn't fixed by signing in to Codex.
+  let ownKey = false;
   try {
     const models = await Promise.race([
-      rpc.open(release).then(() => listModels(rpc)),
+      rpc.open(release).then(async () => {
+        const { requiresOpenaiAuth } = await rpc.request<{
+          requiresOpenaiAuth?: boolean;
+        }>("account/read");
+        ownKey = requiresOpenaiAuth === false;
+        return listModels(rpc);
+      }),
       new Promise<never>((_, reject) => {
         timer = setTimeout(
           () => reject(new Error("it did not list its models")),
@@ -201,6 +203,10 @@ async function testRelease(spawn: Spawn, version: string) {
       }),
     ]);
     if (!models.length) throw new Error("it did not list its models");
+  } catch (error) {
+    throw !ownKey && needsCodexSignIn(error)
+      ? new SignInNeeded(message(error))
+      : error;
   } finally {
     clearTimeout(timer);
     await rpc.close();
@@ -228,11 +234,16 @@ export class CodexSetup {
     notice: undefined,
   };
   private readonly listeners = new Set<() => void>();
-  private process: HostProcess | undefined;
-  /** Cancel was asked for before the running step's process was returned. */
+  /** Stops the sign-in under way. */
+  private stop: AbortController | undefined;
+  /** Cancel was asked for before the running step started. */
   private cancelled = false;
   /** Releases that failed their test, not downloaded again until restart. */
   private readonly refused = new Set<string>();
+  /** Downloaded, but not activated: sign-in must succeed before it can be tested. */
+  private pending:
+    | { version: string; current: string | undefined; reason: string }
+    | undefined;
   /** Looking for Buzz's copy or downloading one, which deliveries wait for
    * while Buzz has found no copy to run. */
   private holding: Promise<void> | undefined;
@@ -242,6 +253,7 @@ export class CodexSetup {
     private readonly spawn: Spawn | undefined,
     private readonly request?: Request,
     private readonly releases?: Releases,
+    private readonly signIn?: CodexLauncher["login"],
   ) {}
 
   snapshot = () => this.state;
@@ -272,7 +284,9 @@ export class CodexSetup {
     }
     this.checked ??= (async () => {
       this.set({ checking: true });
-      const status = await checkCodex(spawn);
+      const status: CodexStatus = await (this.pending
+        ? { state: "signed-out", version: this.pending.version }
+        : checkCodex(spawn));
       this.checked = undefined;
       this.set({ status, checking: false });
       return status;
@@ -288,8 +302,7 @@ export class CodexSetup {
     // Held from the first check: until it answers, there may be no copy.
     return this.hold(
       (async () => {
-        const status = await checkCodex(spawn);
-        this.set({ status });
+        const status = await this.check();
         if (!needed && status.state === "missing") return;
         await this.run("install", false);
       })(),
@@ -331,6 +344,10 @@ export class CodexSetup {
         if (signal.aborted) abort();
       });
     }
+    // No unvalidated candidate may start a conversation, even though setup
+    // offers sign-in instead of another download.
+    if (this.pending && !this.pending.current)
+      throw new Error(this.pending.reason);
   }
   /** Makes `work` what deliveries wait on, until it ends. */
   private hold(work: Promise<void>) {
@@ -359,33 +376,32 @@ export class CodexSetup {
     this.set({ running: step, ...(asked ? { output: "" } : {}) });
     try {
       if (step === "install") await this.install(spawn);
-      else await this.step(spawn, "login", [], "Sign-in");
+      else {
+        const pending = this.pending;
+        await this.login(pending?.version);
+        if (pending && !this.cancelled)
+          await this.testAndUse(spawn, pending.version, pending.current);
+      }
     } catch (error) {
       this.log(`\n${message(error)}`);
     } finally {
-      this.process = undefined;
+      this.stop = undefined;
       this.set({ running: undefined });
     }
     await this.check();
   }
 
-  /** Runs one process with its output shown; throws unless it succeeds. */
-  private async step(
-    spawn: Spawn,
-    id: string,
-    args: readonly string[],
-    label: string,
-  ) {
-    if (this.cancelled) throw new Error(`${label} ended (stopped).`);
-    this.process = await spawn(id, {
-      args,
-      onStdout: (text) => this.log(text),
-      onStderr: (text) => this.log(text),
-    });
-    if (this.cancelled) void this.process.kill();
-    const code = await this.process.exited;
-    this.process = undefined;
-    if (code !== 0) throw new Error(`${label} ended (${code ?? "stopped"}).`);
+  /** Signs in with its output shown; throws unless it succeeds. */
+  private async login(version?: string) {
+    if (!this.signIn) throw new Error("Codex sign-in needs the desktop app");
+    if (this.cancelled) throw new Error("Sign-in ended (stopped).");
+    this.stop = new AbortController();
+    const code = await this.signIn(
+      (text) => this.log(text),
+      this.stop.signal,
+      version,
+    );
+    if (code !== 0) throw new Error(`Sign-in ended (${code ?? "stopped"}).`);
   }
 
   /** Waits for a host step, which can't be stopped once started; a cancel
@@ -403,6 +419,8 @@ export class CodexSetup {
   /** Downloads the latest release, checks it against its published checksum,
    * tests it, and only then makes it the one new sessions start. */
   private async install(spawn: Spawn) {
+    if (this.pending)
+      return this.testAndUse(spawn, this.pending.version, this.pending.current);
     const releases = this.releases;
     if (!this.request || !releases)
       throw new Error("Codex downloads need the desktop app");
@@ -441,10 +459,22 @@ export class CodexSetup {
       ),
       "Download",
     );
+    await this.testAndUse(spawn, latest, current);
+  }
+
+  private async testAndUse(spawn: Spawn, latest: string, current?: string) {
     this.log(`Testing Codex ${latest}…\n`);
     try {
       await testRelease(spawn, latest);
     } catch (error) {
+      if (error instanceof SignInNeeded) {
+        this.pending = { version: latest, current, reason: message(error) };
+        const notice = `Codex ${latest} was downloaded. Sign in again to finish setup.`;
+        this.set({ notice });
+        this.log(`\n${message(error)}\n${notice}\n`);
+        return;
+      }
+      this.pending = undefined;
       this.refused.add(latest);
       const reason = `Codex ${latest} failed its test: ${message(error)}`;
       this.set({
@@ -452,14 +482,22 @@ export class CodexSetup {
       });
       throw new Error(reason);
     }
-    await this.download(releases.use(latest), "Switching");
-    this.set({ notice: undefined });
+    const releases = this.releases;
+    if (!releases) throw new Error("Codex downloads need the desktop app");
+    if (this.cancelled) throw new Error("Switching ended (stopped).");
+    await this.download(
+      releases.use(latest).then(() => {
+        this.pending = undefined;
+        this.set({ notice: undefined });
+      }),
+      "Switching",
+    );
     this.log(`Codex ${latest} is installed.\n`);
   }
 
   cancel() {
     this.cancelled = true;
-    return this.process?.kill();
+    this.stop?.abort();
   }
   dispose() {
     void this.cancel();

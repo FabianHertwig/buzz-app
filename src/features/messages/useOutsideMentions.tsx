@@ -8,7 +8,13 @@ import {
 } from "react";
 import type { ComposerSession } from "./composer-session";
 import type { MentionRecipient } from "./mention-draft";
-import { allowsOutsideMentions } from "./mention-admission";
+import {
+  addAgentsToDirectMessage,
+  allowsOutsideMentions,
+  directMessageAddsAgents,
+  FixedDirectMessage,
+  knownAgent,
+} from "./mention-admission";
 import { undoAgentAdd } from "./agent-add-undo";
 import { canAddMembers } from "../channel-members/members";
 import { channelText } from "../channels/channel-icon";
@@ -32,12 +38,12 @@ const message = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 const sentence = (text: string) => text.replace(/\.?$/, ".");
 
-/** Channels where the sender decides, in the draft, whether to add someone. */
+/** Conversations where the sender decides, in the draft, whether to add
+ * someone. In a DM only agents can be added, in place. */
 function decides(channel: ChannelSummary | undefined) {
   return (
     !!channel?.members &&
     allowsOutsideMentions(channel) &&
-    channel.channelType !== "dm" &&
     channel.channelType !== "solo"
   );
 }
@@ -106,14 +112,24 @@ export function useOutsideMentions({
   focusComposer(): void;
 }) {
   const agents = useContext(AgentsContext);
+  const fixed = useContext(FixedDirectMessage);
   const notify = useToastNotification();
   const members = useListedChannel(session.channels, channelId, (channel) =>
     decides(channel) ? channel?.members : undefined,
   );
+  const dm = useListedChannel(
+    session.channels,
+    channelId,
+    (channel) => channel?.channelType === "dm",
+  );
   const canAdd = useListedChannel(
     session.channels,
     channelId,
-    (channel) => !!channel && canAddMembers(session, channel),
+    (channel) =>
+      !!channel &&
+      (channel.channelType === "dm"
+        ? directMessageAddsAgents(session, channel, fixed)
+        : canAddMembers(session, channel)),
   );
   const isPrivate = useListedChannel(
     session.channels,
@@ -139,16 +155,22 @@ export function useOutsideMentions({
   // Undo needs the owner window's member roles and agent activity, which a
   // detached composer (such as a huddle's) doesn't have; there own agents
   // take a switch too.
+  // A DM add can't be undone, so there every agent takes a switch.
   const relay = undoSession(session);
-  const undoable = !!relay;
+  const undoable = !!relay && !dm;
   const own = members && canAdd ? ownAgents(session) : undefined;
+  // The owner's agents from other communities are brought in at send, where
+  // that can add them.
   const elsewhere = new Set(
-    members ? (agents?.joinable() ?? []).map((agent) => agent.pubkey) : [],
+    members && (!dm || canAdd)
+      ? (agents?.joinable() ?? []).map((agent) => agent.pubkey)
+      : [],
   );
   const outside = members
     ? recipients.filter(
         (person, index) =>
           !members.includes(person.pubkey) &&
+          (!dm || person.agent || knownAgent(session, person.pubkey)) &&
           !joinsOnSend(person, own, undoable) &&
           !elsewhere.has(person.pubkey) &&
           recipients.findIndex((item) => item.pubkey === person.pubkey) ===
@@ -248,6 +270,15 @@ export function useOutsideMentions({
     const channel = session.channels
       .list()
       .channels.find((item) => item.id === channelId);
+    const changed = () => {
+      signal.throwIfAborted();
+      if (!current())
+        throw new Error(
+          "The draft changed while adding people. Review it and send again.",
+        );
+    };
+    if (channel?.channelType === "dm")
+      return addToDirectMessage(channel, missing, signal, changed);
     if (!channel || !canAddMembers(session, channel))
       return {
         references: missing.map((person) => person.pubkey),
@@ -275,13 +306,6 @@ export function useOutsideMentions({
       .filter((person) => !join.includes(person))
       .map((person) => person.pubkey);
     if (!join.length) return { references, announce() {}, release() {} };
-    const changed = () => {
-      signal.throwIfAborted();
-      if (!current())
-        throw new Error(
-          "The draft changed while adding people. Review it and send again.",
-        );
-    };
     changed();
     // Undo may only take back what this send granted: an agent someone else
     // added meanwhile is already a member and gets no toast.
@@ -336,10 +360,49 @@ export function useOutsideMentions({
     return { references, announce: announceAdded, release };
   }
 
+  /** A DM adds the agents switched on in place, together: the relay adds all
+   * of them or none. Everyone else stays a reference. A failure keeps the
+   * draft and its switches, so sending again retries. */
+  async function addToDirectMessage(
+    channel: ChannelSummary,
+    missing: readonly MentionRecipient[],
+    signal: AbortSignal,
+    changed: () => void,
+  ): Promise<OutsideDecision> {
+    const captured = directMessageAddsAgents(session, channel, fixed)
+      ? chosenRef.current
+      : none_;
+    const join = missing.filter((person) => captured.includes(person.pubkey));
+    const references = missing
+      .filter((person) => !join.includes(person))
+      .map((person) => person.pubkey);
+    if (!join.length) return { references, announce() {}, release() {} };
+    changed();
+    try {
+      await addAgentsToDirectMessage(
+        session,
+        channelId,
+        join.map((person) => person.pubkey),
+        signal,
+      );
+    } catch (error) {
+      signal.throwIfAborted();
+      throw new Error(
+        `Couldn't add ${join.map((person) => person.name).join(", ")}: ${sentence(
+          message(error),
+        )} Your draft is kept.`,
+      );
+    }
+    changed();
+    setChoice({ channelId, keys: none_ });
+    return { references, announce() {}, release() {} };
+  }
+
+  const place = dm ? "DM" : "channel";
   const strip = outside.length ? (
     <fieldset
       className={`${styles.strip} text-body-sm`}
-      aria-label="People outside this channel"
+      aria-label={dm ? "Agents outside this DM" : "People outside this channel"}
       data-outside-mentions=""
     >
       {outside.map((person) => {
@@ -354,7 +417,7 @@ export function useOutsideMentions({
           >
             <span className={styles.icon} aria-hidden="true">
               {on ? (
-                isPrivate ? (
+                dm || isPrivate ? (
                   <LockIcon size={16} />
                 ) : (
                   <UsersPlusIcon size={16} />
@@ -366,9 +429,14 @@ export function useOutsideMentions({
             <span className={styles.text}>
               {on ? (
                 <>
-                  <strong>{person.name}</strong> will be added to this channel
+                  <strong>{person.name}</strong> will be added to this {place}{" "}
                   when you send.
-                  {isPrivate ? (
+                  {dm ? (
+                    <span className={styles.warning}>
+                      {" "}
+                      It will see the DM's full history.
+                    </span>
+                  ) : isPrivate ? (
                     <span className={styles.warning}>
                       {" "}
                       This channel is private, so they'll see its full history.
@@ -377,12 +445,12 @@ export function useOutsideMentions({
                 </>
               ) : canAdd ? (
                 <>
-                  <strong>{person.name}</strong> isn't in this channel and won't
+                  <strong>{person.name}</strong> isn't in this {place} and won't
                   be notified.
                 </>
               ) : (
                 <>
-                  <strong>{person.name}</strong> isn't in this channel and won't
+                  <strong>{person.name}</strong> isn't in this {place} and won't
                   be notified. You can't add members here.
                 </>
               )}
@@ -412,6 +480,8 @@ export function useOutsideMentions({
   ) : null;
 
   return {
+    /** Outside keys the strip speaks for. */
+    covered: outside.map((person) => person.pubkey),
     /** Outside people who stay references if sent now: their chips are muted. */
     muted: outside
       .filter((person) => !canAdd || !chosen.includes(person.pubkey))

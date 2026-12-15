@@ -487,7 +487,6 @@ test("the top-bar update action fits narrow windows and confirms a replacement f
 
   await action.focus();
   await page.keyboard.press("Enter");
-  await expect(button(page, "Updating Buzz")).toBeFocused();
   await expect
     .poll(
       async () =>
@@ -496,6 +495,13 @@ test("the top-bar update action fits narrow windows and confirms a replacement f
         ).length,
     )
     .toBe(2);
+  // The busy pill names the newer release it is fetching before offering it.
+  const downloading = button(page, "Downloading 1.2.4");
+  await expect(downloading).toBeFocused();
+  await expect(downloading).toHaveText("Downloading 1.2.4…");
+  await downloading.screenshot({
+    path: info.outputPath("newer-update-downloading.png"),
+  });
   await page.evaluate(() => window.finishDownload());
   const replacement = button(page, "Update to 1.2.4. Buzz will restart.");
   await expect(replacement).toBeFocused();

@@ -18,11 +18,13 @@ mod pairing;
 mod qr;
 #[cfg(unix)]
 mod quit_signal;
+mod seen;
 mod sharing;
 use browser::{
     browser_action, browser_attach, browser_detach, browser_navigate, browser_set_bounds,
     browser_set_media_suspended, browser_status,
 };
+mod agent_control;
 mod agent_state;
 mod app_agents;
 mod build_identity;
@@ -41,7 +43,6 @@ mod enterprise_adapter_url;
 #[cfg(test)]
 #[path = "enterprise_auth_build.rs"]
 mod enterprise_auth_build;
-#[cfg(test)]
 mod enterprise_relay_url;
 mod host_command;
 mod host_files;
@@ -69,6 +70,7 @@ mod claude_key;
 #[cfg(unix)]
 mod cli_link;
 mod clipboard;
+mod input_mute;
 mod jev;
 mod keep_awake;
 #[cfg(target_os = "macos")]
@@ -87,6 +89,8 @@ mod mouse_nav;
 mod reshow;
 #[cfg(any(target_os = "macos", test))]
 mod webkit_reaper;
+#[cfg(target_os = "macos")]
+mod writing_tools_affordance;
 
 mod notifications;
 mod os_idle;
@@ -95,6 +99,7 @@ mod plugin_url;
 mod repositories_folder;
 mod subject_lift;
 mod web_inspector;
+mod webhook_gateway;
 mod window_controls;
 mod window_state;
 mod workspace_folder;
@@ -106,6 +111,7 @@ mod ffmpeg_install;
 mod relaunch;
 mod relay;
 mod relay_admin;
+mod relay_policy;
 mod saved_downloads;
 mod sign_out;
 mod speech;
@@ -115,6 +121,7 @@ use identity::{
     identity_legacy_available, identity_prepare_remote_agent_authorization, identity_restore,
     identity_sign_builderlab_binding, IdentityHost,
 };
+use relay::relay_agent_control;
 use relay::{
     file_download, media_copy_image, media_download, media_lift_subject, media_stream_base,
     relay_agent_library, relay_agent_log_proof, relay_agent_memories_read, relay_agent_observer,
@@ -133,8 +140,8 @@ mod terminal;
 mod test_executable;
 use buzzodz_plugins::{
     imports::{
-        check_saved_folder, prepare_folder, prepare_saved_folder, prepare_upload, FolderUpload,
-        PreparedImport, Preview, UpdateCheck,
+        check_saved_folder, prepare_folder, prepare_saved_folder, prepare_upload, Candidate,
+        FolderUpload, PreparedImport, Preview, ReviewedUrlUpdate,
     },
     Catalog, InstallationResult, Manager,
 };
@@ -159,7 +166,7 @@ use host_process::{
     plugin_host_process_tool_credential, plugin_host_process_write, HostProcesses,
 };
 use host_request::{
-    plugin_host_call_context, plugin_host_read_page, plugin_host_request,
+    plugin_host_call_context, plugin_host_post_bytes, plugin_host_read_page, plugin_host_request,
     plugin_host_request_bytes, plugin_host_upload, plugin_host_upload_bytes_once, HostCalls,
 };
 use notifications::{notification_show, Notifications};
@@ -418,7 +425,7 @@ async fn plugin_import_folder<R: tauri::Runtime>(
 async fn plugin_update_check(
     manager: tauri::State<'_, PluginManager>,
     id: String,
-) -> Result<UpdateCheck, String> {
+) -> Result<Candidate, String> {
     with_manager(manager, move |manager| check_saved_folder(&manager, &id)).await
 }
 #[tauri::command]
@@ -543,11 +550,16 @@ async fn plugin_import_git(
 #[tauri::command]
 async fn plugin_import_url(
     imports: tauri::State<'_, Imports>,
+    manager: tauri::State<'_, PluginManager>,
     url: String,
     sha256: String,
+    reviewed_update: Option<ReviewedUrlUpdate>,
 ) -> Result<Option<Preview>, String> {
+    let review = reviewed_update
+        .map(|review| manager.0.clone().map(|m| (m, review)))
+        .transpose()?;
     let download = plugin_url::download(url.clone());
-    import_url(imports.inner().clone(), url, sha256, download).await
+    import_url(imports.inner().clone(), url, sha256, review, download).await
 }
 
 // Downloads while holding the import slot, as a Git clone does, so a review the
@@ -556,11 +568,16 @@ async fn import_url(
     imports: Imports,
     url: String,
     sha256: String,
+    review: Option<(Manager, ReviewedUrlUpdate)>,
     download: impl std::future::Future<Output = Result<Vec<u8>, String>> + Send + 'static,
 ) -> Result<Option<Preview>, String> {
     prepare_import(imports, move || {
         let bytes = tauri::async_runtime::block_on(download)?;
-        buzzodz_plugins::imports::prepare_url(&url, &sha256, bytes).map(Some)
+        let prepared = buzzodz_plugins::imports::prepare_url(&url, &sha256, bytes)?;
+        match review {
+            Some((manager, review)) => prepared.review_url_update(&manager, review).map(Some),
+            None => Ok(Some(prepared)),
+        }
     })
     .await
 }
@@ -775,6 +792,10 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         huddle_close,
         huddle_pcm,
         huddle_touch,
+        input_mute::input_mute_start,
+        input_mute::input_mute_set,
+        input_mute::input_mute_stop,
+        input_mute::input_mute_device,
         pairing::pairing_account,
         pairing::pairing_start,
         pairing::pairing_status,
@@ -801,6 +822,8 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         federated_identity::federated_identity_cancel_sign_in,
         federated_identity::federated_identity_sign_in_link,
         federated_identity::federated_identity_sign_out,
+        federated_identity::relink::federated_identity_relink_candidates,
+        federated_identity::relink::federated_identity_relink_agents,
         federated_identity::access::federated_identity_register,
         federated_identity::access::federated_identity_unregister,
         federated_identity::access::federated_identity_request,
@@ -826,6 +849,12 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         relay_admin::relay_admin_request,
         relay_admin::attachment::relay_admin_attachment,
         relay_admin::attachment::relay_admin_save_attachment,
+        webhook_gateway::webhook_gateway_discover,
+        webhook_gateway::webhook_gateway_create_integration,
+        webhook_gateway::webhook_gateway_put_integration,
+        webhook_gateway::webhook_gateway_put_integration_secret,
+        webhook_gateway::webhook_gateway_delete_integration,
+        webhook_gateway::webhook_gateway_list_integrations,
         relay_project_git,
         relay_project_git_cancel,
         relay_git_authorization,
@@ -842,7 +871,9 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         relay_agent_resolve,
         relay_agent_log_proof,
         relay_archive,
+        seen::seen_merge,
         relay_agent_observer,
+        relay_agent_control,
         relay_agent_memories_read,
         relay_agent_library,
         relay_upload_begin,
@@ -861,6 +892,7 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         media_lift_subject,
         subject_lift::media_lift_subject_supported,
         clipboard::clipboard_write_text,
+        clipboard::clipboard_read_pasted_image,
         media_stream_base,
         get_os_idle_seconds,
         system_clock::system_hour_cycle,
@@ -886,6 +918,7 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         plugin_host_call_context,
         plugin_host_request,
         plugin_host_request_bytes,
+        plugin_host_post_bytes,
         plugin_host_read_page,
         plugin_host_upload_bytes_once,
         plugin_host_save_bytes,
@@ -958,6 +991,11 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         app_agents::app_agent_join,
         app_agents::app_agent_forget,
         app_agents::app_agent_publish,
+        app_agents::app_agent_sign_message,
+        app_agents::app_agent_post_message,
+        app_agents::app_agent_dispatch_message,
+        agent_control::app_agent_control_decode,
+        agent_control::app_agent_control_answer,
         app_agents::app_agent_publish_profile,
         app_agents::app_agent_query,
         app_agents::app_agent_search_profiles,
@@ -969,6 +1007,9 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         app_agents::app_agent_release,
         agent_env::agent_env_status,
         agent_env::agent_env_set,
+        agent_env::agent_mcp_env_status,
+        agent_env::agent_mcp_env_values,
+        agent_env::agent_mcp_env_set,
         claude_key::claude_api_key_status,
         claude_key::claude_api_key_set,
         claude_key::claude_api_key_clear,
@@ -985,6 +1026,8 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         notifications::macos::notification_permission_state,
         #[cfg(target_os = "macos")]
         notifications::macos::request_notification_access,
+        #[cfg(target_os = "macos")]
+        notifications::macos::open_notification_settings,
         deep_link_take,
         deep_link_watch,
         dock_permission,
@@ -1021,6 +1064,10 @@ fn register_spellcheck_default() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // One process-wide TLS provider before any client exists. Otherwise the
+    // updater installs ring on its first check, and reqwest clients and
+    // tokio-tungstenite sockets get ring or aws-lc-rs by startup order.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     credential_service::drop_inherited();
     #[cfg(target_os = "macos")]
     register_spellcheck_default();
@@ -1088,7 +1135,10 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(app_navigation::init())
+        .plugin(app_navigation::init());
+    #[cfg(target_os = "macos")]
+    let builder = builder.plugin(writing_tools_affordance::init());
+    let builder = builder
         .manage(federated_identity.clone())
         .manage(federated_identity::access::Registrations::default())
         .manage(federated_identity::socket::Sockets::default())
@@ -1361,6 +1411,7 @@ pub fn run() {
         .manage(HostProcesses::default())
         .manage(managed::ManagedLocks::default())
         .manage(host_files::ManagedFiles::default())
+        .manage(agent_control::ControlFrames::default())
         .manage(HostMcpServers::default())
         .manage(HostForward::default())
         .manage(OAuthCallbackHost::default())
@@ -1417,8 +1468,10 @@ pub fn run() {
                 webview.state::<pairing::Pairing>().cancel_all();
                 webview.state::<NsecBackupHost>().document_load();
                 webview.state::<relay::Spools>().cancel_all(&webview.state::<relay::Uploads>());
+                relay::cancel_reads();
                 // Processes belong to the page that started them.
                 webview.state::<Huddles>().stop_all();
+                input_mute::release();
                 webview.state::<federated_identity::access::Registrations>().clear();
                 webview.state::<federated_identity::socket::Sockets>().clear();
                 webview.state::<federated_identity::FederatedIdentity>().clear_discoveries();
@@ -1436,7 +1489,7 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. }) { window.state::<pairing::Pairing>().cancel_all(); }
-            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) { window.state::<relay::Spools>().cancel_all(&window.state::<relay::Uploads>()); }
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) { window.state::<relay::Spools>().cancel_all(&window.state::<relay::Uploads>()); relay::cancel_reads(); }
             // The plugin updates its cached geometry here, for its next file save.
             window_state::window_event(window, event);
             #[cfg(target_os = "macos")]
@@ -1539,6 +1592,7 @@ mod tests {
             imports.clone(),
             "https://plugins.example.org/a.json".into(),
             "ab".repeat(32),
+            None,
             // The download runs inside the slot, so its start shows the slot
             // is held. Polling the slot instead could take it at the moment the
             // download tried to, and the download would then fail as busy.

@@ -18,6 +18,14 @@ type Tabs = Readonly<{
   selectMain(id: string | undefined): void;
 }>;
 
+/** A page that hosts tabs but is no conversation itself, such as Activity: the
+ * tab in view is a side tab however focus sits, such as on the row that opened
+ * it, or a conversation moved into the main pane. `available` says whether
+ * the viewer can read a tab's conversation. */
+export type PageFocus = Readonly<{
+  available(tab: ConversationTab): boolean;
+}>;
+
 export type FocusPublisher = (source: FocusSource) => {
   changed(): void;
   retire(): void;
@@ -54,7 +62,34 @@ export function focusedConversation(
   return currentId ? { scope, channelId: currentId, pane: "main" } : undefined;
 }
 
-/** Publishes this Channels visit's conversation in view while it is live. */
+/** The page's conversation in view: its selected side tab, or a conversation
+ * moved to the main pane when the owner last worked there. The page's own
+ * content is never one. */
+export function focusedPageConversation(
+  scope: NavigationScope,
+  tabs: Tabs,
+  pane: "main" | "side",
+  available: PageFocus["available"],
+): FocusedConversation | undefined {
+  const side = tabs.tabs.find(
+    (tab) => tab.id === tabs.selected && tabPane(tab) === "side",
+  );
+  const main = tabs.tabs.find(
+    (tab) => tab.id === tabs.mainSelected && tabPane(tab) === "main",
+  );
+  const shown =
+    main && (pane === "main" || !(tabs.paneOpen && side))
+      ? inView(scope, main, "main")
+      : tabs.paneOpen && side
+        ? inView(scope, side, "side")
+        : undefined;
+  const tab = shown && (shown.pane === "main" ? main : side);
+  return shown && tab && available(tab) ? shown : undefined;
+}
+
+/** Publishes this visit's conversation in view while it is live. A Channels
+ * page names its main conversation in `currentId`; a `page` has none, and
+ * can't open a chat beside it. */
 export function useConversationFocus(
   publish: FocusPublisher | undefined,
   navigation: PageNavigation | undefined,
@@ -62,9 +97,10 @@ export function useConversationFocus(
   scope: NavigationScope | undefined,
   currentId: string | undefined,
   tabs: Tabs,
+  page?: PageFocus,
 ) {
-  const latest = useRef({ navigation, scope, currentId, tabs });
-  latest.current = { navigation, scope, currentId, tabs };
+  const latest = useRef({ navigation, scope, currentId, tabs, page });
+  latest.current = { navigation, scope, currentId, tabs, page };
   const pane = useRef<"main" | "side">("main");
   const handle = useRef<ReturnType<FocusPublisher>>(undefined);
   useLayoutEffect(() => {
@@ -73,15 +109,19 @@ export function useConversationFocus(
       // A retained page whose visit ended, or that Settings or a join
       // dialog covers, is not in view.
       focus: () => {
-        const { navigation, scope, currentId, tabs } = latest.current;
+        const { navigation, scope, currentId, tabs, page } = latest.current;
+        // Only a page told when its visit ends can know it is in view.
         return scope &&
+          !(page && !navigation) &&
           !navigation?.signal.aborted &&
           !coversWorkspace(navigator.snapshot().entry.target)
-          ? focusedConversation(scope, currentId, tabs, pane.current)
+          ? page
+            ? focusedPageConversation(scope, tabs, pane.current, page.available)
+            : focusedConversation(scope, currentId, tabs, pane.current)
           : undefined;
       },
       openInSide: (channelId) => {
-        if (!source.focus()) return false;
+        if (latest.current.page || !source.focus()) return false;
         const { currentId, tabs } = latest.current;
         if (channelId === currentId) {
           pane.current = "main";

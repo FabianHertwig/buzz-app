@@ -1,19 +1,12 @@
 import referenceStyles from "../../shared/InlineReference.module.css";
 import { workflowLabel } from "../relay/workflow-attribution";
-import {
-  useCallback,
-  useEffect,
-  useId,
-  useState,
-  useSyncExternalStore,
-  type ReactNode,
-} from "react";
+import { useEffect, useSyncExternalStore, type ReactNode } from "react";
 import type { RelaySession } from "../relay/session";
 import type { ForwardSnapshot } from "../relay/forwarded-message";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
-import { Button } from "../../shared/design-system/ui/Button";
 import { LockIcon, RobotIcon } from "../../shared/design-system/icons";
 import { avatarMedia } from "../../shared/avatar-source";
+import { CollapsibleMessage } from "./CollapsibleMessage";
 import { useForwardSource } from "./use-forward-source";
 import styles from "./ForwardedMessage.module.css";
 
@@ -36,8 +29,6 @@ export function ForwardedMessage({
   compact?: boolean;
   fill?: boolean;
 }) {
-  const [expanded, setExpanded] = useState(false);
-  const contentId = useId();
   const source = useForwardSource(session, snapshot.channelId, snapshot.id);
   const profile = useSyncExternalStore(
     session?.profiles.subscribe ?? noop,
@@ -68,17 +59,6 @@ export function ForwardedMessage({
         ? "Solo chat"
         : `#${reference.name}`
     : "Private conversation";
-  // Collapse by rendered height so wrapped prose and code follow the same limit.
-  const [overflows, setOverflows] = useState(false);
-  const measureBody = useCallback((node: HTMLDivElement | null) => {
-    if (!node) return;
-    const measure = () =>
-      setOverflows(node.scrollHeight > node.clientHeight + 1);
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, []);
   return (
     // biome-ignore lint/a11y/useSemanticElements: This labelled message group is content, not a fieldset of form controls.
     <section
@@ -116,28 +96,7 @@ export function ForwardedMessage({
       <span className={`${styles.source} text-body-sm text-subtle`}>
         {!known && <LockIcon size={14} aria-hidden="true" />} {sourceName}
       </span>
-      <div
-        id={contentId}
-        className={styles.body}
-        data-compact={compact || undefined}
-        data-expanded={expanded || undefined}
-        data-overflows={overflows || undefined}
-        ref={measureBody}
-        onFocusCapture={() => setExpanded(true)}
-      >
-        {children}
-      </div>
-      {(overflows || expanded) && (
-        <Button
-          size="inline"
-          variant="subtle"
-          aria-expanded={expanded}
-          aria-controls={contentId}
-          onClick={() => setExpanded(!expanded)}
-        >
-          {expanded ? "Show less" : "Show full message"}
-        </Button>
-      )}
+      <CollapsibleMessage compact={compact}>{children}</CollapsibleMessage>
       {attachments}
       {source.found && onOpenLink && (
         <span className="text-caption">

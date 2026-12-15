@@ -50,6 +50,10 @@ import {
   PopoverPopup,
 } from "../../shared/design-system/ui/Popover";
 import type { CommunityReader } from "../../features/communities/service";
+import {
+  communityDestination,
+  RelayPolicyError,
+} from "../../features/communities/destination";
 import { communityPresentation } from "../../features/communities/community-icon";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import {
@@ -78,6 +82,7 @@ import type { HistoryPresentation } from "../../features/agents/history-presenta
 import { AgentConfigHistoryRow } from "../../features/agents/AgentConfigHistoryRow";
 import { useAgentSettingsHost } from "./AgentSettingsHost";
 import { AgentEnvironment } from "./AgentEnvironment";
+import { AgentMcpServers } from "./AgentMcpServers";
 
 /** The bundled harnesses that start an agent with its own variables. */
 const OWN_ENV_TYPES = new Set([
@@ -104,6 +109,7 @@ export function AgentDetails({
   memoryLinks,
   onRemoved,
   messageAction,
+  notice,
   conversation,
   initialActivity,
   initialTranscript,
@@ -125,6 +131,10 @@ export function AgentDetails({
   memoryLinks?: MemoryLinks | undefined;
   onRemoved(): void;
   messageAction: (variant: "glass" | "subtle") => ReactNode;
+  /** Status text under the name, such as an archive notice. It stays
+   * mounted while the name is edited, with `hidden` set, so editing does not
+   * reread it; it renders nothing when there is nothing to say. */
+  notice?: ((hidden: boolean) => ReactNode) | undefined;
   conversation?: AgentConversation | undefined;
   initialActivity?: boolean;
   initialTranscript?: TranscriptRequest | undefined;
@@ -400,6 +410,7 @@ export function AgentDetails({
                 </div>
               )}
             </motion.div>
+            {notice?.(editingName)}
             <div className={hero.actions}>
               {!editingName && messageAction(backdrop ? "glass" : "subtle")}
               <ProfileActions
@@ -642,6 +653,16 @@ export function AgentDetails({
                   )}
                   {agent.place === "here" &&
                     !agent.protection &&
+                    type?.mcpServers && (
+                      <AgentMcpServers
+                        agents={agents}
+                        agent={agent}
+                        capability={type.mcpServers}
+                        restartAgent={() => agents.restartAgent(agent.pubkey)}
+                      />
+                    )}
+                  {agent.place === "here" &&
+                    !agent.protection &&
                     type &&
                     OWN_ENV_TYPES.has(type.pluginId) && (
                       <AgentEnvironment
@@ -685,7 +706,16 @@ function SharedSettingsNotice({
   );
   const memberships = agents
     .memberships(agent.pubkey)
-    .filter((membership) => !membership.deleting)
+    .filter((membership) => {
+      if (membership.deleting) return false;
+      try {
+        communityDestination(membership.origin);
+        return true;
+      } catch (error) {
+        if (error instanceof RelayPolicyError) return false;
+        throw error;
+      }
+    })
     .sort((a, b) => Number(b.key === agent.key) - Number(a.key === agent.key));
   if (memberships.length < 2) return null;
   const items = memberships.map(({ origin }) => ({

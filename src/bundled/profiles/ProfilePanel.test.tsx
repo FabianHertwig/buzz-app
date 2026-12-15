@@ -465,12 +465,10 @@ function renderAgentActivity(
           conversation,
           initialTranscript,
           openConversation,
-          settingsContent,
         }: {
           conversation?: { channelId: string; rootId?: string };
           initialTranscript?: TranscriptRequest;
           openConversation?: (channelId: string, threadRootId?: string) => void;
-          settingsContent?: ReactNode;
         }) {
           // Like a type's Activity tab: it acts on the request as it shows.
           const [first] = useState(!!initialTranscript);
@@ -488,7 +486,6 @@ function renderAgentActivity(
           return (
             <>
               <p>Echo {title.toLowerCase()}</p>
-              {history && settingsContent}
               {role === "settings" && (
                 <button type="button" onClick={() => setDirty(true)}>
                   Make a change
@@ -544,6 +541,7 @@ function renderAgentActivity(
     find: (pubkey: string) => (pubkey === key ? agent : undefined),
     memberships: () => [],
     configHistory: () => history,
+    memoryEditable: () => false,
     addedTabs: () =>
       linkTab
         ? [
@@ -634,7 +632,7 @@ it("focuses Previous versions when opening recovery from profile Activity", asyn
         version: 0,
       },
     ],
-    settings: { agentType: "test/echo", schema: {} },
+    settings: { agentType: "test/echo", schema: {}, owner: "o" },
   };
   const dispose = renderAgentActivity(
     [
@@ -1072,13 +1070,18 @@ it.each([
       memory,
     );
     const user = userEvent.setup();
-    try {
+    // Discard resets the profile's editors, so the memory is opened again.
+    const openMemory = async () => {
       await user.click(screen.getByRole("tab", { name: "Memory" }));
       await user.click(await screen.findByRole("button", { name: "core" }));
       memory.dirty = dirty;
       memory.saving = saving;
       dispose.refresh();
+    };
+    try {
+      await openMemory();
       for (const name of ["Source", "Repository"]) {
+        if (!screen.queryByRole("link", { name })) await openMemory();
         navigate.mockClear();
         push.mockClear();
         await user.click(screen.getByRole("link", { name }));
@@ -1104,6 +1107,8 @@ it.each([
               name: "Discard changes",
             }),
           );
+          // A host may keep this profile open: its edits are gone.
+          expect(screen.queryByRole("link", { name })).toBeNull();
         }
         if (name === "Source") {
           expect(navigate).toHaveBeenCalledExactlyOnceWith({
@@ -1194,6 +1199,7 @@ it("links an owned agent whose type's plugin is off to Manage plugins", async ()
     find: (pubkey: string) => (pubkey === key ? agent : undefined),
     memberships: () => [],
     configHistory: () => undefined,
+    memoryEditable: () => false,
     addedTabs: () => [],
   } as unknown as Agents;
   const navigation = {

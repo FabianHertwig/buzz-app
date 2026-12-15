@@ -40,7 +40,9 @@ To inspect a conversation, see [Inspect an agent session](../../../docs/session-
 An eligible voice seat uses the room's existing Codex thread with automatic
 WebRTC handoffs. The adapter carries 48 kHz mono PCM through the existing huddle
 capture worklet; Codex controls speech and interruption. Delegated work enters
-the ordinary active-turn and Buzz-tool path, and room mentions steer that work.
+the ordinary active-turn and Buzz-tool path. Room mentions can steer that work.
+With community scope, messages in other conversations can steer it too when
+they use the running turn's model and reasoning effort.
 The seat retains its resolved opening settings and thread subscription until
 close finishes. Protected agents and devices without WebRTC are refused.
 Final realtime transcripts go through the host's transcript policy.
@@ -106,7 +108,9 @@ See the launcher for home recovery when a desktop build inherits Buzz's
 Buzz runs its own Codex, never the executable on PATH. The launcher installs
 releases under Buzz's app data `codex/<version>/bin/codex`, checks OpenAI's
 published checksum and tests the release before switching. A failed update
-leaves the previous copy in use.
+leaves the previous copy in use. If its test instead finds a rejected sign-in,
+setup offers **Sign in** using the downloaded copy, then retests it before
+switching. Cancelling leaves that copy available to retry while Buzz stays open.
 
 Buzz checks for updates when agents load and every six hours. The first download
 (about 130 MB) waits until a Codex agent is running or **Install integration** is clicked.
@@ -118,6 +122,7 @@ Mentions wait for installation; a failed first download is retried on the next m
 bin/pnpm exec vitest run src/bundled/codex
 bin/node src/bundled/codex/resume-live.mjs
 bin/node src/bundled/codex/isolation-live.mjs
+bin/node src/bundled/codex/signin-live.mjs
 bin/node src/bundled/codex/live.mjs
 ```
 
@@ -127,7 +132,11 @@ Codex 0.169.0, always the ones the thread started with. So Buzz sends a
 resumed thread its current instructions and changed base sections with each
 turn. The isolation check, on macOS and Linux, starts the installed Codex through
 Buzz's launcher on disposable homes with the same loopback model, and checks that
-Buzz's conversations stay out of the user's Codex history and back. The opt-in live check uses the
+Buzz's conversations stay out of the user's Codex history and back. The sign-in
+check starts Buzz's installed Codex with a synthetic workspace sign-in that a
+loopback OpenAI revokes, and checks that setup offers **Sign in** for the error
+it reports. A personal-plan sign-in doesn't fail this way: Codex still lists its
+models. The opt-in live check uses the
 installed Codex account with a disposable workspace and simulated relay. It sends
 no Buzz messages. Set `BUZZ_CODEX_TEST_MODEL` to override its model.
 

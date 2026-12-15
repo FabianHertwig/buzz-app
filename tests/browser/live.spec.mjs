@@ -17,11 +17,7 @@ test.use({
 });
 const history = (page) =>
   page.getByRole("region", { name: "Channel message history" });
-const notice = (page) =>
-  page.getByRole("dialog", {
-    name: "Buzz is having trouble connecting",
-    exact: true,
-  });
+const notice = (page) => page.locator("[data-recovery-notice]");
 const heads = (app, channel) =>
   app.report.queries.filter(
     ({ filter }) =>
@@ -139,10 +135,7 @@ test("production WS → broker → mounted UI delivers messages and retries a pa
   const previewStatus = await page.evaluate(async () => {
     const response = await fetch("/api/relay/primary/query", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Buzz-Read-Priority": "background",
-      },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify([
         {
           "#h": ["alpha", "beta"],

@@ -7,6 +7,7 @@ import { createModuleLoader } from "./modules";
 import { withTimeout } from "./timeout";
 import { createPluginRequests } from "./requests";
 import { providePluginManagement } from "./review-access";
+import { bindPluginInstallation } from "./installation-status";
 import type {
   StorageResult,
   ConfigurationState,
@@ -28,10 +29,31 @@ export function canRetryPlugin(
   );
 }
 
+/** Whether plugin `id` is installed and turned on. Unknown while the
+ * configuration loads or needs recovery. */
+export function pluginEnabled(configuration: ConfigurationState, id: string) {
+  return (
+    configuration.status === "ready" &&
+    configuration.catalog.plugins.some(
+      (plugin) =>
+        plugin.manifest.id === id &&
+        plugin.enabled &&
+        !(configuration.externalPluginsPaused && plugin.source === "external"),
+    )
+  );
+}
+
 export type BundledPlugin = {
   manifest: PluginManifest;
-  module: PluginModule;
+  module?: PluginModule;
+  load?: () => Promise<PluginModule>;
   enabledByDefault?: boolean;
+};
+
+/** What a plugin protects, and how to release it before the plugin goes. */
+export type RemovalProtection = {
+  protects(id: string): Promise<string[]>;
+  release(id: string): Promise<void>;
 };
 
 // One configuration observer drives activation, whether or not Settings is mounted.
@@ -73,22 +95,33 @@ export function createPluginManager(
     ({ manifest }) => manifest,
   );
   let configuration: ConfigurationState = { status: "loading" };
+  const lazyBundledIds = new Set(
+    [...bundled, ...builtIn]
+      .filter(({ module, load }) => !module && !!load)
+      .map(({ manifest }) => manifest.id),
+  );
+  const loadedBundled = new Set<string>();
+  const loadModule = createModuleLoader(
+    Object.fromEntries(
+      [...bundled, ...builtIn].flatMap(({ manifest, module, load }) => {
+        const source = module ?? load;
+        return source ? [[manifest.id, source] as const] : [];
+      }),
+    ),
+    storage.readModule,
+  );
+  let preloading = false;
+  let pendingKey: string | null = null;
+  let reconcileSeq = 0;
   const runtime = new PluginRuntime(
     ctx,
-    createModuleLoader(
-      Object.fromEntries(
-        [...bundled, ...builtIn].map(({ manifest, module }) => [
-          manifest.id,
-          module,
-        ]),
-      ),
-      storage.readModule,
-    ),
+    loadModule,
     undefined,
-    // Reading, or retrying a read that failed: recovery the user must act on
-    // is settled.
+    // Reading, preloading enabled lazy chunks, or retrying a read that failed:
+    // recovery the user must act on is settled.
     () =>
       configuration.status === "loading" ||
+      preloading ||
       (configuration.status === "recovery" && !configuration.canReset),
   );
   let busy = false;
@@ -109,6 +142,7 @@ export function createPluginManager(
     refreshError,
   });
   let snapshot = read();
+  const unbindInstallation = bindPluginInstallation(ctx, () => snapshot);
   const publish = () => {
     if (closed) return;
     snapshot = read();
@@ -117,15 +151,60 @@ export function createPluginManager(
   const unsubscribe = runtime.subscribe(publish);
 
   function accept(next: StorageResult) {
-    if (JSON.stringify(configuration) === JSON.stringify(next) && !refreshError)
+    const nextKey = JSON.stringify(next);
+    if (nextKey === pendingKey && !refreshError) return;
+    if (nextKey === JSON.stringify(configuration) && !refreshError) {
+      if (preloading) {
+        ++reconcileSeq;
+        pendingKey = null;
+        preloading = false;
+        publish();
+      }
       return;
-    configuration = next;
-    refreshError = null;
-    runtime.reconcile(desiredPlugins());
-    publish();
+    }
+    const desired = desiredPlugins(next);
+    const pendingLazy = desired.filter(
+      (plugin) =>
+        plugin.source === "bundled" &&
+        lazyBundledIds.has(plugin.manifest.id) &&
+        !loadedBundled.has(plugin.manifest.id),
+    );
+    const seq = ++reconcileSeq;
+    if (!pendingLazy.length) {
+      pendingKey = null;
+      preloading = false;
+      configuration = next;
+      refreshError = null;
+      runtime.reconcile(desired);
+      publish();
+      return;
+    }
+    pendingKey = nextKey;
+    preloading = true;
+    // Load enabled lazy bundled chunks in parallel before committing
+    // configuration and reconciling activation so contributions register in
+    // catalog order and readers never see ready configuration without activations.
+    void Promise.allSettled(
+      pendingLazy.map((plugin) =>
+        withTimeout(
+          loadModule(plugin),
+          "Plugin loading timed out",
+          10_000,
+        ).then(() => {
+          loadedBundled.add(plugin.manifest.id);
+        }),
+      ),
+    ).then(() => {
+      if (closed || seq !== reconcileSeq) return;
+      pendingKey = null;
+      preloading = false;
+      configuration = next;
+      refreshError = null;
+      runtime.reconcile(desiredPlugins());
+      publish();
+    });
   }
-  function desiredPlugins() {
-    const current = configuration;
+  function desiredPlugins(current: ConfigurationState = configuration) {
     const optional =
       current.status === "ready"
         ? current.catalog.plugins.filter(
@@ -230,8 +309,29 @@ export function createPluginManager(
       else void pending.then(finish, finish);
     }
   }
-  const change = (action: ManagementAction, id: string) =>
-    update(() => storage.changePlugin(action, id));
+  // Set by agents: what each plugin protects, released before it's deleted.
+  let protection: RemovalProtection | undefined;
+  const change = async (action: ManagementAction, id: string) => {
+    if (action === "remove" && protection && !busy && !closed) {
+      // Holds busy so no other edit starts between the release and the delete;
+      // the release can take longer than update's timeout.
+      busy = true;
+      changes++;
+      error = null;
+      publish();
+      try {
+        await protection.release(id);
+      } catch (reason) {
+        error = `Plugin not deleted: ${reason instanceof Error ? reason.message : String(reason)}`;
+        return false;
+      } finally {
+        busy = false;
+        changes++;
+        publish();
+      }
+    }
+    return update(() => storage.changePlugin(action, id));
+  };
   const requests = createPluginRequests({
     catalog: () =>
       configuration.status === "ready" ? configuration.catalog : undefined,
@@ -246,6 +346,16 @@ export function createPluginManager(
   void refresh();
   const manager = {
     snapshot: () => snapshot,
+    /** Read storage afresh without using or replacing the UI's last usable catalog. */
+    async readCurrentConfiguration(): Promise<StorageResult | undefined> {
+      if (busy || closed || catalogPending) return;
+      const before = changes;
+      const next = await withTimeout(
+        getCatalog(),
+        "Plugin storage did not respond within 10 seconds",
+      ).catch(() => undefined);
+      if (!closed && before === changes) return next;
+    },
     startup: () => configuration.status,
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -265,6 +375,16 @@ export function createPluginManager(
         true,
       ),
     change,
+    /** Names what plugin `id` protects, for its delete confirmation. */
+    protects: async (id: string) => (await protection?.protects(id)) ?? [],
+    /** Releases what a plugin protects before each delete; a failed release
+     * leaves the plugin installed. */
+    protectRemoval(guard: RemovalProtection) {
+      protection = guard;
+      return () => {
+        if (protection === guard) protection = undefined;
+      };
+    },
     requests,
     reload: (id: string) => update(() => storage.reloadPlugin(id), 120_000),
     retryPlugin: (id: string) => {
@@ -286,6 +406,7 @@ export function createPluginManager(
     },
     async dispose() {
       closed = true;
+      unbindInstallation();
       clearTimeout(timer);
       unsubscribe();
       listeners.clear();

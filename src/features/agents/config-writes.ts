@@ -17,6 +17,10 @@ import {
 } from "./agent-config-artifacts";
 
 export type WriteDeps = Readonly<{
+  /** Who signs: over another member's revision, a save drops the MCP
+   * server list it carries unless it brings its own, so the owner never
+   * signs a list they didn't write. */
+  owner: string;
   read: SnapshotRead;
   writer: RelayWriter;
   store: AgentConfigStore;
@@ -189,7 +193,12 @@ export function createConfigWriter(deps: WriteDeps) {
         artifactTemplate({
           ...side.expected,
           title: side.title,
-          content: edited(head, fields),
+          content: edited(
+            head,
+            !head || head.pubkey === deps.owner || fields.mcpServers
+              ? fields
+              : { ...fields, mcpServers: undefined },
+          ),
           ...(head ? { op: "update", prev: head.id } : { op: "create" }),
           extra: carried(head, extra),
         }),

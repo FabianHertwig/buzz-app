@@ -1,9 +1,19 @@
+import { LineBuffer } from "../../shared/line-buffer";
 import {
   isTextSource,
   snapshotJSON,
   writeJSON,
 } from "../../features/agent-protection/json-stream";
+import {
+  claudeServers,
+  type McpList,
+  mcpFailureNote,
+  mcpValues,
+  reportMcpFailures,
+  untilMcpSettled,
+} from "../../features/agents/mcp-servers";
 import { CLAUDE_HOOK_EVENTS, type ClaudeHook } from "./hooks";
+import type { ClaudeSnapshot } from "./inherited";
 import { until } from "./native";
 import {
   type Attribution,
@@ -64,6 +74,15 @@ export type ClaudeLaunch = Readonly<{
   cwd: string;
   /** Folders besides `cwd` that the session may work in and stay in. */
   directories?: readonly string[];
+  /** Reads Claude Code's own MCP servers for a folder; undefined when they
+   * can't be read. */
+  nativeMcp?: (cwd: string) => Promise<ClaudeSnapshot | undefined>;
+  /** Writes an `--mcp-config` file only the user can read, giving its path
+   * and a way to remove it: for definitions that may hold secrets, which
+   * the command line would show. */
+  mcpFile?: (
+    config: Readonly<Record<string, unknown>>,
+  ) => Promise<Readonly<{ path: string; remove(): Promise<void> }>>;
   /** Read-only catalog probe, without workspace customizations or tools. */
   discovery?: boolean;
   /** Runs the protected release, as the host verified it, without protection
@@ -100,6 +119,9 @@ export type ClaudeLaunch = Readonly<{
   inheritedHeaders?: () => Promise<boolean>;
   /** The computer as `uname -sm` names it, for the protected release. */
   platform?: () => Promise<string>;
+  /** The agent's own MCP servers, and the names of servers from Claude's own
+   * config it turns on. A security review takes neither. */
+  mcp?: McpList;
 }>;
 
 /** Answers the in-process server's JSON-RPC for the conversation a process
@@ -184,6 +206,15 @@ async function setsInheritedHeaders(check?: () => Promise<boolean>) {
 }
 
 export class ClaudeProcess {
+  /** Claude Code's own MCP servers as this process loaded them, at spawn,
+   * with the folder it read them for. Never replaced. */
+  nativeMcp:
+    | Readonly<{
+        folder: string;
+        on: readonly string[];
+        print: Promise<string | undefined>;
+      }>
+    | undefined;
   private protection: ClaudeProtection | undefined;
   private protectionLifetime = new AbortController();
   private protectedInstructions = "";
@@ -218,10 +249,14 @@ export class ClaudeProcess {
   private pending = 0;
   /** It has begun a turn, so its session loaded. */
   private began = false;
+  /** The agent's own MCP servers it started, for whose failures it reports. */
+  mcp?: Readonly<{ agent: string; list: McpList }>;
+  private mcpFailed: Readonly<Record<string, string>> = {};
+  private mcpChecked = false;
   /** The model the session reported when it began. */
   private reported: string | undefined;
   private waiters: ((settled: Settled) => void)[] = [];
-  private buffer = "";
+  private readonly stdout = new LineBuffer();
   private stderr = "";
   private lastError: string | undefined;
   /** A `/compact` was sent: its failure fails the turn, unlike an automatic
@@ -330,149 +365,189 @@ export class ClaudeProcess {
     let claude: ClaudeProcess | undefined;
     const early: string[] = [];
     const earlyErrors: string[] = [];
-    const process = await spawn(pinned ?? "claude", {
-      args: [
-        "--output-format",
-        "stream-json",
-        "--input-format",
-        "stream-json",
-        "--verbose",
-        "--replay-user-messages",
-        // A resumed session takes the system prompt it is launched with, not
-        // the one its session file saved when it began.
-        "--system-prompt-snapshot",
-        "off",
-        // Recent models return empty thinking unless asked for summaries.
-        "--thinking-display",
-        "summarized",
-        // Settings files can set env, hooks and apiKeyHelper, and a contained
-        // worker can write them: no pinned launch reads them. Claude still
-        // reads its folder's sign-in and cached managed settings: a review's
-        // own folder (`review`), and `~/.claude` for protected runs.
-        ...(pinned ? ["--setting-sources", ""] : []),
-        ...(security
-          ? [
-              "--system-prompt",
-              launch.systemPrompt ?? "",
-              "--strict-mcp-config",
-              "--disable-slash-commands",
-            ]
-          : []),
-        ...(launch.discovery
-          ? [
-              "--safe-mode",
-              "--tools",
-              "",
-              "--strict-mcp-config",
-              "--no-session-persistence",
-            ]
-          : ["--permission-mode", "bypassPermissions"]),
-        ...(launch.directories ?? []).flatMap((folder) => [
-          "--add-dir",
-          folder,
-        ]),
-        ...(launch.model ? ["--model", launch.model] : []),
-        ...(launch.outputSchema
-          ? ["--json-schema", JSON.stringify(launch.outputSchema)]
-          : []),
-        ...(launch.effort ? ["--effort", launch.effort] : []),
-        ...(launch.resume ? ["--resume", launch.resume] : []),
-        ...(!launch.resume && launch.sessionId
-          ? ["--session-id", launch.sessionId]
-          : []),
-        ...(launch.tools
-          ? [
-              "--mcp-config",
-              JSON.stringify({
-                mcpServers: {
-                  // Its tools load on search, but for those it marks with
-                  // `_meta["anthropic/alwaysLoad"]`.
-                  [TOOL_SERVER]: { type: "sdk", name: TOOL_SERVER },
-                },
-              }),
-            ]
-          : []),
-      ],
-      cwd: launch.cwd,
-      // A spare is started before the agent it serves is known.
-      agentCredential: !launch.discovery,
-      env: {
-        ...ENV,
-        ...(launch.discovery
+    const mcp = security || launch.discovery ? undefined : launch.mcp;
+    // The slots of the servers in its `--mcp-config` that have values, which
+    // Claude expands from its environment.
+    const mcpSlots =
+      launch.tools && mcp
+        ? mcp.servers
+            .filter((s) => (s.transport === "stdio" ? s.env : s.headers).length)
+            .map((s) => s.slot.toUpperCase())
+        : [];
+    // Read as Claude Code loads its config: when it starts.
+    const native =
+      security || launch.discovery || launch.pinned
+        ? undefined
+        : launch.nativeMcp?.(launch.cwd).catch(() => undefined);
+    // Every launch is strict: of Claude's own servers, only those the agent
+    // turned on start, copied as its config has them, `${VAR}`s and all.
+    const on = mcp?.enabledInherited.length
+      ? Object.fromEntries(
+          Object.entries((await native)?.definitions ?? {}).filter(([name]) =>
+            mcp.enabledInherited.includes(name),
+          ),
+        )
+      : {};
+    const file =
+      Object.keys(on).length && launch.mcpFile
+        ? await launch.mcpFile({ mcpServers: on })
+        : undefined;
+    let process: HostProcess;
+    try {
+      process = await spawn(pinned ?? "claude", {
+        args: [
+          "--output-format",
+          "stream-json",
+          "--input-format",
+          "stream-json",
+          "--verbose",
+          "--replay-user-messages",
+          // A resumed session takes the system prompt it is launched with, not
+          // the one its session file saved when it began.
+          "--system-prompt-snapshot",
+          "off",
+          // Recent models return empty thinking unless asked for summaries.
+          "--thinking-display",
+          "summarized",
+          // Settings files can set env, hooks and apiKeyHelper, and a contained
+          // worker can write them: no pinned launch reads them. Claude still
+          // reads its folder's sign-in and cached managed settings: a review's
+          // own folder (`review`), and `~/.claude` for protected runs.
+          ...(pinned ? ["--setting-sources", ""] : []),
+          ...(security
+            ? [
+                "--system-prompt",
+                launch.systemPrompt ?? "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+              ]
+            : []),
+          ...(!security && !launch.discovery ? ["--strict-mcp-config"] : []),
+          ...(file ? ["--mcp-config", file.path] : []),
+          ...(launch.discovery
+            ? [
+                "--safe-mode",
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--no-session-persistence",
+              ]
+            : ["--permission-mode", "bypassPermissions"]),
+          ...(launch.directories ?? []).flatMap((folder) => [
+            "--add-dir",
+            folder,
+          ]),
+          ...(launch.model ? ["--model", launch.model] : []),
+          ...(launch.outputSchema
+            ? ["--json-schema", JSON.stringify(launch.outputSchema)]
+            : []),
+          ...(launch.effort ? ["--effort", launch.effort] : []),
+          ...(launch.resume ? ["--resume", launch.resume] : []),
+          ...(!launch.resume && launch.sessionId
+            ? ["--session-id", launch.sessionId]
+            : []),
+          ...(launch.tools
+            ? [
+                "--mcp-config",
+                JSON.stringify({
+                  mcpServers: {
+                    ...(mcp && claudeServers(mcp)),
+                    // Its tools load on search, but for those it marks with
+                    // `_meta["anthropic/alwaysLoad"]`.
+                    [TOOL_SERVER]: { type: "sdk", name: TOOL_SERVER },
+                  },
+                }),
+              ]
+            : []),
+        ],
+        cwd: launch.cwd,
+        ...(mcpSlots.length && { mcpSlots }),
+        // A spare is started before the agent it serves is known.
+        agentCredential: !launch.discovery,
+        env: {
+          ...ENV,
+          ...(launch.discovery
+            ? {
+                CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+                CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+                CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
+                CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+              }
+            : {}),
+          ...(launch.compactAt && !security
+            ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(launch.compactAt) }
+            : {}),
+          ...(security
+            ? {
+                CLAUDE_CODE_EAGER_FLUSH: "1",
+                DISABLE_COMPACT: "1",
+                CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1",
+                ANTHROPIC_BETAS: null,
+                CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1",
+                CLAUDE_CODE_DISABLE_REFUSAL_RETRY: "1",
+                CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1",
+                CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+                CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+                CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+                CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
+                CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
+                CLAUDE_CODE_DISABLE_CRON: "1",
+                BASH_ENV: null,
+                ENV: null,
+                DYLD_INSERT_LIBRARIES: null,
+                DYLD_LIBRARY_PATH: null,
+                DYLD_FRAMEWORK_PATH: null,
+                LD_PRELOAD: null,
+                LD_LIBRARY_PATH: null,
+              }
+            : {}),
+          ...(launch.review
+            ? {
+                CLAUDE_CONFIG_DIR: launch.review.home,
+                // What would pick other credentials or an endpoint over them:
+                // the pinned release's variables as read from 2.1.312's
+                // strings, as hygiene for the person's own environment. Never
+                // set CLAUDE_CODE_SIMPLE, which ignores an OAuth token.
+                ANTHROPIC_AUTH_TOKEN: null,
+                ANTHROPIC_BASE_URL: null,
+                CLAUDE_CODE_API_BASE_URL: null,
+                CLAUDE_CODE_SIMPLE: null,
+                ANTHROPIC_UNIX_SOCKET: null,
+                CLAUDE_CODE_REMOTE_SESSION_ID: null,
+                CLAUDE_CODE_USE_BEDROCK: null,
+                CLAUDE_CODE_USE_VERTEX: null,
+                CLAUDE_CODE_USE_FOUNDRY: null,
+                CLAUDE_CODE_USE_GATEWAY: null,
+                CLAUDE_CODE_USE_MANTLE: null,
+                CLAUDE_CODE_USE_ANTHROPIC_AWS: null,
+                CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD: null,
+                ...launch.review.env,
+              }
+            : {}),
+        },
+        // Contained, so the host runs its verified copy, never the folder's.
+        ...(pinned
           ? {
-              CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
-              CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
-              CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
-              CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+              protection: {
+                readOnlyPaths: [
+                  ...(security?.gate.processProtection.readOnlyPaths ?? []),
+                  PROTECTED_CLAUDE_ROOT,
+                ],
+                hiddenPaths: security?.gate.processProtection.hiddenPaths ?? [],
+              },
             }
           : {}),
-        ...(launch.compactAt && !security
-          ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(launch.compactAt) }
-          : {}),
-        ...(security
-          ? {
-              CLAUDE_CODE_EAGER_FLUSH: "1",
-              DISABLE_COMPACT: "1",
-              CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1",
-              ANTHROPIC_BETAS: null,
-              CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: "1",
-              CLAUDE_CODE_DISABLE_REFUSAL_RETRY: "1",
-              CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1",
-              CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
-              CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
-              CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
-              CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
-              CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
-              CLAUDE_CODE_DISABLE_CRON: "1",
-              BASH_ENV: null,
-              ENV: null,
-              DYLD_INSERT_LIBRARIES: null,
-              DYLD_LIBRARY_PATH: null,
-              DYLD_FRAMEWORK_PATH: null,
-              LD_PRELOAD: null,
-              LD_LIBRARY_PATH: null,
-            }
-          : {}),
-        ...(launch.review
-          ? {
-              CLAUDE_CONFIG_DIR: launch.review.home,
-              // What would pick other credentials or an endpoint over them:
-              // the pinned release's variables as read from 2.1.312's
-              // strings, as hygiene for the person's own environment. Never
-              // set CLAUDE_CODE_SIMPLE, which ignores an OAuth token.
-              ANTHROPIC_AUTH_TOKEN: null,
-              ANTHROPIC_BASE_URL: null,
-              CLAUDE_CODE_API_BASE_URL: null,
-              CLAUDE_CODE_SIMPLE: null,
-              ANTHROPIC_UNIX_SOCKET: null,
-              CLAUDE_CODE_REMOTE_SESSION_ID: null,
-              CLAUDE_CODE_USE_BEDROCK: null,
-              CLAUDE_CODE_USE_VERTEX: null,
-              CLAUDE_CODE_USE_FOUNDRY: null,
-              CLAUDE_CODE_USE_GATEWAY: null,
-              CLAUDE_CODE_USE_MANTLE: null,
-              CLAUDE_CODE_USE_ANTHROPIC_AWS: null,
-              CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD: null,
-              ...launch.review.env,
-            }
-          : {}),
-      },
-      // Contained, so the host runs its verified copy, never the folder's.
-      ...(pinned
-        ? {
-            protection: {
-              readOnlyPaths: [
-                ...(security?.gate.processProtection.readOnlyPaths ?? []),
-                PROTECTED_CLAUDE_ROOT,
-              ],
-              hiddenPaths: security?.gate.processProtection.hiddenPaths ?? [],
-            },
-          }
-        : {}),
-      onStdout: (data) => (claude ? claude.read(data) : early.push(data)),
-      onStderr: (data) =>
-        claude ? claude.readError(data) : earlyErrors.push(data),
-    });
+        onStdout: (data) => (claude ? claude.read(data) : early.push(data)),
+        onStderr: (data) =>
+          claude ? claude.readError(data) : earlyErrors.push(data),
+      });
+    } catch (error) {
+      await file?.remove().catch(() => undefined);
+      throw error;
+    }
+    // Claude reads the file as it starts; it goes once the process does.
+    if (file)
+      void process.exited.then(() => file.remove().catch(() => undefined));
     claude = new ClaudeProcess(
       process,
       launch.resume ?? launch.sessionId,
@@ -481,6 +556,16 @@ export class ClaudeProcess {
       launch.hook,
     );
     claude.protection = launch.protection;
+    if (mcp?.servers.length && launch.agent)
+      claude.mcp = { agent: launch.agent.pubkey, list: mcp };
+    if (native)
+      claude.nativeMcp = {
+        folder: launch.cwd,
+        on: mcp?.enabledInherited ?? [],
+        print: native.then((snapshot) =>
+          snapshot?.print(mcp?.enabledInherited ?? []),
+        ),
+      };
     // Checked once, only when Buzz first attributes this process.
     let inherited: Promise<boolean | undefined> | undefined;
     claude.inherited = () =>
@@ -882,6 +967,52 @@ export class ClaudeProcess {
     const { written, answer } = this.request(request);
     return written.then(() => answer);
   }
+  /** How the agent's MCP servers started, reporting those that failed:
+   * only each one's name, state and error, never its `config`, which
+   * carries its header values. */
+  private async mcpStarted() {
+    if (!this.mcp || !this.alive) return [];
+    const answer = await this.call({ subtype: "mcp_status" });
+    // An error, or an exit, says nothing of how they started.
+    if (answer.subtype !== "success" || !this.alive) return [];
+    const listed = (answer.response as Message | undefined)?.mcpServers;
+    const servers = (Array.isArray(listed) ? listed : []).map((s: Message) => ({
+      name: String(s?.name),
+      status: String(s?.status),
+      error: typeof s?.error === "string" ? s.error : String(s?.status),
+    }));
+    const failed = Object.fromEntries(
+      servers
+        .filter((s) => s.status === "failed" || s.status === "needs-auth")
+        .map((s) => [s.name, s.error]),
+    );
+    const { agent, list } = this.mcp;
+    // Only a failure's reason is read against the agent's values.
+    const values = Object.keys(failed).length ? await mcpValues(agent) : {};
+    // A process retired while they were read reports nothing.
+    if (!this.alive) return [];
+    this.mcpFailed = reportMcpFailures(agent, list, failed, values);
+    return servers;
+  }
+  /** What a new turn says of the agent's MCP servers that failed to start.
+   * The first waits, briefly, while one is still starting and the turn is
+   * `wanted`. */
+  async mcpNote(wanted: () => boolean = () => true) {
+    if (!this.mcp) return "";
+    if (!this.mcpChecked) {
+      const own = new Set(this.mcp.list.servers.map((s) => s.name));
+      await untilMcpSettled(
+        async () =>
+          wanted() &&
+          (await this.mcpStarted()).some(
+            (s) => own.has(s.name) && s.status === "pending",
+          ),
+      ).catch(() => undefined);
+      // A turn given up checks again with the next.
+      this.mcpChecked = wanted() && this.alive;
+    }
+    return mcpFailureNote(this.mcpFailed);
+  }
   /** Switches model without restarting, as the SDK's `setModel` does. Back to
    * the session's own is the model it was launched with, or the default. A
    * new model misses the prompt cache, which the owner accepts by picking. */
@@ -954,12 +1085,8 @@ export class ClaudeProcess {
     this.stderr = (this.stderr + data).slice(-STDERR_LIMIT);
   }
   private read(data: string) {
-    this.buffer += data;
-    let newline = this.buffer.indexOf("\n");
-    while (newline >= 0) {
-      const line = this.buffer.slice(0, newline).trim();
-      this.buffer = this.buffer.slice(newline + 1);
-      newline = this.buffer.indexOf("\n");
+    for (const raw of this.stdout.lines(data)) {
+      const line = raw.trim();
       if (!line) continue;
       let message: Message;
       try {
@@ -995,6 +1122,13 @@ export class ClaudeProcess {
     }
     if (message.type === "system" && message.subtype === "init") {
       this.began = true;
+      // Only states here: a server that failed late is asked about.
+      const listed = message.mcp_servers;
+      if (
+        Array.isArray(listed) &&
+        listed.some((s) => (s as Message)?.status !== "connected")
+      )
+        void this.mcpStarted().catch(() => undefined);
       // A picked model is not the session's own.
       if (typeof message.model === "string" && this.pickedModel === undefined)
         this.reported = message.model;

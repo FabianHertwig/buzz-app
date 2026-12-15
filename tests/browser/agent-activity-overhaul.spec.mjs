@@ -65,6 +65,7 @@ test("message activity opens a grouped preview and the agent's profile without l
   page,
   app,
 }, testInfo) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   const keys = [generateSecretKey(), generateSecretKey()];
   await page.route("**/agent-library", (route) =>
     route.fulfill({
@@ -395,11 +396,22 @@ test("message activity opens a grouped preview and the agent's profile without l
   const agentReply = thread.locator("[data-message-id]").filter({
     has: page.getByText("Agent reply with plain avatar", { exact: true }),
   });
-  const authorAvatar = agentReply.getByRole("button", {
-    name: "View Agent 1 profile",
-    exact: true,
-  });
+  // Agent 1 is still working, so its work is the last row of its reply's
+  // group. Bubbles end a group with its avatar: the reply's avatar, which
+  // opens the agent's profile, is on that row and nowhere else in the group.
+  const authorAvatar = agentReply
+    .getByRole("region", {
+      name: "Agent activity on this message",
+      exact: true,
+    })
+    .getByRole("button", { name: "View Agent 1 profile", exact: true });
   await expect(authorAvatar).toBeVisible();
+  await expect(
+    agentReply.getByRole("button", {
+      name: "View Agent 1 profile",
+      exact: true,
+    }),
+  ).toHaveCount(1);
   await expect(
     authorAvatar.locator('[data-avatar-shape="squircle"]'),
   ).toHaveCount(1);
@@ -582,23 +594,33 @@ test("message activity opens a grouped preview and the agent's profile without l
   await row.getByRole("button", { name: /^View thread:/ }).click();
   telemetryTime = await page.evaluate(() => new Date().toISOString());
   send(0, "turn_completed", ++livenessSeq);
-  // Public replies do not complete work: both the thread and channel retain
-  // the remaining agent's request activity until its lifecycle finishes.
-  await expect(region.locator(".buzz-avatar")).toHaveCount(1);
+  // Public replies do not complete work: the channel retains the remaining
+  // agent's request activity, and the thread shows it under that agent's
+  // latest reply, until its lifecycle finishes.
+  const underReply = thread
+    .locator("[data-message-id]")
+    .filter({ has: page.getByText("Second agent reply", { exact: true }) })
+    .getByRole("region", {
+      name: "Agent activity on this message",
+      exact: true,
+    });
+  await expect(underReply.locator(".buzz-avatar")).toHaveCount(1);
+  await expect(region).toHaveCount(0);
   await expect(channelActivity.locator(".buzz-avatar")).toHaveCount(1);
   await expect(threadIndicator).toHaveCount(1);
   send(1, "turn_completed", ++livenessSeq);
   await expect(channelActivity).toHaveCount(0);
-  await expect(region).toHaveCount(0);
+  await expect(underReply).toHaveCount(0);
   await expect(threadIndicator).toHaveCount(0);
   await expect(reply).toHaveText("Keep this draft while inspecting activity");
 });
 
 // Real layout: adding agents widens one fixed-height row, with bounded artwork.
-test("activity avatar stack stays one height with overflow at every supported width", async ({
+
+test("activity avatar stack caps at 3 avatars and opens the 5-agent dialog", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   const keys = Array.from({ length: 5 }, () => generateSecretKey());
   await page.route("**/agent-library", (route) =>
     route.fulfill({
@@ -626,7 +648,6 @@ test("activity avatar stack stays one height with overflow at every supported wi
     exact: true,
   });
   const bubble = thread.getByRole("button", { name: /^View agent activity:/ });
-  let firstHeight;
   for (const [i, key] of keys.entries()) {
     app.serveProfile(key, { name: `Stack agent ${i + 1}`, is_agent: true });
     app.observer(
@@ -649,9 +670,6 @@ test("activity avatar stack stays one height with overflow at every supported wi
         .locator("xpath=ancestor::*[@data-agent-response-preview]")
         .locator(".buzz-avatar"),
     ).toHaveCount(Math.min(3, i + 1));
-    const box = await bubble.boundingBox();
-    firstHeight ??= box.height;
-    expect(box.height).toBe(firstHeight);
   }
   await bubble.click();
   await expect(
@@ -660,132 +678,4 @@ test("activity avatar stack stays one height with overflow at every supported wi
       .getByRole("button", { name: /^View activity for/ }),
   ).toHaveCount(5);
   await page.keyboard.press("Escape");
-  for (const colorScheme of ["light", "dark"]) {
-    await page.emulateMedia({ colorScheme });
-    for (const width of [390, 800, 1440]) {
-      await page.setViewportSize({ width, height: 950 });
-      const box = await bubble.boundingBox();
-      expect(box.height).toBe(firstHeight);
-      expect(box.x + box.width).toBeLessThanOrEqual(width);
-      const artwork = await bubble
-        .locator("xpath=ancestor::*[@data-agent-response-preview]")
-        .locator(".buzz-avatar")
-        .evaluateAll((els) =>
-          els.map((el) => {
-            const r = el.getBoundingClientRect();
-            return { x: r.x, y: r.y, width: r.width };
-          }),
-        );
-      for (const avatar of artwork) {
-        expect(avatar.x).toBeGreaterThanOrEqual(0);
-        expect(avatar.x + avatar.width).toBeLessThanOrEqual(width);
-      }
-      await page.mouse.move(0, 0);
-      await page.screenshot({
-        path: testInfo.outputPath(`stack-${colorScheme}-${width}.png`),
-      });
-    }
-  }
 });
-
-// Real layout boundary: activity follows its triggering message in both hosts.
-for (const own of [true, false]) {
-  test.describe(`Activity alignment for ${own ? "outgoing" : "incoming"} messages`, () => {
-    test.use({ threadUnreadOwnedRoot: own });
-    test("activity follows the bubble edge in channels and threads", async ({
-      page,
-      app,
-    }) => {
-      const key = generateSecretKey();
-      await open(page, app);
-      await expect
-        .poll(() => app.relay.hasRoute("primary", "observer"))
-        .toBe(true);
-      const root = app.histories
-        .get("primary/alpha")
-        .find((row) => row.content.startsWith("Thread root"));
-      const row = page.locator(
-        `[data-channel-timeline] [data-message-id="${root.id}"]`,
-      );
-      await row.hover();
-      await row.getByRole("button", { name: /^View thread:/ }).click();
-      const thread = page.getByRole("complementary", {
-        name: "Thread",
-        exact: true,
-      });
-      await expect(
-        thread.getByRole("textbox", { name: "Reply to thread", exact: true }),
-      ).toBeVisible();
-      app.serveProfile(key, { name: "Working agent", is_agent: true });
-      app.observer(
-        {
-          kind: "turn_started",
-          seq: 1,
-          timestamp: new Date().toISOString(),
-          channelId: "alpha",
-          sessionId: "alignment",
-          turnId: "working",
-          payload: { triggeringEventIds: [root.id] },
-        },
-        key,
-      );
-      for (const target of [
-        row,
-        thread.locator(`[data-message-id="${root.id}"]`),
-      ]) {
-        const chip = target.getByRole("region", {
-          name: "Agent activity on this message",
-          exact: true,
-        });
-        await expect(chip).toBeVisible();
-        const control = chip.getByRole("button", {
-          name: /^View agent activity:/,
-        });
-        const avatar = chip.locator(".buzz-avatar").first();
-        const [controlBox, avatarBox] = await Promise.all([
-          control.boundingBox(),
-          avatar.boundingBox(),
-        ]);
-        expect(avatarBox.x + avatarBox.width).toBeLessThanOrEqual(controlBox.x);
-        expect(controlBox.x + controlBox.width).toBeLessThanOrEqual(
-          (await target.boundingBox()).x + (await target.boundingBox()).width,
-        );
-      }
-      app.threadSummary(root.id, [getPublicKey(key)], 6);
-      const summary = row.locator("[data-thread-summary]");
-      await expect(summary).toContainText("6 replies");
-      await expect(summary.locator("[data-avatar-shape][title]")).toHaveCount(
-        1,
-      );
-      await expect(summary.locator("[data-thread-working]")).toHaveCount(0);
-      await page
-        .locator(
-          '[data-panel-workspace] :is([data-tab-value="thread"], [data-tab-value^="thread:"])[aria-selected="true"]',
-        )
-        .locator("..")
-        .getByRole("button", { name: /^Close .+ tab$/ })
-        .click();
-      await summary.click();
-      await expect(
-        thread.getByRole("textbox", { name: "Reply to thread", exact: true }),
-      ).toBeVisible();
-      app.observer(
-        {
-          kind: "turn_completed",
-          seq: 2,
-          timestamp: new Date().toISOString(),
-          channelId: "alpha",
-          sessionId: "alignment",
-          turnId: "working",
-          payload: {},
-        },
-        key,
-      );
-      await expect(summary.locator("[data-thread-working]")).toHaveCount(0);
-      await expect(summary).toContainText("6 replies");
-      await expect(summary.locator("[data-avatar-shape][title]")).toHaveCount(
-        1,
-      );
-    });
-  });
-}

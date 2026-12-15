@@ -9,7 +9,8 @@ export type Scope = "thread" | "channel";
 export type Config = Readonly<{
   /** A preset id, or `custom`. */
   preset: string;
-  /** A program name or absolute path, run by `env` with no shell. */
+  /** A program name or path, found on the harness's PATH and run with no
+   * shell. */
   command: string;
   args: readonly string[];
   /** Extra environment variables for the harness. */
@@ -85,8 +86,14 @@ export function withPreset(current: Config, id: string): Config {
   };
 }
 
-/** The forms the native host accepts for a process directory. */
-const ABSOLUTE = /^(\/|~$|~\/)/;
+/** Absolute paths on any OS: `/…`, `C:\…` or `C:/…`, and `\\server\share`. */
+const ABSOLUTE = /^(\/|[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/;
+/** The forms the native host accepts for a process directory: an absolute
+ * path, or one under the home folder written `~/…` or `~\…`. */
+const DIRECTORY = new RegExp(`${ABSOLUTE.source}|^(~$|~[\\\\/])`);
+/** Whether this device runs Windows, where a path starting `/` has no drive. */
+const onWindows = () =>
+  globalThis.navigator?.platform.startsWith("Win") ?? false;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /** Names reserved for the agent's identity; the host strips inherited ones but
  * lets a caller set them, so a harness must never get them from settings. */
@@ -101,18 +108,37 @@ export function problems(value: Config): string[] {
   else if (command.startsWith("-"))
     found.push("The command can't start with `-`.");
   else if (command.includes("=")) found.push("The command can't contain `=`.");
-  else if (!command.startsWith("/") && /\s/.test(command))
+  else if (/^~[\\/]/.test(command))
+    found.push(
+      "The command can't start with `~/` or `~\\`. Use its full path.",
+    );
+  else if (
+    /^[A-Za-z]:(?![\\/])/.test(command) ||
+    (onWindows() && !/[\\/]/.test(command) && command.includes(":"))
+  )
+    found.push("Use a program name or its full path.");
+  else if (/^["']|["']$/.test(command))
+    found.push(
+      "Remove the quotes around the command; it runs without a shell.",
+    );
+  else if (!ABSOLUTE.test(command) && /\s/.test(command))
     found.push(
       "The command can't contain spaces. Put arguments under Arguments.",
     );
   if (!workspace.trim()) found.push("Choose a workspace.");
-  else if (!ABSOLUTE.test(workspace))
+  else if (
+    !DIRECTORY.test(workspace) ||
+    (onWindows() && workspace.startsWith("/"))
+  )
     found.push("The workspace must be an absolute path or start with `~/`.");
   if (args.some((arg) => arg === "" || arg.includes("\n")))
     found.push("Arguments can't be empty or span lines.");
   const fields = [command, workspace, ...args, ...Object.entries(env).flat()];
   if (fields.some((field) => field.includes("\0")))
     found.push("Settings can't contain NUL characters.");
+  // Windows reads `Path` and `PATH` as one variable.
+  if (Object.keys(env).filter(isPath).length > 1)
+    found.push("`PATH` is set more than once.");
   for (const name of Object.keys(env)) {
     if (!ENV_NAME.test(name))
       found.push(`\`${name}\` isn't a valid environment variable name.`);
@@ -181,9 +207,12 @@ export async function launch(
   return { launch: { command, args, env, workspace } };
 }
 
-/** The env values safe to show: only `PATH`, which decides what `env` runs. */
+/** Whether `name` is `PATH`, which Windows may spell `Path`. */
+export const isPath = (name: string) => name.toUpperCase() === "PATH";
+
+/** The env values safe to show: only `PATH`, which decides what runs. */
 export const shownValue = (name: string, value: string) =>
-  name === "PATH" ? value : undefined;
+  isPath(name) ? value : undefined;
 
 /** What another agent type may take: the instructions, never the launch. */
 export function carry(saved: unknown): Carry {

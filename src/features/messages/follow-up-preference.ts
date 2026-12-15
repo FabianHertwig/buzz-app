@@ -51,7 +51,7 @@ export function setFollowUpBehaviorPreference(value: FollowUpBehavior): void {
 }
 
 /** Solo follow-up behavior as a device setting. */
-export const followUpBehaviorSetting: DeviceSetting = {
+export const followUpBehaviorSetting = {
   key: "conversations.follow_up_behavior",
   description:
     "In Solo, send follow-ups immediately or queue them until the agent finishes its previous response.",
@@ -64,4 +64,5 @@ export const followUpBehaviorSetting: DeviceSetting = {
         : "This behavior is active, but could not be saved on this device.",
   }),
   write: (value) => setFollowUpBehaviorPreference(value as FollowUpBehavior),
-};
+  subscribe,
+} as const satisfies DeviceSetting;

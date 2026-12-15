@@ -1,5 +1,12 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ComponentType } from "react";
 import { afterEach, expect, it, vi } from "vitest";
@@ -10,12 +17,13 @@ import type {
   RegisteredAgentType,
   SessionUsage,
 } from "../../features/agents/service";
+import { purgeUsageCache } from "../../features/agents/session-usage";
 import type { RelaySnapshot } from "../../features/relay/service";
 import type { PluginModule } from "../../plugins/api";
 import { readView, writeView } from "../../shared/view-state";
 import { apply } from "./index";
 import { loadPrices } from "./pricing";
-import { since } from "./stats";
+import { lastDays, since } from "./stats";
 import { UsagePage } from "./UsagePage";
 
 vi.mock("./pricing", async (actual) => {
@@ -220,9 +228,9 @@ it("summarises the agents' spend and opens a costly session's thread", async () 
     ),
   ).toBeTruthy();
   expect(reads).toHaveLength(2);
-  // 30 days back, what Claude Code keeps by default: local midnight 29 days
-  // ago, which is not 29 × 24 h before now across a daylight-saving change.
-  expect(reads[0]?.since).toBe(since(Date.now()));
+  // The 30 days and the 30 before, to compare: local midnight 59 days ago,
+  // which is not 59 × 24 h before now across a daylight-saving change.
+  expect(reads[0]?.since).toBe(since(lastDays(Date.now(), 30)));
   const hero = screen.getByRole("region", { name: "Estimated cost" });
   expect(within(hero).getByText("$4.00")).toBeTruthy();
   // The daily figures are in a table for assistive technology.
@@ -653,8 +661,45 @@ it("saves nothing until a filter is chosen", async () => {
   await pick("Agent", "Relay");
   expect(readView(one, "usage:filters", undefined)).toEqual({
     days: 30,
+    range: "30",
+    from: expect.any(String),
+    to: expect.any(String),
     agent: agent("Relay").pubkey,
     harness: "all",
+  });
+});
+
+it("keeps a date as typed until it is a day it can show, and back to the period on leaving", async () => {
+  const scope = "https://store.example:owner";
+  render(
+    <UsagePage
+      agents={host([agent("Pixel")], async () => [session("a", 250_000)])}
+      open={vi.fn()}
+      viewScope={scope}
+    />,
+  );
+  await screen.findByRole("region", { name: "Estimated cost" });
+  await pick("Period", "Custom");
+  const from = screen.getByLabelText("From") as HTMLInputElement;
+  const chosen = from.value;
+  // A year typed digit by digit passes through days long gone.
+  fireEvent.change(from, { target: { value: "0002-03-04" } });
+  expect(from.value).toBe("0002-03-04");
+  expect(readView(scope, "usage:filters", undefined)).toMatchObject({
+    from: chosen,
+  });
+  fireEvent.blur(from);
+  expect(from.value).toBe(chosen);
+  const day = new Date(Date.now() - 10 * 86_400_000);
+  const typed = [
+    day.getFullYear(),
+    String(day.getMonth() + 1).padStart(2, "0"),
+    String(day.getDate()).padStart(2, "0"),
+  ].join("-");
+  fireEvent.change(from, { target: { value: typed } });
+  expect(from.value).toBe(typed);
+  expect(readView(scope, "usage:filters", undefined)).toMatchObject({
+    from: typed,
   });
 });
 
@@ -703,7 +748,7 @@ it("starts from the defaults each time, saving nothing, where the relay has no s
   expect(chosen("Period")).toContain("Last 30 days");
 });
 
-it("switches periods without reading again, comparing only 7 days", async () => {
+it("switches to a shorter period without reading again, comparing each", async () => {
   const reads: unknown[] = [];
   const earlier = session("old", 500_000);
   const at = Date.now() - 10 * 86_400_000;
@@ -713,7 +758,7 @@ it("switches periods without reading again, comparing only 7 days", async () => 
         reads.push(options);
         const now = session("now", 250_000);
         return [
-          // Active today, but begun before the 30 days read.
+          // Active today, but begun in the 30 days before.
           {
             ...now,
             observations: [
@@ -736,9 +781,8 @@ it("switches periods without reading again, comparing only 7 days", async () => 
     />,
   );
   const hero = await screen.findByRole("region", { name: "Estimated cost" });
-  // Days 31–60 were not read, so 30 days are not compared.
   expect(within(hero).getByText("$3.00")).toBeTruthy();
-  expect(hero.textContent).not.toContain("previous");
+  expect(hero.textContent).toContain("200% more than the previous 30 days");
   const user = userEvent.setup();
   await user.click(screen.getByRole("combobox", { name: "Period" }));
   await user.click(await screen.findByRole("option", { name: "Last 7 days" }));
@@ -746,6 +790,143 @@ it("switches periods without reading again, comparing only 7 days", async () => 
   expect(within(week).getByText("$1.00")).toBeTruthy();
   expect(week.textContent).toContain("50% less than the previous 7 days");
   expect(reads).toHaveLength(1);
+});
+
+it("reads further back only for a longer period, and shows the last result again on reopening", async () => {
+  const reads: { since: number }[] = [];
+  let pending = false;
+  const agents = host([agent("Pixel")], (_, options) => {
+    reads.push(options);
+    return pending
+      ? new Promise(() => {})
+      : Promise.resolve([session("a", 250_000)]);
+  });
+  const scope = "https://store.example:owner";
+  const first = render(
+    <UsagePage agents={agents} open={vi.fn()} viewScope={scope} />,
+  );
+  const hero = await screen.findByRole("region", { name: "Estimated cost" });
+  expect(within(hero).getByText("$1.00")).toBeTruthy();
+  await pick("Period", "Last 3 months");
+  await vi.waitFor(() => expect(reads).toHaveLength(2));
+  expect(reads[1]?.since).toBe(since(lastDays(Date.now(), 90)));
+  expect(
+    await screen.findByRole("heading", { name: "Weekly cost" }),
+  ).toBeTruthy();
+  await pick("Period", "Today");
+  expect(
+    screen.getByRole("region", { name: "Estimated cost" }).textContent,
+  ).toContain("Today");
+  await pick("Period", "Custom");
+  expect(screen.getByLabelText("From")).toBeTruthy();
+  expect(screen.getByLabelText("To")).toBeTruthy();
+  expect(reads).toHaveLength(2);
+  first.unmount();
+  pending = true;
+  render(<UsagePage agents={agents} open={vi.fn()} viewScope={scope} />);
+  expect(
+    within(screen.getByRole("region", { name: "Estimated cost" })).getByText(
+      "$1.00",
+    ),
+  ).toBeTruthy();
+});
+
+it("waits for an agent read further back before showing a longer period's totals", async () => {
+  const reads: { since: number }[] = [];
+  const agents = host([agent("Pixel")], (_, options) => {
+    reads.push(options);
+    return reads.length > 1
+      ? new Promise(() => {})
+      : Promise.resolve([session("a", 250_000)]);
+  });
+  render(<UsagePage agents={agents} open={vi.fn()} />);
+  const hero = await screen.findByRole("region", { name: "Estimated cost" });
+  expect(within(hero).getByText("$1.00")).toBeTruthy();
+  await pick("Period", "Last 3 months");
+  await vi.waitFor(() => expect(reads).toHaveLength(2));
+  expect(
+    within(screen.getByRole("region", { name: "Estimated cost" })).getByText(
+      "Waiting for every agent",
+    ),
+  ).toBeTruthy();
+});
+
+it("shows nothing kept on reopening after the community's usage cache is cleared", async () => {
+  let pending = false;
+  const agents = host([agent("Pixel")], () =>
+    pending ? new Promise(() => {}) : Promise.resolve([session("a", 250_000)]),
+  );
+  const scope = "https://cleared.example:owner";
+  const first = render(
+    <UsagePage agents={agents} open={vi.fn()} viewScope={scope} />,
+  );
+  await screen.findByRole("region", { name: "Estimated cost" });
+  first.unmount();
+  await purgeUsageCache(scope);
+  pending = true;
+  render(<UsagePage agents={agents} open={vi.fn()} viewScope={scope} />);
+  expect(screen.queryByRole("region", { name: "Estimated cost" })).toBeNull();
+});
+
+it("stops loading on going back to a period already read while a longer one reads", async () => {
+  const reads: { since: number }[] = [];
+  const agents = host([agent("Pixel")], (_, options) => {
+    reads.push(options);
+    return reads.length > 1
+      ? new Promise(() => {})
+      : Promise.resolve([session("a", 250_000)]);
+  });
+  render(<UsagePage agents={agents} open={vi.fn()} />);
+  const refresh = await screen.findByRole("button", { name: "Refresh usage" });
+  await vi.waitFor(() => expect(refresh.getAttribute("aria-busy")).toBeNull());
+  await pick("Period", "Last 3 months");
+  await vi.waitFor(() =>
+    expect(refresh.getAttribute("aria-busy")).toBe("true"),
+  );
+  await pick("Period", "Last 30 days");
+  await vi.waitFor(() => expect(refresh.getAttribute("aria-busy")).toBeNull());
+});
+
+it("reads a longer period again when its earlier read was left before it settled", async () => {
+  const reads: { since: number }[] = [];
+  let finish: (sessions: SessionUsage[]) => void = () => {};
+  const agents = host([agent("Pixel")], (_, options) => {
+    reads.push(options);
+    return reads.length === 2
+      ? new Promise((resolve) => {
+          finish = resolve;
+        })
+      : Promise.resolve([session("a", 250_000)]);
+  });
+  render(<UsagePage agents={agents} open={vi.fn()} />);
+  await screen.findByRole("region", { name: "Estimated cost" });
+  await pick("Period", "Last 3 months");
+  await vi.waitFor(() => expect(reads).toHaveLength(2));
+  await pick("Period", "Last 30 days");
+  finish([session("a", 250_000)]);
+  await act(async () => {});
+  await pick("Period", "Last 3 months");
+  await vi.waitFor(() => expect(reads).toHaveLength(3));
+  expect(reads[2]?.since).toBe(since(lastDays(Date.now(), 90)));
+});
+
+it("shows what it read at once on reopening while an agent is still read", async () => {
+  const agents = host([agent("Pixel"), agent("Relay")], (target) =>
+    target.name === "Pixel"
+      ? Promise.resolve([session("a", 250_000)])
+      : new Promise(() => {}),
+  );
+  const scope = "https://reveal.example:owner";
+  const first = render(
+    <UsagePage agents={agents} open={vi.fn()} viewScope={scope} />,
+  );
+  // Closed before Pixel's result showed, within the second it waits.
+  await act(async () => {});
+  first.unmount();
+  render(<UsagePage agents={agents} open={vi.fn()} viewScope={scope} />);
+  expect(
+    screen.getByRole("region", { name: "Estimated cost" }).textContent,
+  ).toContain("Waiting for every agent");
 });
 
 it("keeps showing what it read before when a refresh fails", async () => {

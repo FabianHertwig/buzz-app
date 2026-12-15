@@ -1,4 +1,5 @@
 import {
+  memo,
   useContext,
   useLayoutEffect,
   useRef,
@@ -20,7 +21,7 @@ import {
 import { followUpQueue } from "./follow-up-queue";
 import styles from "./QueuedFollowUps.module.css";
 
-export function QueuedFollowUps({
+export const QueuedFollowUps = memo(function QueuedFollowUps({
   session,
   channelId,
   disabled,
@@ -149,7 +150,7 @@ export function QueuedFollowUps({
       </ol>
     </section>
   );
-}
+});
 
 function QueuePreview({ text, onFocus }: { text: string; onFocus(): void }) {
   const [expanded, setExpanded] = useState(false);

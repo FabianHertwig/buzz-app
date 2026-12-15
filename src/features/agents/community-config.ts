@@ -1,5 +1,6 @@
 // Wires config channels into one bound community: the relay's support check,
 // then for each agent its config channel, live sync, and online saves.
+import { listOf } from "./mcp-servers";
 import { notesOf } from "./plugin-notes";
 import { onRecommended, PRESET } from "./recommended";
 import type { RelayEvent } from "../relay/events";
@@ -22,6 +23,7 @@ import {
 import type { Mode } from "./agent-start";
 import {
   agentSubject,
+  type ConfigChannel,
   type ConfigChannels,
   configSupport,
   createConfigChannels,
@@ -106,16 +108,39 @@ export function fields(
     ...(pluginNotes && {
       pluginNotes: Object.keys(pluginNotes).length ? pluginNotes : undefined,
     }),
+    // The MCP server list; left out, the head's stays. An empty one is
+    // published as none (undefined drops the head's), so a Reset over
+    // another member's revision always publishes.
+    ...("mcpServers" in config && {
+      mcpServers: emptyList((config as { mcpServers?: unknown }).mcpServers)
+        ? undefined
+        : (config as { mcpServers?: unknown }).mcpServers,
+    }),
   };
 }
 
-/** Whether saving `config` would change the side's head. */
+const emptyList = (value: unknown) => {
+  const list = listOf(value);
+  return !!list && !list.servers.length && !list.enabledInherited.length;
+};
+
+/** Whether saving `config` would change the side's head. An MCP list saved
+ * over a revision `owner` didn't sign always does: only the owner's own
+ * revision starts the list, even one with the same content. */
 export function changes(
   side: Side,
   agent: ConfigAgent,
   config: object,
-  head?: RelayEvent,
+  head: RelayEvent | undefined,
+  owner: string,
 ) {
+  if (
+    side === "settings" &&
+    (config as { mcpServers?: unknown }).mcpServers !== undefined &&
+    head &&
+    head.pubkey !== owner
+  )
+    return true;
   const next = fields(side, agent, config, head);
   return JSON.stringify({ ...headFields(head), ...next }) !== head?.content;
 }
@@ -170,7 +195,7 @@ export function sessionFeed(
 export async function communityConfig(
   input: CommunityConfigInput,
   signal: AbortSignal,
-) {
+): Promise<CommunityConfig | null> {
   const { session, owner, community, store } = input;
   const writer = session.configArtifactWriter;
   const read = session.snapshotRead;
@@ -186,14 +211,16 @@ export async function communityConfig(
     problem: () => input.changed(),
     history: (channel, d) => configs?.historyChanged(channel, d),
     roster: (channel) => configs?.rosterChanged(channel),
+    retired: (channel) => configs?.retired(channel),
   });
-  // Only a new connection binds every agent again, not each complete set.
+  // Only a new connection attaches again, not each complete set.
   const stopReconnected = feed.connected(() => void configs?.reconnected());
   const online = () => session.live.snapshot().status === "connected";
   configs = agentConfigs({
     channels: createConfigChannels(session, owner, feed),
     sync,
     writer: createConfigWriter({
+      owner,
       read: feed.read,
       writer,
       store,
@@ -248,6 +275,8 @@ export function agentConfigs(
   const bindings = new Map<string, AgentBinding>();
   /** Each agent's selected channel and its sides there. */
   const sidesOf = new Map<string, ReadonlyMap<Side, WriteSide>>();
+  /** Each agent's selected channel as its last attach found it. */
+  const selected = new Map<string, ConfigChannel>();
   /** Each agent's attach in flight; attaches chain, so two never race. */
   const running = new Map<string, Promise<void>>();
   /** Agents whose queued attach hasn't begun. */
@@ -310,7 +339,17 @@ export function agentConfigs(
   void refreshTeams();
 
   async function sidesIn(agent: ConfigAgent, channel: string) {
-    const which = agent.schema ? SIDES : (["instructions"] as const);
+    const settings = {
+      owner,
+      community,
+      subject: agent.pubkey,
+      channel,
+      type: SIDE_TYPE.settings,
+    };
+    const which =
+      agent.schema || store.hadVersion(settings)
+        ? SIDES
+        : (["instructions"] as const);
     return new Map(
       await Promise.all(
         which.map(async (side): Promise<[Side, WriteSide]> => {
@@ -368,6 +407,7 @@ export function agentConfigs(
       signal,
     );
     if (disposed) return;
+    selected.set(agent.pubkey, channel);
     const before = sidesOf.get(agent.pubkey)?.values().next().value;
     const moved = before && before.expected.channel !== channel.id;
     const previous = moved ? sidesOf.get(agent.pubkey) : undefined;
@@ -392,13 +432,15 @@ export function agentConfigs(
     const member = await channels.addMember(channel.id, agent.pubkey, signal);
     if (member.status !== "confirmed")
       throw new Error(member.error ?? "The agent's membership is unconfirmed");
-    const sides = await sidesIn(agent, channel.id);
     await bind({
       family: "agent-config",
       subject: agent.pubkey,
       channel: channel.id,
     });
-    if (disposed) return;
+    // A retirement while binding wins: the agent stays unsynced.
+    if (disposed || selected.get(agent.pubkey) !== channel) return;
+    const sides = await sidesIn(agent, channel.id);
+    if (disposed || selected.get(agent.pubkey) !== channel) return;
     sidesOf.set(agent.pubkey, sides);
     const binding: AgentBinding = {};
     const moving: [Side, WriteSide][] = [];
@@ -436,7 +478,12 @@ export function agentConfigs(
     ).catch(() => undefined);
     if (disposed || !head || "problem" in checkedHead(head, source.expected))
       return;
-    await writer.save(local, JSON.parse(head.content), null);
+    const body = JSON.parse(head.content) as Record<string, unknown>;
+    await writer.save(
+      local,
+      head.pubkey === owner ? body : { ...body, mcpServers: undefined },
+      null,
+    );
   }
 
   /** Moves a side's local config into its empty channel as the first
@@ -487,6 +534,15 @@ export function agentConfigs(
     return work;
   }
 
+  /** Whether every side the agent's type syncs is bound and synced. */
+  function settled(pubkey: string) {
+    const agent = agents.get(pubkey);
+    const binding = bindings.get(pubkey);
+    if (!agent || !binding) return false;
+    const which = agent.schema ? SIDES : (["instructions"] as const);
+    return which.every((side) => binding[side]?.mode === "synced");
+  }
+
   /** The synced side, or a refusal: a side still local or unbound has no
    * relay copy to revise. */
   function synced(pubkey: string, side: Side) {
@@ -497,7 +553,8 @@ export function agentConfigs(
   }
 
   return {
-    /** Binds each agent not yet bound; reconnects bind every agent again. */
+    /** Binds each agent not yet bound; a reconnect attaches again only the
+     * agents not yet synced. */
     attach(list: readonly ConfigAgent[]) {
       const added = list.filter((agent) => !agents.has(agent.pubkey));
       // Its type's settings schema arrived since it attached (its plugin
@@ -548,9 +605,15 @@ export function agentConfigs(
       for (const pubkey of labels)
         if (agents.has(pubkey) && !running.has(pubkey)) void start(pubkey);
     },
-    /** Each connection selects and binds every agent's channel again. */
+    /** Each connection attaches again only the agents not yet synced: a
+     * first attach or a move that failed. A synced agent costs no read here,
+     * because every client reconnects at once after a relay restart. Its
+     * channel is the sync's to confirm, and a channel selected while
+     * disconnected reaches `discovered` through the sync's rediscovery. */
     async reconnected() {
-      const idle = [...agents.keys()].filter((pubkey) => !running.has(pubkey));
+      const idle = [...agents.keys()].filter(
+        (pubkey) => !running.has(pubkey) && !settled(pubkey),
+      );
       const group = together(idle.length);
       await Promise.all([
         // An attach that began may have read before this connection or fail
@@ -566,6 +629,18 @@ export function agentConfigs(
     rosterChanged(channel: string) {
       if (input.teams.get(owner, community)?.some((t) => t.channel === channel))
         void refreshTeams();
+    },
+    /** Sync retired a bound channel: a denial or the owner's removal. Its
+     * agents forget the selection, so they count as unsynced and the next
+     * connection selects again. Not at once: a channel that stays denied
+     * would select, bind and retire in a loop. */
+    retired(channel: string) {
+      for (const [pubkey, current] of selected)
+        if (current.id === channel) {
+          selected.delete(pubkey);
+          bindings.delete(pubkey);
+        }
+      input.changed();
     },
     /** Creates, edits or imports a team here, its home, online, then shows
      * what the relay has. */
@@ -660,7 +735,7 @@ export function agentConfigs(
         const opened = side in base ? (base[side] ?? null) : undefined;
         if (opened === undefined) continue;
         const head = store.state(local.subject).head;
-        if (head?.id === opened && !changes(side, agent, config, head))
+        if (head?.id === opened && !changes(side, agent, config, head, owner))
           continue;
         results[side] = await writer.save(
           local,
@@ -713,6 +788,7 @@ export function agentConfigs(
       agents.delete(pubkey);
       bindings.delete(pubkey);
       sidesOf.delete(pubkey);
+      selected.delete(pubkey);
       input.changed();
     },
     dispose() {

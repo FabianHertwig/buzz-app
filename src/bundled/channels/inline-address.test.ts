@@ -10,6 +10,7 @@ import {
   inlineToTab,
   layerDismissal,
   layerVisit,
+  linkedInline,
   routedInline,
 } from "./inline-address";
 
@@ -52,6 +53,39 @@ describe("inline address", () => {
     const closed = inlineDismissal(atReply, root);
     expect(closed?.visits(atReply)).toBe(true);
     expect(parseOpenTarget(closed?.fallback)).toEqual(conversation);
+  });
+
+  it("closes a thread opened from a page back to that page", () => {
+    const opener: OpenTarget = {
+      version: 1,
+      kind: "page",
+      pluginId: "example.tasks",
+      pageId: "task",
+    };
+    const opened = { ...inline, inlineMessage: reply };
+    const closed = (visit: OpenTarget, current: OpenTarget = opened) =>
+      inlineDismissal(current, root, false, () => visit)?.fallback;
+    expect(closed(opener)).toBe(opener);
+    // Home and a Channels visit only open a conversation, as one a cold link
+    // was pushed over before it resolved: the thread's conversation stays.
+    // So it does beneath another conversation, or with a layer left over it.
+    for (const visit of [
+      { version: 1, kind: "home" },
+      {
+        version: 1,
+        kind: "page",
+        pluginId: "buzz.channels",
+        pageId: "channels",
+      },
+      { version: 1, kind: "plugin", pluginId: "buzz.channels" },
+      elsewhere,
+    ] satisfies OpenTarget[])
+      expect(parseOpenTarget(closed(visit))).toEqual(conversation);
+    const layered = { ...inline, layer: { messageId: reply } };
+    expect(closed(opener, layered)).toEqual({
+      ...conversation,
+      layer: { messageId: reply },
+    });
   });
 
   it("keeps the visits of tabs opened beside the inline thread when it closes or moves", () => {
@@ -116,6 +150,52 @@ describe("inline address", () => {
       inline: reply,
       inlineMessage: reply,
     });
+  });
+
+  it("reads a linked thread of another conversation over the one the link was chosen in", () => {
+    const link = {
+      ...conversation,
+      channelId: "beta",
+      messageLink: true as const,
+    };
+    const linked = { ...inline, inlineChannel: "beta" };
+    // What the conversation's visit held (a tab beside it) is not carried.
+    const shown = { ...conversation, messageId: reply, threadRootId: reply };
+    expect(
+      linkedInline(shown, { ...link, messageId: reply, threadRootId: root }),
+    ).toEqual({ ...linked, inlineMessage: reply });
+    expect(
+      linkedInline(shown, { ...link, messageId: root, threadRootId: root }),
+    ).toEqual(linked);
+    // A link with no hint names its message until the reader reads it.
+    const bare = linkedInline(conversation, { ...link, messageId: reply });
+    expect(bare).toEqual({
+      ...conversation,
+      inline: reply,
+      inlineMessage: reply,
+      inlineChannel: "beta",
+    });
+    expect(parseOpenTarget(bare)).toEqual(bare);
+    // The conversation's own threads, and a link to no message, are not it.
+    expect(
+      linkedInline(conversation, { ...conversation, messageId: reply }),
+    ).toBeUndefined();
+    expect(linkedInline(conversation, link)).toBeUndefined();
+    // The verified root keeps the thread's conversation.
+    expect(canonicalInline(bare, reply, root)?.fallback).toEqual({
+      ...linked,
+      inlineMessage: reply,
+    });
+    // Its close leaves the conversation as it was. Its tab is beside this
+    // conversation, not its address, so moving it there, or finding it
+    // there already, leaves the conversation alone too.
+    expect(parseOpenTarget(inlineDismissal(linked, root)?.fallback)).toEqual(
+      conversation,
+    );
+    expect(inlineToTab(linked, root)?.fallback).toEqual(conversation);
+    expect(canonicalInline(bare, reply, root, true)?.fallback).toEqual(
+      conversation,
+    );
   });
 
   it("opens a layer over the view it came from and closes it to what was under it", () => {

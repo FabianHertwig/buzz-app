@@ -16,6 +16,7 @@ const sdk = vi.hoisted(() => ({
   bannerPermission: vi.fn(async () => "granted"),
   bannerRequest: vi.fn(async () => "granted"),
   indicator: vi.fn(async (_args: unknown) => {}),
+  openSettings: vi.fn(async () => {}),
 }));
 const native = vi.hoisted(() => ({ value: true }));
 vi.mock("@tauri-apps/api/core", () => ({
@@ -27,6 +28,7 @@ vi.mock("@tauri-apps/api/core", () => ({
       return sdk.bannerPermission();
     if (command === "request_notification_access") return sdk.bannerRequest();
     if (command === "unread_indicator_set") return sdk.indicator(args);
+    if (command === "open_notification_settings") return sdk.openSettings();
     throw new Error(`Unexpected native command: ${command}`);
   },
   Channel: class {
@@ -154,7 +156,7 @@ it("macOS first-run Delivery exposes an explicit authorization action", async ()
     createElement(NotificationSettings, { notifications: service }),
   );
   expect(html).toContain("Allow notifications");
-  expect(html).toContain("Check permission");
+  expect(html).not.toContain("Check permission");
   await service.requestPermission();
   expect(sdk.bannerRequest).toHaveBeenCalledOnce();
   expect(service.snapshot().permission).toBe("granted");
@@ -187,7 +189,7 @@ it("entering the app on a macOS first run asks the system once; an arriving aler
   });
 });
 
-it("an automatic request nobody answers leaves Delivery showing denied, with no in-app request and no error", async () => {
+it("an automatic request nobody answers leaves Delivery showing denied, with System Settings as the only way back", async () => {
   sdk.bannerPermission.mockResolvedValue("default");
   // As macOS does: the native wait gives up and the status then reads denied.
   sdk.bannerRequest.mockImplementationOnce(async () => {
@@ -203,11 +205,14 @@ it("an automatic request nobody answers leaves Delivery showing denied, with no 
     requesting: false,
     error: null,
   });
-  expect(
-    renderToStaticMarkup(
-      createElement(NotificationSettings, { notifications: service }),
-    ),
-  ).not.toContain("Allow notifications");
+  const html = renderToStaticMarkup(
+    createElement(NotificationSettings, { notifications: service }),
+  );
+  expect(html).not.toContain("Allow notifications");
+  expect(html).not.toContain("Check permission");
+  expect(html).toContain("Open System Settings");
+  service.openSettings();
+  expect(sdk.openSettings).toHaveBeenCalledOnce();
 });
 
 it("Allow lights the Dock dot even when a Dock read sent during the prompt answers denied afterwards", async () => {
@@ -288,8 +293,7 @@ it("desktop settings expose app-owned sounds and collapse them when alerts are d
   expect(html).toContain("Solo chat completions");
   expect(html.match(/role="combobox"/g)).toHaveLength(4);
   expect(html).not.toContain("Preview flutter");
-  expect(html).not.toContain("Permission granted");
-  expect(html).toContain("Check permission");
+  expect(html).not.toContain("Check permission");
   expect(html).not.toContain("Allow notifications");
   // Keep the parent control visible while hiding dependent delivery settings.
   service.updatePreferences({ enabled: false });

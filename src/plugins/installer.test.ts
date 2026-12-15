@@ -9,6 +9,7 @@ import {
   type PluginInstallOrigin,
   type PluginReleaseCandidate,
 } from "./installer";
+import { issuedOwner } from "./provenance";
 import type { ConfigurationState, PluginInfo } from "./types";
 import { createPluginUpdates } from "./updates";
 
@@ -303,10 +304,11 @@ function setup({
     manager,
     open,
     managerListenerCount: () => managerListeners.size,
-    as(id: string) {
+    as(id: string, issued = true) {
       let installer: PluginInstaller | undefined;
+      const owner = { id, revision: "one" };
       const fiber = root
-        .extend({ pluginOwner: { id, revision: "one" } })
+        .extend({ pluginOwner: issued ? issuedOwner(owner) : owner })
         .plugin((ctx) => {
           installer = ctx.reflect.get("pluginInstaller");
         });
@@ -858,6 +860,22 @@ it("isolates request identities by plugin and replays after that caller remounts
       stopReplacement();
       replacement.dispose();
     }
+  } finally {
+    f.unregister();
+    f.updates.dispose();
+    await Promise.all(f.fibers.map((fiber) => fiber.dispose()));
+  }
+});
+
+it("gives a scope that claims another plugin's id no update queue and no install requests", async () => {
+  const f = await setupUpdates();
+  try {
+    const forged = await f.as("example.market", false);
+    expect(forged.updates).toBeUndefined();
+    await expect(forged.requestInstall(base)).rejects.toThrow(
+      "Plugin installs must be requested by an installed plugin",
+    );
+    expect(f.requests.snapshot()).toBeUndefined();
   } finally {
     f.unregister();
     f.updates.dispose();
@@ -1654,4 +1672,23 @@ it("advertises URL sources and admits a URL request for review", async () => {
   expect(open).toHaveBeenCalledOnce();
   settleRequest(requests, "cancelled");
   await expect(outcome).resolves.toBe("cancelled");
+});
+
+it("returns from the Settings visit it opened after an install, not a cancel", async () => {
+  for (const [outcome, leaves] of [
+    ["installed", true],
+    ["updated", true],
+    ["cancelled", false],
+  ] as const) {
+    const leave = vi.fn();
+    const { requests, as } = setup({
+      open: vi.fn(async () => ({ status: "opened", leave })),
+    });
+    const result = (await as("example.market")).requestInstall(base);
+    await vi.waitFor(() => expect(requests.snapshot()).toBeDefined());
+    settleRequest(requests, outcome);
+    await expect(result).resolves.toBe(outcome);
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(leave).toHaveBeenCalledTimes(leaves ? 1 : 0);
+  }
 });

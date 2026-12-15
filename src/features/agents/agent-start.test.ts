@@ -1,5 +1,5 @@
 import { artifactTemplate } from "./agent-config-artifacts";
-import { finalizeEvent, generateSecretKey } from "nostr-tools";
+import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools";
 import { describe, expect, it } from "vitest";
 import type { RelayEvent } from "../relay/events";
 import {
@@ -19,9 +19,11 @@ import {
 import type { Config } from "../../bundled/claude-code/runtime";
 import * as codex from "../../bundled/codex/settings";
 import * as goose from "../../bundled/goose/settings";
+import { NOT_OWNERS } from "./mcp-servers";
 import { memoryStorage } from "./test-fakes";
 
 const key = generateSecretKey();
+const OWNER = getPublicKey(key);
 const base = {
   owner: "a".repeat(64),
   community: "c",
@@ -44,7 +46,7 @@ const local = {
   scope: "thread",
 } as unknown as Config;
 
-const revision = (body: object | null, op = "create") =>
+const revision = (body: object | null, op = "create", signer = key) =>
   finalizeEvent(
     {
       kind: 45010,
@@ -52,7 +54,7 @@ const revision = (body: object | null, op = "create") =>
       content: body === null ? "" : JSON.stringify({ version: 1, ...body }),
       tags: [["op", op]],
     },
-    key,
+    signer,
   ) as RelayEvent;
 
 function install(
@@ -86,6 +88,7 @@ function input(
     store,
     local,
     agentType: "claude-code",
+    owner: OWNER,
     settings: { mode, subject: settings, ...plugin },
     instructions: { mode, subject: instructions },
     ...extra,
@@ -134,6 +137,7 @@ describe("start resolution", () => {
           store,
           local: own,
           agentType,
+          owner: OWNER,
           settings: {
             mode: "synced",
             subject: settings,
@@ -260,6 +264,36 @@ describe("start resolution", () => {
       });
     },
   );
+
+  it("pauses the list when another member's revision carries no MCP servers", () => {
+    const { store } = seeded();
+    const body = { agentType: "claude-code", settings: {} };
+    install(store, settings, revision(body, "update", generateSecretKey()));
+    const start = resolveStart(input(store));
+    if (!start.ok) throw new Error(start.reason);
+    const config = start.config as {
+      mcpServers?: unknown;
+      mcpPaused?: unknown;
+    };
+    expect(config.mcpPaused).toBe(NOT_OWNERS);
+    expect(config.mcpServers).toBeUndefined();
+  });
+
+  it("starts MCP servers only from a revision the owner published", () => {
+    const mcpServers = { servers: [], enabledInherited: ["github"] };
+    const body = { agentType: "claude-code", settings: {}, mcpServers };
+    const started = (signer: Uint8Array) => {
+      const { store } = seeded();
+      install(store, settings, revision(body, "update", signer));
+      const start = resolveStart(input(store));
+      if (!start.ok) throw new Error(start.reason);
+      return start.config as { mcpServers?: unknown; mcpPaused?: unknown };
+    };
+    expect(started(key)).toMatchObject({ mcpServers });
+    const other = started(generateSecretKey());
+    expect(other.mcpServers).toBeUndefined();
+    expect(other.mcpPaused).toBe(NOT_OWNERS);
+  });
 
   it("reports malformed settings as unusable", () => {
     const { store } = seeded();

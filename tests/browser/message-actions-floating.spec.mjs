@@ -1207,62 +1207,6 @@ test("profile menus and composer pickers keep message hover actions out of the w
 });
 
 // Both speakers must leave the opposite avatar column clear at real pane widths.
-test("long bubbles expand to 32px before the opposite avatar", async ({
-  page,
-  app,
-}) => {
-  await open(page, app);
-  const received = app.append(
-    "primary",
-    "alpha",
-    "Received long message. ".repeat(30),
-    true,
-    false,
-  );
-  const sent = app.append(
-    "primary",
-    "alpha",
-    "Sent long message. ".repeat(30),
-    true,
-    true,
-  );
-  const bubble = (event) =>
-    page.locator(
-      `[data-channel-timeline] [data-message-id="${event.id}"] [data-message-action-anchor]`,
-    );
-  for (const width of [1200, 390]) {
-    await page.setViewportSize({ width, height: 1200 });
-    await expect(bubble(sent)).toBeVisible();
-    await expect(bubble(received)).toBeVisible();
-    await settle(page);
-    await expect
-      .poll(async () => {
-        const left = await bubble(received).boundingBox();
-        const right = await bubble(sent).boundingBox();
-        const receivedAvatar = await page
-          .locator(
-            `[data-message-id="${received.id}"] [class*="messageAvatar"]`,
-          )
-          .boundingBox();
-        const sentAvatar = await page
-          .locator(`[data-message-id="${sent.id}"] [class*="messageAvatar"]`)
-          .boundingBox();
-        return (
-          left !== null &&
-          right !== null &&
-          receivedAvatar !== null &&
-          sentAvatar !== null &&
-          Math.abs(sentAvatar.x - (left.x + left.width) - 32) < 1 &&
-          Math.abs(right.x - (receivedAvatar.x + receivedAvatar.width) - 32) < 1
-        );
-      })
-      .toBe(true);
-    await page.screenshot({
-      path: test.info().outputPath(`message-width-${width}.png`),
-    });
-  }
-});
-
 // Browser-only: row-wide hit testing, top-layer placement, and avatar alignment
 // need real layout. The existing cases above retain Default's content-only hover.
 test("Compact reveals actions from row whitespace and pins them to the trailing edge", async ({

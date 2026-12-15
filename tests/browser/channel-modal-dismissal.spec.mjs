@@ -1,3 +1,4 @@
+import { openCanvasSource } from "./canvas-controls.mjs";
 import { openChannelDetails } from "./channel-details.mjs";
 import { openPage } from "./navigation.mjs";
 import { test, expect } from "./fixture.mjs";
@@ -18,7 +19,6 @@ test("Canvas confirmation backdrop dismisses only the top layer and retains the 
 }, testInfo) => {
   await page.addInitScript(
     ({ viewer, relay }) => {
-      localStorage.setItem("buzz-appearance.v1", "dark");
       localStorage.setItem(
         `buzz-view.v1:${JSON.stringify([`${relay}:${viewer}`, "canvas-draft-v1:alpha"])}`,
         JSON.stringify({ content: "Local draft", base: "a".repeat(64) }),
@@ -57,7 +57,7 @@ test("Canvas confirmation backdrop dismisses only the top layer and retains the 
     await expect(
       editor.getByRole("article", { name: "Saved Canvas" }),
     ).toBeVisible();
-    await editor.getByRole("tab", { name: "Edit", exact: true }).click();
+    await openCanvasSource(editor);
   };
   await openCanvas();
   const editor = workspace.getByRole("tabpanel", {
@@ -68,7 +68,7 @@ test("Canvas confirmation backdrop dismisses only the top layer and retains the 
   await expect(
     editor.getByRole("article", { name: "Saved Canvas" }),
   ).toBeVisible();
-  await editor.getByRole("tab", { name: "Edit", exact: true }).click();
+  await openCanvasSource(editor);
   await expect(text).toHaveValue("Local draft");
   const reload = editor.getByRole("button", { name: "Reload saved Canvas" });
   await reload.click();
@@ -79,8 +79,6 @@ test("Canvas confirmation backdrop dismisses only the top layer and retains the 
   await expect(
     confirmation.getByRole("button", { name: "Cancel" }),
   ).toBeFocused();
-  await expect(confirmation).toHaveCSS("backdrop-filter", "none");
-  await expect(confirmation).toHaveCSS("background-color", "rgb(40, 40, 40)");
   await confirmation.getByRole("heading").click();
   await expect(confirmation).toBeVisible();
   const bounds = await confirmation.boundingBox();

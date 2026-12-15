@@ -87,15 +87,9 @@ import {
   type Config,
   type Model,
 } from "./config";
-import {
-  AppServer,
-  listModels,
-  voiceCatalog,
-  needsSignIn,
-  type Spawn,
-} from "./rpc";
+import { AppServer, listModels, voiceCatalog, type Spawn } from "./rpc";
 import type { CodexRuntime, SavedConversation, SessionView } from "./runtime";
-import type { CodexSetup } from "./setup";
+import { type CodexSetup, needsCodexSignIn } from "./setup";
 import {
   type CodexTranscript,
   type RolloutFiles,
@@ -218,11 +212,18 @@ async function catalog(spawn: Spawn, signal: AbortSignal, host?: PreviewHost) {
     await rpc.close();
   };
   let detached = false;
+  // A provider with its own key isn't fixed by signing in to Codex.
+  let ownKey = false;
   try {
     signal.throwIfAborted();
     await rpc.open(spawn, defaults.workspace);
     signal.throwIfAborted();
-    if (await needsSignIn(rpc)) throw new Error(SIGN_IN_ERROR);
+    const { account, requiresOpenaiAuth } = await rpc.request<{
+      account: unknown;
+      requiresOpenaiAuth?: boolean;
+    }>("account/read");
+    ownKey = requiresOpenaiAuth === false;
+    if (!account && !ownKey) throw new Error(SIGN_IN_ERROR);
     const models = await listModels(rpc);
     // Optional voice RPCs must not hold text-model readiness.
     const voices = Promise.all([
@@ -255,6 +256,8 @@ async function catalog(spawn: Spawn, signal: AbortSignal, host?: PreviewHost) {
       .catch(() => undefined);
     detached = true;
     return { models, voices, previews };
+  } catch (error) {
+    throw !ownKey && needsCodexSignIn(error) ? new Error(SIGN_IN_ERROR) : error;
   } finally {
     if (!detached) await close();
   }
@@ -671,7 +674,7 @@ function CodexSignIn({
   disabled: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const { running, output } = useSyncExternalStore(
+  const { running, output, notice } = useSyncExternalStore(
     login.subscribe,
     login.snapshot,
   );
@@ -703,6 +706,11 @@ function CodexSignIn({
         }}
       >
         <section className="grid gap-2">
+          {step === "login" && notice && (
+            <p role="status" className="m-0">
+              {notice}
+            </p>
+          )}
           {step === "install" && (
             <p role="status" className="m-0">
               {checking && !running ? "Checking Codex…" : NOT_INSTALLED}
@@ -1603,7 +1611,6 @@ export function createTabs(
     save,
     settingsHost,
     settingsSection,
-    settingsContent,
   }: AgentViewProps<Config>) {
     const form = useId();
     const saved = readConfig(agent.config);
@@ -1975,7 +1982,6 @@ export function createTabs(
             />
           )}
         <AgentSaveButton form={form} saving={saving} disabled={!changed} />
-        {settingsSection !== "identity" && settingsContent}
       </form>
     );
   }

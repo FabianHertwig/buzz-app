@@ -14,7 +14,9 @@ import {
 } from "react";
 import { CONVERSATION_LIST_LABEL, NEEDS_YOU } from "./conversation-rows";
 import { sidebarScrollAnchor } from "./sidebar-scroll-anchor";
+import { SidebarSubnavHost } from "./SidebarSectionSubnav";
 import styles from "./Channels.module.css";
+import { dmIdentity } from "../../features/identity-names/participant-order";
 import { avatarMedia } from "../../shared/avatar-source";
 import type { ChannelSummary, Profile } from "../../features/relay/contracts";
 
@@ -26,8 +28,8 @@ export type UnreadDmPreview = {
 
 type PreviewProfile = Pick<Profile, "name" | "picture" | "isAgent">;
 
-/** The face unread cues show for each 1:1 DM: its person, matching the row
- * you're looking for. Other conversations still count, without a face. */
+/** The face unread cues show for each DM its row shows a face for, matching
+ * the row you're looking for. Other conversations still count, without one. */
 export function unreadPreviews(
   channels: readonly ChannelSummary[],
   dmProfiles: ReadonlyMap<string, PreviewProfile>,
@@ -35,9 +37,10 @@ export function unreadPreviews(
 ) {
   const previews = new Map<string, UnreadDmPreview>();
   for (const channel of channels) {
-    if (channel.channelType !== "dm" || channel.participants?.length !== 1)
-      continue;
-    const profile = dmProfiles.get(channel.participants[0] ?? "");
+    const identity =
+      channel.channelType === "dm" && dmIdentity(channel.participants ?? []);
+    if (!identity || !("face" in identity)) continue;
+    const profile = dmProfiles.get(identity.face);
     previews.set(channel.id, {
       name: channel.name,
       src: avatarMedia(profile?.picture, media),
@@ -48,44 +51,51 @@ export function unreadPreviews(
 }
 
 type EdgeTarget = {
-  /** The row to reveal, or the card's badge when the row is past its edge. */
+  /** The row to reveal, or the card's unread row when the row is past its edge. */
   row: HTMLButtonElement;
   channelId: string;
 };
 type Edges = { above: EdgeTarget[]; below: EdgeTarget[] };
+
+function unreadScrollport(list: HTMLElement) {
+  return list.querySelector<HTMLElement>("[data-sidebar-page-rows]") ?? list;
+}
 
 /** Geometry over rendered unread destinations, not another unread store. */
 function unreadEdges(list: HTMLElement): Edges {
   const edges: Edges = { above: [], below: [] };
   const visible = new Set<string>();
   const viewport = list.getBoundingClientRect();
+  const isCardPage = list.hasAttribute("data-sidebar-page-rows");
   if (!list.clientHeight || !viewport.width) return edges;
   const rows = new Set<HTMLButtonElement>();
   // Only conversations that need you earn a cue; ordinary backlog stays bold.
   for (const marker of list.querySelectorAll(NEEDS_YOU)) {
     const row = marker.closest("button");
-    if (row) rows.add(row);
+    if (row && !row.closest("[data-card-leaving]")) rows.add(row);
   }
   for (const row of rows) {
-    const channelId = row.getAttribute("data-channel-id");
+    const channelId =
+      row.dataset.channelId ??
+      (isCardPage ? row.dataset.soloChannelId : undefined);
     if (!channelId) continue;
     // A collapsed section represents its hidden rows at the summary.
     const closed = row
       .closest("[data-sidebar-section]")
       ?.querySelector("details:not([open])");
-    // A row past a resized card's edge can't be scrolled to; the card's badge
+    // A row past a resized card's edge can't be scrolled to; the card's unread row
     // stands in for it, so the cue leads there.
     const clipped = !closed && row.closest("[data-card-clipped]") !== null;
-    const badge = clipped
+    const unreadRow = clipped
       ? row
           .closest("[data-card-body]")
-          ?.querySelector<HTMLButtonElement>("[data-card-waiting] button")
+          ?.querySelector<HTMLButtonElement>("button[data-card-waiting]")
       : undefined;
-    if (clipped && !badge) continue;
-    const anchor = closed?.querySelector("summary") ?? badge ?? row;
+    if (clipped && !unreadRow) continue;
+    const anchor = closed?.querySelector("summary") ?? unreadRow ?? row;
     const rect = anchor.getBoundingClientRect();
     if (!rect.height || !rect.width) continue;
-    const target = { row: badge ?? row, channelId };
+    const target = { row: unreadRow ?? row, channelId };
     if (rect.bottom <= viewport.top) edges.above.push(target);
     else if (rect.top >= viewport.top + list.clientHeight)
       edges.below.push(target);
@@ -140,9 +150,24 @@ export function SidebarUnread({
       if (captureScrollAnchor) captureScrollAnchor.current = anchor.capture;
     }
     let frame = 0;
+    let upperOffset = 0;
     const measure = () => {
       frame = 0;
-      const next = unreadEdges(viewport);
+      const scrollport = unreadScrollport(viewport);
+      const top =
+        scrollport === viewport
+          ? 0
+          : scrollport.getBoundingClientRect().top -
+            viewport.getBoundingClientRect().top;
+      if (top !== upperOffset) {
+        upperOffset = top;
+        upperCue.current?.style.setProperty(
+          "--unread-edge-top-offset",
+          `${top}px`,
+        );
+        schedulePosition();
+      }
+      const next = unreadEdges(scrollport);
       setEdges((previous) =>
         (["above", "below"] as const).every(
           (edge) =>
@@ -262,6 +287,10 @@ export function SidebarUnread({
       resize.observe(action);
       schedulePosition();
     }
+    const indicatorTarget = (target: Node) =>
+      (target instanceof Element ? target : target.parentElement)?.closest(
+        "[data-channel-indicators]",
+      ) !== null;
     const mutations = new MutationObserver((records) => {
       if (
         records.some(
@@ -269,7 +298,11 @@ export function SidebarUnread({
         )
       )
         schedulePosition();
-      if (records.some(({ target }) => rows.contains(target))) {
+      if (
+        records.some(
+          ({ target }) => rows.contains(target) && !indicatorTarget(target),
+        )
+      ) {
         anchor?.refresh(
           records.some(
             ({ attributeName, target }) =>
@@ -278,10 +311,10 @@ export function SidebarUnread({
               !target.hasAttribute("data-moving"),
           ),
         );
-        schedule();
       }
+      if (records.some(({ target }) => viewport.contains(target))) schedule();
     });
-    mutations.observe(rows, {
+    mutations.observe(viewport, {
       subtree: true,
       childList: true,
       characterData: true,
@@ -297,6 +330,7 @@ export function SidebarUnread({
         "data-channel-id",
         "data-moving",
         "data-card-clipped",
+        "data-card-leaving",
       ],
     });
     if (cue && upper && action) {
@@ -309,18 +343,22 @@ export function SidebarUnread({
         });
       }
     }
-    const scrolled = () => {
-      anchor?.scrolled();
+    const scrolled = (event: Event) => {
+      if (event.target === viewport) anchor?.scrolled();
       schedule();
     };
-    viewport.addEventListener("scroll", scrolled, { passive: true });
+    // Scroll events from the open page are captured by the shared list.
+    viewport.addEventListener("scroll", scrolled, {
+      passive: true,
+      capture: true,
+    });
     schedule();
     return () => {
       cancelAnimationFrame(frame);
       cancelAnimationFrame(positionFrame);
       resize.disconnect();
       mutations.disconnect();
-      viewport.removeEventListener("scroll", scrolled);
+      viewport.removeEventListener("scroll", scrolled, true);
       if (anchor) {
         anchor.dispose();
         if (captureScrollAnchor) captureScrollAnchor.current = undefined;
@@ -334,11 +372,13 @@ export function SidebarUnread({
       cue?.removeAttribute("data-lifted");
       cue?.removeAttribute("data-preview-limit");
       upper?.removeAttribute("data-preview-limit");
+      upper?.style.removeProperty("--unread-edge-top-offset");
     };
   }, [list, floatingAction, adjustScrollAnchor, captureScrollAnchor]);
   const reveal = (edge: keyof Edges) => {
-    const viewport = list.current;
-    if (!viewport) return;
+    const listViewport = list.current;
+    if (!listViewport) return;
+    const viewport = unreadScrollport(listViewport);
     // Recheck at activation: unread/roster changes may precede the queued frame.
     const targets = unreadEdges(viewport)[edge];
     const target = edge === "above" ? targets.at(-1) : targets[0];
@@ -353,12 +393,18 @@ export function SidebarUnread({
       else heading?.click();
     }
     requestAnimationFrame(() => {
+      if (
+        !viewport.isConnected ||
+        !row.isConnected ||
+        row.closest("[data-card-leaving]")
+      )
+        return;
       const rect = row.getBoundingClientRect();
       viewport.scrollTop +=
         rect.top -
         viewport.getBoundingClientRect().top -
         (viewport.clientHeight - rect.height) / 2;
-      captureScrollAnchor?.current?.();
+      if (viewport === listViewport) captureScrollAnchor?.current?.();
       // Continue keyboard navigation at the revealed row, not the start of the
       // roster. Its existing focus preparation still applies; focus is not selection.
       row.focus({ preventScroll: true });
@@ -431,6 +477,7 @@ export function SidebarUnread({
       navigation={{ label: CONVERSATION_LIST_LABEL, ref: list }}
       contentRef={content}
       overlay={edgeCues}
+      layer={<SidebarSubnavHost />}
     >
       {children}
     </SidebarList>

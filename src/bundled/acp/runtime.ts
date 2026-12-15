@@ -7,6 +7,7 @@
 // The Buzz side (owner check, conversation context, memory, replies) follows
 // the goose runtime's.
 import { type AgentKey, pubkeyOf } from "../../features/agents/membership";
+import { takeNotesForActualTurn } from "../../features/agents/mention-context";
 import type { Context, Memories } from "../../buzz-mcp/client";
 import {
   MemoryReads,
@@ -100,6 +101,16 @@ import {
   wakeLands,
 } from "../../features/agent-harness/plugin-wake";
 import { type Config, config } from "./config";
+import type { AcpMcp } from "../../features/agent-harness/acp/types";
+import {
+  acpServers,
+  mcpFingerprint,
+  mcpGeneration,
+  mcpPaused,
+  mcpValues,
+  reportMcpFailures,
+  startList,
+} from "../../features/agents/mcp-servers";
 import { AUTH_REQUIRED } from "../../features/agent-harness/acp/steps";
 import { HarnessProcess, start } from "./harness";
 import { launchKey, type ModelCache } from "./models";
@@ -135,12 +146,25 @@ type Snap = Readonly<{
   sections?: SectionChoices;
   /** The folder a plugin gave its conversation, which it works in. */
   folder?: string;
+  /** The saved settings its MCP list comes from, as it was pinned. */
+  saved: unknown;
+  /** That list, as `mcpFingerprint`, and its values' generation: a change to
+   * either opens a new session. */
+  mcp: string;
 }>;
 
 /** Everything a session is opened with, so a saved one resumes only while
  * none of it changed. The launch counts by its confirmation digest, never
  * its env values. */
-const contextOf = ({ config: c, team, name, added, sections, folder }: Snap) =>
+const contextOf = ({
+  config: c,
+  team,
+  name,
+  added,
+  sections,
+  folder,
+  mcp,
+}: Snap) =>
   digest(
     JSON.stringify([
       c.approval,
@@ -152,6 +176,8 @@ const contextOf = ({ config: c, team, name, added, sections, folder }: Snap) =>
       c.scope,
       replacedSections(sections),
       folder ?? "",
+      // Left out without a list, so sessions saved before lists still resume.
+      ...(mcp === NO_MCP ? [] : [mcp]),
     ]),
   );
 
@@ -180,6 +206,8 @@ type Entry = {
   /** The agent's own harness, running its confirmed launch. */
   harness: HarnessProcess;
   config: Config;
+  /** The agent's settings as saved, which carry its MCP server list. */
+  saved: unknown;
   /** The team sections of the latest run; a change reopens idle sessions. */
   team: string;
   /** The agent's name, for its prompt; a rename reopens idle sessions. */
@@ -199,6 +227,26 @@ type Entry = {
 /** A conversation's transcript, with how many of its sessions the harness
  * could no longer load. */
 export type AcpTranscript = Transcript & Readonly<{ missing?: number }>;
+
+const NO_MCP = JSON.stringify([null, 0]);
+
+/** The agent's MCP servers for a new or reopened session, values included.
+ * Without a handle, or while its list is paused, only the Buzz tools. */
+async function mcpOf(
+  saved: unknown,
+  handle: AgentHandle | undefined,
+): Promise<AcpMcp> {
+  if (!handle || mcpPaused(saved))
+    return { servers: [], enabledInherited: [], strict: true };
+  const list = startList(saved);
+  const values = list.servers.length ? await mcpValues(handle.pubkey) : {};
+  return {
+    ...list,
+    servers: acpServers(list, values),
+    onFailures: (failed) =>
+      reportMcpFailures(handle.pubkey, list, failed, values),
+  };
+}
 
 export class AcpRuntime {
   private readonly agents = new Map<string, Entry>();
@@ -279,9 +327,10 @@ export class AcpRuntime {
     for (const agent of agents) {
       const next = config(agent.config);
       const entry = this.agents.get(agent.key);
-      if (!entry) this.entry(agent.key, next).name = agent.name;
+      if (!entry) this.entry(agent.key, next, agent.config).name = agent.name;
       else if (
         JSON.stringify(entry.config) !== JSON.stringify(next) ||
+        mcpFingerprint(entry.saved) !== mcpFingerprint(agent.config) ||
         entry.name !== agent.name
       ) {
         if (launchOf(entry.config) !== launchOf(next)) {
@@ -290,6 +339,7 @@ export class AcpRuntime {
           delete entry.replays;
         }
         entry.config = next;
+        entry.saved = agent.config;
         entry.name = agent.name;
         entry.sessions.reconfigure();
         entry.harness.reap();
@@ -445,7 +495,8 @@ export class AcpRuntime {
       if (authority !== "owner") return ignored?.(authority);
       signal.throwIfAborted();
     }
-    const entry = this.entry(agent.key, settings);
+    const entry = this.entry(agent.key, settings, raw);
+    entry.saved = raw;
     entry.handle = agent;
     entry.team = team ?? "";
     entry.syncedModel = !!synced?.model;
@@ -551,7 +602,10 @@ export class AcpRuntime {
           ? ((await wakeText?.()) ?? wake.text)
           : undefined;
         if (!settled)
-          notes = [...notes, ...(agent.notes?.(channel, noteRoot) ?? [])];
+          notes = [
+            ...notes,
+            ...takeNotesForActualTurn(agent, channel, noteRoot, place.root),
+          ];
         const prompt = turnPrompt({
           ...turn,
           agent: agent.key,
@@ -625,7 +679,12 @@ export class AcpRuntime {
     prompt,
   }: StandaloneTurn): Promise<TurnResult> {
     const { agent, team } = delivery;
-    const entry = this.entry(agent.key, config(delivery.config));
+    const entry = this.entry(
+      agent.key,
+      config(delivery.config),
+      delivery.config,
+    );
+    entry.saved = delivery.config;
     entry.handle = agent;
     entry.team = team ?? "";
     entry.syncedModel = !!delivery.synced?.model;
@@ -884,18 +943,20 @@ export class AcpRuntime {
       context: unseen,
       total: earlier.length + 1,
       names,
+      owner,
       ...(signingAuthority ? { signingAuthority } : {}),
       ...(project ? { project } : {}),
     };
   }
 
   /** The agent's entry, made from `initial` if it has none. */
-  private entry(agent: AgentKey, initial: Config): Entry {
+  private entry(agent: AgentKey, initial: Config, saved: unknown): Entry {
     const pubkey = pubkeyOf(agent);
     const existing = this.agents.get(agent);
     if (existing) return existing;
     const entry: Entry = {
       config: initial,
+      saved,
       team: "",
       generation: { id: ++this.generations, launch: initial },
       store: localSessions(this.storage, agent),
@@ -951,9 +1012,14 @@ export class AcpRuntime {
       ...(entry.name ? { name: entry.name } : {}),
       added: addedKey(this.added()),
       ...(entry.syncedModel ? { syncedModel: true } : {}),
+      saved: entry.saved,
+      mcp: JSON.stringify([
+        mcpFingerprint(entry.saved),
+        mcpGeneration(pubkeyOf(agent)),
+      ]),
     });
     const launchFor = async (
-      { config: c, team, name, sections, folder: assigned }: Snap,
+      { config: c, team, name, sections, folder: assigned, saved }: Snap,
       conversation?: string,
     ) => {
       // A conversation given its own folder starts there, and the folder must
@@ -963,6 +1029,7 @@ export class AcpRuntime {
       const memory = await this.core(agent);
       return {
         workspace: cwd,
+        mcp: await mcpOf(saved, entry.handle),
         systemPrompt: systemPrompt({
           scope: c.scope,
           cwd,
@@ -1030,6 +1097,7 @@ export class AcpRuntime {
             snapshot.syncedModel ?? false,
             replacedSections(snapshot.sections),
             snapshot.folder ?? "",
+            snapshot.mcp,
           ]),
           generation: entry.generation,
         };

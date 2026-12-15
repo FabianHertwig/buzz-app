@@ -114,12 +114,19 @@
     var(--sidebar-row-inset);
 }
 /* Text-only rows keep their label clear of the pill's rounded
-   edge. The label's design-system class is matched by attribute so the module
-   doesn't scope it. */
+   edge. */
 .channelList
-[data-variant="row"]:has(> [class~="navigation-item-label"]:first-child),
+[data-variant="row"]:has(
+  > /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoid [class~=] with :has() in Chromium. */ :global(
+      .navigation-item-label
+    ):first-child
+),
 .sidebarFilter
-  [data-variant="row"]:has(> [class~="navigation-item-label"]:first-child) {
+  [data-variant="row"]:has(
+    > /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoid [class~=] with :has() in Chromium. */ :global(
+        .navigation-item-label
+      ):first-child
+  ) {
   padding-inline-start: var(--space-3);
 }
 .channelList [data-variant="row"][data-inset],
@@ -162,6 +169,31 @@
   gap: var(--space-half);
   padding-block-end: var(--sidebar-padding);
 }
+/* A second page of the list (SidebarListPage) lies over the main list in the
+   same frame and takes the list's own scrollport geometry, so its spacing
+   always matches. Its content fills the page; what's inside scrolls itself. */
+.channelListPage {
+  --sidebar-page-inset: var(--sidebar-padding);
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  overflow: hidden;
+  padding-block: var(--sidebar-page-inset);
+}
+/* Keep the underlying scroll position and give the visible page its own fade.
+   Driven by a data attribute toggled on mount instead of :has(.channelListPage)
+   so background row mutations never trigger full-sidebar :has() invalidation. */
+.channelList[data-sidebar-page-open] {
+  overflow-y: hidden;
+  mask-image: none;
+}
+.channelList[data-sidebar-page-open] > .channelListContent[inert] {
+  visibility: hidden;
+}
+.channelListPageContent {
+  height: 100%;
+  padding-block-end: 0;
+}
 /* Inset Retry like a row, so its focus ring stays inside the scrollport. */
 .channelListContent > button {
   align-self: flex-start;
@@ -192,16 +224,21 @@
   color: var(--text-row-selected);
 }
 
-/* A selected destination carries its fill's ink. */
+/* A selected destination carries its fill's ink. A current row control marks
+   only itself, so its row keeps its own ink. */
 .sidebar [data-selected],
 .sidebar
   :is([data-channel-sidebar-row], [data-solo-menu-id]):has(
-    [aria-current="page"]
+    [aria-current="page"]:not([data-team-row-control])
   ) {
   --text-standard: var(--text-row-selected);
 }
 /* The New button and list share a leading edge. Reserve its size and a gap. */
 .sidebar[data-has-floating-action] {
+  --sidebar-scroll-tail: calc(
+    var(--sidebar-floating-action-clearance) +
+    var(--space-3)
+  );
   --sidebar-floating-action-clearance: calc(
     var(--size-control) +
     var(--space-2)
@@ -225,17 +262,19 @@
   min-height: 0;
 }
 /* Put the clearance on the rows so the scrollport can shrink in a short drawer. */
-.sidebar[data-has-floating-action] .channelListContent {
-  padding-block-end: calc(
-    var(--sidebar-floating-action-clearance) +
-    var(--space-3)
-  );
+.sidebar[data-has-floating-action]
+.channelListContent:not(.channelListPageContent) {
+  padding-block-end: var(--sidebar-scroll-tail);
 }
 /* Cards: the sidebar has no surface of its own. Its sections are Panels (see
    `.panel` in components.css) on the window's tint, and the controls around
    them use the tint's quiet fills, as the header's do. */
 .cards {
-  height: 100%;
+  block-size: calc(
+    100% +
+    var(--sidebar-scroll-overhang, 0px) +
+    var(--sidebar-bottom-overhang, 0px)
+  );
   min-height: 0;
   --affordance-panel-hover: var(--affordance-backdrop-hover);
   /* Every card, Favorites included, sits this gap from the next, tighter than
@@ -284,10 +323,17 @@
 /* Cards scroll without a visible scrollbar. Once scrolled, the list's shared
    scroll fade lets cards fade out into the panel's top edge. */
 .cards .sidebar .channelList {
-  padding-block-start: var(--sidebar-scroll-overhang);
   scrollbar-gutter: auto;
   scrollbar-width: none;
 }
 .cards .sidebar .channelList::-webkit-scrollbar {
   display: none;
+}
+
+.cards .sidebar .channelList:not(.channelListPage) {
+  padding-block-start: var(--sidebar-scroll-overhang);
+}
+
+.cards .sidebar .channelListPage {
+  --sidebar-page-inset: var(--sidebar-scroll-overhang, 0px);
 }

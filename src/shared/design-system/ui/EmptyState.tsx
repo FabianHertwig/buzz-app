@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import type { ReactNode, ComponentProps } from "react";
+import { node, oneOf, pluginProps, str } from "../plugin-props";
 
 /** A content card for empty, setup, and status views. Actions and state stay caller-owned. */
 export function EmptyState({
@@ -39,3 +40,12 @@ export function EmptyState({
     </div>
   );
 }
+
+export const plugin = pluginProps<ComponentProps<typeof EmptyState>>()({
+  title: str.or(""),
+  description: node,
+  icon: node,
+  action: node,
+  level: oneOf(3, 4).or(3),
+  frame: oneOf("card", "none").or("card"),
+});

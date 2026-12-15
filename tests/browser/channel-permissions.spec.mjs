@@ -1,3 +1,4 @@
+import { openCanvasSource } from "./canvas-controls.mjs";
 import { fileURLToPath } from "node:url";
 import { test, expect } from "./fixture.mjs";
 import { openPage } from "./navigation.mjs";
@@ -86,6 +87,8 @@ async function readPermalink(page, app, messageId, joined = false) {
     await expect(followAction).toHaveCount(0);
   }
   await page.keyboard.press("Escape");
+  // Let the message menu close before the next one opens, so only one is up.
+  await expect(page.getByRole("menu")).toHaveCount(0);
   if (!joined) {
     await page
       .getByRole("button", { name: "Channel actions", exact: true })
@@ -95,6 +98,7 @@ async function readPermalink(page, app, messageId, joined = false) {
       page.getByRole("menuitem", { name: "View pinned messages", exact: true }),
     ).toHaveCount(0);
     await page.keyboard.press("Escape");
+    await expect(page.getByRole("menu")).toHaveCount(0);
   }
 }
 
@@ -221,7 +225,7 @@ test("a joined guest can read and leave without receiving a composer or Join pro
   await context.route("**/api/relay/primary/media?**", (route) =>
     route.fulfill({
       path: fileURLToPath(
-        new URL("../../public/shell-gradient.png", import.meta.url),
+        new URL("../fixtures/attachment-media/portrait.png", import.meta.url),
       ),
       contentType: "image/png",
     }),
@@ -307,12 +311,12 @@ test("a joined guest can read and leave without receiving a composer or Join pro
   await expect(
     canvas.getByRole("article", { name: "Saved Canvas" }),
   ).toBeVisible();
-  await canvas.getByRole("tab", { name: "Edit", exact: true }).click();
+  await openCanvasSource(canvas);
   await expect(editor).toBeEnabled();
   await expect(editor).toHaveJSProperty("readOnly", true);
   await expect(
     canvas.getByRole("button", { name: "Save Canvas", exact: true }),
-  ).toBeDisabled();
+  ).toHaveCount(0);
   await expect(
     canvas.getByText("Canvas is read-only.", { exact: true }),
   ).toBeVisible();

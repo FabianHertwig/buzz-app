@@ -21,6 +21,10 @@ export const MatchRank = {
    * "buzz-hive-team"), or continues straight on from the previous typed word
    * ("react-native" in "reactnative"). Words split on spaces and punctuation. */
   words: 5,
+  /** Typed letters only (no spaces or punctuation), in order: the first
+   * starts a word, and each later letter stays in the previous letter's word
+   * or starts a later one ("bzapp" in "buzz-app", "gnrl" in "general"). */
+  inOrder: 6,
 } as const;
 export type MatchRank = (typeof MatchRank)[keyof typeof MatchRank];
 
@@ -146,12 +150,26 @@ export function matchName(
       ? (wordRuns(0, 0, false) ?? (several ? firstInitials() : undefined))
       : undefined;
   if (runs) return found(MatchRank.wordRuns, runs.reverse());
-  // Last, each typed word must start a word in the name, in any order, or
+  // Then each typed word must start a word in the name, in any order, or
   // continue the previous typed word ("react-native" in "reactnative").
-  // Scattered letters and fragments inside words ("ts" in "payments") never
-  // match.
   const words = needle.split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean);
-  if (!words.length) return undefined;
+  const anyOrder = words.length ? anyOrderWords(text, words, run) : undefined;
+  if (anyOrder) return found(MatchRank.words, anyOrder);
+  // Last, letters in order within words (see `MatchRank.inOrder`).
+  if (inOrder < letters.length || !/^[\p{L}\p{M}\p{N}]+$/u.test(needle))
+    return undefined;
+  const inWords = lettersInWords(chars, letters);
+  return inWords && found(MatchRank.inOrder, inWords);
+}
+
+/** Where each typed word starts a word in `text`, in any order, or continues
+ * the previous typed word (`MatchRank.words`): the matched code points, or
+ * undefined. */
+function anyOrderWords(
+  text: string,
+  words: string[],
+  run: (at: number, typed: string) => number[],
+): number[] | undefined {
   // Where each typed word can match: at a word start, or right after a match
   // of the previous typed word.
   const matches: { word: string; places: number[]; first: number }[] = [];
@@ -186,10 +204,41 @@ export function matchName(
     for (const position of run(at, word)) positions.add(position);
     next = at;
   }
-  return found(
-    MatchRank.words,
-    [...positions].sort((a, b) => a - b),
-  );
+  return [...positions].sort((a, b) => a - b);
+}
+
+/** Where `letters` match `chars` in order, the first at a word start and
+ * each later one in the previous letter's word or at a later word start
+ * (`MatchRank.inOrder`): the matched code points, or undefined. */
+function lettersInWords(chars: string[], letters: string[]) {
+  // Each code point's word, counted from 1, or 0 between words.
+  const word: number[] = [];
+  let count = 0;
+  chars.forEach((char, j) => {
+    const inWord = isWordChar(char);
+    if (inWord && !isWordChar(chars[j - 1])) count += 1;
+    word.push(inWord ? count : 0);
+  });
+  const failed = new Set<number>();
+  const from = (i: number, last: number): number[] | undefined => {
+    if (i === letters.length) return [];
+    const key = i * (chars.length + 1) + last + 1;
+    if (failed.has(key)) return undefined;
+    for (let j = last + 1; j < chars.length; j++) {
+      if (chars[j] !== letters[i]) continue;
+      const starts = word[j] !== 0 && word[j] !== word[j - 1];
+      const stays = last >= 0 && word[j] !== 0 && word[j] === word[last];
+      if (!starts && !stays) continue;
+      const rest = from(i + 1, j);
+      if (rest) {
+        rest.push(j);
+        return rest;
+      }
+    }
+    failed.add(key);
+    return undefined;
+  };
+  return from(0, -1)?.reverse();
 }
 
 export const matchRank = (label: string, needle: string) =>

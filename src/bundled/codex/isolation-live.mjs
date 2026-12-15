@@ -210,11 +210,7 @@ requires_openai_auth = false
     });
     return rpc;
   };
-  const adopt = async (thread) =>
-    assert.equal(
-      await (await launcher.spawn("adopt", { args: [thread] })).exited,
-      0,
-    );
+  const adopt = (thread) => launcher.adopt(thread);
   const turn = async (rpc, id, text) => {
     let complete;
     const finished = new Promise((resolve) => {

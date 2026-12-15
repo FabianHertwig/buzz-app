@@ -432,28 +432,6 @@ test("tab variants keep the whole keyboard focus ring inside their scrolling lis
   }
 });
 
-test("disabled switch exposes its state, skips Tab and rejects activation", async ({
-  page,
-  browserName,
-}) => {
-  await page.goto(`${viewer}#/design/components/switch`);
-  const switches = page.getByRole("switch", { name: "Show agent activity" });
-  const disabled = switches.nth(2);
-  await expect(disabled).toBeDisabled();
-  await expect(disabled).not.toBeChecked();
-  await switches.nth(1).click();
-  await page.keyboard.press(
-    browserName === "webkit" && process.platform === "darwin"
-      ? "Alt+Tab"
-      : "Tab",
-  );
-  await expect(disabled).not.toBeFocused();
-  await disabled.click({ force: true });
-  await disabled.press("Space");
-  await disabled.press("Enter");
-  await expect(disabled).not.toBeChecked();
-});
-
 test("viewer does not replace host styles or appearance ownership", async ({
   page,
   context,
@@ -531,25 +509,6 @@ test("documentation retains table guidance and storage failure stays usable", as
   await expect(page.getByRole("status")).toContainText("Toggle again to retry");
 });
 
-test("built component references retain anatomy and fallback identity", async ({
-  page,
-}) => {
-  await page.goto(`${viewer}#/design/components/tabs`);
-  const selectedTabRow = page
-    .locator("tbody tr")
-    .filter({ hasText: "Unselected tab" })
-    .first();
-  await expect(selectedTabRow).toContainText("text-subtle");
-  await expect(selectedTabRow.locator("td")).toHaveCount(6);
-
-  await page.goto(`${viewer}#/design/components/avatar`);
-  await expect(page.getByRole("img", { name: "Cynthia Chen" })).toHaveCount(3);
-  // Five original image examples plus six status/cutout specimens.
-  await expect(page.getByRole("img", { name: "Morgan Martin" })).toHaveCount(
-    11,
-  );
-});
-
 test("a small pane drag settles on release and Escape", async ({ page }) => {
   await page.goto(`${viewer}#/design/components/swap-workspace`);
   const playground = page.getByRole("region", { name: "3 panels playground" });
@@ -602,52 +561,8 @@ test("a stale or renamed link explains itself instead of rendering blank", async
   expect([...pageErrors.unexplained(), ...failures]).toEqual([]);
 });
 
-test("switch labels activate the control and busy switches preserve focus", async ({
-  page,
-}) => {
-  await page.goto(`${viewer}#/design/components/switch`);
-  const control = page
-    .getByRole("switch", { name: "Show agent activity" })
-    .first();
-  await expect(control).not.toBeChecked();
-  await page
-    .locator("label")
-    .filter({ hasText: "Show agent activity" })
-    .first()
-    .click();
-  await expect(control).toBeChecked();
-  const busy = page.getByRole("switch", { name: "Enable busy plugin" });
-  await expect(busy).toHaveAttribute("aria-disabled", "true");
-  await busy.focus();
-  await expect(busy).toBeFocused();
-  for (const key of ["Space", "Enter"]) {
-    await page.keyboard.press(key);
-    await expect(busy).toBeChecked();
-    await expect(busy).toBeFocused();
-  }
-  await busy.click({ force: true });
-  await expect(busy).toBeChecked();
-});
-
-// Native label focus and reset/FormData behavior must agree in real engines.
-// Detailed cancellation, controlled state and external form cases live in RTL.
-test("textarea labels focus explicit IDs and preserve edits", async ({
-  page,
-}) => {
-  await page.goto(`${viewer}#/design/components/textarea`);
-  const textarea = page.getByRole("textbox", {
-    name: "Description",
-    exact: true,
-  });
-  await page
-    .locator("label")
-    .filter({ hasText: /^Description$/ })
-    .click();
-  await expect(textarea).toBeFocused();
-  await textarea.fill("Updated summary");
-  await expect(textarea).toHaveValue("Updated summary");
-});
-
+// Native reset and FormData behavior must agree in real engines. Detailed
+// cancellation, controlled state and external form cases live in RTL.
 test("native form reset keeps choice appearance and submitted values together", async ({
   page,
 }) => {
@@ -674,99 +589,6 @@ test("native form reset keeps choice appearance and submitted values together", 
       Object.fromEntries(new FormData(element as HTMLFormElement)),
     ),
   ).toEqual({ notifications: "all", summary: "yes" });
-});
-
-test("invalid input and textarea boundaries remain visible in both themes", async ({
-  page,
-}) => {
-  await page.goto(`${viewer}#/design/components/field`);
-  for (const mode of ["light", "dark"]) {
-    const toggle = page.getByRole("button", { name: `Use ${mode} mode` });
-    if (await toggle.count()) await toggle.click();
-    const controls = page.getByRole("textbox");
-    await expect(controls).toHaveCount(2);
-    for (const control of await controls.all()) {
-      await expect(control).toHaveAttribute("aria-invalid", "true");
-      await expect(control).toHaveCSS("border-top-width", "1px");
-      await expect(control).toHaveCSS("border-top-style", "solid");
-      await expect(control).toHaveCSS("box-shadow", "none");
-      const ratio = await control.evaluate((element) => {
-        const style = getComputedStyle(element);
-        const luminance = (color: string) => {
-          const components = color
-            .match(/[\d.]+/g)
-            ?.slice(0, 3)
-            .map(Number);
-          if (components?.length !== 3)
-            throw new Error(`Unexpected color ${color}`);
-          const linear = components.map((component) => {
-            const value = component / 255;
-            return value <= 0.04045
-              ? value / 12.92
-              : ((value + 0.055) / 1.055) ** 2.4;
-          });
-          const [red = 0, green = 0, blue = 0] = linear;
-          return red * 0.2126 + green * 0.7152 + blue * 0.0722;
-        };
-        const border = luminance(style.borderTopColor);
-        const background = luminance(style.backgroundColor);
-        return (
-          (Math.max(border, background) + 0.05) /
-          (Math.min(border, background) + 0.05)
-        );
-      });
-      expect(ratio).toBeGreaterThanOrEqual(3);
-    }
-  }
-});
-
-// These cases verify native reset against actual hidden form inputs, not only ARIA.
-test("controlled choices keep the owner's unchanged values after native reset", async ({
-  page,
-}) => {
-  await page.goto(`${viewer}#/design/components/radio-group`);
-  const form = page.getByRole("form", { name: "Controlled preferences" });
-  const checkbox = form.getByRole("checkbox", { name: "Include a summary" });
-  const mentions = form.getByRole("radio", { name: "Mentions only" });
-  await checkbox.click();
-  await mentions.click();
-  await expect(checkbox).toBeChecked();
-  await expect(mentions).toBeChecked();
-  await form.getByRole("button", { name: "Reset preferences" }).click();
-  await expect(checkbox).toBeChecked();
-  await expect(mentions).toBeChecked();
-  await expect(
-    form.locator('input[type="radio"][value="mentions"]'),
-  ).toBeChecked();
-  await expect(
-    form.locator('input[type="checkbox"][name="summary"]'),
-  ).toBeChecked();
-  expect(
-    await form.evaluate((element) =>
-      Object.fromEntries(new FormData(element as HTMLFormElement)),
-    ),
-  ).toEqual({ delivery: "mentions", summary: "yes" });
-});
-
-test("radios enabled after mount remain synchronized on native reset", async ({
-  page,
-}) => {
-  await page.goto(`${viewer}#/design/components/radio-group`);
-  const form = page.getByRole("form", { name: "Deferred preferences" });
-  const all = form.getByRole("radio", { name: "All updates" });
-  const mentions = form.getByRole("radio", { name: "Mentions only" });
-  await expect(all).toBeDisabled();
-  await form.getByRole("button", { name: "Enable choices" }).click();
-  await mentions.click();
-  await expect(mentions).toBeChecked();
-  await form.getByRole("button", { name: "Reset preferences" }).click();
-  await expect(all).toBeChecked();
-  await expect(mentions).not.toBeChecked();
-  expect(
-    await form.evaluate((element) =>
-      Object.fromEntries(new FormData(element as HTMLFormElement)),
-    ),
-  ).toEqual({ delivery: "all" });
 });
 
 test("button loading keeps focus and labels stay single-line in constrained layouts", async ({

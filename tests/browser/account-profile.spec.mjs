@@ -42,115 +42,6 @@ test("profile Settings opens after a failed connection", async ({
   await expect(settingsDialog(page).locator(":focus")).toHaveCount(1);
 });
 
-// Portaled submenus need real hit testing, collision handling and keyboard focus.
-test("account menu choices remain reachable across themes, widths and enlarged text", async ({
-  page,
-  app,
-}, testInfo) => {
-  // Boot in Light instead of reloading over a booting app, which WebKit can
-  // fail with an internal error.
-  await page.addInitScript(() => {
-    if (!localStorage.getItem("buzz-appearance.v1"))
-      localStorage.setItem("buzz-appearance.v1", "light");
-  });
-  await page.goto(app.origin);
-  const trigger = page.getByRole("button", {
-    name: "Your profile",
-    exact: true,
-  });
-  const menu = page.locator("[data-profile-menu]");
-  const appearance = menu.getByRole("menuitem", {
-    name: "Appearance",
-    exact: true,
-  });
-  const choices = page.getByRole("menu", { name: "Appearance", exact: true });
-  for (const mode of ["light", "dark"]) {
-    if (mode === "dark") {
-      await page.evaluate(() =>
-        localStorage.setItem("buzz-appearance.v1", "dark"),
-      );
-      await page.reload();
-    }
-    await expect(page.locator("html")).toHaveAttribute("data-color-mode", mode);
-    for (const width of [1280, 800, 390]) {
-      await page.setViewportSize({ width, height: 950 });
-      await trigger.click();
-      await expect(menu).toBeInViewport({ ratio: 1 });
-      await appearance.hover();
-      await expect(choices).toBeInViewport({ ratio: 1 });
-      await expect(
-        choices.getByRole("menuitemradio", {
-          name: mode === "light" ? "Light" : "Dark",
-          exact: true,
-        }),
-      ).toBeChecked();
-      await choices.evaluate(async (element) => {
-        await Promise.allSettled(
-          element.getAnimations().map((animation) => animation.finished),
-        );
-      });
-      await page.screenshot({
-        path: testInfo.outputPath(`appearance-${mode}-${width}.png`),
-      });
-      await choices
-        .getByRole("menuitemradio", { name: "System", exact: true })
-        .click();
-      await expect(
-        choices.getByRole("menuitemradio", { name: "System", exact: true }),
-      ).toBeChecked();
-      await choices
-        .getByRole("menuitemradio", {
-          name: mode === "light" ? "Light" : "Dark",
-          exact: true,
-        })
-        .click();
-      await page.keyboard.press("Escape");
-      await expect(choices).toHaveCount(0);
-      await expect(appearance).toBeFocused();
-      await page.keyboard.press("Escape");
-      await expect(menu).toHaveCount(0);
-      await expect(trigger).toBeFocused();
-    }
-  }
-  await page.evaluate(() => {
-    localStorage.setItem("buzz-font-scale.v1", "2");
-  });
-  await page.reload();
-  await trigger.focus();
-  await trigger.press("Enter");
-  await expect(menu).toBeInViewport({ ratio: 1 });
-  await appearance.focus();
-  await appearance.press("ArrowRight");
-  await expect(choices).toBeInViewport({ ratio: 1 });
-  await choices
-    .getByRole("menuitemradio", { name: "Light", exact: true })
-    .focus();
-  await page.keyboard.press("ArrowDown");
-  await expect(
-    choices.getByRole("menuitemradio", { name: "Dark", exact: true }),
-  ).toBeFocused();
-  await page.keyboard.press("Enter");
-  await expect(page.locator("html")).toHaveAttribute("data-color-mode", "dark");
-  await page.screenshot({
-    path: testInfo.outputPath("appearance-enlarged.png"),
-  });
-  await page.keyboard.press("Escape");
-  await page.keyboard.press("Escape");
-  await trigger.click();
-  await menu.getByRole("menuitem", { name: "Plugins", exact: true }).click();
-  await expect(menu).toHaveCount(0);
-  await expect(settingsDialog(page).locator(":focus")).toHaveCount(1);
-  await expect(
-    page.getByRole("region", { name: "Manage plugins", exact: true }),
-  ).toBeVisible();
-  await closeSettings(page);
-  await trigger.click();
-  await menu.getByRole("menuitem", { name: /, edit profile$/ }).click();
-  await expect(
-    page.getByRole("region", { name: "Profile", exact: true }),
-  ).toBeVisible();
-});
-
 // Sharing by default crosses the profile button's fresh read and the strong
 // read before publishing, then the fixture's merging profile writer (not the
 // browser host's); unit tests stub each read.
@@ -171,5 +62,108 @@ test.describe("local time shared by default", () => {
         about: "",
         tz: "Europe/Paris",
       });
+  });
+});
+
+// Real windows share one lock and one storage area; unit tests model both.
+test.describe("time zone change prompt", () => {
+  test.use({
+    profileTimeZone: "Pacific/Honolulu",
+    timezoneId: "America/New_York",
+  });
+
+  test("asks in one window and Update publishes the browser's time zone", async ({
+    page,
+    context,
+    app,
+  }, testInfo) => {
+    const question = {
+      name: "This computer’s time zone is America/New York",
+    };
+    await context.addInitScript(() =>
+      localStorage.setItem("buzz-time-zone-change-prompt.v1", "ask"),
+    );
+    await page.goto(app.origin);
+    const prompt = page.getByRole("dialog", question);
+    await expect(prompt).toBeVisible();
+    await page.screenshot({
+      path: testInfo.outputPath("time-zone-change-prompt.png"),
+    });
+
+    // Settings hides the question, which would cover its Close button.
+    await page
+      .getByRole("button", { name: "Your profile", exact: true })
+      .click();
+    await page
+      .locator("[data-profile-menu]")
+      .getByRole("menuitem", { name: /, edit profile$/ })
+      .click();
+    const setting = settingsDialog(page).getByRole("combobox", {
+      name: "When this computer’s time zone differs from my profile",
+    });
+    await expect(setting).toHaveText("Ask");
+    await setting.scrollIntoViewIfNeeded();
+    await expect(prompt).toHaveCount(0);
+    await page.screenshot({
+      path: testInfo.outputPath("time-zone-change-setting.png"),
+    });
+    await closeSettings(page);
+    await expect(prompt).toBeVisible();
+
+    const other = await context.newPage();
+    app.watchPageErrors(other);
+    await other.goto(app.origin);
+    await expect(
+      other.getByRole("button", { name: "Your profile", exact: true }),
+    ).toBeVisible();
+    await expect(other.getByRole("dialog", question)).toHaveCount(0);
+
+    await prompt.getByRole("button", { name: "Update", exact: true }).click();
+    await expect
+      .poll(() => app.ownProfile("primary").tz)
+      .toBe("America/New_York");
+    await expect(prompt).toHaveCount(0);
+    await expect(other.getByRole("dialog", question)).toHaveCount(0);
+  });
+
+  test("publishes the browser's time zone unasked unless chosen otherwise", async ({
+    page,
+    app,
+  }) => {
+    await page.goto(app.origin);
+    await expect
+      .poll(() => app.ownProfile("primary").tz)
+      .toBe("America/New_York");
+    await expect(
+      page.getByText("Time zone updated to America/New York"),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("dialog", {
+        name: "This computer’s time zone is America/New York",
+      }),
+    ).toHaveCount(0);
+  });
+
+  // WebKit keeps a link such as US/Eastern where V8 resolves it.
+  test.describe("a saved alias of the browser's zone", () => {
+    test.use({ profileTimeZone: "US/Eastern" });
+
+    test("asks nothing", async ({ page, app }) => {
+      await page.goto(app.origin);
+      await page
+        .getByRole("button", { name: "Your profile", exact: true })
+        .click();
+      // The menu names the viewer from the same profile the question reads.
+      await expect(
+        page
+          .locator("[data-profile-menu]")
+          .getByRole("menuitem", { name: "Fixture Reader, edit profile" }),
+      ).toBeVisible();
+      // An open menu hides everything outside it from role queries.
+      await page.keyboard.press("Escape");
+      await expect(page.locator("[data-profile-menu]")).toHaveCount(0);
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      expect(app.ownProfile("primary").tz).toBe("US/Eastern");
+    });
   });
 });

@@ -1,4 +1,5 @@
 import type { AudioSettingsState } from "../../features/huddle/audio-settings";
+import { Button } from "../../shared/design-system/ui/Button";
 import { GearIcon } from "../../shared/design-system/icons";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { Select } from "../../shared/design-system/ui/Select";
@@ -23,11 +24,7 @@ export function HuddleAudioSettings({
   select(kind: "input" | "output", id: string): void;
 }) {
   return (
-    <PopoverRoot
-      onOpenChange={(open) => {
-        if (open) refresh();
-      }}
-    >
+    <PopoverRoot>
       <PopoverTrigger
         render={
           <IconButton
@@ -99,9 +96,14 @@ export function HuddleAudioSettings({
                 </p>
               )}
               {state.error && (
-                <p role="alert" className="text-caption text-secondary">
-                  {state.error}
-                </p>
+                <>
+                  <p role="alert" className="text-caption text-secondary">
+                    {state.error}
+                  </p>
+                  <Button size="sm" loading={state.loading} onClick={refresh}>
+                    Refresh audio devices
+                  </Button>
+                </>
               )}
             </>
           ) : (

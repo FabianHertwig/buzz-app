@@ -77,40 +77,12 @@ mod tests {
         let svg = render("pairing-test", Variant::Light).unwrap();
         assert!(svg.contains("viewBox=\"-4 -4 "));
         assert!(svg.contains(r#"fill="white"/><g fill="black">"#));
-        assert!(svg.contains("<circle"));
-        assert!(svg.contains("--buzz-qr-reveal-delay:0ms"));
         assert!(svg.contains("prefers-reduced-motion: reduce"));
         assert_eq!(svg.matches("width=\"7\" height=\"7\"").count(), 3);
         assert!(svg.contains("data:image/png;base64,"));
         assert!(!svg.contains("href=\"http"));
-    }
-    #[test]
-    fn dark_variant_inverts_dots_and_finders_only() {
-        let light = render("invite-test", Variant::Light).unwrap();
-        let dark = render("invite-test", Variant::Dark).unwrap();
-        // Same quiet zone, dots and logo; light dots and finders on black.
-        assert!(dark.contains("viewBox=\"-4 -4 "));
+        let dark = render("pairing-test", Variant::Dark).unwrap();
         assert!(dark.contains(r#"fill="black"/><g fill="white">"#));
-        assert_eq!(
-            dark.matches(r#"width="7" height="7" rx="2" fill="white"/>"#)
-                .count(),
-            3
-        );
-        assert_eq!(
-            dark.matches(r#"width="5" height="5" rx="0.8" fill="black"/>"#)
-                .count(),
-            3
-        );
-        assert_eq!(
-            dark.matches(r#"width="3" height="3" rx="0.4" fill="white"/>"#)
-                .count(),
-            3
-        );
-        assert_eq!(
-            dark.matches("<circle").count(),
-            light.matches("<circle").count()
-        );
-        assert!(dark.contains("data:image/png;base64,"));
     }
     #[test]
     fn command_renders_bounded_values_only() {

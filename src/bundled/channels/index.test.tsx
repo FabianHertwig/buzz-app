@@ -60,19 +60,6 @@ it.each([
   expect(shortcut.allowInModal).toBeUndefined();
 });
 
-it("declares the workspace slots that Channels renders", () => {
-  const registerWorkspace = vi.fn();
-  registered(registerWorkspace);
-  expect(registerWorkspace).toHaveBeenCalledWith(expect.any(Function), {
-    slots: {
-      headerActions: true,
-      trailing: true,
-      aside: true,
-      replyHold: true,
-    },
-  });
-});
-
 it("provides the conversation in view to other plugins", () => {
   const provide = vi.fn();
   registered(undefined, provide);

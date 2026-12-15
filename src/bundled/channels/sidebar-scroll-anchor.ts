@@ -233,6 +233,10 @@ export function sidebarScrollAnchor(
   }
 
   function refresh(slideSettled = false) {
+    // At scrollTop === 0 with no captured anchors, DOM mutations cannot drift
+    // content above the viewport; reading viewport.scrollTop synchronously
+    // inside MutationObserver would force a full sidebar style+layout flush.
+    if (!anchors.length && scrollTop <= 0) return;
     const current = viewport.scrollTop;
     // A browser can move the scrollport during the DOM commit. Treat that
     // move as drift only when layout changed and no input is in flight.

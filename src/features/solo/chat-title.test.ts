@@ -101,3 +101,28 @@ it("keeps a leading group tag, so Solo naming matches the sent text", () => {
   ).toBe(true);
   expect(title("@Ann's team do X", "Ann's team")).toBe("@Ann's team do X");
 });
+
+it("strips leading same-community HTTPS /open/ links from titles while keeping other origins and matching legacy defaults", () => {
+  const origin = "https://community.example";
+  const sameMessage = `${origin}/open/message?channel=design&id=${"c".repeat(64)}`;
+  const sameChannel = `${origin}/open/channel/design`;
+  const otherMessage = `https://other.example/open/message?channel=design&id=${"c".repeat(64)}`;
+  expect(startingChatTitle(`${sameMessage} Summarize this`, origin)).toBe(
+    "Summarize this",
+  );
+  expect(
+    startingChatTitle(`${sameMessage}\n${sameChannel} Compare both`, origin),
+  ).toBe("Compare both");
+  expect(startingChatTitle(sameChannel, origin)).toBe("Chat");
+  // Other community origins stay literal title text.
+  expect(startingChatTitle(`${otherMessage} Summarize this`, origin)).toBe(
+    `${otherMessage} Summarize this`.slice(0, 80),
+  );
+  // Automatic naming accepts both stripped titles and older clients' unstripped defaults.
+  const prompt = `${sameMessage} Summarize this`;
+  expect(isStartingChatTitle("Summarize this", prompt, origin)).toBe(true);
+  expect(isStartingChatTitle(startingChatTitle(prompt), prompt, origin)).toBe(
+    true,
+  );
+  expect(isStartingChatTitle("Custom user title", prompt, origin)).toBe(false);
+});

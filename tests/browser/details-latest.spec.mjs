@@ -112,7 +112,11 @@ test("a details message that shows as text past a parse limit folds to its brief
   const folded = await lines(other);
   expect(folded.shown).toBeCloseTo(4, 0);
   expect(folded.whole).toBeGreaterThan(60);
-  await more.click();
+  // The toggle sits at the timeline's bottom edge. Virtua holds the list's
+  // pointer events off for 150ms after every scroll, and Playwright's retry
+  // scrolls again, so a click can reach the scroller instead. This test is
+  // about the fold, not hit testing: toggle by keyboard.
+  await more.press("Enter");
   const less = row(page, other).getByRole("button", {
     name: "Show less",
     exact: true,
@@ -121,7 +125,7 @@ test("a details message that shows as text past a parse limit folds to its brief
   const whole = await lines(other);
   expect(whole.shown).toBeGreaterThan(60);
   expect(whole.shown).toBeCloseTo(whole.whole, 0);
-  await less.click();
+  await less.press("Enter");
   await expect(more).toHaveAttribute("aria-expanded", "false");
   expect((await lines(other)).shown).toBeCloseTo(4, 0);
   // Show more is reading intent, so the timeline stopped following. Go back
@@ -211,8 +215,9 @@ test("an open details message offers Show less when a narrower pane wraps its te
   app,
 }) => {
   await open(page, app);
-  // Past the depth limit: one line of text, which wraps at a narrow width.
-  const own = post(app, `${">".repeat(101)} ${"wrap ".repeat(30)}x`);
+  // Past the depth limit: one line of text, which wraps at a narrow width. It
+  // stays clear of the brief at full width with any profile picture size.
+  const own = post(app, `${">".repeat(101)} ${"wrap ".repeat(24)}x`);
   const text = row(page, own).getByText(/^>+ wrap/);
   await expect(text).toBeVisible();
   const lines = () =>

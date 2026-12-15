@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { access, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { build } from "rolldown";
 import { JSDOM } from "jsdom";
 globalThis.document = new JSDOM("").window.document;
@@ -42,37 +42,6 @@ let servers = 0;
 const sent = [];
 let acceptedSteers = 0;
 const nativeSpawn = async (_id, options = {}) => {
-  // This harness runs Codex in the user's own home: no thread to copy there.
-  if (_id === "adopt")
-    return {
-      write: async () => {},
-      end: async () => {},
-      kill: async () => {},
-      exited: Promise.resolve(0),
-    };
-  if (_id === "read") {
-    const child = spawn("base64", ["-i", ...(options.args ?? [])], {
-      cwd: options.cwd,
-    });
-    children.add(child);
-    child.stdout.on("data", (data) => options.onStdout?.(String(data)));
-    child.stderr.on("data", (data) => options.onStderr?.(String(data)));
-    const exited = new Promise((resolve, reject) => {
-      child.once("error", reject);
-      child.once("exit", (code) => {
-        children.delete(child);
-        resolve(code);
-      });
-    });
-    return {
-      write: async () => {},
-      end: async () => child.stdin.end(),
-      kill: async () => {
-        child.kill("SIGKILL");
-      },
-      exited,
-    };
-  }
   servers++;
   const child = spawn(
     "codex",
@@ -229,12 +198,25 @@ const relay = {
     },
   }),
 };
+/** Buzz's Codex home as this harness has it: Codex runs in the user's own
+ * home, so there is no thread to copy, and files are read in place. */
+const codexHome = {
+  home: async () => join(homedir(), ".codex"),
+  adopt: async () => {},
+  resolveWorkspace: async (cwd) => cwd.replace(/^~(?=\/|$)/, homedir()),
+  readFile: async (path, cwd) =>
+    new Uint8Array(await readFile(cwd ? resolve(cwd, path) : path)),
+};
+/** `CodexRuntime`'s arguments between the store and Buzz's Codex home. */
+const unset = Array(13).fill(undefined);
 const coreMemory = new CoreMemoryCache((key) => ownerReads(relay, key));
 const runtime = new CodexRuntime(
   nativeSpawn,
   (key) => ownerReads(relay, key),
   (key, signal) => coreMemory.core(key, signal),
   store,
+  ...unset,
+  codexHome,
 );
 runtime.sync([{ key: pubkey, pubkey }], scope);
 let id = 0;
@@ -437,6 +419,8 @@ try {
       (key) => ownerReads(relay, key),
       (key, signal) => coreMemory.core(key, signal),
       store,
+      ...unset,
+      codexHome,
     );
     const restored = await answered(
       communityRuntime,

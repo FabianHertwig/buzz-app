@@ -24,6 +24,7 @@ import {
 } from "./composer-document";
 import { messageLinkParts } from "./message-link-parts";
 import { parseBuzzLink } from "../navigation/buzz-links";
+import { splitPartition } from "../relay/partition";
 import { messageReferences } from "./message-references";
 import { EditableInput, type EditableInputProps } from "./EditableInput";
 
@@ -75,8 +76,6 @@ const TokenMarkdown = memo(function TokenMarkdown({
   );
 });
 
-const OUTSIDE = "not in this channel, won't be notified";
-
 /** Identity chip artwork from primitive props, so typing prose does not
  * re-render every mention in a long draft. */
 const TokenChip = memo(function TokenChip({
@@ -87,6 +86,7 @@ const TokenChip = memo(function TokenChip({
   qualifier,
   reveal,
   muted,
+  onRemove,
 }: {
   kind: "agent" | "person";
   id: string;
@@ -94,7 +94,10 @@ const TokenChip = memo(function TokenChip({
   avatar: string | undefined;
   qualifier: string | undefined;
   reveal: boolean;
-  muted: boolean;
+  /** Why the chip is muted, read after the name; absent when it is not. */
+  muted: string | undefined;
+  /** Removes this recipient's mentions; absent for a chip that names no recipient. */
+  onRemove: ((pubkey: string) => void) | undefined;
 }) {
   return (
     <InlineChip
@@ -114,8 +117,9 @@ const TokenChip = memo(function TokenChip({
             }
           : undefined
       }
-      muted={muted ? OUTSIDE : undefined}
+      muted={muted}
       interactive={false}
+      onRemove={onRemove && ((address) => onRemove(address.id))}
     />
   );
 });
@@ -129,7 +133,7 @@ const GroupChip = memo(function GroupChip({
   label: string;
   names: string;
   count: number;
-  muted: boolean;
+  muted: string | undefined;
 }) {
   return (
     <InlineChip
@@ -140,7 +144,7 @@ const GroupChip = memo(function GroupChip({
         text: `· ${count}`,
         accessibleLabel: `${count} ${count === 1 ? "recipient" : "recipients"}: ${names}`,
       }}
-      muted={muted ? OUTSIDE : undefined}
+      muted={muted}
       interactive={false}
     />
   );
@@ -155,6 +159,8 @@ export function RichComposerInput({
   extensions,
   emoji,
   muted,
+  mutedPlace = "channel",
+  onRemoveMention,
   ...input
 }: EditableInputProps & {
   draft: MentionDraft;
@@ -165,6 +171,10 @@ export function RichComposerInput({
   emoji: readonly CustomEmoji[];
   /** Recipients outside the channel who would be sent as references. */
   muted?: readonly string[] | undefined;
+  /** What those recipients are outside of. */
+  mutedPlace?: "channel" | "DM" | "chat" | undefined;
+  /** A stable callback; each recipient chip offers it while editable. */
+  onRemoveMention?: ((pubkey: string) => void) | undefined;
 }) {
   const gifDraftPreview = useGifDraftPreview(extensions?.tools);
   const directory = useReferenceDirectory(session);
@@ -379,10 +389,13 @@ export function RichComposerInput({
     }
     // A labeled channel link is one chip, like a mention: editing never
     // exposes its Markdown or separates its label from its channel.
+    const communityOrigin = splitPartition(
+      scope ?? session.scope ?? "",
+    )?.communityOrigin;
     messageLinkParts(
       context.text,
       (start, end, _label, url) => {
-        const link = parseBuzzLink(url);
+        const link = parseBuzzLink(url, communityOrigin);
         add(
           start,
           end,
@@ -439,8 +452,10 @@ export function RichComposerInput({
                   .join(", ")}
                 count={group.members.length}
                 muted={
-                  !!muted &&
+                  muted &&
                   group.members.every((item) => muted.includes(item.pubkey))
+                    ? `not in this ${mutedPlace}, won't be notified`
+                    : undefined
                 }
               />
             ),
@@ -473,7 +488,14 @@ export function RichComposerInput({
               )}
               qualifier={qualifier}
               reveal={!!mention && reveal.has(mention)}
-              muted={!!mention && !!muted?.includes(mention)}
+              muted={
+                mention && muted?.includes(mention)
+                  ? `not in this ${mutedPlace}, won't be notified`
+                  : undefined
+              }
+              onRemove={
+                mention && !input.disabled ? onRemoveMention : undefined
+              }
             />
           ) : (
             <TokenMarkdown

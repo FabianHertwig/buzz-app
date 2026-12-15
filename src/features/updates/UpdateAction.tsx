@@ -15,8 +15,18 @@ export function UpdateAction({ updates }: { updates: Updates }) {
   const action = status.isOlder
     ? `Install older version ${status.version}`
     : `Update to ${status.version}`;
-  const label =
-    state === "ready" ? `${action}. Buzz will restart.` : "Updating Buzz";
+  // While busy, name the step so a newer release found on click is explained.
+  const busy =
+    state === "installing"
+      ? {
+          checking: "Checking for updates",
+          downloading: `Downloading ${status.version}`,
+          installing: "Updating Buzz",
+        }[status.step]
+      : null;
+  const label = busy ?? `${action}. Buzz will restart.`;
+  // The spinner hides the label, so it shows only for the install itself.
+  const preparing = state === "installing" && status.step !== "installing";
   return (
     <Button
       type="button"
@@ -24,11 +34,14 @@ export function UpdateAction({ updates }: { updates: Updates }) {
       variant="prominent"
       aria-label={label}
       title={label}
-      loading={state === "installing"}
+      loading={state === "installing" && !preparing}
+      disabled={preparing}
+      focusableWhenDisabled={preparing || undefined}
+      aria-busy={preparing || undefined}
       onClick={() => void updates.installAndRelaunch(status)}
     >
       <DownloadIcon size={16} />
-      {action}
+      {busy ? `${busy}…` : action}
     </Button>
   );
 }

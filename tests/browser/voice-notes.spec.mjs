@@ -1,6 +1,7 @@
 import { watchPageErrors } from "./page-errors.mjs";
 import { test, expect } from "./playwright-test.mjs";
 import { previewFixtures } from "./vite-server.mjs";
+import { animationsSettled } from "./animations.mjs";
 let fixtures;
 // A dev server serves this fixture as about 800 modules, and WebKit's first
 // navigation outlasted the navigation timeout on a busy runner.
@@ -63,7 +64,11 @@ test.beforeEach(async ({ page }) => {
         void context.resume();
         const source = context.createOscillator();
         const gain = context.createGain();
-        gain.gain.value = 0.2;
+        // "late" models a microphone that opens before it delivers audio.
+        gain.gain.value = mic.mode === "late" ? 0 : 0.2;
+        mic.speak = () => {
+          gain.gain.value = 0.2;
+        };
         const destination = context.createMediaStreamDestination();
         source.connect(gain);
         gain.connect(destination);
@@ -192,6 +197,55 @@ test("record, preview, send and play the chat card with speed and seeking", {
     page.getByRole("group", { name: "Voice note", exact: true }),
   ).toHaveCount(2);
   expect(errors.unexplained()).toEqual([]);
+});
+test("shows recording only once the microphone delivers audio", {
+  tag: "@media-recorder",
+}, async ({ page }) => {
+  await page.evaluate(() => {
+    window.voiceMic.mode = "late";
+  });
+  await page
+    .getByRole("button", { name: "Record voice note", exact: true })
+    .click();
+  await expect
+    .poll(() => page.evaluate(() => window.voiceMic.context?.currentTime ?? 0))
+    .toBeGreaterThan(0.6);
+  const waiting = page
+    .getByRole("status")
+    .filter({ hasText: "Waiting for microphone…" });
+  const stop = page.getByRole("button", {
+    name: "Stop recording",
+    exact: true,
+  });
+  await expect(waiting).toBeVisible();
+  await expect(stop).toBeDisabled();
+  await page.evaluate(() => window.voiceMic.speak());
+  await expect(stop).toBeEnabled();
+  await expect(waiting).toHaveCount(0);
+});
+test("a silent microphone can still record after ten seconds", {
+  tag: "@media-recorder",
+}, async ({ page }) => {
+  await page.clock.install();
+  const now = await page.evaluate(() => {
+    window.voiceMic.mode = "late";
+    return Date.now();
+  });
+  await page.clock.pauseAt(now + 1000);
+  await page
+    .getByRole("button", { name: "Record voice note", exact: true })
+    .click();
+  await expect
+    .poll(() => page.evaluate(() => window.voiceMic.context?.currentTime ?? 0))
+    .toBeGreaterThan(0.6);
+  const stop = page.getByRole("button", {
+    name: "Stop recording",
+    exact: true,
+  });
+  await expect(stop).toBeDisabled();
+  // A hidden window can skip waveform ticks; one late tick still ends the wait.
+  await page.clock.fastForward(10_100);
+  await expect(stop).toBeEnabled();
 });
 test("permission cancellation, denial and plugin removal release microphones", {
   tag: "@media-recorder",
@@ -467,4 +521,110 @@ test("rejects a full attachment draft before opening the microphone", async ({
   );
   expect(new Set(uploaded.map((item) => item.url)).size).toBe(10);
   expect(uploaded.every((item) => !item.voice)).toBe(true);
+});
+
+test("a lone sent voice note keeps its waveform at a smaller interface size", async ({
+  page,
+}) => {
+  const card = page.locator("[data-sent] > [data-rail-slot]").filter({
+    has: page.getByRole("group", { name: "Voice note", exact: true }),
+  });
+  await expect(card).toHaveCount(1);
+  const bars = () =>
+    card.evaluate((slot) => slot.querySelectorAll("[class*=bar]").length);
+  const before = await bars();
+  // The player picks its bar count from its width; a slot sized to its bars
+  // would feed back and drop a bar per frame.
+  const zoomAndSettle = (zoom) =>
+    page.evaluate(async (value) => {
+      document.documentElement.style.zoom = value;
+      for (let frame = 0; frame < 10; frame++)
+        await new Promise(requestAnimationFrame);
+    }, zoom);
+  await zoomAndSettle("0.8");
+  expect(await bars()).toBe(before);
+  await zoomAndSettle("");
+  expect(await bars()).toBe(before);
+});
+
+test("a draft's link card leads its attachments, each in the small slot", async ({
+  page,
+}) => {
+  const composer = page.getByRole("form", {
+    name: "Send a message to general",
+  });
+  await composer.getByRole("textbox").click();
+  await page.keyboard.type("see https://pages.example/1");
+  const card = composer.locator("[data-rail-slot]").filter({
+    hasText: "Example page",
+  });
+  await expect(card).toBeVisible();
+  await composer.getByLabel("Choose attachments").setInputFiles({
+    name: "notes.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("notes"),
+  });
+  const chip = composer.getByRole("listitem").filter({ hasText: "notes.txt" });
+  await expect(chip).toContainText("Ready");
+  await animationsSettled(chip);
+  // The slot's inset gives the card's focus ring room; the slot is inside it.
+  const cardBox = await card.evaluate((slot) => {
+    const { x, y, width, height } = slot.getBoundingClientRect();
+    const inset = parseFloat(getComputedStyle(slot).paddingTop);
+    return {
+      x: x + inset,
+      y: y + inset,
+      width: width - 2 * inset,
+      height: height - 2 * inset,
+    };
+  });
+  const chipBox = await chip.boundingBox();
+  // One row, the link card first, as the sent message will have it, and the
+  // chip the size of the card's slot.
+  expect(cardBox.x + cardBox.width).toBeLessThanOrEqual(chipBox.x);
+  expect(chipBox.y).toBe(cardBox.y);
+  expect(chipBox.height).toBe(cardBox.height);
+  expect(chipBox.width).toBe(cardBox.width);
+  await page.screenshot({ path: test.info().outputPath("draft-rail.png") });
+});
+
+test("link cards that draw after a draft's attachments leave the rail at its start", async ({
+  page,
+}) => {
+  const composer = page.getByRole("form", {
+    name: "Send a message to general",
+  });
+  await composer.getByLabel("Choose attachments").setInputFiles(
+    [1, 2, 3].map((n) => ({
+      name: `notes-${n}.txt`,
+      mimeType: "text/plain",
+      buffer: Buffer.from("notes"),
+    })),
+  );
+  await expect(
+    composer.getByRole("listitem").filter({ hasText: "notes-3.txt" }),
+  ).toContainText("Ready");
+  await composer.getByRole("textbox").click();
+  await page.keyboard.type(
+    "see https://pages.example/1 https://pages.example/2",
+  );
+  const card = composer
+    .locator("[data-rail-slot]")
+    .filter({ hasText: "Example page" })
+    .first();
+  await expect(card).toBeVisible();
+  const rail = composer.getByRole("list");
+  // The cards lead the row, so the row has to start at the first of them.
+  await expect
+    .poll(async () => {
+      const [cardBox, railBox] = [
+        await card.boundingBox(),
+        await rail.boundingBox(),
+      ];
+      return cardBox.x >= railBox.x;
+    })
+    .toBe(true);
+  expect(await rail.evaluate((row) => row.scrollWidth > row.clientWidth)).toBe(
+    true,
+  );
 });

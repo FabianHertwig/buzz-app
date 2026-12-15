@@ -105,11 +105,19 @@ describe("open target boundary", () => {
     expect(Object.isFrozen(target)).toBe(true);
     expect(() => parseOpenTarget({ ...target, scope: undefined })).toThrow();
   });
-  it("keeps Open in channel's thread context as its own visit", () => {
+  it("keeps a message's channel context as its own visit, with its thread or without", () => {
     const thread = { ...conversation, threadRootId: "C".repeat(64) };
     const target = parseOpenTarget({ ...thread, context: "channel" });
     expect(target).toEqual({ ...parseOpenTarget(thread), context: "channel" });
     expect(targetKey(target)).not.toBe(targetKey(thread));
+    // The message alone, shown in its channel: not the visit that opens its
+    // thread.
+    const alone = parseOpenTarget({ ...conversation, context: "channel" });
+    expect(alone).toEqual({
+      ...parseOpenTarget(conversation),
+      context: "channel",
+    });
+    expect(targetKey(alone)).not.toBe(targetKey(conversation));
   });
   it("opens a saved Shared sessions target as its conversation", () => {
     const target = parseOpenTarget({
@@ -130,6 +138,17 @@ describe("open target boundary", () => {
       Object.isFrozen(target.kind === "conversation" && target.detail),
     ).toBe(true);
     expect(targetKey(target)).not.toBe(targetKey(conversation));
+    // A panel opened in another conversation names it.
+    const moved = parseOpenTarget({
+      ...conversation,
+      detail: { ...detail, target: "nostr:npub1example", channelId: "beta" },
+    });
+    expect(moved.kind === "conversation" && moved.detail).toEqual({
+      target: "nostr:npub1example",
+      rootId: "c".repeat(64),
+      channelId: "beta",
+    });
+    expect(targetKey(moved)).not.toBe(targetKey(target));
     for (const detail of [
       null,
       {},
@@ -137,6 +156,8 @@ describe("open target boundary", () => {
       { target: "x".repeat(4097) },
       { target: "profile:x", rootId: "invalid" },
       { target: "profile:x", action: "delete" },
+      { target: "profile:x", channelId: conversation.channelId },
+      { target: "profile:x", channelId: "with space" },
     ])
       expect(() => parseOpenTarget({ ...conversation, detail })).toThrow();
   });
@@ -176,8 +197,15 @@ describe("open target boundary", () => {
       rootId: "a".repeat(64),
     });
     expect(targetKey(panel)).not.toBe(targetKey(nested));
+    // A thread of another conversation, read over this one, names it.
+    const linked = parseOpenTarget({ ...inline, inlineChannel: "beta" });
+    expect(linked.kind === "conversation" && linked.inlineChannel).toBe("beta");
+    expect(targetKey(linked)).not.toBe(targetKey(inline));
     for (const bad of [
       { inline: "thread" },
+      { inlineChannel: "beta" },
+      { inline: "a".repeat(64), inlineChannel: conversation.channelId },
+      { inline: "a".repeat(64), inlineChannel: "with space" },
       { layer: {} },
       { layer: { messageId: "b".repeat(64), target: "buzz:x" } },
       { layer: { messageId: "b".repeat(64), threadId: "a".repeat(64) } },
@@ -240,8 +268,8 @@ describe("open target boundary", () => {
     { ...conversation, panel: { kind: "members", remove: "someone" } },
     { ...conversation, panel: null },
     { ...conversation, messageId: undefined, threadRootId: "b".repeat(64) },
-    // Context names where a thread's root shows; it needs that root.
-    { ...conversation, context: "channel" },
+    // Context names where a message shows; it needs that message.
+    { ...conversation, messageId: undefined, context: "channel" },
     { ...conversation, threadRootId: "b".repeat(64), context: "timeline" },
     { ...conversation, channelId: "../../other" },
     { version: 1, kind: "page", pluginId: "a/b", pageId: "board" },

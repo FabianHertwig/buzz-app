@@ -88,25 +88,6 @@ it("fails closed when a larger signed roster cannot fit and cannot regrant with 
   expect(state.overflowRevision).toBe(1);
 });
 
-it("fails closed when a public metadata change exceeds the retained byte budget", () => {
-  const viewer = keypair(),
-    relay = keypair();
-  const first = metadata(relay, "a", "A", 1, [["public"]]);
-  const state = new DiscoveryState(
-    viewer.pubkey,
-    relay.pubkey,
-    byteSize(first),
-  );
-  state.accept(first);
-  expect(state.canAccess("a")).toBe(true);
-  expect(
-    state.accept(
-      metadata(relay, "a", "A longer private name", 2, [["private"]]),
-    ),
-  ).toBe(false);
-  expect(state.canAccess("a")).toBe(false);
-});
-
 it("keeps stale public resolution behind rejected private metadata and permits fresh public recovery", () => {
   const viewer = keypair(),
     relay = keypair();

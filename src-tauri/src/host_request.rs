@@ -419,6 +419,92 @@ async fn send_byte_upload(
     .await
 }
 
+/// A raw binary POST to an exact declared HTTPS origin; returns a byte frame.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BytePostRequest {
+    url: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BytePostMetadata {
+    id: String,
+    revision: String,
+    request: BytePostRequest,
+}
+
+#[tauri::command]
+pub(crate) async fn plugin_host_post_bytes(
+    manager: tauri::State<'_, PluginManager>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<tauri::ipc::Response, String> {
+    let entered = tokio::time::Instant::now();
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Host byte post body must be raw bytes".into());
+    };
+    if bytes.len() > MAX_REQUEST_BYTES {
+        return Err("Host request body is too large".into());
+    }
+    let metadata = request
+        .headers()
+        .get("x-buzz-post-bytes")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() <= MAX_UPLOAD_METADATA)
+        .ok_or("Invalid byte post metadata")?;
+    let BytePostMetadata {
+        id,
+        revision,
+        request: post,
+    } = serde_json::from_str(metadata).map_err(|_| "Invalid byte post metadata")?;
+    if id.is_empty() || id.len() > 256 || revision.is_empty() || revision.len() > 128 {
+        return Err("Invalid byte post metadata".into());
+    }
+    let deadline = request_deadline(post.timeout_ms)?;
+    let (url, _, headers) = validate_request(&HostRequest {
+        url: post.url,
+        method: "POST".into(),
+        headers: post.headers,
+        body: None,
+        timeout_ms: post.timeout_ms,
+    })?;
+    let end = entered + deadline;
+    let operation = async {
+        let _place = crate::host_files::byte_admission(end).await?;
+        let grants = byte_grants(manager.clone(), &id, &revision).await?;
+        if !allows_origin(&grants, &url) {
+            return Err("Host request origin is not declared".into());
+        }
+        let (status, response_headers, response_bytes) =
+            send_post_bytes(url.clone(), headers, bytes.clone(), deadline).await?;
+        let grants = byte_grants(manager, &id, &revision).await?;
+        if !allows_origin(&grants, &url) {
+            return Err("Host request origin is not declared".into());
+        }
+        byte_frame(status, response_headers, response_bytes).map(tauri::ipc::Response::new)
+    };
+    tokio::time::timeout_at(end, operation)
+        .await
+        .map_err(|_| "Host byte request timed out")?
+}
+
+async fn send_post_bytes(
+    url: reqwest::Url,
+    headers: HeaderMap,
+    bytes: Vec<u8>,
+    deadline: Duration,
+) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
+    let post = client(false)?
+        .post(url)
+        .headers(headers)
+        .body(bytes)
+        .timeout(deadline);
+    read_bytes(post, MAX_RESPONSE_BYTES).await
+}
+
 /// A GET with no caller headers or body; byte limits apply to actual chunks.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -881,11 +967,12 @@ pub(crate) fn client(protected: bool) -> Result<&'static reqwest::Client, String
             .user_agent(crate::relay::user_agent())
             .redirect(reqwest::redirect::Policy::none());
         if protected {
-            // No idle connections, so each one-time request opens its own
-            // (reqwest is built without HTTP/2, so none are shared either).
+            // No idle connections and no HTTP/2 multiplexing, so each
+            // one-time request opens its own connection.
             builder
                 .retry(reqwest::retry::never())
                 .pool_max_idle_per_host(0)
+                .http1_only()
         } else {
             // A connection idle across sleep may be dead; open a new one.
             builder.pool_idle_timeout(Duration::from_secs(30))

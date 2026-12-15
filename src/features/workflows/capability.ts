@@ -1,4 +1,5 @@
 import { WORKFLOW_CHANNEL_BATCH, WORKFLOW_DEFINITION_LIMIT } from "./queries";
+import { ReadError, readErrorKind } from "../relay/errors";
 import type { EventData } from "../relay/events";
 import type { RelayReader } from "../relay/reader";
 import type { ProfileQueries } from "../relay/profile-directory";
@@ -116,6 +117,7 @@ export function createWorkflows({
     dispose(): void;
   }>();
   const listeners = new Set<() => void>();
+  const reconnects = new Set<() => void>();
   type Result = {
     outcome: WorkflowOperation["outcome"];
     runId?: string;
@@ -265,6 +267,7 @@ export function createWorkflows({
           data: snapshot.data,
           error:
             "Connection interrupted. Refresh to check current workflow data; your draft is retained.",
+          cause: "interrupted",
         });
       },
       emit,
@@ -330,7 +333,7 @@ export function createWorkflows({
             accept?.(data);
             emit();
           })
-          .catch(() => {
+          .catch((error: unknown) => {
             if (
               closed ||
               disposed ||
@@ -338,10 +341,23 @@ export function createWorkflows({
               owned.signal.aborted
             )
               return;
+            const kind = readErrorKind(error);
+            const retryAfterMs =
+              error instanceof ReadError ? error.retryAfterMs : undefined;
+            const access = kind === "denied" || !accessible();
+            // A later view must ask the relay, not reuse what was readable.
+            if (access) invalidateDefinitionCache();
             snapshot = Object.freeze({
               status: "error",
               data: empty,
               error: "Couldn't read workflow data. Try again.",
+              ...(access
+                ? { cause: "access" as const }
+                : kind === "cancelled"
+                  ? { cause: "interrupted" as const }
+                  : retryAfterMs
+                    ? { cause: "paused" as const, retryAfterMs }
+                    : {}),
             });
             emit();
           })
@@ -423,6 +439,12 @@ export function createWorkflows({
   const capability = Object.freeze<WorkflowCapability>({
     availability,
     permissions,
+    onReconnect(listener) {
+      reconnects.add(listener);
+      return () => {
+        reconnects.delete(listener);
+      };
+    },
     definitions(channelId) {
       const aggregate = typeof channelId !== "string";
       const channelIds =
@@ -647,12 +669,16 @@ export function createWorkflows({
           "Only the author or their verified agent owner can delete this workflow",
         );
     },
-    receipt(event: EventData, message: string | undefined) {
+    receipt(event: EventData, message: string | undefined, refusal?: string) {
       if (closed || !receiptInterest.delete(event.id)) return;
       if (event.kind !== 46020) invalidateDefinitionCache();
       if (message === undefined) {
-        if (results.get(event.id)?.outcome !== "succeeded")
-          results.delete(event.id);
+        // The relay's reason lives here for this session; the journal keeps fixed copy.
+        if (results.get(event.id)?.outcome !== "succeeded") {
+          if (refusal)
+            results.set(event.id, { outcome: "rejected", error: refusal });
+          else results.delete(event.id);
+        }
         rebuild();
         return;
       }
@@ -712,6 +738,9 @@ export function createWorkflows({
       for (const owned of views) owned.interrupt();
       for (const owned of views) owned.emit();
     },
+    reconnect() {
+      for (const listener of reconnects) notify(listener);
+    },
     clear() {
       invalidateDefinitionCache();
       results.clear();
@@ -733,6 +762,7 @@ export function createWorkflows({
       stop?.();
       rebuild();
       listeners.clear();
+      reconnects.clear();
     },
   };
 }

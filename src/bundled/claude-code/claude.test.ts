@@ -5,8 +5,18 @@ import {
   createLocalAgentActivity,
   stepText,
 } from "../../features/agents/local-activity";
+import { mcpFailureNote, mcpFailures } from "../../features/agents/mcp-servers";
 import type { AgentHandle } from "../../features/agents/service";
 import { ClaudeProcess, stepLabel } from "./claude";
+vi.mock("../../features/agents/mcp-servers", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("../../features/agents/mcp-servers")
+  >()),
+  // The value of `docs`'s Authorization, in slot 00…a1.
+  mcpValues: async () => ({
+    BUZZMCP_00000000000000A1_417574686F72697A6174696F6E: "Bearer s3cret",
+  }),
+}));
 import {
   backgroundTasks,
   type FakeClaude,
@@ -14,6 +24,9 @@ import {
   flush,
   sessionState,
 } from "./claude-testing";
+
+// A variable reference as Claude's config writes it, which it expands.
+const REF = `$${"{TOKEN}"}`;
 
 const launch = {
   cwd: "~/.buzz",
@@ -40,6 +53,7 @@ it("starts Claude as the SDK does and initializes it with the system prompt", as
     "off",
     "--thinking-display",
     "summarized",
+    "--strict-mcp-config",
     "--permission-mode",
     "bypassPermissions",
     "--model",
@@ -1107,6 +1121,151 @@ it("cancels a Buzz tool that is still running when its process stops", async () 
   expect(signals[0]?.aborted).toBe(false);
   await claude.kill();
   expect(signals[0]?.aborted).toBe(true);
+});
+
+it("tells a new turn which of the agent's servers failed to start, waiting while one starts", async () => {
+  const { spawn, processes } = fakeSpawn();
+  const agent = { pubkey: "ef".repeat(32), relay: "wss://relay" };
+  const mcp = {
+    servers: [
+      {
+        name: "docs",
+        enabled: true,
+        slot: "00000000000000a1",
+        transport: "http" as const,
+        url: "https://docs.test/mcp",
+        headers: ["Authorization"],
+      },
+    ],
+    enabledInherited: [],
+  };
+  const claude = await ClaudeProcess.start(spawn, {
+    ...launch,
+    tools: vi.fn(),
+    mcp,
+    agent,
+  });
+  const fake = processes[0];
+  if (!fake) throw new Error("no process");
+  const config = { headers: { Authorization: "Bearer s3cret" } };
+  fake.mcpServers = [{ name: "docs", status: "pending", config }];
+  setTimeout(() => {
+    fake.mcpServers = [
+      {
+        name: "docs",
+        status: "failed",
+        error: "401 Bearer s3cret: ECONNREFUSED",
+        config,
+      },
+      { name: "github", status: "failed", error: "the user's own" },
+    ];
+  }, 200);
+  const failed = { docs: "401 [redacted]: ECONNREFUSED" };
+  expect(await claude.mcpNote()).toBe(mcpFailureNote(failed));
+  expect(mcpFailures(agent.pubkey)).toEqual(failed);
+});
+
+it("asks again when its init says a server did not connect", async () => {
+  const { spawn, processes } = fakeSpawn();
+  const agent = { pubkey: "ab".repeat(32), relay: "wss://relay" };
+  const mcp = {
+    servers: [
+      {
+        name: "docs",
+        enabled: true,
+        slot: "00000000000000a1",
+        transport: "http" as const,
+        url: "https://docs.test/mcp",
+        headers: [],
+      },
+    ],
+    enabledInherited: [],
+  };
+  await ClaudeProcess.start(spawn, { ...launch, tools: vi.fn(), mcp, agent });
+  const fake = processes[0];
+  if (!fake) throw new Error("no process");
+  fake.mcpServers = [{ name: "docs", status: "failed", error: "late" }];
+  fake.emit({
+    type: "system",
+    subtype: "init",
+    session_id: "s",
+    mcp_servers: [{ name: "docs", status: "failed" }],
+  });
+  await vi.waitFor(() =>
+    expect(mcpFailures(agent.pubkey)).toEqual({ docs: "late" }),
+  );
+});
+
+it("asks for the values of only the servers in its config that have some", async () => {
+  const { spawn, processes } = fakeSpawn();
+  const server = (name: string, slot: string, headers: string[]) => ({
+    name,
+    enabled: true,
+    slot,
+    transport: "http" as const,
+    url: `https://${name}.test/mcp`,
+    headers,
+  });
+  const mcp = {
+    servers: [
+      server("docs", "00000000000000a1", ["TOKEN"]),
+      server("open", "00000000000000b2", []),
+    ],
+    enabledInherited: [],
+  };
+  const tools = vi.fn();
+  await ClaudeProcess.start(spawn, { ...launch, tools, mcp });
+  // Without the Buzz tools it takes no `--mcp-config`, so no values.
+  await ClaudeProcess.start(spawn, { ...launch, mcp });
+  expect(processes[0]?.options.mcpSlots).toEqual(["00000000000000A1"]);
+  expect(processes[1]?.options).not.toHaveProperty("mcpSlots");
+});
+
+it("starts none of Claude's own MCP servers but those the agent turned on, from a file only the user reads", async () => {
+  const { spawn, processes } = fakeSpawn();
+  const written: Record<string, unknown>[] = [];
+  const removed: string[] = [];
+  const github = {
+    command: "gh-mcp",
+    env: { GITHUB_TOKEN: REF, PLAIN: "s3cret" },
+  };
+  const started = (enabledInherited: string[]) =>
+    ClaudeProcess.start(spawn, {
+      ...launch,
+      tools: vi.fn(),
+      mcp: { servers: [], enabledInherited },
+      nativeMcp: async () => ({
+        servers: [],
+        definitions: {
+          github,
+          other: { command: "other" },
+          "plugin:tools:db": { command: "/plugins/tools/db" },
+        },
+        print: () => "",
+      }),
+      mcpFile: async (config) => {
+        written.push(config);
+        return {
+          path: "/private/mcp.json",
+          remove: async () => void removed.push("/private/mcp.json"),
+        };
+      },
+    });
+  await started([]);
+  await started(["github"]);
+  const [none, one] = processes.map((p) => p.options.args ?? []);
+  expect(none).toContain("--strict-mcp-config");
+  expect(none).not.toContain("/private/mcp.json");
+  expect(one).toContain("--strict-mcp-config");
+  expect(one?.[one.indexOf("/private/mcp.json") - 1]).toBe("--mcp-config");
+  // Copied as the config has it; no value reaches the command line. A
+  // plugin's server, which strict mode keeps from starting itself, too.
+  expect(written).toEqual([{ mcpServers: { github } }]);
+  expect(one?.join(" ")).not.toContain("/plugins/tools/db");
+  expect(one?.join(" ")).not.toContain("s3cret");
+  expect(one).not.toContain("--disallowedTools");
+  processes[1]?.exit(0);
+  await vi.waitFor(() => expect(removed).toEqual(["/private/mcp.json"]));
 });
 
 it("serves the Buzz tools over the pipe and ends a turn on a final send or subthread reply", async () => {

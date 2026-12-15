@@ -23,6 +23,7 @@ import type { Identity } from "../features/identity/service";
 import type {
   FederatedIdentity,
   SessionSnapshot,
+  SignInEnding,
 } from "../features/federated-identity/service";
 import { IdentitySettings } from "./IdentitySettings";
 import { FOLLOW_MS, SETTLED_MS } from "./landing";
@@ -69,7 +70,7 @@ const at = (seq: number, progress: Progress, builderlab = true) =>
   }) as BackupStatus;
 
 /** The real status store over a native side that answers `initial` and records its watcher. */
-function backupHost(initial: BackupStatus) {
+function backupHost(initial: BackupStatus, automatic: boolean | null = null) {
   const watchers: { onmessage: (status: BackupStatus) => void }[] = [];
   const send = vi.fn(
     async (
@@ -90,10 +91,17 @@ function backupHost(initial: BackupStatus) {
     pubkey,
     automatic,
   }));
+  const getBackupChoice = vi.fn(async () => ({
+    available: true,
+    pubkey: viewer,
+    automatic,
+  }));
   return {
+    send,
     identity: {
       exportKey: vi.fn(),
       backup: store,
+      getBackupChoice,
       setBackupChoice,
     } as unknown as Identity,
     setBackupChoice,
@@ -104,13 +112,19 @@ function backupHost(initial: BackupStatus) {
   };
 }
 
-const renderBackup = (initial: BackupStatus, openBuilderlab?: () => void) => {
-  const host = backupHost(initial);
+const renderBackup = (
+  initial: BackupStatus,
+  openBuilderlab?: () => void,
+  automatic: boolean | null = null,
+  builderlabIdentity?: FederatedIdentity,
+) => {
+  const host = backupHost(initial, automatic);
   render(
     <IdentitySettings
       viewer={viewer}
       identity={host.identity}
       openBuilderlab={openBuilderlab}
+      builderlabIdentity={builderlabIdentity}
     />,
   );
   return host;
@@ -146,6 +160,33 @@ function accountFixture(initial: BackupStatus) {
       ),
   };
 }
+
+// The session is live, so a retry would send it again: signing in again asks
+// for credentials, then retries.
+it("offers Sign in again for a backup that needs a fresh authentication, then retries", async () => {
+  vi.stubEnv("VITE_BUZZ_BUILDERLAB_URL", "https://builderlab.example");
+  const signIn = vi.fn(async () => ({}) as never);
+  const host = backupHost(
+    at(1, { status: "failed", kind: "reauthentication_required" }),
+  );
+  const fi = federatedFixture();
+  fi.service.signIn = signIn;
+  render(
+    <IdentitySettings
+      viewer={viewer}
+      identity={host.identity}
+      federatedIdentity={fi.service}
+    />,
+  );
+  await host.settled();
+  await showKeyDetails();
+  expect(screen.queryByRole("button", { name: "Retry backup" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Sign in again" }));
+  expect(signIn).toHaveBeenCalledExactlyOnceWith({ forceLogin: true });
+  await waitFor(() =>
+    expect(host.send).toHaveBeenCalledWith("nsec_backup_retry"),
+  );
+});
 
 const backupRow = () => screen.queryByText("Key backup");
 const description = () => screen.getByText("Back up this key to Builderlab");
@@ -319,6 +360,180 @@ it("shows the organization account and signs out of it once", async () => {
   await confirmProviderSignOut("Sign out of organization");
   expect(h.service.signOut).toHaveBeenCalledTimes(1);
   expect(await screen.findByRole("button", { name: "Sign in" })).toBeVisible();
+});
+
+const tenEvents: SignInEnding[] = [
+  { at: "2026-01-01T07:00:00Z", reason: "signed-out", failure: null },
+  {
+    at: "2026-01-01T07:30:00Z",
+    reason: "ended-by-server",
+    failure: "reauthentication-required",
+  },
+  {
+    at: "2026-01-02T08:00:00Z",
+    reason: "not-confirmed",
+    failure: "network-timeout",
+  },
+  // A code Settings has no sentence for keeps the label alone.
+  {
+    at: "2026-01-02T08:30:00Z",
+    reason: "not-confirmed",
+    failure: "storage-corrupt",
+  },
+  { at: "2026-01-03T09:00:00Z", reason: "expired", failure: null },
+  {
+    at: "2026-01-03T09:30:00Z",
+    reason: "not-confirmed",
+    failure: "clock-unavailable",
+  },
+  { at: "2026-01-04T10:00:00Z", reason: "already-ended", failure: null },
+  {
+    at: "2026-01-05T11:00:00Z",
+    reason: "not-confirmed",
+    failure: "storage-busy",
+  },
+  {
+    at: "2026-01-06T12:00:00Z",
+    reason: "unusable",
+    failure: "dpop-refused",
+  },
+  { at: "2026-01-07T13:00:00Z", reason: "expired", failure: null },
+];
+
+it("lists recent sign-in events closed, after the account's actions, newest first", async () => {
+  const h = federatedFixture();
+  h.publish({
+    status: "reauthentication-required",
+    failure: "reauthentication-required",
+    endings: tenEvents,
+  });
+  render(<IdentitySettings viewer={viewer} federatedIdentity={h.service} />, {
+    wrapper: ToastProvider,
+  });
+  const events = screen.getByRole("group", { name: "Recent sign-in events" });
+  expect(events.tagName).toBe("DETAILS");
+  expect(events).not.toHaveAttribute("open");
+  // Below the account's status and its recovery action, inside its article.
+  const action = screen.getByRole("button", { name: "Sign in" });
+  expect(events.closest("article")).toBe(action.closest("article"));
+  expect(
+    action.compareDocumentPosition(events) & Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  const summary = within(events).getByText("Recent sign-in events");
+  expect(summary.tagName).toBe("SUMMARY");
+  // jsdom has no keyboard activation for a summary: the browser spec
+  // (sign-in-events.spec.mjs) opens it with Enter and Space.
+  const user = userEvent.setup();
+  await user.click(summary);
+  expect(events).toHaveAttribute("open");
+  // Named outright: WebKit drops the implicit role of an unstyled list.
+  expect(within(events).getByRole("list")).toHaveAttribute("role", "list");
+  const rows = within(events).getAllByRole("listitem");
+  expect(rows.map((row) => row.textContent)).toEqual([
+    expect.stringMatching(/^Sign-in expiredRecorded .+$/),
+    expect.stringMatching(
+      /^Saved sign-in couldn’t be usedRecorded .+The server didn’t accept this computer’s secure key\.$/,
+    ),
+    expect.stringMatching(
+      /^Sign-in check couldn’t finishRecorded .+Secure storage was busy\.$/,
+    ),
+    expect.stringMatching(/^Sign-in endedRecorded .+$/),
+    expect.stringMatching(
+      /^Sign-in check couldn’t finishRecorded .+Buzz couldn’t read this device’s clock\.$/,
+    ),
+    expect.stringMatching(/^Sign-in expiredRecorded .+$/),
+    expect.stringMatching(/^Sign-in check couldn’t finishRecorded [^.]+$/),
+    expect.stringMatching(
+      /^Sign-in check couldn’t finishRecorded .+The sign-in check took too long\.$/,
+    ),
+    expect.stringMatching(/^The server ended this sign-inRecorded .+$/),
+    expect.stringMatching(/^Signed out on this deviceRecorded .+$/),
+  ]);
+  // Each time keeps its machine-readable value.
+  expect(rows[0]?.querySelector("time")).toHaveAttribute(
+    "dateTime",
+    "2026-01-07T13:00:00Z",
+  );
+  await user.click(summary);
+  expect(events).not.toHaveAttribute("open");
+});
+
+it("shows no sign-in history when there are no events", () => {
+  const h = federatedFixture();
+  h.publish({ status: "signed-in", email: "a@example.com", endings: [] });
+  render(<IdentitySettings viewer={viewer} federatedIdentity={h.service} />, {
+    wrapper: ToastProvider,
+  });
+  expect(screen.getByText("a@example.com")).toBeVisible();
+  expect(screen.queryByText("Recent sign-in events")).toBeNull();
+  expect(
+    screen.queryByRole("group", { name: "Recent sign-in events" }),
+  ).toBeNull();
+});
+
+// Each code a check can stop on has its own detail and advice beside Check
+// again. Network and clock checks ran on a saved record; a storage failure
+// can come before Buzz knows whether one is saved.
+const SAVED = "Your sign-in is still saved on this device.";
+const UNCHECKED = "Buzz couldn’t check for a saved sign-in on this device.";
+it.each([
+  [
+    "network-unavailable",
+    SAVED,
+    "Buzz couldn’t complete the check with the sign-in server. Check your connection, then choose Check again.",
+  ],
+  [
+    "network-timeout",
+    SAVED,
+    "The sign-in check took too long. Check your connection, then choose Check again.",
+  ],
+  [
+    "clock-unavailable",
+    SAVED,
+    "Buzz couldn’t read this device’s clock. Check your device’s date and time settings, then choose Check again.",
+  ],
+  [
+    "storage-unavailable",
+    UNCHECKED,
+    "Buzz couldn’t access secure storage. Check your system’s credential permissions, then choose Check again.",
+  ],
+  [
+    "storage-busy",
+    UNCHECKED,
+    "Secure storage was busy. Close another Buzz instance, then choose Check again.",
+  ],
+])("explains a %s check beside Check again", (failure, saved, text) => {
+  const h = federatedFixture();
+  h.publish({ status: "unavailable", failure });
+  render(<IdentitySettings viewer={viewer} federatedIdentity={h.service} />, {
+    wrapper: ToastProvider,
+  });
+  expect(screen.getByRole("alert")).toHaveTextContent(`${saved} ${text}`);
+  expect(screen.getByRole("button", { name: "Check again" })).toBeVisible();
+});
+
+// The check that couldn't finish is the newest event: its history stays
+// beside Check again, though no account card is shown.
+it("lists recent sign-in events beside Check again", async () => {
+  const h = federatedFixture();
+  h.publish({
+    status: "unavailable",
+    failure: "storage-busy",
+    endings: tenEvents,
+  });
+  render(<IdentitySettings viewer={viewer} federatedIdentity={h.service} />, {
+    wrapper: ToastProvider,
+  });
+  const check = screen.getByRole("button", { name: "Check again" });
+  const events = screen.getByRole("group", { name: "Recent sign-in events" });
+  expect(events).not.toHaveAttribute("open");
+  expect(
+    check.compareDocumentPosition(events) & Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  await userEvent
+    .setup()
+    .click(within(events).getByText("Recent sign-in events"));
+  expect(within(events).getAllByRole("listitem")).toHaveLength(10);
 });
 
 it("only shows renewal and expiry within seven days, with the default caret and guarded sign-out", async () => {
@@ -615,10 +830,9 @@ it.each([
   },
 );
 
-// Signing in is on this page, and consent is the row's own Sync; retrying
-// failures need a new sign-in, and the rest have no fix on Builderlab's page.
+// Consent is the row's own Sync; retrying failures need a new sign-in, and
+// the rest have no fix on Builderlab's page.
 it.each([
-  { status: "waiting", reason: "no_session" },
   { status: "waiting", reason: "no_consent" },
   { status: "idle" },
   { status: "running" },
@@ -642,6 +856,117 @@ it.each([
   const badge = screen.getByRole("region", { name: "Your Buzz ID" });
   expect(badge).toBeVisible();
   expect(within(badge).queryByRole("button", builderlab)).toBeNull();
+});
+
+// An old key that was never backed up, launched signed out of Builderlab:
+// native stays idle, as it does after any launch with no session.
+it("asks a key with no sign-in and no saved choice to sign in to Builderlab to back it up", async () => {
+  vi.stubEnv("VITE_BUZZ_BUILDERLAB_URL", "https://builderlab.example");
+  const openBuilderlab = vi.fn();
+  const fi = federatedFixture();
+  fi.publish({ status: "restoring" });
+  const host = renderBackup(
+    at(1, { status: "idle" }),
+    openBuilderlab,
+    null,
+    fi.service,
+  );
+  await host.settled();
+  const badge = within(screen.getByRole("region", { name: "Your Buzz ID" }));
+  // A sign-in still being restored may yet start a pass.
+  expect(badge.queryByText(/Backup not confirmed/)).toBeNull();
+  act(() => fi.publish({ status: "signed-out" }));
+  expect(await badge.findByText(/Backup not confirmed/)).toBeVisible();
+  const user = userEvent.setup();
+  await user.click(await badge.findByRole("button", { name: "Back up" }));
+  const message =
+    "This device hasn’t backed up your key. Sign in to Builderlab to back it up.";
+  const sentence = await screen.findByText(
+    (_, el) => el?.tagName === "P" && el.textContent === message,
+  );
+  expect(screen.queryByRole("button", { name: "Retry backup" })).toBeNull();
+  await user.click(within(sentence).getByRole("button", builderlab));
+  expect(openBuilderlab).toHaveBeenCalledOnce();
+  // Signing in reaches consent, which only the person's answer gives.
+  host.push(at(2, { status: "waiting", reason: "no_consent" }));
+  expect(await screen.findByRole("button", sync)).toBeVisible();
+  expect(host.setBackupChoice).not.toHaveBeenCalled();
+});
+
+it("doesn't offer Back up where this build offers no backup to sign in for", async () => {
+  // No Builderlab URL: the card's back has nothing to show, so neither does the badge.
+  const host = renderBackup(
+    at(1, { status: "waiting", reason: "no_session" }),
+    vi.fn(),
+  );
+  await host.settled();
+  await waitFor(() => expect(host.identity.getBackupChoice).toHaveBeenCalled());
+  const badge = within(screen.getByRole("region", { name: "Your Buzz ID" }));
+  expect(badge.getByRole("button", { name: "Save a copy" })).toBeVisible();
+  expect(badge.queryByRole("button", { name: "Back up" })).toBeNull();
+});
+
+it("reads the saved choice again on each sign-out, never an earlier answer", async () => {
+  vi.stubEnv("VITE_BUZZ_BUILDERLAB_URL", "https://builderlab.example");
+  const host = renderBackup(
+    at(1, { status: "waiting", reason: "no_session" }),
+    vi.fn(),
+  );
+  await host.settled();
+  await showKeyDetails();
+  const badge = within(screen.getByRole("region", { name: "Your Buzz ID" }));
+  expect(await badge.findByRole("button", builderlab)).toBeVisible();
+  // Signed in, then out again; this time the choice can't be read.
+  host.push(at(2, { status: "waiting", reason: "no_consent" }));
+  vi.mocked(host.identity.getBackupChoice).mockRejectedValue(
+    new Error("unavailable"),
+  );
+  host.push(at(3, { status: "waiting", reason: "no_session" }));
+  expect(
+    await badge.findByText("Sign in to Builderlab to back up your key"),
+  ).toBeVisible();
+  expect(badge.queryByRole("button", builderlab)).toBeNull();
+});
+
+it("never asks a key whose saved choice is no to sign in to back it up", async () => {
+  vi.stubEnv("VITE_BUZZ_BUILDERLAB_URL", "https://builderlab.example");
+  const host = renderBackup(
+    at(1, { status: "waiting", reason: "no_session" }),
+    vi.fn(),
+    false,
+  );
+  await host.settled();
+  const badge = within(screen.getByRole("region", { name: "Your Buzz ID" }));
+  await waitFor(() => expect(host.identity.getBackupChoice).toHaveBeenCalled());
+  expect(badge.getByRole("button", { name: "Save a copy" })).toBeVisible();
+  await showKeyDetails();
+  expect(badge.queryByText(/Sign in to Builderlab/)).toBeNull();
+  expect(badge.queryByRole("button", builderlab)).toBeNull();
+});
+
+it("still asks an organization-managed key to sign in after a saved no", async () => {
+  // Managed builds back up every key and ignore the saved choice.
+  vi.stubEnv("VITE_BUZZ_BUILDERLAB_URL", "https://builderlab.example");
+  const status = at(1, { status: "waiting", reason: "no_session" });
+  const host = renderBackup(
+    {
+      ...status,
+      management: {
+        pubkey: viewer,
+        policy: "organization-managed",
+        initialBackupConfirmed: false,
+      },
+    } as BackupStatus,
+    vi.fn(),
+    false,
+  );
+  await host.settled();
+  await showKeyDetails();
+  const badge = within(screen.getByRole("region", { name: "Your Buzz ID" }));
+  expect(
+    await badge.findByText(/This device hasn’t backed up your key/),
+  ).toBeVisible();
+  expect(badge.getByRole("button", builderlab)).toBeVisible();
 });
 
 it("names Builderlab as plain text where Settings can't open it", async () => {
@@ -731,7 +1056,13 @@ it("a key with no receipt here that the account shows backed up says nothing abo
   );
   fi.request.mockImplementation(async ({ path }) => accountResponse(path));
   mount();
-  await waitFor(() => expect(fi.request).toHaveBeenCalledTimes(2));
+  await waitFor(() =>
+    expect(
+      fi.request.mock.calls.filter(([{ path }]) =>
+        path.endsWith("/nsec-backups/status"),
+      ),
+    ).toHaveLength(1),
+  );
   await act(async () => {
     await Promise.allSettled(
       fi.request.mock.results.map((result) => result.value),
@@ -901,7 +1232,13 @@ it("shows a confirmed key as backed up when the account read fails", async () =>
   const { fi, mount } = accountFixture(confirmedAt(1, { status: "idle" }));
   fi.request.mockRejectedValue(new Error("Offline"));
   mount();
-  await waitFor(() => expect(fi.request).toHaveBeenCalledTimes(2));
+  await waitFor(() =>
+    expect(
+      fi.request.mock.calls.filter(([{ path }]) =>
+        path.endsWith("/nsec-backups/status"),
+      ),
+    ).toHaveLength(1),
+  );
   await act(async () => {
     await Promise.allSettled(
       fi.request.mock.results.map((result) => result.value),
@@ -951,7 +1288,13 @@ it.each([
       accountResponse(path, linked, backups),
     );
     mount();
-    await waitFor(() => expect(fi.request).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(
+        fi.request.mock.calls.filter(([{ path }]) =>
+          path.endsWith("/nsec-backups/status"),
+        ),
+      ).toHaveLength(1),
+    );
     await act(async () => {
       await Promise.allSettled(
         fi.request.mock.results.map((result) => result.value),
@@ -972,7 +1315,7 @@ it.each([
 it.each([
   [
     { status: "waiting", reason: "no_session" },
-    "Sign in to Builderlab to back up your key",
+    "This device hasn’t backed up your key. Sign in to Builderlab to back it up.",
   ],
   ...(["not_offered", "invalid_service", "refused"] as const).map(
     (kind) =>
@@ -1129,13 +1472,14 @@ it("names as using a server only the communities that require its sign-in", asyn
     { wrapper: ToastProvider },
   );
   expect(await screen.findByRole("img", { name: "kalvin" })).toBeVisible();
+  await waitFor(() =>
+    expect(screen.queryByRole("img", { name: "will" })).toBeNull(),
+  );
+  expect(screen.getByRole("img", { name: "kalvin" })).toBeVisible();
   expect(communityRequiresSignIn.mock.calls.map(([relay]) => relay)).toEqual([
     "https://will.communities.buzz.xyz",
     "https://kalvin.communities.buzz.xyz",
   ]);
-  await waitFor(() =>
-    expect(screen.queryByRole("img", { name: "will" })).toBeNull(),
-  );
 });
 
 it("keeps the first server's sign-in row when no server is signed in", async () => {
@@ -1386,8 +1730,6 @@ function probedScrollport() {
     scrollIntoView,
     /** Whether the whole section shows, its bottom at or above the port's. */
     shown: () => layout.height - layout.top <= 649,
-    /** Everything a live observer watches. */
-    observed: () => [...observers.values()].flatMap(({ nodes }) => [...nodes]),
     /** Live observers of the section: the landing's; the badge has its own. */
     observing: () => {
       const section = port.querySelector(SECTION);
@@ -1428,7 +1770,7 @@ function landedSignIn(servers: () => Promise<readonly SessionSnapshot[]>) {
   block.publish({ status: "signed-in", email: "will@acme.example" });
   const scroll = probedScrollport();
   const container = scroll.port.appendChild(document.createElement("div"));
-  const { unmount } = render(
+  render(
     <IdentitySettings
       viewer={viewer}
       federatedIdentity={root}
@@ -1438,7 +1780,7 @@ function landedSignIn(servers: () => Promise<readonly SessionSnapshot[]>) {
     />,
     { container, wrapper: ToastProvider },
   );
-  return { block, scroll, container, unmount };
+  return { block, scroll };
 }
 
 it.each([
@@ -1536,24 +1878,6 @@ it("follows the layout no more once focus moves on from Community sign-ins", asy
   }
 });
 
-it("watches only what resizes inside the scrollport, and lets go when Identity unmounts", () => {
-  const { scroll, container, unmount } = landedSignIn(
-    () => new Promise(() => {}),
-  );
-  try {
-    const observed = scroll.observed();
-    expect(observed).toContain(
-      screen.getByRole("region", { name: "Community sign-ins" }),
-    );
-    expect(observed).toContain(container);
-    expect(observed).not.toContain(scroll.port);
-    unmount();
-    expect(scroll.observing()).toBe(0);
-  } finally {
-    scroll.restore();
-  }
-});
-
 it("follows the layout until it holds still for SETTLED_MS, then lands Community sign-ins no more", async () => {
   vi.useFakeTimers();
   const { scroll } = landedSignIn(() => new Promise(() => {}));
@@ -1644,6 +1968,50 @@ it("keeps a per-server sign-out that native couldn't finish visible, named, with
   expect(pub.service.signOut).toHaveBeenCalledTimes(2);
   expect(screen.queryByRole("alert")).toBeNull();
   expect(block.service.signOut).not.toHaveBeenCalled();
+});
+
+it("keeps a server's recent sign-in events beside its unfinished sign-out", async () => {
+  const { block, pub, root, servers } = twoServers();
+  block.publish({ status: "signed-in", email: "will@acme.example" });
+  pub.publish({ status: "signed-in", email: "will@example.com" });
+  const endings = [
+    { at: "2026-01-06T12:00:00Z", reason: "expired", failure: null },
+  ] as const;
+  vi.mocked(pub.service.signOut).mockImplementation(async () => {
+    pub.publish({
+      status: "unavailable",
+      failure: "storage-denied",
+      cleanup: true,
+      endings: [...endings],
+    });
+    return pub.service.snapshot();
+  });
+  render(
+    <IdentitySettings
+      viewer={viewer}
+      federatedIdentity={root}
+      memberships={memberships}
+      servers={servers}
+    />,
+    { wrapper: ToastProvider },
+  );
+  await confirmProviderSignOut("Sign out of app.builderlab.xyz");
+  const alert = await screen.findByRole("alert");
+  // Its card is gone; its events stay, after Try again.
+  const events = screen.getByRole("group", { name: "Recent sign-in events" });
+  const retry = screen.getByRole("button", { name: "Try again" });
+  expect(events.parentElement).toBe(alert.parentElement);
+  expect(
+    retry.compareDocumentPosition(events) & Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  await userEvent
+    .setup()
+    .click(within(events).getByText("Recent sign-in events"));
+  expect(within(events).getAllByRole("listitem")).toHaveLength(1);
+  // The server still signed in keeps its own card, and lists none here.
+  expect(
+    screen.getAllByRole("group", { name: "Recent sign-in events" }),
+  ).toHaveLength(1);
 });
 
 it("restores an unfinished per-server sign-out's Try again when Settings opens again", async () => {
@@ -1744,7 +2112,7 @@ it("shows the first server's failed restore as its own recovery text", async () 
     await listed.mock.results[0]?.value;
   });
   expect(screen.getByRole("alert")).toHaveTextContent(
-    /^Buzz couldn’t check your saved sign-in\. Check your connection, then choose Check again\.$/,
+    /^Your sign-in is still saved on this device\. Buzz couldn’t complete the check with the sign-in server\. Check your connection, then choose Check again\.$/,
   );
   // Neither a sign-out retry nor a sign-in while the record is unchecked:
   // only a check that retries the restore and keeps the record.
@@ -1762,7 +2130,7 @@ it("shows the first server's failed restore as its own recovery text", async () 
   expect(block.service.recheck).toHaveBeenCalledOnce();
   // A check that fails again keeps its recovery text and its button.
   expect(await screen.findByRole("alert")).toHaveTextContent(
-    /^Buzz couldn’t check your saved sign-in\. Check your connection, then choose Check again\.$/,
+    /^Your sign-in is still saved on this device\. Buzz couldn’t complete the check with the sign-in server\. Check your connection, then choose Check again\.$/,
   );
   expect(
     within(card).getByRole("button", { name: "Check again" }),
@@ -1786,10 +2154,11 @@ it("shows only the account's linked backed-up key when it differs from this devi
   expect(screen.queryByText(/Last active|Checking activity/)).toBeNull();
   expect(screen.queryByRole("radio")).toBeNull();
   // Reads only: nothing that could unlink a key.
-  expect(fi.request.mock.calls.map(([{ path }]) => path)).toEqual([
-    expect.stringMatching(/\/nostr-identities\/current$/),
-    expect.stringMatching(/\/nsec-backups\/status$/),
-  ]);
+  expect(
+    fi.request.mock.calls.every(([{ path }]) =>
+      /\/(?:nostr-identities\/current|nsec-backups\/status)$/.test(path),
+    ),
+  ).toBe(true);
 });
 
 it("rechecks the account after backup completes without adding a duplicate same-key row", async () => {
@@ -1799,12 +2168,24 @@ it("rechecks the account after backup completes without adding a duplicate same-
     accountResponse(path, viewer, backups),
   );
   mount();
-  await waitFor(() => expect(fi.request).toHaveBeenCalledTimes(2));
+  await waitFor(() =>
+    expect(
+      fi.request.mock.calls.filter(([{ path }]) =>
+        path.endsWith("/nsec-backups/status"),
+      ),
+    ).toHaveLength(1),
+  );
   await act(async () => {});
   expect(screen.queryByText(/^Backed-up key/)).toBeNull();
   backups = [viewer];
   host.push(at(2, { status: "complete" }));
-  await waitFor(() => expect(fi.request).toHaveBeenCalledTimes(4));
+  await waitFor(() =>
+    expect(
+      fi.request.mock.calls.filter(([{ path }]) =>
+        path.endsWith("/nsec-backups/status"),
+      ),
+    ).toHaveLength(2),
+  );
   await act(async () => {
     await Promise.allSettled(
       fi.request.mock.results.map((result) => result.value),
@@ -1845,7 +2226,13 @@ it.each(["success", "failure"] as const)(
     const action = badge.getByRole("button", { name: "Retry backup" });
     try {
       await userEvent.click(action);
-      await waitFor(() => expect(fi.request).toHaveBeenCalledTimes(4));
+      await waitFor(() =>
+        expect(
+          fi.request.mock.calls.filter(([{ path }]) =>
+            path.endsWith("/nsec-backups/status"),
+          ),
+        ).toHaveLength(2),
+      );
       expect(action).toBeDisabled();
       expect(action).toHaveAttribute("aria-busy", "true");
       expect(badge.getByRole("button", { name: /^Back$/ })).toHaveFocus();
@@ -1880,7 +2267,13 @@ it("discards a failed account lookup after the session changes", async () => {
     throw new Error("Retired lookup failed");
   });
   mount();
-  await waitFor(() => expect(fi.request).toHaveBeenCalledTimes(2));
+  await waitFor(() =>
+    expect(
+      fi.request.mock.calls.filter(([{ path }]) =>
+        path.endsWith("/nsec-backups/status"),
+      ),
+    ).toHaveLength(1),
+  );
   act(() => fi.publish({ status: "signed-out", revision: "retired" }));
   await act(async () => {
     release();

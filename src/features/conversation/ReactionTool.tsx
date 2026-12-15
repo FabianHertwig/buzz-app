@@ -6,7 +6,7 @@ import type { ComposerTool, ContributionReader } from "./contracts";
 import type { Contribution } from "../../plugins/contributions";
 import { ContributionBoundary, contributionKey } from "./ContributionBoundary";
 import { messageViewKey } from "../messages/view-key";
-import type { Outbox, OutgoingEvent } from "../relay/outbox";
+import type { OutgoingEvent } from "../relay/outbox";
 
 const toolOrder = (tool: ComposerTool) =>
   Number.isFinite(tool.order) ? (tool.order ?? 0) : 0;
@@ -179,10 +179,18 @@ export function ReactionDelivery({
   messageId: string;
 }) {
   const outbox = session.outbox;
-  const operations = useSyncExternalStore(
+  const selectOperation = () => {
+    if (!outbox?.snapshot) return undefined;
+    return session.messages
+      .unconfirmedReactions(outbox.snapshot(), messageId)
+      .find(
+        (item) => item.delivery === "failed" || item.delivery === "unknown",
+      );
+  };
+  const operation = useSyncExternalStore(
     outbox?.subscribe ?? noSubscribe,
-    outbox?.snapshot ?? emptyOperations,
-    outbox?.snapshot ?? emptyOperations,
+    selectOperation,
+    selectOperation,
   );
   const [retrying, setRetrying] = useState(false);
   const inFlight = useRef(false);
@@ -205,12 +213,6 @@ export function ReactionDelivery({
       setRetrying(false);
     }
   };
-  const ours = operations.filter(
-    (item) => session.messages.reactionTarget(item.event) === messageId,
-  );
-  const operation = ours.find((item) =>
-    ["failed", "unknown"].includes(item.delivery),
-  );
   if (!operation) return null;
   return (
     <>
@@ -234,5 +236,3 @@ export function ReactionDelivery({
 }
 
 const noSubscribe = () => () => {};
-const empty: ReturnType<Outbox["snapshot"]> = Object.freeze([]);
-const emptyOperations = () => empty;

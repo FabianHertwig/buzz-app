@@ -1,6 +1,17 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useInsertionEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { focusWithKeyboard } from "../../shared/design-system/useKeyboardFocusVisibility";
 import { readView, subscribeView, writeView } from "../../shared/view-state";
+import {
+  conversationBottomInset,
+  conversationScrollport,
+} from "./conversation-rows";
 import { contributedSidebarSectionKey } from "./sidebar-sections";
 
 type SidebarView = {
@@ -74,6 +85,18 @@ export function expandSidebarSection(scope: string, key: string) {
  * before choosing the target and its scroll offset.
  */
 function revealCurrent(viewport: HTMLElement, sectionKey?: string) {
+  const page = viewport.querySelector<HTMLElement>("[data-sidebar-page]");
+  if (page) {
+    const target =
+      page.querySelector<HTMLElement>('[aria-current="page"]:not([inert] *)') ??
+      page.querySelector<HTMLElement>("[data-sidebar-subnav-back]");
+    const rect = target?.getBoundingClientRect();
+    if (!target || !rect?.height) return;
+    const scrollport = conversationScrollport(target);
+    return scrollport && scrollport !== viewport
+      ? revealPosition(scrollport, [{ target, rect }])
+      : { target, viewport, top: viewport.scrollTop };
+  }
   const section = sectionKey
     ? viewport.querySelector<HTMLElement>(
         `[data-sidebar-section="${CSS.escape(sectionKey)}"]`,
@@ -115,24 +138,34 @@ function revealCurrent(viewport: HTMLElement, sectionKey?: string) {
     const rect = target?.getBoundingClientRect();
     if (target && rect?.height) laidOut.push({ target, rect });
   }
+  return revealPosition(viewport, laidOut);
+}
+
+function revealPosition(
+  viewport: HTMLElement,
+  laidOut: { target: HTMLElement; rect: DOMRect }[],
+) {
   const first = laidOut[0];
   if (!first) return;
   const top = viewport.getBoundingClientRect().top;
-  const bottom = top + viewport.clientHeight;
+  const height = viewport.clientHeight - conversationBottomInset(viewport);
+  const bottom = top + height;
   // A visible copy (for example, a starred channel) already shows it.
   const visible = laidOut.find(
     ({ rect }) => rect.top >= top && rect.bottom <= bottom,
   );
-  if (visible) return { target: visible.target, top: viewport.scrollTop };
+  if (visible)
+    return { target: visible.target, top: viewport.scrollTop, viewport };
   const { target, rect } = first;
   // Center an offscreen entry clear of the unread edge cues; nudge a clipped
   // one only as far as needed so the row under the pointer does not jump.
   return {
     target,
+    viewport,
     top:
       viewport.scrollTop +
       (rect.bottom <= top || rect.top >= bottom
-        ? rect.top - top - (viewport.clientHeight - rect.height) / 2
+        ? rect.top - top - (height - rect.height) / 2
         : rect.top < top
           ? rect.top - top
           : rect.bottom - bottom),
@@ -261,15 +294,28 @@ export function useSidebarView(
     };
     attempt.current();
   }, []);
+  // Children retry from their layout effects, before this hook's layout
+  // effects clear an old reveal, so they compare with the committed location.
+  // A stable callback keeps navigation from rerendering every sidebar row.
+  const committed = useRef({ location, preserve });
+  useInsertionEffect(() => {
+    committed.current = { location, preserve };
+  });
   const retryReveal = useCallback(() => {
-    // Children can retry before this hook's layout effects clear an old reveal.
     const pending = reveal.current;
+    const { location, preserve } = committed.current;
     if (pending?.explicit ? pending.location === location : !preserve)
       attempt.current();
-  }, [preserve, location]);
+  }, []);
   const adjustScrollAnchor = useCallback((top: number) => {
     const viewport = list.current;
-    if (!viewport || pending.current || reveal.current) return;
+    if (
+      !viewport ||
+      pending.current ||
+      reveal.current ||
+      viewport.querySelector("[data-sidebar-page]")
+    )
+      return;
     moved.current = scroll(viewport, top) ?? moved.current;
   }, []);
   useLayoutEffect(() => {
@@ -280,9 +326,13 @@ export function useSidebarView(
         reveal.current.sectionKey,
       );
       if (!destination) return;
-      const { target, top } = destination;
+      const { target, top, viewport } = destination;
       const { explicit, location } = reveal.current;
-      moved.current = scroll(list.current, top) ?? moved.current;
+      if (viewport === list.current) {
+        moved.current = scroll(viewport, top) ?? moved.current;
+      } else {
+        scroll(viewport, top);
+      }
       // An already visible destination still establishes the new viewport.
       captureScrollAnchor.current?.();
       intent.current = { ...intent.current, location };

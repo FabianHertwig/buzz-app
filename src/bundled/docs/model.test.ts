@@ -8,6 +8,8 @@ import {
 import { signed } from "../../features/relay/testing";
 import {
   DocConflict,
+  DOC_KIND,
+  MAX_DOC_BYTES,
   docTag,
   docTemplate,
   docUrl,
@@ -576,6 +578,10 @@ describe("channel orchestration", () => {
     for (let index = 0; index < 101; index++)
       f.seed(`Plan ${index}`, "Text", false);
     const page = await f.workspace.list();
+    const headReads = f.queries
+      .flat()
+      .filter((filter) => filter.kinds?.includes(DOC_KIND));
+    expect(headReads.map((filter) => filter.limit)).toEqual(Array(10).fill(10));
     expect(page.docs).toHaveLength(100);
     expect(page.more).toBe(true);
     const next = await f.workspace.list(page.cursor);
@@ -591,15 +597,28 @@ it("runs the human–agent editing loop on the same records with caller-authored
   const f = await fixture();
   const set = f.tool("doc_set"),
     get = f.tool("doc_get");
+  const largeMarkdown = "é".repeat(MAX_DOC_BYTES / 2);
+  await expect(
+    set.call(
+      f.client(),
+      {},
+      {
+        id: crypto.randomUUID(),
+        title: "Too large",
+        text: `${largeMarkdown}x`,
+      },
+    ),
+  ).rejects.toThrow(/256 KiB/);
   const first = JSON.parse(
     (await set.call(
       f.client(),
       {},
-      { id: crypto.randomUUID(), title: "Plan", text: "Carl’s plan" },
+      { id: crypto.randomUUID(), title: "Plan", text: largeMarkdown },
     )) as string,
   );
   expect(first.message).toBe(`[Plan](<${first.link}>)`);
   const opened = await f.workspace.open(first);
+  expect(opened.markdown).toBe(largeMarkdown);
   expect(opened.event.pubkey).toBe(f.carl.pubkey);
   const human = await f.workspace.save(opened, {
     title: "Plan",
@@ -654,13 +673,12 @@ it("falls back to signed Doc reads when an older relay rejects the advertised su
     status: 400,
     error: 'artifact must be "current", "history" or "head"',
   };
-  const reader = createArtifactSummaryReader((_filter, signal, priority) =>
+  const reader = createArtifactSummaryReader((_filter, signal) =>
     admittedApiRequest(
       lane,
       async () =>
         Response.json({ error: response.error }, { status: response.status }),
       signal,
-      priority,
     ),
   );
   const workspace = createDocsWorkspace({

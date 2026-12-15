@@ -36,6 +36,15 @@ it("classifies only failures a retry can fix as transient", () => {
     true,
   );
   expect(isTransientFailure(new TypeError("Failed to fetch"))).toBe(true);
+  // A TypeError from our own code or a missing API is not the network
+  // (JavaScriptCore's text when WebKit lacks AbortSignal.any).
+  expect(
+    isTransientFailure(
+      new TypeError(
+        "AbortSignal.any is not a function. (In 'AbortSignal.any([])', 'AbortSignal.any' is undefined)",
+      ),
+    ),
+  ).toBe(false);
   expect(
     isTransientFailure(new DOMException("Timed out", "TimeoutError")),
   ).toBe(true);

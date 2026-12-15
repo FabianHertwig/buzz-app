@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import type { HostProcessOptions } from "../../features/host/service";
 import manifest from "./manifest.json";
 import type { Wire } from "./rpc";
@@ -327,6 +327,72 @@ it("finds the agent's threads by name, reads their rollouts, and later only thos
   reads.length = 0;
   await read();
   expect(reads).toEqual(["gone.jsonl"]);
+});
+
+it("remembers settled threads across restarts in the usage cache", async () => {
+  const base = mkdtempSync(join(tmpdir(), "codex-usage-"));
+  home = base;
+  const path = join(base, "mine.jsonl");
+  writeFileSync(
+    path,
+    [
+      instructions(),
+      model(2, "gpt-6.1-sol"),
+      prompt,
+      record(1000, 4, 0, 2),
+    ].join("\n"),
+  );
+  const thread = {
+    id: "mine",
+    name: "Buzz #dev · Sol",
+    path,
+    updatedAt: (hour + 1000) / 1000,
+  };
+  const spawn = processes((params) => {
+    const every =
+      Array.isArray(params.modelProviders) && !params.modelProviders.length;
+    const found =
+      every &&
+      !params.parentThreadId &&
+      thread.name.includes(String(params.searchTerm));
+    return { data: found ? [thread] : [], nextCursor: null };
+  });
+  const saved = new Map<string, { stamp: string; value: unknown }>();
+  const usage = {
+    load: async <T>(_harness: string, prefix: string) =>
+      new Map(
+        [...saved]
+          .filter(([key]) => key.startsWith(prefix))
+          .map(([key, entry]) => [key, entry as { stamp: string; value: T }]),
+      ),
+    save: (_harness: string, key: string, stamp: string, value: unknown) => {
+      saved.set(key, { stamp, value });
+    },
+  };
+  const run = async (reads: string[]) => {
+    vi.resetModules();
+    const fresh = await import("./usage");
+    return fresh.readUsage(
+      {
+        spawn,
+        usage,
+        readFile: async (file: string) => {
+          reads.push(basename(file));
+          return new Uint8Array(await readFile(file));
+        },
+      },
+      { ...sol, name: "Sol" },
+      hour - HOUR,
+      new AbortController().signal,
+    );
+  };
+  const first: string[] = [];
+  expect((await run(first)).map((session) => session.id)).toEqual(["mine"]);
+  expect(first).toEqual(["mine.jsonl"]);
+  const second: string[] = [];
+  const sessions = await run(second);
+  expect(second).toEqual([]);
+  expect(sessions[0]?.observations).toHaveLength(1);
 });
 
 it("reads at most four rollouts at once, across agents and their subagents", async () => {

@@ -3,6 +3,7 @@ import {
   type AriaAttributes,
   type ReactElement,
   type Ref,
+  type SetStateAction,
   useEffect,
   useId,
   useLayoutEffect,
@@ -57,7 +58,14 @@ import { Tooltip } from "../../shared/design-system/ui/Tooltip";
 import { Button } from "../../shared/design-system/ui/Button";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
 import { Select } from "../../shared/design-system/ui/Select";
-import { AgentAvatarPicker, type AvatarSelection } from "./AgentAvatarPicker";
+import {
+  AgentAvatarPicker,
+  type AvatarPrepare,
+  effectiveAvatar,
+  sourceOffMessage,
+  useAvatarSources,
+  type AvatarSelection,
+} from "./AgentAvatarPicker";
 import styles from "./AgentCreate.module.css";
 import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
 import { PreferenceRow } from "../../shared/design-system/ui/PreferenceRow";
@@ -71,6 +79,15 @@ import { RemoteAgentIntroduction } from "./RemoteAgentIntroduction";
 
 const message = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
+/** As the Agents service throws when its selected community moved; matched
+ * by name, so this plugin needs no runtime import from the service. */
+const communityChanged = () =>
+  Object.assign(
+    new Error(
+      "The community changed while saving. Save again to create the agent here.",
+    ),
+    { name: "CommunityChanged" },
+  );
 // Focused controls and save errors must clear the dialog's sticky chrome.
 const reveal = (element: HTMLElement | null) => {
   if (!element) return;
@@ -433,10 +450,26 @@ export function AgentCreateDialog({
   const [dirty, setDirty] = useState(Boolean(update));
   const [pending, setPending] = useState(false);
   const [showRemoteIntro, setShowRemoteIntro] = useState(false);
-  const [error, setError] = useState("");
+  // The alert's text and, for a failed create, the value thrown: a type's
+  // SetupErrorAction knows its own failures by identity. `error` stays the
+  // text, so callers set and compare it as a string.
+  const [failure, setFailure] = useState<{ text: string; thrown?: unknown }>({
+    text: "",
+  });
+  const error = failure.text;
+  const setError = (next: SetStateAction<string>) =>
+    setFailure((shown) => {
+      const text = typeof next === "function" ? next(shown.text) : next;
+      // Keeping the text keeps what was thrown with it.
+      return text === shown.text ? shown : { text };
+    });
   const [avatarBusy, setAvatarBusy] = useState(false);
   const [configurationReady, setConfigurationReady] = useState(false);
-  const avatarRef = useRef<{ prepare(): Promise<string> }>(null);
+  const avatarRef = useRef<AvatarPrepare>(null);
+  const avatarSources = useAvatarSources(agents);
+  const liveCommunity = useRef(community);
+  liveCommunity.current = community;
+  const shownAvatar = effectiveAvatar(avatar, avatarSources);
   const nameField = useRef<HTMLInputElement>(null);
   const proposalHeading = useRef<HTMLHeadingElement>(null);
   const createButton = useRef<HTMLButtonElement>(null);
@@ -570,6 +603,20 @@ export function AgentCreateDialog({
     }
     setPending(true);
     setError("");
+    // One destination per Save: the avatar uploads to the community bound
+    // when Save was clicked, and the agent is written there too, or not at
+    // all. A switch stops this Save; a new one uploads again where it runs,
+    // never reusing this one's URL. The service checks its own selection at
+    // the write, since this prop can lag behind it.
+    const scope = liveCommunity.current;
+    // The source registration picked when Save was clicked. If it goes or is
+    // replaced while the checks below run, this Save stops rather than
+    // creating the agent with the avatar beneath it. A frozen file is kept
+    // and needs no source.
+    const submitted =
+      shownAvatar.kind === "source" && !shownAvatar.attempt
+        ? shownAvatar.entry
+        : undefined;
     try {
       // The pick was ready when found; it may have been signed out since.
       // A check that fails or takes too long counts as not ready.
@@ -591,9 +638,23 @@ export function AgentCreateDialog({
         setPending(false);
         return;
       }
+      // The check above can outlast a community switch; nothing uploads then.
+      if (liveCommunity.current !== scope) throw communityChanged();
+      if (submitted && !agents.avatarSources().includes(submitted))
+        throw new Error(sourceOffMessage);
+      // The upload goes to `scope` itself, so a switch away and back during
+      // it can't split the avatar from the agent. A switch while the picker
+      // waits for its render stops this Save before anything uploads.
+      const prepared = await avatarRef.current?.prepare(scope, () => {
+        if (liveCommunity.current !== scope) throw communityChanged();
+      });
+      if (liveCommunity.current !== scope) throw communityChanged();
       const picture =
-        (await avatarRef.current?.prepare()) ??
-        (avatar.kind === "emoji" ? "" : avatar.picture);
+        prepared ??
+        // A source's picture is local until the picker uploads it.
+        (shownAvatar.kind === "emoji" || shownAvatar.kind === "source"
+          ? ""
+          : shownAvatar.picture);
       const input = {
         type: type.key,
         name: name.trim(),
@@ -610,11 +671,19 @@ export function AgentCreateDialog({
             : {}),
       };
       if (update) await update.onSave(input);
-      else onCreated(await (onCreate ? onCreate(input) : agents.create(input)));
+      else
+        onCreated(
+          await (onCreate
+            ? onCreate(input)
+            : agents.create({
+                ...input,
+                ...(scope ? { community: scope } : {}),
+              })),
+        );
     } catch (reason) {
       setPending(false);
       if (settings) throw reason;
-      setError(message(reason));
+      setFailure({ text: message(reason), thrown: reason });
     }
   };
   const saveSettings: AgentViewProps["save"] = (config) =>
@@ -657,6 +726,7 @@ export function AgentCreateDialog({
       }
     />
   );
+  const SetupErrorAction = type?.SetupErrorAction;
   const errorMessage = error && (
     <p
       key={error}
@@ -665,6 +735,13 @@ export function AgentCreateDialog({
       className="m-0 text-body-sm text-danger"
     >
       {error}
+      {SetupErrorAction && (
+        <>
+          {" "}
+          {/* Settings opens in place of the dialog, not over it. */}
+          <SetupErrorAction error={failure.thrown ?? error} close={close} />
+        </>
+      )}
     </p>
   );
   // Harness, Model and Thinking: main's rows, and Manual's under AI settings.
@@ -834,11 +911,16 @@ export function AgentCreateDialog({
                 selection={avatar}
                 disabled={pending}
                 community={community}
+                sources={avatarSources}
+                liveSources={agents.avatarSources}
                 onBusyChange={setAvatarBusy}
-                onChange={(selection) => {
+                onChange={(selection, change) => {
                   setAvatar(selection);
                   setDirty(true);
-                  setError("");
+                  // Only a source going explains the choice it restored.
+                  setError((shown) =>
+                    change?.restored && shown === sourceOffMessage ? shown : "",
+                  );
                 }}
                 avatarRef={avatarRef}
               />
@@ -1062,7 +1144,7 @@ export function AgentCreateDialog({
         <div className="grid gap-3">
           <RemoteAgentIntroduction
             name={name.trim()}
-            avatar={avatar}
+            avatar={shownAvatar}
             community={community}
             builderlab={type?.key === "block.builderlab/builderlab"}
           />

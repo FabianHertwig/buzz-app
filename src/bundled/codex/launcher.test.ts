@@ -190,23 +190,20 @@ function fakeHost({
   return { host, files, links, folders, spawned, locks, state, put, text };
 }
 
-const output = async (
-  launcher: CodexLauncher,
-  id: string,
-  args: string[] = [],
-) => {
-  let stdout = "";
-  let stderr = "";
-  const process = await launcher.spawn(id, {
-    args,
-    onStdout: (data) => {
-      stdout += data;
-    },
-    onStderr: (data) => {
-      stderr += data;
-    },
+/** What a call resolved, or the message it failed with. */
+const settled = <T>(work: Promise<T>) =>
+  work.then(
+    (value) => ({ value, error: "" }),
+    (error: unknown) => ({ value: undefined, error: String(error) }),
+  );
+
+/** A sign-in's exit code and output. */
+const signIn = async (launcher: CodexLauncher) => {
+  let output = "";
+  const code = await launcher.login((text) => {
+    output += text;
   });
-  return { code: await process.exited, stdout, stderr };
+  return { code, output };
 };
 
 describe("on macOS and Linux", () => {
@@ -245,6 +242,41 @@ describe("on macOS and Linux", () => {
       "0.1.0",
       "0.3.0",
     ]);
+  });
+
+  it("names the releases its processes still run from until they exit", async () => {
+    const fake = fakeHost();
+    const launcher = new CodexLauncher(fake.host);
+    let exit = (_code: number) => {};
+    fake.state.exited = new Promise((resolve) => {
+      exit = resolve;
+    });
+    await launcher.spawn("app-server");
+    fake.state.exited = undefined;
+    await launcher.spawn("codex", { version: "0.2.0", args: ["--version"] });
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(launcher.runningReleases()).toEqual(["0.1.0"]);
+    exit(0);
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(launcher.runningReleases()).toEqual([]);
+  });
+
+  it("names a release while its process is starting, and not after it failed to", async () => {
+    const fake = fakeHost();
+    let names: string[] = [];
+    const launcher: CodexLauncher = new CodexLauncher({
+      ...fake.host,
+      spawn: async (id, options) => {
+        names = launcher.runningReleases();
+        return fake.host.spawn(id, options);
+      },
+    });
+    fake.state.missing.add("0.2.0");
+    await expect(launcher.spawn("codex", { version: "0.2.0" })).rejects.toThrow(
+      /not-installed/,
+    );
+    expect(names).toEqual(["0.2.0"]);
+    expect(launcher.runningReleases()).toEqual([]);
   });
 
   it("reports Codex not installed", async () => {
@@ -333,9 +365,8 @@ describe("on macOS and Linux", () => {
   it("refuses a file in the way of a link", async () => {
     const fake = fakeHost();
     fake.put(`${HOME}/config.toml`, "planted");
-    const { code, stderr } = await output(new CodexLauncher(fake.host), "home");
-    expect(code).toBe(1);
-    expect(stderr).toContain(`conflicts with ${HOME}/config.toml`);
+    const { error } = await settled(new CodexLauncher(fake.host).home());
+    expect(error).toContain(`conflicts with ${HOME}/config.toml`);
     expect(fake.text(`${HOME}/config.toml`)).toBe("planted");
   });
 
@@ -344,24 +375,19 @@ describe("on macOS and Linux", () => {
     async (name) => {
       const fake = fakeHost();
       fake.folders.add(`${HOME}/${name}`);
-      const { code, stderr } = await output(
-        new CodexLauncher(fake.host),
-        "home",
-      );
-      expect(code).toBe(1);
-      expect(stderr).toContain(`conflicts with ${HOME}/${name}`);
+      const { error } = await settled(new CodexLauncher(fake.host).home());
+      expect(error).toContain(`conflicts with ${HOME}/${name}`);
     },
   );
 
   it("finds the shared home again when Buzz inherited its own", async () => {
     const fake = fakeHost({ codexHome: HOME });
     fake.links.set(`${HOME}/config.toml`, "/elsewhere/config.toml");
-    const { stdout } = await output(new CodexLauncher(fake.host), "home");
-    expect(stdout).toBe(`${HOME}\n`);
+    expect(await new CodexLauncher(fake.host).home()).toBe(HOME);
     expect(fake.folders).toContain("/elsewhere/skills");
     const lost = fakeHost({ codexHome: HOME });
-    const { stderr } = await output(new CodexLauncher(lost.host), "home");
-    expect(stderr).toContain("must differ from the shared one");
+    const { error } = await settled(new CodexLauncher(lost.host).home());
+    expect(error).toContain("must differ from the shared one");
   });
 
   it("finds the shared home again through a link above Buzz's data folder", async () => {
@@ -369,15 +395,15 @@ describe("on macOS and Linux", () => {
     fake.links.set(DATA, `/real${DATA}`);
     fake.links.set(`/real${HOME}/config.toml`, "/elsewhere/config.toml");
     fake.links.set(`${HOME}/config.toml`, "/elsewhere/config.toml");
-    const { stderr } = await output(new CodexLauncher(fake.host), "home");
-    expect(stderr).not.toContain("must differ");
+    const { error } = await settled(new CodexLauncher(fake.host).home());
+    expect(error).not.toContain("must differ");
     expect(fake.folders).toContain("/elsewhere/skills");
   });
 
   it("adopts a thread from the shared home", async () => {
     const fake = fakeHost();
     fake.put(`${SHARED}/sessions/2026/11/30/rollout-1-abc.jsonl`, "x\n", 5);
-    await output(new CodexLauncher(fake.host), "adopt", ["abc"]);
+    await new CodexLauncher(fake.host).adopt("abc");
     expect(fake.text(`${HOME}/sessions/2026/11/30/rollout-1-abc.jsonl`)).toBe(
       "x\n",
     );
@@ -386,11 +412,10 @@ describe("on macOS and Linux", () => {
   it("leaves a review home as it is when it is made again", async () => {
     const fake = fakeHost();
     const launcher = new CodexLauncher(fake.host);
-    const first = await output(launcher, "review");
+    const first = await launcher.reviewHome();
     fake.put(`${STATE}/installation_id`, "id");
     const links = new Map(fake.links);
-    const again = await output(launcher, "review");
-    expect(again.stdout).toBe(first.stdout);
+    expect(await launcher.reviewHome()).toEqual(first);
     expect(fake.links).toEqual(links);
     expect(decode(await fake.host.readFile(`${REVIEW}/installation_id`))).toBe(
       "id",
@@ -406,8 +431,11 @@ describe("on macOS and Linux", () => {
       `${SHARED}/auth.json`,
       JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "ws" } }),
     );
-    const { stdout } = await output(new CodexLauncher(fake.host), "review");
-    expect(stdout).toBe(`${REVIEW}\n${STATE}\nws\n`);
+    expect(await new CodexLauncher(fake.host).reviewHome()).toEqual({
+      home: REVIEW,
+      state: STATE,
+      workspace: "ws",
+    });
     expect(fake.files.has(`${REVIEW}/planted`)).toBe(false);
     expect(fake.links.get(`${REVIEW}/tmp`)).toBe(`${STATE}/tmp`);
     expect(fake.links.get(`${REVIEW}/auth.json`)).toBe(`${SHARED}/auth.json`);
@@ -427,13 +455,19 @@ describe("on macOS and Linux", () => {
     });
     fake.put(`${SHARED}/auth.json`, "old", 10);
     const launcher = new CodexLauncher(fake.host);
-    expect((await output(launcher, "login")).code).toBe(0);
+    expect((await signIn(launcher)).code).toBe(0);
     expect(fake.text(`${REVIEW}/workspace`)).toBe("ws_1\n");
     expect(fake.links.get(`${REVIEW}/auth.json`)).toBe(`${SHARED}/auth.json`);
     expect(fake.text(`${HOME}/auth.json`)).toBe(auth);
     expect(fake.text(`${SHARED}/auth.json`)).toBe("old");
     await launcher.spawn("codex");
     expect(fake.text(`${SHARED}/auth.json`)).toBe(auth);
+  });
+
+  it("signs in with the release it is given", async () => {
+    const fake = fakeHost();
+    await new CodexLauncher(fake.host).login(() => {}, undefined, "0.2.0");
+    expect(fake.spawned.at(-1)?.options.version).toBe("0.2.0");
   });
 
   it("makes a review wait for a sign-in in progress", async () => {
@@ -455,18 +489,18 @@ describe("on macOS and Linux", () => {
     // Signing in again, so the sign-in the review sees names the workspace.
     fake.put(`${SHARED}/auth.json`, auth, 10);
     const launcher = new CodexLauncher(fake.host);
-    const login = output(launcher, "login");
+    const login = signIn(launcher);
     await new Promise((resolve) => setTimeout(resolve, 0));
-    let reviewed = "";
-    const review = output(launcher, "review").then(({ stdout }) => {
-      reviewed = stdout;
+    let reviewed: unknown;
+    const review = launcher.reviewHome().then((homes) => {
+      reviewed = homes;
     });
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(reviewed).toBe("");
+    expect(reviewed).toBeUndefined();
     finish();
     expect((await login).code).toBe(0);
     await review;
-    expect(reviewed).toBe(`${REVIEW}\n${STATE}\nws_1\n`);
+    expect(reviewed).toEqual({ home: REVIEW, state: STATE, workspace: "ws_1" });
   });
 
   it("names no review workspace for a sign-in from another workspace", async () => {
@@ -476,8 +510,9 @@ describe("on macOS and Linux", () => {
       `${SHARED}/auth.json`,
       JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "ws_b" } }),
     );
-    const { stdout } = await output(new CodexLauncher(fake.host), "review");
-    expect(stdout).not.toContain("ws_");
+    expect(
+      (await new CodexLauncher(fake.host).reviewHome()).workspace,
+    ).toBeUndefined();
   });
 
   it("refuses an API-key sign-in for reviews, and still signs Codex in", async () => {
@@ -490,10 +525,7 @@ describe("on macOS and Linux", () => {
         return 0;
       },
     });
-    const { code, stderr } = await output(
-      new CodexLauncher(fake.host),
-      "login",
-    );
+    const { code, output: stderr } = await signIn(new CodexLauncher(fake.host));
     expect(code).toBe(0);
     expect(stderr).toContain("names no ChatGPT workspace");
     expect(fake.files.has(`${REVIEW}/workspace`)).toBe(false);
@@ -503,10 +535,7 @@ describe("on macOS and Linux", () => {
   it("reports a sign-in Codex didn't save", async () => {
     const fake = fakeHost();
     fake.put(`${SHARED}/auth.json`, "old", 10);
-    const { code, stderr } = await output(
-      new CodexLauncher(fake.host),
-      "login",
-    );
+    const { code, output: stderr } = await signIn(new CodexLauncher(fake.host));
     expect(code).toBe(1);
     expect(stderr).toContain("did not save a sign-in");
     expect(fake.text(`${SHARED}/auth.json`)).toBe("old");
@@ -515,8 +544,21 @@ describe("on macOS and Linux", () => {
   it("keeps the shared sign-in when sign-in is cancelled", async () => {
     const fake = fakeHost({ login: () => 1 });
     fake.put(`${SHARED}/auth.json`, "old", 10);
-    expect((await output(new CodexLauncher(fake.host), "login")).code).toBe(1);
+    expect((await signIn(new CodexLauncher(fake.host))).code).toBe(1);
     expect(fake.text(`${SHARED}/auth.json`)).toBe("old");
+    expect(fake.locks.at(-1)).toBe("unlock codex-home.lock");
+  });
+
+  it("starts no sign-in once it was stopped, and lets the lock go", async () => {
+    const fake = fakeHost({ login: () => 0 });
+    const stop = new AbortController();
+    stop.abort();
+    expect(
+      await new CodexLauncher(fake.host).login(() => {}, stop.signal),
+    ).toBe(null);
+    expect(fake.spawned.some((s) => s.options.args?.includes("login"))).toBe(
+      false,
+    );
     expect(fake.locks.at(-1)).toBe("unlock codex-home.lock");
   });
 
@@ -534,10 +576,7 @@ describe("on macOS and Linux", () => {
       'cli_auth_credentials_store = "keyring"\n',
     );
     fake.put(`${REVIEW}/workspace`, "ws\n");
-    const { code, stderr } = await output(
-      new CodexLauncher(fake.host),
-      "login",
-    );
+    const { code, output: stderr } = await signIn(new CodexLauncher(fake.host));
     expect(code).toBe(0);
     expect(homes).toEqual([HOME]);
     expect(stderr).toContain("keyring");
@@ -700,8 +739,8 @@ describe("on Windows", () => {
     async (name) => {
       const fake = fakeHost({ windows: true });
       fake.folders.add(`${HOME}/${name}`);
-      const { stderr } = await output(new CodexLauncher(fake.host), "home");
-      expect(stderr).toContain(`conflicts with ${HOME}/${name}`);
+      const { error } = await settled(new CodexLauncher(fake.host).home());
+      expect(error).toContain(`conflicts with ${HOME}/${name}`);
     },
   );
 
@@ -716,19 +755,15 @@ describe("on Windows", () => {
 
   it("refuses a security review, which needs file links", async () => {
     const fake = fakeHost({ windows: true });
-    const { code, stderr } = await output(
-      new CodexLauncher(fake.host),
-      "review",
-    );
-    expect(code).toBe(1);
-    expect(stderr).toContain("aren't available on Windows");
+    const { error } = await settled(new CodexLauncher(fake.host).reviewHome());
+    expect(error).toContain("aren't available on Windows");
   });
 
   it("refuses a folder link to anywhere else", async () => {
     const fake = fakeHost({ windows: true });
     fake.links.set(`${HOME}/rules`, "/elsewhere");
-    const { stderr } = await output(new CodexLauncher(fake.host), "home");
-    expect(stderr).toContain(`conflicts with ${HOME}/rules`);
+    const { error } = await settled(new CodexLauncher(fake.host).home());
+    expect(error).toContain(`conflicts with ${HOME}/rules`);
   });
 
   it("signs in a temporary home and hands the sign-in back", async () => {
@@ -744,7 +779,7 @@ describe("on Windows", () => {
       },
     });
     fake.put(`${SHARED}/auth.json`, si("old"), 10);
-    expect((await output(new CodexLauncher(fake.host), "login")).code).toBe(0);
+    expect((await signIn(new CodexLauncher(fake.host))).code).toBe(0);
     expect(fake.text(`${SHARED}/auth.json`)).toBe(si("new"));
     expect(
       [...fake.folders].some((p) => p.startsWith(`${DATA}/codex-login/`)),
@@ -752,24 +787,13 @@ describe("on Windows", () => {
   });
 });
 
-it("reads files and resolves the workspace without base64 or pwd", async () => {
+it("reads files and resolves the workspace", async () => {
   const fake = fakeHost();
   fake.state.readFile = async (path, options) => {
     expect(options).toEqual({ cwd: "/w" });
     return encode(path === "a.txt" ? "hi" : "");
   };
   const launcher = new CodexLauncher(fake.host);
-  const process = await launcher.spawn("read", { args: ["a.txt"], cwd: "/w" });
-  let out = "";
-  const read = await launcher.spawn("read", {
-    args: ["a.txt"],
-    cwd: "/w",
-    onStdout: (data) => {
-      out += data;
-    },
-  });
-  await Promise.all([process.exited, read.exited]);
-  expect(atob(out)).toBe("hi");
-  const { stdout } = await output(launcher, "workspace");
-  expect(stdout).toBe("/user\n");
+  expect(decode(await launcher.readFile("a.txt", "/w"))).toBe("hi");
+  expect(await launcher.resolveWorkspace("~")).toBe("/user");
 });

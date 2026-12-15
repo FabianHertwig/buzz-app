@@ -543,6 +543,15 @@ async fn a_paired_token_signs_a_canvas_within_the_canvas_bounds() {
         .to_string();
     let reply = ask(&fixture, &token, "sign_event", &[&framed]).await;
     assert_eq!(error(&reply), (StatusCode::BAD_REQUEST, "invalid_request"));
+    let artifact_bytes = buzz_agent_controller::ARTIFACT_CONTENT_BYTES;
+    let artifact = sign(45010, "a".repeat(artifact_bytes));
+    let reply = ask(&fixture, &token, "sign_event", &[&artifact]).await;
+    assert_eq!(reply.0, StatusCode::OK, "{}", reply.1);
+    for content in ["a".repeat(artifact_bytes + 1), "\"".repeat(artifact_bytes)] {
+        let artifact = sign(45010, content);
+        let reply = ask(&fixture, &token, "sign_event", &[&artifact]).await;
+        assert_eq!(error(&reply), (StatusCode::BAD_REQUEST, "invalid_request"));
+    }
     // Every other kind keeps the default bound.
     let message = sign(9, "a".repeat(100 * 1024));
     let reply = ask(&fixture, &token, "sign_event", &[&message]).await;

@@ -1,6 +1,7 @@
 import type { OpenLayer } from "../../features/messages/view-layer";
 import type { OpenTarget, ViewLayer } from "../../features/navigation/targets";
 import { sheetVisits } from "../../features/panels/opening-pane";
+import { panelSide, type PanelOpening } from "../../features/panels/service";
 
 /** The inline thread and the layer over a view live in the conversation's
  * address. These are the transforms its openings and closings make to it:
@@ -37,20 +38,50 @@ export const threadTabVisit = (
 const conversation = (target: OpenTarget | undefined) =>
   target?.kind === "conversation" ? target : undefined;
 
+/** `target`'s conversation and nothing read in it. */
+const alone = (target: ConversationTarget): ConversationTarget => ({
+  version: 1,
+  kind: "conversation",
+  scope: target.scope,
+  channelId: target.channelId,
+});
+
+/** Whether `visit`, left beneath a thread read inline, is a page other than
+ * Channels that opened it, never a dialog over one. Home and a Channels visit
+ * only open a conversation, as one not yet resolved does under a cold link. */
+const openerView = (visit: OpenTarget | undefined) =>
+  (visit?.kind === "page" || visit?.kind === "plugin") &&
+  !visit.join &&
+  !(
+    visit.pluginId === "buzz.channels" &&
+    (visit.pageId ?? "channels") === "channels"
+  );
+
 /** ✕, Escape and the scrim on the inline thread with `rootId`: its visits
  * retire, with a layer read over it and the reply it was opened at, which an
  * address names only with its thread. Back then leaves the conversation.
  * The visits of tabs opened beside the sheet stay. When `current` is one,
  * `besideTab`, the fallback is the conversation alone: the side pane keeps
- * the tab it shows, or the one chosen since, shown or hidden as it is. */
+ * the tab it shows, or the one chosen since, shown or hidden as it is.
+ * A thread opened from a page was read over a conversation the reader never
+ * chose: when that page is what the closing leaves, `beneath` the visits it
+ * retires, it returns there instead, as Back would, unless a layer stays
+ * over the conversation. */
 export function inlineDismissal(
   current: OpenTarget | undefined,
   rootId: string,
   besideTab = false,
+  beneath?: (visits: Dismissal["visits"]) => OpenTarget | undefined,
 ): Dismissal | undefined {
   const target = conversation(current);
   if (target?.inline !== rootId) return;
-  const { inline: _inline, inlineMessage: _message, layer, ...named } = target;
+  const {
+    inline: _inline,
+    inlineMessage: _message,
+    inlineChannel: _channel,
+    layer,
+    ...named
+  } = target;
   const {
     messageId: _tab,
     messageLink: _link,
@@ -59,9 +90,16 @@ export function inlineDismissal(
     ...alone
   } = named;
   const rest = besideTab ? alone : named;
+  const kept = layer && layer.rootId !== rootId ? layer : undefined;
+  const visits = sheetVisits(target, rootId);
+  const opener = kept || besideTab ? undefined : beneath?.(visits);
   return {
-    visits: sheetVisits(target, rootId),
-    fallback: !layer || layer.rootId === rootId ? rest : { ...rest, layer },
+    visits,
+    fallback: kept
+      ? { ...rest, layer: kept }
+      : opener && openerView(opener)
+        ? opener
+        : rest,
   };
 }
 
@@ -70,7 +108,8 @@ export function inlineDismissal(
  * visits then name that root, opened at the message the link named, so the
  * thread is the same one its row opens. When a tab already shows that root
  * (`tabbed`), they become that tab's visit instead: never inline and in a tab
- * at once. */
+ * at once. The tab of another conversation's thread is beside this one, not
+ * its address, so the visit is then the conversation alone. */
 export function canonicalInline(
   current: OpenTarget | undefined,
   from: string,
@@ -87,14 +126,16 @@ export function canonicalInline(
       visit.kind === "conversation" &&
       visit.inline === from,
     fallback: tabbed
-      ? {
-          version: 1,
-          kind: "conversation",
-          scope: target.scope,
-          channelId: target.channelId,
-          messageId,
-          threadRootId: root,
-        }
+      ? target.inlineChannel
+        ? alone(target)
+        : {
+            version: 1,
+            kind: "conversation",
+            scope: target.scope,
+            channelId: target.channelId,
+            messageId,
+            threadRootId: root,
+          }
       : {
           ...rest,
           inline: root,
@@ -105,7 +146,8 @@ export function canonicalInline(
 }
 
 /** Move to side panel: the inline thread's visits retire and the visit of
- * its tab takes their place. */
+ * its tab takes their place. The tab of another conversation's thread has no
+ * visit here, so the conversation alone does. */
 export function inlineToTab(
   current: OpenTarget | undefined,
   rootId: string,
@@ -115,14 +157,16 @@ export function inlineToTab(
   if (!dismissal || !target) return;
   return {
     visits: dismissal.visits,
-    fallback: {
-      version: 1,
-      kind: "conversation",
-      scope: target.scope,
-      channelId: target.channelId,
-      messageId: rootId,
-      threadRootId: rootId,
-    },
+    fallback: target.inlineChannel
+      ? alone(target)
+      : {
+          version: 1,
+          kind: "conversation",
+          scope: target.scope,
+          channelId: target.channelId,
+          messageId: rootId,
+          threadRootId: rootId,
+        },
   };
 }
 
@@ -147,6 +191,65 @@ export function routedInline(
     ...(messageId && (messageId !== rootId || !current.threadRootId)
       ? { inlineMessage: messageId }
       : {}),
+  };
+}
+
+/** A link chosen in `current`'s conversation to a thread of another one, read
+ * inline over the conversation it was chosen in: the reader stays where they
+ * are. The link's thread hint, or for a bare link its message, names the
+ * thread, and its message stays named as `routedInline` keeps it. */
+export function linkedInline(
+  current: ConversationTarget,
+  link: ConversationTarget,
+): ConversationTarget | undefined {
+  const { messageId, threadRootId } = link;
+  if (!messageId || link.channelId === current.channelId) return;
+  return {
+    ...alone(current),
+    inline: threadRootId ?? messageId,
+    ...(messageId !== threadRootId ? { inlineMessage: messageId } : {}),
+    inlineChannel: link.channelId,
+  };
+}
+
+/** A thread's channel link, on its tab or over the sheet it is read in: its
+ * conversation, at the thread's root in the timeline, with the thread closed.
+ * The reader sees where the thread lives and opens it there themselves. A
+ * plain visit to the root would open its thread, so `context` says the
+ * message is wanted in its channel. */
+export function threadInChannel(
+  scope: ConversationTarget["scope"],
+  channelId: string,
+  rootId: string,
+): ConversationTarget {
+  return {
+    version: 1,
+    kind: "conversation",
+    scope,
+    channelId,
+    messageId: rootId,
+    context: "channel",
+  };
+}
+
+/** The visit of `opening`'s tab, for `current`'s viewer: the conversation
+ * the tab is beside, with the panel as its detail. The detail names the
+ * conversation the panel was opened in when that is another one, so the
+ * address restores the panel acting where it was opened. */
+export function panelVisit(
+  current: ConversationTarget,
+  opening: Pick<PanelOpening, "channelId" | "rootId" | "beside" | "target">,
+) {
+  return {
+    version: 1 as const,
+    kind: "conversation" as const,
+    scope: current.scope,
+    channelId: panelSide(opening),
+    detail: {
+      target: opening.target,
+      ...(opening.rootId ? { rootId: opening.rootId } : {}),
+      ...(opening.beside ? { channelId: opening.channelId } : {}),
+    },
   };
 }
 

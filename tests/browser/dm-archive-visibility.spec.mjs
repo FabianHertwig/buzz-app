@@ -121,10 +121,11 @@ test("archived one-to-one DMs leave the sidebar while history and open drafts su
   await page.getByRole("button", { name: "Search Buzz", exact: true }).click();
   const search = page.getByRole("dialog", { name: "Search Buzz" });
   await search.getByRole("combobox", { name: "Search Buzz" }).fill("Alice");
+  // The archived DM is marked and follows the live group DM with Alice.
   await search
     .getByRole("option")
     .filter({ hasText: "Alice Fixture" })
-    .first()
+    .filter({ hasText: "Archived" })
     .click();
   await expect(history).toContainText("Preserved DM history");
   await expect(composer).toHaveText("Keep this draft");

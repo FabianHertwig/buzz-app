@@ -1,4 +1,5 @@
 import type { VisibleEvent } from "../../features/relay/projection";
+import { compareIds } from "../../features/relay/message-order";
 import { threadReference } from "../../features/relay/thread-reference";
 import { plainText } from "../../features/markdown/plain-text";
 
@@ -40,7 +41,7 @@ export function eventMs(event: Pick<ReadEvent, "created_at" | "tags">) {
 
 /** Buzz's one message order: effective milliseconds, then event id. */
 export const compareEvents = (a: ReadEvent, b: ReadEvent) =>
-  eventMs(a) - eventMs(b) || a.id.localeCompare(b.id);
+  eventMs(a) - eventMs(b) || compareIds(a.id, b.id);
 
 const targetsOf = (update: ReadEvent) =>
   update.tags.flatMap(([name, target]) =>
@@ -67,7 +68,13 @@ function current(events: readonly ReadEvent[], viewer: string) {
     if (edit.kind === 40003 && !deleted.has(edit.id))
       for (const target of targetsOf(edit)) {
         const known = edits.get(target);
-        if (!known || compareEvents(edit, known) > 0) edits.set(target, edit);
+        // Keep the existing tie-break for edit versions shown in Sent.
+        if (
+          !known ||
+          (eventMs(edit) - eventMs(known) || edit.id.localeCompare(known.id)) >
+            0
+        )
+          edits.set(target, edit);
       }
   return (event: ReadEvent) => {
     if (deleted.has(event.id)) return undefined;
@@ -107,7 +114,7 @@ export function sentEntries(
   return [...entries.values()]
     .sort(
       (a, b) =>
-        (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0) || b.id.localeCompare(a.id),
+        (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0) || compareIds(b.id, a.id),
     )
     .slice(0, SENT_LIMIT);
 }

@@ -359,12 +359,16 @@ export function defaultsRevision(kit: { entries: readonly KitEntry[] }) {
 export async function loadWorkspaceDefaults(
   session: RelaySession,
   projectId: string,
+  /** The caller just refreshed the sidebar itself. */
+  refreshed = false,
 ) {
   const store = session.sidebarPreferences;
-  await store.refresh();
+  if (!refreshed) await store.refresh();
   const preferences = store.snapshot();
   if (
     !store.writable ||
+    preferences.status !== "ready" ||
+    preferences.cached ||
     !preferences.data?.sections.some((project) => project.id === projectId)
   )
     throw new Error(
@@ -415,7 +419,7 @@ export function channelDefaults(
  * (archived, being deleted, or outside this community) is skipped and the
  * create goes on. One not yet checked is neither added nor skipped: the
  * create waits for a complete read. */
-async function availableDefaults(
+export async function availableDefaults(
   session: RelaySession,
   agents: readonly string[],
   starting: string,
@@ -479,11 +483,22 @@ export async function loadChatSetup(
 export async function loadChannelSetup(
   session: RelaySession,
   projectId: string,
-): Promise<{ canvas: string; agents: string[]; skipped: string[] }> {
-  const { template, entries } = await loadWorkspaceDefaults(session, projectId);
-  if (!template) return { canvas: "", agents: [], skipped: [] };
+  refreshed = false,
+): Promise<{
+  templateId: string;
+  canvas: string;
+  agents: string[];
+  skipped: string[];
+}> {
+  const { template, entries } = await loadWorkspaceDefaults(
+    session,
+    projectId,
+    refreshed,
+  );
+  if (!template) return { templateId: "", canvas: "", agents: [], skipped: [] };
   const defaults = channelDefaults(template, entries);
   return {
+    templateId: defaults.id,
     canvas: defaults.canvas,
     ...(await availableDefaults(
       session,

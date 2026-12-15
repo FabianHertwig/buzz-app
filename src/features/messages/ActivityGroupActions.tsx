@@ -13,7 +13,7 @@ import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { InfoIcon, StopIcon, XIcon } from "../../shared/design-system/icons";
 import { AgentsContext, useAgentsSnapshot } from "../agents/react";
 import { requestWork } from "../agents/request-work";
-import { workStop } from "../agents/work-stop";
+import { requestStopRoot, workStop } from "../agents/work-stop";
 import { useWorkStops } from "../agents/use-work-stops";
 import {
   openProfileTranscript,
@@ -104,7 +104,12 @@ export function ActivityGroupActions({
       {
         channelId: latest.channelId,
         messageId: requestId,
-        threadRootId: latest.threadRootId ?? requestId,
+        threadRootId: requestStopRoot(
+          entry,
+          entry.selected.records,
+          latest.channelId,
+          latest.threadRootId ?? requestId,
+        ),
       },
       session.agentActivity,
       agents,

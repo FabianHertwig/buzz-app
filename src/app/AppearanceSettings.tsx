@@ -11,6 +11,9 @@ import { Header, InlineHeader } from "../shared/design-system/ui/Header";
 import { ToastNotice } from "../shared/design-system/ui/Toast";
 import { PreferenceRow } from "../shared/design-system/ui/PreferenceRow";
 import { AppearancePreview } from "./AppearancePreview";
+import { AppearanceAvatarPreview } from "./AppearanceAvatarPreview";
+import { Slider } from "../shared/design-system/ui/Slider";
+import { avatarMedia, avatarSource } from "../shared/avatar-source";
 import { Button } from "../shared/design-system/ui/Button";
 import {
   useCallback,
@@ -18,7 +21,10 @@ import {
   useRef,
   useSyncExternalStore,
 } from "react";
-import type { Appearance } from "../shared/theme/service";
+import {
+  parseMessageAvatarSize,
+  type Appearance,
+} from "../shared/theme/service";
 
 import {
   setThreadPlacementPreference,
@@ -42,6 +48,10 @@ import {
   useMarkdownAsTypedPreference,
 } from "../features/messages/markdown-input-preference";
 import {
+  setEmoticonPreference,
+  useEmoticonPreference,
+} from "../features/messages/emoticon-preference";
+import {
   setUnreadFirstPreference,
   useUnreadFirstPreference,
 } from "../features/search/unread-first-preference";
@@ -50,7 +60,12 @@ import {
   useMessageSortPreference,
 } from "../features/search/message-sort-preference";
 import { macWebKit } from "../features/messages/mac-webkit";
+import { smoothWheelPreference } from "../features/messages/smooth-wheel-preference";
 import { SwitchPreferenceRow } from "../shared/design-system/ui/SwitchPreferenceRow";
+import {
+  setOpenLinksInBrowser,
+  useOpenLinksInBrowser,
+} from "../features/browser/link-preference";
 import {
   setClockPreference,
   useClockPreference,
@@ -76,27 +91,54 @@ function useVerifiedCommunity(relay: Communities["relay"] | undefined) {
   );
 }
 
+/** The connected community's picture and name for the signed-in person, so
+ * the picture size sample shows someone they recognize. */
+function useOwnIdentity(relay: Communities["relay"] | undefined) {
+  const connection = useSyncExternalStore(relay?.subscribe ?? noRelay, () =>
+    relay?.snapshot(),
+  );
+  const session =
+    connection?.status === "ready" ? connection.session : undefined;
+  const profiles = session?.profiles;
+  const viewer = session?.viewer;
+  const profile = useSyncExternalStore(profiles?.subscribe ?? noRelay, () =>
+    viewer ? profiles?.snapshot().get(viewer) : undefined,
+  );
+  return {
+    name: profile?.name.trim() || "You",
+    picture: avatarMedia(avatarSource(profile?.picture), session?.media),
+  };
+}
+
 export function AppearanceSettings({
   appearance,
   active = true,
   autocorrectAvailable = macWebKit(),
+  smoothWheelAvailable = macWebKit(),
   communities,
 }: {
   appearance: Appearance;
   active?: boolean;
   /** Only Mac WebKit applies the composer's autocorrect attribute. */
   autocorrectAvailable?: boolean;
+  /** Only Mac WebKit jumps a whole mouse-wheel notch at once. */
+  smoothWheelAvailable?: boolean;
   communities?: Pick<Communities, "relay"> | undefined;
 }) {
   const followUp = useFollowUpBehaviorPreference();
   const details = useDetailsDisplayPreference();
   const autocorrect = useMessageAutocorrectPreference();
+  const smoothWheel = smoothWheelPreference.usePreference();
+  const smoothWheelError = smoothWheelPreference.useSaveError();
   const markdownAsTyped = useMarkdownAsTypedPreference();
+  const emoticons = useEmoticonPreference();
   const unreadFirst = useUnreadFirstPreference();
+  const linksInBrowser = useOpenLinksInBrowser();
   const messageSort = useMessageSortPreference();
   const clock = useClockPreference();
   const names = useNamePreference();
   const verifiedCommunity = useVerifiedCommunity(communities?.relay);
+  const ownIdentity = useOwnIdentity(communities?.relay);
   const { placement, unsaved } = useThreadPlacementPreference();
   const increaseButton = useRef<HTMLButtonElement>(null);
   const pendingFocus = useRef<HTMLButtonElement | null>(null);
@@ -127,6 +169,8 @@ export function AppearanceSettings({
     contrastError,
     density,
     densityError,
+    avatarSize,
+    avatarSizeError,
   } = useSyncExternalStore(appearance.subscribe, appearance.snapshot);
   return (
     <section aria-labelledby="appearance-settings-title">
@@ -323,6 +367,14 @@ export function AppearanceSettings({
               setClockPreference({ localTimeDetails })
             }
           />
+          {smoothWheelAvailable && (
+            <SwitchPreferenceRow
+              label="Smooth mouse-wheel scrolling"
+              description="Mouse-wheel scrolling through messages glides instead of jumping. Trackpad scrolling is unchanged, and Reduce motion turns this off."
+              checked={smoothWheel}
+              onCheckedChange={smoothWheelPreference.set}
+            />
+          )}
         </SettingsGroup>
       </div>
       <div className="mt-section-gap">
@@ -383,6 +435,33 @@ export function AppearanceSettings({
             embedded
           />
         </SettingsGroup>
+        <div className="mt-4">
+          <SettingsGroup>
+            <PreferenceRow
+              title="Profile picture size"
+              trailing={(labelProps) => (
+                <Slider
+                  {...labelProps}
+                  value={avatarSize}
+                  options={[
+                    { value: "small", label: "Small" },
+                    { value: "medium", label: "Medium" },
+                    { value: "large", label: "Large" },
+                  ]}
+                  onValueChange={(value) =>
+                    appearance.setAvatarSize(parseMessageAvatarSize(value))
+                  }
+                />
+              )}
+            />
+            <AppearanceAvatarPreview
+              size={avatarSize}
+              density={density}
+              name={ownIdentity.name}
+              picture={ownIdentity.picture}
+            />
+          </SettingsGroup>
+        </div>
         <div className="mt-4">
           <SettingsGroup>
             <PreferenceRow
@@ -518,6 +597,12 @@ export function AppearanceSettings({
                 />
               }
             />
+            <SwitchPreferenceRow
+              label="Open links in your browser"
+              description="Web links that would open in a Buzz panel, such as GitHub pages and apps, open in your default browser instead. Buzz message links still open here."
+              checked={linksInBrowser.enabled}
+              onCheckedChange={setOpenLinksInBrowser}
+            />
             {autocorrectAvailable && (
               <SwitchPreferenceRow
                 label="Allow automatic spelling correction"
@@ -528,9 +613,15 @@ export function AppearanceSettings({
             )}
             <SwitchPreferenceRow
               label="Disable formatting while typing"
-              description="Bold, code, lists and other Markdown stay as plain characters until you send, and the formatting toolbar and shortcuts are turned off."
+              description="Bold, code, lists and other Markdown stay as plain characters until you send. Pasted text arrives without formatting, and the formatting toolbar and shortcuts are turned off."
               checked={markdownAsTyped.enabled}
               onCheckedChange={setMarkdownAsTypedPreference}
+            />
+            <SwitchPreferenceRow
+              label="Convert emoticons to emoji"
+              description="An emoticon typed as its own word, such as :D or <3, becomes its emoji when you press Space or Enter."
+              checked={emoticons.enabled}
+              onCheckedChange={setEmoticonPreference}
             />
             <SwitchPreferenceRow
               label="Show unread first in search"
@@ -633,6 +724,20 @@ export function AppearanceSettings({
             </Button>
           </ToastNotice>
         )}
+        {active && smoothWheelError && (
+          <ToastNotice
+            title="Scrolling preference wasn’t saved"
+            description={smoothWheelError}
+          >
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => smoothWheelPreference.set(smoothWheel)}
+            >
+              Retry saving smooth scrolling
+            </Button>
+          </ToastNotice>
+        )}
         {active && markdownAsTyped.unsaved && (
           <ToastNotice
             title="Formatting preference wasn’t saved"
@@ -646,6 +751,34 @@ export function AppearanceSettings({
               }
             >
               Retry saving formatting preference
+            </Button>
+          </ToastNotice>
+        )}
+        {active && emoticons.unsaved && (
+          <ToastNotice
+            title="Emoticon preference wasn’t saved"
+            description="This choice is active, but could not be saved on this device. Try again."
+          >
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => setEmoticonPreference(emoticons.enabled)}
+            >
+              Retry saving emoticon preference
+            </Button>
+          </ToastNotice>
+        )}
+        {active && linksInBrowser.unsaved && (
+          <ToastNotice
+            title="Link preference wasn’t saved"
+            description="This choice is active, but could not be saved on this device. Try again."
+          >
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => setOpenLinksInBrowser(linksInBrowser.enabled)}
+            >
+              Retry saving link preference
             </Button>
           </ToastNotice>
         )}
@@ -708,6 +841,19 @@ export function AppearanceSettings({
           >
             <Button size="sm" onClick={() => appearance.setDensity(density)}>
               Retry saving message density
+            </Button>
+          </ToastNotice>
+        )}
+        {active && avatarSizeError && (
+          <ToastNotice
+            title="Profile picture size wasn’t saved"
+            description={avatarSizeError}
+          >
+            <Button
+              size="sm"
+              onClick={() => appearance.setAvatarSize(avatarSize)}
+            >
+              Retry saving profile picture size
             </Button>
           </ToastNotice>
         )}

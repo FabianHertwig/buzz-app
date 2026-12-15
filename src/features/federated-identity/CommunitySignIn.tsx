@@ -12,7 +12,7 @@ import { serverName, useSignInCommunities } from "./community-servers";
 import { Button } from "../../shared/design-system/ui/Button";
 import { ToastNotice } from "../../shared/design-system/ui/Toast";
 import type { CommunityRefusal } from "../relay/http-admission";
-import { RecoveryNotice } from "../relay/RecoveryNotice";
+import { RecoveryAnnouncement, useRecovery } from "../relay/RecoveryNotice";
 import type { RelayRecovery } from "../relay/recovery";
 
 /** Native's rejection when the browser step outlasts its wait (`oauth_callback::TIMED_OUT`). */
@@ -35,20 +35,30 @@ export function recoveryMessage(code: string) {
     return "Couldn’t copy the sign-in link. Try again.";
   if (code === "reauthentication-required")
     return "Your sign-in has expired. Sign in again to continue.";
+  // Device-bound sign-in: the key on this computer, not the network.
+  if (code === "device-key-temporarily-unavailable")
+    return "Buzz can’t use this computer’s secure key right now. Try again in a moment.";
+  if (code === "device-key-unavailable")
+    return "This computer’s secure key for your sign-in is missing or can’t be used. Sign in again.";
+  if (code === "credential-mode-changed")
+    return "Your saved sign-in doesn’t match how this server now signs you in. Sign in again.";
+  if (code === "dpop-refused")
+    return "The server didn’t accept this computer’s sign-in. Sign in again.";
   return "Sign-in did not finish. Try again.";
 }
 
 /** Why a saved sign-in could not be checked, when only this device can
  * fix it: secure storage or the clock did not answer (`Snapshot::unconfirmed`
- * in native). Requests wait and retry meanwhile, so the community's recovery
- * notice says this beside its retry. */
+ * in native). Requests wait and retry meanwhile, so the sidebar says this
+ * while the community's recovery line shows. */
 function savedSignInTrouble(state: SessionSnapshot | undefined) {
   if (state?.status !== "unavailable" || state.cleanup) return undefined;
   if (state.failure === "clock-unavailable")
     return "Buzz can’t read this computer’s clock. Check its date and time settings.";
   if (
     state.failure === "storage-busy" ||
-    state.failure === "storage-unavailable"
+    state.failure === "storage-unavailable" ||
+    state.failure === "device-key-temporarily-unavailable"
   )
     return recoveryMessage(state.failure);
   return undefined;
@@ -62,22 +72,6 @@ function useSavedSignInTrouble(identity: FederatedIdentity | undefined) {
   );
   return savedSignInTrouble(state);
 }
-/** The community's relay recovery notice, saying what on this device keeps
- * its saved sign-in from being checked when that is why it retries. */
-export function CommunityRecoveryNotice({
-  recovery,
-  identity,
-}: {
-  recovery: RelayRecovery | undefined;
-  identity: FederatedIdentity | undefined;
-}) {
-  return (
-    <RecoveryNotice
-      recovery={recovery}
-      detail={useSavedSignInTrouble(identity)}
-    />
-  );
-}
 /** While connecting waits on a saved sign-in this device can't check, why. */
 export function SavedSignInTrouble({
   identity,
@@ -87,6 +81,29 @@ export function SavedSignInTrouble({
   const trouble = useSavedSignInTrouble(identity);
   return trouble ? <p role="status">{trouble}</p> : null;
 }
+/** A connected community's recovery, for the sidebar: its one announcement,
+ * and what on this device keeps its saved sign-in from being checked when
+ * that is why it retries. Only the person can fix that, so the recovery
+ * line alone would say "Retrying automatically" for good. The announcement
+ * says the cause; the visible text is not a second live region. */
+export function CommunityRecoveryNotice({
+  recovery,
+  identity,
+  className,
+}: {
+  recovery: RelayRecovery | undefined;
+  identity: FederatedIdentity | undefined;
+  className?: string | undefined;
+}) {
+  const { shown } = useRecovery(recovery);
+  const trouble = useSavedSignInTrouble(identity);
+  return (
+    <>
+      <RecoveryAnnouncement recovery={recovery} detail={trouble} />
+      {shown && trouble && <p className={className}>{trouble}</p>}
+    </>
+  );
+}
 
 /** Issuer refusals native keeps for the session revision (`refused()` in
  * assertion.rs). An automatic retry repeats them; a person's Try again
@@ -94,11 +111,14 @@ export function SavedSignInTrouble({
  * issuer again. */
 const ISSUER_REFUSALS = new Set([
   "adapter-refused",
+  "fresh-authentication-required",
   "grant-refused",
   "invalid-assertion",
+  "invalid-dpop-proof",
   "invalid-proof",
   "invalid-response",
   "response-too-large",
+  "sign-in-again",
 ]);
 
 const SIGN_IN_REQUIRED =

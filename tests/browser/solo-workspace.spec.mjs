@@ -157,6 +157,7 @@ test("a unified Solo row shows Shared as its one trailing mark", async ({
     const { titleWidth } = await geometry();
     expect(titleWidth).toBeGreaterThan(0);
     // The revealed menu covers Shared's slot, so the title keeps its width.
+    await row.hover();
     await action.hover();
     await expect(action).toHaveCSS("opacity", "1");
     await expect(shared).toBeHidden();
@@ -194,6 +195,7 @@ test("a unified Solo row shows Shared as its one trailing mark", async ({
   await expect(badge).toBeVisible();
   await expect(shared).toBeHidden();
   expect((await geometry()).titleWidth).toBeGreaterThan(0);
+  await row.hover();
   await action.hover();
   await expect(action).toHaveCSS("opacity", "1");
   await expect
@@ -453,12 +455,10 @@ test("Solo sidebar shares working activity, keyboard preview and local panel nav
     `[data-solo-menu-id="${id}"] [data-solo-row-action]`,
   );
   await alpha.hover({ position: { x: 24, y: 14 } });
-  await expect(action).toHaveCSS("opacity", "0");
-  await expect(badge).toBeVisible();
-  await expect(shared).toBeHidden();
   await action.hover();
   await expect(action).toHaveCSS("opacity", "1");
-  await expect(badge).toBeHidden();
+  await expect(badge).toBeVisible();
+  await expect(shared).toBeHidden();
   // Bare row actions keep standard artwork, unlike glyph-state toggles.
   await expect(action.locator("svg")).toHaveCSS("width", "16px");
   await expect(action.locator("svg")).toHaveCSS("height", "16px");

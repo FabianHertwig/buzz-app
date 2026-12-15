@@ -167,6 +167,23 @@ it("uses a bounded plugin count while positive and restores the ordinary dot", a
   h.dock.setBadgeCount(Number.NaN);
   expect(h.set).toHaveBeenLastCalledWith("•");
 });
+it("shows the Activity count over the dot, the dot only while chosen, and a plugin count over both", async () => {
+  const h = setup();
+  await h.dock.refresh();
+  h.dock.setUnread(true);
+  await vi.waitFor(() => expect(h.set).toHaveBeenLastCalledWith("•"));
+  h.dock.setActivity(3);
+  await vi.waitFor(() => expect(h.set).toHaveBeenLastCalledWith("3"));
+  h.dock.setBadgeCount(7);
+  await vi.waitFor(() => expect(h.set).toHaveBeenLastCalledWith("7"));
+  h.dock.setBadgeCount(0);
+  h.dock.setUnreadDot(false);
+  await vi.waitFor(() => expect(h.set).toHaveBeenLastCalledWith("3"));
+  h.dock.setActivity(0);
+  await vi.waitFor(() => expect(h.set).toHaveBeenLastCalledWith(null));
+  h.dock.setUnreadDot(true);
+  await vi.waitFor(() => expect(h.set).toHaveBeenLastCalledWith("•"));
+});
 it("makes a viewer-switch badge clear win over a pending native count", async () => {
   const h = setup();
   await h.dock.refresh();

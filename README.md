@@ -102,9 +102,10 @@ installing.
 
 ## Preview limitations
 
-- Releases ship every few days, and Buzz changes fast. Daily previews of `main`
-  are on the [releases page](https://github.com/block/buzz-app/releases) for
-  anyone who wants them earlier.
+- Releases ship every few days, and Buzz changes fast. Previews of `main`, built
+  every two hours, are on the
+  [releases page](https://github.com/block/buzz-app/releases) for anyone who
+  wants them earlier.
 - Updates can break plugins (see [Plugins](#plugins)).
 - The Windows installer is unsigned, and Intel macOS, Windows and Linux get
   less testing than Apple Silicon macOS.

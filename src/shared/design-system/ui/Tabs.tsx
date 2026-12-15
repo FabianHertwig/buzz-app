@@ -19,7 +19,20 @@ import {
   type MouseEvent,
   type ReactNode,
   type ReactElement,
+  isValidElement,
+  type ComponentProps,
 } from "react";
+import {
+  derive,
+  fn,
+  node,
+  oneOf,
+  pluginProps,
+  type RawProps,
+  records,
+  str,
+  valueFn,
+} from "../plugin-props";
 
 /** A host action in a tab's menu. */
 export type TabAction = { label: string; run(): void };
@@ -356,7 +369,7 @@ function SegmentedIndicator({
 }
 
 /** One shared menu composes host actions and tab naming with close actions. */
-export function TabMenu({
+function TabMenu({
   label,
   actions,
   onClose,
@@ -571,3 +584,55 @@ function TabAttention({ request }: { request: number | undefined }) {
     />
   );
 }
+
+function pluginTabs(value: unknown) {
+  return records(value).flatMap((tab) => {
+    const value = str(tab.value);
+    const label = str(tab.label);
+    if (value === undefined || label === undefined) return [];
+    const onClose = fn(tab.onClose);
+    const item: TabItem<string> = {
+      value,
+      label,
+      icon: isValidElement(tab.icon) ? tab.icon : undefined,
+      trailing: node(tab.trailing),
+      disabled: tab.disabled === true,
+      onClose: onClose && (() => onClose()),
+    };
+    return [{ item, panel: node(tab.panel) }];
+  });
+}
+
+// `items` and `renderPanel` both read the tabs: parse them once per render.
+const parsedTabs = new WeakMap<RawProps, ReturnType<typeof pluginTabs>>();
+function tabsOf(props: RawProps) {
+  const known = parsedTabs.get(props);
+  if (known) return known;
+  const tabs = pluginTabs(props.items);
+  parsedTabs.set(props, tabs);
+  return tabs;
+}
+
+export const plugin = pluginProps<ComponentProps<typeof Tabs<string>>>()({
+  items: derive(["items"], (props) => tabsOf(props).map(({ item }) => item)),
+  // With any `panel`, every tab gets a panel; only the selected one mounts.
+  renderPanel: derive(["items"], (props) => {
+    const tabs = tabsOf(props);
+    return tabs.some(({ panel }) => panel !== undefined)
+      ? (value: string) => tabs.find(({ item }) => item.value === value)?.panel
+      : undefined;
+  }),
+  value: str.or(null),
+  onValueChange: valueFn.or(() => {}),
+  label: str.or(""),
+  variant: oneOf(
+    "panel",
+    "segmented",
+    "segmented-icons",
+    "capsule",
+    "navigation",
+    "chrome",
+  ).or("panel"),
+  size: oneOf("sm", "md").or("md"),
+  trailingAction: node,
+});

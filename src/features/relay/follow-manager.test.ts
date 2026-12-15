@@ -208,6 +208,10 @@ it("a tap resolves only once saved, then a fresh reader sees it", async () => {
   expect(sync.read().get(K)).toBe(true);
   await sync.flush();
   expect(sync.snapshot().status).toBe("synchronized");
+  // The OK acknowledges the retained packet and its edits; no echo is awaited.
+  const acknowledged = disk.backup().follows;
+  expect(acknowledged?.state.packets).toEqual({});
+  expect(acknowledged?.state.edits).toEqual({});
   expect(await fresh(r)).toBe(true);
 });
 
@@ -263,20 +267,6 @@ it("C2: restoring a backup taken before the first send recognizes its own slot",
   await restored.flush();
   expect(r.heads.size).toBe(1);
   expect(await fresh(r)).toBe(false);
-});
-
-it("I1: an OK without echo acknowledges from the retained packet", async () => {
-  const r = relay();
-  const clock = { now: 1000 };
-  const disk = memoryStorage();
-  // Publish stores the event but no echo is ever delivered.
-  const sync = setup(r, clock, { storage: disk.storage });
-  await sync.refresh();
-  await sync.set(K, true);
-  await sync.flush();
-  const follows = disk.backup().follows;
-  expect(follows?.state.packets).toEqual({});
-  expect(follows?.state.edits).toEqual({});
 });
 
 it("an unknown send outcome retries the exact signed bytes", async () => {

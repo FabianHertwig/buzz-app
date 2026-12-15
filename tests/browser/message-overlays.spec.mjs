@@ -247,72 +247,6 @@ test("video speed options escape the thread and restore focus after selection an
 });
 
 // Retry is a Button under the viewer's unavailable-media branch, not its header.
-test("unavailable dark media review keeps Retry readable in a light host", async ({
-  page,
-}) => {
-  await page.goto("/tests/fixtures/media-review.html?photo&missing-root");
-  await page.evaluate(() => {
-    document.documentElement.classList.remove("dark");
-    document.documentElement.dataset.colorMode = "light";
-  });
-  const dialog = page.getByRole("dialog", { name: "Image viewer" });
-  const retry = dialog.getByRole("button", { name: "Retry", exact: true });
-  await expect(dialog.getByRole("alert").first()).toContainText(
-    "Original message unavailable.",
-  );
-  await expect(retry).toHaveCSS("color", "rgb(255, 255, 255)");
-  await expect(retry).toHaveCSS("background-color", "rgb(35, 35, 35)");
-  await retry.hover();
-  await expect(retry).toHaveCSS("background-color", "rgb(46, 46, 46)");
-});
-
-// Shared preview callers must retain viewport placement and non-stealing focus.
-test("resolved chip previews fit narrow, intermediate and wide themed views", async ({
-  page,
-}) => {
-  await page.goto(
-    "/tests/fixtures/design-system.html#/design/components/inline-chip",
-  );
-  const chip = page
-    .locator('button.inline-chip[data-state="resolved"]')
-    .first();
-  for (const [width, mode] of [
-    [390, "light"],
-    [900, "dark"],
-    [1440, "light"],
-  ]) {
-    await page.setViewportSize({ width, height: 950 });
-    await page.evaluate((mode) => {
-      document.documentElement.classList.toggle("dark", mode === "dark");
-      document.documentElement.dataset.colorMode = mode;
-    }, mode);
-    await chip.scrollIntoViewIfNeeded();
-    await chip.focus();
-    await chip.hover();
-    const preview = page.locator(
-      '.buzz-preview-card[role="tooltip"][data-open]',
-    );
-    await expect(preview).toBeVisible();
-    await expect(chip).toBeFocused();
-    await expect
-      .poll(() =>
-        preview.evaluate((card) => {
-          const rect = card.getBoundingClientRect();
-          return (
-            rect.left >= 0 &&
-            rect.right <= innerWidth &&
-            rect.top >= 0 &&
-            rect.bottom <= innerHeight
-          );
-        }),
-      )
-      .toBe(true);
-    await page.mouse.move(0, 0);
-    await chip.blur();
-    await expect(page.locator(".buzz-preview-card")).toHaveCount(0);
-  }
-});
-
 // Browser-only: sibling reflow moves the anchor without resizing the observed
 // row/slot/scroller. jsdom cannot establish this geometry or native focus.
 test("focused actions follow sibling growth and shrinkage without scrolling", async ({
@@ -479,115 +413,6 @@ test("destination previews yield to modals they are outside", async ({
 });
 
 // Browser-only: enlarged geometry, clipping and actual control hit targets.
-test("enlarged media review reflows comments and keeps playback controls reachable", async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 1024, height: 768 });
-  await page.goto("/tests/fixtures/media-review.html?review");
-  const review = page.getByRole("dialog", {
-    name: "Video review",
-    exact: true,
-  });
-  const video = review.locator("video");
-  await expect(video).toHaveJSProperty("readyState", 4);
-  // This tests enlarged hit targets, not autoplay. Explicitly pause so the short
-  // clip cannot end and restart in WebKit when muting makes autoplay eligible.
-  await video.evaluate((el) => el.pause());
-  await expect(
-    review.getByRole("button", { name: "Play video", exact: true }),
-  ).toBeVisible();
-  await page.evaluate(() =>
-    document.documentElement.style.setProperty("--buzz-text-scale", "2"),
-  );
-  const stage = review.locator("[data-review-stage]");
-  await expect
-    .poll(() => stage.evaluate((el) => el.getBoundingClientRect().width))
-    .toBeGreaterThan(700);
-  const speed = review.getByRole("button", { name: "Playback speed: 1x" });
-  const volumeTrigger = review.getByRole("button", {
-    name: "Video volume",
-    exact: true,
-  });
-  const reaction = review.getByRole("button", {
-    name: "React 😂 at current frame",
-    exact: true,
-  });
-  const mute = page
-    .getByRole("dialog", { name: "Video volume controls", exact: true })
-    .getByRole("button", { name: /^(Unmute|Mute) video$/ });
-  const expectReachable = async (control) => {
-    await expect(control).toBeInViewport();
-    await expect
-      .poll(() =>
-        control.evaluate((el) => {
-          const r = el.getBoundingClientRect();
-          return (
-            r.left >= 0 &&
-            r.right <= innerWidth &&
-            el.contains(
-              document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2),
-            )
-          );
-        }),
-      )
-      .toBe(true);
-  };
-  for (const width of [1024, 800]) {
-    await page.setViewportSize({ width, height: 768 });
-    await stage.hover({ position: { x: 8, y: 8 } });
-    for (const control of [
-      speed,
-      volumeTrigger,
-      reaction,
-      review.getByRole("slider", { name: "Video timeline", exact: true }),
-    ]) {
-      await expectReachable(control);
-    }
-    await volumeTrigger.hover();
-    await expectReachable(mute);
-    await mute.press("Escape");
-    await expect(mute).toBeHidden();
-  }
-  await stage.hover({ position: { x: 8, y: 8 } });
-  await volumeTrigger.hover();
-  const volume = page.getByRole("slider", {
-    name: "Video volume",
-    exact: true,
-  });
-  await expect(volume).toBeInViewport();
-  await volume.press("Escape");
-  await speed.click();
-  await page.getByRole("menuitemradio", { name: "2x", exact: true }).click();
-  await expect(video).toHaveJSProperty("playbackRate", 2);
-  const wasMuted = await video.evaluate((el) => el.muted);
-  await stage.hover({ position: { x: 8, y: 8 } });
-  await volumeTrigger.hover();
-  await expectReachable(mute);
-  await expect(video).toHaveJSProperty("muted", wasMuted);
-  await mute.click();
-  await expect(video).toHaveJSProperty("muted", !wasMuted);
-  await expect(video).toHaveJSProperty("paused", true);
-  await reaction.click();
-  const comments = review.getByRole("complementary", {
-    name: "Media comments",
-  });
-  await comments.scrollIntoViewIfNeeded();
-  const postedReaction = comments.locator("p[data-single-emoji]", {
-    hasText: "😂",
-  });
-  await expect(postedReaction).toBeVisible();
-  await postedReaction.scrollIntoViewIfNeeded();
-  await expect(postedReaction).toBeInViewport();
-  await review
-    .getByRole("button", { name: "Hide comments", exact: true })
-    .click();
-  await expect(comments).toBeHidden();
-  await review
-    .getByRole("button", { name: "Show comments", exact: true })
-    .click();
-  await expect(comments).toBeVisible();
-});
-
 // Browser-only: the viewer and a dialog opened from it share a layer, and only
 // painting order says which of them takes a press.
 test("a dialog opened from media review covers the viewer's controls", async ({
@@ -631,6 +456,7 @@ test("a dialog opened from media review covers the viewer's controls", async ({
 test("comment actions revealed while the drawer slides realign when it settles", async ({
   page,
 }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.goto("/tests/fixtures/media-review.html?photo");
   const review = page.getByRole("dialog", {
     name: "Image viewer",

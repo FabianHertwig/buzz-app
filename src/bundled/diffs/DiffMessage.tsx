@@ -5,7 +5,7 @@ import { ArrowsOutIcon } from "../../shared/design-system/icons";
 import { Button } from "../../shared/design-system/ui/Button";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
-import { DiffViewer } from "./DiffViewer";
+import { LazyDiffViewer as DiffViewer } from "./LazyDiffViewer";
 import { parsePatch } from "./parse";
 import styles from "./Diffs.module.css";
 

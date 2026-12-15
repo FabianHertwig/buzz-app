@@ -1,0 +1,54 @@
+.preview {
+  margin: 0 calc(-1 * var(--settings-group-inset));
+  padding: var(--space-4) var(--settings-group-inset);
+  border-block-start: 1px solid var(--border-standard);
+  background: var(--surface-panel);
+}
+/* Mirrors a received message: the avatar column, then the byline and text. */
+.message {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.avatar {
+  display: grid;
+  flex: 0 0 var(--size-message-avatar);
+  place-items: center;
+}
+.body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.name {
+  padding-inline-start: var(--space-4);
+  color: var(--text-standard);
+  overflow-wrap: anywhere;
+}
+.text {
+  width: fit-content;
+  max-width: 100%;
+  margin: 0;
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-lg);
+  background: var(--surface-message);
+  color: var(--text-standard);
+}
+/* Compact is a flat list: the avatar starts the group beside the name. */
+.message[data-message-density="compact"] {
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+.message[data-message-density="compact"] .name {
+  padding-inline-start: 0;
+}
+.message[data-message-density="compact"] .body {
+  gap: 0;
+}
+.message[data-message-density="compact"] .text {
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+}

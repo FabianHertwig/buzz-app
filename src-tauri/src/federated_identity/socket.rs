@@ -16,6 +16,7 @@ use tokio_tungstenite::tungstenite::{
 use tokio_util::sync::CancellationToken;
 
 struct Connection {
+    relay: String,
     stop: CancellationToken,
     sender: mpsc::Sender<String>,
     start: Option<oneshot::Sender<()>>,
@@ -58,7 +59,10 @@ pub(crate) enum SocketEvent {
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum SocketMode {
     Public,
+    /// Native, but admitted without a federated assertion: the relay decides.
     Native,
+    /// Native and admitted by this community's own federated authorization.
+    Federated,
 }
 
 #[tauri::command]
@@ -72,6 +76,7 @@ pub(crate) async fn relay_socket_connect(
 ) -> Result<SocketMode, String> {
     uuid::Uuid::parse_str(&id).map_err(|_| "Invalid socket connection")?;
     let relay = canonical_relay(&relay)?;
+    crate::relay_policy::allowed(&relay)?;
     let stop = CancellationToken::new();
     let (sender, mut outgoing) = mpsc::channel(16);
     let (start, started) = oneshot::channel();
@@ -86,6 +91,7 @@ pub(crate) async fn relay_socket_connect(
         live.insert(
             id.clone(),
             Connection {
+                relay: relay.clone(),
                 stop: stop.clone(),
                 sender,
                 start: Some(start),
@@ -111,6 +117,7 @@ pub(crate) async fn relay_socket_connect(
             return result.map(|_| SocketMode::Public);
         }
     };
+    let federated = assertion.is_some();
     let host = fi.inner().clone();
     let identity = identity.inner().clone();
     let registry = sockets.0.clone();
@@ -200,7 +207,11 @@ pub(crate) async fn relay_socket_connect(
             None => SocketEvent::Closed { code, reason },
         });
     });
-    Ok(SocketMode::Native)
+    Ok(if federated {
+        SocketMode::Federated
+    } else {
+        SocketMode::Native
+    })
 }
 #[tauri::command]
 pub(crate) fn relay_socket_start(
@@ -226,15 +237,38 @@ pub(crate) fn relay_socket_send(
     if data.len() > 1024 * 1024 {
         return Err("Socket frame too large".into());
     }
-    sockets
+    let leave = leave_frame(&data)?;
+    let live = sockets
         .0
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&id)
-        .ok_or("Native socket retired")?
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let connection = live.get(&id).ok_or("Native socket retired")?;
+    if leave {
+        crate::relay_policy::removable(&connection.relay)?;
+    }
+    connection
         .sender
         .try_send(data)
         .map_err(|_| "Socket send queue is full".into())
+}
+
+/// A NIP-43 leave names no relay, so one signed for another community could
+/// leave whichever relay receives it: the caller checks removal against this
+/// socket's. An EVENT kind the relay would narrow to another value is refused,
+/// and so is a NIP-SL instruction: it is published only over HTTP, which checks
+/// it against the community's `send_later` descriptor.
+fn leave_frame(data: &str) -> Result<bool, String> {
+    let Ok(frame) = serde_json::from_str::<serde_json::Value>(data) else {
+        return Ok(false);
+    };
+    if frame.get(0).and_then(|v| v.as_str()) != Some("EVENT") {
+        return Ok(false);
+    }
+    let event = frame.get(1).ok_or("Invalid event kind")?;
+    match crate::relay::event_kind(event)? {
+        30360 => Err("Scheduled messages are not sent on the socket".into()),
+        kind => Ok(kind == 28936),
+    }
 }
 #[tauri::command]
 pub(crate) fn relay_socket_close(
@@ -326,7 +360,6 @@ async fn upgrade(
     let config = WebSocketConfig::default()
         .max_message_size(Some(1024 * 1024))
         .max_frame_size(Some(1024 * 1024));
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let (socket, _) = tokio::select! {
         _ = cancel.cancelled() => return Err("Federated session changed".into()),
         result = tokio::time::timeout(Duration::from_secs(30), tokio_tungstenite::connect_async_tls_with_config(request, Some(config), false, connector())) => match result.map_err(|_| "Native socket timed out")? {
@@ -380,6 +413,51 @@ fn connector() -> Option<tokio_tungstenite::Connector> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn leave_frames_and_their_kind_aliases_are_detected_or_refused() {
+        use nostr::event::{EventBuilder, FinalizeEvent, Kind, Tag};
+        use nostr::key::Keys;
+        let leave = EventBuilder::new(Kind::Custom(28936), "")
+            .tags([Tag::parse(["-"]).unwrap()])
+            .finalize(&Keys::generate())
+            .unwrap();
+        let leave = serde_json::to_string(&leave).unwrap();
+        assert!(super::leave_frame(&format!(r#"["EVENT",{leave}]"#)).unwrap());
+        for alias in ["94472", "4294996232"] {
+            let aliased = leave.replace(r#""kind":28936"#, &format!(r#""kind":{alias}"#));
+            // A parser that truncates the kind to 16 bits, as nostr 0.44 did, reads
+            // it back as this validly signed leave.
+            assert_eq!(alias.parse::<u64>().unwrap() as u16, 28936);
+            assert!(super::leave_frame(&format!(r#"["EVENT",{aliased}]"#)).is_err());
+        }
+        for frame in [
+            r#"["EVENT",{"kind":-1}]"#,
+            r#"["EVENT",{"kind":28936.0}]"#,
+            r#"["EVENT",{"kind":"28936"}]"#,
+            r#"["EVENT",{"kind":30360,"content":"","tags":[]}]"#,
+            r#"["EVENT"]"#,
+        ] {
+            assert!(super::leave_frame(frame).is_err(), "{frame}");
+        }
+        for frame in [
+            r#"["EVENT",{"kind":9,"content":"hi","tags":[]}]"#,
+            r#"["REQ","s",{"kinds":[28936]}]"#,
+            "not json",
+        ] {
+            assert!(!super::leave_frame(frame).unwrap(), "{frame}");
+        }
+        let policy = crate::relay_policy::RelayPolicy::parse(Some(
+            r#"{"pinned":"relay.example","allowlist":["other.example"]}"#,
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(policy
+            .removable("wss://relay.example")
+            .unwrap_err()
+            .contains("pinned relay"));
+        assert!(policy.removable("wss://other.example").is_ok());
+    }
+
     use super::*;
     use crate::federated_identity::testing::{community, reply};
 

@@ -4,12 +4,11 @@ import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { LinkSettings } from "./LinkSettings";
-import type { GitHubCli } from "./gh";
-import { GitHubSettings } from "./GitHubSettings";
 import {
   openGitHubLinksInBuzz,
   setOpenGitHubLinksInBuzz,
 } from "./link-preference";
+import { setOpenLinksInBrowser } from "../../features/browser/link-preference";
 
 afterEach(() => {
   cleanup();
@@ -29,7 +28,9 @@ it("defaults to Buzz and persists browser opening across settings remounts", asy
   expect(openGitHubLinksInBuzz()).toBe(false);
   view.unmount();
   render(<LinkSettings active={() => true} />);
-  const restored = screen.getByRole("switch");
+  const restored = screen.getByRole("switch", {
+    name: "Open GitHub links in Buzz",
+  });
   expect(restored).not.toBeChecked();
   restored.focus();
   await user.keyboard(" ");
@@ -40,7 +41,9 @@ it("defaults to Buzz and persists browser opening across settings remounts", asy
 it("updates mounted controls for another window's saved choice and storage clear", () => {
   render(<LinkSettings active={() => true} />);
   act(() => setOpenGitHubLinksInBuzz(false));
-  expect(screen.getByRole("switch")).not.toBeChecked();
+  expect(
+    screen.getByRole("switch", { name: "Open GitHub links in Buzz" }),
+  ).not.toBeChecked();
   const key = localStorage.key(0);
   if (!key) throw new Error("Preference was not saved");
   act(() => {
@@ -49,7 +52,9 @@ it("updates mounted controls for another window's saved choice and storage clear
       new StorageEvent("storage", { key, storageArea: localStorage }),
     );
   });
-  expect(screen.getByRole("switch")).toBeChecked();
+  expect(
+    screen.getByRole("switch", { name: "Open GitHub links in Buzz" }),
+  ).toBeChecked();
   act(() => setOpenGitHubLinksInBuzz(false));
   act(() => {
     localStorage.clear();
@@ -57,7 +62,9 @@ it("updates mounted controls for another window's saved choice and storage clear
       new StorageEvent("storage", { key: null, storageArea: localStorage }),
     );
   });
-  expect(screen.getByRole("switch")).toBeChecked();
+  expect(
+    screen.getByRole("switch", { name: "Open GitHub links in Buzz" }),
+  ).toBeChecked();
 });
 
 it("retains the saved choice on write failure and allows retry", async () => {
@@ -67,22 +74,51 @@ it("retains the saved choice on write failure and allows retry", async () => {
     .mockImplementation(() => {
       throw new Error("Storage unavailable");
     });
-  await userEvent.click(screen.getByRole("switch"));
-  expect(screen.getByRole("switch")).toBeChecked();
+  await userEvent.click(
+    screen.getByRole("switch", { name: "Open GitHub links in Buzz" }),
+  );
+  expect(
+    screen.getByRole("switch", { name: "Open GitHub links in Buzz" }),
+  ).toBeChecked();
   expect(openGitHubLinksInBuzz()).toBe(true);
   expect(screen.getByRole("alert")).toHaveTextContent(
     "Your choice could not be saved",
   );
   write.mockRestore();
-  await userEvent.click(screen.getByRole("switch"));
-  expect(screen.getByRole("switch")).not.toBeChecked();
+  await userEvent.click(
+    screen.getByRole("switch", { name: "Open GitHub links in Buzz" }),
+  );
+  expect(
+    screen.getByRole("switch", { name: "Open GitHub links in Buzz" }),
+  ).not.toBeChecked();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("shows GitHub links off and locked while all links open in the browser", () => {
+  setOpenLinksInBrowser(true);
+  try {
+    render(<LinkSettings active={() => true} />);
+    const toggle = screen.getByRole("switch", {
+      name: "Open GitHub links in Buzz",
+    });
+    expect(toggle).not.toBeChecked();
+    expect(toggle).toHaveAttribute("aria-disabled", "true");
+    act(() => setOpenLinksInBrowser(false));
+    expect(toggle).toBeChecked();
+    expect(toggle).not.toHaveAttribute("aria-disabled");
+  } finally {
+    setOpenLinksInBrowser(false);
+  }
 });
 
 it("does not save through an inactive settings contribution", async () => {
   render(<LinkSettings active={() => false} />);
-  await userEvent.click(screen.getByRole("switch"));
-  expect(screen.getByRole("switch")).toBeChecked();
+  await userEvent.click(
+    screen.getByRole("switch", { name: "Open GitHub links in Buzz" }),
+  );
+  expect(
+    screen.getByRole("switch", { name: "Open GitHub links in Buzz" }),
+  ).toBeChecked();
   expect(localStorage.length).toBe(0);
 });
 
@@ -96,32 +132,4 @@ it("preserves the default when storage cannot be read or has an unknown value", 
     throw new Error("Storage unavailable");
   });
   expect(openGitHubLinksInBuzz()).toBe(true);
-});
-
-it("groups links and comment authors under a single GitHub heading", async () => {
-  render(<GitHubSettings active={() => true} />);
-  expect(
-    screen.getByRole("heading", { level: 2, name: "GitHub" }),
-  ).toBeInTheDocument();
-  expect(
-    screen.getByRole("heading", { level: 3, name: "Links" }),
-  ).toBeInTheDocument();
-  expect(
-    screen.getByRole("heading", { level: 3, name: "Comment authors" }),
-  ).toBeInTheDocument();
-  await userEvent.click(
-    screen.getByRole("switch", { name: "Open GitHub links in Buzz" }),
-  );
-  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
-});
-
-it("shows the signed-in account alongside the link setting", async () => {
-  const gh = (async () => ({ viewer: { login: "octocat" } })) as GitHubCli;
-  render(<GitHubSettings active={() => true} gh={gh} />);
-  expect(
-    screen.getByRole("switch", { name: "Open GitHub links in Buzz" }),
-  ).toBeInTheDocument();
-  expect(
-    await screen.findByText("Signed in to GitHub as octocat through gh."),
-  ).toBeInTheDocument();
 });

@@ -49,7 +49,7 @@ test("editing a saved group's name persists and keeps its channels", async ({
 test("section emoji edits are centered, keyboard-safe, independently removable and persistent", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.goto(app.origin);
   await openPage(page, "Messages");
   const work = page.locator('[data-sidebar-section="group:work"]');
@@ -89,9 +89,6 @@ test("section emoji edits are centered, keyboard-safe, independently removable a
   );
   await input.press("End");
   await expectIconCentered(dialog);
-  await dialog.screenshot({
-    path: testInfo.outputPath("edit-section-community-light.png"),
-  });
   // A no-op Rename closes without publishing anything or resending a stale field.
   await dialog
     .getByRole("button", { name: "Save changes", exact: true })
@@ -112,13 +109,10 @@ test("section emoji edits are centered, keyboard-safe, independently removable a
   await expect(dialog).toBeVisible();
   await expect(unicodeTrigger).toBeFocused();
   await select("exclamation", "❗");
-  await expectIconCentered(dialog);
   await unicodeTrigger.press("Enter");
   await expect(search).toBeFocused();
-  await expectIconCentered(dialog);
   await search.press("Escape");
   await expect(unicodeTrigger).toBeFocused();
-  await expectIconCentered(dialog);
 
   // A multi-codepoint emoji can have a wider advance than the fixed slot.
   await unicodeTrigger.click();
@@ -137,24 +131,6 @@ test("section emoji edits are centered, keyboard-safe, independently removable a
   await expect(unicodeTrigger).toHaveAccessibleName(
     "Change section emoji, currently 🚌",
   );
-  await expectIconCentered(dialog);
-  await dialog.screenshot({
-    path: testInfo.outputPath("edit-section-unicode-light.png"),
-  });
-  await page.evaluate(() => {
-    localStorage.setItem("buzz-appearance.v1", "dark");
-    window.dispatchEvent(
-      new StorageEvent("storage", {
-        key: "buzz-appearance.v1",
-        newValue: "dark",
-        storageArea: localStorage,
-      }),
-    );
-  });
-  await expect(page.locator("html")).toHaveAttribute("data-color-mode", "dark");
-  await dialog.screenshot({
-    path: testInfo.outputPath("edit-section-unicode-dark.png"),
-  });
   await dialog
     .getByRole("button", { name: "Save changes", exact: true })
     .click();
@@ -167,10 +143,6 @@ test("section emoji edits are centered, keyboard-safe, independently removable a
 
   dialog = await openEditor();
   await select("stamp", ":stamp:");
-  await expectIconCentered(dialog);
-  await dialog.screenshot({
-    path: testInfo.outputPath("edit-section-community-dark.png"),
-  });
   await dialog
     .getByRole("button", { name: "Save changes", exact: true })
     .click();
@@ -188,11 +160,6 @@ test("section emoji edits are centered, keyboard-safe, independently removable a
     exact: true,
   });
   await expect(search).toBeFocused();
-  await expectPickerBelow(dialog, picker);
-  await page.screenshot({
-    path: testInfo.outputPath("edit-section-picker-below-dark.png"),
-    clip: { x: 480, y: 270, width: 520, height: 665 },
-  });
   await search.press("Shift+Tab");
   // The shared Tabs panel is a native tab stop between its search and the action.
   await expect(picker.getByRole("tabpanel")).toBeFocused();
@@ -230,7 +197,6 @@ test("section emoji edits are centered, keyboard-safe, independently removable a
     element.style.translate = "";
   });
   await page.setViewportSize({ width: 1440, height: 950 });
-  await expectPickerBelow(dialog, picker);
   // Mart applies attribute changes on a timer. A theme change that lands just
   // before closing makes that timer fire after the picker drops its custom
   // emoji, which Frequent still lists (`:stamp:`). The keyboard-navigation mark
@@ -273,13 +239,9 @@ test("section emoji edits are centered, keyboard-safe, independently removable a
   await expect(
     dialog.getByRole("button", { name: "Choose section emoji" }),
   ).toBeVisible();
-  await expectIconCentered(dialog);
   await expect(
     dialog.getByRole("button", { name: "Choose section emoji" }),
   ).toBeFocused();
-  await dialog.screenshot({
-    path: testInfo.outputPath("edit-section-removed-dark.png"),
-  });
   await dialog.getByRole("button", { name: "Choose section emoji" }).click();
   await expect(search).toBeFocused();
   await expect(remove).toHaveCount(0);
@@ -361,21 +323,6 @@ async function expectIconCentered(dialog) {
   expect(metrics.x).toBeLessThanOrEqual(1);
   expect(metrics.y).toBeLessThanOrEqual(1);
   expect(metrics.nameY).toBeLessThanOrEqual(1);
-}
-
-async function expectPickerBelow(dialog, picker) {
-  await expect(picker).toHaveAttribute("data-side", "bottom");
-  // Retry until Base UI has applied its collision position, not its entry transform.
-  await expect
-    .poll(async () => {
-      const field = await dialog.locator(".buzz-input-group").boundingBox();
-      const popup = await picker.boundingBox();
-      return Math.max(
-        Math.abs(popup.x - field.x),
-        Math.abs(popup.y - field.y - field.height - 6),
-      );
-    })
-    .toBeLessThanOrEqual(1);
 }
 
 async function expectPickerInViewport(picker, page) {

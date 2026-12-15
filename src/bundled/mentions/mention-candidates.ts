@@ -10,14 +10,14 @@ import type { Agent } from "../../features/agents/service";
 import { communityHost } from "../../features/messages/community-host";
 import {
   allowsOutsideMentions,
+  directMessageAddsAgents,
   mentionChannel,
   archivedMention,
   mentionAdmission,
 } from "../../features/messages/mention-admission";
 
 /** The viewer's agents offered outside a stream or forum when the viewer can
- * add members, and outside a DM when `dms` (a DM adds no one, so they are
- * only named there, never notified). */
+ * add members, and outside a DM when `dms`. */
 function availableMentionAgents<T extends { pubkey: string }>(
   channel: ChannelSummary | undefined,
   agents: readonly T[],
@@ -36,15 +36,19 @@ function availableMentionAgents<T extends { pubkey: string }>(
   return agents.filter((agent) => !members.has(agent.pubkey));
 }
 
-/** Row detail for an outside choice. Nobody can be added to a DM, and a Solo
- * chat adds only the viewer's agents (outsideMentionReferences). */
+/** Row detail for an outside choice. A DM adds only agents, and only when
+ * `joins` (directMessageAddsAgents); a Solo chat adds only the viewer's agents
+ * (outsideMentionReferences). */
 export function outsideMentionDetail(
   channel: Pick<ChannelSummary, "channelType"> | undefined,
   elsewhere?: string,
+  joins = false,
 ) {
   if (elsewhere) return `In ${elsewhere}`;
   return channel?.channelType === "dm"
-    ? "Not in DM · Will not be notified"
+    ? joins
+      ? "Not in DM"
+      : "Not in DM · Will not be notified"
     : channel?.channelType === "solo"
       ? "Not in chat · Will not be notified"
       : "Not in channel";
@@ -113,6 +117,8 @@ export function mentionCandidates(
   directory: readonly DirectoryPerson[] = none,
   /** The owner's agents in their other communities (`agents.joinable()`). */
   elsewhere: readonly ElsewhereAgent[] = none,
+  /** The page's `FixedDirectMessage`, where a tag adds no one. */
+  fixed?: string,
 ): readonly MentionCandidate[] {
   // Every session store that buildCandidates and its admission rules read; a
   // test fails when they read one more. The viewer is fixed per session.
@@ -128,7 +134,7 @@ export function mentionCandidates(
       elsewhere.map(({ pubkey, name, relay }) => [pubkey, name, relay]),
     ),
   ];
-  const key = JSON.stringify([channelId, inviteAgents]);
+  const key = JSON.stringify([channelId, inviteAgents, fixed]);
   const channels: Map<
     string,
     Map<readonly DirectoryPerson[], Built>
@@ -151,6 +157,7 @@ export function mentionCandidates(
     roster,
     directory,
     elsewhere,
+    fixed,
   );
   recent(cache, directory, { sources, rows }, 3);
   return rows;
@@ -186,6 +193,7 @@ function buildCandidates(
   roster: readonly MentionRecipient[] | undefined,
   directory: readonly DirectoryPerson[],
   elsewhere: readonly ElsewhereAgent[],
+  fixed: string | undefined,
 ) {
   const channel = mentionChannel(session, channelId);
   const members = roster?.map((p) => p.pubkey) ?? channel?.members ?? [];
@@ -224,6 +232,8 @@ function buildCandidates(
       channel,
       elsewhere,
       session.outbox?.supports(9000),
+      // Reads only this channel and what is fixed per session.
+      directMessageAddsAgents(session, channel, fixed),
     )) {
       const host = communityHost(agent.relay);
       // Its row here, archived when it was removed, is the one it takes.
@@ -287,7 +297,11 @@ function buildCandidates(
       const shared = profiles.get(recipient.pubkey)?.verified;
       const searched = verified.get(recipient.pubkey);
       const fullName = shared?.fullName ?? searched?.fullName;
-      const username = shared?.username ?? searched?.username;
+      // Without a verified profile, kind:0's own handle still finds them.
+      const username =
+        shared || searched
+          ? (shared?.username ?? searched?.username)
+          : profiles.get(recipient.pubkey)?.username;
       // A searched person's name already is their verified label.
       const otherName = shared
         ? otherVerifiedName(verifiedLabel(shared), shared)

@@ -262,6 +262,9 @@ it("saves and reads back the account's main agent", async () => {
   await transport.writeMainAgent?.("a".repeat(64), signal);
   await transport.writeMainAgent?.(null, signal);
   expect(await transport.readMainAgent?.(signal)).toBeNull();
+  await transport.writeMainAgent?.("b".repeat(64), signal);
+  expect(await transport.readMainAgent?.(signal)).toBe("b".repeat(64));
+  await transport.writeMainAgent?.(null, signal);
   expect(invoke).toHaveBeenCalledWith(
     "relay_sign_sidebar",
     expect.objectContaining({ payload: { version: 1, agent: null } }),
@@ -273,28 +276,6 @@ it("saves and reads back the account's main agent", async () => {
   await expect(transport.readMainAgent?.(signal)).rejects.toThrow(
     "Invalid main agent record",
   );
-});
-
-it("reads a main agent record of none as null, and replaces it", async () => {
-  const transport = await connectNativeTransport(community);
-  records.set(
-    "main-agent",
-    signedRecord("main-agent", { version: 1, agent: null }),
-  );
-  expect(await transport.readMainAgent?.(signal)).toBeNull();
-  await transport.writeMainAgent?.("b".repeat(64), signal);
-  expect(await transport.readMainAgent?.(signal)).toBe("b".repeat(64));
-});
-
-it("saves none as the account's main agent, and reads it back as none, not as no record", async () => {
-  const transport = await connectNativeTransport(community);
-  // Never saved: no record.
-  expect(await transport.readMainAgent?.(signal)).toBeUndefined();
-  await transport.writeMainAgent?.("a".repeat(64), signal);
-  await transport.writeMainAgent?.(null, signal);
-  expect(await transport.readMainAgent?.(signal)).toBeNull();
-  await transport.writeMainAgent?.("b".repeat(64), signal);
-  expect(await transport.readMainAgent?.(signal)).toBe("b".repeat(64));
 });
 
 it("saves none on an account with no record, so it reads back as none", async () => {
@@ -721,29 +702,6 @@ it.each([
   },
 );
 
-it("removes only the section register and preserves unrelated sections and channel records", async () => {
-  const transport = await connectNativeTransport(community);
-  const id = "12345678-1234-1234-1234-123456789abc";
-  const other = "22345678-1234-1234-1234-123456789abc";
-  await transport.writeSidebarAssignment?.(
-    { channelId: "c1", createSection: { id, name: "Work" } },
-    signal,
-  );
-  await transport.writeSidebarAssignment?.(
-    { channelId: "c2", createSection: { id: other, name: "Other" } },
-    signal,
-  );
-  const removed = await transport.removeSidebarSection?.(id, signal);
-  expect(removed).toMatchObject({
-    sections: [{ id: other, name: "Other", order: 0 }],
-    assignments: { c2: other },
-  });
-  expect(await transport.removeSidebarSection?.(id, signal)).toEqual(removed);
-  expect([...records.keys()].every((key) => key === "channel-workspaces")).toBe(
-    true,
-  );
-});
-
 it("rejects invalid sidebar intents before native reads or signing", async () => {
   const transport = await connectNativeTransport(community);
   vi.mocked(invoke).mockClear();
@@ -804,6 +762,10 @@ it("removes a section through native signing and readback without touching other
   };
   expect(saved.removedSections).toEqual(["work"]);
   expect(saved.unfiled).toBeUndefined();
+  expect(await transport.removeSidebarSection("work", signal)).toMatchObject({
+    sections: [{ id: "later", name: "Later", order: 0 }],
+  });
+  expect(records.get("channel-workspaces")).toBe(head);
 });
 
 it("reorders sections through native signing and readback, never rewriting a satisfied order", async () => {

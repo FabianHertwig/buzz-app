@@ -26,16 +26,17 @@ const policy = {
   privacy_markdown: null,
   age_attestation_required: true,
 };
-type Answer = Response | Error;
+/** A rejection is an `Error`, or a string as native IPC rejects. */
+type Answer = Response | Error | string;
 const html = (status = 200) =>
   new Response("<html><body>Hi</body></html>", { status });
 function fetcher(answers: Record<string, Answer>) {
   return vi.fn<RelayFetch>((_origin, path) => {
     const answer = answers[path];
     if (!answer) throw new Error(`Unexpected path ${path}`);
-    return answer instanceof Error
-      ? Promise.reject(answer)
-      : Promise.resolve(answer);
+    return answer instanceof Response
+      ? Promise.resolve(answer)
+      : Promise.reject(answer);
   });
 }
 const find = (answers: Record<string, Answer>) =>
@@ -105,6 +106,16 @@ it.each([self.toUpperCase(), self.slice(1), 42, null])(
 
 it.each([
   ["a network failure", { "/": new TypeError("fetch failed") }, "unreachable"],
+  [
+    "a native transport failure",
+    { "/": "Relay request could not be confirmed" },
+    "unreachable",
+  ],
+  [
+    "a bug before the request left",
+    { "/": new TypeError("AbortSignal.any is not a function") },
+    "unexpected",
+  ],
   ["a relay 5xx", { "/": html(503) }, "unreachable"],
   ["an HTML page", { "/": html() }, "not-buzz"],
   ["a 404", { "/": html(404) }, "not-buzz"],

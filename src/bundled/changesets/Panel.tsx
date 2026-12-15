@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import {
   PanelHeading,
   usePanelHeading,
@@ -13,7 +13,7 @@ import { InlineHeader } from "../../shared/design-system/ui/Header";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { LoadingRegion } from "../../shared/design-system/ui/LoadingRegion";
 import { Select } from "../../shared/design-system/ui/Select";
-import { DiffViewer } from "../diffs/DiffViewer";
+import { LazyDiffViewer as DiffViewer } from "../diffs/LazyDiffViewer";
 import { parsePatch } from "../diffs/parse";
 import type { ChangedFile } from "./git";
 import { parseTarget } from "./target";
@@ -29,12 +29,14 @@ export function ChangesetPanel({
 }: Pick<PanelProps, "target"> & { turns: Turns }) {
   const link = useMemo(() => parseTarget(target), [target]);
   const panelHeading = usePanelHeading();
+  // Turns load and bind after the panel can open; follow them like the card does.
+  useSyncExternalStore(turns.subscribe, turns.version);
   const found = link && turns.find(link.turn, link.checkout);
   const [chosen, setChosen] = useState(link?.file);
   useEffect(() => setChosen(link?.file), [link?.file]);
   const listed = useLoaded(
-    link ? () => turns.summary(link.turn, link.checkout) : undefined,
-    [turns, link],
+    link && found ? () => turns.summary(link.turn, link.checkout) : undefined,
+    [turns, link, found?.after],
   );
   const files = listed.value;
   const index = files
@@ -45,10 +47,10 @@ export function ChangesetPanel({
     : 0;
   const file = files?.[index];
   const patch = useLoaded(
-    link && file && !file.binary
+    link && found && file && !file.binary
       ? () => turns.patch(link.turn, link.checkout, file)
       : undefined,
-    [turns, link, file],
+    [turns, link, found?.after, file],
   );
   const parsed = useMemo(
     () => (patch.value === undefined ? undefined : parsePatch(patch.value)),

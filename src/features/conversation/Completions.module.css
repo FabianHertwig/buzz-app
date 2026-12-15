@@ -13,6 +13,9 @@
   padding: var(--space-1h);
 }
 .list {
+  /* Contains rows' absolutely positioned sr-only text, which otherwise
+     overflows the fixed popup and gives it a second scrollbar. */
+  position: relative;
   max-height: 17.5rem;
   min-height: 0;
   flex: 1 1 auto;

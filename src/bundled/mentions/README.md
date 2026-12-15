@@ -12,7 +12,7 @@ Find and mention people, agents, and teams while you write.
 
 # Mention rules
 
-`version 5` · `client contract` · `uses existing tags`
+`version 6` · `client contract` · `uses existing tags`
 
 ## Abstract
 
@@ -23,7 +23,7 @@ that follow it give the same search the same list and send the same tags.
 
 The built-in Mentions feature implements the chooser: the choice set, matching,
 order, and selection by Space or closing punctuation. The composer decides which
-keys a draft may address and asks before sending to people outside the channel.
+keys a draft may address and shows, in the draft, who is outside the destination.
 The relay message writer and message fold implement the tags. This directory
 owns the spec and the [portable fixtures](mention-rules.fixtures.json).
 
@@ -78,10 +78,10 @@ archived and not read-only, the choice set is:
 1. the channel's members;
 2. the agents that the client offers for mention in this channel. The desktop
    offers the viewer's own agents of this community in a stream or forum where
-   the viewer can add members, and in a DM, which adds no one: there they are
-   outside choices that are named but not notified;
+   the viewer can add members, and in a DM;
 3. the viewer's own agents from their other communities, which the client can
-   bring into this one (section 7); and
+   bring into this one (section 7), in a stream or forum where the viewer can
+   add members and in a DM that adds agents; and
 4. people and agents found by a community directory search for the current query.
 
 Solo chats MUST NOT add agents from other communities. A Solo chat composer
@@ -202,11 +202,15 @@ aliases. Partial keys, partial npubs and key fallback labels MUST NOT match.
 
 ## 4. Order (normative)
 
+The viewer's **own agents here** are the agents of this community that are the
+viewer's own (Scope and authority), not only by a verified owner claim, and not
+from their other communities (section 1, item 3).
+
 Remove choices that do not match. Sort the rest by the first rule that differs:
 
-1. Members before outside choices.
-2. Everyone in this community before the viewer's agents from their other
+1. Everyone in this community before the viewer's agents from their other
    communities.
+2. Members and the viewer's own agents here before other outside choices.
 3. **Leading** choices before the others. Only a choice whose label matches
    the query (section 3, any tier) can lead, and only its aliases decide it,
    never generated label parts such as an owner prefix or key qualifier. A
@@ -216,32 +220,48 @@ Remove choices that do not match. Sort the rest by the first rule that differs:
    digit, so `Sol 6` and `Sol-6` continue `sol` but `Solana` does not. Compare
    with the section 3 normalization. Other agents never lead, and an empty
    query leads no one. So `sol` puts the viewer's `Sol 6` above another
-   person's agent named `Sol`, but not above a person named `Sol`.
+   person's agent named `Sol`, in the channel or not, but not above a person
+   named `Sol`.
 4. Lower match.
 5. Lower best alias tier (the **base match**). This lets `Fizz` rank above
    `Fast Fizz` when both labels match at the same tier.
-6. Agents that the viewer owns before all other choices, people included.
-7. Block label, by UTF-16 code unit order of normalized labels. Agents with the
-   same values for rules 1 to 6 and the same normalized name form one **block**.
+6. The viewer's own agents here first, then other agents that the viewer owns
+   (often an old copy, the viewer's only by a verified owner claim), then all
+   other choices, people included.
+7. Members before outside choices.
+8. Block label, by UTF-16 code unit order of normalized labels. Agents with the
+   same values for rules 1 to 7 and the same normalized name form one **block**.
    A block's label is the lowest normalized label among its agents. A person, or
    an agent with a name of its own, is a block by itself.
-8. On an equal block label: a person before an agent block. Two agent blocks
+9. On an equal block label: a person before an agent block. Two agent blocks
    are ordered by normalized name, and two people by key.
-9. Inside a block:
-   1. the viewer's own agents before agents that are the viewer's only by a
-      verified owner claim (often an old copy);
-   2. more recent explicit choice in this channel first;
-   3. managed agents first;
-   4. presence: online, then away, then unknown.
-10. Normalized label, by UTF-16 code unit order.
-11. Key.
+10. Inside a block:
+    1. more recent explicit choice in this channel first;
+    2. managed agents first;
+    3. presence: online, then away, then unknown.
+11. Normalized label, by UTF-16 code unit order.
+12. Key.
 
 Every rule is a key of one choice, so the order is the same for any input order.
-A person or another name never sorts between two agents of one block. Ownership
-and recency never override membership. Ownership overrides match only through
-rule 3, and recency never does. Recency is the
-client's memory of explicit selections in this channel. The desktop keeps it in
-memory for 100 channels and 100 keys each.
+A person or another name never sorts between two agents of one block. So a bare
+`@` lists the viewer's own agents here (members first), then the other members,
+then outside choices, then the viewer's agents from other communities.
+Ownership overrides membership only for the viewer's own agents here, and never
+for a copy owned only by a verified owner claim. Ownership overrides match only
+through rule 3, and recency never overrides either. Recency is the client's
+memory of explicit selections in this channel. The desktop keeps it in memory
+for 100 channels and 100 keys each.
+
+**Saved teams** (desktop behavior; not in the fixtures). A saved team row ranks
+as one of the viewer's own agents here named by the team name, for rules 1 to 5
+only: it leads when its name equals or continues the query. A team comes before
+every choice it does not rank below on those rules, so a bare `@` lists teams
+first, then the viewer's own agents, and an equal match puts a team ahead of
+the viewer's agents. A better match still wins: `art` lists a person or agent
+named `ART` before the team `art-crew`, while `review` lists the team
+`review-crew` before another person's agent `Review Bot`. Teams that tie keep
+name order. While its search is empty, the Solo toolbar's agent menu keeps
+the agents addressed when it opened above everything, teams included.
 
 ## 5. Space or closing punctuation selects only an exact, unique name
 
@@ -350,9 +370,9 @@ for the pending name already settles the directory for every query extending
 it (section 6), so no search is waiting and the Space that completes the
 longer name selects it: `@mira Exam` returned to prose, then `ple ` selects
 `Mira Example`. In a
-DM, or in a Solo chat when the person is not one of the viewer's agents, a
-pending name that resolves to someone outside the destination returns to
-prose, since the chooser's "Will not be notified" row was never shown. Sending while
+DM when the person is not an agent the DM adds (section 7), or in a Solo chat
+when the person is not one of the viewer's agents, a pending name that
+resolves to someone outside the destination returns to prose, since the chooser's "Will not be notified" row was never shown. Sending while
 a mention is pending waits for it, through such an extension; if a mention the
 send waited for returns to prose, the client MUST NOT send in that same action,
 since the user saw the name held and would notify no one: it keeps the draft,
@@ -467,11 +487,26 @@ Agents already added stay added and get their toast. Member recipients in the
 same message are notified as usual.
 
 A sent message marks each key named only by a reference, so readers can tell
-it notified nobody.
+it notified nobody. A thread reply's copy in the channel is not marked: it
+carries every name as a reference, including the people the reply notified.
 
-A DM has fixed participants, so there is no choice to make. The client MUST NOT
-ask. It sends outside keys in a DM as references, which do not notify them. The
-chooser row says so before the user picks the person.
+In a DM, only agents can be added from a tag, in place, as its Access dialog
+does. Each outside agent gets the same row and switch. Switched on, the row
+reads "*name* will be added to this DM when you send. It will see the DM's full
+history." The viewer's own agents take the switch too, because a DM add can't
+be undone. The agents switched on are added together: the relay adds all of
+them or none, and refuses the add if anyone named is a person. Where the DM
+adds no one, such as the relay's moderation DM, a relay that doesn't add agents
+in place, or a DM the viewer isn't in, the row says "You can't add members
+here" and has no switch.
+
+The client MUST NOT offer to add outside people in a DM: who joins a DM, and
+with which history, is chosen in its Access dialog. It sends them as
+references, which do not notify them. The chooser row says so before the user
+picks the person. The draft says so too: the person's chip is muted, and a
+notice above the composer names them. The notice has no control, because
+nothing can be decided. A New message's composer does the same for anyone who
+is not one of its recipients.
 
 A Solo chat MUST NOT ask either, in any Solo chat composer. A composer that
 invites agents adds the viewer's available agents that the draft names. Every
@@ -481,7 +516,11 @@ needs complete agent inventory evidence: until the agent read is complete, the
 composer offers and accepts no outside key, so a row never calls the viewer's
 own agent a reference, and the send refuses a reference if its read is
 incomplete. A partial read still adds the agents it lists. A reference
-addresses nobody, so it does not replace the toolbar's agents.
+addresses nobody, so it does not replace the toolbar's agents. The draft mutes
+a reference's chip and names it in the same notice as a DM, in a New chat too.
+
+Editing a message adds no recipients, so its composer shows neither the
+outside row nor the notice.
 
 An agent from the viewer's other communities (section 1, item 3) is not a
 member here and cannot be added until it joins this community. It is not in

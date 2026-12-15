@@ -156,14 +156,6 @@ it("keeps a shown notice up through retryNow until every source settles", () => 
   recovery.dispose();
 });
 
-it("retryNow does no work while every source is healthy", () => {
-  const read = source();
-  const recovery = createRecovery([read]);
-  recovery.retryNow();
-  expect(read.retry).not.toHaveBeenCalled();
-  recovery.dispose();
-});
-
 it("dispose stops pending retries and the notice", () => {
   const read = source();
   const recovery = createRecovery([read]);

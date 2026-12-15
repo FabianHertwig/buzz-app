@@ -6,7 +6,7 @@ import type {
 } from "./contracts";
 import type { RelayEvent } from "./events";
 import type { RelayReader } from "./reader";
-import { byteSize } from "./budget";
+import { listByteSize } from "./budget";
 import { eventVisibility } from "./event-access";
 import { foldMessages, messageAuthor } from "./fold";
 import { validReactionContent } from "./emoji";
@@ -115,7 +115,7 @@ export function createInboxReactions({
       )
         throw new Error("Reaction updates did not advance. Retry activity.");
       result.push(...page);
-      if (result.length > 2000 || byteSize(result) > 4 * 1024 * 1024)
+      if (result.length > 2000 || listByteSize(result) > 4 * 1024 * 1024)
         throw new Error(
           "Reaction updates exceed the read budget. Retry activity.",
         );
@@ -195,7 +195,7 @@ export function createInboxReactions({
       currentOverlays.push(...connected);
     }
     evidence.push(...currentOverlays);
-    if (byteSize(evidence) > 8 * 1024 * 1024)
+    if (listByteSize(evidence) > 8 * 1024 * 1024)
       throw new Error(
         "Reaction activity exceeds the read budget. Retry activity.",
       );

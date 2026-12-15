@@ -7,7 +7,10 @@ import type { PageNavigation } from "../../features/navigation/service";
 import type { Agents } from "../../features/agents/service";
 import { messageViewKey } from "../../features/messages/view-key";
 import { useAgentChoices } from "../../features/agents/use-choices";
-import { useChannelList, useRelayConnection } from "../../features/relay/react";
+import {
+  useChannelRoster,
+  useRelayConnection,
+} from "../../features/relay/react";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
@@ -55,7 +58,7 @@ export function PinnedBestie({
   const agent = active
     ? choices.selectable.find((choice) => choice.pubkey === saved)
     : undefined;
-  const channels = useChannelList(session.channels);
+  const channels = useChannelRoster(session.channels);
   // Match promotion: incomplete discovery cannot strand a verified existing DM.
   // Only a selectable agent below may open a conversation that is missing.
   const channel =

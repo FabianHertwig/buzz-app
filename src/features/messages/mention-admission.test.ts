@@ -44,7 +44,7 @@ it("admits any valid key where outside people can be named", () => {
   for (const channelType of ["stream", "forum", "dm"]) {
     const admits = mentionAdmission(session({ channelType }), "channel");
     expect(admits(member)).toBe(true);
-    // Not offered by any chooser; delivery asks before addressing it.
+    // Not offered by any chooser; the draft decides what it becomes.
     expect(admits(outside)).toBe(true);
   }
 });

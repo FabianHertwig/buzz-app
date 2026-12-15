@@ -54,6 +54,22 @@ for (const inThread of [false, true]) {
       });
     } else await end(page);
     await settle(page, history);
+    const profile = page.getByRole("tab", {
+      name: "Working agent",
+      exact: true,
+    });
+    const avatar = (row) =>
+      row.getByRole("button", { name: "View Working agent profile" });
+    const openAndCloseProfile = async (control) => {
+      await control.click();
+      await expect(profile).toHaveAttribute("aria-selected", "true");
+      await profile
+        .locator("..")
+        .getByRole("button", { name: /^Close / })
+        .click();
+      await expect(profile).toHaveCount(0);
+      if (!inThread) await expect(control).toBeFocused();
+    };
     const tags = [
       ["h", "alpha"],
       ...(inThread
@@ -126,6 +142,14 @@ for (const inThread of [false, true]) {
           .evaluate((el) => el.getBoundingClientRect().height),
       ).toBe(tailHeight);
     }
+    const working = history.locator("[data-conversation-activity]");
+    publish(20002, "");
+    await openAndCloseProfile(avatar(working));
+    publish(20002, "");
+    await openAndCloseProfile(
+      working.getByRole("button", { name: "Working agent", exact: true }),
+    );
+    publish(20002, "");
     await trigger.focus();
     const original = await trigger.elementHandle();
     app.append(
@@ -173,6 +197,14 @@ for (const inThread of [false, true]) {
     await collapse.click();
     await expect(disclosure).toBeVisible();
     await expect(disclosure).toBeFocused();
+    const activityRow = history
+      .locator("[data-agent-response-preview]")
+      .filter({
+        has: page.getByRole("button", {
+          name: /Show activity history:.*Checking the lifecycle/,
+        }),
+      });
+    await openAndCloseProfile(avatar(activityRow));
     await disclosure.click();
     await expect(collapse).toBeVisible();
   });

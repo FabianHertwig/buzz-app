@@ -2,8 +2,20 @@ import { Popover as BasePopover } from "@base-ui/react/popover";
 import type { ComponentProps } from "react";
 import { useFinalFocusUnlessMoved } from "./finalFocus";
 import { hoverOpenTiming, type HoverOpen } from "./hoverIntent";
+import {
+  bool,
+  derive,
+  node,
+  oneOf,
+  pluginProps,
+  str,
+  valueFn,
+} from "../plugin-props";
 
 export const PopoverRoot = BasePopover.Root;
+export type PopoverHandle<Payload = unknown> = BasePopover.Handle<Payload>;
+/** Connects one PopoverRoot to detached PopoverTriggers, such as a list's rows. */
+export const createPopoverHandle = BasePopover.createHandle;
 
 type PopoverTriggerProps<Payload> = Omit<
   BasePopover.Trigger.Props<Payload>,
@@ -125,3 +137,46 @@ export function PopoverDescription(
     />
   );
 }
+
+/** Whether a title or description renders anything. */
+const shown = (value: unknown): boolean => {
+  const content = node(value);
+  if (Array.isArray(content)) return content.some(shown);
+  if (typeof content === "string") return content.trim() !== "";
+  return (
+    content !== undefined && content !== null && typeof content !== "boolean"
+  );
+};
+
+/**
+ * A plugin's popover: its root's state and its popup. The adapter makes the
+ * trigger from `label`, `aria-label`, `icon` and `disabled`.
+ */
+export const plugin = pluginProps<
+  ComponentProps<typeof PopoverRoot> & PopoverPopupProps
+>()({
+  open: bool,
+  defaultOpen: bool,
+  onOpenChange: valueFn,
+  side: oneOf("top", "right", "bottom", "left").or("bottom"),
+  align: oneOf("start", "center", "end").or("start"),
+  size: oneOf("compact", "default", "wide", "fit").or("default"),
+  // A title names the popup itself; otherwise it takes the trigger's name.
+  "aria-label": derive(["title", "label", "aria-label"], (props) =>
+    shown(props.title)
+      ? undefined
+      : (str(props["aria-label"]) ?? str(props.label)),
+  ),
+  children: derive(["title", "description", "children"], (props) => {
+    const { title, description } = props;
+    return (
+      <>
+        {shown(title) && <PopoverTitle>{node(title)}</PopoverTitle>}
+        {shown(description) && (
+          <PopoverDescription>{node(description)}</PopoverDescription>
+        )}
+        {node(props.children)}
+      </>
+    );
+  }),
+});

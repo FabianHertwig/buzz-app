@@ -19,6 +19,7 @@ import {
   type Choice,
   type GooseHost,
 } from "./goose";
+import { nativeSnapshot } from "./mcp-print";
 import { values } from "../../features/agent-harness/acp/options";
 import type { ConfigValue } from "../../features/agent-harness/acp/session";
 
@@ -691,6 +692,11 @@ export class GooseSetup {
     }));
   }
 
+  /** The extensions goose's own config loads, which its agents run too,
+   * and their print. */
+  inheritedMcp() {
+    return this.with((goose) => nativeSnapshot(goose));
+  }
   private with<T>(
     run: (goose: GooseProcess, cwd: string) => Promise<T>,
     env: Readonly<Record<string, string>> = {},

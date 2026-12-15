@@ -127,6 +127,12 @@
   overscroll-behavior: contain;
   padding: var(--space-4) var(--dialog-padding) var(--dialog-padding);
 }
+/* A list's rows reach past the title by their own inset, so their text
+   lines up with it; the list ends closer to the composer below. */
+.sheet[data-list] > .content > .body {
+  padding: var(--space-4)
+    calc(var(--dialog-padding) - var(--space-control-inset));
+}
 .reader {
   display: flex;
   flex: 1;
@@ -167,6 +173,23 @@
   inset: 0 0 auto;
   z-index: 2;
   padding: var(--space-4);
+}
+/* A thread of another conversation names it beside the title. A long name
+   gives way; the title and the header's controls never do. The name
+   shortens its own label: clipping this line would cut its focus ring. */
+.sheet[data-contained-composer] > .content > .header .name {
+  flex: none;
+}
+/* The two read as one phrase, so the name's smaller text sits on the title's
+   baseline, not at its middle. The name's button is taller than its text;
+   it adds no height to the line, so the title stays where it is without it. */
+.sheet[data-contained-composer] > .content > .header .byline {
+  align-items: baseline;
+}
+.sheet[data-contained-composer] > .content > .header .time {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-block: calc(-1 * var(--space-1));
 }
 .headerMaterial {
   display: block;
@@ -344,10 +367,11 @@ html[data-keyboard-navigation] .sheet[data-contained-composer] {
   .name {
   @apply sr-only;
 }
-.sheet[data-reader-only]:has([data-panel-content-heading])
-  > .content
-  > .header
-  > [class~="buzz-dialog-header-actions"] {
+.sheet[data-reader-only]:has(
+  [data-panel-content-heading]
+) > .content > .header > /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoid [class~=] with :has() in Chromium. */ :global(
+  .buzz-dialog-header-actions
+) {
   pointer-events: auto;
 }
 .sheet[data-reader-only]:has([data-panel-content-heading])
@@ -404,6 +428,14 @@ html[data-keyboard-navigation] .sheet[data-contained-composer] {
 .sheet .sheet {
   --sheet-top: calc(var(--view-top) + var(--space-4));
   height: var(--sheet-max-height);
+}
+
+/* A list hugs its rows, over a thread too. */
+.sheet .sheet[data-list] {
+  height: auto;
+}
+.sheet .sheet[data-list] > .content {
+  flex: 0 1 auto;
 }
 
 /* It opens straight to its full height; a short thread leaves space. */

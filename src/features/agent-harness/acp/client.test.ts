@@ -6,6 +6,7 @@ import {
   flush,
 } from "../../../bundled/goose/goose-testing";
 import { GOOSE } from "../../../bundled/goose/goose";
+import { mcpFailureNote } from "../../agents/mcp-servers";
 import { AgentProcess } from "../../../bundled/goose/sessions";
 import type {
   HostMcpServer,
@@ -86,6 +87,11 @@ function fakeHarness(
     loadResult?: unknown;
     /** Every `session/close` is answered with this error. */
     closeError?: { code: number; message: string };
+    /** Answers any other request it returns a reply for. */
+    answer?: (
+      method: string,
+      params: Record<string, unknown>,
+    ) => { result: unknown } | { error: unknown } | undefined;
   }> = {},
 ) {
   const started: {
@@ -174,7 +180,9 @@ function fakeHarness(
             send({ id, error: { code: -32000, message: `${method} refused` } });
             continue;
           }
-          if (method === "initialize")
+          const answer = options.answer?.(method, params);
+          if (answer) send({ id, ...answer });
+          else if (method === "initialize")
             reply(id, {
               protocolVersion: 1,
               agentCapabilities: options.capabilities ?? {
@@ -1925,6 +1933,365 @@ describe("resuming a saved session", () => {
     await untimed;
   });
 
+  it("keeps goose's MCP steps untimed in an untimed open, so a stall in them never stops the harness", async () => {
+    vi.useFakeTimers();
+    // A stdio server with env, which goose removes the others for.
+    const mcp = {
+      servers: [
+        { name: "probe", command: "probe", env: [{ name: "A", value: "1" }] },
+      ],
+      enabledInherited: ["native"],
+    };
+    // The fake harness never answers goose's extension requests.
+    const listing = await start(
+      fakeHarness(),
+      {},
+      {
+        ...HOOKS,
+        inheritedServers: async (process, untimed) =>
+          (await GOOSE.inheritedServers?.(process, untimed)) ?? [],
+      },
+    );
+    const removing = await start(
+      fakeHarness(),
+      {},
+      {
+        ...HOOKS,
+        inheritedServers: async () => [{ name: "native" }, { name: "other" }],
+        disableInherited: async (...args) => GOOSE.disableInherited?.(...args),
+      },
+    );
+    // Neither is ever answered: the harness stopping later ends them.
+    const untimed = Promise.allSettled(
+      [listing, removing].map((acp) =>
+        acp.open({ cwd: "/work", systemPrompt: "", untimed: true, mcp }),
+      ),
+    );
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS * 2);
+    expect(listing.running).toBe(true);
+    expect(removing.running).toBe(true);
+    // Timed, the same stall stops it.
+    for (const acp of [listing, removing])
+      void acp.open({ cwd: "/work", systemPrompt: "", mcp }).catch(() => {});
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS * 2);
+    expect(listing.running).toBe(false);
+    expect(removing.running).toBe(false);
+    await untimed;
+  });
+
+  describe("goose's inherited extensions", () => {
+    const GOOSE_MCP: AcpHooks = {
+      ...HOOKS,
+      newSessionMeta: (...args) => GOOSE.newSessionMeta?.(...args) ?? {},
+      inheritedServers: async (...args) =>
+        (await GOOSE.inheritedServers?.(...args)) ?? [],
+      disableInherited: async (...args) => GOOSE.disableInherited?.(...args),
+    };
+    const kept = { type: "mcp", server: { name: "kept", command: "kept" } };
+    const tom = { type: "platform", name: "tom" };
+    const goose = (removeError?: (key: string) => unknown) =>
+      fakeHarness({
+        answer: (method, params) =>
+          method === "_goose/unstable/config/extensions/list"
+            ? {
+                result: {
+                  extensions: [
+                    { configKey: "kept", enabled: true, extension: kept },
+                    { configKey: "other", enabled: true, extension: {} },
+                    { configKey: "extensionmanager", enabled: true },
+                    { configKey: "tom", enabled: true, extension: tom },
+                    {
+                      configKey: "mycustom-srv_1",
+                      enabled: true,
+                      extension: {},
+                    },
+                    { configKey: "off", enabled: false },
+                  ],
+                },
+              }
+            : method === "_goose/unstable/config/read"
+              ? {
+                  result: {
+                    value: {
+                      kept: { cmd: "kept", envs: {} },
+                      // Keyed as written, which goose normalizes.
+                      "My Custom-Srv.1": { cmd: "local", envs: { MODE: "x" } },
+                    },
+                  },
+                }
+              : method === "_goose/unstable/session/extensions/list"
+                ? {
+                    result: {
+                      extensions: [
+                        "kept",
+                        "other",
+                        "docs",
+                        "buzz",
+                        "Plugin Docs",
+                      ].map((name) => ({
+                        extensionKey: name.replace(" ", "").toLowerCase(),
+                      })),
+                    },
+                  }
+                : method === "_goose/unstable/session/extensions/remove"
+                  ? removeError
+                    ? { error: removeError(String(params.extensionKey)) }
+                    : { result: {} }
+                  : undefined,
+      });
+    const withEnv = {
+      name: "docs",
+      command: "docs",
+      env: [{ name: "TOKEN", value: "t0ken" }],
+    };
+    const removed = (harness: ReturnType<typeof goose>) =>
+      harness
+        .sent("_goose/unstable/session/extensions/remove")
+        .map((m) => m.params?.extensionKey);
+
+    it("opens a new agent with goose's developer tools alone, never listing goose's config", async () => {
+      const harness = goose();
+      const acp = await start(harness, {}, GOOSE_MCP);
+      await acp.open({
+        cwd: "/work",
+        systemPrompt: "",
+        mcp: { servers: [], enabledInherited: [] },
+      });
+      const [opened] = harness.sent("session/new");
+      expect(opened?.params?._meta).toMatchObject({
+        enabledExtensions: [{ type: "platform", name: "developer" }],
+      });
+      expect(harness.sent("_goose/unstable/config/extensions/list")).toEqual(
+        [],
+      );
+      expect(removed(harness)).toEqual([]);
+    });
+
+    it("sends a switched-on goose built-in once, as goose's config has it, and never null", async () => {
+      const harness = goose();
+      const acp = await start(harness, {}, GOOSE_MCP);
+      await acp.open({
+        cwd: "/work",
+        systemPrompt: "",
+        mcp: {
+          servers: [{ name: "docs", type: "http", url: "https://docs.test" }],
+          enabledInherited: ["todo", "tom", "kept"],
+        },
+      });
+      const [opened] = harness.sent("session/new");
+      const listed = (
+        opened?.params?._meta as { enabledExtensions?: unknown[] }
+      )?.enabledExtensions;
+      expect(listed).toContainEqual(kept);
+      expect(
+        listed?.filter((e) => JSON.stringify(e) === JSON.stringify(tom)),
+      ).toHaveLength(1);
+      expect(listed).not.toContain(null);
+      expect(listed).not.toContain(undefined);
+    });
+
+    it("opens with goose's own config for an extension turned on with inline envs, removing the rest", async () => {
+      const harness = goose();
+      const acp = await start(harness, {}, GOOSE_MCP);
+      await acp.open({
+        cwd: "/work",
+        systemPrompt: "",
+        mcp: {
+          servers: [{ name: "docs", type: "http", url: "https://docs.test" }],
+          enabledInherited: ["mycustom-srv_1", "kept"],
+        },
+      });
+      const [opened] = harness.sent("session/new");
+      expect(opened?.params?._meta).not.toHaveProperty("enabledExtensions");
+      const gone = removed(harness);
+      expect(gone).toContain("other");
+      expect(gone).not.toContain("mycustom-srv_1");
+      expect(gone).not.toContain("kept");
+    });
+
+    it("opens with the config extensions turned on and the agent's servers, never extensionmanager", async () => {
+      const harness = goose();
+      const acp = await start(harness, {}, GOOSE_MCP);
+      await acp.open({
+        cwd: "/work",
+        systemPrompt: "",
+        mcp: {
+          servers: [{ name: "docs", type: "http", url: "https://docs.test" }],
+          enabledInherited: ["kept", "extensionmanager"],
+        },
+      });
+      const [opened] = harness.sent("session/new");
+      expect(
+        (opened?.params?._meta as { enabledExtensions?: unknown })
+          ?.enabledExtensions,
+      ).toEqual([
+        { type: "platform", name: "developer" },
+        kept,
+        {
+          type: "mcp",
+          server: { name: "docs", type: "http", url: "https://docs.test" },
+        },
+      ]);
+      expect(removed(harness)).toEqual([]);
+    });
+
+    it("removes every extension not turned on once it opens, for an agent stdio server with env", async () => {
+      const harness = goose();
+      const acp = await start(harness, {}, GOOSE_MCP);
+      await acp.open({
+        cwd: "/work",
+        systemPrompt: "",
+        mcp: {
+          servers: [withEnv],
+          enabledInherited: ["kept", "extensionmanager"],
+        },
+      });
+      const [opened] = harness.sent("session/new");
+      expect(opened?.params?._meta).not.toHaveProperty("enabledExtensions");
+      expect(opened?.params?.mcpServers).toEqual([withEnv]);
+      const gone = removed(harness);
+      expect(gone).toContain("other");
+      expect(gone).toContain("extensionmanager");
+      expect(gone).toContain("plugindocs");
+      expect(gone).not.toContain("docs");
+      expect(gone).not.toContain("buzz");
+      expect(gone).not.toContain("kept");
+      expect(gone).not.toContain("developer");
+      expect(gone).not.toContain("off");
+    });
+
+    it("leaves a config extension goose doesn't load to the agent's server of its name", async () => {
+      const harness = goose();
+      const acp = await start(harness, {}, GOOSE_MCP);
+      await acp.open({
+        cwd: "/work",
+        systemPrompt: "",
+        mcp: {
+          servers: [
+            { name: "off", command: "mine" },
+            { name: "kept", command: "mine" },
+          ],
+          enabledInherited: ["off"],
+        },
+      });
+      const [opened] = harness.sent("session/new");
+      expect(opened?.params?.mcpServers).toEqual([
+        expect.objectContaining({ name: "off" }),
+      ]);
+      expect(removed(harness)).toEqual([]);
+    });
+
+    it("leaves out an agent server named like the tool server or an inherited one, whatever its case", async () => {
+      const harness = goose();
+      const acp = await start(
+        harness,
+        {},
+        {
+          ...GOOSE_MCP,
+          inheritedServers: async () => [{ name: "Native" }],
+        },
+      );
+      await acp.open({
+        cwd: "/work",
+        systemPrompt: "",
+        mcp: {
+          servers: [
+            { name: TOOL_SERVER.toUpperCase(), command: "mine" },
+            { name: "NATIVE", command: "mine" },
+            { name: "mine", command: "mine" },
+          ],
+          enabledInherited: [],
+        },
+      });
+      const [opened] = harness.sent("session/new");
+      expect(opened?.params?.mcpServers).toEqual([
+        expect.objectContaining({ name: "mine" }),
+      ]);
+    });
+
+    it("tells the agent and its owner which servers failed to start", async () => {
+      const prompts: string[] = [];
+      const harness = fakeHarness({
+        answer: (method) =>
+          method === "session/new"
+            ? {
+                result: {
+                  sessionId: "s-1",
+                  _meta: {
+                    extensionResults: [
+                      { name: "docs", success: false, error: "ENOENT" },
+                      { name: "kept", success: true },
+                    ],
+                  },
+                },
+              }
+            : undefined,
+      });
+      const acp = await start(
+        harness,
+        {},
+        {
+          ...HOOKS,
+          systemPrompt: async (_acp, _id, prompt) => void prompts.push(prompt),
+        },
+      );
+      const reported: Record<string, string>[] = [];
+      const session = await acp.open({
+        cwd: "/work",
+        systemPrompt: "Base",
+        mcp: {
+          servers: [{ name: "docs", command: "docs" }],
+          enabledInherited: [],
+          onFailures: (failed) => {
+            reported.push({ ...failed });
+            return failed;
+          },
+        },
+      });
+      expect(reported).toEqual([{ docs: "ENOENT" }]);
+      await acp.reprompt(session, "Newer");
+      expect(prompts).toEqual([
+        `Base\n\n${mcpFailureNote({ docs: "ENOENT" })}`,
+        `Newer\n\n${mcpFailureNote({ docs: "ENOENT" })}`,
+      ]);
+    });
+
+    it("opens past goose's refusal to remove a reserved extension the session never loaded", async () => {
+      const harness = goose((key) => ({
+        code: -32602,
+        message: "Invalid params",
+        data: `Extension '${key}' not found`,
+      }));
+      const acp = await start(harness, {}, GOOSE_MCP);
+      const session = await acp.open({
+        cwd: "/work",
+        systemPrompt: "",
+        mcp: { servers: [withEnv], enabledInherited: [] },
+      });
+      expect(session.open).toBe(true);
+      expect(removed(harness)).toContain("kept");
+    });
+
+    it("fails the open on any other refusal to remove one", async () => {
+      const acp = await start(
+        goose((key) => ({
+          code: -32602,
+          message: "Invalid params",
+          data: `Extension '${key}' is busy`,
+        })),
+        {},
+        GOOSE_MCP,
+      );
+      await expect(
+        acp.open({
+          cwd: "/work",
+          systemPrompt: "",
+          mcp: { servers: [withEnv], enabledInherited: [] },
+        }),
+      ).rejects.toThrow();
+    });
+  });
+
   it("waits for the harness to acknowledge a close before loading it again", async () => {
     const harness = fakeHarness({
       capabilities: { ...LOADS, sessionCapabilities: {} },
@@ -2794,14 +3161,9 @@ describe("a turn a final send ends", () => {
     return { commit, lost, process };
   };
 
-  it("saves its resume point", async () => {
-    const { commit, process } = await ended({});
+  it("saves its resume point, keeping a resumed session's pointer", async () => {
+    const { commit, lost, process } = await ended({ resumed: true });
     expect(process.cancelled).toHaveLength(1);
-    expect(commit).toHaveBeenCalledWith(through);
-  });
-
-  it("keeps a resumed session's saved pointer", async () => {
-    const { commit, lost } = await ended({ resumed: true });
     expect(commit).toHaveBeenCalledWith(through);
     expect(lost).not.toHaveBeenCalled();
   });
@@ -2809,5 +3171,71 @@ describe("a turn a final send ends", () => {
   it("commits nothing when the owner stops it after the send", async () => {
     const { commit } = await ended({ stop: true });
     expect(commit).not.toHaveBeenCalled();
+  });
+
+  it("ignores a delegated subagent's final send on a shared MCP session", async () => {
+    const fake = fakeGoose({ hold: true });
+    const acp = await AcpProcess.start(fake.spawn, GOOSE, {
+      cwd: "/work",
+      serve: fake.serve,
+    });
+    const tools = async (
+      _: string | undefined,
+      message: { id: string | number },
+    ) => ({ jsonrpc: "2.0", id: message.id, result: { content: [] } });
+    const session = await acp.open({
+      cwd: "/work",
+      systemPrompt: "",
+      tools,
+      subagents: true,
+    });
+    expect(fake.servers[0]?.sharedSession).toBe(true);
+    const process = fake.geese[0];
+    if (!process) throw new Error("Missing process");
+    let resolved = false;
+    const settled = session.send("hi").then((result) => {
+      resolved = true;
+      return result;
+    });
+    await vi.waitFor(() => expect(process.turns).toHaveLength(1));
+
+    // A delegated subagent calls `send` with `final: true` using its own
+    // session id: the parent's turn stays pending and isn't cancelled.
+    await process.mcp(session.id, "tools/call", {
+      name: "send",
+      arguments: { content: "from subagent", final: true },
+      _meta: {
+        "agent-session-id": "subagent-session",
+        "agent-tool-call-request-id": "sub-t1",
+      },
+    });
+    await Promise.resolve();
+    expect(resolved).toBe(false);
+    expect(process.cancelled).toHaveLength(0);
+
+    // If the parent's turn finishes without its own answer tool, it was not
+    // marked answered by the subagent's call.
+    process.turns[0]?.finish();
+    expect(await settled).toEqual({ ok: true });
+
+    // A call carrying the parent's own session id finishes the turn as usual.
+    const second = session.send("again");
+    await vi.waitFor(() => expect(process.turns).toHaveLength(2));
+    await process.mcp(session.id, "tools/call", {
+      name: "send",
+      arguments: { content: "from parent", final: true },
+      _meta: {
+        "agent-session-id": session.id,
+        "agent-tool-call-request-id": "parent-t1",
+      },
+    });
+    expect(await second).toEqual({ ok: true, answered: true });
+    process.update(session.id, {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "parent-t1",
+      status: "completed",
+    });
+    await session.idle();
+    expect(process.cancelled).toHaveLength(1);
   });
 });

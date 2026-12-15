@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { HostProcess } from "../../src/features/host/service";
+import { ComposerSheet } from "../../src/features/messages/ComposerSheet";
 import { gitHubDiff, type GitHubCli } from "../../src/bundled/github/gh";
 import { GitHubPanel } from "../../src/bundled/github/index";
 import { createPanelMemory } from "../../src/bundled/github/panel-memory";
@@ -21,6 +22,12 @@ const params = new URLSearchParams(location.search);
 const ghMs = Number(params.get("ghMs") ?? 500);
 const url = "https://github.com/block/buzz-app/pull/3984";
 const head = "36fb56d0237d1917d682a9e72028eff4c1893718";
+const fileViews = new Map(
+  [...patch.matchAll(/^diff --git a\/\S+ b\/(\S+)$/gm)].map(([, path]) => [
+    path,
+    "UNVIEWED",
+  ]),
+);
 
 // The conversation's own read: nothing said yet.
 const emptyTimeline = {
@@ -32,8 +39,29 @@ const emptyTimeline = {
     },
   },
 };
-const gh = (async (query: string) =>
-  query.includes("timelineItems")
+const gh = (async (query: string, { path }: { path?: string } = {}) => {
+  if (query.includes("PullFileViews"))
+    return {
+      node: {
+        headRefOid: head,
+        files: {
+          nodes: [...fileViews].map(([path, viewerViewedState]) => ({
+            path,
+            viewerViewedState,
+          })),
+          pageInfo: { hasNextPage: false, endCursor: null },
+        },
+      },
+    };
+  if (query.includes("PullFileViewHead")) return { node: { headRefOid: head } };
+  if (path && query.includes("UpdatePullFileView")) {
+    fileViews.set(
+      path,
+      query.includes("unmarkFileAsViewed") ? "UNVIEWED" : "VIEWED",
+    );
+    return {};
+  }
+  return query.includes("timelineItems")
     ? emptyTimeline
     : {
         r0: {
@@ -72,7 +100,8 @@ const gh = (async (query: string) =>
             commits: { nodes: [] },
           },
         },
-      }) as unknown as GitHubCli;
+      };
+}) as unknown as GitHubCli;
 
 const reads = { count: 0 };
 const PIECE = 64 * 1024;
@@ -101,7 +130,7 @@ const diff = gitHubDiff({
     } satisfies HostProcess;
   },
 });
-const states = createPullStates(gh);
+const states = createPullStates(gh, diff);
 const memory = createPanelMemory();
 
 declare global {
@@ -116,6 +145,9 @@ declare global {
 
 function Fixture() {
   const [open, setOpen] = useState(true);
+  const [inline, setInline] = useState(params.has("inline"));
+  const [dock, setDock] = useState<HTMLDivElement | null>(null);
+  const [composer, setComposer] = useState<HTMLDivElement | null>(null);
   window.pullChanges = {
     open: () => setOpen(true),
     close: () => setOpen(false),
@@ -123,22 +155,57 @@ function Fixture() {
       return reads.count;
     },
   };
-  // About the side panel's width beside a channel, scrolling as it does.
+  const panel = (
+    <GitHubPanel
+      target={url}
+      close={() => setOpen(false)}
+      gh={gh}
+      diff={diff}
+      states={states}
+      memory={memory}
+    />
+  );
+  if (inline)
+    return (
+      <main style={{ height: "100dvh", display: "flex", alignItems: "end" }}>
+        <div
+          ref={setDock}
+          style={{
+            width: "min(100%, 760px)",
+            position: "relative",
+            margin: "0 auto",
+          }}
+        >
+          <div ref={setComposer} data-message-composer style={{ height: 60 }} />
+          {dock && composer && (
+            <ComposerSheet
+              open={open}
+              onOpenChange={setOpen}
+              title="GitHub"
+              host={{ dock, composer }}
+              readerOnly
+              onMoveToTab={() => setInline(false)}
+            >
+              {panel}
+            </ComposerSheet>
+          )}
+        </div>
+      </main>
+    );
+  // About the side panel's width beside a channel. As in the app, the
+  // panel's own root scrolls, not the frame around it.
   return (
     <aside
       aria-label="GitHub"
-      style={{ width: 680, height: "100vh", overflow: "auto", padding: 16 }}
+      style={{
+        width: "min(100%, 680px)",
+        height: "100vh",
+        display: "flex",
+        flexDirection: "column",
+        overflow: "hidden",
+      }}
     >
-      {open && (
-        <GitHubPanel
-          target={url}
-          close={() => setOpen(false)}
-          gh={gh}
-          diff={diff}
-          states={states}
-          memory={memory}
-        />
-      )}
+      {open && panel}
     </aside>
   );
 }

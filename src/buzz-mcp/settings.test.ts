@@ -22,6 +22,7 @@ function withSettings() {
       schema: { type: "string", enum: ["calm", "busy"] },
       read: () => ({ value }),
       write,
+      subscribe: () => () => {},
     },
   ]);
   return { client: { settings: catalog } as unknown as BuzzClient, write };

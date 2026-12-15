@@ -257,12 +257,24 @@ test("a DM sends outside people as references without asking", async ({
   await expect(option).toContainText("Not in DM · Will not be notified");
   await option.click();
   await expect(input.locator(".inline-chip")).toHaveText("@Outside Person");
+  // The draft says so too, with nothing to decide.
+  await expect(
+    input.getByRole("img", {
+      name: "Person Outside Person, not in this DM, won't be notified",
+    }),
+  ).toBeVisible();
+  const notice = page.getByRole("status", { name: "People outside this DM" });
+  await expect(notice).toContainText(
+    "Outside Person isn't in this DM and won't be notified.",
+  );
+  await expect(notice.getByRole("switch")).toHaveCount(0);
   await input.pressSequentially("hello");
   await page.getByRole("button", { name: "Send message", exact: true }).click();
   await expect
     .poll(() => page.evaluate(() => window.mentionFixture.publications.length))
     .toBe(1);
   await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(notice).toHaveCount(0);
   const { event, key } = await page.evaluate(() => ({
     event: window.mentionFixture.publications[0],
     key: window.mentionFixture.outsider,
@@ -271,4 +283,48 @@ test("a DM sends outside people as references without asking", async ({
   expect(event.tags.filter((tag) => tag[0] === "p")).toEqual([]);
   expect(event.content).toBe("@Outside Person hello");
   await expect(input).toHaveJSProperty("value", "");
+});
+
+// A DM adds agents in place, so an outside agent gets the same switch; a
+// person stays a reference, named in the notice.
+test("a DM adds only the outside agent switched on, then notifies it", async ({
+  page,
+}) => {
+  await page.goto(
+    "/tests/fixtures/mentions.html?nonmember-admission&dm&dm-agents",
+  );
+  const keys = await page.evaluate(() => ({
+    person: window.mentionFixture.outsider,
+    agent: window.mentionFixture.ownAgent,
+  }));
+  const input = page.getByRole("textbox", { name: "Message #General" });
+  await pick(page, input, "Sco", "Scout");
+  await pick(page, input, "Outside P", "Outside Person");
+  const agents = page.getByRole("group", { name: "Agents outside this DM" });
+  await expect(agents).toContainText(
+    "Scout isn't in this DM and won't be notified.",
+  );
+  await expect(agents.getByRole("switch")).toHaveCount(1);
+  const notice = page.getByRole("status", { name: "People outside this DM" });
+  await expect(notice).toContainText("Outside Person isn't in this DM");
+  await expect(notice).not.toContainText("Scout");
+  const scout = page.getByRole("switch", { name: "Add Scout when I send" });
+  await scout.focus();
+  await page.keyboard.press("Enter");
+  await expect(scout).not.toBeChecked();
+  await page.keyboard.press("Space");
+  await expect(scout).toBeChecked();
+  await expect(agents).toContainText(
+    "Scout will be added to this DM when you send. It will see the DM's full history.",
+  );
+  await input.focus();
+  await input.press("Enter");
+  // One add, confirmed before the message that notifies the agent.
+  await expect
+    .poll(() => published(page))
+    .toEqual([
+      { kind: 41011, p: [keys.agent], mention: [] },
+      { kind: 9, p: [keys.agent], mention: [keys.person] },
+    ]);
+  await expect(agents).toHaveCount(0);
 });

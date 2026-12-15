@@ -60,6 +60,8 @@ export function AgentTabs(props: {
   const openVersionHistory = () => choose("agent:management", true);
   const supplied = agentSections({
     ...props,
+    // Its own Settings tab shows the host's rows, so this one doesn't.
+    settingsContent: null,
     openVersionHistory,
     versionHistoryDisabled: draft.saving,
     ...(split ? { settingsSection: "identity" as const } : {}),
@@ -99,6 +101,14 @@ export function AgentTabs(props: {
   const panelPrefix = useId();
   const selected =
     sections.find((section) => section.value === tab) ?? sections[0];
+  // A tab that goes away leaves the selection on the section shown instead,
+  // so it does not take it back, unmounting that section, if it returns.
+  const seen = useRef(new Set<string>());
+  useEffect(() => {
+    if (selected && selected.value !== tab && seen.current.has(tab))
+      setTab(selected.value);
+    for (const { value } of sections) seen.current.add(value);
+  });
   const choose = (value: string, focus = false) => {
     if (value === selected?.value) return setFocusHistory(focus);
     if (draft.saving) return;

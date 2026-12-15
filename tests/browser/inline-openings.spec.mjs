@@ -1,3 +1,4 @@
+import { chooseCanvasMode } from "./canvas-controls.mjs";
 import { test, expect } from "./fixture.mjs";
 import { activate, clickRow, frames, open, settle } from "./timeline.mjs";
 import { openPage } from "./navigation.mjs";
@@ -37,6 +38,18 @@ const viewThread = (page, root) =>
   page
     .locator(`[data-channel-timeline] [data-message-id="${root.id}"]`)
     .getByRole("button", { name: /^View thread:/ });
+// A thread's root, shown in its channel's timeline.
+const rootRow = (page, root) =>
+  page.locator(
+    `[data-channel-timeline="alpha"] [data-message-id="${root.id}"]`,
+  );
+// The address a thread's channel link opens: its channel at the root, with
+// no thread read over it.
+const inChannel = (root) => ({
+  channelId: "alpha",
+  messageId: root.id,
+  context: "channel",
+});
 const sheets = (page) => page.locator("[data-details-sheet-surface]");
 const titled = (page, name) =>
   sheets(page).and(page.getByRole("dialog", { name, exact: true }));
@@ -90,10 +103,11 @@ test.describe("Side panel", () => {
 test.describe("Inline", () => {
   test.use({ threadPlacement: "inline" });
 
-  test("a thread from the sidebar's preview or a link in another channel opens inline in its channel", async ({
+  test("a thread from the sidebar's preview opens inline in its channel, and a link to it in another channel over that one", async ({
     page,
     app,
   }) => {
+    await routePull(page);
     await open(page, app);
     const [root] = roots(app);
     const reply = app.append(
@@ -124,24 +138,146 @@ test.describe("Inline", () => {
     await expect(side(page).getByRole("tab")).toHaveCount(0);
     await close(thread(page)).click();
     await expect(thread(page)).toHaveCount(0);
-    // So does a link in another channel to a reply in that thread, as the
-    // app copies one.
+    // A link in another channel to a reply in that thread, as the app copies
+    // one, opens the thread over the channel the reader is in.
     await page.locator('button[data-channel-id="beta"]').click();
+    const beta = page.getByRole("textbox", {
+      name: "Message #Beta",
+      exact: true,
+    });
     const message = app.append(
       "primary",
       "beta",
       `See <buzz://message?channel=alpha&id=${reply.id}&thread=${root.id}>`,
     );
-    await activate(
-      page
-        .locator(`[data-channel-timeline] [data-message-id="${message.id}"]`)
-        .getByRole("link", { name: /Alpha$/ }),
-    );
+    const link = page
+      .locator(`[data-channel-timeline] [data-message-id="${message.id}"]`)
+      .getByRole("link", { name: /Alpha$/ });
+    const channel = thread(page).getByRole("button", {
+      name: "#Alpha",
+      exact: true,
+    });
+    await activate(link);
     await expect(thread(page).getByText("Linked reply")).toBeVisible();
     await expect
       .poll(() => address(page))
-      .toMatchObject({ channelId: "alpha", inline: root.id });
+      .toMatchObject({
+        channelId: "beta",
+        inline: root.id,
+        inlineMessage: reply.id,
+        inlineChannel: "alpha",
+      });
+    await expect(channel).toBeVisible();
     await expect(side(page).getByRole("tab")).toHaveCount(0);
+    // Close leaves the reader where they were, on the link they followed.
+    await close(thread(page)).click();
+    await expect(thread(page)).toHaveCount(0);
+    await expect(beta).toBeVisible();
+    expect(await address(page)).toMatchObject({ channelId: "beta" });
+    expect(await address(page)).not.toHaveProperty("inline");
+    expect(await address(page)).not.toHaveProperty("inlineChannel");
+    await expect(link).toBeFocused();
+    // The thread's channel button goes there with the sheet closed: the
+    // channel shows the thread's root, for the reader to open it there.
+    await activate(link);
+    await channel.click();
+    await expect(composer(page)).toBeVisible();
+    await expect(thread(page)).toHaveCount(0);
+    await expect(rootRow(page, root)).toBeInViewport();
+    await expect(rootRow(page, root)).toBeFocused();
+    expect(await address(page)).toMatchObject(inChannel(root));
+    for (const gone of ["inline", "inlineChannel", "threadRootId"])
+      expect(await address(page)).not.toHaveProperty(gone);
+    await expect(side(page).getByRole("tab")).toHaveCount(0);
+    // Back returns to the first channel, its sheet still open.
+    await page.goBack();
+    await expect(channel).toBeVisible();
+    await expect(thread(page).getByText("Linked reply")).toBeVisible();
+    expect(await address(page)).toMatchObject({
+      channelId: "beta",
+      inlineChannel: "alpha",
+    });
+    // A pull request followed in the linked thread reads over it, and moves
+    // to the side of the channel the reader is in, never the thread's.
+    const tab = page.getByRole("complementary", { name: "GitHub" });
+    app.append("primary", "alpha", `Review ${pull}`, true, false, root.id);
+    // The restored thread ends its reveal with focus on the reply it was
+    // opened at.
+    const opened = thread(page).locator(`[data-message-id="${reply.id}"]`);
+    await expect(opened).toBeFocused();
+    await activate(pullLink(thread(page)));
+    await expect(pullHeading(github(page))).toBeVisible();
+    expect(await address(page)).toMatchObject({
+      channelId: "beta",
+      inlineChannel: "alpha",
+      layer: { target: pull, channelId: "alpha", rootId: root.id },
+    });
+    await github(page)
+      .getByRole("button", { name: "Move to side panel", exact: true })
+      .click();
+    await expect(pullHeading(tab)).toBeVisible();
+    await expect(sheets(page)).toHaveCount(0);
+    await expect(beta).toBeVisible();
+    // Its address is this channel's, and names the thread it acts in.
+    const moved = {
+      channelId: "beta",
+      detail: { target: pull, rootId: root.id, channelId: "alpha" },
+    };
+    expect(await address(page)).toMatchObject(moved);
+    // Back is the linked thread again, the tab still beside it. The same
+    // link there selects the tab, beside the reader's channel as before.
+    await page.goBack();
+    await expect(channel).toBeVisible();
+    await expect(opened).toBeFocused();
+    await activate(pullLink(thread(page)));
+    await expect(pullHeading(tab)).toBeVisible();
+    await expect(github(page)).toHaveCount(0);
+    await expect(beta).toBeVisible();
+    expect(await address(page)).toMatchObject(moved);
+    // A reload restores the tab from that address, in this channel.
+    await page.reload();
+    await expect(pullHeading(tab)).toBeVisible();
+    await expect(beta).toBeVisible();
+    expect(await address(page)).toMatchObject(moved);
+    // Moved to the side panel, the linked thread's tab names its channel
+    // too. That button goes there as the sheet's does: the root is shown and
+    // no thread is opened, over the channel or beside it. The tab stays
+    // beside the channel it was opened in, as when the reader leaves that
+    // channel from the sidebar. The reload ends with focus on the restored
+    // tab; the link is chosen only once that focus has landed.
+    await expect(side(page).getByRole("tab")).toBeFocused();
+    await activate(link);
+    await thread(page)
+      .getByRole("button", { name: "Move to side panel", exact: true })
+      .click();
+    const threadTab = side(page).locator(
+      `[role="tab"][data-tab-value="thread:alpha:${root.id}"]`,
+    );
+    const tabChannel = side(page).getByRole("button", {
+      name: "#Alpha",
+      exact: true,
+    });
+    await expect(threadTab).toHaveAttribute("aria-selected", "true");
+    await expect(sheets(page)).toHaveCount(0);
+    await tabChannel.click();
+    await expect(composer(page)).toBeVisible();
+    await expect(rootRow(page, root)).toBeInViewport();
+    await expect(rootRow(page, root)).toBeFocused();
+    await expect(sheets(page)).toHaveCount(0);
+    expect(await address(page)).toMatchObject(inChannel(root));
+    for (const gone of ["inline", "threadRootId"])
+      expect(await address(page)).not.toHaveProperty(gone);
+    await expect(side(page).getByRole("tab")).toHaveCount(0);
+    // Back is the first channel, the tab beside it under its channel's name.
+    await page.goBack();
+    await expect(beta).toBeVisible();
+    await expect(tabChannel).toBeVisible();
+    await expect(threadTab).toHaveAttribute("aria-selected", "true");
+    await expect(sheets(page)).toHaveCount(0);
+    // The channel's message box takes focus, as on any return to a channel.
+    // The tab is as it was left: it reveals nothing again, so it asks for no
+    // focus.
+    await expect(beta).toBeFocused();
   });
 
   test("a bare link here to a reply opens its thread inline at that reply, from a click or Open link", async ({
@@ -535,7 +671,7 @@ test.describe("Inline", () => {
       historyCounts: { alpha: 2, beta: 1 },
     });
 
-    test("a thread tab's channel button opens the channel with the thread inline", async ({
+    test("a thread tab's channel button opens the channel at the thread's root, with no thread over it", async ({
       page,
       app,
     }) => {
@@ -548,8 +684,7 @@ test.describe("Inline", () => {
       await expect(summary).toHaveAttribute("aria-label", /unread/);
       await clickRow(page, viewThread(page, root));
       await expect(thread(page)).toBeVisible();
-      // Read here, the thread's Activity row opens its tab at its reply, the
-      // message the channel button then carries.
+      // Read here, the thread's Activity row opens its tab at its reply.
       await expect(summary).not.toHaveAttribute("aria-label", /unread/);
       await openPage(page, "Activity");
       const inbox = page.getByRole("region", { name: "Activity", exact: true });
@@ -557,18 +692,34 @@ test.describe("Inline", () => {
       const item = inbox.locator(`[data-inbox-row="alpha:${root.id}"]`);
       await expect(item).not.toHaveAttribute("data-unread", "true");
       await item.getByRole("button", { name: /^Open / }).click();
-      await side(inbox)
-        .getByRole("button", { name: "#Alpha", exact: true })
-        .click();
-      await expect(thread(page)).toBeVisible();
-      await expect
-        .poll(() => address(page))
-        .toMatchObject({ channelId: "alpha", inline: root.id });
-      expect(await address(page)).not.toHaveProperty("threadRootId");
-      expect(await address(page)).not.toHaveProperty("context");
+      const channel = side(inbox).getByRole("button", {
+        name: "#Alpha",
+        exact: true,
+      });
+      await channel.click();
+      // The channel shows the root the thread hangs from, and no thread.
+      await expect(composer(page)).toBeVisible();
+      await expect(rootRow(page, root)).toBeInViewport();
+      await expect(rootRow(page, root)).toBeFocused();
+      await expect(sheets(page)).toHaveCount(0);
+      expect(await address(page)).toMatchObject(inChannel(root));
+      for (const gone of ["inline", "threadRootId"])
+        expect(await address(page)).not.toHaveProperty(gone);
       await expect(side(page).getByRole("tab")).toHaveCount(0);
+      // Back is Activity, the thread's tab as it was left. Forward, and a
+      // reload there, are the channel at the root again, the thread still
+      // closed.
       await page.goBack();
       await expect(inbox).toBeVisible();
+      await expect(channel).toBeVisible();
+      await page.goForward();
+      for (const reload of [false, true]) {
+        if (reload) await page.reload();
+        await expect(composer(page)).toBeVisible();
+        await expect(rootRow(page, root)).toBeInViewport();
+        await expect(sheets(page)).toHaveCount(0);
+        expect(await address(page)).toMatchObject(inChannel(root));
+      }
     });
   });
 
@@ -784,53 +935,108 @@ test.describe("Inline", () => {
   });
 });
 
-// Huddles and apps can't open in this fixture (a Huddle needs a UUID channel,
-// an app the native browser); the placement unit test covers their
-// declarations. Canvas opens here.
-test.describe("Inline, live panels", () => {
+test.describe("Inline Canvas", () => {
   test.use({
     threadPlacement: "inline",
     channelWriteKinds: [9, 9007, 40100],
   });
 
-  test("Canvas still opens as a tab, and a thread link in it opens a tab beside it", async ({
+  test("Canvas opens inline and keeps its draft when moved to the side pane", async ({
     page,
     app,
   }) => {
-    let canvas;
-    await page.route("**/api/relay/primary/query", async (route) => {
-      const filters = route.request().postDataJSON();
-      if (!filters.every((filter) => filter.kinds?.includes(40100)))
-        return route.continue();
-      return route.fulfill({ json: [canvas] });
-    });
-    await open(page, app);
     const [root] = roots(app);
     const reply = app.append(
       "primary",
       "alpha",
       "Linked reply",
-      true,
+      false,
       false,
       root.id,
     );
-    canvas = app.sign({
+    let canvas = app.sign({
       kind: 40100,
       content: `[The thread](buzz://message?channel=alpha&id=${reply.id}&thread=${root.id})`,
       tags: [["h", "alpha"]],
       created_at: 1700000000,
     });
-    await page
-      .getByRole("button", { name: "Channel actions", exact: true })
-      .click();
-    await page
-      .getByRole("menuitem", { name: "View canvas", exact: true })
-      .click();
+    await page.route("**/api/relay/primary/query", async (route) => {
+      const filters = route.request().postDataJSON();
+      if (!filters.every((filter) => filter.kinds?.includes(40100)))
+        return route.continue();
+      return route.fulfill({
+        json: filters.some((filter) => filter["#h"]?.includes("alpha"))
+          ? [canvas]
+          : [],
+      });
+    });
+    await open(page, app);
+    const canvasButton = page.getByRole("button", {
+      name: "View canvas",
+      exact: true,
+    });
+    await canvasButton.click();
+    const sheet = titled(page, "Canvas");
+    await expect(canvasButton).toHaveAttribute("aria-expanded", "true");
+    await expect(sheet.getByRole("link", { name: "The thread" })).toBeVisible();
+    await chooseCanvasMode(sheet, "Editing");
+    const formatting = sheet.getByRole("group", {
+      name: "Document formatting",
+    });
+    await expect(formatting).toBeVisible();
+    await expect(
+      sheet.getByRole("button", { name: "Save Canvas" }),
+    ).toHaveCount(0);
+    const formatted = sheet.getByRole("textbox", { name: "Canvas body" });
+    await formatted.fill("Local draft");
+    await formatted.evaluate((element) => {
+      const selection = element.ownerDocument.getSelection();
+      selection.selectAllChildren(element);
+    });
+    await sheet.getByRole("button", { name: "Bold", exact: true }).click();
+    await expect(formatted.locator("strong")).toHaveText("Local draft");
+    const save = formatting.getByRole("button", { name: "Save Canvas" });
+    await expect(save).toBeEnabled();
+    await expect(save).toHaveText("Save");
+    await sheet.getByRole("button", { name: "Move to side panel" }).click();
     await expect(
       side(page).getByRole("region", { name: "Channel Canvas", exact: true }),
     ).toBeVisible();
     await expect(side(page).getByRole("tab", { name: "Canvas" })).toBeVisible();
     await expect(sheets(page)).toHaveCount(0);
+    await chooseCanvasMode(side(page), "Editing");
+    await expect(
+      side(page)
+        .getByRole("textbox", { name: "Canvas body" })
+        .locator("strong"),
+    ).toHaveText("Local draft");
+    const longPaste = `${"text ".repeat(20_000)}end of pasted draft`;
+    await side(page)
+      .getByRole("textbox", { name: "Canvas body" })
+      .evaluate((field, text) => {
+        field.focus();
+        const clipboardData = new DataTransfer();
+        clipboardData.setData("text/plain", text);
+        field.dispatchEvent(
+          new ClipboardEvent("paste", {
+            bubbles: true,
+            cancelable: true,
+            clipboardData,
+          }),
+        );
+      }, longPaste);
+    const source = side(page).getByRole("textbox", { name: "Canvas Markdown" });
+    await expect
+      .poll(async () => (await source.inputValue()).includes(longPaste))
+      .toBe(true);
+    await expect(source).toHaveValue(/Local draft/);
+    await expect(source).toBeFocused();
+    await expect(
+      page.getByText(
+        /Switched to Markdown source because this Canvas is too long/,
+      ),
+    ).toBeVisible();
+    await chooseCanvasMode(side(page), "Viewing");
     // The Canvas sits in the side pane, so its thread link opens there.
     await side(page)
       .getByRole("region", { name: "Channel Canvas", exact: true })
@@ -844,5 +1050,32 @@ test.describe("Inline, live panels", () => {
     await expect(side(page).getByText("Linked reply")).toBeVisible();
     await expect(side(page).getByRole("tab", { name: "Canvas" })).toBeVisible();
     await expect(sheets(page)).toHaveCount(0);
+
+    await side(page).getByRole("button", { name: "Close Canvas tab" }).click();
+
+    // A newer, empty revision removes the shortcut even when history remains.
+    canvas = app.sign({
+      kind: 40100,
+      content: "",
+      tags: [["h", "alpha"]],
+      created_at: canvas.created_at + 1,
+    });
+    app.relay.publish("primary", canvas);
+    await expect(canvasButton).toHaveCount(0);
+    await page
+      .getByRole("button", { name: "Channel actions", exact: true })
+      .click();
+    await page
+      .getByRole("menuitem", { name: "View canvas", exact: true })
+      .click();
+    await expect(canvasButton).toHaveAttribute("aria-expanded", "true");
+    await expect(sheet).toBeVisible();
+    await canvasButton.focus();
+    await page.keyboard.press("Enter");
+    await expect(sheet).toHaveCount(0);
+    await expect(canvasButton).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Channel actions", exact: true }),
+    ).toBeFocused();
   });
 });

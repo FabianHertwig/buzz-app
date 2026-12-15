@@ -92,6 +92,15 @@ export type Panel = Readonly<{
   channelMenu?: Readonly<{
     label: string;
     eligible(channel: ChannelSummary, session: RelaySession): boolean;
+    /** Optional button on the selected channel's sidebar row, shown while
+     * the row is pointed at or holds focus. The host draws a plus before
+     * `text`; `label` stays its accessible name. It opens like the item and
+     * shows only where both `eligible` and its own `eligible` (default true)
+     * hold. */
+    rowButton?: Readonly<{
+      text: string;
+      eligible?(channel: ChannelSummary, session: RelaySession): boolean;
+    }>;
   }>;
   /** Optional context menu action for links to this panel. */
   linkMenu?: Readonly<{
@@ -100,7 +109,8 @@ export type Panel = Readonly<{
   }>;
   /**
    * Channel launchers default to the bottom drawer; side reuses the companion
-   * column; tab opens a tab in the channel's side pane beside its threads.
+   * column; tab uses the channel's side pane unless placement opens the panel
+   * inline.
    */
   channelPlacement?: "bottom" | "side" | "tab";
   /** Tabs opened from links stay until closed, like a channel tool's, instead
@@ -110,8 +120,8 @@ export type Panel = Readonly<{
   addressable?: true;
   /**
    * False keeps it a tab when the viewer opens things inline. A dialog
-   * unmounts on Back and Close, so a panel with a live lifetime (a call, an
-   * editor, a running app) stays a tab until that lifetime survives it.
+   * unmounts on Back and Close. Use false for panels that must stay mounted
+   * when their view closes, such as a call or a running app.
    */
   inline?: false;
   /** Mount tab content on first selection, then retain it for the workspace visit.
@@ -121,9 +131,13 @@ export type Panel = Readonly<{
 }>;
 export type RegisteredPanel = Contribution<Panel>;
 export type PanelOpening = {
+  /** The conversation it was opened in, where the panel acts. */
   channelId: string;
   /** Thread root of the message the opening link was in. */
   rootId?: string;
+  /** The conversation its tab is beside, and its visit addresses, when that
+   * is not the one it was opened in; see `panelBeside`. */
+  beside?: string;
   panel: RegisteredPanel;
   target: string;
   channelContext?: ChannelPanelContext;
@@ -138,6 +152,24 @@ export const panelOpening = (
   const panel = panels.resolve(target);
   return panel && { channelId, ...(rootId && { rootId }), panel, target };
 };
+/** `opening` as a tab beside `channelId`'s conversation, the one on screen.
+ * A panel opened in a thread of another conversation, read inline over this
+ * one, keeps the reader here: its tab, and the visit that addresses it,
+ * belong to the conversation it is beside. It still acts where it was
+ * opened, in that thread. */
+export const panelBeside = (
+  opening: PanelOpening,
+  channelId: string,
+): PanelOpening => {
+  const { beside: _beside, ...origin } = opening;
+  return origin.channelId === channelId
+    ? origin
+    : { ...origin, beside: channelId };
+};
+/** The conversation `opening`'s tab is beside. */
+export const panelSide = (
+  opening: Pick<PanelOpening, "channelId" | "beside">,
+) => opening.beside ?? opening.channelId;
 /** A target to open beside a conversation, as if the viewer clicked a link
  * to it there. */
 export type PanelOpenRequest = Readonly<{
@@ -247,6 +279,20 @@ export class PanelsService extends Service implements Panels {
       throw new Error(
         "A channel menu launcher needs a label and eligibility predicate",
       );
+    const rowButton = panel.channelMenu?.rowButton;
+    if (
+      rowButton !== undefined &&
+      (!rowButton ||
+        typeof rowButton.text !== "string" ||
+        !rowButton.text.trim() ||
+        [...rowButton.text].length > 40 ||
+        /[\p{Cc}\p{Bidi_Control}]/u.test(rowButton.text) ||
+        (rowButton.eligible !== undefined &&
+          typeof rowButton.eligible !== "function"))
+    )
+      throw new Error(
+        "A channel menu row button needs short, plain text and an optional eligibility predicate",
+      );
     const { linkMenu, ...definition } = panel;
     let menuAction: Panel["linkMenu"];
     if (linkMenu !== undefined) {
@@ -284,7 +330,15 @@ export class PanelsService extends Service implements Panels {
       ...(menuAction && { linkMenu: menuAction }),
       ...(panel.launcher && { launcher: Object.freeze({ ...panel.launcher }) }),
       ...(panel.channelMenu && {
-        channelMenu: Object.freeze({ ...panel.channelMenu }),
+        channelMenu: Object.freeze({
+          ...panel.channelMenu,
+          ...(rowButton && {
+            rowButton: Object.freeze({
+              text: rowButton.text,
+              ...(rowButton.eligible && { eligible: rowButton.eligible }),
+            }),
+          }),
+        }),
       }),
     });
   }

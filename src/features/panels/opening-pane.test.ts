@@ -45,6 +45,35 @@ it("hands the inline thread, chosen in the side pane, to its tab", () => {
   expect(navigator.snapshot().entry.target).toEqual(conversation);
 });
 
+it("treats a thread of another conversation read inline as the sheet's own", () => {
+  const linked = { ...inline, inlineMessage: reply, inlineChannel: "beta" };
+  // A tab of this conversation's thread opens beside it, and keeps it whole.
+  const other = "d".repeat(64);
+  const tab = { ...conversation, messageId: other, threadRootId: other };
+  const kept = besideInline(linked, tab);
+  expect(kept).toEqual({ ...tab, ...linked });
+  expect(parseOpenTarget(kept)).toEqual(kept);
+  // The same root in this conversation is not the thread in the sheet.
+  const same = { ...conversation, messageId: root, threadRootId: root };
+  expect(besideInline(linked, same)).toEqual({ ...same, ...linked });
+  // A side-pane link to the thread in the sheet hands it to its tab.
+  const { navigation: navigator } = createNavigationController(
+    createMemoryHistory(conversation),
+  );
+  void navigator.open(linked);
+  const own = {
+    ...conversation,
+    channelId: "beta",
+    messageId: reply,
+    threadRootId: root,
+  };
+  expect(besideInline(linked, own)).toBe(own);
+  openFromTab(navigator, own, "side");
+  expect(navigator.snapshot().entry.target).toEqual(own);
+  navigator.back();
+  expect(navigator.snapshot().entry.target).toEqual(conversation);
+});
+
 it("retires the saved message-link visit when its projected sheet moves to a tab", () => {
   const controller = createNavigationController(
     createMemoryHistory(conversation),

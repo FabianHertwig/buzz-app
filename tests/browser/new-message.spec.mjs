@@ -27,6 +27,7 @@ const test = base.extend({
   startupFailureFixture: [false, { scope: "worker" }],
   diagnostics: [false, { scope: "worker" }],
   installOnlyRecommendations: [[], { scope: "worker" }],
+  relayPolicy: [undefined, { scope: "worker" }],
   compiledApp: [buildApp, { scope: "worker" }],
   directorySize: [35, { option: true }],
   app: async ({ compiledApp, page, context, directorySize }, use) => {
@@ -350,6 +351,7 @@ test("empty compose, keyboard selection, pagination, removal effects, retry, the
   page,
   app,
 }, info) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   app.holdPeople();
   app.holdBackground();
   await open(page, app);

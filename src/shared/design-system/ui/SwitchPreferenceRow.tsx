@@ -1,6 +1,7 @@
 import { useId, type ComponentProps, type ReactNode } from "react";
 import { PreferenceRow } from "./PreferenceRow";
 import { Switch } from "./Switch";
+import { bool, node, pluginProps, str, valueFn } from "../plugin-props";
 
 export function SwitchPreferenceRow({
   variant = "default",
@@ -50,3 +51,19 @@ export function SwitchPreferenceRow({
     />
   );
 }
+
+export const plugin = pluginProps<ComponentProps<typeof SwitchPreferenceRow>>()(
+  {
+    label: str.or(""),
+    description: str,
+    icon: node,
+    feedback: node,
+    checked: bool,
+    defaultChecked: bool,
+    onCheckedChange: valueFn,
+    disabled: bool.or(false),
+    name: str,
+    id: str,
+    "aria-label": str,
+  },
+);

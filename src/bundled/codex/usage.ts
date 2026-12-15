@@ -1,7 +1,8 @@
 // The token use of an agent's Codex threads, read from the rollout files Codex
 // keeps on this computer. Codex owns the files; nothing here writes them.
-// What each thread said is kept while the app runs, so a later read opens only
-// the rollouts of threads Codex updated since.
+// What each thread said is kept, while the app runs and in the usage cache
+// across restarts, so a later read opens only the rollouts of threads Codex
+// updated since.
 import { readEventBody } from "../../features/agent-harness/turn-records";
 import {
   EVENT_TAGS,
@@ -11,7 +12,11 @@ import type {
   SessionUsage,
   UsageObservation,
 } from "../../features/agents/service";
-import { limited, withRevision } from "../../features/agents/session-usage";
+import {
+  limited,
+  type UsageCache,
+  withRevision,
+} from "../../features/agents/session-usage";
 import type { Host } from "../../features/host/service";
 import type { AppServer, Spawn } from "./rpc";
 import { withServer } from "./transcript";
@@ -31,6 +36,7 @@ type Read = Readonly<{ stamp: string; session?: SessionUsage | undefined }>;
 /** Per host and agent, by thread id; a plugin that reloads starts over. */
 const cache = new WeakMap<Spawn, Map<string, Map<string, Read>>>();
 const reader = limited(READERS);
+const HARNESS = "codex";
 
 const object = (value: unknown): Json | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value)
@@ -228,6 +234,8 @@ async function spawned(rpc: AppServer, parent: string): Promise<Thread[]> {
 export type UsageHost = Readonly<{
   spawn: Spawn;
   readFile: NonNullable<Host["readFile"]>;
+  /** Where what each thread said is kept across restarts. */
+  usage?: UsageCache;
 }>;
 
 /** The agent's Codex threads in use since `since`, found by the agent's name
@@ -269,7 +277,17 @@ export async function readUsage(
   };
   const agents = cache.get(spawn) ?? new Map<string, Map<string, Read>>();
   cache.set(spawn, agents);
-  const earlier = agents.get(agent.key) ?? new Map<string, Read>();
+  const prefix = `${agent.key}/`;
+  const earlier =
+    agents.get(agent.key) ??
+    new Map(
+      [
+        ...((await host.usage?.load<Read["session"]>(HARNESS, prefix)) ?? []),
+      ].map(([key, { stamp, value }]) => [
+        key.slice(prefix.length),
+        { stamp, session: value },
+      ]),
+    );
   const reads = new Map<string, Read>();
   const startedAt = Date.now();
   const found: SessionUsage[] = [];
@@ -292,13 +310,22 @@ export async function readUsage(
         threads.every(
           ({ updatedAt }) => updatedAt * 1000 < startedAt - SETTLE_MS,
         )
-      )
+      ) {
+        if (read !== earlier.get(next.thread.id))
+          host.usage?.save(
+            HARNESS,
+            prefix + next.thread.id,
+            stamp,
+            read.session,
+          );
         reads.set(next.thread.id, read);
+      }
       if (read.session && read.session.lastAt >= since)
         found.push(read.session);
     }
   };
   await Promise.all(Array.from({ length: READERS }, worker));
-  agents.set(agent.key, reads);
+  // Threads outside this read's range stay for a wider one.
+  agents.set(agent.key, new Map([...earlier, ...reads]));
   return found.sort((a, b) => b.lastAt - a.lastAt);
 }

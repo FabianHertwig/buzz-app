@@ -17,6 +17,7 @@ import { PublishRejected } from "../../features/relay/outbox";
 import { createDocLinkTitles } from "./doc-link-titles";
 import {
   DocConflict,
+  DOC_BODY_PAGE,
   DOC_KIND,
   DOC_LABEL,
   DOC_PAGE,
@@ -569,6 +570,7 @@ export function createDocsWorkspace(session: RelaySession) {
                     address,
                     cursor,
                     signal(caller),
+                    DOC_BODY_PAGE,
                   )),
               () => readDocHistory(read, address, offset, signal(caller)),
               caller,
@@ -682,24 +684,28 @@ async function readDocHeads(
   addresses: readonly DocAddress[],
   signal?: AbortSignal,
 ): Promise<Doc[]> {
-  if (!addresses.length) return [];
-  const expected = new Set(addresses.map(docKey));
-  const events = await read(
-    [
-      {
-        kinds: [DOC_KIND],
-        "#h": addresses.map((address) => address.channel),
-        "#d": addresses.map((address) => address.id),
-        limit: addresses.length,
-        consistency: "strong",
-      },
-    ],
-    signal,
-  );
-  return events.flatMap((event) => {
-    const doc = parseDoc(event);
-    return doc && expected.delete(docKey(doc)) ? [doc] : [];
-  });
+  const docs: Doc[] = [];
+  for (let offset = 0; offset < addresses.length; offset += DOC_BODY_PAGE) {
+    const batch = addresses.slice(offset, offset + DOC_BODY_PAGE);
+    const expected = new Set(batch.map(docKey));
+    const events = await read(
+      [
+        {
+          kinds: [DOC_KIND],
+          "#h": batch.map((address) => address.channel),
+          "#d": batch.map((address) => address.id),
+          limit: batch.length,
+          consistency: "strong",
+        },
+      ],
+      signal,
+    );
+    for (const event of events) {
+      const doc = parseDoc(event);
+      if (doc && expected.delete(docKey(doc))) docs.push(doc);
+    }
+  }
+  return docs;
 }
 
 async function discoverDocs(

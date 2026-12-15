@@ -13,3 +13,14 @@ automatic stream selection produces the full 1536×1024 image. Both host
 conversion tests assert the JPEG dimensions using the pinned ffprobe. ffmpeg
 8+ is required for HEIC tile-grid support. Windows CI explicitly ignores real
 conversion tests because its non-Hermit lane does not provision ffmpeg.
+
+# Large HEIC fixture
+
+`large.heic` is a synthetic solid-color 6000×5000 (30 megapixel) image, over
+the relay's 25 megapixel limit. Both hosts' conversion tests assert it comes
+out as a 5477×4564 JPEG. Generated on macOS with ffmpeg 8.1.1 and `sips`:
+
+```sh
+ffmpeg -f lavfi -i 'color=c=0x336699:s=6000x5000' -frames:v 1 solid.jpg
+sips -s format heic solid.jpg --out large.heic
+```

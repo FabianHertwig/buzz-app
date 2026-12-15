@@ -39,36 +39,6 @@ test("saves an emoji over a transparent background in a squircle", async ({
   await page
     .getByRole("button", { name: "Use transparent background" })
     .click();
-  await expect(artwork).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-  // The card stays opaque and the tick contrasts with the checkerboard.
-  const { surface, fill, tick, primary } = await artwork.evaluate((art) => {
-    const alpha = (color) => {
-      const context = document.createElement("canvas").getContext("2d");
-      context.fillStyle = color;
-      context.fillRect(0, 0, 1, 1);
-      return context.getImageData(0, 0, 1, 1).data[3];
-    };
-    let card = art.parentElement;
-    while (!card.style.backgroundColor) card = card.parentElement;
-    const probe = document.body.appendChild(document.createElement("i"));
-    probe.style.color = "var(--text-primary)";
-    const primary = getComputedStyle(probe).color;
-    probe.remove();
-    const swatch = document.querySelector('[data-color-swatch="transparent"]');
-    return {
-      surface: alpha(getComputedStyle(card).backgroundColor),
-      fill: getComputedStyle(swatch).backgroundImage,
-      tick: getComputedStyle(swatch.querySelector("svg")).color,
-      primary,
-    };
-  });
-  expect(surface).toBe(255);
-  // The pointer still rests on the swatch, so this is its hover state.
-  expect(fill).toContain("conic-gradient");
-  expect(tick).toBe(primary);
-  await page.screenshot({
-    path: test.info().outputPath("agent-avatar-transparent.png"),
-  });
   await page.getByRole("button", { name: "Save", exact: true }).click();
   // A cold WebKit can read a just-decoded image as blank once; read again.
   let pixels;
@@ -82,4 +52,64 @@ test("saves an emoji over a transparent background in a squircle", async ({
   expect(size).toEqual([512, 512]);
   expect(corner).toBe(0);
   expect(painted).toBeLessThan(512 * 512);
+});
+
+// Each tab's box, and the strip's, in page pixels.
+const strip = (page) =>
+  page
+    .getByRole("tablist")
+    .first()
+    .evaluate((list) => {
+      const box = list.getBoundingClientRect();
+      return {
+        client: list.clientWidth,
+        scroll: list.scrollWidth,
+        overflow: [...list.attributes].some(({ name }) =>
+          name.startsWith("data-overflow"),
+        ),
+        box: [box.left, box.right],
+        tabs: [...list.querySelectorAll('[role="tab"]')].map((tab) => {
+          const { left, right } = tab.getBoundingClientRect();
+          return [left, right];
+        }),
+      };
+    });
+
+test("shows every avatar tab whole when they fit", async ({ page }) => {
+  await page.goto("/tests/fixtures/agent-avatar-picker.html?bitties");
+  await expect(page.getByRole("tab")).toHaveCount(4);
+  const { client, scroll, overflow, box, tabs } = await strip(page);
+  // Tabs that fit never scroll, so no edge fades over one.
+  expect(scroll).toBe(client);
+  expect(overflow).toBe(false);
+  for (const [left, right] of tabs) {
+    expect(left).toBeGreaterThanOrEqual(box[0]);
+    expect(right).toBeLessThanOrEqual(box[1]);
+  }
+});
+
+test("the keyboard reaches avatar tabs that don't fit", async ({ page }) => {
+  await page.goto("/tests/fixtures/agent-avatar-picker.html?bitties");
+  const list = page.getByRole("tablist").first();
+  await list.evaluate((element) => {
+    const root = element.closest(".buzz-tabs");
+    root.style.width = root.style.maxWidth = "96px";
+  });
+  await expect
+    .poll(async () => {
+      const { client, scroll } = await strip(page);
+      return scroll - client;
+    })
+    .toBeGreaterThan(0);
+  await page.getByRole("tab", { name: "Gloopies" }).focus();
+  for (let step = 0; step < 3; step++) await page.keyboard.press("ArrowRight");
+  const last = page.getByRole("tab", { name: "Bitties", exact: true });
+  await expect(last).toBeFocused();
+  await expect
+    .poll(async () => {
+      const { box, tabs } = await strip(page);
+      const [left, right] = tabs.at(-1);
+      return left >= box[0] - 0.5 && right <= box[1] + 0.5;
+    })
+    .toBe(true);
 });

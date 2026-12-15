@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EventData } from "../../features/relay/events";
 import { turnPrompt } from "../claude-code/prompt";
 import { REQUEST_TIMEOUT_MS } from "./goose";
@@ -307,10 +307,11 @@ it("reads a workspace's sessions once for every agent, then only what goose upda
     "2026-06-16T08:00:00Z",
   );
   history.push(saved("new", [user(ask()), work]));
+  // One goose deleted since stays counted, as a deleted transcript does.
   history.splice(1, 1);
   expect(await Promise.all([read(agent), read(other)])).toEqual([
     ["busy", "mine", "new"],
-    [],
+    ["theirs"],
   ]);
   expect(goose.geese).toHaveLength(2);
   expect(exported(goose, 1).sort()).toEqual(["busy", "mine", "new"]);
@@ -324,6 +325,379 @@ it("reads a workspace's sessions once for every agent, then only what goose upda
     )
   ).filter((session) => session.id === "mine");
   expect(mine?.observations).toHaveLength(2);
+});
+
+it("lists only back to the period, exports four at a time, and keeps settled sessions for the next start", async () => {
+  const saved = (sessionId: string, lastMessageAt: string): FakeSession => ({
+    sessionId,
+    title: `Grok · #general · ${sessionId}`,
+    cwd: "/home/test/.buzz",
+    updatedAt: "2026-06-15T08:00:00Z",
+    lastMessageAt,
+    conversation: [user(ask()), reply(start + 1, tokens(1, 2, 3, 0.5))],
+  });
+  const history = [
+    ...Array.from({ length: 8 }, (_, index) =>
+      saved(`s${index}`, `2026-06-1${index}T08:00:00Z`),
+    ),
+    saved("old", "2026-05-01T08:00:00Z"),
+    saved("older", "2026-04-01T08:00:00Z"),
+  ];
+  const entries = new Map<string, { stamp: string; value: unknown }>();
+  const usage = {
+    load: async <T>(_harness: string, prefix: string) =>
+      new Map(
+        [...entries]
+          .filter(([key]) => key.startsWith(prefix))
+          .map(([key, entry]) => [key, entry as { stamp: string; value: T }]),
+      ),
+    save: (_harness: string, key: string, stamp: string, value: unknown) => {
+      entries.set(key, { stamp, value });
+    },
+  };
+  const since = Date.parse("2026-06-01T00:00:00Z");
+  const read = (goose: ReturnType<typeof fakeSpawn>) =>
+    readUsage(
+      new GooseHistory(goose),
+      agent,
+      "~/.buzz",
+      since,
+      new AbortController().signal,
+      [],
+      usage,
+    );
+  const requests = (goose: ReturnType<typeof fakeSpawn>, method: string) =>
+    (goose.geese[0]?.received ?? []).filter(
+      (message) => message.method === method,
+    );
+  const first = fakeSpawn({ home: "/home/test", history, page: 3 });
+  expect(await read(first)).toHaveLength(8);
+  // The third page ends before the period; the fourth is never asked for.
+  expect(requests(first, "session/list")).toHaveLength(3);
+  expect(requests(first, "_goose/unstable/session/export")).toHaveLength(8);
+  expect(entries.size).toBe(8);
+  // A new app start exports nothing goose has not updated.
+  const second = fakeSpawn({ home: "/home/test", history, page: 3 });
+  expect(await read(second)).toHaveLength(8);
+  expect(requests(second, "_goose/unstable/session/export")).toHaveLength(0);
+});
+
+it("keeps each community's sessions in its own cache, under a key no child workspace shares", async () => {
+  const cacheOf = () => {
+    const entries = new Map<string, { stamp: string; value: unknown }>();
+    return {
+      entries,
+      load: async <T>(_harness: string, prefix: string) =>
+        new Map(
+          [...entries]
+            .filter(([key]) => key.startsWith(prefix))
+            .map(([key, entry]) => [key, entry as { stamp: string; value: T }]),
+        ),
+      save: (_harness: string, key: string, stamp: string, value: unknown) => {
+        entries.set(key, { stamp, value });
+      },
+    };
+  };
+  const saved = (sessionId: string, pubkey: string): FakeSession => ({
+    sessionId,
+    title: `Grok · #general · ${sessionId}`,
+    cwd: "/home/test/.buzz",
+    updatedAt: "2026-06-15T08:00:00Z",
+    conversation: [user(ask(pubkey)), reply(start + 1, tokens(1, 2, 3, 0.5))],
+  });
+  const goose = fakeSpawn({
+    home: "/home/test",
+    history: [saved("mine", agent), saved("theirs", other)],
+  });
+  const history = new GooseHistory(goose);
+  const since = Date.parse("2026-06-01T00:00:00Z");
+  const ours = cacheOf();
+  const theirs = cacheOf();
+  // A child workspace's session, saved before, is not the parent's.
+  ours.entries.set(`${JSON.stringify("~/.buzz/sub")}/child`, {
+    stamp: String(Date.parse("2026-06-15T08:00:00Z")),
+    value: { owner: agent, session: { id: "child", lastAt: since + 1 } },
+  });
+  const read = (pubkey: string, usage?: ReturnType<typeof cacheOf>) =>
+    readUsage(
+      history,
+      pubkey,
+      "~/.buzz",
+      since,
+      new AbortController().signal,
+      [],
+      usage,
+    );
+  // A read without a cache first does not stop a later one restoring.
+  await read(agent);
+  const load = vi.spyOn(ours, "load");
+  await Promise.all([read(agent, ours), read(other, theirs)]);
+  expect(load).toHaveBeenCalledWith("goose", `${JSON.stringify("~/.buzz")}/`);
+  expect((await read(agent, ours)).map((session) => session.id)).toEqual([
+    "mine",
+  ]);
+  expect([...theirs.entries.keys()]).toEqual([
+    `${JSON.stringify("~/.buzz")}/theirs`,
+  ]);
+});
+
+it("restores once for agents read together after a restart, exporting and saving nothing again", async () => {
+  const saved = (sessionId: string, pubkey: string): FakeSession => ({
+    sessionId,
+    title: `Grok · #general · ${sessionId}`,
+    cwd: "/home/test/.buzz",
+    updatedAt: "2026-06-15T08:00:00Z",
+    conversation: [user(ask(pubkey)), reply(start + 1, tokens(1, 2, 3, 0.5))],
+  });
+  const history = [saved("mine", agent), saved("theirs", other)];
+  const entries = new Map<string, { stamp: string; value: unknown }>();
+  const usage = {
+    // As IndexedDB answers: later.
+    load: async <T>(_harness: string, prefix: string) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return new Map(
+        [...entries]
+          .filter(([key]) => key.startsWith(prefix))
+          .map(([key, entry]) => [key, entry as { stamp: string; value: T }]),
+      );
+    },
+    save: vi.fn(
+      (_harness: string, key: string, stamp: string, value: unknown) => {
+        entries.set(key, { stamp, value });
+      },
+    ),
+  };
+  const since = Date.parse("2026-06-01T00:00:00Z");
+  const run = (goose: ReturnType<typeof fakeSpawn>) => {
+    const gooseHistory = new GooseHistory(goose);
+    const read = (pubkey: string) =>
+      readUsage(
+        gooseHistory,
+        pubkey,
+        "~/.buzz",
+        since,
+        new AbortController().signal,
+        [],
+        usage,
+      );
+    return Promise.all([read(agent), read(other)]);
+  };
+  await run(fakeSpawn({ home: "/home/test", history }));
+  usage.save.mockClear();
+  const restarted = fakeSpawn({ home: "/home/test", history });
+  const [mine, theirs] = await run(restarted);
+  expect(
+    (restarted.geese[0]?.received ?? []).filter(
+      (message) => message.method === "_goose/unstable/session/export",
+    ),
+  ).toHaveLength(0);
+  expect(usage.save).not.toHaveBeenCalled();
+  expect(mine.map((session) => session.id)).toEqual(["mine"]);
+  expect(theirs.map((session) => session.id)).toEqual(["theirs"]);
+});
+
+it("keeps another agent's session as a marker without its usage, read again once its agent joins", async () => {
+  const saved = (sessionId: string, pubkey: string): FakeSession => ({
+    sessionId,
+    title: `Grok · #general · ${sessionId}`,
+    cwd: "/home/test/.buzz",
+    updatedAt: "2026-06-15T08:00:00Z",
+    conversation: [user(ask(pubkey)), reply(start + 1, tokens(1, 2, 3, 0.5))],
+  });
+  const history = [saved("mine", agent), saved("theirs", other)];
+  const entries = new Map<string, { stamp: string; value: unknown }>();
+  const usage = {
+    load: async <T>(_harness: string, prefix: string) =>
+      new Map(
+        [...entries]
+          .filter(([key]) => key.startsWith(prefix))
+          .map(([key, entry]) => [key, entry as { stamp: string; value: T }]),
+      ),
+    save: (_harness: string, key: string, stamp: string, value: unknown) => {
+      entries.set(key, { stamp, value });
+    },
+  };
+  const since = Date.parse("2026-06-01T00:00:00Z");
+  const exports = (goose: ReturnType<typeof fakeSpawn>) =>
+    (goose.geese[0]?.received ?? []).filter(
+      (message) => message.method === "_goose/unstable/session/export",
+    ).length;
+  const run = async (pubkey: string) => {
+    const goose = fakeSpawn({ home: "/home/test", history });
+    const sessions = await readUsage(
+      new GooseHistory(goose),
+      pubkey,
+      "~/.buzz",
+      since,
+      new AbortController().signal,
+      [],
+      usage,
+    );
+    return { goose, ids: sessions.map((session) => session.id) };
+  };
+  await run(agent);
+  expect(entries.get(`${JSON.stringify("~/.buzz")}/theirs`)?.value).toEqual({
+    owner: other,
+    marker: true,
+  });
+  // After a restart, the unchanged marker is not exported again.
+  expect(exports((await run(agent)).goose)).toBe(0);
+  // Its agent joining this community reads it.
+  const joined = await run(other);
+  expect(joined.ids).toEqual(["theirs"]);
+  expect(exports(joined.goose)).toBe(1);
+});
+
+describe("markers of another community's agents", () => {
+  const saved = (sessionId: string, pubkey: string): FakeSession => ({
+    sessionId,
+    title: `Grok · #general · ${sessionId}`,
+    cwd: "/home/test/.buzz",
+    updatedAt: "2026-06-15T08:00:00Z",
+    conversation: [user(ask(pubkey)), reply(start + 1, tokens(1, 2, 3, 0.5))],
+  });
+  const cacheOf = () => {
+    const entries = new Map<string, { stamp: string; value: unknown }>();
+    return {
+      entries,
+      load: async <T>(_harness: string, prefix: string) =>
+        new Map(
+          [...entries]
+            .filter(([key]) => key.startsWith(prefix))
+            .map(([key, entry]) => [key, entry as { stamp: string; value: T }]),
+        ),
+      save: (_harness: string, key: string, stamp: string, value: unknown) => {
+        entries.set(key, { stamp, value });
+      },
+    };
+  };
+  const since = Date.parse("2026-06-01T00:00:00Z");
+  const read = (
+    history: GooseHistory,
+    pubkey: string,
+    usage: ReturnType<typeof cacheOf>,
+  ) =>
+    readUsage(
+      history,
+      pubkey,
+      "~/.buzz",
+      since,
+      new AbortController().signal,
+      [],
+      usage,
+    ).then((sessions) => sessions.map((session) => session.id));
+  const history = [saved("mine", agent), saved("theirs", other)];
+
+  it("reads an agent's marked session when it joins a read already under way", async () => {
+    const usage = cacheOf();
+    await read(
+      new GooseHistory(fakeSpawn({ home: "/home/test", history })),
+      agent,
+      usage,
+    );
+    const restarted = new GooseHistory(
+      fakeSpawn({ home: "/home/test", history }),
+    );
+    // The first read has passed theirs over, and holds before it ends.
+    const listed = restarted.workspace.bind(restarted);
+    let release = () => {};
+    let held = false;
+    restarted.workspace = async (...args) => {
+      const found = await listed(...args);
+      if (!held) {
+        held = true;
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      return found;
+    };
+    const mine = read(restarted, agent, usage);
+    await vi.waitFor(() => expect(held).toBe(true));
+    const theirs = read(restarted, other, usage);
+    await Promise.resolve();
+    release();
+    expect(await theirs).toEqual(["theirs"]);
+    expect(await mine).toEqual(["mine"]);
+  });
+
+  it("saves nothing into a community's cache cleared since it read", async () => {
+    const ours = cacheOf();
+    const theirs = cacheOf();
+    const sessions = [...history];
+    const goose = new GooseHistory(
+      fakeSpawn({ home: "/home/test", history: sessions }),
+    );
+    await read(goose, agent, ours);
+    // As Clear cache or leaving the community empties it.
+    ours.entries.clear();
+    sessions.push(saved("new", other));
+    expect(await read(goose, other, theirs)).toEqual(["theirs", "new"]);
+    expect(ours.entries.size).toBe(0);
+  });
+
+  it("saves nothing read before a purge into the cache made after it", async () => {
+    const goose = new GooseHistory(fakeSpawn({ home: "/home/test", history }));
+    await read(goose, agent, cacheOf());
+    // As Usage reopened after Clear cache, its sessions still in memory.
+    const cleared = { ...cacheOf(), purged: true };
+    expect(await read(goose, agent, cleared)).toEqual(["mine"]);
+    expect(cleared.entries.size).toBe(0);
+  });
+
+  it("restores a community's full session over another's marker", async () => {
+    const ours = cacheOf();
+    const theirs = cacheOf();
+    const first = new GooseHistory(fakeSpawn({ home: "/home/test", history }));
+    await read(first, agent, ours);
+    await read(first, other, theirs);
+    // Goose has since deleted their session.
+    const restarted = new GooseHistory(
+      fakeSpawn({ home: "/home/test", history: [saved("mine", agent)] }),
+    );
+    await read(restarted, agent, ours);
+    expect(await read(restarted, other, theirs)).toEqual(["theirs"]);
+  });
+
+  it("exports a session again when another's marker is newer than the full one", async () => {
+    const ours = cacheOf();
+    const theirs = cacheOf();
+    const sessions = [...history];
+    await read(
+      new GooseHistory(fakeSpawn({ home: "/home/test", history: sessions })),
+      other,
+      theirs,
+    );
+    // Their session grew after their community saved it, before ours did.
+    sessions[1] = {
+      ...saved("theirs", other),
+      updatedAt: "2026-06-16T08:00:00Z",
+      conversation: [
+        user(ask(other)),
+        reply(start + 1, tokens(1, 2, 3, 0.5)),
+        reply(start + 2, tokens(4, 5, 6, 0.5)),
+      ],
+    };
+    await read(
+      new GooseHistory(fakeSpawn({ home: "/home/test", history: sessions })),
+      agent,
+      ours,
+    );
+    const restarted = new GooseHistory(
+      fakeSpawn({ home: "/home/test", history: sessions }),
+    );
+    await read(restarted, agent, ours);
+    const [session] = await readUsage(
+      restarted,
+      other,
+      "~/.buzz",
+      since,
+      new AbortController().signal,
+      [],
+      theirs,
+    );
+    expect(session?.observations).toHaveLength(2);
+  });
 });
 
 it("stops goose when a read is cancelled while an export is pending", async () => {

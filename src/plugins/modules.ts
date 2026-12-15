@@ -4,8 +4,10 @@ import type { PluginStorage } from "./storage";
 
 // Internal activation helper. Re-enabling a revision reuses its evaluated module.
 // Browser ESM modules cannot be evicted; restarting releases previously loaded revisions.
+export type BundledPluginSource = PluginModule | (() => Promise<PluginModule>);
+
 export function createModuleLoader(
-  bundled: Record<string, PluginModule>,
+  bundled: Record<string, BundledPluginSource>,
   readModule: PluginStorage["readModule"],
 ) {
   const modules = new Map<string, Promise<PluginModule>>();
@@ -16,7 +18,8 @@ export function createModuleLoader(
     const promise = (async () => {
       let module: unknown;
       if (plugin.source === "bundled") {
-        module = bundled[plugin.manifest.id];
+        const entry = bundled[plugin.manifest.id];
+        module = typeof entry === "function" ? await entry() : entry;
       } else {
         const code = await readModule(plugin.manifest.id, plugin.revision);
         const url = URL.createObjectURL(

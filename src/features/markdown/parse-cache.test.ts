@@ -179,4 +179,22 @@ describe("markdown parse cache", () => {
       measureGfmWithoutAutolinks(`${"> ".repeat(150)}x`, 1_000),
     ).toBeUndefined();
   });
+
+  it("parses multi-line and quoted GFM task-list boxes without taking the CommonMark fast path", () => {
+    for (const input of [
+      "- [\n  ] done",
+      "- [\r\n  ] done",
+      "> - [\n> ] done",
+    ]) {
+      const parsed = parseGfm(input);
+      expect(parsed.tooDeep).toBe(false);
+      const list =
+        parsed.tree.children[0]?.type === "blockquote"
+          ? parsed.tree.children[0].children[0]
+          : parsed.tree.children[0];
+      expect(list?.type).toBe("list");
+      const item = list?.type === "list" ? list.children[0] : undefined;
+      expect(item?.checked).toBe(false);
+    }
+  });
 });

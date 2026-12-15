@@ -1,5 +1,4 @@
-// Buzz's own Codex home and how its copy of Codex starts, in place of
-// `codex.sh`: the same steps behind the same process names, over the host's
+// Buzz's own Codex home and how its copy of Codex starts, over the host's
 // file commands, on every OS.
 //
 // Buzz keeps its own Codex home, beside the releases, so its conversations
@@ -9,11 +8,13 @@
 // replaces a file in the way. Windows can link only folders, so there Buzz
 // copies the files in and keeps the sign-in in step while Codex runs
 // (`syncSignIn`).
-import type {
-  HostCopyOptions,
-  HostManaged,
-  HostProcess,
-  HostProcessOptions,
+import {
+  bundledFileWrites,
+  type HostCopyOptions,
+  type HostFileWrites,
+  type HostManaged,
+  type HostProcess,
+  type HostProcessOptions,
 } from "../../features/host/service";
 import {
   adoptThread,
@@ -114,42 +115,6 @@ const sameFolder = (windows: boolean, a: string, b: string) => {
   return plain(a) === plain(b);
 };
 
-/** A step run in TypeScript that callers start, wait on and stop as a
- * process. `run` writes with `out`/`err` and resolves its exit code. */
-function task(
-  options: HostProcessOptions | undefined,
-  run: (
-    out: (text: string) => void,
-    err: (text: string) => void,
-    started: (process: HostProcess) => void,
-  ) => Promise<number | null>,
-): HostProcess {
-  let inner: HostProcess | undefined;
-  let stopped = false;
-  const exited = run(
-    (text) => options?.onStdout?.(text),
-    (text) => options?.onStderr?.(text),
-    (process) => {
-      inner = process;
-      if (stopped) void process.kill();
-    },
-  ).catch((error: unknown) => {
-    options?.onStderr?.(
-      `${error instanceof Error ? error.message : String(error)}\n`,
-    );
-    return 1;
-  });
-  return {
-    write: async () => {},
-    end: async () => {},
-    kill: async () => {
-      stopped = true;
-      await inner?.kill();
-    },
-    exited,
-  };
-}
-
 export class CodexLauncher {
   private readonly files: HomeFiles;
   /** Windows: the homes the last `prepare` found, the Codex processes running
@@ -159,6 +124,8 @@ export class CodexLauncher {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private tick: Promise<void> | undefined;
   private disposed = false;
+  /** Releases a Codex process started here is still running, with counts. */
+  private readonly live = new Map<string, number>();
 
   constructor(private readonly host: LauncherHost) {
     this.files = homeFiles(host);
@@ -361,12 +328,26 @@ export class CodexLauncher {
   ) {
     const start = async (version: string | null) => {
       if (!version) throw new Error("not-installed: Codex is not installed");
-      return this.host.spawn("codex", {
-        ...options,
-        version,
-        env: { ...options?.env, ...env },
-        args: [...args, ...(options?.args ?? [])],
-      });
+      // Counted before the spawn, so a switch meanwhile keeps this release.
+      this.live.set(version, (this.live.get(version) ?? 0) + 1);
+      const release = () => {
+        const left = (this.live.get(version) ?? 1) - 1;
+        if (left) this.live.set(version, left);
+        else this.live.delete(version);
+      };
+      try {
+        const process = await this.host.spawn("codex", {
+          ...options,
+          version,
+          env: { ...options?.env, ...env },
+          args: [...args, ...(options?.args ?? [])],
+        });
+        void process.exited.finally(release);
+        return process;
+      } catch (error) {
+        release();
+        throw error;
+      }
     };
     if (options?.version) return start(options.version);
     const version = await this.host.managed.current("codex");
@@ -379,75 +360,77 @@ export class CodexLauncher {
     }
   }
 
-  /** `codex`, `app-server`, `adopt`, `home`, `login` and `review`, as
-   * `codex.sh` ran them, and `workspace` and `read`; other processes start as
+  /** Releases still running here, which switching to a newer one must not
+   * remove: a server keeps loading helpers such as its code-mode host from
+   * its own release folder. */
+  runningReleases(): string[] {
+    return [...this.live.keys()];
+  }
+
+  /** `codex` and `app-server` in Buzz's home; other processes start as
    * declared. */
   readonly spawn: Spawn = async (id, options) => {
-    switch (id) {
-      case "codex":
-      case "app-server": {
-        const { home } = await this.prepare();
-        const sqlite = ["-c", `sqlite_home=${home}`];
-        return this.watch(
-          await this.codex(
-            home,
-            id === "codex" ? sqlite : [...sqlite, "app-server"],
-            options,
-          ),
-        );
-      }
-      case "home":
-        return task(options, async (out) => {
-          out(`${(await this.prepare()).home}\n`);
-          return 0;
-        });
-      case "adopt":
-        return task(options, async () => {
-          const { home, shared } = await this.prepare();
-          await adoptThread(this.files, home, shared, options?.args?.[0] ?? "");
-          return 0;
-        });
-      case "review":
-        return task(options, async (out) => {
-          const { shared } = await this.prepare();
-          const unlock = await this.lock();
-          try {
-            const { review, state } = await this.review(shared);
-            out(`${review}\n${state}\n`);
-            const workspace = await this.workspace(review);
-            if (workspace) out(`${workspace}\n`);
-            return 0;
-          } finally {
-            await unlock();
-          }
-        });
-      // What the manifest once granted as `pwd` and `base64 -i`.
-      case "workspace":
-        return task(options, async (out) => {
-          out(
-            `${await this.host.resolveDirectory(options?.cwd ?? "~", { create: false })}\n`,
-          );
-          return 0;
-        });
-      case "read":
-        return task(options, async (out) => {
-          const bytes = await this.host.readFile(options?.args?.[0] ?? "", {
-            ...(options?.cwd ? { cwd: options.cwd } : {}),
-          });
-          let binary = "";
-          for (let i = 0; i < bytes.length; i += 0x8000)
-            binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-          out(btoa(binary));
-          return 0;
-        });
-      case "login":
-        return task(options, (_out, err, started) =>
-          this.login(options, err, started),
-        );
-      default:
-        return this.host.spawn(id, options);
-    }
+    if (id !== "codex" && id !== "app-server")
+      return this.host.spawn(id, options);
+    const { home } = await this.prepare();
+    const sqlite = ["-c", `sqlite_home=${home}`];
+    return this.watch(
+      await this.codex(
+        home,
+        id === "codex" ? sqlite : [...sqlite, "app-server"],
+        options,
+      ),
+    );
   };
+
+  /** Buzz's Codex home, made ready. */
+  async home() {
+    return (await this.prepare()).home;
+  }
+
+  /** Copies `threadId` from the user's Codex home, if it is there. */
+  async adopt(threadId: string) {
+    const { home, shared } = await this.prepare();
+    await adoptThread(this.files, home, shared, threadId);
+  }
+
+  /** Buzz's review home made again, its state folder, and the ChatGPT
+   * workspace a Buzz sign-in recorded, while the sign-in still names it. */
+  async reviewHome() {
+    const { shared } = await this.prepare();
+    const unlock = await this.lock();
+    try {
+      const { review, state } = await this.review(shared);
+      return { home: review, state, workspace: await this.workspace(review) };
+    } finally {
+      await unlock();
+    }
+  }
+
+  /** The absolute folder `cwd` names, which must exist. */
+  resolveWorkspace(cwd: string) {
+    return this.host.resolveDirectory(cwd, { create: false });
+  }
+
+  /** A file's bytes; a relative `path` is under `cwd`. */
+  readFile(path: string, cwd?: string) {
+    return this.host.readFile(path, cwd ? { cwd } : {});
+  }
+
+  /** Signs Codex in, with its output to `onOutput`, until it exits or
+   * `signal` stops it; resolves its exit code. */
+  async login(
+    onOutput: (text: string) => void,
+    signal?: AbortSignal,
+    version?: string,
+  ): Promise<number | null> {
+    try {
+      return await this.signIn(onOutput, signal, version);
+    } catch (error) {
+      onOutput(`${error instanceof Error ? error.message : String(error)}\n`);
+      return 1;
+    }
+  }
 
   /** Makes Buzz's review home again: the security plugin keeps it read-only
    * to every contained worker, so nothing one writes can reach a review. It
@@ -500,14 +483,13 @@ export class CodexLauncher {
       : undefined;
   }
 
-  private async login(
-    options: HostProcessOptions | undefined,
+  private async signIn(
     err: (text: string) => void,
-    started: (process: HostProcess) => void,
+    signal: AbortSignal | undefined,
+    pinned: string | undefined,
   ): Promise<number | null> {
     const { home, shared } = await this.prepare();
-    const version =
-      options?.version ?? (await this.host.managed.current("codex"));
+    const version = pinned ?? (await this.host.managed.current("codex"));
     if (!version) {
       err("Codex is not installed\n");
       return 127;
@@ -516,14 +498,21 @@ export class CodexLauncher {
       args: readonly string[],
       env: Readonly<Record<string, string | null>>,
     ) => {
+      if (signal?.aborted) return null;
       const process = await this.codex(
         home,
         args,
-        { ...options, version, args: [] },
+        { version, onStdout: err, onStderr: err },
         env,
       );
-      started(process);
-      return process.exited;
+      const stop = () => void process.kill();
+      signal?.addEventListener("abort", stop, { once: true });
+      if (signal?.aborted) stop();
+      try {
+        return await process.exited;
+      } finally {
+        signal?.removeEventListener("abort", stop);
+      }
     };
     if (this.host.windows) {
       let code: number | null = 0;
@@ -617,10 +606,19 @@ export class CodexLauncher {
   }
 }
 
+/** What the runtime asks of Buzz's Codex home. */
+export type CodexHome = Pick<
+  CodexLauncher,
+  "home" | "adopt" | "resolveWorkspace" | "readFile"
+>;
+
 type Host = Parameters<PluginModule["apply"]>[0]["host"];
 
 /** Buzz's Codex launcher, when the host has every command it needs. */
-export function codexLauncher(host: Host) {
+export function codexLauncher(
+  host: Host,
+  writes: HostFileWrites | undefined = bundledFileWrites(host),
+) {
   const {
     spawn,
     managed,
@@ -629,16 +627,12 @@ export function codexLauncher(host: Host) {
     resolveDirectory,
     stat,
     readFile,
-    writeFile,
-    copyFile,
-    removeFile,
-    deletePrivate,
-    link,
     readLink,
     listFiles,
     listEntries,
   } = host;
   if (
+    !writes ||
     !spawn ||
     !managed ||
     !privateFolder ||
@@ -646,11 +640,6 @@ export function codexLauncher(host: Host) {
     !resolveDirectory ||
     !stat ||
     !readFile ||
-    !writeFile ||
-    !copyFile ||
-    !removeFile ||
-    !deletePrivate ||
-    !link ||
     !readLink ||
     !listFiles ||
     !listEntries
@@ -659,6 +648,7 @@ export function codexLauncher(host: Host) {
   const bind = <F extends (...args: never[]) => unknown>(f: F) =>
     f.bind(host) as F;
   return new CodexLauncher({
+    ...writes,
     spawn: bind(spawn),
     managed,
     windows: /Win/i.test(navigator.platform),
@@ -667,11 +657,6 @@ export function codexLauncher(host: Host) {
     resolveDirectory: bind(resolveDirectory),
     stat: bind(stat),
     readFile: bind(readFile),
-    writeFile: bind(writeFile),
-    copyFile: bind(copyFile),
-    removeFile: bind(removeFile),
-    deletePrivate: bind(deletePrivate),
-    link: bind(link),
     readLink: bind(readLink),
     listFiles: bind(listFiles),
     listEntries: bind(listEntries),

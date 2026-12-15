@@ -502,9 +502,57 @@ fn compose_path(
 #[cfg(windows)]
 const WINDOWS_EXTENSIONS: [&str; 4] = ["exe", "com", "cmd", "bat"];
 
+/// Where a program its caller named runs from, or `None` when it isn't found.
+/// A path runs as written. A bare name, with an extension or not on Windows,
+/// is searched for only in the absolute entries of `path`: never on Buzz's
+/// own PATH, app folder or working folder, as the OS would search it.
+pub(crate) fn resolve_chosen(program: &str, path: &OsStr) -> Option<PathBuf> {
+    let folders: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    if program.contains(folders) {
+        return Some(PathBuf::from(program));
+    }
+    // On Windows a colon names a drive or a stream, never a file on PATH.
+    if cfg!(windows) && program.contains(':') {
+        return None;
+    }
+    #[cfg(windows)]
+    let names: Vec<String> = if WINDOWS_EXTENSIONS.iter().any(|extension| {
+        program
+            .to_ascii_lowercase()
+            .ends_with(&format!(".{extension}"))
+    }) {
+        vec![program.to_owned()]
+    } else {
+        WINDOWS_EXTENSIONS
+            .iter()
+            .map(|extension| format!("{program}.{extension}"))
+            .collect()
+    };
+    #[cfg(not(windows))]
+    let names = [program];
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|path| runnable(path))
+}
+
+/// A file the OS can run: on Unix, one with an execute bit.
+fn runnable(path: &Path) -> bool {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|metadata| {
+        #[cfg(unix)]
+        let executable = metadata.permissions().mode() & 0o111 != 0;
+        #[cfg(not(unix))]
+        let executable = true;
+        metadata.is_file() && executable
+    })
+}
+
 pub(crate) fn resolve_program(program: &str, effective_path: &OsStr) -> PathBuf {
+    // A name with a folder in it runs from there, never from PATH.
     #[cfg(target_os = "macos")]
-    {
+    if !program.contains('/') {
         use std::os::unix::fs::PermissionsExt;
 
         if let Some(executable) = std::env::split_paths(effective_path)
@@ -531,6 +579,7 @@ pub(crate) fn resolve_program(program: &str, effective_path: &OsStr) -> PathBuf 
     {
         // Appended, so a dotted name such as `python3.12` keeps its dot.
         if let Some(executable) = std::env::split_paths(effective_path)
+            .filter(|dir| !dir.as_os_str().is_empty())
             .flat_map(|dir| {
                 WINDOWS_EXTENSIONS.map(|extension| dir.join(format!("{program}.{extension}")))
             })
@@ -1043,7 +1092,7 @@ mod tests {
         let (directory, _) = executable("");
         let path = directory.path().canonicalize().unwrap().join("status");
         crate::test_executable::write_executable(&path, "#!/bin/sh\nprintf verified\n");
-        let sha256 = format!("{:x}", Sha256::digest(fs::read(&path).unwrap()));
+        let sha256 = hex::encode(Sha256::digest(fs::read(&path).unwrap()));
         // A PATH-resolved `env` would print "fallback" instead.
         let command: super::HostCommand = serde_json::from_value(serde_json::json!({
             "id": "status", "program": "env", "args": ["printf", "fallback"],
@@ -1156,6 +1205,39 @@ mod tests {
             .await,
             Some("ready \n".into())
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_name_with_a_folder_is_never_looked_up_on_path() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::create_dir(directory.path().join("bin")).unwrap();
+        crate::test_executable::write_executable(&directory.path().join("bin/tool"), "");
+        let path = directory.path().as_os_str();
+        assert_eq!(
+            super::resolve_program("bin/tool", path),
+            PathBuf::from("bin/tool")
+        );
+        assert_eq!(
+            super::resolve_program("./tool", path),
+            PathBuf::from("./tool")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_path_entry_never_finds_a_chosen_name_in_buzzs_own_folder() {
+        // Empty and relative entries would both mean Buzz's own folder.
+        let cwd = std::env::current_dir().unwrap();
+        let folder = cwd.join("chosen-probe-bin");
+        fs::create_dir_all(&folder).unwrap();
+        crate::test_executable::write_executable(&cwd.join("chosen-probe"), "");
+        crate::test_executable::write_executable(&folder.join("chosen-probe"), "");
+        let found = [":", ".", "chosen-probe-bin"]
+            .map(|path| super::resolve_chosen("chosen-probe", std::ffi::OsStr::new(path)));
+        fs::remove_file(cwd.join("chosen-probe")).unwrap();
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(found, [None, None, None]);
     }
 
     #[tokio::test]
@@ -1476,6 +1558,13 @@ mod windows_tests {
             super::resolve_program("python3.12", &path),
             second.path().join("python3.12.exe")
         );
+        // An empty entry never means Buzz's own working folder.
+        let cwd = std::env::current_dir().unwrap();
+        fs::write(cwd.join("cwd-only.exe"), "").unwrap();
+        let empty = std::env::join_paths([Path::new(""), second.path()]).unwrap();
+        let found = super::resolve_program("cwd-only", &empty);
+        fs::remove_file(cwd.join("cwd-only.exe")).unwrap();
+        assert_eq!(found, PathBuf::from("cwd-only"));
         // A name with its extension, or a path, is left to Windows.
         assert_eq!(
             super::resolve_program("named.EXE", &path),

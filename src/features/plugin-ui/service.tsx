@@ -1,28 +1,192 @@
-// Hands plugins the host's own controls. Each wrapper forwards only the props in
-// `contract.ts`, so plugins (usually plain JS) cannot come to depend on internal
-// variants or on Base UI's event details.
-import { isValidElement, type RefObject, useRef } from "react";
-import { DotsThreeIcon } from "../../shared/design-system/icons";
-import { Button } from "../../shared/design-system/ui/Button";
-import { Dialog } from "../../shared/design-system/ui/Dialog";
-import { Field } from "../../shared/design-system/ui/Field";
-import { IconButton } from "../../shared/design-system/ui/IconButton";
-import { Input } from "../../shared/design-system/ui/Input";
+// Hands plugins the host's own controls. Each component's file declares the
+// props plugins may pass (`plugin` in `shared/design-system/ui/`), and a control
+// forwards only those, so plugins (usually plain JS) cannot come to depend on
+// internal variants or on Base UI's event details.
 import {
-  MenuItem,
+  type ComponentType,
+  createElement,
+  isValidElement,
+  type ReactElement,
+  type ReactNode,
+  type RefObject,
+  useRef,
+  useSyncExternalStore,
+} from "react";
+import { DotsThreeIcon } from "../../shared/design-system/icons";
+import {
+  type ContractCheck,
+  type PluginPropRecord,
+  type RawProps,
+  num,
+  readPluginProps,
+  str,
+} from "../../shared/design-system/plugin-props";
+import {
+  Accordion,
+  plugin as accordion,
+} from "../../shared/design-system/ui/Accordion";
+import {
+  AlertDialog,
+  plugin as alertDialog,
+} from "../../shared/design-system/ui/AlertDialog";
+import { Avatar, plugin as avatar } from "../../shared/design-system/ui/Avatar";
+import {
+  AvatarStack,
+  plugin as avatarStack,
+} from "../../shared/design-system/ui/AvatarStack";
+import { Badge, plugin as badge } from "../../shared/design-system/ui/Badge";
+import { Button, plugin as button } from "../../shared/design-system/ui/Button";
+import {
+  Checkbox,
+  plugin as checkbox,
+} from "../../shared/design-system/ui/Checkbox";
+import {
+  CountBadge,
+  plugin as countBadge,
+} from "../../shared/design-system/ui/CountBadge";
+import { Dialog, plugin as dialog } from "../../shared/design-system/ui/Dialog";
+import {
+  EmptyState,
+  plugin as emptyState,
+} from "../../shared/design-system/ui/EmptyState";
+import { Field, plugin as field } from "../../shared/design-system/ui/Field";
+import {
+  IconButton,
+  type IconButtonProps,
+  plugin as iconButton,
+} from "../../shared/design-system/ui/IconButton";
+import { Input, plugin as input } from "../../shared/design-system/ui/Input";
+import {
+  KeyboardShortcut,
+  plugin as keyboardShortcut,
+} from "../../shared/design-system/ui/KeyboardShortcut";
+import {
+  LoadingRegion,
+  plugin as loadingRegion,
+} from "../../shared/design-system/ui/LoadingRegion";
+import {
   MenuPopup,
   MenuRoot,
   MenuTrigger,
+  plugin as menu,
 } from "../../shared/design-system/ui/Menu";
-import { Switch } from "../../shared/design-system/ui/Switch";
+import {
+  NavigationItem,
+  plugin as navigationItem,
+} from "../../shared/design-system/ui/NavigationItem";
+import {
+  PanelHeader,
+  plugin as panelHeader,
+} from "../../shared/design-system/ui/PanelHeader";
+import {
+  PopoverPopup,
+  PopoverRoot,
+  PopoverTrigger,
+  plugin as popover,
+} from "../../shared/design-system/ui/Popover";
+import {
+  PreferenceRow,
+  plugin as preferenceRow,
+} from "../../shared/design-system/ui/PreferenceRow";
+import {
+  PreviewCard,
+  plugin as previewCard,
+} from "../../shared/design-system/ui/PreviewCard";
+import {
+  RadioGroup,
+  plugin as radioGroup,
+} from "../../shared/design-system/ui/RadioGroup";
+import {
+  SearchField,
+  plugin as searchField,
+} from "../../shared/design-system/ui/SearchField";
+import { Select, plugin as select } from "../../shared/design-system/ui/Select";
+import {
+  SettingsGroup,
+  SettingsGroupExpand,
+  plugin as settingsGroup,
+} from "../../shared/design-system/ui/SettingsGroup";
+import {
+  SplitButton,
+  plugin as splitButton,
+} from "../../shared/design-system/ui/SplitButton";
+import {
+  Switch,
+  plugin as switchPlugin,
+} from "../../shared/design-system/ui/Switch";
+import {
+  SwitchPreferenceRow,
+  plugin as switchPreferenceRow,
+} from "../../shared/design-system/ui/SwitchPreferenceRow";
+import { Tabs, plugin as tabs } from "../../shared/design-system/ui/Tabs";
+import {
+  dismissHostToast,
+  showHostToast,
+} from "../../shared/design-system/ui/Toast";
+import {
+  Tooltip,
+  plugin as tooltip,
+} from "../../shared/design-system/ui/Tooltip";
+import {
+  ValueChip,
+  plugin as valueChip,
+} from "../../shared/design-system/ui/ValueChip";
+import {
+  IdentityRow,
+  plugin as identityRow,
+} from "../../shared/identity/IdentityRow";
+import {
+  RelativeTime,
+  plugin as relativeTime,
+} from "../../shared/relative-timestamp";
+import {
+  MessageListRow,
+  plugin as messageListRow,
+} from "../messages/MessageListRow";
+import type { RelayData } from "../relay/service";
+import {
+  UserStatusDisplay,
+  plugin as userStatus,
+} from "../user-status/StatusDisplay";
 import type {
+  PluginAccordionProps,
+  PluginAlertDialogProps,
+  PluginAvatarProps,
+  PluginAvatarStackProps,
+  PluginBadgeProps,
   PluginButtonProps,
+  PluginCheckboxProps,
+  PluginCountBadgeProps,
   PluginDialogProps,
+  PluginEmptyStateProps,
   PluginFieldProps,
+  PluginIconButtonProps,
+  PluginIdentityRowProps,
   PluginInputProps,
+  PluginKeyboardShortcutProps,
+  PluginLoadingRegionProps,
   PluginMenuProps,
+  PluginMessageListRowProps,
+  PluginNavigationItemProps,
+  PluginPanelHeaderProps,
+  PluginPopoverProps,
+  PluginPreferenceRowProps,
+  PluginPreviewCardProps,
+  PluginRadioGroupProps,
+  PluginRelativeTimeProps,
+  PluginSearchFieldProps,
+  PluginSelectProps,
+  PluginSettingsGroupExpandProps,
+  PluginSettingsGroupProps,
+  PluginSplitButtonProps,
+  PluginSwitchPreferenceRowProps,
   PluginSwitchProps,
+  PluginTabsProps,
+  PluginToastOptions,
+  PluginTooltipProps,
   PluginUi,
+  PluginUserStatusProps,
+  PluginValueChipProps,
 } from "./contract";
 
 const tabbable =
@@ -74,175 +238,304 @@ function initialFocus(anchor: RefObject<HTMLSpanElement | null>) {
   };
 }
 
-// Plain-JS plugins can pass anything; a value of the wrong type is treated as
-// absent, so every control falls back to the same default.
-const bool = (value: unknown) =>
-  typeof value === "boolean" ? value : undefined;
-const str = (value: unknown) => (typeof value === "string" ? value : undefined);
-const fn = <T,>(value: T) => (typeof value === "function" ? value : undefined);
-
-/** An unsupported value falls back to the default instead of an internal style. */
-function oneOf<T extends string>(
-  value: unknown,
-  allowed: readonly T[],
-): T | undefined {
-  return allowed.find((option) => option === value);
+/**
+ * A control that passes a component exactly the props its prop list reads.
+ * The compiler checks that the list reads every prop of `Contract`, and only
+ * those, apart from `Extra` that a custom adapter reads itself.
+ */
+function adapt<Contract, Extra extends PropertyKey = never>() {
+  return <List extends PluginPropRecord>(
+    Component: ComponentType<never>,
+    list: List & ContractCheck<Contract, List, Extra>,
+  ) =>
+    (props: Contract): ReactElement =>
+      createElement(
+        Component as ComponentType<object>,
+        readPluginProps(list, props as RawProps),
+      );
 }
+
+/** A prop list for a custom adapter, checked against `Contract` like `adapt`. */
+function checked<Contract, Extra extends PropertyKey = never>() {
+  return <List extends PluginPropRecord>(
+    list: List & ContractCheck<Contract, List, Extra>,
+  ): List => list;
+}
+
+/**
+ * An icon trigger with its hint on the button itself, as `Button`'s `title`
+ * puts it, so the hint describes the button and hides under its open popup.
+ */
+function HintedIconButton({
+  tooltip,
+  ...props
+}: IconButtonProps & { tooltip: ReactNode }) {
+  const button = <IconButton {...props} />;
+  return tooltip ? (
+    <Tooltip content={tooltip} disableHoverablePopup>
+      {button}
+    </Tooltip>
+  ) : (
+    button
+  );
+}
+
+/**
+ * A popup's own trigger: a quiet button with `label`, else an icon button
+ * named by `aria-label` with a tooltip (`tooltip`, else that name, or none for
+ * `false`), else a quiet button showing that name.
+ */
+function triggerButton(
+  props: Readonly<{
+    label?: unknown;
+    "aria-label"?: unknown;
+    icon?: unknown;
+    disabled?: unknown;
+    tooltip?: unknown;
+  }>,
+  fallbackIcon?: ReactElement,
+) {
+  const label = str(props.label);
+  const name = str(props["aria-label"]);
+  const disabled = props.disabled === true;
+  const icon = isValidElement(props.icon) ? props.icon : fallbackIcon;
+  const { tooltip } = props;
+  const own =
+    (typeof tooltip === "string" && tooltip.trim() !== "") ||
+    isValidElement(tooltip);
+  const hint = tooltip === false ? undefined : own ? tooltip : name;
+  return label === undefined && icon !== undefined ? (
+    <HintedIconButton
+      aria-label={name ?? ""}
+      tooltip={hint}
+      icon={icon}
+      disabled={disabled}
+    />
+  ) : (
+    <Button
+      variant="ghost"
+      size="sm"
+      aria-label={label === undefined ? undefined : name}
+      disabled={disabled}
+    >
+      {label !== undefined && isValidElement(props.icon) && props.icon}
+      {label ?? name}
+    </Button>
+  );
+}
+
+type Trigger = "label" | "aria-label" | "icon" | "disabled" | "tooltip";
+const dialogProps = checked<PluginDialogProps>()(dialog);
+const menuProps = checked<PluginMenuProps, Trigger>()(menu);
+const popoverProps = checked<PluginPopoverProps, Trigger>()(popover);
+// The host dialog is always open; the plugin's `open` mounts it.
+const openAlertDialog = adapt<PluginAlertDialogProps, "open">()(
+  AlertDialog,
+  alertDialog,
+);
+const radioGroupProps = checked<PluginRadioGroupProps>()(radioGroup);
+const iconButtonProps = checked<PluginIconButtonProps>()(iconButton);
+// Each renders nothing without the one value it shows.
+const identity = adapt<PluginIdentityRowProps>()(IdentityRow, identityRow);
+const moment = adapt<PluginRelativeTimeProps>()(RelativeTime, relativeTime);
+const userStatusProps = checked<PluginUserStatusProps>()(
+  userStatus.UserStatusDisplay,
+);
+
+/** The current community's relay, read through the host's own session. */
+export type PluginUiRelay = Pick<RelayData, "snapshot" | "subscribe">;
+const noRelay = () => () => {};
+
+/** Freezes the controls, each named in DevTools by its key: `adapt` gives a
+ * control no name of its own. A `true` is a feature flag, such as `menuItemKinds`. */
+function named<Controls extends Record<string, ComponentType<never> | true>>(
+  controls: Controls,
+): Readonly<Controls> {
+  for (const [key, control] of Object.entries(controls))
+    if (control !== true) control.displayName ??= `Plugin${key}`;
+  return Object.freeze(controls);
+}
+
+/** A host toast from untrusted options: anything malformed is left out. */
+function toast(options: PluginToastOptions) {
+  const text = (value: unknown) =>
+    typeof value === "string" ? value.trim() : "";
+  const message = text(options?.message);
+  if (!message) return undefined;
+  const label = text(options.action?.label);
+  const onClick = options.action?.onClick;
+  const id = showHostToast(
+    message,
+    options.tone === "success" || options.tone === "error"
+      ? options.tone
+      : "info",
+    label && typeof onClick === "function" ? { label, onClick } : undefined,
+    typeof options.duration === "number" && options.duration > 0
+      ? options.duration
+      : undefined,
+  );
+  return id === undefined ? undefined : () => dismissHostToast(id);
+}
+
+// Each control in `pluginUi` below, but `UserStatus`, which reads a community.
+const controls = {
+  Button: adapt<PluginButtonProps>()(Button, button),
+  Input: adapt<PluginInputProps>()(Input, input),
+  Field: adapt<PluginFieldProps>()(Field, field),
+  Switch: adapt<PluginSwitchProps>()(Switch, switchPlugin),
+  Dialog: function PluginDialog(props: PluginDialogProps) {
+    const anchor = useRef<HTMLSpanElement>(null);
+    const host = readPluginProps(dialogProps, props);
+    return (
+      <Dialog
+        {...host}
+        title={<span ref={anchor}>{host.title}</span>}
+        initialFocus={initialFocus(anchor)}
+      />
+    );
+  },
+  menuItemKinds: true as const,
+  Menu: (props: PluginMenuProps) => (
+    <MenuRoot>
+      <MenuTrigger
+        render={triggerButton(
+          props,
+          <DotsThreeIcon size={16} aria-hidden="true" />,
+        )}
+      />
+      <MenuPopup size="compact" {...readPluginProps(menuProps, props)} />
+    </MenuRoot>
+  ),
+  Avatar: adapt<PluginAvatarProps>()(Avatar, avatar),
+  Badge: adapt<PluginBadgeProps>()(Badge, badge),
+  CountBadge: adapt<PluginCountBadgeProps>()(CountBadge, countBadge),
+  Tabs: adapt<PluginTabsProps>()(Tabs, tabs),
+  Tooltip: adapt<PluginTooltipProps>()(Tooltip, tooltip),
+  PreviewCard: adapt<PluginPreviewCardProps>()(PreviewCard, previewCard),
+  Select: adapt<PluginSelectProps>()(Select, select),
+  Checkbox: adapt<PluginCheckboxProps>()(Checkbox, checkbox),
+  RadioGroup: (props: PluginRadioGroupProps) => {
+    const host = readPluginProps(radioGroupProps, props);
+    return (
+      // Each Radio is a Field item, so the group needs a Field; its label stays
+      // for assistive technology only, as the group's name.
+      <Field
+        label={host["aria-label"]}
+        labelVisibility="hidden"
+        nativeLabel={false}
+      >
+        <RadioGroup<string> {...host} />
+      </Field>
+    );
+  },
+  SettingsGroup: adapt<PluginSettingsGroupProps>()(
+    SettingsGroup,
+    settingsGroup.SettingsGroup,
+  ),
+  SettingsGroupExpand: adapt<PluginSettingsGroupExpandProps>()(
+    SettingsGroupExpand,
+    settingsGroup.SettingsGroupExpand,
+  ),
+  PreferenceRow: adapt<PluginPreferenceRowProps>()(
+    PreferenceRow,
+    preferenceRow,
+  ),
+  EmptyState: adapt<PluginEmptyStateProps>()(EmptyState, emptyState),
+  LoadingRegion: adapt<PluginLoadingRegionProps>()(
+    LoadingRegion,
+    loadingRegion,
+  ),
+  Accordion: adapt<PluginAccordionProps>()(Accordion, accordion),
+  AlertDialog: (props: PluginAlertDialogProps) =>
+    props.open === true ? openAlertDialog(props) : null,
+  Popover: (props: PluginPopoverProps) => {
+    const { open, defaultOpen, onOpenChange, ...popup } = readPluginProps(
+      popoverProps,
+      props,
+    );
+    return (
+      <PopoverRoot
+        {...(open !== undefined && { open })}
+        {...(defaultOpen !== undefined && { defaultOpen })}
+        {...(onOpenChange !== undefined && { onOpenChange })}
+      >
+        <PopoverTrigger render={triggerButton(props)} />
+        <PopoverPopup {...popup} />
+      </PopoverRoot>
+    );
+  },
+  SearchField: adapt<PluginSearchFieldProps>()(SearchField, searchField),
+  AvatarStack: adapt<PluginAvatarStackProps>()(AvatarStack, avatarStack),
+  IconButton: (props: PluginIconButtonProps) => {
+    const {
+      icon,
+      "aria-label": name,
+      ...shared
+    } = readPluginProps(iconButtonProps, props);
+    // Without an icon, the name is the only thing left to show.
+    return icon ? (
+      <IconButton {...shared} icon={icon} aria-label={name} />
+    ) : (
+      <Button {...shared}>{name}</Button>
+    );
+  },
+  SplitButton: adapt<PluginSplitButtonProps>()(SplitButton, splitButton),
+  ValueChip: adapt<PluginValueChipProps>()(ValueChip, valueChip),
+  KeyboardShortcut: adapt<PluginKeyboardShortcutProps>()(
+    KeyboardShortcut,
+    keyboardShortcut,
+  ),
+  PanelHeader: adapt<PluginPanelHeaderProps>()(PanelHeader, panelHeader),
+  SwitchPreferenceRow: adapt<PluginSwitchPreferenceRowProps>()(
+    SwitchPreferenceRow,
+    switchPreferenceRow,
+  ),
+  MessageListRow: adapt<PluginMessageListRowProps>()(
+    MessageListRow,
+    messageListRow,
+  ),
+  NavigationItem: adapt<PluginNavigationItemProps>()(
+    NavigationItem,
+    navigationItem.NavigationItem,
+  ),
+  IdentityRow: (props: PluginIdentityRowProps) =>
+    identityRow.pubkey.read(props, "pubkey") ? identity(props) : null,
+  RelativeTime: (props: PluginRelativeTimeProps) => {
+    const time = num(props.time);
+    return time !== undefined && !Number.isNaN(new Date(time * 1000).getTime())
+      ? moment(props)
+      : null;
+  },
+};
 
 /**
  * Provided as a plain frozen object, not a Cordis `Service`: a service proxies
  * each function it returns anew, and a component type that changes identity on
  * every read would remount on every render. Keys are the public names.
+ *
+ * `relay` gives the views that read a community, such as `UserStatus`, the
+ * host's current session; plugins never pass one. Without it they render
+ * nothing.
  */
-export const pluginUi: PluginUi = Object.freeze({
-  Button: ({ children, ...props }: PluginButtonProps) => {
-    const onClick = fn(props.onClick);
-    return (
-      <Button
-        variant={
-          oneOf(props.variant, [
-            "prominent",
-            "subtle",
-            "ghost",
-            "destructive",
-          ]) ?? "subtle"
-        }
-        size={oneOf(props.size, ["sm", "md"]) ?? "md"}
-        loading={props.loading === true}
-        disabled={props.disabled === true}
-        type={oneOf(props.type, ["button", "submit", "reset"]) ?? "button"}
-        form={str(props.form)}
-        onClick={onClick && (() => onClick())}
-        title={str(props.title)}
-        aria-label={str(props["aria-label"])}
-      >
-        {children}
-      </Button>
-    );
-  },
-  Input: (props: PluginInputProps) => {
-    const onValueChange = fn(props.onValueChange);
-    return (
-      <Input
-        value={str(props.value)}
-        defaultValue={str(props.defaultValue)}
-        onValueChange={onValueChange && ((value) => onValueChange(value))}
-        type={oneOf(props.type, ["text", "password"])}
-        placeholder={str(props.placeholder)}
-        name={str(props.name)}
-        id={str(props.id)}
-        disabled={props.disabled === true}
-        readOnly={props.readOnly === true}
-        maxLength={
-          Number.isInteger(props.maxLength) ? props.maxLength : undefined
-        }
-        aria-label={str(props["aria-label"])}
-      />
-    );
-  },
-  Field: (props: PluginFieldProps) => (
-    <Field
-      label={props.label}
-      description={props.description}
-      error={props.error}
-      optional={props.optional === true}
-    >
-      {props.children}
-    </Field>
-  ),
-  Switch: (props: PluginSwitchProps) => {
-    const onCheckedChange = fn(props.onCheckedChange);
-    const shared = {
-      checked: bool(props.checked),
-      defaultChecked: bool(props.defaultChecked),
-      onCheckedChange:
-        onCheckedChange && ((checked: boolean) => onCheckedChange(checked)),
-      disabled: props.disabled === true,
-      name: str(props.name),
-      id: str(props.id),
-    };
-    const label = str(props.label);
-    return label === undefined ? (
-      <Switch {...shared} aria-label={str(props["aria-label"]) ?? ""} />
-    ) : (
-      <Switch {...shared} label={label} />
-    );
-  },
-  Dialog: function PluginDialog(props: PluginDialogProps) {
-    const anchor = useRef<HTMLSpanElement>(null);
-    return (
-      <Dialog
-        open={props.open === true}
-        onOpenChange={(open) => fn(props.onOpenChange)?.(open)}
-        title={<span ref={anchor}>{props.title}</span>}
-        initialFocus={initialFocus(anchor)}
-        description={props.description}
-        actions={props.actions}
-        size={oneOf(props.size, ["compact", "default"]) ?? "default"}
-        dismissOnOutsideClick={props.dismissOnOutsideClick !== false}
-        preventClose={props.preventClose === true}
-      >
-        {props.children}
-      </Dialog>
-    );
-  },
-  Menu: (props: PluginMenuProps) => {
-    const label = str(props.label);
-    const name = str(props["aria-label"]);
-    const disabled = props.disabled === true;
-    const icon = isValidElement(props.icon) ? props.icon : undefined;
-    const items = Array.isArray(props.items) ? props.items : [];
-    return (
-      <MenuRoot>
-        <MenuTrigger
-          render={
-            label === undefined ? (
-              <IconButton
-                aria-label={name ?? ""}
-                title={name}
-                icon={icon ?? <DotsThreeIcon size={16} aria-hidden="true" />}
-                disabled={disabled}
-              />
-            ) : (
-              <Button
-                variant="ghost"
-                size="sm"
-                aria-label={name}
-                disabled={disabled}
-              >
-                {icon}
-                {label}
-              </Button>
-            )
-          }
-        />
-        <MenuPopup
-          size="compact"
-          align={oneOf(props.align, ["start", "end"]) ?? "start"}
-          aria-label={name ?? label}
-        >
-          {items.map((item: unknown) => {
-            if (typeof item !== "object" || item === null) return null;
-            const { label, onSelect, tone, disabled } = item as Record<
-              string,
-              unknown
-            >;
-            const text = str(label);
-            const select = fn(onSelect);
-            if (text === undefined) return null;
-            return (
-              <MenuItem
-                key={text}
-                tone={tone === "destructive" ? "danger" : "default"}
-                disabled={disabled === true}
-                onClick={select && (() => select())}
-              >
-                {text}
-              </MenuItem>
-            );
-          })}
-        </MenuPopup>
-      </MenuRoot>
-    );
-  },
-});
+export function createPluginUi(
+  relay: () => PluginUiRelay | undefined = () => undefined,
+): PluginUi {
+  const views = named({
+    ...controls,
+    UserStatus: function PluginUserStatus(props: PluginUserStatusProps) {
+      const source = relay();
+      const session = useSyncExternalStore(
+        source?.subscribe ?? noRelay,
+        () => source?.snapshot().session,
+      );
+      const host = readPluginProps(userStatusProps, props);
+      return session && host.userId ? (
+        <UserStatusDisplay {...host} session={session} />
+      ) : null;
+    },
+  });
+  return Object.freeze({ ...views, toast });
+}
+
+/** The controls without a community, as on a host that has none. */
+export const pluginUi: PluginUi = createPluginUi();

@@ -4,6 +4,7 @@ import type { SectionChoices } from "../../features/agent-harness/sections/choic
 import { describe, expect, it, vi } from "vitest";
 import { modelCache, picks } from "./models";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
+import { actualTurnNotes } from "../../features/agents/mention-context";
 import type { Delivery } from "../../features/agents/service";
 import type { Host } from "../../features/host/service";
 import type { RelayData } from "../../features/relay/service";
@@ -15,6 +16,18 @@ import { AcpRuntime } from "./runtime";
 import { localOwed, localSessions } from "./sessions";
 import { localStore, type AgentStore } from "../../features/agents/store";
 import type { RelayEvent } from "../../features/relay/events";
+import { mcpFailureNote, mcpFailures } from "../../features/agents/mcp-servers";
+
+vi.mock("../../features/agents/mcp-servers", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("../../features/agents/mcp-servers")
+  >()),
+  // The value of `docs`'s TOKEN, in slot 00…a1.
+  mcpValues: async () => ({ BUZZMCP_00000000000000A1_544F4B454E: "t0ken" }),
+  // Saving the agent's values bumps it.
+  mcpGeneration: () => mcpGeneration.value,
+}));
+const mcpGeneration = vi.hoisted(() => ({ value: 0 }));
 
 const appClient = vi.hoisted(() => vi.fn());
 vi.mock("../../buzz-mcp/app-client", async (actual) => {
@@ -1062,6 +1075,7 @@ describe("AcpRuntime", () => {
       second: Config,
       capabilities: Record<string, unknown> = resumable,
       options: Parameters<typeof fakeHarness>[0] = {},
+      later: Parameters<typeof fakeHarness>[0] = {},
     ) {
       const one = setup({ capabilities, ...options });
       one.sync(first);
@@ -1072,7 +1086,7 @@ describe("AcpRuntime", () => {
       );
       await flush(20);
       one.runtime.dispose();
-      const two = setup({ capabilities }, { storage: one.storage });
+      const two = setup({ capabilities, ...later }, { storage: one.storage });
       two.sync(second);
       const reply = message("2", "@Opal again");
       reply.tags.push(["e", root.id, "", "reply"]);
@@ -1084,6 +1098,159 @@ describe("AcpRuntime", () => {
         (typeof two.fake.harnesses)[0]
       >;
     }
+
+    const docs = {
+      name: "docs",
+      enabled: true,
+      slot: "00000000000000a1",
+      transport: "http",
+      url: "https://docs.test/mcp",
+      headers: ["TOKEN"],
+    };
+    const listed = async (extra: Record<string, unknown> = {}) =>
+      ({
+        ...(await confirmed()),
+        mcpServers: { servers: [docs], enabledInherited: [] },
+        ...extra,
+      }) as unknown as Config;
+    const names = (params: unknown) =>
+      ((params as { mcpServers?: { name: string }[] }).mcpServers ?? []).map(
+        (server) => server.name,
+      );
+
+    it("sends the agent's own servers, with their values, to new and reopened sessions", async () => {
+      const config = await listed();
+      for (const capabilities of [
+        resumable,
+        {
+          mcpCapabilities: { http: true },
+          sessionCapabilities: { resume: {} },
+        },
+      ]) {
+        const harness = await twoRuns(config, config, capabilities);
+        const [reopened] = [
+          ...harness.sent("session/load"),
+          ...harness.sent("session/resume"),
+        ];
+        expect(names(reopened?.params)).toEqual(["docs", "buzz"]);
+        expect(
+          (reopened?.params as { mcpServers?: unknown[] })?.mcpServers?.[0],
+        ).toMatchObject({
+          type: "http",
+          url: "https://docs.test/mcp",
+          headers: [{ name: "TOKEN", value: "t0ken" }],
+        });
+      }
+      const { fake, deliver, sync } = setup();
+      sync(config);
+      await deliver(message("1", "@Opal hello"), config).run;
+      await vi.waitFor(() => expect(fake.harnesses[0]?.turns).toHaveLength(1));
+      expect(names(fake.harnesses[0]?.opened[0])).toEqual(["docs", "buzz"]);
+    });
+
+    it("opens a new session, not the saved one, once the list or its values change", async () => {
+      const config = await listed();
+      const unlisted = await confirmed();
+      for (const [first, second] of [
+        [config, unlisted],
+        [unlisted, config],
+      ] as const) {
+        const harness = await twoRuns(first, second);
+        expect(harness.sent("session/load")).toHaveLength(0);
+        expect(harness.sent("session/new")).toHaveLength(1);
+      }
+      const one = setup({ capabilities: resumable });
+      one.sync(config);
+      const root = message("1", "@Opal hello");
+      await one.deliver(root, config).run;
+      await vi.waitFor(() =>
+        expect(one.fake.harnesses[0]?.turns).toHaveLength(1),
+      );
+      await flush(20);
+      one.runtime.dispose();
+      mcpGeneration.value++;
+      const two = setup({ capabilities: resumable }, { storage: one.storage });
+      two.sync(config);
+      const reply = message("2", "@Opal again");
+      reply.tags.push(["e", root.id, "", "reply"]);
+      await two.deliver(reply, config).run;
+      await vi.waitFor(() =>
+        expect(two.fake.harnesses[0]?.turns).toHaveLength(1),
+      );
+      expect(two.fake.harnesses[0]?.sent("session/load")).toHaveLength(0);
+      mcpGeneration.value = 0;
+    });
+
+    it("leads a reopened session's next prompt with its failures, redacted", async () => {
+      const config = await listed();
+      const harness = await twoRuns(config, config);
+      expect(harness.turns[0]?.text).not.toContain("docs");
+      const failing = await twoRuns(
+        config,
+        config,
+        resumable,
+        {},
+        {
+          extensionResults: [
+            { name: "docs", success: false, error: "401 for t0ken" },
+          ],
+        },
+      );
+      const failed = { docs: "401 for [redacted]" };
+      expect(failing.turns[0]?.text).toContain(mcpFailureNote(failed));
+      expect(failing.turns[0]?.text).not.toContain("t0ken");
+    });
+
+    it("sends only the Buzz tools while the list is paused", async () => {
+      const config = await listed({ mcpPaused: "unsigned" });
+      const harness = await twoRuns(config, config);
+      expect(names(harness.sent("session/load")[0]?.params)).toEqual(["buzz"]);
+      const { fake, deliver, sync } = setup();
+      sync(config);
+      await deliver(message("1", "@Opal hello"), config).run;
+      await vi.waitFor(() => expect(fake.harnesses[0]?.turns).toHaveLength(1));
+      expect(names(fake.harnesses[0]?.opened[0])).toEqual(["buzz"]);
+    });
+
+    it("notes the failures of only its own servers, without their values", async () => {
+      const config = await listed();
+      const { fake, deliver, sync } = setup({
+        extensionResults: [
+          { name: "docs", success: false, error: "401 for t0ken" },
+          { name: "theirs", success: false, error: "s3cret" },
+        ],
+      });
+      sync(config);
+      await deliver(message("1", "@Opal hello"), config).run;
+      await vi.waitFor(() => expect(fake.harnesses[0]?.turns).toHaveLength(1));
+      const failed = { docs: "401 for [redacted]" };
+      expect(mcpFailures(self)).toEqual(failed);
+      const text = fake.harnesses[0]?.turns[0]?.text ?? "";
+      expect(text).toContain(mcpFailureNote(failed));
+      expect(text).not.toContain("s3cret");
+    });
+
+    it("retires a live session when the list changes, for a new one with the new list", async () => {
+      const config = await listed();
+      const { fake, deliver, sync } = setup({ capabilities: resumable });
+      sync(config);
+      const root = message("1", "@Opal hello");
+      await deliver(root, config).run;
+      await vi.waitFor(() => expect(fake.harnesses[0]?.turns).toHaveLength(1));
+      const changed = await listed({
+        mcpServers: { servers: [], enabledInherited: [] },
+      });
+      sync(changed);
+      const reply = message("2", "@Opal again");
+      reply.tags.push(["e", root.id, "", "reply"]);
+      await deliver(reply, changed).run;
+      await vi.waitFor(() =>
+        expect(fake.harnesses.flatMap((h) => h.turns)).toHaveLength(2),
+      );
+      const [harness] = fake.harnesses;
+      expect(harness?.opened.map(names)).toEqual([["docs", "buzz"], ["buzz"]]);
+      expect(harness?.sent("session/load")).toHaveLength(0);
+    });
 
     it("loads the saved session and sends only what it hasn't seen, without instructions", async () => {
       const config = await confirmed({ instructions: INSTRUCTIONS });
@@ -1325,6 +1492,49 @@ describe("AcpRuntime", () => {
       expect(harness?.turns[1]?.text).not.toContain("@Opal late b");
       expect(localOwed(two.storage, self).get(channel)).not.toContain(b.id);
     });
+  });
+
+  it("adds startup context when ACP opens the mention's root despite host placement", async () => {
+    const config = await confirmed({ scope: "channel" });
+    const { agent, fake, deliver, sync, published, runtime } = setup({
+      hold: true,
+    });
+    sync(config);
+    const earlier = message("1", "@Opal one");
+    const asked = message("2", "@Opal summarize the result");
+    const withStartup = {
+      ...agent,
+      [actualTurnNotes]: (
+        noteChannel: string,
+        noteRoot: string | undefined,
+        replyRoot: string,
+      ) =>
+        noteChannel === channel &&
+        noteRoot === undefined &&
+        replyRoot === asked.id
+          ? ["Context for this request."]
+          : [],
+    };
+    try {
+      await deliver(asked, config, undefined, {
+        place: { channel, root: earlier.id },
+        placement: { root: earlier.id },
+        agent: withStartup as unknown as Delivery["agent"],
+      }).run;
+      await vi.waitFor(() => expect(fake.harnesses[0]?.turns).toHaveLength(1));
+      const harness = fake.harnesses[0];
+      const turn = harness?.turns[0];
+      expect(turn?.text).toContain("Context for this request.");
+      await harness?.mcp(turn?.sessionId ?? "", "tools/call", {
+        name: "send",
+        arguments: { text: "summary", audience: "everyone" },
+      });
+      expect(
+        published.find((item) => item.content === "summary")?.tags,
+      ).toContainEqual(["e", asked.id, "", "reply"]);
+    } finally {
+      runtime.dispose();
+    }
   });
 
   it("stamps a pinned session's tool posts with its context size, in its own place", async () => {

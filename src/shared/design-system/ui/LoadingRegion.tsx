@@ -1,4 +1,10 @@
-import { useEffect, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useState,
+  type ReactNode,
+  type ComponentProps,
+} from "react";
+import { bool, node, oneOf, pluginProps, validator } from "../plugin-props";
 
 /** Delay feedback, never content. The caller supplies the stable content geometry. */
 export function LoadingRegion({
@@ -50,3 +56,16 @@ export function LoadingRegion({
     </div>
   );
 }
+
+export const plugin = pluginProps<ComponentProps<typeof LoadingRegion>>()({
+  pending: bool.or(false),
+  label: node,
+  feedback: node,
+  statusVisibility: oneOf("visible", "screen-reader").or("visible"),
+  // A render function gets only `showPending`.
+  children: validator((children) =>
+    typeof children === "function"
+      ? (showPending: boolean) => children(showPending) as ReactNode
+      : (children as ReactNode),
+  ),
+});

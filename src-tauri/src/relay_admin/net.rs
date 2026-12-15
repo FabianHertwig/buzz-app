@@ -10,10 +10,10 @@ use std::{
 };
 use url::{Host, Url};
 
-pub(super) type Lookup<'a> =
+pub(crate) type Lookup<'a> =
     Pin<Box<dyn Future<Output = std::io::Result<Vec<SocketAddr>>> + Send + 'a>>;
 
-pub(super) trait Resolve: Send + Sync {
+pub(crate) trait Resolve: Send + Sync {
     fn lookup<'a>(&'a self, host: &'a str, port: u16) -> Lookup<'a>;
 }
 
@@ -28,15 +28,15 @@ impl Resolve for SystemDns {
 /// How admin requests reach the network. Production uses system DNS and the
 /// public-address rule; tests substitute both to drive a loopback fixture.
 #[derive(Clone)]
-pub(super) struct Net {
+pub(crate) struct Net {
     resolver: Arc<dyn Resolve>,
     allowed: fn(IpAddr) -> bool,
     #[cfg(test)]
-    pub(super) root: Option<reqwest::Certificate>,
+    pub(crate) root: Option<reqwest::Certificate>,
 }
 
 impl Net {
-    pub(super) fn system() -> Self {
+    pub(crate) fn system() -> Self {
         Self {
             resolver: Arc::new(SystemDns),
             allowed: public,
@@ -46,7 +46,7 @@ impl Net {
     }
 
     #[cfg(test)]
-    pub(super) fn custom(resolver: Arc<dyn Resolve>, allowed: fn(IpAddr) -> bool) -> Self {
+    pub(crate) fn custom(resolver: Arc<dyn Resolve>, allowed: fn(IpAddr) -> bool) -> Self {
         Self {
             resolver,
             allowed,
@@ -57,7 +57,7 @@ impl Net {
     /// Resolves once, refuses unless every answer is allowed, and returns a
     /// client that can connect only to those answers. The hostname stays in
     /// the URL, so TLS and NIP-98 still name it.
-    pub(super) async fn client(&self, origin: &Url) -> Result<reqwest::Client, String> {
+    pub(crate) async fn client(&self, origin: &Url) -> Result<reqwest::Client, String> {
         let port = origin
             .port_or_known_default()
             .ok_or("Invalid admin origin")?;
@@ -107,8 +107,8 @@ const REFUSED: &str = "The admin host resolves to a private or local address";
 /// Syntactic admin-origin rule, checked before any lookup: an HTTPS origin
 /// (no credentials, path, query or fragment), not a local name, and not a
 /// non-public literal address.
-pub(super) fn admin_origin(value: &str) -> Result<Url, String> {
-    let url = crate::relay::origin(value)?;
+pub(crate) fn admin_origin(value: &str) -> Result<Url, String> {
+    let url = crate::relay::parse_origin(value)?;
     match url.host() {
         Some(Host::Domain(name)) => {
             let name = name.trim_end_matches('.');

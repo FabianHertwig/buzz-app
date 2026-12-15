@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
-import type { InboxItem } from "../../features/relay/inbox";
 import type { RelaySession } from "../../features/relay/session";
+
+export { activityConversation } from "../../features/relay/inbox";
 
 /** Apply confirmed mutes to Activity without changing shared unread evidence. */
 export function useActivityMutes({ sidebarPreferences }: RelaySession) {
@@ -14,15 +15,4 @@ export function useActivityMutes({ sidebarPreferences }: RelaySession) {
     readMutes,
   );
   return useMemo(() => new Set(muted), [muted]);
-}
-
-/** DM rows target their channel. A muted non-DM row shows only its direct
- * mention projection. */
-export function activityConversation(
-  item: InboxItem,
-  muted: ReadonlySet<string>,
-): InboxItem | undefined {
-  return item.target.kind === "channel" || !muted.has(item.channelId)
-    ? item
-    : item.mention;
 }

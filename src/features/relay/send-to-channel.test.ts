@@ -48,7 +48,12 @@ function setup(events: EventData[] = [root, reply], allowed = true) {
 it("signs a fresh top-level message and folds its provenance, emoji, attachment and mention display", async () => {
   const { messages, row, outbox, writer } = setup();
   await outbox.ready();
-  messages.sendToChannel(row);
+  const currentRoot = foldMessages("channel", other.pubkey, [root])[0];
+  assert.exists(currentRoot);
+  messages.sendToChannel(row, {
+    ...currentRoot,
+    content: "<!-- private draft -->",
+  });
   await vi.waitFor(() => expect(writer.publish).toHaveBeenCalledOnce());
   const event = outbox.snapshot()[0]?.event;
   assert.exists(event);
@@ -62,7 +67,7 @@ it("signs a fresh top-level message and folds its provenance, emoji, attachment 
   const shared = foldMessages("channel", other.pubkey, [event])[0];
   assert.exists(shared);
   expect(shared.threadRootId).toBeUndefined();
-  expect(shared.sentFromThread?.rootId).toBe(root.id);
+  expect(shared.sentFromThread).toEqual({ rootId: root.id });
   expect(shared.emoji).toEqual(row.emoji);
   expect(shared.attachments).toEqual(row.attachments);
   expect(shared.mentionReferences).toEqual([other.pubkey]);
@@ -150,17 +155,49 @@ it("shares a compact excerpt from the reconciled root, omitting spoilers and mar
   messages.sendToChannel(row, {
     ...currentRoot,
     content:
-      "**Updated** [layout](https://example.com) ||secret||\n\n" +
+      "**Updated** <!-- private draft --> [layout](https://example.org) [map][route] ![Image](https://example.org/map.png) ||secret |<!-- -->| hidden|| https://example.org/bare\n\n" +
+      '[route]: https://example.org/map "map title"\n[unused]: https://example.org/path "route\nnote"\n\n' +
       "😀".repeat(80),
   });
   const tag = outbox
     .snapshot()[0]
     ?.event.tags.find(([name]) => name === "buzz:sent-from-thread");
-  expect(tag?.[2]).toMatch(/^Updated layout 😀/);
+  expect(tag?.[2]).toBe(`Updated layout map ${"😀".repeat(44)}…`);
   expect(tag?.[2]).not.toContain("secret");
+  expect(tag?.[2]).not.toContain("hidden");
   expect(tag?.[2]).not.toContain("https:");
   expect(Array.from(tag?.[2] ?? "")).toHaveLength(64);
   expect(tag?.[2]?.endsWith("…")).toBe(true);
+});
+
+it.each([
+  ["Use `||` for OR. ||route note|| .", "Use || for OR. ."],
+  ["\\|\\| escaped ||private||", "|| escaped"],
+  [
+    "**Bold** ~~edited~~ ||left\n\nright|| and\n\n||private||",
+    "Bold edited ||left right|| and",
+  ],
+  ["Visible ||open", "Visible ||open"],
+  ["Trail map\n\n[^unused]: route note for later", "Trail map"],
+  ["[^unused]: route note for later", undefined],
+  [
+    "Trail[^used] map\n\n[^used]: visible in the footer ||private||\n[^unused]: hidden",
+    "Trail map visible in the footer",
+  ],
+  [
+    '```\n[example]: https://example.org "visible title"\n[^note]: visible code\n```',
+    '[example]: "visible title" [^note]: visible code',
+  ],
+])("shares only the visible root prose in %s", (content, excerpt) => {
+  const { messages, row, outbox } = setup();
+  const currentRoot = foldMessages("channel", other.pubkey, [root])[0];
+  assert.exists(currentRoot);
+  messages.sendToChannel(row, { ...currentRoot, content });
+  expect(outbox.snapshot()[0]?.event.tags).toContainEqual([
+    "buzz:sent-from-thread",
+    root.id,
+    ...(excerpt ? [excerpt] : []),
+  ]);
 });
 it("omits the excerpt when the supplied root belongs to another conversation", () => {
   const { messages, row, outbox } = setup();
@@ -263,48 +300,6 @@ it("shares a relay-attributed reply with edited media only under explicit signin
   ).toBe(false);
 });
 
-it("mirrors an edit between a thread reply and its channel copy", async () => {
-  const { messages, row, outbox, writer } = setup();
-  await outbox.ready();
-  messages.sendToChannel(row);
-  const copy = outbox.snapshot()[0]?.event;
-  assert.exists(copy);
-  expect(copy.tags).toContainEqual(["buzz:copy-of", reply.id]);
-  const events = [root, reply, copy];
-  const linked = createMessages(
-    outbox,
-    author.pubkey,
-    (id) => events.find((event) => event.id === id),
-    () => [],
-    () => {},
-    () => true,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    (id) =>
-      events.filter((event) =>
-        event.tags.some(([n, v]) => n === "buzz:copy-of" && v === id),
-      ),
-  );
-  const targets = (before: number) =>
-    outbox
-      .snapshot()
-      .slice(before)
-      .map((item) => item.event)
-      .filter((event) => event.kind === 40003)
-      .map((event) => event.tags.find(([n]) => n === "e")?.[1])
-      .sort();
-  const start = outbox.snapshot().length;
-  linked.edit(copy.id, "Changed", copy.id);
-  expect(targets(start)).toEqual([copy.id, reply.id].sort());
-  const next = outbox.snapshot().length;
-  linked.edit(reply.id, "Changed again", reply.id);
-  expect(targets(next)).toEqual([copy.id, reply.id].sort());
-  void writer;
-});
-
 function linkedSetup() {
   const { messages: base, row, outbox } = setup();
   const copies: EventData[] = [];
@@ -349,7 +344,7 @@ function linkedSetup() {
       .sort();
   return { messages, outbox, send, targets, copies };
 }
-it("editing one of two copies also updates the reply and the sibling copy", async () => {
+it("editing the reply or one of two copies also updates the others", async () => {
   const { messages, outbox, send, targets, copies } = linkedSetup();
   await outbox.ready();
   send();
@@ -360,6 +355,9 @@ it("editing one of two copies also updates the reply and the sibling copy", asyn
   const before = outbox.snapshot().length;
   messages.edit(a.id, "Changed", a.id);
   expect(targets(before, 40003)).toEqual([a.id, b.id, reply.id].sort());
+  const next = outbox.snapshot().length;
+  messages.edit(reply.id, "Changed again", reply.id);
+  expect(targets(next, 40003)).toEqual([a.id, b.id, reply.id].sort());
 });
 it("deleting the reply or either copy removes every linked copy", async () => {
   const { messages, outbox, send, targets, copies } = linkedSetup();

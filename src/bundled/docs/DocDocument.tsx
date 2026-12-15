@@ -2,14 +2,18 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   DocConflict,
+  MAX_DOC_BYTES,
   docKey,
   docTag,
+  docTextBytes,
   type Doc,
   type DocAddress,
 } from "./model";
@@ -21,6 +25,7 @@ import {
   usePanelHeading,
 } from "../../features/panels/PanelHeading";
 import { isTransientFailure } from "../../features/relay/errors";
+import { ARTIFACT_SAVE_LIMIT_ERROR } from "../../features/relay/artifact-event-limits";
 import { avatarMedia } from "../../shared/avatar-source";
 import { writeClipboardText } from "../../shared/clipboard";
 import { formatPublicKey } from "../../shared/identity/public-key";
@@ -28,7 +33,10 @@ import {
   ArrowsClockwiseIcon,
   DotsThreeIcon,
   ShareIcon,
+  WarningCircleIcon,
+  XCircleIcon,
 } from "../../shared/design-system/icons";
+import { Badge } from "../../shared/design-system/ui/Badge";
 import { Button } from "../../shared/design-system/ui/Button";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
@@ -39,6 +47,14 @@ import {
   MenuRoot,
   MenuTrigger,
 } from "../../shared/design-system/ui/Menu";
+import { Meter } from "../../shared/design-system/ui/Meter";
+import {
+  PopoverDescription,
+  PopoverPopup,
+  PopoverRoot,
+  PopoverTitle,
+  PopoverTrigger,
+} from "../../shared/design-system/ui/Popover";
 import { Select } from "../../shared/design-system/ui/Select";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import { Tooltip } from "../../shared/design-system/ui/Tooltip";
@@ -61,6 +77,8 @@ import { DocMarkdown } from "./DocMarkdown";
 import { DocImageNotice, useDocImages } from "./doc-images";
 import styles from "./WorkingDocs.module.css";
 import type { DocumentView } from "./working-route";
+
+const DOC_SIZE_WARNING_BYTES = Math.ceil(MAX_DOC_BYTES * 0.9);
 
 const errorText = (error: unknown) =>
   error instanceof Error ? error.message : "The doc could not be read.";
@@ -98,6 +116,7 @@ export function DocDocument({
   view,
   onViewChange,
   active = true,
+  headerActionsTarget,
   created,
 }: {
   address: DocAddress;
@@ -111,6 +130,7 @@ export function DocDocument({
   view?: DocumentView | undefined;
   onViewChange?: ((view: DocumentView) => void) | undefined;
   active?: boolean;
+  headerActionsTarget?: HTMLElement | null;
   created?: CreatedDoc | undefined;
 }) {
   const notify = useToastNotification();
@@ -124,6 +144,8 @@ export function DocDocument({
   const [markdown, setMarkdown] = useState(
     cachedDraft?.markdown ?? initialDoc?.markdown ?? "",
   );
+  const markdownBytes = useMemo(() => docTextBytes(markdown), [markdown]);
+  const overSizeLimit = markdownBytes > MAX_DOC_BYTES;
   const [localEditing, setLocalEditing] = useState(true);
   const [source, setSource] = useState(created?.source ?? false);
   const { images, notice } = useDocImages({
@@ -150,6 +172,11 @@ export function DocDocument({
   const busy = blocking || refreshing;
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
+  const [restoreError, setRestoreError] = useState<{
+    message: string;
+    inHistory: boolean;
+  }>();
+  const draftSizeRejected = useRef(false);
   const [composing, setComposing] = useState(false);
   const saveRequest = useRef<Promise<Doc> | null>(null);
   const refreshAfterSave = useRef(false);
@@ -169,7 +196,6 @@ export function DocDocument({
   const actionsTrigger = useRef<HTMLButtonElement>(null);
   const [historySelection, setHistorySelection] = useState<{
     revision: string;
-    offset: number;
   }>();
   const shareTrigger = useRef<HTMLButtonElement>(null);
   const body = useRef<HTMLDivElement>(null);
@@ -187,8 +213,17 @@ export function DocDocument({
   const [restoreFrom, setRestoreFrom] = useState<Doc | undefined>(
     cachedDraft?.restoreFrom,
   );
-  const dirty =
-    !!doc && (awaitingReceipt || hasEdits(doc, { title, markdown }));
+  const edited = !!doc && hasEdits(doc, { title, markdown });
+  const dirty = !!doc && (awaitingReceipt || edited);
+  useEffect(() => {
+    if (
+      draftSizeRejected.current &&
+      !edited &&
+      !restoreFrom &&
+      saveError === ARTIFACT_SAVE_LIMIT_ERROR
+    )
+      setSaveError("");
+  }, [edited, restoreFrom, saveError]);
   const wantsEditing = view ? (view.edit ?? true) : localEditing;
   const editing =
     wantsEditing && ((canEdit && !doc?.deleted) || dirty || !!restoreFrom);
@@ -196,6 +231,10 @@ export function DocDocument({
     "share" | "history" | "link" | "delete" | undefined
   >();
   const dialog = active ? (view ? view.dialog : localDialog) : undefined;
+  useEffect(() => {
+    if (dialog !== "history" && restoreError?.inHistory)
+      setRestoreError(undefined);
+  }, [dialog, restoreError]);
   useLayoutEffect(() => {
     if (dialog || !wantsEditing) {
       needsFocus.current = !wantsEditing;
@@ -340,6 +379,7 @@ export function DocDocument({
     setRestoreFrom(undefined);
     setAwaitingReceipt(false);
     setSaveError("");
+    setRestoreError(undefined);
     callbacks.current.onChange(next);
   }, []);
   const hideDocument = useCallback(() => {
@@ -535,9 +575,14 @@ export function DocDocument({
       );
       saveRequest.current = request;
       setSaving(true);
-      if (revision) setBlocking(true);
-      else setAwaitingReceipt(true);
-      setSaveError("");
+      if (revision) {
+        setBlocking(true);
+        setRestoreError(undefined);
+      } else {
+        setAwaitingReceipt(true);
+        draftSizeRejected.current = false;
+        setSaveError("");
+      }
       try {
         const next = await request;
         if (!mounted.current || latest.current.unavailable) return;
@@ -566,10 +611,16 @@ export function DocDocument({
         callbacks.current.onChange(next);
       } catch (error) {
         if (!mounted.current || latest.current.unavailable) return;
-        if (error instanceof DocConflict) setConflict(error.current);
+        const message = errorText(error);
+        if (message === ARTIFACT_SAVE_LIMIT_ERROR && !revision) {
+          draftSizeRejected.current = true;
+          setAwaitingReceipt(current.awaitingReceipt);
+        } else if (error instanceof DocConflict) setConflict(error.current);
         else if (!revision && !hasEdits(base, latest.current))
           refreshAfterSave.current = true;
-        setSaveError(errorText(error));
+        if (revision)
+          setRestoreError({ message, inHistory: dialog === "history" });
+        else setSaveError(message);
       } finally {
         saveRequest.current = null;
         if (mounted.current) {
@@ -582,7 +633,7 @@ export function DocDocument({
         }
       }
     },
-    [workspace, refresh, adopt, setDialog],
+    [workspace, refresh, adopt, setDialog, dialog],
   );
   useEffect(() => {
     if (
@@ -594,6 +645,7 @@ export function DocDocument({
       doc.deleted ||
       restoreFrom ||
       conflict ||
+      overSizeLimit ||
       saveError ||
       composing ||
       busy ||
@@ -609,6 +661,7 @@ export function DocDocument({
     doc,
     restoreFrom,
     conflict,
+    overSizeLimit,
     saveError,
     composing,
     busy,
@@ -626,6 +679,24 @@ export function DocDocument({
         : "This doc format is read-only in this version of Buzz."
       : undefined;
   const modeHint = !loading && !editing ? readOnlyMessage : undefined;
+  const sizeSaveError = saveError === ARTIFACT_SAVE_LIMIT_ERROR;
+  const sizePaused = (overSizeLimit && dirty) || sizeSaveError;
+  const atSizeLimit = markdownBytes === MAX_DOC_BYTES;
+  const showSizeNotice =
+    active &&
+    !unavailable &&
+    (sizePaused ||
+      (editing &&
+        canEdit &&
+        !doc?.deleted &&
+        markdownBytes >= DOC_SIZE_WARNING_BYTES));
+  const sizeNoticeLabel = sizePaused
+    ? "Save paused"
+    : atSizeLimit
+      ? "At size limit"
+      : "Near size limit";
+  const SizeNoticeIcon = sizePaused ? XCircleIcon : WarningCircleIcon;
+  const sizeUsageText = `${Math.floor((markdownBytes / MAX_DOC_BYTES) * 100)}% used`;
   const modeControl = (
     <Select
       label="Doc mode"
@@ -698,6 +769,91 @@ export function DocDocument({
       {!unavailable && doc ? displayTitle : "Doc"}
     </h2>
   );
+  const sizeNotice = showSizeNotice && (
+    <PopoverRoot>
+      <PopoverTrigger
+        render={
+          <Button
+            variant="plain"
+            size="text"
+            aria-label={sizeNoticeLabel}
+            aria-description={sizePaused ? undefined : sizeUsageText}
+            title={
+              sizePaused
+                ? sizeNoticeLabel
+                : `${sizeNoticeLabel} · ${sizeUsageText}`
+            }
+          >
+            <Badge tone={sizePaused ? "danger" : "warning"}>
+              <span className="inline-flex items-center gap-1">
+                {!sizePaused && (
+                  <span aria-hidden="true">
+                    <Meter
+                      label="Doc size"
+                      value={markdownBytes}
+                      max={MAX_DOC_BYTES}
+                      valueText={sizeUsageText}
+                      compact
+                    />
+                  </span>
+                )}
+                <SizeNoticeIcon size={14} aria-hidden="true" />
+                {sizePaused && sizeNoticeLabel}
+              </span>
+            </Badge>
+          </Button>
+        }
+      />
+      <PopoverPopup align="end" size="compact">
+        <PopoverTitle>
+          {sizePaused
+            ? "Autosave paused"
+            : atSizeLimit
+              ? "This doc is at its size limit"
+              : "This doc is nearly at its size limit."}
+        </PopoverTitle>
+        {!sizePaused && (
+          <div className="mt-2 mb-3">
+            <Meter
+              label="Doc size"
+              value={markdownBytes}
+              max={MAX_DOC_BYTES}
+              valueText={sizeUsageText}
+            />
+          </div>
+        )}
+        <PopoverDescription>
+          {sizePaused ? (
+            <>
+              {overSizeLimit
+                ? "This doc exceeds the 256 KiB save limit."
+                : "This save exceeds your community’s size limit."}{" "}
+              {sizeSaveError
+                ? "Shorten this doc or split it into multiple docs, then choose Retry save."
+                : "Shorten this doc or split it into multiple docs to resume autosave."}{" "}
+              Unsaved edits will be lost if you reload or quit Buzz.
+            </>
+          ) : atSizeLimit ? (
+            "Autosave still works at 256 KiB. Consider splitting this into multiple docs before adding more."
+          ) : (
+            <span className="block text-caption">
+              Consider splitting this into multiple docs as you approach 256
+              KiB.
+            </span>
+          )}
+        </PopoverDescription>
+      </PopoverPopup>
+    </PopoverRoot>
+  );
+  const headingWithNotice =
+    headerActionsTarget === undefined ? (
+      <div className={styles.docHeading}>
+        <div className={styles.docHeadingTitle}>{heading}</div>
+        {sizeNotice}
+      </div>
+    ) : (
+      heading
+    );
   return (
     <article
       className={styles.documentPane}
@@ -737,10 +893,21 @@ export function DocDocument({
         }}
       >
         {panelHeading ? (
-          <PanelHeading withLabel>{heading}</PanelHeading>
+          <PanelHeading withLabel>{headingWithNotice}</PanelHeading>
         ) : (
-          heading
+          headingWithNotice
         )}
+        <span className="sr-only" aria-live="polite">
+          {showSizeNotice &&
+            (sizePaused
+              ? "Autosave paused. Open Save paused for details."
+              : atSizeLimit
+                ? "This doc is at its size limit. Autosave still works."
+                : "This doc is near its size limit. Autosave still works.")}
+        </span>
+        {headerActionsTarget && sizeNotice
+          ? createPortal(sizeNotice, headerActionsTarget)
+          : null}
         {doc && !unavailable && (
           <DocByline
             doc={doc.event}
@@ -750,7 +917,7 @@ export function DocDocument({
                 : canEdit
                   ? saving
                     ? "Saving…"
-                    : saveError
+                    : saveError || overSizeLimit
                       ? "Save paused"
                       : dirty
                         ? "Unsaved changes"
@@ -783,7 +950,9 @@ export function DocDocument({
           <DocSaveAction
             shown={!!doc && ((dirty && !!saveError) || !!restoreFrom)}
             loading={saving}
-            disabled={busy || !!conflict || !canEdit || unavailable}
+            disabled={
+              busy || !!conflict || !canEdit || unavailable || overSizeLimit
+            }
             onClick={() => void save()}
           >
             {restoreFrom ? "Restore doc" : "Retry save"}
@@ -847,14 +1016,13 @@ export function DocDocument({
                   <DocHistoryMenu
                     doc={doc}
                     workspace={workspace}
-                    onSelect={(revision, offset) => {
-                      setHistorySelection({ revision, offset });
+                    onSelect={(revision) => {
+                      setHistorySelection({ revision });
                       setLocalDialog("history");
                       presentation.current.onViewChange?.({
                         edit: editing,
                         dialog: "history",
                         revision,
-                        offset,
                       });
                     }}
                   />
@@ -873,17 +1041,24 @@ export function DocDocument({
           )}
         </div>
         {error && <p role="alert">{error}</p>}
-        {saveError && !unavailable && (
-          <p role="alert">
-            Auto-save is paused. Your draft is kept. {saveError}
-          </p>
-        )}
+        {saveError &&
+          !unavailable &&
+          !sizeSaveError &&
+          !(overSizeLimit && dirty) && (
+            <p role="alert">
+              Auto-save is paused. Your draft is kept. {saveError}
+            </p>
+          )}
         {readOnlyMessage && editing && (
           <p className="text-caption text-subtle">{readOnlyMessage}</p>
         )}
         {doc?.deleted && !unavailable && (
           <p className="text-body-sm text-subtle">This doc is in Trash.</p>
         )}
+        {doc?.deleted &&
+          !unavailable &&
+          restoreError &&
+          !restoreError.inHistory && <p role="alert">{restoreError.message}</p>}
         {doc && !doc.deleted && !unavailable && (
           <div
             ref={body}
@@ -901,9 +1076,10 @@ export function DocDocument({
               onChange={setMarkdown}
               disabled={blocking}
               linkOpen={dialog === "link"}
+              linkVisit={view?.dialog === "link"}
               onLinkOpenChange={(open) => setDialog(open ? "link" : undefined)}
               onSave={() => {
-                if (saveError || restoreFrom) void save();
+                if (!overSizeLimit && (saveError || restoreFrom)) void save();
               }}
             >
               <DocMarkdown
@@ -922,6 +1098,7 @@ export function DocDocument({
             doc={doc}
             workspace={workspace}
             trigger={shareTrigger}
+            visit={view?.dialog === "share"}
             onClose={() => setDialog(undefined)}
           />
         )}
@@ -933,9 +1110,10 @@ export function DocDocument({
             dirty={dirty || !!restoreFrom}
             pending={blocking}
             restoreDisabled={busy || saving}
-            error={saveError}
+            error={restoreError?.inHistory ? restoreError.message : ""}
             trigger={actionsTrigger}
             selection={view ?? historySelection ?? {}}
+            visit={view?.dialog === "history"}
             onClose={() => setDialog(undefined)}
             onRestore={(revision) => void save(revision)}
           />
@@ -943,6 +1121,7 @@ export function DocDocument({
         {doc && !unavailable && dialog === "delete" && (
           <Dialog
             open
+            visit={view?.dialog === "delete"}
             onOpenChange={(open) => {
               if (!open) setDialog(undefined);
             }}

@@ -20,7 +20,8 @@ import { PROFILE_CACHE_BASE } from "../../features/relay/budget";
 const noMembers: readonly string[] = [];
 const shown = 3;
 
-/** Preview people in channels/DMs and participating agents in Solo chats. */
+/** Preview people in channels, everyone in DMs (agents too, since their rows
+ * name only people), and participating agents in Solo chats. */
 export function ChannelMemberAvatars({
   session,
   channelId,
@@ -50,6 +51,11 @@ export function ChannelMemberAvatars({
     session.channels,
     channelId,
     (channel) => channel?.channelType === "solo",
+  );
+  const dm = useHeaderChannel(
+    session.channels,
+    channelId,
+    (channel) => channel?.channelType === "dm",
   );
   // Three avatars need no more than the base cache. An open channel reserves
   // room for its whole roster, but only the mention menu reads all of it.
@@ -97,17 +103,17 @@ export function ChannelMemberAvatars({
     (id: string) => profiles.get(id)?.picture ?? agents.get(id)?.avatar,
     [profiles, agents],
   );
+  const isAgent = useCallback(
+    (id: string) => agents.has(id) || !!profiles.get(id)?.isAgent,
+    [agents, profiles],
+  );
   const preview = useMemo(
     () =>
       members
-        .filter((id) =>
-          solo
-            ? agents.has(id) || profiles.get(id)?.isAgent
-            : !agents.has(id) && !profiles.get(id)?.isAgent,
-        )
+        .filter((id) => dm || (solo ? isAgent(id) : !isAgent(id)))
         // Prefer recognizable photos over key-only placeholders.
         .sort((a, b) => Number(!!picture(b)) - Number(!!picture(a))),
-    [members, solo, agents, profiles, picture],
+    [members, dm, solo, isAgent, picture],
   );
   // Shown members with a photo keep their slot for this mount, so a profile
   // arriving later fills an unknown slot instead of re-sorting the preview.
@@ -150,9 +156,9 @@ export function ChannelMemberAvatars({
                   "Member",
               ),
               src: avatarMedia(picture(id), session.media),
-              shape: solo ? "squircle" : "circle",
+              shape: isAgent(id) ? "squircle" : "circle",
             }
-          : { id, name: "", shape: solo ? "squircle" : "circle" },
+          : { id, name: "", shape: isAgent(id) ? "squircle" : "circle" },
       )}
     />
   );

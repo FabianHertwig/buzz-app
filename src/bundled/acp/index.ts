@@ -20,9 +20,8 @@ const HANDOVER_MS = 2 * 60_000;
 
 export const inject = ["agents", "host"];
 export const apply: PluginModule["apply"] = (ctx) => {
-  // Only the desktop app can start a harness, and its launch runs POSIX
-  // `env`, which stock Windows lacks; no unusable type elsewhere.
-  if (!isTauri() || !/Mac|Linux/i.test(navigator.platform)) return;
+  // Only the desktop app can start a harness; no unusable type elsewhere.
+  if (!isTauri()) return;
   const { agents, host } = ctx;
   const spawn = host.spawn?.bind(host);
   if (!spawn) return;
@@ -70,6 +69,8 @@ export const apply: PluginModule["apply"] = (ctx) => {
     conversationFolders: true,
     conversationSections: true,
     title: "ACP agent",
+    // A generic harness reports none of its own servers.
+    mcpServers: { transports: ["stdio", "http"], label: "ACP agent" },
     description:
       "Any harness that speaks the Agent Client Protocol, from a preset or a command you confirm.",
     defaults: () => ({ config: DEFAULT_CONFIG }),

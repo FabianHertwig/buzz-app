@@ -65,6 +65,49 @@ it("round-trips records and drops attention objects a reader would ignore", asyn
   expect(fixed.skipped).toEqual({});
 });
 
+it("skips a saved watch whose Interest is skipped, and saves it back as it was", async () => {
+  const storage = memoryStorage();
+  const watch = {
+    slug: "watch/tick",
+    value: {
+      type: "timer",
+      interest_id: "x",
+      prompt: "tick",
+      enabled: true,
+      interval_secs: 60,
+      armed_at: 1,
+      max_occurrences: null,
+      expires_at: null,
+    },
+    modifiedAt: 1,
+  };
+  storage.setItem(
+    recordKey(pubkey),
+    JSON.stringify({
+      ...record,
+      attention: {
+        "interest/x": {
+          slug: "interest/x",
+          value: { type: "interest" },
+          modifiedAt: 1,
+        },
+        "watch/tick": watch,
+      },
+    }),
+  );
+  const read = readRecords(storage)[pubkey] as AgentRecord;
+  expect(read.attention).toEqual({});
+  expect(read.skipped?.["watch/tick"]?.problem).toBe(
+    "Its Interest interest/x is skipped",
+  );
+  await writeRecord(storage, read);
+  expect(
+    JSON.parse(storage.getItem(recordKey(pubkey)) as string).attention[
+      "watch/tick"
+    ],
+  ).toEqual(watch);
+});
+
 it("keeps each agent's record under its own key and moves the old shared value", async () => {
   const storage = memoryStorage();
   const other = "b".repeat(64);
@@ -155,6 +198,54 @@ it("skips objects over the count limit in slug order, and refuses to add more", 
   expect(() =>
     setAttention(read, "interest/new", { type: "interest", instructions: "x" }),
   ).toThrow(`at most ${OBJECT_LIMIT}`);
+});
+
+it("treats a schedule's days as a set when deciding it changed", () => {
+  const timer = {
+    type: "timer",
+    interest_id: "x",
+    prompt: "tick",
+    enabled: true,
+    schedule: { time: "09:00", days: ["mon", "tue"], time_zone: "UTC" },
+    armed_at: 0,
+    max_occurrences: null,
+    expires_at: null,
+  } as const;
+  const armed = setAttention(record, "watch/t", timer, 0);
+  // Overdue: due at the first Monday 09:00, now long past.
+  const state = armed.timers?.["watch/t"];
+  const later = 30 * 86_400;
+  // Another writer's order of days, or of the schedule's keys, is no change.
+  const reordered = {
+    ...timer,
+    schedule: { time_zone: "UTC", days: ["tue", "mon"], time: "09:00" },
+  } as const;
+  expect(
+    setAttention(armed, "watch/t", reordered, later).timers?.["watch/t"],
+  ).toEqual(state);
+  // Every day listed is the same as no days.
+  const daily = { ...timer, schedule: { time: "09:00", time_zone: "UTC" } };
+  const all = {
+    ...timer,
+    schedule: {
+      time: "09:00",
+      days: ["sun", "mon", "tue", "wed", "thu", "fri", "sat"],
+      time_zone: "UTC",
+    },
+  } as const;
+  const dailyArmed = setAttention(record, "watch/t", daily, 0);
+  expect(
+    setAttention(dailyArmed, "watch/t", all, later).timers?.["watch/t"],
+  ).toEqual(dailyArmed.timers?.["watch/t"]);
+  // A new time is a change: the next run moves after now.
+  expect(
+    setAttention(
+      armed,
+      "watch/t",
+      { ...timer, schedule: { ...timer.schedule, time: "10:00" } },
+      later,
+    ).timers?.["watch/t"]?.nextDue,
+  ).toBeGreaterThan(later);
 });
 
 it("keeps a timer's budget across edits; only a rearm moves its deadline", () => {

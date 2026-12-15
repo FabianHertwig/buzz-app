@@ -24,10 +24,10 @@ The shell palette and proportions are adapted from the supplied Buzz screenshots
 
 `public/bestie.png` is the snake portrait supplied by the user for the shell.
 
-`public/shell-gradient.png` is the background image supplied by Wes for the bento
-shell on 2026-09-09 (SHA-256
-`618ce821eaea22dd30bddb0c2a933284f0a49f6b4f0cefff5ae0b51e2b3ea651`).
-The repeating dots are drawn in CSS, not baked into the image.
+`tests/fixtures/attachment-media/portrait.png` (formerly `public/shell-gradient.png`,
+SHA-256 `618ce821eaea22dd30bddb0c2a933284f0a49f6b4f0cefff5ae0b51e2b3ea651`) was
+originally supplied by Wes on 2026-09-09 as a shell background and is now retained
+only as a portrait-aspect (`564×1002`) test fixture.
 
 The Emoji Mart picker configuration and search-input focus/correction behavior in
 `src/features/messages/emoji-mart.ts` are adapted from Block Buzz

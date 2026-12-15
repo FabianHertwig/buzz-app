@@ -22,6 +22,7 @@ import {
   allowsOutsideMentions,
   startingChat,
   archivedMention,
+  FixedDirectMessage,
 } from "../../features/messages/mention-admission";
 import { mentionHistory } from "../../features/messages/mention-history";
 import {
@@ -130,6 +131,7 @@ export function namedCandidates(
   selected: readonly MentionRecipient[],
   people: readonly Person[],
   elsewhere?: readonly Pick<Agent, "pubkey" | "name" | "relay">[],
+  fixed?: string,
 ): readonly MentionChoice[] {
   const local = mentionCandidates(
     session,
@@ -138,6 +140,7 @@ export function namedCandidates(
     roster,
     undefined,
     elsewhere,
+    fixed,
   );
   // Only directory people that change the choice set; a page of members rebuilds nothing.
   const known = session.names?.scope();
@@ -149,7 +152,15 @@ export function namedCandidates(
   );
   const outside = changed.length ? page(session, changed) : none;
   const candidates = outside.length
-    ? mentionCandidates(session, channelId, invite, roster, outside, elsewhere)
+    ? mentionCandidates(
+        session,
+        channelId,
+        invite,
+        roster,
+        outside,
+        elsewhere,
+        fixed,
+      )
     : local;
   // Drafts recreate their recipient array on every edit; its names and keys
   // are the naming fact, not its identity or positions.
@@ -268,6 +279,7 @@ export function useMentionChoices(
   const agents = useAgentChoices(session, !!invite && open);
   // The owner's agents in their other communities; the snapshot is the revision.
   const community = useContext(AgentsContext);
+  const fixed = useContext(FixedDirectMessage);
   const revision = useAgentsSnapshot(community);
   const profiles = useSyncExternalStore(
     session.profiles.subscribe,
@@ -353,8 +365,9 @@ export function useMentionChoices(
         selected,
         people,
         community?.joinable(),
+        fixed,
       ),
-    [session, channelId, invite, roster, selected, people, community],
+    [session, channelId, invite, roster, selected, people, community, fixed],
   );
   // Keys known without the directory search: members and agent choices.
   const localKeys = useCallback(() => {
@@ -365,13 +378,14 @@ export function useMentionChoices(
       roster,
       undefined,
       community?.joinable(),
+      fixed,
     );
     const cached = keySets.get(local);
     if (cached) return cached;
     const keys = new Set(local.map((c) => c.recipient.pubkey));
     keySets.set(local, keys);
     return keys;
-  }, [session, channelId, invite, roster, community]);
+  }, [session, channelId, invite, roster, community, fixed]);
   const { candidates, local } = useMemo(() => {
     // Source revisions invalidate the projection; selection reads them again synchronously.
     void profiles;
@@ -613,8 +627,13 @@ export function useMentionChoices(
         : archivedMention(session, row.recipient.pubkey)
           ? "Archived"
           : "No longer available. Change your search to refresh choices.";
+      // Keep the claim mark the row was ranked with: withTeams reads the
+      // same keys rankMentions did, or a team jumps an attested agent.
+      const fresh = now ?? row;
+      const attested = !fresh.owned && row.attested;
       return {
-        ...(now ?? row),
+        ...fresh,
+        ...(attested ? { owned: true, attested } : {}),
         disabled: reason,
         member: now?.member ?? row.member,
       };

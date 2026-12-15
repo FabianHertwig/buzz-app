@@ -1,6 +1,7 @@
 import { Service, type Context } from "@deepseek-ai/cordis";
 import type { PluginManager } from "./manager";
 import { resolveOwner } from "./owner";
+import { isIssuedOwner } from "./provenance";
 import { providePluginReviewHold } from "./review-access";
 import {
   createPluginUpdateCapabilityBridge,
@@ -8,6 +9,12 @@ import {
 } from "./updates";
 import { samePluginRelease } from "./same-release";
 import type { PluginInfo } from "./types";
+import {
+  createUrlUpdateBatchRequests,
+  MAX_URL_UPDATES,
+  type PluginUpdateBatchOutcome,
+  type UrlPluginUpdateOffer,
+} from "./url-update-batch";
 
 export type GitPluginInstallSource = Readonly<{
   repository: string;
@@ -60,6 +67,12 @@ export type PluginInstaller = Readonly<{
   sources?: readonly ("git" | "url")[];
   /** Opens Settings → Plugins for the user to review; it never installs silently. */
   requestInstall(source: PluginInstallSource): Promise<PluginInstallOutcome>;
+  /** Optional desktop capability. Buzz reviews and applies only what the person selects. */
+  requestUpdateBatch?:
+    | ((
+        offers: readonly UrlPluginUpdateOffer[],
+      ) => Promise<PluginUpdateBatchOutcome>)
+    | undefined;
   /**
    * Checks stable manifest-ID membership in the ready catalog, regardless of
    * enabled state or install source. Returns unavailable until the catalog is ready.
@@ -90,8 +103,10 @@ export type PluginInstaller = Readonly<{
     id: string,
     listener: (status: PluginInstallationStatus) => void,
   ): () => void;
-  /** Optional on older hosts; the current host always exposes an unavailable-capable bridge. */
-  updates?: PluginUpdateCapability;
+  /** Optional on older hosts. The current host gives every installed plugin
+   * an unavailable-capable bridge, and none to a scope whose owner the
+   * runtime didn't issue. */
+  updates?: PluginUpdateCapability | undefined;
 }>;
 
 declare module "@deepseek-ai/cordis" {
@@ -313,7 +328,13 @@ export function createPluginInstallRequests({
   };
   const emitReview = () => {
     reviewRevision++;
-    for (const listener of reviewListeners) listener();
+    for (const listener of reviewListeners) {
+      try {
+        listener();
+      } catch (error) {
+        console.error("Plugin review subscriber failed", error);
+      }
+    }
   };
   const holdReview = () => {
     reviews++;
@@ -335,7 +356,13 @@ export function createPluginInstallRequests({
     emit();
     emitReview();
   };
+  const tryHoldReview = () =>
+    current !== undefined || reviews > 0 ? undefined : holdReview();
   return {
+    urlUpdates: createUrlUpdateBatchRequests(
+      tryHoldReview,
+      () => reviewRevision,
+    ),
     updates: updateBridge.capability,
     updatesFor: updateBridge.forCaller,
     registerUpdates: updateBridge.register,
@@ -346,9 +373,7 @@ export function createPluginInstallRequests({
       return () => reviewListeners.delete(listener);
     },
     /** Acquires the shared review slot only when no request or review is active. */
-    tryHoldReview() {
-      return current !== undefined || reviews > 0 ? undefined : holdReview();
-    },
+    tryHoldReview,
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => {
@@ -423,10 +448,24 @@ function displayName(name: string, fallback: string) {
   return name.replace(/\s+/g, " ").trim().slice(0, 80) || fallback;
 }
 
+type InstallCaller = Readonly<{
+  id: string;
+  /** Runs `end` when the caller goes away; throws if already gone. */
+  lifetime(end: () => void): () => void;
+}>;
+
 type InstallHost = Readonly<{
-  plugins: Pick<PluginManager, "snapshot" | "subscribe" | "imports">;
+  plugins: Pick<
+    PluginManager,
+    | "snapshot"
+    | "subscribe"
+    | "imports"
+    | "installImport"
+    | "readCurrentConfiguration"
+  >;
   requests: PluginInstallRequests;
-  openPlugins(): Promise<{ status: string }>;
+  /** `leave` returns from the Settings visit this opened, if still shown. */
+  openPlugins(): Promise<{ status: string; leave?: () => void }>;
 }>;
 
 const invalidSource =
@@ -675,6 +714,39 @@ export function createPluginInstallCore({
   };
 
   return {
+    supportsUpdateBatch: !!plugins.imports,
+    async submitUpdateBatch(
+      input: readonly UrlPluginUpdateOffer[],
+      caller: InstallCaller,
+    ): Promise<PluginUpdateBatchOutcome> {
+      if (
+        !Array.isArray(input) ||
+        !input.length ||
+        input.length > MAX_URL_UPDATES
+      )
+        return "unavailable";
+      const offers: UrlPluginUpdateOffer[] = [];
+      const seen = new Set<string>();
+      for (const offer of input) {
+        if (!offer || typeof offer !== "object") return "unavailable";
+        const { installedSha256: digest, ...source } = offer;
+        const installedSha256 =
+          typeof digest === "string" ? digest.toLowerCase() : "";
+        const pinned = urlInstallSource(source);
+        if (!pinned || seen.has(pinned.id) || !sha256.test(installedSha256))
+          return "unavailable";
+        seen.add(pinned.id);
+        offers.push({ ...pinned, installedSha256 });
+      }
+      const owner = resolveOwner(plugins.snapshot(), caller.id);
+      if (!owner) return "unavailable";
+      return requests.urlUpdates.request(
+        plugins,
+        offers,
+        { id: caller.id, name: displayName(owner.manifest.name, caller.id) },
+        caller.lifetime,
+      );
+    },
     holdReview: requests.holdReview,
     updates: requests.updates,
     updatesFor: requests.updatesFor,
@@ -703,12 +775,7 @@ export function createPluginInstallCore({
     },
     async submit(
       source: PluginInstallSource,
-      caller: Readonly<{
-        id: string;
-        /** Runs `end` when the caller goes away and returns a function that stops
-         * watching; throws when the caller is already gone. */
-        lifetime(end: () => void): () => void;
-      }>,
+      caller: InstallCaller,
     ): Promise<PluginInstallOutcome> {
       const checked = parsePluginInstallSource(source);
       if (!checked) throw new Error(invalidSource);
@@ -734,17 +801,23 @@ export function createPluginInstallCore({
         const request = requests.snapshot();
         if (!request || request.source !== checked) return await outcome;
         admitted = request.id;
-        void openPlugins().then(
-          ({ status }) => {
-            if (status !== "opened")
-              requests.settle(
-                request.id,
-                status === "failed" ? "unavailable" : "cancelled",
-              );
+        const opened = openPlugins().then(
+          ({ status, leave }) => {
+            if (status === "opened") return leave;
+            requests.settle(
+              request.id,
+              status === "failed" ? "unavailable" : "cancelled",
+            );
           },
-          () => requests.settle(request.id, "unavailable"),
+          () => {
+            requests.settle(request.id, "unavailable");
+          },
         );
-        return await outcome;
+        const result = await outcome;
+        // A cancel stays: "Open plugin" on a refused review ends it as cancelled.
+        if (result === "installed" || result === "updated")
+          void opened.then((leave) => leave?.());
+        return result;
       } finally {
         stopWatching();
       }
@@ -762,13 +835,16 @@ export function createPluginInstallerService(
   class PluginInstallerService extends Service implements PluginInstaller {
     readonly sources = Object.freeze(["git", "url"] as const);
 
+    // Update queues and their history are keyed by the requesting plugin.
+    // Any scope can put an owner with another plugin's id in `pluginOwner`,
+    // so only an owner the runtime issued gets a capability.
     get updates() {
       const caller = this.ctx;
+      const owner = caller.pluginOwner;
+      if (!owner || !isIssuedOwner(owner)) return undefined;
       let capability = callerUpdates.get(caller);
       if (capability) return capability;
-      const updates = caller.pluginOwner
-        ? host.core.updatesFor(caller.pluginOwner.id)
-        : host.core.updates;
+      const updates = host.core.updatesFor(owner.id);
       capability = {
         get ownerId() {
           return updates.ownerId;
@@ -802,8 +878,10 @@ export function createPluginInstallerService(
 
     // Keep these as methods so Cordis supplies the caller's context for origin and lifetime.
     requestInstall(source: PluginInstallSource): Promise<PluginInstallOutcome> {
+      // The request names its requester ("Opened from"), so the owner must
+      // be one the runtime issued, not an id any scope can claim.
       const owner = this.ctx.pluginOwner;
-      if (!owner)
+      if (!owner || !isIssuedOwner(owner))
         return Promise.reject(
           new Error("Plugin installs must be requested by an installed plugin"),
         );
@@ -815,6 +893,21 @@ export function createPluginInstallerService(
           return () => void stop();
         },
       });
+    }
+
+    get requestUpdateBatch(): PluginInstaller["requestUpdateBatch"] {
+      const caller = this.ctx;
+      const owner = caller.pluginOwner;
+      if (!host.core.supportsUpdateBatch || !owner || !isIssuedOwner(owner))
+        return undefined;
+      return (offers) =>
+        host.core.submitUpdateBatch(offers, {
+          id: owner.id,
+          lifetime(end) {
+            const stop = caller.effect(() => end);
+            return () => void stop();
+          },
+        });
     }
 
     getInstallationStatus(id: string): PluginInstallationStatus {

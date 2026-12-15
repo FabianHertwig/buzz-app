@@ -119,6 +119,8 @@ it.each([
       contrastError: null,
       density: "default",
       densityError: null,
+      avatarSize: "small",
+      avatarSizeError: null,
     });
     expect(b.root.dataset.colorMode).toBe(app.snapshot().mode);
     expect(b.meta.setAttribute).toHaveBeenLastCalledWith(
@@ -545,6 +547,50 @@ it.each([
     app.dispose();
   },
 );
+
+it.each([
+  [null, "small"],
+  ["huge", "small"],
+  ["small", "small"],
+  ["medium", "medium"],
+  ["large", "large"],
+] as const)(
+  "bootstrap and service agree on stored profile picture size %j",
+  (stored, size) => {
+    const b = browser();
+    if (stored !== null) b.values.set("buzz-message-avatar-size.v1", stored);
+    runInNewContext(readFileSync("public/appearance-init.js", "utf8"), {
+      localStorage: b.storage,
+      document: b.host.document,
+      matchMedia: b.host.matchMedia,
+    });
+    expect(b.root.dataset.messageAvatarSize).toBe(size);
+    const app = createAppearance(b.host);
+    expect(app.snapshot().avatarSize).toBe(size);
+    expect(b.root.dataset.messageAvatarSize).toBe(size);
+    app.dispose();
+  },
+);
+
+it("keeps the profile picture size active on storage failure, retries, and follows other windows", () => {
+  const b = browser();
+  const app = createAppearance(b.host);
+  b.storage.setItem.mockImplementationOnce(() => {
+    throw new Error("denied");
+  });
+  app.setAvatarSize("large");
+  expect(b.root.dataset.messageAvatarSize).toBe("large");
+  expect(app.snapshot().avatarSizeError).not.toBeNull();
+  app.setAvatarSize("large");
+  expect(b.values.get("buzz-message-avatar-size.v1")).toBe("large");
+  expect(app.snapshot().avatarSizeError).toBeNull();
+  b.values.set("buzz-message-avatar-size.v1", "small");
+  b.change("buzz-message-avatar-size.v1");
+  expect(b.root.dataset.messageAvatarSize).toBe("small");
+  app.dispose();
+  app.setAvatarSize("large");
+  expect(b.root.dataset.messageAvatarSize).toBe("small");
+});
 
 it("keeps density active on storage failure, retries, and follows other windows", () => {
   const b = browser();

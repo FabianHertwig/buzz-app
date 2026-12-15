@@ -480,6 +480,46 @@ pub(crate) async fn request_notification_access<R: tauri::Runtime>(
         .map_err(|error| error.to_string())?
 }
 
+/// Opens this app's own row in System Settings → Notifications (macOS 13+), which also
+/// holds its Dock badge switch. Once denied, macOS never shows the
+/// authorization prompt again, so this pane is the only way back.
+#[tauri::command]
+pub(crate) fn open_notification_settings<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+) -> Result<(), String> {
+    use tauri::Manager;
+    use tauri_plugin_opener::OpenerExt;
+    if window.label() != "main" {
+        return Err("Notifications belong to the main window".into());
+    }
+    let app = window.app_handle();
+    app.opener()
+        .open_url(
+            notification_settings_url(&app.config().identifier),
+            None::<&str>,
+        )
+        .map_err(|error| error.to_string())
+}
+
+fn notification_settings_url(identifier: &str) -> String {
+    // System Settings extensions arrived in macOS 13; Monterey's System
+    // Preferences can only open the Notifications pane, not one app's row.
+    let ventura = objc2_foundation::NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(
+        objc2_foundation::NSOperatingSystemVersion {
+            majorVersion: 13,
+            minorVersion: 0,
+            patchVersion: 0,
+        },
+    );
+    if ventura {
+        format!(
+            "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id={identifier}"
+        )
+    } else {
+        "x-apple.systempreferences:com.apple.preference.notifications".into()
+    }
+}
+
 #[cfg(test)]
 mod permission_tests {
     use super::*;

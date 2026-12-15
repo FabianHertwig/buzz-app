@@ -85,6 +85,7 @@ function AppShellContent({
   joinReports,
   onInviteClose,
   settingsCards,
+  settingsOpen = false,
   federatedIdentity,
   accountActions,
   appearance,
@@ -129,6 +130,8 @@ function AppShellContent({
   joinReports?: JoinReports | undefined;
   onInviteClose?: ((requestId: string) => void) | undefined;
   settingsCards?: SettingsCards | undefined;
+  /** Settings is open over the shell. */
+  settingsOpen?: boolean;
   federatedIdentity?: FederatedIdentity | undefined;
   accountActions: AccountActionsService;
   appearance: Appearance;
@@ -397,6 +400,7 @@ function AppShellContent({
               communities={communities}
               accountActions={accountActions}
               settingsSelected={selected === "settings"}
+              settingsOpen={settingsOpen}
               appearance={appearance}
               pluginRecommendations={pluginRecommendations}
               onSettings={(section) =>

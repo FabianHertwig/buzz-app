@@ -1,3 +1,10 @@
+import type { ComponentProps } from "react";
+import {
+  bool,
+  oneOf,
+  pluginProps,
+  pubkey,
+} from "../../shared/design-system/plugin-props";
 import { StatusTicker } from "./StatusTicker";
 import { useUserStatus } from "./useUserStatus";
 import type { RelaySession } from "../relay/session";
@@ -105,3 +112,14 @@ export function UserStatusDisplay({
     />
   );
 }
+
+/** Plugins name a person; the host reads their status from its own session. */
+export const plugin = {
+  UserStatusDisplay: pluginProps<
+    Omit<ComponentProps<typeof UserStatusDisplay>, "session">
+  >()({
+    userId: pubkey.from("pubkey").or(""),
+    compact: bool.or(false),
+    size: oneOf("default", "caption").or("default"),
+  }),
+};

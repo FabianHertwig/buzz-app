@@ -22,7 +22,7 @@ export const attachment = {
   kind: "image" as const,
   dimensions: { width: 564, height: 1002 },
 };
-export const sampleImage = "/shell-gradient.png";
+export const sampleImage = "/tests/fixtures/attachment-media/portrait.png";
 
 /** Every community request is answered in this frame, including writes. */
 export function installCommunityFixture() {

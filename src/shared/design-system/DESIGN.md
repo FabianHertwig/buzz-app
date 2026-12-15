@@ -32,11 +32,14 @@ and token in both themes.
 | Sidebar or settings navigation | `SidebarNavigation` with `NavigationSection` and `NavigationItem` |
 | Settings | `SettingsGroup` with `PreferenceRow`, `SwitchPreferenceRow` or `Select variant="preference"`; `layout="form"` when it needs an explicit Save |
 | A modal task | `Dialog`; `AlertDialog` for a confirmation. Put the explanation in `description` and Cancel before the action |
-| Actions from a trigger | `Menu`; `tone="danger"` for destructive items |
+| Actions from a trigger | `Menu`; `tone="danger"` for destructive items; `MenuSection` for groups that may be empty, which draws the dividers itself |
 | A short form or supporting content | `Popover` |
+| Capacity in use | `Meter` |
 | A form value | `Select`; `Combobox` when it needs search |
 | A hint on a control | `Tooltip`, or `title` on `Button`/`IconButton` |
 | A preview of an object | `PreviewCard` |
+| A card under a message for a link | `SmallCard` in the preview rail; see [Preview rail](#preview-rail) |
+| A row of items that scrolls sideways | `ScrollRow`; it snaps, drags and keeps the next item peeking past the edge |
 | An introduction that opens on its own, such as a tour | Ask the `tours` service for a turn; see [Introductions](#introductions) |
 | A one-time tip about a control | `EducationHint`: `PreviewCard tone="inverse"`; using the feature marks it seen |
 | A settled empty or setup state | `EmptyState` with the next action |
@@ -46,11 +49,13 @@ and token in both themes.
 
 Use `NavigationSectionHeading` for workspace and channel headings. Its
 `overlay` actions can cover the trailing edge of the label on pointer
-devices. Keep the disclosure caret before the title so it stays clickable.
+devices. Keep a disclosure caret right after its title, and reveal a
+collapsible card's actions in line so the title makes room for them and the
+caret stays visible.
 Use `in-flow` to keep actions clear of the title and any accessory. Heading
 hover or keyboard focus reveals actions in place of passive metadata while
 the accessory stays mounted. Keep the Actions menu beside the title on touch.
-When there is no room for a separate New task button, keep New task in the
+When there is no room for a separate create button, keep its action in the
 menu.
 
 ## Inline panel sheets
@@ -83,6 +88,74 @@ The host owns the outer surface and the sheet's fixed header, including
 
 External plugins use the [panel API in the authoring guide](../../../docs/plugin-authoring-guide.md#ui).
 
+## Preview rail
+
+A message's photos and videos come first under its body, in the photo
+masonry below. Its files and audio clips follow in one `ScrollRow`, in the
+order it attaches them, and its link-preview cards come last in the same row,
+in the order the message names them: what the message carries beyond its text
+comes before the links it repeats.
+The rail gives the host's file and audio cards, and every card whose renderer
+sets `rail: true`, the same small slot: 58px tall at the default text size,
+growing with it, and `min(100%, 24rem)` wide, set once as `--rail-small-height`
+and `--rail-small-width` on the rail. The slot clips whatever draws past it.
+Under the viewer's own bubble the cards end at its edge, as the bubble does; a
+row too wide to fit starts at its first card and scrolls. Compact mode and the
+composer start them at the start edge. In the composer, a draft's link cards
+lead its attachment row, which keeps its images and videos as compact tiles.
+File and audio chips take the small slot; a chip whose upload failed leaves
+it, so its error and recovery fit.
+In a sent message, a card with its row to itself grows up to 40rem, or the
+row's width if less, at its usual height: a `SmallCard` to what its text
+needs, so its width can change as its text loads, and a large card to the
+full 40rem. A small card that draws itself keeps the small slot's width.
+Beside another card, or in the composer, nothing grows. A card that reports
+empty, or is hidden, doesn't count as beside.
+
+A file card that opens a preview has up to two trailing buttons: Download and
+one the renderer adds, such as Copy. They share one shape and the card's
+inset, and show on hover or keyboard focus, always on touch screens. This is
+the only rail card with two.
+
+- Draw cards with [`SmallCard`](../../features/messages/SmallCard.tsx), built
+  on `ContentCard`: an optional 40px tile, a one-line title, one caption
+  line, an optional status pill and at most one trailing action. Leave the
+  tile out when there's no picture or mark worth showing, and the text takes
+  its width. The pill takes `Badge`'s tones; use `danger` only for a failure
+  the viewer should notice. Long text ends in an ellipsis; nothing wraps.
+- A card fills its slot and is its final size on the first frame: the loading
+  state has the same lines and the same tile as the loaded one.
+- The top-right 28px corner holds the remove control when the card can be
+  dismissed.
+- Forms, comments, confirm steps and **Show more** go in the card's panel.
+  Clicking the card opens it.
+- Renderers without `rail` keep the size they draw.
+
+A sent message's photos, with any videos among them, sit in a masonry box
+15rem (`--rail-large-height`) tall, whatever the column's width. When they
+all fit at that height, with a little squeeze allowed, they take one row at
+their own widths, which never stretches: a short row ends at the start edge,
+or at the end edge under the viewer's own bubble. Otherwise they take two rows
+that share the height, each justified to the column. Every tile keeps its
+photo's shape held between 0.6 and 2 and crops to it, so the box is its final
+size on the first frame and never moves as pictures load. Photos that don't
+fit in two rows fold into a "+N" on the last tile, which opens the gallery
+there; N follows the column's width. The masonry is one media group: its
+disclosure hides and shows it whole. A video plays in its tile with the
+player's controls while the photos open the gallery; videos with no photo
+beside them keep their full-size players, and a lone photo keeps its own
+frame, so a small one isn't enlarged nor a panorama cropped. Hosts with no
+gallery, forwards and the details reader keep the attachment list.
+
+A rail renderer's `sizes(url)` can let a link's card draw large: 15rem
+(`--rail-large-height`) tall and as wide as its declared shape held between
+0.6 and 2, narrowed to the column. A card is large when it can only be
+large or prefers large, and small otherwise. Large cards get a rail of their
+own, so small cards, file and audio cards included, never sit beside one: in
+a message the large rail comes after the photos and the small rail, and in
+the composer it sits above the draft's other attachments. The size comes from what the renderers
+declare, so it is right on the first frame and never changes.
+
 ## Introductions
 
 Anything that opens without the person asking, such as a welcome or "what's
@@ -112,6 +185,27 @@ Roles are named by purpose, emphasis and state: `surface-panel`, `text-subtle`,
 fits, add one with both light and dark values. Tailwind's stock palette is
 removed, and older names such as `text-tertiary` are aliases kept for existing
 callers. Opacity is not how you reach a subtler colour: add the step instead.
+
+External plugins render in Buzz's own document, so every token is in scope,
+but only the `core` roles in `tokens/registry.ts` are a stable contract for
+them. Plugins get components through the `ui` service, never by copying
+these classes or `data-*` attributes. Parts that only fill another control
+stay internal: `ChoiceRow` lays out rows the host's `Menu` and `Select`
+already draw. `NavigationItem` is offered on its own for a plugin's sidebar or
+list; the plugin says which row is `selected`, since no router knows its
+views.
+
+A component file in `ui/` that plugins get exports `plugin`, the list of
+props plugins may pass, made with `pluginProps` from `plugin-props.ts`. To
+offer a component, give it a list, add its props to
+`features/plugin-ui/contract.ts` and its control to the `ui` service.
+The compiler checks that the list and the contract agree.
+
+Buzz's composite views, such as `MessageListRow` and `IdentityRow`, live with
+their features and follow the same rule in their own files. Offer a
+composite only when it works from plain props, or reads through the host's own
+session, which the `ui` service supplies itself. Keep it from plugins when it
+needs the router, app-only state, or acts as the viewer, such as starting a DM.
 
 ## Type
 
@@ -191,6 +285,9 @@ Tabler is the only icon family. Import named icons from `icons/index.ts`. If
 one is missing, add a named `defineIcon("tabler", …)` export there from its
 single Tabler module; no approval is needed. Other icon libraries, and Tabler
 imports anywhere else, fail the checks.
+Plugin icons take their host surface's stroke so each set reads as one: a
+one-colour or `currentColor` SVG page image draws as a text-colour mask at the
+page navigation's 2.5, and inline SVG icons in installed plugins' channel launchers use 2.
 
 ## Checks
 

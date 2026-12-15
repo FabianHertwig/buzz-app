@@ -5,7 +5,6 @@ import {
   mergeSidebarOrder,
   orderContributedSidebarSections,
   placeContributedSidebarCards,
-  isChannelSectionKey,
   sidebarDropRowKinds,
   sidebarSections,
 } from "./sidebar-sections";
@@ -172,13 +171,6 @@ const row = (
   id: string,
   extra: Partial<ChannelSummary> = {},
 ): ChannelSummary => ({ id, name: id, ...extra });
-it("identifies custom and general channel sections", () => {
-  expect(isChannelSectionKey("channels")).toBe(true);
-  expect(isChannelSectionKey("group:engineering")).toBe(true);
-  expect(isChannelSectionKey("starred")).toBe(false);
-  expect(isChannelSectionKey("forums")).toBe(false);
-  expect(isChannelSectionKey("dms")).toBe(false);
-});
 it("allows every kind in Starred and workspaces, and each kind in its home section", () => {
   for (const [key, kinds] of [
     ["starred", ["solo", "channel", "forum", "dm"]],
@@ -189,7 +181,6 @@ it("allows every kind in Starred and workspaces, and each kind in its home secti
     ["forums", []],
   ] as const)
     expect(sidebarDropRowKinds(key)).toEqual(kinds);
-  expect(isChannelSectionKey("starred")).toBe(false);
 });
 it("keeps Starred visible and lists only authorized starred rows", () => {
   expect(

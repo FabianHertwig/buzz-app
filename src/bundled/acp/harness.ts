@@ -50,8 +50,8 @@ export function hooks(value: Config): AcpHooks {
 }
 
 /** Starts the confirmed launch of one read of `stored`, or throws why it
- * can't: the approval is checked against that same read. The process runs
- * `env command ...args`, so the argv reaches the harness exactly. */
+ * can't: the approval is checked against that same read. The host runs
+ * `command` with `args`, so the argv reaches the harness exactly. */
 export async function start(
   spawn: Spawn,
   stored: unknown,

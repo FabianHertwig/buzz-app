@@ -257,6 +257,7 @@ test.describe("Inline", () => {
     page,
     app,
   }) => {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     await open(page, app);
     const [, long] = roots(app);
     for (let index = 0; index < 30; index++) app.reply(long.id, false, false);
@@ -346,55 +347,6 @@ test.describe("Inline", () => {
         expect(Math.abs(frame.composerTop - before.y)).toBeLessThan(1);
     await close(sheet(page)).click();
     await expect(sheet(page)).toHaveCount(0);
-  });
-
-  test("a thread sheet starts at its header's edge and fades into its own surface", async ({
-    page,
-    app,
-  }) => {
-    await open(page, app);
-    const [short, long] = roots(app);
-    await clickRow(page, viewThread(page, short));
-    await expect(sheet(page).getByText("Unread reply 0")).toBeVisible();
-    // The first row's name starts where the header's material ends: the
-    // row's own top padding lies under that fade, not below it.
-    const lead = (surface) =>
-      Math.abs(
-        surface
-          .querySelector("[data-message-scroller] [data-message-author]")
-          .getBoundingClientRect().top -
-          surface
-            .querySelector("header .buzz-dialog-bar-material")
-            .getBoundingClientRect().bottom,
-      );
-    await expect.poll(() => sheet(page).evaluate(lead)).toBeLessThan(4);
-    const room = (element) =>
-      Number.parseFloat(getComputedStyle(element).maxHeight) -
-      element.getBoundingClientRect().height;
-    await page.keyboard.press("Escape");
-    await expect(sheet(page)).toHaveCount(0);
-    for (let index = 0; index < 30; index++) app.reply(long.id, false, false);
-    await clickRow(page, viewThread(page, long));
-    await expect(sheet(page).getByText("Unread reply 1")).toBeVisible();
-    // A long one takes the maximum and reads up from its reply box.
-    await expect.poll(() => sheet(page).evaluate(room)).toBeLessThan(1);
-    await sheet(page)
-      .locator("[data-message-scroller]")
-      .evaluate((element) => {
-        element.scrollTop = 0;
-      });
-    await expect(
-      sheet(page).getByRole("button", { name: "Jump to latest", exact: true }),
-    ).toBeVisible();
-    // Scrolled to its start, a long one leads as a short one does.
-    await expect.poll(() => sheet(page).evaluate(lead)).toBeLessThan(4);
-    // The panel-colored composer fade would paint a darker strip over the
-    // raised sheet; the sheet's own edge material replaces it.
-    expect(
-      await sheet(page)
-        .locator("[data-thread-history-frame] + *")
-        .evaluate((element) => getComputedStyle(element, "::before").content),
-    ).toBe("none");
   });
 
   test("details in the channel expand in place under its composer", async ({

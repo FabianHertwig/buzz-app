@@ -102,8 +102,6 @@ it("retains the same eligible placement and keyboard anchor across harmless upda
   });
   expect(view.result.current.rowMenu).toBe(menu);
   expect(view.result.current.rowMenu?.anchor).toBe(anchor);
-  expect(view.result.current.open).toBe(open);
-  expect(view.result.current.close).toBe(close);
   act(() => close());
   expect(view.result.current.rowMenu).toBeUndefined();
 });

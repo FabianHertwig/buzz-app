@@ -14,12 +14,9 @@ import {
   BrowserIcon,
   TerminalWindowIcon,
 } from "../../shared/design-system/icons";
-import {
-  Tabs,
-  TabMenu,
-  type TabAction,
-} from "../../shared/design-system/ui/Tabs";
+import { Tabs, type TabAction } from "../../shared/design-system/ui/Tabs";
 import { PanelHeader } from "../../shared/design-system/ui/PanelHeader";
+import { PaneShownScope } from "./pane-shown";
 import styles from "./Panels.module.css";
 import type { TabDragHost } from "./useTabDrag";
 
@@ -424,21 +421,7 @@ export function PanelWorkspace({
   const identityOnly = !!identity && tabs.length === 1 && !tabs[0]?.close;
   const heading = identity ? (
     <div data-workspace-identity="" className={styles.workspaceIdentity}>
-      {identityOnly && tabMenu ? (
-        <TabMenu
-          key={tabMenu.key}
-          label={tabs[0]?.label ?? label}
-          actions={undefined}
-          onClose={undefined}
-          onRename={undefined}
-          closeAll={tabMenu.closeAll}
-          closeOthers={undefined}
-        >
-          {identity}
-        </TabMenu>
-      ) : (
-        identity
-      )}
+      {identity}
     </div>
   ) : undefined;
   return (
@@ -599,7 +582,9 @@ export function PanelWorkspace({
               inert={selected !== item.id}
               aria-hidden={selected !== item.id || undefined}
             >
-              {item.content}
+              <PaneShownScope shown={selected === item.id}>
+                {item.content}
+              </PaneShownScope>
             </div>
           </TabScope>
         ))}
