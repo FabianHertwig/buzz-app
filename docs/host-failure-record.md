@@ -25,24 +25,26 @@ tokens, paths, request and response bodies, message text, and panic details.
 The ring holds 400 rows at most. The published file uses at most 61,440 bytes
 (60 KiB), including its first line. A write stages up to one extra 60 KiB
 copy beside it. A later write replaces staging data left by an abrupt stop.
-The host drops the oldest rows to meet
-these limits. Repeated occurrences of the same kind and outcome merge if
+The host drops the oldest rows to meet these limits. Repeated occurrences of the same kind and outcome merge if
 at most ten minutes have passed since the last occurrence and no app or page
 lifecycle marker intervened. Lifecycle rows always keep their own position.
 There is no age-based expiry.
 
 The host reloads the saved rows on startup and saves a start marker. A dedicated
-thread checks for changes every five seconds. A page end, its next page start,
-and clean app exit request a save immediately. The panic hook attempts an immediate save if it
-can take the record locks. An abrupt host kill can lose everything after the
+thread checks for changes every five seconds. A clean exit requests a save
+immediately. The panic hook attempts an immediate save if it can take the
+record locks. An abrupt host kill can lose everything after the
 last successful flush, normally up to five seconds. Failed or delayed I/O can
 extend that gap. A host kill, an OS crash, or a panic before record setup may
 produce no terminal marker.
 
 An `app` / `stopped` row marks a clean exit after shutdown. An `app` / `started`
-row with no later stop has a potentially incomplete tail. A `web_process` /
-`terminated` row followed by the next `web_process` / `started` row records a
-new document load. An intervening app start shows that the host relaunched.
+row with no later stop has a potentially incomplete tail.
+
+The WebKit process-end hook depends on [the shared recovery handler](https://github.com/block/buzz-app/pull/4995).
+Once wired, it will save a `web_process` / `terminated` row before recovery.
+The next `web_process` / `started` row will trigger a save to record the new
+document load. An intervening app start shows that the host relaunched.
 A document load marker establishes that the new page started loading.
 
 ## Access and consent
@@ -51,8 +53,9 @@ The file is `relay-failures.jsonl` in the desktop bundle's app data directory,
 as resolved by Tauri. On macOS that is
 `~/Library/Application Support/<bundle identifier>/relay-failures.jsonl`.
 The current snapshot and its staging file use mode `0600` on Unix. The
-desktop account and processes with its access can read them. OS administrators
-may also have access. Windows uses the access control inherited from the
+desktop account and processes with its access can read them. This includes a
+local agent with shell access under the same account. OS administrators and
+accounts granted access by filesystem policy may also have access. Windows uses the access control inherited from the
 account's app data directory.
 
 The proposed default for signed builds is always on. This preserves evidence
