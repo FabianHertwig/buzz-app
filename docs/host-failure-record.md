@@ -1,7 +1,8 @@
 # Host failure record
 
-The desktop host keeps a local record so you can see which failures preceded a
-restart. The record works while performance capture is off.
+The host failure record is off by default. On a signed macOS Beta build, set
+`BUZZ_HOST_FAILURE_RECORD=1` in the app process environment at launch to keep a
+local record of failures. It works independently of performance capture.
 
 ## What the file contains
 
@@ -58,19 +59,22 @@ local agent with shell access under the same account. OS administrators and
 accounts granted access by filesystem policy may also have access. Windows uses the access control inherited from the
 account's app data directory.
 
-Stable and Beta builds share the same bundle identifier and app data directory.
-When both hosts include the recorder, the first to acquire the file lease
-keeps the record. The second prints one line to standard error and continues
-without recording for that run. [Release channels](releases.md#distributor-channel-selection)
+Stable and Beta builds can share the same bundle identifier and app data
+directory. If two opted-in Beta hosts share that directory, the first to
+acquire the file lease keeps the record. The second prints one line to
+standard error and continues without recording for that run. [Release channels](releases.md#distributor-channel-selection)
 
 If the saved record is something other than a regular file, or its Unix
 permission bits differ from `0600`, the host leaves it in place and disables
 recording for that run. The host prints `Could not start the host failure record`
 to standard error. There is no in-app signal or automatic repair.
 
-The proposed default for signed builds is always on. This preserves evidence
-of unexpected failures before anyone starts a capture. The host keeps the data
-on the device and has no app, plugin or agent command to fetch it. To share it,
-the desktop account holder or someone with file access must copy it. The
-timestamps may reveal when the app was in use. Security review must approve
-the default or require a consent setting before release.
+The host reads the opt-in at startup. The packaged version must have a
+`beta.N` prerelease with a positive integer `N`. macOS then verifies the running
+app's Apple Developer ID signature. Stable, preview, development, unsigned
+and other platform builds cannot enable the recorder with the launch flag.
+With recording off, the host leaves existing files alone and starts no writer.
+
+The record stays on the device. The app provides no command to fetch it. To
+share it, the desktop account holder or someone with file access must copy
+it. The timestamps may reveal when the app was in use.

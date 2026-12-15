@@ -21,15 +21,7 @@ pub(crate) async fn web_inspector<R: tauri::Runtime>(
         // same custom protocol as release bundles.
         let development = tauri::is_dev() || cfg!(debug_assertions);
         let version = &webview.app_handle().package_info().version;
-        let beta = version
-            .pre
-            .as_str()
-            .strip_prefix("beta.")
-            .is_some_and(|number| {
-                !number.is_empty()
-                    && !number.starts_with('0')
-                    && number.bytes().all(|b| b.is_ascii_digit())
-            });
+        let beta = crate::release_version::is_beta(version.pre.as_str());
         if development || beta {
             let (send, receive) = tokio::sync::oneshot::channel();
             webview

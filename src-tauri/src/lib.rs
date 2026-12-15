@@ -113,6 +113,7 @@ mod relaunch;
 mod relay;
 mod relay_admin;
 mod relay_policy;
+mod release_version;
 mod saved_downloads;
 mod sign_out;
 mod speech;
@@ -1145,10 +1146,7 @@ pub fn run() {
         .manage(federated_identity::access::Registrations::default())
         .manage(federated_identity::socket::Sockets::default())
         .setup(move |app| {
-            match app.path().app_data_dir() {
-                Ok(directory) if failure_record::start(&directory).is_ok() => {}
-                _ => eprintln!("Could not start the host failure record"),
-            }
+            failure_record::start(app);
             #[cfg(target_os = "linux")]
             {
                 use gtk::prelude::GtkSettingsExt;

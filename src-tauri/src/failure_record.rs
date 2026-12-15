@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -331,7 +332,64 @@ fn lock<T>(mutex: &Mutex<T>, wait: bool) -> Option<MutexGuard<'_, T>> {
     }
 }
 
-pub(crate) fn start(directory: &Path) -> io::Result<()> {
+const OPT_IN: &str = "BUZZ_HOST_FAILURE_RECORD";
+
+pub(crate) fn start<R: tauri::Runtime>(app: &tauri::App<R>) {
+    use tauri::Manager;
+
+    if !cfg!(target_os = "macos") || tauri::is_dev() || cfg!(debug_assertions) {
+        return;
+    }
+    let result = start_if_allowed(
+        app.package_info().version.pre.as_str(),
+        std::env::var_os(OPT_IN).as_deref(),
+        has_developer_id_signature,
+        || {
+            let directory = app.path().app_data_dir().map_err(io::Error::other)?;
+            start_at(&directory)
+        },
+    );
+    if result.is_err() {
+        eprintln!("Could not start the host failure record");
+    }
+}
+
+fn start_if_allowed(
+    prerelease: &str,
+    opt_in: Option<&OsStr>,
+    signed: impl FnOnce() -> bool,
+    start: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if opt_in == Some(OsStr::new("1")) && crate::release_version::is_beta(prerelease) && signed() {
+        return start();
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn has_developer_id_signature() -> bool {
+    use security_framework::os::macos::code_signing::{Flags, SecCode, SecRequirement};
+
+    // Check the running code. A local release build can set a Beta version too.
+    let Ok(requirement) = concat!(
+        "anchor apple generic ",
+        "and certificate 1[field.1.2.840.113635.100.6.2.6] exists ",
+        "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
+    )
+    .parse::<SecRequirement>() else {
+        return false;
+    };
+    SecCode::for_self(Flags::NONE)
+        .and_then(|code| code.check_validity(Flags::NONE, &requirement))
+        .is_ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn has_developer_id_signature() -> bool {
+    false
+}
+
+fn start_at(directory: &Path) -> io::Result<()> {
     if RECORD.get().is_some() || RECORD.set(Record::open(directory)?).is_err() {
         return Ok(());
     }
@@ -384,6 +442,50 @@ mod tests {
             last_ms: at,
             count: 1,
         }
+    }
+
+    #[test]
+    fn disabled_launches_never_enter_writer_setup() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("app-data");
+        start_if_allowed("beta.1", None, || true, || start_at(&path)).unwrap();
+        assert!(!path.exists());
+        assert!(RECORD.get().is_none());
+
+        let flag = Some(OsStr::new("1"));
+        for (prerelease, opt_in) in [
+            ("beta.1", None),
+            ("beta.1", Some(OsStr::new("0"))),
+            ("", flag),
+            ("preview.1", flag),
+            ("beta.0", flag),
+        ] {
+            start_if_allowed(
+                prerelease,
+                opt_in,
+                || panic!("disabled launches must not validate the signature"),
+                || panic!("disabled launches must not start the writer"),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn only_an_opted_in_beta_with_a_valid_signature_reaches_setup() {
+        let started = std::cell::Cell::new(false);
+        let flag = Some(OsStr::new("1"));
+        start_if_allowed("beta.1", flag, || false, || panic!("unsigned build")).unwrap();
+        start_if_allowed(
+            "beta.12",
+            flag,
+            || true,
+            || {
+                started.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(started.get());
     }
 
     #[test]
