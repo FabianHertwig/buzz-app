@@ -19,6 +19,7 @@ import { agentSigner } from "./agent-signer";
 import { watchArchive } from "./archive-watch";
 import { readConfig } from "./config-reader";
 import { AgentStore, StoreLocked } from "./agent-store";
+import { attentionOnRelay } from "./attention-storage";
 import { fileStorage } from "./file-storage";
 import { fileStore } from "./file-store";
 import { type HostedAgent, headlessNative } from "./native";
@@ -89,6 +90,11 @@ export async function run(root: string) {
   });
   ctx.provide("navigation", { open: () => {}, dismiss: () => {} });
   const native = headlessNative(() => agents, root);
+  const state = fileStore(join(root, "state.json"));
+  await attentionOnRelay(
+    state,
+    agents.map((agent) => agent.pubkey),
+  );
   /** Each agent's config reader binding, by pubkey. */
   const bindings = new Map<string, () => AgentBinding>();
   const service = new AgentsService(
@@ -100,7 +106,7 @@ export async function run(root: string) {
       open: () => undefined,
     },
     native,
-    fileStore(join(root, "state.json")),
+    state,
     () => Promise.reject(new Error("Agents are paired from the Buzz app")),
     undefined,
     undefined,
@@ -126,6 +132,15 @@ export async function run(root: string) {
     config.setTeams(owner, community, [...teams.values()]);
   };
   await service.refresh();
+  // Attention runs only while a plugin controls it, as the Attention plugin
+  // does on the desktop: watches, timers and their tools for every harness.
+  ctx
+    .extend({ pluginOwner: bundledOwner({ id: "buzz.watching" }) } as never)
+    .plugin({
+      name: "buzz.watching",
+      inject: ["agents"],
+      apply: (scope: Context) => scope.agents.controlAttention(),
+    });
   for (const [id, harness] of [
     ["buzz.goose", goose],
     ["buzz.codex", codex],
