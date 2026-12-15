@@ -300,6 +300,11 @@ export interface ReadTransport {
   readVerifiedProfileAuthority?(
     signal: AbortSignal,
   ): Promise<VerifiedProfileAuthority | null>;
+  /** One flag per requested public key, in the original order. */
+  profileVerification?(
+    subjects: readonly string[],
+    signal: AbortSignal,
+  ): Promise<unknown>;
   /** Purpose-bound authoritative recency, verified and max 128 channel IDs. */
   channelActivity?(
     channelIds: readonly string[],

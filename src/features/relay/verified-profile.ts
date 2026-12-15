@@ -3,6 +3,29 @@ import { hasEventProof, type RelayEvent } from "./events.ts";
 
 export const VERIFIED_PROFILE_KIND = 30382;
 export const VERIFIED_PROFILE_BATCH = 128;
+export const VERIFICATION_SUMMARY_MAX = 10_240;
+
+/** Only a complete response from this community can establish a negative.
+ * This summary is for filtering, never for rendering verified names. */
+export function verifiedSubjects(
+  subjects: readonly string[],
+  authority: string,
+  result: unknown,
+): ReadonlySet<string> | undefined {
+  if (
+    !result ||
+    typeof result !== "object" ||
+    !("authority" in result) ||
+    result.authority !== authority ||
+    !("verified" in result) ||
+    typeof result.verified !== "string"
+  )
+    return;
+  const flags = result.verified;
+  if (flags.length !== subjects.length || /[^01]/.test(flags)) return;
+  return new Set(subjects.filter((_, index) => flags[index] === "1"));
+}
+
 /** Live verified-profile syncs one connection admits: enough batches for the
  * largest profile directory, in their own pool so artifact syncs keep theirs. */
 export const VERIFIED_PROFILE_MAX_SYNCS = Math.ceil(
@@ -17,6 +40,8 @@ export type VerifiedProfileAuthority = Readonly<{
   /** People search also returns each found person's head (NIP-11
    * `public_profile.searchable`), so a missing one means there is none. */
   searchable?: true;
+  /** One bounded read can check every subject without loading their names. */
+  verificationSummary?: true;
 }>;
 
 export type VerifiedProfile = Readonly<{
@@ -63,6 +88,9 @@ export function verifiedProfileDiscovery(
   return Object.freeze({
     pubkey: info.self,
     multipleIssuers: fields.multiple_issuers,
+    ...(fields.verification_summary === true
+      ? { verificationSummary: true as const }
+      : {}),
     ...(fields.searchable === true ? { searchable: true as const } : {}),
   });
 }

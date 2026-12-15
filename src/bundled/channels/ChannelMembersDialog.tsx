@@ -85,6 +85,7 @@ import { SplitButton } from "../../shared/design-system/ui/SplitButton";
 import {
   MenuGroup,
   MenuGroupLabel,
+  MenuSection,
   MenuItem,
   MenuRoot,
   MenuTrigger,
@@ -116,6 +117,7 @@ import {
   memberAccessLabel,
 } from "./MemberAdministration";
 import type { MemberRole } from "../../features/channel-members/administration-protocol";
+import { useMemberVerification } from "../../features/channel-members/useMemberVerification";
 import { useMemberSearch } from "./useMemberSearch";
 import { useMemberOwners } from "./useMemberOwners";
 import { useSoloShare } from "./useSoloShare";
@@ -135,6 +137,36 @@ const accessFilterLabel = (role: MemberRole | undefined) =>
   role === undefined || role === "unknown"
     ? undefined
     : memberAccessLabel(role);
+
+function MemberFilterSection({
+  label,
+  value,
+  onChange,
+  total,
+  choices,
+}: {
+  label: string;
+  value: string;
+  onChange(value: string): void;
+  total: number;
+  choices: { name: string; count: number }[];
+}) {
+  return (
+    <MenuSection>
+      <MenuGroupLabel>{label}</MenuGroupLabel>
+      <MenuRadioGroup value={value} onValueChange={onChange}>
+        <MenuRadioItem value="All" closeOnClick>
+          {`Any ${label.toLowerCase()} · ${total}`}
+        </MenuRadioItem>
+        {choices.map(({ name, count }) => (
+          <MenuRadioItem key={name} value={name} closeOnClick>
+            {`${name} · ${count}`}
+          </MenuRadioItem>
+        ))}
+      </MenuRadioGroup>
+    </MenuSection>
+  );
+}
 
 const additionRoles = [
   {
@@ -834,6 +866,7 @@ export function ChannelMembersDialog({
   const [query, setQuery] = useState("");
   const [selectedGroup, setSelectedGroup] = useState<string>();
   const [selectedAccess, setSelectedAccess] = useState("All");
+  const [selectedVerification, setSelectedVerification] = useState("All");
   const [directAdditions, setDirectAdditions] = useState<
     Record<string, { pending: boolean; error?: string }>
   >({});
@@ -1084,6 +1117,12 @@ export function ChannelMembersDialog({
   )
     busy.add(administration.operation.change.pubkey);
   const profileGeneration = useProfileGeneration(session.profiles);
+  const verifiedMembers = useMemberVerification(
+    session,
+    channel && !channel.cached && !rosterBusy && !rosterError ? memberKey : "",
+    largeRoster,
+    profileGeneration,
+  );
   const namesBusy =
     namesSettledFor?.session !== session ||
     namesSettledFor?.memberKey !== memberKey;
@@ -1280,6 +1319,15 @@ export function ChannelMembersDialog({
     selectedAccess !== accessFilter
   )
     setSelectedAccess(accessFilter);
+  const verificationFilter =
+    query.length === 0 && verifiedMembers ? selectedVerification : "All";
+  if (selectedVerification !== verificationFilter)
+    setSelectedVerification(verificationFilter);
+  const filterSummary =
+    [accessFilter, verificationFilter]
+      .filter((value) => value !== "All")
+      .join(", ") || "All";
+  const narrowed = text.length > 0 || filterSummary !== "All";
   const currentGroups = useMemo(
     () =>
       ["People", "Agents"].map((name) => {
@@ -1371,18 +1419,19 @@ export function ChannelMembersDialog({
       partitionedGroups.map((group) => ({
         name: group.name,
         count: group.keys.length,
-        keys:
-          !text && accessFilter === "All"
-            ? group.keys
-            : group.keys.filter(
-                (key) =>
-                  matches(
-                    key,
-                    memberLabelsLower.get(key) ??
-                      memberLabel(key).toLowerCase(),
-                  ) &&
-                  (accessFilter === "All" || accessOf(key) === accessFilter),
-              ),
+        keys: !narrowed
+          ? group.keys
+          : group.keys.filter(
+              (key) =>
+                matches(
+                  key,
+                  memberLabelsLower.get(key) ?? memberLabel(key).toLowerCase(),
+                ) &&
+                (accessFilter === "All" || accessOf(key) === accessFilter) &&
+                (verificationFilter === "All" ||
+                  verifiedMembers?.has(key) ===
+                    (verificationFilter === "Verified")),
+            ),
       })),
     [
       partitionedGroups,
@@ -1392,10 +1441,12 @@ export function ChannelMembersDialog({
       searchVerified,
       memberLabelsLower,
       accessFilter,
+      verificationFilter,
+      verifiedMembers,
+      narrowed,
       roles,
     ],
   );
-  const narrowed = text.length > 0 || accessFilter !== "All";
   const presentGroups = groups.filter((group) => group.count > 0);
   const memberGroup = presentGroups.some(
     (group) => group.name === selectedGroup,
@@ -1411,7 +1462,6 @@ export function ChannelMembersDialog({
     setSelectedGroup(memberGroup);
   const showTabs = !initialLoading && presentGroups.length > 1;
   const accessChoices = rolesSettled && accessGroups.length > 1;
-  const filterSummary = accessFilter;
   const filteredGroups = useMemo(
     () =>
       groups.filter(
@@ -1429,11 +1479,11 @@ export function ChannelMembersDialog({
   }, [listedOrder]);
   const [memberPages, setMemberPages] = useState({
     text,
-    accessFilter,
+    filterSummary,
     pages: {} as Record<string, number>,
   });
   let pages =
-    memberPages.text === text && memberPages.accessFilter === accessFilter
+    memberPages.text === text && memberPages.filterSummary === filterSummary
       ? memberPages.pages
       : {};
   for (const group of groups) {
@@ -1445,7 +1495,7 @@ export function ChannelMembersDialog({
       pages = { ...pages, [group.name]: lastPage };
   }
   if (pages !== memberPages.pages)
-    setMemberPages({ text, accessFilter, pages });
+    setMemberPages({ text, filterSummary, pages });
   const pendingMemberPage = useRef<string | null>(null);
   useLayoutEffect(() => {
     const group = pendingMemberPage.current;
@@ -1469,7 +1519,7 @@ export function ChannelMembersDialog({
     pendingMemberPage.current = group;
     setMemberPages({
       text,
-      accessFilter,
+      filterSummary,
       pages: { ...pages, [group]: page },
     });
   };
@@ -1902,6 +1952,7 @@ export function ChannelMembersDialog({
         ) {
           setQuery("");
           setSelectedAccess("All");
+          setSelectedVerification("All");
           setNotice(`${name} added.`);
         }
         return;
@@ -1953,6 +2004,7 @@ export function ChannelMembersDialog({
             }));
             setQuery("");
             setSelectedAccess("All");
+            setSelectedVerification("All");
           }
           // Without history, or into a DM these people already have: go there.
           if (destination !== channelId) {
@@ -2328,13 +2380,16 @@ export function ChannelMembersDialog({
           setQuery(value);
           if (value.length > 0) {
             setSelectedAccess("All");
+            setSelectedVerification("All");
           }
         }}
         onKeyDown={(event) => {
           highlight.keyDown(event);
         }}
         trailing={
-          !initialLoading && query.length === 0 && accessChoices ? (
+          !initialLoading &&
+          query.length === 0 &&
+          (accessChoices || verifiedMembers) ? (
             <MenuRoot>
               <MenuTrigger
                 render={
@@ -2348,32 +2403,34 @@ export function ChannelMembersDialog({
               />
               <MenuPopup align="end">
                 {accessChoices && (
-                  <MenuGroup>
-                    <MenuGroupLabel>Access</MenuGroupLabel>
-                    <MenuRadioGroup
-                      value={accessFilter}
-                      onValueChange={(value) => {
-                        setSelectedAccess(value);
-                        if (scrollport.current)
-                          scrollport.current.scrollTop = 0;
-                      }}
-                    >
-                      {[
-                        { name: "All", count: members.size },
-                        ...accessGroups,
-                      ].map((group) => (
-                        <MenuRadioItem
-                          key={group.name}
-                          value={group.name}
-                          closeOnClick
-                        >
-                          {group.name === "All"
-                            ? `Any access · ${group.count}`
-                            : `${group.name} · ${group.count}`}
-                        </MenuRadioItem>
-                      ))}
-                    </MenuRadioGroup>
-                  </MenuGroup>
+                  <MemberFilterSection
+                    label="Access"
+                    value={accessFilter}
+                    total={members.size}
+                    choices={accessGroups}
+                    onChange={(value) => {
+                      setSelectedAccess(value);
+                      if (scrollport.current) scrollport.current.scrollTop = 0;
+                    }}
+                  />
+                )}
+                {verifiedMembers && (
+                  <MemberFilterSection
+                    label="Verification"
+                    value={verificationFilter}
+                    total={members.size}
+                    choices={[
+                      { name: "Verified", count: verifiedMembers.size },
+                      {
+                        name: "Not verified",
+                        count: members.size - verifiedMembers.size,
+                      },
+                    ]}
+                    onChange={(value) => {
+                      setSelectedVerification(value);
+                      if (scrollport.current) scrollport.current.scrollTop = 0;
+                    }}
+                  />
                 )}
               </MenuPopup>
             </MenuRoot>
@@ -2787,7 +2844,7 @@ export function ChannelMembersDialog({
                     >
                       {query
                         ? "No members match your search."
-                        : accessFilter !== "All"
+                        : narrowed
                           ? "No members match this filter."
                           : "No members to show."}
                     </p>

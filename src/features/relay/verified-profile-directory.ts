@@ -111,6 +111,7 @@ export function createVerifiedProfileDirectory(
           !enabled ||
           authority?.pubkey !== next.pubkey ||
           authority.multipleIssuers !== next.multipleIssuers ||
+          authority.verificationSummary !== next.verificationSummary ||
           authority.searchable !== next.searchable
         )
           authority = { ...next };

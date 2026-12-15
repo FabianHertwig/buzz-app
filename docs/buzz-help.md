@@ -398,6 +398,9 @@ if that desktop app is up and running.
   review again.
 - **Channels** are open (anyone can find and join them) or private (invite
   only). The member avatars in the header manage members, access and roles.
+  When the community has checked the entire member list, use **Filter members**
+  → **Verification** to see **Verified** or **Not verified** members. This
+  describes profile verification. It doesn't indicate activity or current access.
   Archived channels are read-only, and owners and admins can unarchive them.
 - **Workspaces.** Drag conversations in, or use **Move to…**. A workspace can
   set the folders and default agents for new chats started in it. Your own

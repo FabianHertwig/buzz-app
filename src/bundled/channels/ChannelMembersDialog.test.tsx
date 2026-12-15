@@ -20,8 +20,14 @@ import { npubEncode } from "nostr-tools/nip19";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { formatPublicKey } from "../../shared/identity/public-key";
-import type { LiveCallbacks } from "../../features/relay/live";
-import type { DirectMessageHistory } from "../../features/relay/transport";
+import type {
+  LiveCallbacks,
+  LiveSubscription,
+} from "../../features/relay/live";
+import type {
+  DirectMessageHistory,
+  ReadTransport,
+} from "../../features/relay/transport";
 import { createRelaySession } from "../../features/relay/session";
 import type { VerifiedProfileAuthority } from "../../features/relay/verified-profile";
 import {
@@ -126,6 +132,8 @@ async function setup(
     communities?: CommunityReader;
     relay?: ReturnType<typeof keypair>;
     verifiedProfiles?: VerifiedProfileAuthority;
+    syncVerifiedProfiles?: LiveSubscription["syncVerifiedProfiles"];
+    profileVerification?: ReadTransport["profileVerification"];
     visibility?: "private" | "public";
     joinRole?: "member" | "guest";
     /** Lets the viewer add to DMs; a person added without history lands in
@@ -331,8 +339,18 @@ async function setup(
       query,
       subscribe: (callbacks) => {
         live = callbacks;
-        return { update() {}, retry() {}, dispose() {} };
+        return {
+          update() {},
+          retry() {},
+          dispose() {},
+          ...(options.syncVerifiedProfiles
+            ? { syncVerifiedProfiles: options.syncVerifiedProfiles }
+            : {}),
+        };
       },
+      ...(options.profileVerification
+        ? { profileVerification: options.profileVerification }
+        : {}),
       ...(options.searchProfiles
         ? { searchProfiles: options.searchProfiles }
         : {}),
@@ -4400,3 +4418,104 @@ it.each([0, 75])(
     ).not.toBeInTheDocument();
   },
 );
+
+it("offers verification only after the last member is checked, even without a profile", async () => {
+  const relay = keypair();
+  const finish = new Set<() => void>();
+  const t = await setup("stream", false, false, undefined, undefined, {
+    relay,
+    extraMembers: 1,
+    verifiedProfiles: { pubkey: relay.pubkey, multipleIssuers: false },
+    syncVerifiedProfiles(filter, sink) {
+      const done = () => {
+        if (filter["#d"].includes(t.viewer.pubkey)) {
+          sink.event(
+            eventDto(
+              signed(relay, {
+                kind: 30382,
+                created_at: 1000000,
+                content: "",
+                tags: [
+                  ["d", t.viewer.pubkey],
+                  ["p", t.viewer.pubkey],
+                  ["active", "true"],
+                  ["display_name", "Carl"],
+                  ["username", "carl"],
+                  ["issuer_label", "Example"],
+                  ["verified_at", "1000000"],
+                ],
+              }),
+            ),
+          );
+        }
+        sink.eose();
+      };
+      finish.add(done);
+      return () => finish.delete(done);
+    },
+  });
+  const filter = { name: /^Filter members:/ };
+  expect(screen.queryByRole("button", filter)).toBeNull();
+  await act(async () => {
+    for (const done of finish) done();
+  });
+  await t.user.click(await screen.findByRole("button", filter));
+  expect(
+    await screen.findByRole("menuitemradio", { name: "Verified · 1" }),
+  ).toBeVisible();
+  await t.user.click(
+    screen.getByRole("menuitemradio", { name: "Not verified · 1" }),
+  );
+  expect(within(memberData()).getAllByRole("listitem")).toHaveLength(1);
+  expect(screen.queryByText(/Carl \(you\)/)).toBeNull();
+  await t.user.type(screen.getByRole("searchbox"), "Carl");
+  expect(screen.queryByRole("button", filter)).toBeNull();
+  await t.user.clear(screen.getByRole("searchbox"));
+  expect(screen.getByRole("button", filter)).toHaveAccessibleName(
+    "Filter members: All",
+  );
+  t.dispose();
+});
+
+it("filters beyond page one and drops verification when the roster changes", async () => {
+  const relay = keypair();
+  const others = Array.from({ length: 60 }, (_, i) =>
+    (i + 10000).toString(16).padStart(64, "0"),
+  ).sort((a, b) =>
+    (formatPublicKey(a) ?? "").localeCompare(formatPublicKey(b) ?? ""),
+  );
+  const last = others.pop();
+  if (!last) throw new Error("Missing last member");
+  const t = await setup("stream", false, false, undefined, undefined, {
+    relay,
+    extraMembers: 60,
+    verifiedProfiles: {
+      pubkey: relay.pubkey,
+      multipleIssuers: false,
+      verificationSummary: true,
+    },
+    profileVerification: async (keys) => ({
+      authority: relay.pubkey,
+      verified: keys.includes(last)
+        ? keys.map((key) => (key === last ? "1" : "0")).join("")
+        : "0",
+    }),
+  });
+  const filter = { name: /^Filter members:/ };
+  expect(memberData()).not.toHaveTextContent(formatPublicKey(last) ?? last);
+  await t.user.click(await screen.findByRole("button", filter));
+  expect(
+    await screen.findByRole("menuitemradio", { name: "Not verified · 60" }),
+  ).toBeVisible();
+  await t.user.click(
+    screen.getByRole("menuitemradio", { name: "Verified · 1" }),
+  );
+  expect(within(memberData()).getAllByRole("listitem")).toHaveLength(1);
+  expect(memberData()).toHaveTextContent(formatPublicKey(last) ?? last);
+  await act(async () => t.replaceRoster([t.viewer.pubkey, ...others]));
+  await vi.waitFor(() =>
+    expect(screen.queryByRole("button", filter)).toBeNull(),
+  );
+  expect(within(memberData()).getAllByRole("listitem")).toHaveLength(50);
+  t.dispose();
+});

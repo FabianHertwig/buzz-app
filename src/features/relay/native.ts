@@ -149,6 +149,7 @@ const ACTIVITY_READ = `${ACTIVITY_API_BASE}/me/activity?`;
 const CANCELLABLE_READS = new Set([
   "/query",
   "/profiles/search",
+  "/buzz/v1/profiles/verification",
   "/gifs/search",
 ]);
 
@@ -1183,6 +1184,25 @@ export async function connectNativeTransport(
           },
         }
       : {}),
+    async profileVerification(subjects, signal) {
+      const response = await admitSignedRequest(
+        origin,
+        transport.viewer,
+        () =>
+          nativeRelayRequest(
+            origin,
+            "/buzz/v1/profiles/verification",
+            { subjects },
+            signal,
+          ),
+        signal,
+        undefined,
+        "read",
+      );
+      signal.throwIfAborted();
+      if (!response.ok) throw new Error((await readApiFailure(response)).error);
+      return response.json();
+    },
     async channelActivity(channelIds, signal) {
       if (
         channelIds.length < 1 ||

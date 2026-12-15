@@ -23,7 +23,12 @@ fn routes_cannot_retarget_credentials_or_expand_http_access() {
     ] {
         assert!(request_url("https://relay.test", path, "POST").is_err());
     }
-    for path in ["/gifs/search", "/profiles/search", "/api/invites/revoke"] {
+    for path in [
+        "/gifs/search",
+        "/profiles/search",
+        "/buzz/v1/profiles/verification",
+        "/api/invites/revoke",
+    ] {
         assert!(request_url("https://relay.test", path, "POST").is_ok());
         assert!(request_url("https://relay.test", path, "GET").is_err());
     }

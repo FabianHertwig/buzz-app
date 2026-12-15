@@ -2312,3 +2312,45 @@ it("a relay /buzz/v1 refusal keeps its status and code natively; a rate limit pa
   await expect(read()).rejects.toBeInstanceOf(ApiPaused);
   expect(requests).toHaveLength(sent);
 });
+
+it("binds roster verification to the advertised relay and every requested key", async () => {
+  discovery = {
+    federated_identity: {
+      public_profile: {
+        kind: 30382,
+        multiple_issuers: false,
+        verification_summary: true,
+      },
+    },
+  };
+  const transport = await connectNativeTransport("https://verification.test");
+  const owner = createRelaySession(transport, {
+    outboxStorage: { load: () => [], save: () => {} },
+  });
+  try {
+    const subjects = [viewer.pubkey, keypair().pubkey];
+    const read = () =>
+      owner.session.profileVerification?.(
+        subjects,
+        new AbortController().signal,
+      );
+    let body = { authority: relay.pubkey, verified: "01" };
+    respond = () => ({ body });
+    expect(await read()).toEqual(new Set([subjects[1]]));
+    expect(requests).toContainEqual(
+      expect.objectContaining({
+        path: "/buzz/v1/profiles/verification",
+        method: "POST",
+        body: JSON.stringify({ subjects }),
+      }),
+    );
+    for (const verified of ["1", "0?", "011"]) {
+      body = { authority: relay.pubkey, verified };
+      expect(await read()).toBeUndefined();
+    }
+    body = { authority: viewer.pubkey, verified: "11" };
+    expect(await read()).toBeUndefined();
+  } finally {
+    owner.dispose();
+  }
+});

@@ -1,3 +1,4 @@
+import { verifiedSubjects, VERIFICATION_SUMMARY_MAX } from "./verified-profile";
 import { threadReference } from "./thread-reference";
 import type { LocalAgentSource } from "../agents/local-activity";
 // FOUNDATION: One relay session owns reads, local intent, delivery and shared views.
@@ -4245,6 +4246,32 @@ export function createRelaySession(
       transport?.media(url, size, channel),
     /** A plugin may request writes from this same interface when the host supports them. */
     outbox: writes?.outbox,
+    /** Filter evidence only. A summary never supplies profile names or badges. */
+    profileVerification:
+      transport?.profileVerification && !options.cachedOnly
+        ? async (subjects: readonly string[], signal: AbortSignal) => {
+            const authority = profiles.queries.verifiedAuthority?.();
+            if (
+              !authority?.verificationSummary ||
+              !subjects.length ||
+              subjects.length > VERIFICATION_SUMMARY_MAX
+            )
+              return;
+            const epoch = accessEpoch;
+            const result = await transport.profileVerification?.(
+              subjects,
+              AbortSignal.any([signal, lifetime.signal]),
+            );
+            if (
+              epoch !== accessEpoch ||
+              signal.aborted ||
+              lifetime.signal.aborted ||
+              profiles.queries.verifiedAuthority?.() !== authority
+            )
+              return;
+            return verifiedSubjects(subjects, authority.pubkey, result);
+          }
+        : undefined,
     /** People by profile name only; see `createProfileSearch`. */
     searchProfiles: (query: string, settings: ProfileSearchOptions) =>
       finiteRead(undefined, settings, (signal) =>

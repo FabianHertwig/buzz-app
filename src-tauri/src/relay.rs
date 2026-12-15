@@ -105,6 +105,7 @@ fn request_url(community: &str, path: &str, method: &str) -> Result<Url> {
                 | "/api/invites/accept-policy"
                 | "/gifs/search"
                 | "/profiles/search"
+                | "/buzz/v1/profiles/verification"
         ),
         _ => false,
     };
@@ -686,7 +687,10 @@ const CANCELLED_READ: u16 = 499;
 /// have reached the relay, so it is never cancelled. Mirrors `nativeRelayRequest`.
 fn cancellable_read(method: &str, path: &str) -> bool {
     match method {
-        "POST" => matches!(path, "/query" | "/profiles/search" | "/gifs/search"),
+        "POST" => matches!(
+            path,
+            "/query" | "/profiles/search" | "/buzz/v1/profiles/verification" | "/gifs/search"
+        ),
         "GET" => activity_read(path),
         _ => false,
     }
