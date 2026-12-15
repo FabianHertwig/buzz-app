@@ -71,9 +71,21 @@ to standard error. There is no in-app signal or automatic repair.
 
 The host reads the opt-in at startup. The packaged version must have a
 `beta.N` prerelease with a positive integer `N`. macOS then verifies the running
-app's Apple Developer ID signature. Stable, preview, development, unsigned
+app's Apple Developer ID signature. The check accepts any valid Developer ID
+Application signer. Stable, preview, development, unsigned
 and other platform builds cannot enable the recorder with the launch flag.
 With recording off, the host leaves existing files alone and starts no writer.
+
+To set the variable for a GUI launch, use the macOS `open --env` option with
+your installed Beta app path. Start from a closed app so macOS starts a new
+process. This example uses the default install path.
+
+```sh
+open --env BUZZ_HOST_FAILURE_RECORD=1 -a "/Applications/Buzz Beta.app"
+```
+
+The command uses the macOS `open` interface. A live GUI launch with the flag
+has yet to be tested.
 
 The record stays on the device. The app provides no command to fetch it. To
 share it, the desktop account holder or someone with file access must copy
