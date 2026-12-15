@@ -213,11 +213,44 @@ it("keeps message history stable while an agent starts and stops typing", () => 
   live.update([], { typing: [] });
   expect(renders).toBe(initial);
 
-  live.update([], { trimmed: 1 });
-  expect(renders).toBeGreaterThan(initial);
-  const afterTrim = renders;
-  live.update([], { turnsTrimmed: true });
-  expect(renders).toBeGreaterThan(afterTrim);
+  // A live step or telemetry frame rebuilds the snapshot but not the history.
+  const person = "p".repeat(64);
+  const work = (state: "working" | "stopped", step?: { tool: string }) => ({
+    agent,
+    scope: "scope",
+    channelId: "channel",
+    messageId: "request",
+    threadRootId: "request",
+    startedAt: 1,
+    state,
+    ...(step ? { step } : {}),
+  });
+  const request = message("request", person, { createdAt: 1 });
+  const update = message("update", agent, {
+    createdAt: 2,
+    audience: "agents",
+    replyParentId: "request",
+  });
+  const conversation = [request, update];
+  const view = renderHook(() => {
+    renders++;
+    return useActivityPresentation(
+      conversation,
+      live.session.agentActivity,
+      agents,
+    );
+  });
+  live.update([], { local: [work("working")] });
+  const working = view.result.current;
+  expect(working.groups[0]?.working).toBe(true);
+  const settled = renders;
+  live.update([], { local: [work("working", { tool: "Read" })] });
+  live.update([], { local: [work("working", { tool: "Edit" })] });
+  expect(renders).toBe(settled);
+  expect(view.result.current).toBe(working);
+  live.update([], { local: [work("stopped")] });
+  expect(renders).toBeGreaterThan(settled);
+  expect(view.result.current.groups[0]?.working).toBe(false);
 });
 
 it("only updates mounted activity rows in the channel that received a tool step", () => {

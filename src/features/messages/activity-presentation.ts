@@ -1,4 +1,10 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { isStableArray } from "../../shared/freeze-array.ts";
 import type { ChannelMessage } from "../relay/contracts";
 import { useChannelActivitySubscription } from "../agents/use-channel-agent-activity";
@@ -501,34 +507,84 @@ export function activityPresentation(
     bubbleAnchors,
   };
 }
+/** The channel's activity snapshot, replaced only by changes history groups
+ * can show; a live step or telemetry frame changes none of them. */
+function historyReader(
+  activity: Activity | undefined,
+  channelId: string | undefined,
+) {
+  let previous: Snapshot | undefined;
+  return () => {
+    const next =
+      channelId === undefined ? undefined : activity?.snapshot(channelId);
+    if (
+      next !== previous &&
+      (!next ||
+        !previous ||
+        previous.records !== next.records ||
+        previous.turns !== next.turns ||
+        (previous.local !== next.local &&
+          (previous.local?.length || next.local?.length)) ||
+        previous.status !== next.status ||
+        previous.trimmed !== next.trimmed ||
+        !!previous.turnsTrimmed !== !!next.turnsTrimmed)
+    )
+      previous = next;
+    return previous;
+  };
+}
+
 /** Live typing belongs to the indicators. History groups only use request evidence. */
 export function useActivityHistorySnapshot(
   activity: Activity | undefined,
   channelId: string | undefined,
 ) {
   const subscribe = useChannelActivitySubscription(activity, channelId);
-  const read = useMemo(() => {
-    let previous: Snapshot | undefined;
-    return () => {
-      const next =
-        channelId === undefined ? undefined : activity?.snapshot(channelId);
-      if (
-        next !== previous &&
-        (!next ||
-          !previous ||
-          previous.records !== next.records ||
-          previous.turns !== next.turns ||
-          (previous.local !== next.local &&
-            (previous.local?.length || next.local?.length)) ||
-          previous.status !== next.status ||
-          previous.trimmed !== next.trimmed ||
-          !!previous.turnsTrimmed !== !!next.turnsTrimmed)
-      )
-        previous = next;
-      return previous;
-    };
-  }, [activity, channelId]);
+  const read = useMemo(
+    () => historyReader(activity, channelId),
+    [activity, channelId],
+  );
   return useSyncExternalStore(subscribe, read, read);
+}
+
+/** Structural equality over what a presentation holds: arrays, maps, sets and
+ * plain records, with identical values (such as unchanged rows) equal at once. */
+function same(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || typeof b !== "object" || !a || !b) return false;
+  if (Array.isArray(a))
+    return (
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((value, index) => same(value, b[index]))
+    );
+  if (a instanceof Map)
+    return (
+      b instanceof Map &&
+      a.size === b.size &&
+      [...a].every(([key, value]) => b.has(key) && same(value, b.get(key)))
+    );
+  if (a instanceof Set)
+    return (
+      b instanceof Set && a.size === b.size && [...a].every((v) => b.has(v))
+    );
+  const plain = (value: object) => {
+    const prototype = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
+  };
+  if (!plain(a) || !plain(b)) return false;
+  const keys = Object.keys(a);
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every(
+      (key) =>
+        Object.hasOwn(b, key) &&
+        same(
+          (a as Record<string, unknown>)[key],
+          (b as Record<string, unknown>)[key],
+        ),
+    )
+  );
 }
 
 export function useActivityPresentation(
@@ -537,11 +593,24 @@ export function useActivityPresentation(
   agents: ReadonlySet<string> | undefined,
   rootId?: string,
 ) {
-  const snapshot = useActivityHistorySnapshot(activity, rows[0]?.channelId);
-  return useMemo(
-    () => activityPresentation(rows, snapshot, agents, rootId),
-    [rows, snapshot, agents, rootId],
-  );
+  const channelId = rows[0]?.channelId;
+  const subscribe = useChannelActivitySubscription(activity, channelId);
+  const shown = useRef<ReturnType<typeof activityPresentation>>(undefined);
+  const read = useMemo(() => {
+    const history = historyReader(activity, channelId);
+    let from: { snapshot: Snapshot | undefined } | undefined;
+    return () => {
+      const snapshot = history();
+      if (from?.snapshot === snapshot && shown.current) return shown.current;
+      const next = activityPresentation(rows, snapshot, agents, rootId);
+      from = { snapshot };
+      // A step or telemetry frame rebuilds the snapshot without changing what
+      // history shows: keep the shown value so the timeline need not render.
+      if (!shown.current || !same(shown.current, next)) shown.current = next;
+      return shown.current;
+    };
+  }, [activity, channelId, rows, agents, rootId]);
+  return useSyncExternalStore(subscribe, read, read);
 }
 
 /** Each activity projection allocates fresh row values. Reuse the previous ones
