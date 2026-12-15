@@ -1104,3 +1104,56 @@ it("keeps a Bestie removal: an owner who removed theirs sets the first agent up 
   expect(type.remote.welcome.firstJoin).not.toHaveBeenCalled();
   expect(f.agents.create).not.toHaveBeenCalled();
 });
+
+const expectSetupProgressOnly = () => {
+  expect(
+    screen.getByRole("heading", { name: "Setting up your agent" }),
+  ).toBeVisible();
+  expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  for (const name of ["Create an agent", "Create agent", "Try again"])
+    expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+};
+
+it("keeps automatic first setup on progress through opening, even once its agent is selectable", async () => {
+  const type = eligibleType();
+  const created = deferred();
+  const saved = deferred();
+  const f = fixture(
+    () => saved.promise,
+    [],
+    "hosted",
+    [type],
+    async () => {
+      await created.promise;
+      return { pubkey: pollen };
+    },
+  );
+  f.mount();
+  await waitFor(() => expect(f.agents.create).toHaveBeenCalledTimes(1));
+  const pollenChoice = [{ pubkey: pollen, name: "Pollen", managed: true }];
+  act(() => f.update({ selectable: pollenChoice, identities: pollenChoice }));
+  expectSetupProgressOnly();
+  await act(async () => created.resolve());
+  await waitFor(() =>
+    expect(f.session.mainAgent?.write).toHaveBeenCalledWith(pollen),
+  );
+  expectSetupProgressOnly();
+  expect(screen.getByRole("status")).toHaveTextContent("Opening your agent…");
+  await act(async () => saved.resolve());
+  expect(f.agents.create).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+});
+
+it("keeps automatic adoption of the provider's first agent on progress through opening", async () => {
+  const type = eligibleType(pollen);
+  const saved = deferred();
+  const f = fixture(() => saved.promise, undefined, "hosted", [type]);
+  f.mount();
+  await waitFor(() =>
+    expect(f.session.mainAgent?.write).toHaveBeenCalledWith(pollen),
+  );
+  expectSetupProgressOnly();
+  expect(screen.getByRole("status")).toHaveTextContent("Opening your agent…");
+  await act(async () => saved.resolve());
+  expect(f.agents.create).not.toHaveBeenCalled();
+});

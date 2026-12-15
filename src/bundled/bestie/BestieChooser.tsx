@@ -260,8 +260,8 @@ export function BestieChooser({
       if (known) {
         const held = await heldFirstAgent(type, known.pubkey);
         if (!held || !unchanged()) return setAutomatic("declined");
-        setAutomatic("idle");
-        return await adopt(new AdoptExistingAgent(held));
+        await adopt(new AdoptExistingAgent(held));
+        return setAutomatic("idle");
       }
       beforeCreating.current = unchanged;
       const agent = await agents
@@ -280,9 +280,9 @@ export function BestieChooser({
           if (reason instanceof AdoptExistingAgent) return reason;
           throw reason;
         });
-      setAutomatic("idle");
       if (agent instanceof AdoptExistingAgent) await adopt(agent);
       else await handOff(agent.pubkey, true, true);
+      setAutomatic("idle");
     } catch (reason) {
       setError(message(reason));
       setAutomatic("failed");
@@ -327,6 +327,8 @@ export function BestieChooser({
     hosted.status !== "none";
   const checking = automatic === "asking" || automaticFirst;
   const settingUp = automatic === "running" || automatic === "failed";
+  // Automatic setup shows only its progress until its agent opens.
+  const automaticBusy = checking || automatic === "running";
   // biome-ignore lint/correctness/useExhaustiveDependencies: setUp reads this render's state; the conditions decide when it starts.
   useEffect(() => {
     if (automaticFirst && hosted.status === "ready") void setUp(hosted.type);
@@ -367,7 +369,7 @@ export function BestieChooser({
         }
         action={
           <div className="flex w-full max-w-sm flex-col items-center gap-3">
-            {settingUp && automatic !== "failed" && (
+            {automatic === "running" && !saving && (
               <p className="m-0 text-body-sm text-muted" role="status">
                 Getting your agent ready…
               </p>
@@ -381,7 +383,7 @@ export function BestieChooser({
                   {chooseInstruction}
                 </p>
               )}
-            {(available.length > 0 || pending) && (
+            {(available.length > 0 || pending) && !automaticBusy && (
               <Combobox.Root
                 items={items}
                 value={items.find((agent) => agent.pubkey === selected) ?? null}
@@ -483,20 +485,21 @@ export function BestieChooser({
                   {firstAgent ? "Create an agent" : "Create agent"}
                 </Button>
               )}
-              {(choices.error ||
-                choices.archives.error ||
-                created ||
-                automatic === "failed") && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  loading={refreshing}
-                  disabled={saving || refreshing}
-                  onClick={() => void retry()}
-                >
-                  Try again
-                </Button>
-              )}
+              {!automaticBusy &&
+                (choices.error ||
+                  choices.archives.error ||
+                  created ||
+                  automatic === "failed") && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    loading={refreshing}
+                    disabled={saving || refreshing}
+                    onClick={() => void retry()}
+                  >
+                    Try again
+                  </Button>
+                )}
             </div>
           </div>
         }
