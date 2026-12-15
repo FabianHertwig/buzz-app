@@ -6645,12 +6645,20 @@ it.each([
     viewer: undefined,
     label: "Logan’s agent",
   },
+  // A row shown without its session keeps the owner attribution.
+  {
+    case: "read-only row",
+    forged: false,
+    viewer: undefined,
+    label: "Logan’s agent",
+    readOnly: true,
+  },
   // The viewer's own agent omits the owner attribution.
   { case: "viewer's agent", forged: false, viewer: "owner", label: undefined },
   { case: "forged owner", forged: true, viewer: undefined, label: undefined },
 ])(
   "names an agent's owner from its signed profile ($case)",
-  async ({ forged, viewer, label }) => {
+  async ({ forged, viewer, label, readOnly }) => {
     const agent = keypair();
     const owner = keypair();
     const signer = forged ? keypair() : owner;
@@ -6698,7 +6706,7 @@ it.each([
       profile: quinn,
       // Timelines pass row-selected profiles, which never include the owner.
       participantProfiles: new Map([[agent.pubkey, quinn]]),
-      session,
+      ...(readOnly ? { references: session } : { session }),
       viewer: viewer === "owner" ? owner.pubkey : row.authorId,
     });
     try {

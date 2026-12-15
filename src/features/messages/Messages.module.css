@@ -417,10 +417,13 @@ html[data-keyboard-navigation] .agentAvatarGroupItem:focus-visible {
   width: fit-content;
   max-width: 100%;
 }
-.reactions[data-populated] {
+/* Read-only reactions take the interactive row's geometry, so a row that
+   gains or loses its session keeps its height. */
+.reactions:is([data-populated], .reactionFallback) {
   padding: var(--space-half);
 }
-:where(html[data-message-density="compact"]) .reactions[data-populated] {
+:where(html[data-message-density="compact"])
+  .reactions:is([data-populated], .reactionFallback) {
   padding: var(--space-1) var(--space-half);
 }
 .reactions:empty {
@@ -434,7 +437,7 @@ html[data-keyboard-navigation] .agentAvatarGroupItem:focus-visible {
   min-width: var(--size-control-sm);
   max-width: 100%;
   padding-inline: var(--space-2);
-  height: calc(var(--size-control-sm) - var(--space-1));
+  height: var(--compact-control-size);
   font-size: var(--text-caption);
   --inline-emoji-size: 0.75rem;
   overflow: hidden;

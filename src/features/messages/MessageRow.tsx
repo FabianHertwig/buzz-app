@@ -741,8 +741,10 @@ function MessageRowContent({
   );
   const agentAuthor = !row.workflowOwnerId && avatarShape === "squircle";
   const latestDetails = latest && row.audience === "details";
+  // The owner is a name, so a row shown without its session reads it from
+  // `references` and keeps the same byline.
   const owner = useProfileOwner(
-    session,
+    references,
     // The latest details message asks even when stacked: the viewer's own
     // agent's opens whole.
     agentAuthor && (!stackPrevious || latestDetails) ? row.authorId : undefined,
@@ -751,7 +753,7 @@ function MessageRowContent({
   const ownerLabel =
     owner &&
     !stackPrevious &&
-    owner.id !== viewer &&
+    owner.id !== (viewer ?? references?.viewer) &&
     owner.profile &&
     !owner.profile.nameIsFallback
       ? `${resolveName(owner.id, owner.profile.name)}’s agent`
@@ -1761,7 +1763,7 @@ function MessageRowContent({
     fallbackReactions.length > 0 && (
       // biome-ignore lint/a11y/useSemanticElements: This groups reactions, not form fields.
       <div
-        className={`${styles.reactions} ${styles.reactionFallback}`}
+        className={`${styles.reactions} ${styles.reactionFallback} buzz-compact-controls`}
         data-message-reactions
         role="group"
         aria-label="Reactions"
