@@ -625,6 +625,7 @@ it("the channel command expands the saved destination without changing other col
         kind: "conversation",
         channelId: "new-channel",
       }),
+      { focus: "composer" },
     ),
   );
   expect(readView(scope, "channel-sidebar", null)).toMatchObject({

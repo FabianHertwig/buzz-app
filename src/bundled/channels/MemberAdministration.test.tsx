@@ -2455,6 +2455,9 @@ it("shows action feedback above the member list so a long roster cannot hide it"
   await t.user.click(
     await screen.findByRole("button", { name: /^Add Morgan \(.*\)$/ }),
   );
+  await t.user.click(
+    await screen.findByRole("button", { name: "Share history" }),
+  );
   const refusal = await screen.findByText(/blocked: you are not allowed/);
   aboveList(refusal);
   expect(
@@ -2933,6 +2936,10 @@ it("keeps grouped host recovery and its receipts with the host owner in plugin m
   expect(retry).toBeEnabled();
   refused = false;
   await t.user.click(retry);
+  expect(hostAdd).toHaveBeenCalledTimes(2);
+  await t.user.click(
+    await screen.findByRole("button", { name: "Share history" }),
+  );
   await vi.waitFor(() => expect(additions.snapshot()).toEqual([]));
   expect(hostAdd).toHaveBeenCalledTimes(4);
   for (const key of keys) {
