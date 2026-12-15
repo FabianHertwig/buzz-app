@@ -408,15 +408,25 @@ test("joined sidebar and workspace surface, real link panel and compact communit
   // Channels is required; use another page to exercise UI activation.
   const projects = pluginAction(page, "Workflows");
   const search = page.getByRole("dialog", { name: "Search Buzz", exact: true });
+  const field = search.getByRole("combobox", {
+    name: "Search Buzz",
+    exact: true,
+  });
+  // Search reopens with the query it last closed on, so the field must hold
+  // each query before its results count.
+  const query = async (text) => {
+    await expect(field).toBeFocused();
+    await field.fill(text);
+    await expect(field).toHaveValue(text);
+  };
   // Header search is inert behind Settings; close it to read the palette.
   const expectWorkflowsChoice = async (count) => {
     await closeSettings(page);
-    const choices = await pageChoices(page, "Messages");
+    const choices = await pageChoices(page);
+    await query("Messages");
     // Messages proves the Pages group rendered before counting Workflows.
     await expect(pageChoice(choices, "Messages")).toBeVisible();
-    await page
-      .getByRole("combobox", { name: "Search Buzz", exact: true })
-      .fill("Workflows");
+    await query("Workflows");
     await expect(pageChoice(choices, "Workflows")).toHaveCount(count);
     await page.keyboard.press("Escape");
     await expect(search).toHaveCount(0);
