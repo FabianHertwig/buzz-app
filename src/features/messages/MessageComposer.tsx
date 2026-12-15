@@ -3147,7 +3147,13 @@ function Composer({
         : undefined;
     const unique = [
       ...new Map(
-        recipients.map((person) => [person.pubkey, editorMention(person)]),
+        recipients.map((person) => {
+          const { explicit, ...member } = editorMention(person);
+          return [
+            person.pubkey,
+            requested === undefined ? editorMention(person) : member,
+          ];
+        }),
       ).values(),
     ];
     if (unique.length > 32) {

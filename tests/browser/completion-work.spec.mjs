@@ -315,7 +315,12 @@ test("completed, dismissed and refuted mention searches stay closed while fresh 
   expect(await searches()).not.toContainEqual(expect.stringContaining("Zed "));
 });
 
-for (const row of ["people", "supplement", "group"]) {
+for (const [row, chips, proves] of [
+  ["people", 1, true],
+  ["supplement", 2, true],
+  ["group", 1, false],
+  ["refused", 2, false],
+]) {
   test(`a ${row} row proves the owner's mention only from a person's pick`, async ({
     page,
   }) => {
@@ -323,7 +328,7 @@ for (const row of ["people", "supplement", "group"]) {
       localStorage.setItem("buzz-remember-mentioned-agents.v1", "off");
     });
     await page.goto(
-      `/tests/fixtures/mentions.html?supplement=${row === "group" ? "group" : ""}`,
+      `/tests/fixtures/mentions.html?supplement=${row === "people" || row === "supplement" ? "" : row}`,
     );
     const input = page.getByRole("textbox", { name: "Message #General" });
     await expect
@@ -341,9 +346,7 @@ for (const row of ["people", "supplement", "group"]) {
       await expect(crew).toBeVisible();
       if (trusted) await pick.click();
       else await pick.dispatchEvent("click");
-      await expect(input.locator(".inline-chip")).toHaveCount(
-        row === "supplement" ? 2 : 1,
-      );
+      await expect(input.locator(".inline-chip")).toHaveCount(chips);
       const count = await page.evaluate(
         () => window.mentionFixture.publications.length,
       );
@@ -370,13 +373,12 @@ for (const row of ["people", "supplement", "group"]) {
           ),
         )
         .toEqual([sent.id]);
-      if (!trusted) {
-        expect(await proof()).toBeNull();
-        continue;
-      }
       const latest = await proof();
-      expect(latest?.eventId).toBe(sent.id);
-      expect([...latest.recipientIds].sort()).toEqual(tagged.sort());
+      const proven = trusted && proves;
+      expect(latest?.eventId ?? null).toBe(proven ? sent.id : null);
+      expect([...(latest?.recipientIds ?? [])].sort()).toEqual(
+        proven ? tagged.sort() : [],
+      );
     }
   });
 }

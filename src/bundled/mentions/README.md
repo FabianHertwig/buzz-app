@@ -445,7 +445,7 @@ must never add anyone.
 | Outside key | Shown before sending | On send |
 | --- | --- | --- |
 | The viewer's own agent, picked in this draft, when the viewer can add members and Undo is available | Nothing; its chip looks like any mention | Add it. Wait until the relay confirms membership. Then send with it as a recipient. Once the message is out, show "Added *name* to *channel*" with Undo. |
-| Anyone else, including the viewer's own agent from a prefilled follow-up, a seeded draft or a plugin, when the viewer can add members | A muted chip and a row above the composer: "*name* isn't in this channel and won't be notified", with an "Add when I send" switch, off | Off: a reference. Nobody is added or notified. On: add them, wait until the relay confirms membership, then send with them as recipients. |
+| Anyone else, including the viewer's own agent from a group, a prefilled follow-up, a seeded draft or a plugin, when the viewer can add members | A muted chip and a row above the composer: "*name* isn't in this channel and won't be notified", with an "Add when I send" switch, off | Off: a reference. Nobody is added or notified. On: add them, wait until the relay confirms membership, then send with them as recipients. |
 | Anyone, without add-member permission | A muted chip and the same row, which says "You can't add members here" and has no switch | A reference. |
 
 Rules for the switch:
@@ -468,7 +468,10 @@ decided like a person. When the agent read is incomplete, the send reads it
 again first. A key it still does not list is decided like a person. "Picked in
 this draft" means a trusted selection in the chooser; a follow-up prefill, a
 draft seeded from history and a plugin's insertion are not picks, so a removed
-agent is never added back by pressing Enter. A composer without the owner's
+agent is never added back by pressing Enter. The recipients of a labelled
+`mentions` edit (a group) are not picks either: in channels and DMs a group
+never adds the viewer's agent by itself, and a Solo chat adds the owner's
+agents it names, as for any mention. A composer without the owner's
 member roles, such as a detached huddle composer, cannot offer Undo, so its
 own agents take the switch too.
 

@@ -812,14 +812,9 @@ it.each(["chat", "document"] as const)(
   },
 );
 
-it("a group chip's members keep `explicit` and `agent` through a saved draft, as a person chip does", () => {
-  const ann = { pubkey: "a".repeat(64), name: "Ann", explicit: true as const };
-  const bo = {
-    pubkey: "b".repeat(64),
-    name: "Bo",
-    explicit: true as const,
-    agent: true as const,
-  };
+it("a group chip's members keep `agent` through a saved draft and gain no `explicit` from a person chip of the same key", () => {
+  const ann = { pubkey: "a".repeat(64), name: "Ann" };
+  const bo = { pubkey: "b".repeat(64), name: "Bo", agent: true as const };
   const saved = mentionDraft(
     projectComposerDocument(
       doc(
@@ -829,7 +824,10 @@ it("a group chip's members keep `explicit` and `agent` through a saved draft, as
             group: { label: "Crew", members: [ann, bo] },
           }),
           schema.text(" "),
-          schema.nodes.token.create({ source: "@Ann", recipient: ann }),
+          schema.nodes.token.create({
+            source: "@Ann",
+            recipient: { ...ann, explicit: true },
+          }),
         ),
       ),
     ).draft,
@@ -844,8 +842,8 @@ it("a group chip's members keep `explicit` and `agent` through a saved draft, as
       agent,
     ]),
   ).toEqual([
-    [ann.pubkey, "Crew", true, undefined],
-    [bo.pubkey, "Crew", true, true],
+    [ann.pubkey, "Crew", undefined, undefined],
+    [bo.pubkey, "Crew", undefined, true],
     [ann.pubkey, undefined, true, undefined],
   ]);
 });
@@ -853,13 +851,7 @@ it("a group chip's members keep `explicit` and `agent` through a saved draft, as
 it("saves a group chip as its members' mentions, which a build without groups reads and saves back", () => {
   const ann = { pubkey: "a".repeat(64), name: "Ann" };
   const bo = { pubkey: "b".repeat(64), name: "Bo" };
-  const group = {
-    label: "Crew",
-    members: [ann, bo].map((person) => ({
-      ...person,
-      explicit: true as const,
-    })),
-  };
+  const group = { label: "Crew", members: [ann, bo] };
   const mention = (person: typeof ann, hint?: typeof group) => ({
     type: "token",
     attrs: {
@@ -880,11 +872,12 @@ it("saves a group chip as its members' mentions, which a build without groups re
   const reread = (draft: Parameters<typeof readComposerDocument>[0]) =>
     projectComposerDocument(
       readComposerDocument(draft, []),
-    ).draft.recipients.map(({ pubkey, label, start, end }) => [
+    ).draft.recipients.map(({ pubkey, label, start, end, explicit }) => [
       pubkey,
       label,
       start,
       end,
+      explicit,
     ]);
   const original = doc(
     paragraph(
@@ -920,8 +913,8 @@ it("saves a group chip as its members' mentions, which a build without groups re
       }),
     }),
   ).toEqual([
-    [ann.pubkey, undefined, 0, 4],
-    [bo.pubkey, undefined, 5, 8],
+    [ann.pubkey, undefined, 0, 4, undefined],
+    [bo.pubkey, undefined, 5, 8, undefined],
   ]);
   expect(
     reread({
@@ -929,7 +922,7 @@ it("saves a group chip as its members' mentions, which a build without groups re
       recipients: [{ ...ann, start: 0, end: 4 }],
       document: snapshot(mention(ann, group), { type: "text", text: " hello" }),
     }),
-  ).toEqual([[ann.pubkey, undefined, 0, 4]]);
+  ).toEqual([[ann.pubkey, undefined, 0, 4, undefined]]);
 });
 
 it("a person chip keeps `explicit` when it is rebuilt from the draft text", () => {

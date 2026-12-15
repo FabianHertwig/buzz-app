@@ -52,10 +52,17 @@ export function editorMention({
 
 export const hasHumanMentionSelection = () => humanMentionSelection;
 /** One entry per person: a group shares a span with its members, and two
- * chips can name the same person. */
+ * chips can name the same person. An explicit span decides, else the first. */
 export const distinctRecipients = <T extends MentionRecipient>(
   recipients: readonly T[],
-) => [...new Map(recipients.map((item) => [item.pubkey, item])).values()];
+) => {
+  const keys = new Map<string, T>();
+  for (const item of recipients) {
+    const seen = keys.get(item.pubkey);
+    if (!seen || (item.explicit && !seen.explicit)) keys.set(item.pubkey, item);
+  }
+  return [...keys.values()];
+};
 /** The keys the person picked in `draft`, each once. */
 export const explicitKeys = (draft: MentionDraft) =>
   distinctRecipients(draft.recipients.filter((item) => item.explicit)).map(

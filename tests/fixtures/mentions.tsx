@@ -412,7 +412,9 @@ const plugins = createPluginManager(context, {
                                 ],
                                 ...(supplement === "group"
                                   ? { label: "Crew" }
-                                  : {}),
+                                  : supplement === "refused"
+                                    ? { label: "Honey crew" }
+                                    : {}),
                               },
                             },
                           ],

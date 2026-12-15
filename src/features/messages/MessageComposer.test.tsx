@@ -287,6 +287,7 @@ function ComposerCommit() {
 }
 // StrictMode's simulated effect remount aborts a send made in that commit.
 let composerStrictMode = true;
+let composerToasts = false;
 
 function mount(
   options: Partial<MessageComposerProps> = {},
@@ -641,6 +642,7 @@ function mount(
   );
   const view = render(tree(), {
     reactStrictMode: composerStrictMode,
+    ...(composerToasts ? { wrapper: ToastProvider } : {}),
   });
   const input = () =>
     within(view.container).getByRole<ComposerInputElement>("textbox");
@@ -16220,6 +16222,100 @@ it("a person in a chip and also mentioned alone is one reference outside a DM", 
   expect(h.messages.send.mock.calls[0]?.[2]).toEqual([second.pubkey]);
   expect(h.messages.send.mock.calls[0]?.at(-1)).toEqual([first.pubkey]);
 });
+const crewAnn = { pubkey: "c".repeat(64), name: "Ann" };
+async function ownAgentInGroup(alone?: "before" | "after") {
+  const control = localAgentsFixture([
+    { ...localAgent, pubkey: first.pubkey, owner: "d".repeat(64) },
+  ]);
+  composerToasts = true;
+  onTestFinished(() => {
+    composerToasts = false;
+  });
+  const h = mount(
+    { scope: `https://relay.example.test:${"d".repeat(64)}` },
+    control,
+    undefined,
+    undefined,
+    undefined,
+    bangAnywhere,
+  );
+  const list = {
+    status: "ready",
+    channels: [
+      {
+        id: "channel",
+        channelType: "stream",
+        private: true,
+        members: ["d".repeat(64)],
+      },
+    ],
+  };
+  const add = vi.fn(async (_channel: string, pubkey: string) => {
+    list.channels[0]?.members.push(pubkey);
+  });
+  Object.assign(h.session, {
+    viewer: "d".repeat(64),
+    channels: { list: () => list, subscribeList: () => () => {} },
+    channelWrites: {
+      ...h.session.channelWrites,
+      refreshMembership: async () => list.channels[0],
+    },
+    memberAdministration: {},
+    memberAdditions: { add },
+  });
+  h.retarget({});
+  h.input().focus();
+  if (alone === "before") pick(h, first);
+  await h.user.keyboard("!Crew");
+  offerCrew(h, [first, crewAnn]);
+  await h.user.keyboard("{Enter}");
+  if (alone === "after") pick(h, first);
+  const chip = () =>
+    within(h.input()).getByRole("img", { name: /^Group Crew/ });
+  return { h, add, chip, sent: () => h.messages.send.mock.calls[0] };
+}
+it("leaves the sender's own agent in a group outside a private channel to main's row, switch off, as a reference", async () => {
+  const { h, add, chip, sent } = await ownAgentInGroup();
+  expect(h.input()).toHaveValue("@Crew ");
+  expect(addSwitch("Honey")).not.toBeChecked();
+  expect(chip()).toHaveAccessibleName(
+    "Group Crew, includes Honey and Ann, not in this channel, won't be notified",
+  );
+  fireEvent.submit(screen.getByRole("form"));
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+  expect(add).not.toHaveBeenCalled();
+  expect(sent()?.[2]).toEqual([]);
+  expect(sent()?.at(-1)).toEqual([first.pubkey, crewAnn.pubkey]);
+});
+it("adds the sender's own agent in a group once its switch is on", async () => {
+  const { h, add, sent } = await ownAgentInGroup();
+  await h.user.click(addSwitch("Honey"));
+  expect(outsideNotice()).toHaveTextContent(
+    "Honey will be added to this channel when you send. This channel is private, so they'll see its full history.",
+  );
+  fireEvent.submit(screen.getByRole("form"));
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+  expect(add.mock.calls).toEqual([["channel", first.pubkey]]);
+  expect(sent()?.[2]).toEqual([first.pubkey]);
+  expect(sent()?.at(-1)).toEqual([crewAnn.pubkey]);
+});
+it.each(["before", "after"] as const)(
+  "joins the sender's own agent picked on its own %s a group that has it, with Undo",
+  async (alone) => {
+    const { h, add, chip, sent } = await ownAgentInGroup(alone);
+    expect(
+      screen.queryByRole("switch", { name: "Add Honey when I send" }),
+    ).toBeNull();
+    expect(chip()).toHaveAccessibleName("Group Crew, includes Honey and Ann");
+    fireEvent.submit(screen.getByRole("form"));
+    await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+    expect(add.mock.calls).toEqual([["channel", first.pubkey]]);
+    expect(sent()?.[2]).toEqual([first.pubkey]);
+    expect(sent()?.at(-1)).toEqual([crewAnn.pubkey]);
+    expect(await screen.findByText(/^Added Honey to /)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Undo" })).toBeInTheDocument();
+  },
+);
 it("names a group's members and the DM it is outside when no member will be notified", async () => {
   const h = mount();
   const list = {
@@ -16238,10 +16334,7 @@ it("names a group's members and the DM it is outside when no member will be noti
     outbox: { ...h.session.outbox, supports: () => true },
   });
   h.fill("!Crew");
-  offerCrew(h, [
-    { pubkey: "c".repeat(64), name: "Ann" },
-    { pubkey: "e".repeat(64), name: "Cy" },
-  ]);
+  offerCrew(h, [crewAnn, { pubkey: "e".repeat(64), name: "Cy" }]);
   await h.user.keyboard("{Enter}");
   expect(
     within(h.input()).getByRole("img", { name: /^Group Crew/ }),

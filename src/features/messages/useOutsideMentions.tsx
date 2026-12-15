@@ -7,7 +7,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import type { ComposerSession } from "./composer-session";
-import type { MentionRecipient } from "./mention-draft";
+import { distinctRecipients, type MentionRecipient } from "./mention-draft";
 import {
   addAgentsToDirectMessage,
   allowsOutsideMentions,
@@ -167,14 +167,12 @@ export function useOutsideMentions({
       : [],
   );
   const outside = members
-    ? recipients.filter(
-        (person, index) =>
+    ? distinctRecipients(recipients).filter(
+        (person) =>
           !members.includes(person.pubkey) &&
           (!dm || person.agent || knownAgent(session, person.pubkey)) &&
           !joinsOnSend(person, own, undoable) &&
-          !elsewhere.has(person.pubkey) &&
-          recipients.findIndex((item) => item.pubkey === person.pubkey) ===
-            index,
+          !elsewhere.has(person.pubkey),
       )
     : [];
   // A person taken out of the draft forgets their choice.
@@ -253,20 +251,7 @@ export function useOutsideMentions({
   ): Promise<OutsideDecision> {
     // One decision per key: a key named twice is added once, and a pick in
     // any of its spans counts.
-    missing = [
-      ...missing
-        .reduce((keys, person) => {
-          const seen = keys.get(person.pubkey);
-          keys.set(
-            person.pubkey,
-            seen && !seen.explicit && person.explicit
-              ? person
-              : (seen ?? person),
-          );
-          return keys;
-        }, new Map<string, MentionRecipient>())
-        .values(),
-    ];
+    missing = distinctRecipients(missing);
     const channel = session.channels
       .list()
       .channels.find((item) => item.id === channelId);

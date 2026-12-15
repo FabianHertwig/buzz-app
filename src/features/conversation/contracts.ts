@@ -721,7 +721,9 @@ export type CompletionEdit =
        * `@label`. Kept only when it is letters, digits and spaces (a hyphen may
        * sit between two letters or digits) and no name in the draft reads as a
        * mention inside it; otherwise each of `mentions` is its own chip. In
-       * code only the text goes in, and a message edit adds no recipients. */
+       * code only the text goes in, and a message edit adds no recipients.
+       * Its recipients are not explicit picks, so in a channel or DM it never
+       * adds the sender's own agent by itself. */
       label?: string;
       text?: never;
       mention?: never;
