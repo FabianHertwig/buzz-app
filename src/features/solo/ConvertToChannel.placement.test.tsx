@@ -14,7 +14,7 @@ import { matchesEvent } from "../relay/projection";
 import type { RelayEvent } from "../relay/events";
 import { coordinate, kitTag, type KitRecord } from "../channel-templates/model";
 import { ConvertToChannel } from "./ConvertToChannel";
-import { SOLO_LABEL } from "./labels";
+import { FLAT_CHAT_LABEL, SOLO_LABEL } from "./labels";
 import { chatConversion } from "./conversion";
 
 const id = "11111111-1111-4111-8111-111111111111";
@@ -144,7 +144,7 @@ function fixture() {
   };
 }
 async function submit() {
-  const confirm = screen.getByRole("button", { name: "Convert to channel" });
+  const confirm = screen.getByRole("button", { name: "Turn on threads" });
   await waitFor(() => expect(confirm).toBeEnabled());
   fireEvent.click(confirm);
 }
@@ -158,6 +158,7 @@ it("converts the label and preserves both conversations’ workspace assignments
     ["h", id],
     ["name", "Work"],
     ["about", "Notes"],
+    ["t", FLAT_CHAT_LABEL],
     ["t", "label"],
   ]);
   expect(f.session.sidebarPreferences.snapshot().data?.assignments).toEqual({
@@ -169,7 +170,7 @@ it("converts the label and preserves both conversations’ workspace assignments
     name: "Work",
     description: "Notes",
     ttlSeconds: 86400,
-    labels: ["label"],
+    labels: [FLAT_CHAT_LABEL, "label"],
   });
   expect(chatConversion(f.session, id)).toBeUndefined();
 });

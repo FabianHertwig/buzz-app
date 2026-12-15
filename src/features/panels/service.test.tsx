@@ -40,6 +40,7 @@ it("independently unloads panels without removing the page or shared data", asyn
   root.provide("agents", {
     subscribe: () => () => {},
     snapshot: () => undefined,
+    addInstructions: () => {},
     addTool: () => {},
     addAttentionSource: () => {},
   });

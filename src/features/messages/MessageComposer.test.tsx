@@ -13312,7 +13312,7 @@ it("reaches each outside person's switch by keyboard: Space toggles it, Enter ne
   expect(toggle).toHaveFocus();
   // Switched on, the chip reads as a mention and the strip warns about history.
   expect(outsideNotice()).toHaveTextContent(
-    "Honey will be added to this channel when you send. This channel is private, so they'll see its full history.",
+    "Honey will be added to this channel when you send. This channel is private, so they'll see its full history, including every thread and the Canvas.",
   );
   expect(
     within(h.input()).getByRole("img", { name: "Person Honey" }),

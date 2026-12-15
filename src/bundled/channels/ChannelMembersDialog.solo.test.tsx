@@ -466,8 +466,27 @@ it("shows Public without offering Public and changes its admission to Guest", as
     "Everyone in this community will be able to read this chat’s full history and Canvas, including its workspace folders and agent instructions. People already in the chat keep their access. You won’t be able to switch back to Public here.",
   );
   expect(t.published).toEqual([]);
+  const signer = t.detailsSign.getMockImplementation();
+  if (!signer) throw new Error("Missing signer fixture");
+  let finish!: () => void;
+  const held = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  t.detailsSign.mockImplementationOnce(async (...args) => {
+    await held;
+    return signer(...args);
+  });
   await user.click(screen.getByRole("button", { name: "Change access" }));
+  const done = screen.getByRole("button", { name: "Done" });
+  try {
+    await waitFor(() => expect(done).toBeDisabled());
+    await user.keyboard("{Escape}");
+    expect(audience).toBeInTheDocument();
+  } finally {
+    finish();
+  }
   await waitFor(() => expect(audience).toBeEnabled());
+  expect(done).toBeEnabled();
   expect(audience).toHaveTextContent("View only");
   expect(t.published).toHaveLength(1);
   expect(t.published[0]).toMatchObject({ kind: 9002 });

@@ -270,7 +270,9 @@ export function useSoloShare({
     },
     confirm: () => submit(destination, confirmation),
     checkRequired,
-    busy,
+    // Dismissing Members between publication and signed readback would
+    // interrupt confirmation and leave an uncertain save on the next visit.
+    busy: busy || accessAttempt?.status === "saving",
     failed,
     destination,
     chosen,
