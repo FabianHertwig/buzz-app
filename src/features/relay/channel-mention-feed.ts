@@ -1,22 +1,16 @@
-import type { ActivityApiHost } from "./activity-api";
+import { type ActivityApiHost, activityApiSupported } from "./activity-api.ts";
 import type { RelayEvent } from "./events";
 import { channelMention } from "./channel-mention.ts";
 
+/** NIP-11 name of the opt-in `/buzz/v1` recipient evidence read. */
+export const CHANNEL_MENTIONS_EXTENSION = "buzz-v1-channel-mentions";
+
+/** Version-2 `/buzz/v1` that also lists the channel evidence addition. */
 export function channelMentionEvidenceSupported(info: unknown): boolean {
-  const v = (
-    info as {
-      buzz_v1?: {
-        version?: unknown;
-        base_path?: unknown;
-        channel_mentions?: { version?: unknown };
-      };
-    } | null
-  )?.buzz_v1;
-  return (
-    v?.version === 2 &&
-    v.base_path === "/buzz/v1" &&
-    v.channel_mentions?.version === 1
-  );
+  if (!activityApiSupported(info)) return false;
+  const names = (info as { supported_extensions?: unknown })
+    .supported_extensions;
+  return Array.isArray(names) && names.includes(CHANNEL_MENTIONS_EXTENSION);
 }
 type Recipient = Readonly<{
   id: string;

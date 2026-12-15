@@ -1,6 +1,40 @@
 import { expect, it } from "vitest";
-import { createChannelMentionFeed } from "./channel-mention-feed";
+import {
+  channelMentionEvidenceSupported,
+  createChannelMentionFeed,
+} from "./channel-mention-feed";
 import { keypair, message } from "./testing";
+
+it("reads channel evidence only where /buzz/v1 version 2 lists it", () => {
+  const buzz_v1 = { version: 2, base_path: "/buzz/v1" };
+  const listed = ["nip-cl", "buzz-v1-channel-mentions"];
+  expect(
+    channelMentionEvidenceSupported({ buzz_v1, supported_extensions: listed }),
+  ).toBe(true);
+  // The relay names additions only where it serves /buzz/v1 itself.
+  expect(
+    channelMentionEvidenceSupported({ supported_extensions: listed }),
+  ).toBe(false);
+  expect(
+    channelMentionEvidenceSupported({
+      buzz_v1: { ...buzz_v1, version: 3 },
+      supported_extensions: listed,
+    }),
+  ).toBe(false);
+  expect(
+    channelMentionEvidenceSupported({
+      buzz_v1,
+      supported_extensions: ["nip-cl"],
+    }),
+  ).toBe(false);
+  // The earlier descriptor field is not a capability.
+  expect(
+    channelMentionEvidenceSupported({
+      buzz_v1: { ...buzz_v1, channel_mentions: { version: 1 } },
+    }),
+  ).toBe(false);
+  expect(channelMentionEvidenceSupported(null)).toBe(false);
+});
 
 it("keeps a continuation through muted pages and revisits them after unmute", async () => {
   const sender = keypair(),
