@@ -1577,7 +1577,7 @@ export function createUnread({
     if (
       !entry ||
       entry.channelId !== channelId ||
-      entry.event.pubkey === viewer ||
+      selfAuthored(entry) ||
       entry.quiet
     )
       return false;
