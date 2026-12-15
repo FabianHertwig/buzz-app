@@ -1921,6 +1921,43 @@ it.each([
   { applyAll: false, count: 144, outboxRetry: false, hasSuccessor: true },
   { applyAll: false, count: 144, outboxRetry: false, hasSuccessor: false },
   { applyAll: false, count: 144, outboxRetry: true, hasSuccessor: false },
+  { applyAll: false, count: 145, outboxRetry: true, hasSuccessor: false },
+  { applyAll: true, count: 145, outboxRetry: false, hasSuccessor: false },
+  {
+    applyAll: false,
+    count: 143,
+    outboxRetry: true,
+    hasSuccessor: false,
+    interrupt: "last slot",
+  },
+  {
+    applyAll: false,
+    count: 144,
+    outboxRetry: true,
+    hasSuccessor: false,
+    interrupt: "replay",
+  },
+  {
+    applyAll: false,
+    count: 144,
+    outboxRetry: true,
+    hasSuccessor: false,
+    interrupt: "signed",
+  },
+  {
+    applyAll: false,
+    count: 144,
+    outboxRetry: false,
+    hasSuccessor: false,
+    interrupt: "signed expiry",
+  },
+  {
+    applyAll: false,
+    count: 1,
+    outboxRetry: true,
+    hasSuccessor: false,
+    interrupt: "shared bytes",
+  },
   {
     applyAll: false,
     count: 144,
@@ -1959,7 +1996,15 @@ it.each([
 ])(
   "recovers a full-budget migration batch and preserves Send (batch relay=$applyAll, receipts=$count, Outbox Retry=$outboxRetry, successor=$hasSuccessor, interrupted=$interrupt)",
   async ({ applyAll, count, outboxRetry, hasSuccessor, interrupt }) => {
-    const recipients = people(interrupt === "sign" && !outboxRetry ? 4 : 2);
+    const signedRestart =
+      interrupt === "signed" || interrupt === "signed expiry";
+    const recipients = people(
+      interrupt === "sign" && !outboxRetry
+        ? 4
+        : signedRestart || interrupt === "last slot" || interrupt === "replay"
+          ? 3
+          : 2,
+    );
     const t = batchSetup(applyAll, (viewer, channelId) => {
       const records: OutgoingEvent[] = [];
       for (let index = 0; index < count; index++) {
@@ -1969,17 +2014,20 @@ it.each([
           kind: 9000,
           content: "",
           created_at:
-            Math.floor(Date.now() / 1000) - 16 * 60 + Number(!!predecessor),
+            Math.floor(Date.now() / 1000) -
+            (interrupt === "replay" && index === 0 ? 1 : 16 * 60) +
+            Number(!!predecessor),
           tags: [
             ["h", index === 0 || predecessor ? channelId : crypto.randomUUID()],
             ...recipients.map((key) => ["p", key]),
             ["role", "member"],
             [
               "migration",
-              index > 1 && index <= 18
+              index > 1 && index <= (count > 144 ? 25 : 18)
                 ? "m".repeat(30 * 1024)
                 : "example-import",
             ],
+            ["client-id", crypto.randomUUID()],
           ],
         });
         records.push({
@@ -1987,16 +2035,26 @@ it.each([
           signed: event,
           delivery: "unknown",
           recovery: {
-            key: `member-add:batch:${index}`,
+            key: `member-add:batch:${crypto.randomUUID()}`,
             value: predecessor?.event.id ?? "1",
           },
         });
       }
+      if (interrupt === "shared bytes")
+        for (let index = 0; index < 95; index++) {
+          const event = signed(viewer, {
+            kind: 9,
+            content: "m".repeat(9744),
+            tags: [["h", crypto.randomUUID()]],
+          });
+          records.push({ event, signed: event, delivery: "failed" });
+        }
       return records;
     });
     await t.ready();
     const original = t.records()[0];
     assert(original);
+    const messages = t.records().filter((item) => item.event.kind === 9);
     const start = (
       session = t.session,
       batchReceipt = outboxRetry ? original.event.id : undefined,
@@ -2046,14 +2104,14 @@ it.each([
       const rows = t.records();
       const current = rows.find((item) => item.event.id === event.id);
       expect(current?.recovery).toBeDefined();
-      if (count === 144 && !hasSuccessor) {
+      if ((count >= 144 && !hasSuccessor) || interrupt === "shared bytes") {
         if (event.id !== previous)
           expect(
             rows.find((item) => item.event.id === previous)?.acknowledged,
           ).toBe(true);
         expect(
           rows.filter((item) => item.event.kind === 9000 && item.recovery),
-        ).toHaveLength(144);
+        ).toHaveLength(count);
       } else if (!t.published.some((item) => item.kind === 9000)) {
         expect(
           rows.find((item) => item.event.id === original.event.id)
@@ -2068,11 +2126,59 @@ it.each([
       if (failPublish)
         throw new PublishRejected("Legacy relay refused the last invitation");
     });
-    const message = t.session.messages.send(t.id, "Can still send");
-    await vi.waitFor(() =>
-      expect(t.published.some((event) => event.id === message)).toBe(true),
-    );
-    if (interrupt === "sign" || interrupt === "expiry") {
+    if (interrupt !== "shared bytes") {
+      const message = t.session.messages.send(t.id, "Can still send");
+      await vi.waitFor(() =>
+        expect(t.published.some((event) => event.id === message)).toBe(true),
+      );
+    }
+    if (signedRestart) {
+      const publishing = gate();
+      const received = gate();
+      const [first] = recipients;
+      assert(first);
+      t.onPublish(async () => {
+        if (interrupt === "signed") t.admit(first);
+        received.resolve();
+        await publishing.promise;
+        throw new Error("Window closed during publish");
+      });
+      const initial = Promise.allSettled(start());
+      try {
+        await Promise.race([
+          received.promise,
+          initial.then(() => {
+            throw new Error(
+              "Addition stopped before publishing the signed batch",
+            );
+          }),
+        ]);
+        t.dispose();
+      } finally {
+        publishing.resolve();
+      }
+      expect(
+        (await initial).every((result) => result.status === "rejected"),
+      ).toBe(true);
+      const interrupted = t
+        .records()
+        .find((item) => item.event.id === previous);
+      assert(interrupted?.signed);
+      expect(interrupted.delivery).toBe("sending");
+      if (interrupt === "signed expiry") {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime((interrupted.event.created_at + 16 * 60) * 1000);
+      }
+      t.onPublish(() => {});
+      const restarted = t.openWindow();
+      await t.ready(restarted);
+      await Promise.all(
+        start(restarted, outboxRetry ? interrupted.event.id : undefined),
+      );
+      expect(t.published.find((item) => item.kind === 9000)?.id).not.toBe(
+        interrupted.event.id,
+      );
+    } else if (interrupt === "sign" || interrupt === "expiry") {
       const release = gate();
       let signing = false;
       t.onSign(() => {
@@ -2156,8 +2262,12 @@ it.each([
       expect(t.published.at(-1)?.id).toBe(unfinished);
     } else await Promise.all(start());
     expect(t.members()).toEqual(expect.arrayContaining(recipients));
+    if (interrupt === "shared bytes")
+      expect(t.records().filter((item) => item.event.kind === 9)).toEqual(
+        messages,
+      );
     expect(t.published.filter((event) => event.kind === 9000)).toHaveLength(
-      applyAll ? 1 : recipients.length,
+      applyAll ? 1 : recipients.length - Number(interrupt === "signed"),
     );
     expect(
       t

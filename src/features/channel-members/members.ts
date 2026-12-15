@@ -11,7 +11,10 @@ import type {
   RecoveryJournal,
 } from "../relay/outbox";
 import type { RelayEvent } from "../relay/events";
-import { migrationSource } from "../relay/migration";
+import {
+  migrationBatchRecoveryPrefix,
+  migrationSource,
+} from "../relay/migration";
 
 const keyPattern = /^[0-9a-f]{64}$/;
 
@@ -148,11 +151,10 @@ function waitForAddition(outbox: LocalEvents, id: string, signal: AbortSignal) {
   });
 }
 
-const batchPrefix = "member-add:batch:";
 const additionLifetimeSeconds = 15 * 60;
 /** A batch clears once each person it names is confirmed or has a single receipt. */
 export const isBatchAddition = (item: OutgoingEvent) =>
-  !!item.recovery?.key.startsWith(batchPrefix);
+  !!item.recovery?.key.startsWith(migrationBatchRecoveryPrefix);
 const batchOrigin = (item: OutgoingEvent) =>
   item.recovery?.value === "1" ? item.event.id : item.recovery?.value;
 
@@ -169,7 +171,6 @@ function canReplaceBatch(
   recipients: readonly string[],
   members: readonly string[] | undefined,
 ) {
-  if (item.signed && item.delivery === "sending") return false;
   const people = item.event.tags.filter(([tag]) => tag === "p");
   if (
     people.some(
@@ -178,13 +179,14 @@ function canReplaceBatch(
     )
   )
     return false;
-  // A saved acceptance can restore as unknown. The fresh roster shows which
-  // people are already covered and allows the receipt to narrow.
+  // The channel lock excludes active sends from other windows. A saved
+  // sending receipt can be interrupted, so use the fresh roster to narrow it.
   if (people.some(([, key]) => key && !recipients.includes(key))) return true;
   return (
     (!item.signed ||
       item.delivery === "failed" ||
-      item.delivery === "unknown") &&
+      item.delivery === "unknown" ||
+      item.delivery === "sending") &&
     item.event.created_at <
       Math.floor(Date.now() / 1000) - additionLifetimeSeconds
   );
@@ -971,7 +973,7 @@ async function addMemberBatch(
             outbox.retry(target);
             return waitForAddition(outbox, target, signal);
           });
-          if (!saved.signed || recovery.value !== "1") continueFromReceipt();
+          continueFromReceipt();
           return target;
         }
         matchingBatch = matching[0];
@@ -980,10 +982,10 @@ async function addMemberBatch(
         if (origin === undefined && predecessor)
           origin = batchOrigin(predecessor);
       }
-      const send = () => {
+      const send = async () => {
         if (sharedJournal) checkRecipients();
         const renewable = renewableBatch;
-        return sendNewAddition(
+        const id = await sendNewAddition(
           outbox,
           {
             kind: 9000,
@@ -996,7 +998,7 @@ async function addMemberBatch(
             ],
           },
           {
-            key: `${batchPrefix}${crypto.randomUUID()}`,
+            key: `${migrationBatchRecoveryPrefix}${crypto.randomUUID()}`,
             value: origin ?? "1",
           },
           checkRecipients,
@@ -1007,11 +1009,12 @@ async function addMemberBatch(
               renew: {
                 id: renewable.event.id,
                 canReplace,
-                onReplaced: continueFromReceipt,
               },
             }),
           },
         );
+        if (id && matchingBatch) continueFromReceipt();
+        return id;
       };
       const predecessor = renewableBatch ?? matchingBatch;
       const ownerId =

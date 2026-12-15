@@ -1,3 +1,5 @@
+export const migrationBatchRecoveryPrefix = "member-add:batch:";
+
 export const isMigrationSource = (source: unknown): source is string =>
   typeof source === "string" && source.length > 0;
 

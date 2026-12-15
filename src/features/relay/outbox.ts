@@ -7,7 +7,7 @@ import { ByteLru, byteSize, OUTBOX_INPUT_MAX_BYTES } from "./budget";
 import { createRelayProfiler, type RelayProfiler } from "./profiling";
 import { channelRowKind } from "./membership";
 import { MessageClock } from "./message-order";
-import { migrationSource } from "./migration";
+import { migrationBatchRecoveryPrefix, migrationSource } from "./migration";
 import { ARTIFACT_REVISION_KIND } from "./artifact-sync-filter";
 import {
   bytes,
@@ -161,7 +161,6 @@ export type MigrationAdmission = {
     | {
         id: string;
         canReplace(saved: OutgoingEvent): boolean;
-        onReplaced?(): void;
       }
     | undefined;
 };
@@ -354,9 +353,18 @@ export function createOutbox(
     for (const item of items) {
       let size = sizes.get(item);
       if (size === undefined) {
+        const recovery = item.recovery;
+        // A migration batch can acquire its original event ID on renewal.
+        const lineage =
+          recovery?.value === "1" &&
+          recovery.key.startsWith(migrationBatchRecoveryPrefix) &&
+          item.event.kind === 9000 &&
+          migrationSource(item.event.tags) !== undefined
+            ? item.event.id.length - 1
+            : 0;
         size =
           2 * byteSize(unsigned(item.event)) +
-          (item.recovery ? byteSize(item.recovery) + 16 : 0) +
+          (recovery ? byteSize(recovery) + 16 + lineage : 0) +
           LIFECYCLE_BYTES;
         sizes.set(item, size);
       }
@@ -365,14 +373,20 @@ export function createOutbox(
     return total;
   };
   /** Refuse what an allowance cannot hold, before it joins the outbox. */
-  const admit = (items: readonly OutgoingEvent[], kind: number) => {
+  const admit = (
+    items: readonly OutgoingEvent[],
+    kind: number,
+    migration = false,
+  ) => {
     const charged = pendingSize(items);
     if (
       kind === 40100
         ? charged.canvases > PENDING_CANVAS_BYTES
         : charged.messages > PENDING_MESSAGE_BYTES
-    )
+    ) {
+      if (migration) throw new MigrationBudgetFull("Outbox storage is full");
       throw new Error("Outbox storage is full");
+    }
   };
   const listeners = new Set<() => void>();
   const localListeners = new Set<() => void>();
@@ -1188,29 +1202,38 @@ export function createOutbox(
       ...(active ? { guarded: true } : {}),
       ...(hold ? { held: true as const } : {}),
     });
+    const pending = [...kept, operation];
     if (sharedMigrations) {
-      const migrations = new Map(
-        [...sharedMigrations, ...kept, operation]
-          .filter(
-            (item) =>
-              item.event.kind === 9000 &&
-              !item.acknowledged &&
-              item.event.id !== replacing &&
-              migrationSource(item.event.tags) !== undefined,
-          )
-          .map((item) => [item.event.id, item]),
+      const shared = sharedMigrations.filter(
+        (item) => pendingRecord(item) && !find(item.event.id),
       );
+      pending.push(...shared);
+      const migrations = pending.filter(
+        (item) =>
+          item.event.kind === 9000 &&
+          !item.acknowledged &&
+          migrationSource(item.event.tags) !== undefined,
+      );
+      const predecessor = replacing === undefined ? undefined : find(replacing);
+      const byteLimit = continuesBatch
+        ? MIGRATION_RECOVERY_BYTES
+        : MIGRATION_PENDING_BYTES;
+      const countLimit = continuesBatch
+        ? MIGRATION_RECOVERY_LIMIT
+        : MIGRATION_PENDING_LIMIT;
+      // A legacy journal may already exceed the migration budget. A verified
+      // transfer can use the predecessor's space while that journal drains.
+      const previous = predecessor
+        ? [...migrations.filter((item) => item !== operation), predecessor]
+        : [];
       if (
-        migrations.size >
-          (continuesBatch
-            ? MIGRATION_RECOVERY_LIMIT
-            : MIGRATION_PENDING_LIMIT) ||
-        pendingSize([...migrations.values()]).messages >
-          (continuesBatch ? MIGRATION_RECOVERY_BYTES : MIGRATION_PENDING_BYTES)
+        migrations.length > Math.max(countLimit, previous.length) ||
+        pendingSize(migrations).messages >
+          Math.max(byteLimit, pendingSize(previous).messages)
       )
         throw new MigrationBudgetFull();
     }
-    admit([...kept, operation], event.kind);
+    admit(pending, event.kind, sharedMigrations !== undefined);
     if (active) admissionGates.set(event.id, active);
     if (hold) sendHolds.set(event.id, hold);
     captureSend(event);
@@ -1539,7 +1562,6 @@ export function createOutbox(
             ...(replacing ? { replacing } : {}),
           });
         let next: ReturnType<typeof enqueueMigration>;
-        let replaced = false;
         try {
           next = enqueueMigration();
         } catch (error) {
@@ -1548,27 +1570,24 @@ export function createOutbox(
             (item) => item.event.id === renew.id,
           );
           const local = find(renew.id);
-          // An interrupted unsigned receipt may still say sending on disk.
-          // Publishing requires a durable signature first.
+          // The channel and receipt locks exclude other windows. A signed
+          // receipt can still say sending on disk after its sender closed.
           if (
             !saved?.recovery ||
             saved.event.kind !== 9000 ||
             saved.acknowledged ||
-            (saved.signed && saved.delivery === "sending") ||
             !local?.recovery ||
             local.delivery === "sending" ||
             local.recovery.key !== saved.recovery.key ||
             local.recovery.value !== saved.recovery.value ||
             attempts.has(renew.id) ||
             dismissing.has(renew.id) ||
-            !renew.canReplace(saved)
+            !renew.canReplace({ ...saved, delivery: local.delivery })
           )
             throw error;
           next = enqueueMigration(renew.id);
-          replaced = true;
         }
         await next.persisted;
-        if (replaced) renew?.onReplaced?.();
         return next.id;
       });
     },
