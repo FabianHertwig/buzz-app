@@ -505,11 +505,11 @@ export function CommunityPicker({
                 />
               </>
             )}
-            {inviteScope && (
+            {inviteScope && active && (
               <>
                 <hr className="buzz-menu-separator border-0" />
                 <NavigationItem
-                  label="Invite people"
+                  label={`Invite people to ${label(active)}`}
                   icon={<UsersPlusIcon size={20} />}
                   onClick={() => {
                     navigated.current = true;

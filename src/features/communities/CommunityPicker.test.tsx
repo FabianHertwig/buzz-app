@@ -685,7 +685,9 @@ it.each([
     fireEvent.keyDown(menu, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     openSwitcher();
-    const invite = screen.queryByRole("button", { name: "Invite people" });
+    const invite = screen.queryByRole("button", {
+      name: "Invite people to Primary",
+    });
     if (!invites) return expect(invite).toBeNull();
     fireEvent.click(invite as HTMLElement);
     expect(h.onOpenTarget).toHaveBeenLastCalledWith({
