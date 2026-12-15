@@ -256,6 +256,7 @@ export function createProfileDirectory(
       },
       verification.refresh,
       (id) => observed.has(id),
+      (id) => kept.has(id),
     );
   function flushVerified() {
     clearTimeout(verifiedFlush);

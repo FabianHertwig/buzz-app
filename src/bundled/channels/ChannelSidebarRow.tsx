@@ -1,4 +1,5 @@
 import { FadingLabel } from "./FadingLabel";
+import { sidebarHome } from "./sidebar-sections";
 import { activeChannelRows } from "../../features/channel-navigation/active-channel-rows";
 import {
   TeamRowControlsContext,
@@ -25,6 +26,7 @@ import {
   type ChannelRowButton,
 } from "../../features/channel-navigation/ChannelNavigationState";
 import { placeAfterName } from "../../features/channel-navigation/place-after-name";
+import { keepPressedRowClick } from "../../features/channel-navigation/pressed-row-click";
 import { useIsPresent } from "motion/react";
 import {
   useCallback,
@@ -46,6 +48,7 @@ export function ChannelSidebarRow({
   tile,
   nameAccessory,
   title,
+  tooltip,
   badge,
   working = false,
   ordinary = false,
@@ -74,6 +77,8 @@ export function ChannelSidebarRow({
   nameAccessory?: ReactNode;
   /** Rendered in place of the channel name, which stays its text. */
   title?: ReactNode;
+  /** The tile's tooltip when `title` isn't plain text; else the title or name. */
+  tooltip?: string | undefined;
   badge?: ReactNode;
   /** Agents are working here; the badge reserves its own trailing space. */
   working?: boolean;
@@ -196,6 +201,9 @@ export function ChannelSidebarRow({
         onPrepare(channel.id);
         if (rowButtonsLent) refresh();
       }}
+      onPointerDown={
+        sidebarHome(channel) === "channels" ? keepPressedRowClick : undefined
+      }
       {...(onRename ? soloActivation : { onClick: activate })}
       {...springLoaded}
       selected={selected === channel.id}
@@ -268,7 +276,7 @@ export function ChannelSidebarRow({
     />
   );
   if (tile) {
-    const name = typeof title === "string" ? title : channel.name;
+    const name = tooltip ?? (typeof title === "string" ? title : channel.name);
     return (
       <div
         className={styles.tileRow}

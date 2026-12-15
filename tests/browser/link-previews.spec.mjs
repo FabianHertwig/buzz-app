@@ -272,6 +272,34 @@ test("link previews draw web cards below messages and let a plugin claim its own
     expect(shown).toEqual([false, true]);
     expect((await launch.boundingBox()).height).toBe(58);
 
+    // A message's files join its link cards in one rail, ahead of them, in
+    // the same slot.
+    const attached = rows.nth(10);
+    await expect(attached).toHaveAttribute(
+      "aria-label",
+      "Link previews and attachments",
+    );
+    const note = attached.getByRole("link", { name: /notes\.example\.org/ });
+    const report = attached.getByRole("link", { name: "Open report.pdf" });
+    await expect(note).toBeVisible();
+    const [noteBox, reportBox] = [
+      await note.boundingBox(),
+      await report.boundingBox(),
+    ];
+    expect([noteBox.height, reportBox.height]).toEqual([58, 58]);
+    expect(reportBox.y).toBe(noteBox.y);
+    expect(noteBox.x).toBeGreaterThan(reportBox.x);
+    // Found from the page: `report` is found through the link-preview rails.
+    const reportOffset = () =>
+      page
+        .getByRole("link", { name: "Open report.pdf" })
+        .evaluate(
+          (card) =>
+            card.getBoundingClientRect().top -
+            card.closest("[data-message-id]").getBoundingClientRect().top,
+        );
+    const offsetWithCards = await reportOffset();
+
     await launch.click();
     await expect(page.getByRole("status", { name: "Opened link" })).toHaveText(
       "https://news.example.com/launch",
@@ -296,6 +324,13 @@ test("link previews draw web cards below messages and let a plugin claim its own
     ).toBeVisible();
     await page.getByRole("button", { name: "Disable link previews" }).click();
     await expect(page.locator("[data-link-previews]")).toHaveCount(0);
+    await expect(
+      page
+        .getByRole("group", { name: "Attachments" })
+        .getByRole("link", { name: "Open report.pdf" }),
+    ).toBeVisible();
+    // Without its link cards, the rail keeps its place under the message.
+    expect(await reportOffset()).toBe(offsetWithCards);
     const launchReads = () =>
       page.evaluate(
         () =>
@@ -318,20 +353,22 @@ test("link previews draw web cards below messages and let a plugin claim its own
     await page.evaluate(() => {
       document.documentElement.style.fontSize = "200%";
     });
-    const clipped = await launch.evaluate((card) => {
-      const slot = card.closest("[data-rail-slot]").getBoundingClientRect();
-      const texts = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
-      const out = [];
-      for (let text = texts.nextNode(); text; text = texts.nextNode()) {
-        const range = document.createRange();
-        range.selectNodeContents(text);
-        const line = range.getBoundingClientRect();
-        if (line.height && (line.top < slot.top || line.bottom > slot.bottom))
-          out.push(text.textContent);
-      }
-      return out;
-    });
-    expect(clipped).toEqual([]);
+    const clipped = async (card) =>
+      card.evaluate((card) => {
+        const slot = card.closest("[data-rail-slot]").getBoundingClientRect();
+        const texts = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
+        const out = [];
+        for (let text = texts.nextNode(); text; text = texts.nextNode()) {
+          const range = document.createRange();
+          range.selectNodeContents(text);
+          const line = range.getBoundingClientRect();
+          if (line.height && (line.top < slot.top || line.bottom > slot.bottom))
+            out.push(text.textContent);
+        }
+        return out;
+      });
+    expect(await clipped(launch)).toEqual([]);
+    expect(await clipped(report)).toEqual([]);
   } finally {
     await server.close();
   }
