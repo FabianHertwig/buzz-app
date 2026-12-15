@@ -2044,8 +2044,8 @@ it.each([
         for (let index = 0; index < 95; index++) {
           const event = signed(viewer, {
             kind: 9,
-            content: "m".repeat(9744),
-            tags: [["h", crypto.randomUUID()]],
+            content: `${index}: ${"m".repeat(9740)}`,
+            tags: [["h", channelId]],
           });
           records.push({ event, signed: event, delivery: "failed" });
         }
@@ -2099,12 +2099,17 @@ it.each([
       expect(t.publish).not.toHaveBeenCalled();
     }
     let previous = original.event.id;
+    let swappedAtFirstPublish: boolean | undefined;
     t.onPublish((event) => {
       if (event.kind !== 9000) return;
       const rows = t.records();
       const current = rows.find((item) => item.event.id === event.id);
       expect(current?.recovery).toBeDefined();
-      if ((count >= 144 && !hasSuccessor) || interrupt === "shared bytes") {
+      if (interrupt === "shared bytes") {
+        swappedAtFirstPublish ??= rows.some(
+          (item) => item.event.id === original.event.id && item.acknowledged,
+        );
+      } else if (count >= 144 && !hasSuccessor) {
         if (event.id !== previous)
           expect(
             rows.find((item) => item.event.id === previous)?.acknowledged,
@@ -2134,18 +2139,19 @@ it.each([
     }
     if (signedRestart) {
       const publishing = gate();
-      const received = gate();
+      const received = gate<RelayEvent>();
       const [first] = recipients;
       assert(first);
-      t.onPublish(async () => {
+      t.onPublish(async (event) => {
         if (interrupt === "signed") t.admit(first);
-        received.resolve();
+        received.resolve(event);
         await publishing.promise;
         throw new Error("Window closed during publish");
       });
       const initial = Promise.allSettled(start());
+      let interrupted: OutgoingEvent | undefined;
       try {
-        await Promise.race([
+        const event = await Promise.race([
           received.promise,
           initial.then(() => {
             throw new Error(
@@ -2153,6 +2159,7 @@ it.each([
             );
           }),
         ]);
+        interrupted = t.records().find((item) => item.event.id === event.id);
         t.dispose();
       } finally {
         publishing.resolve();
@@ -2160,9 +2167,6 @@ it.each([
       expect(
         (await initial).every((result) => result.status === "rejected"),
       ).toBe(true);
-      const interrupted = t
-        .records()
-        .find((item) => item.event.id === previous);
       assert(interrupted?.signed);
       expect(interrupted.delivery).toBe("sending");
       if (interrupt === "signed expiry") {
@@ -2262,10 +2266,12 @@ it.each([
       expect(t.published.at(-1)?.id).toBe(unfinished);
     } else await Promise.all(start());
     expect(t.members()).toEqual(expect.arrayContaining(recipients));
-    if (interrupt === "shared bytes")
+    if (interrupt === "shared bytes") {
+      expect(swappedAtFirstPublish).toBe(true);
       expect(t.records().filter((item) => item.event.kind === 9)).toEqual(
         messages,
       );
+    }
     expect(t.published.filter((event) => event.kind === 9000)).toHaveLength(
       applyAll ? 1 : recipients.length - Number(interrupt === "signed"),
     );
