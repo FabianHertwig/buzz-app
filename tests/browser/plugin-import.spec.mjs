@@ -598,6 +598,7 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
         description:
           "Review repository activity and share detailed project updates with your community and collaborators.",
         apiVersion: 1,
+        updates: { defaultEnabled: true },
         host: {
           commands: [{ id: "check", program: "example-cli", args: ["status"] }],
         },
@@ -1089,7 +1090,9 @@ test("resizing over the catalog keeps focus in visible plugin details", async ({
   await page.setViewportSize({ width: 1440, height: 950 });
   await button(page, "View github details").click();
   await button(page, "Add").click();
-  await expect(page.getByRole("dialog")).toBeVisible();
+  await expect(
+    page.getByRole("dialog", { name: "Add a plugin" }),
+  ).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
   await page.keyboard.press("Escape");
   await expectOnlySettings(page);
@@ -1219,7 +1222,12 @@ test("Retry recovers installed activation without installing or enabling again",
     {
       path: "dist",
       revision: "one",
-      manifest: { id: "example.retry", name: "Retry example", apiVersion: 1 },
+      manifest: {
+        id: "example.retry",
+        name: "Retry example",
+        apiVersion: 1,
+        updates: { defaultEnabled: true },
+      },
       code: "export function apply() { globalThis.retryAttempts = (globalThis.retryAttempts ?? 0) + 1; if (globalThis.retryAttempts === 1) throw new Error('Temporary startup failure'); }",
     },
   ]);
@@ -1267,6 +1275,7 @@ test("Add keeps a rejected install reachable and retries the same preview", asyn
   page,
   app,
 }, info) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await nativeImports(
     page,
     [
@@ -1557,7 +1566,12 @@ for (const source of ["folder", "git"]) {
     const sample = {
       path: "dist",
       revision: "one",
-      manifest: { id: "example.recovery", name: "Recovery", apiVersion: 1 },
+      manifest: {
+        id: "example.recovery",
+        name: "Recovery",
+        apiVersion: 1,
+        ...(source === "folder" && { updates: { defaultEnabled: true } }),
+      },
     };
     await nativeImports(page, [sample]);
     await openPlugins(page, app.origin);

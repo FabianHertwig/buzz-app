@@ -50,6 +50,7 @@ import {
 } from "../../shared/design-system/ui/PanelHeader";
 import { DocDocument, type CreatedDoc } from "./DocDocument";
 import { NewDocDocument, type NewDraft } from "./NewDocDocument";
+import type { SearchToolbarHandle } from "../../shared/design-system/ui/SearchToolbar";
 import { DocsPage } from "./DocsPage";
 import styles from "./WorkingDocs.module.css";
 import {
@@ -195,7 +196,7 @@ export function WorkingDocsCommunity({
     () => (destination?.view === "doc" ? docAddress(destination) : undefined),
     [destination],
   );
-  const searchRef = useRef<HTMLElement>(null);
+  const searchRef = useRef<SearchToolbarHandle>(null);
   const {
     collection,
     loaded,
@@ -228,11 +229,16 @@ export function WorkingDocsCommunity({
     (doc: DocCard) => {
       void discoveryRevision;
       const channel = channels.get?.(doc.channel);
-      if (!channel || channel.viewerRole === "owner") return;
+      if (!channel) return;
+      if (channel.viewerRole === "owner") {
+        if (collectionScope === "shared" && channel.visibility === "public")
+          return "community";
+        return;
+      }
       if (channel.viewerMembership?.joined) return "direct";
       if (channel.visibility === "public") return "community";
     },
-    [channels, discoveryRevision],
+    [channels, collectionScope, discoveryRevision],
   );
   const searchableDocs = useMemo(
     () =>

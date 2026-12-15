@@ -19,6 +19,7 @@ test.use({
 for (const action of ["archive", "delete"]) {
   test.describe(`management ${action}`, () => {
     const label = action === "archive" ? "Archive channel" : "Delete channel";
+    test.use({ reducedMotion: "no-preference" });
     if (action === "delete")
       test.use({
         lifecycleVisibility: {

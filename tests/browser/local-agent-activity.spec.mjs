@@ -6,6 +6,32 @@ import { activate, open } from "./timeline.mjs";
 import { openPage } from "./navigation.mjs";
 import { animationsSettled } from "./animations.mjs";
 
+// A press on a focused Stop, dragged off to cancel it, ends without keyboard
+// navigation. A Stop that keeps focus must stay shown: Enter must never act on
+// a Stop nobody sees. WebKit on macOS can move focus off a pressed button, so
+// there Stop may lose focus instead.
+async function cancelPressOnStop(page, stop, controls, browserName) {
+  const box = await stop.boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(0, 0);
+  await page.mouse.up();
+  await animationsSettled(controls, { subtree: true });
+  // Read once after the fade settles, so a fade in progress can't pass.
+  const state = await stop.evaluate((button) => ({
+    focused: button === document.activeElement,
+    opacity: getComputedStyle(button.parentElement).opacity,
+  }));
+  const mayDropFocus =
+    browserName === "webkit" && process.platform === "darwin";
+  expect(state).toEqual(
+    state.focused || !mayDropFocus
+      ? { focused: true, opacity: "1" }
+      : { focused: false, opacity: expect.any(String) },
+  );
+  return state.focused;
+}
+
 const localAgentKey =
   "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 
@@ -314,6 +340,8 @@ test("Stop in a message's activity ends its local work quietly", async ({
       : "Tab",
   );
   await expect(stop).toBeFocused();
+  await cancelPressOnStop(page, stop, row, browserName);
+  // WebKit on macOS can move focus off Stop on the press.
   await stop.focus();
   await stop.press("Enter");
   await expect
@@ -457,21 +485,18 @@ test("Stop in a top-level mention's thread activity stops its work", async ({
   ).toBeVisible();
   const live = thread.locator("[data-conversation-activity]");
   await expect(live.getByText("Local tester", { exact: true })).toBeVisible();
-  // The live dots offer the same request's Stop on hover, without resizing.
+  // The live dots offer the same request's Stop on hover.
   const dots = live.getByRole("button", { name: /^Activity: .+ working$/ });
   const liveStop = live.getByRole("button", {
     name: "Stop Local tester",
     exact: true,
   });
-  await page.mouse.move(0, 0);
-  const resting = await dots.boundingBox();
   // Stop covers the end of the dots-only bubble once shown; hover its start.
   await dots.hover({ position: { x: 8, y: 8 } });
   await liveStop.click({ trial: true });
   await expect(
     page.getByRole("dialog", { name: "Working now", exact: true }),
   ).toHaveCount(0);
-  expect(await dots.boundingBox()).toEqual(resting);
   // The keyboard reaches the same Stop from the bubble.
   await page.mouse.move(0, 0);
   await dots.focus();
@@ -1033,6 +1058,179 @@ test.describe("Inline threads", () => {
   });
 });
 
+// Hover and focus geometry, and which focus counts as keyboard focus, need a
+// real browser. A Solo chat keeps the turn's bubble in the main timeline.
+test.describe("A Solo chat turn's inline Stop", () => {
+  test.use({ soloChannels: ["alpha"] });
+  const tabKey = (browserName) =>
+    browserName === "webkit" && process.platform === "darwin"
+      ? "Alt+Tab"
+      : "Tab";
+  // Starts one working request. The follow-up, a plain message or a second
+  // request the agent queues, brings the turn's cue to the end of the chat.
+  async function startTurn(page, app, { queued }) {
+    await page.goto(app.origin);
+    await openPage(page, "Messages");
+    await page.getByRole("button", { name: /^Alpha\b/ }).click();
+    await expect(page.locator("[data-channel-timeline]")).toBeVisible();
+    await expect
+      .poll(() => page.evaluate(() => !!window.localAgentFixture))
+      .toBe(true);
+    const now = Math.floor(Date.now() / 1000);
+    const request = app.sign({
+      kind: 9,
+      content: "Work on this",
+      created_at: now,
+      tags: [
+        ["h", "alpha"],
+        ["p", localAgentKey],
+      ],
+    });
+    app.relay.publish("primary", request);
+    await expect
+      .poll(() =>
+        page.evaluate(() => window.localAgentFixture.pending().length),
+      )
+      .toBe(1);
+    await page.evaluate(
+      (id) => window.localAgentFixture.handover(id, false),
+      request.id,
+    );
+    const followUp = app.sign({
+      kind: 9,
+      content: "Also, one more thing",
+      created_at: now + 1,
+      tags: queued
+        ? [
+            ["h", "alpha"],
+            ["p", localAgentKey],
+          ]
+        : [["h", "alpha"]],
+    });
+    app.relay.publish("primary", followUp);
+    const end = page.locator("[data-conversation-activity]");
+    const bubble = end.getByRole("button", {
+      name: "Activity: Local tester working",
+      exact: true,
+    });
+    const stop = end.getByRole("button", { name: /^Stop Local tester\b/ });
+    await expect(stop).toHaveCount(1);
+    return { request, followUp, bubble, stop };
+  }
+
+  test("shows on hover or keyboard focus, growing the end-of-chat bubble to fit", async ({
+    page,
+    app,
+    browserName,
+  }) => {
+    const tab = tabKey(browserName);
+    const { bubble, stop } = await startTurn(page, app, { queued: false });
+    const controls = bubble.locator("..");
+    const stopSlot = stop.locator("..");
+    // At rest the bubble hugs its dots and Stop is hidden.
+    await page.mouse.move(0, 0);
+    await expect(stopSlot).toHaveCSS("opacity", "0");
+    await animationsSettled(controls);
+    const [resting, dots, stopBox] = await Promise.all([
+      bubble.boundingBox(),
+      bubble.locator("[data-state]").boundingBox(),
+      stop.boundingBox(),
+    ]);
+    // Hidden Stop already sits where the grown bubble ends, clear of the
+    // dots, so it never covers them while the bubble grows.
+    expect(stopBox.x).toBeGreaterThanOrEqual(dots.x + dots.width);
+    // Hover grows the bubble to the right, under Stop.
+    await bubble.hover({ position: { x: 8, y: 8 } });
+    await expect(stopSlot).toHaveCSS("opacity", "1");
+    await animationsSettled(controls);
+    const grown = await bubble.boundingBox();
+    expect(grown.x).toBe(resting.x);
+    expect(grown.width).toBeGreaterThan(resting.width);
+    expect((await stop.boundingBox()).x).toBe(stopBox.x);
+    expect(stopBox.x + stopBox.width).toBeLessThanOrEqual(
+      grown.x + grown.width,
+    );
+    // Closing the Activity a click opened returns focus to the bubble, but
+    // that focus came from the pointer, so Stop stays hidden.
+    await bubble.click({ position: { x: 8, y: 8 } });
+    const side = page.locator("[data-panel-workspace]");
+    await expect(
+      side.getByRole("tab", { name: "Activity", selected: true }),
+    ).toBeVisible();
+    await side
+      .getByRole("button", { name: "Close Local tester tab", exact: true })
+      .click();
+    await page.mouse.move(0, 0);
+    await expect(bubble).toBeFocused();
+    await expect(stopSlot).toHaveCSS("opacity", "0");
+    await animationsSettled(controls);
+    expect((await bubble.boundingBox()).width).toBe(resting.width);
+    // Keyboard focus on the bubble shows Stop, grown as on hover.
+    await page.keyboard.press(tab);
+    await expect(stop).toBeFocused();
+    await page.keyboard.press(`Shift+${tab}`);
+    await expect(bubble).toBeFocused();
+    await expect(stopSlot).toHaveCSS("opacity", "1");
+    await animationsSettled(controls);
+    expect((await bubble.boundingBox()).width).toBe(grown.width);
+    await page.keyboard.press(tab);
+    await expect(stop).toBeFocused();
+    if (await cancelPressOnStop(page, stop, controls, browserName)) {
+      expect((await bubble.boundingBox()).width).toBe(grown.width);
+    }
+  });
+
+  // Stopping removes the end-of-chat bubble, and its focus moves to the queued
+  // request's bubble. That bubble shows its Stop only when keyboard input
+  // stopped the first request.
+  for (const input of ["pointer", "keyboard"]) {
+    test(`hands focus to the queued request's bubble after a ${input} Stop`, async ({
+      page,
+      app,
+      browserName,
+    }) => {
+      const { request, followUp, bubble, stop } = await startTurn(page, app, {
+        queued: true,
+      });
+      const next = page.locator(
+        `[data-channel-timeline] [data-message-id="${followUp.id}"]`,
+      );
+      const nextStop = next.getByRole("button", { name: /^Stop Local tester/ });
+      const nextBubble = next.getByRole("button", {
+        name: /^View agent activity: Local tester\b/,
+      });
+      await expect(nextStop).toHaveCount(1);
+      // Its Stop sits about 3px below the bubble. Push the bubble a little
+      // further down, so the Stop is the button nearest the retiring
+      // end-of-chat bubble: the case where the handoff must skip it.
+      await nextBubble.evaluate((button) => {
+        button.style.translate = "0 8px";
+      });
+      if (input === "pointer") {
+        await bubble.hover({ position: { x: 8, y: 8 } });
+        await stop.click();
+        await page.mouse.move(0, 0);
+      } else {
+        await page.mouse.move(0, 0);
+        await bubble.focus();
+        await page.keyboard.press(tabKey(browserName));
+        await expect(stop).toBeFocused();
+        await page.keyboard.press("Enter");
+      }
+      await expect
+        .poll(() => page.evaluate(() => window.localAgentFixture.stopped()))
+        .toEqual([request.id]);
+      // The bubble takes focus, never its Stop: after a pointer Stop that
+      // Stop is hidden, and Enter there would stop the queued request unseen.
+      await expect(nextBubble).toBeFocused();
+      await expect(nextStop.locator("..")).toHaveCSS(
+        "opacity",
+        input === "pointer" ? "0" : "1",
+      );
+    });
+  }
+});
+
 // Starting a Solo chat adds its agent just after the first message, so the
 // "added" note lands while the agent works on that message.
 test.describe("A membership note during a Solo chat turn", () => {
@@ -1117,3 +1315,339 @@ test.describe("A membership note during a Solo chat turn", () => {
     await expect(end.getByRole("button", { name: /plan\.md/ })).toHaveCount(1);
   });
 });
+
+// The thread's rows, the bubble under a request, the row under the agent's
+// latest message and the thread's own cue must agree on one place for a
+// working agent. A reply's branch is another list of rows, and the agent's
+// reply need not be in the list its request is in.
+for (const requestIs of [
+  "a reply",
+  "the thread root",
+  "a reply in a branch",
+  "a reply answered in its own branch",
+])
+  test(`an agent's work shows under its latest reply in a thread when its request is ${requestIs}`, async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    await expect
+      .poll(() => page.evaluate(() => !!window.localAgentFixture))
+      .toBe(true);
+    const now = Math.floor(Date.now() / 1000);
+    const top =
+      requestIs !== "the thread root"
+        ? app.histories
+            .get("primary/alpha")
+            .find((row) => row.content.startsWith("Thread root"))
+        : app.sign({
+            kind: 9,
+            content: "Root request",
+            created_at: now,
+            tags: [
+              ["h", "alpha"],
+              ["p", localAgentKey],
+            ],
+          });
+    if (requestIs === "the thread root") {
+      app.histories.get("primary/alpha").push(top);
+      app.relay.publish("primary", top);
+    }
+    // Each message a second after the last, so the thread keeps their order.
+    let sent = 0;
+    const inThread = (content, mention, parent = top) => ({
+      kind: 9,
+      content,
+      created_at: now + ++sent,
+      tags: [
+        ["h", "alpha"],
+        ["e", top.id, "", "root"],
+        ["e", parent.id, "", "reply"],
+        ...(mention ? [["p", localAgentKey]] : []),
+      ],
+    });
+    const topRow = page.locator(
+      `[data-channel-timeline] [data-message-id="${top.id}"]`,
+    );
+    await topRow.hover();
+    await topRow.getByRole("button", { name: /^View thread:/ }).click();
+    const thread = page.getByRole("complementary", {
+      name: "Thread",
+      exact: true,
+    });
+    await expect(
+      thread.getByRole("textbox", { name: "Reply to thread", exact: true }),
+    ).toBeVisible();
+    const branch = (parent) =>
+      thread
+        .getByRole("listitem")
+        .filter({ has: page.locator(`[data-message-id="${parent.id}"]`) })
+        .getByRole("button", { name: /^View 1 reply/ });
+    const openBranch = (parent) => branch(parent).click();
+    let request = top;
+    // A reply above the request, which holds the request in its branch or,
+    // later, the agent's answer to it.
+    const earlier = ["a reply", "a reply in a branch"].includes(requestIs)
+      ? app.sign(inThread("Earlier reply", false))
+      : undefined;
+    if (requestIs !== "the thread root") {
+      const nested = requestIs === "a reply in a branch";
+      if (earlier) app.relay.publish("primary", earlier);
+      request = app.sign(
+        inThread("Thread request", true, nested ? earlier : undefined),
+      );
+      app.relay.publish("primary", request);
+      if (nested) await openBranch(earlier);
+    }
+    await expect
+      .poll(() =>
+        page.evaluate(() => window.localAgentFixture.pending().length),
+      )
+      .toBe(1);
+    await page.evaluate(
+      (id) => window.localAgentFixture.handover(id),
+      request.id,
+    );
+    // Every place the thread shows this agent working, top to bottom.
+    const cues = thread
+      .locator("[data-message-activity], [data-conversation-activity]")
+      .filter({ hasText: "Reading notes.txt" })
+      .filter({ visible: true });
+    // Once, below `above` and above `next`, the message after it if any.
+    const under = async (above, next) => {
+      const upper = thread.getByText(above, { exact: true });
+      const lower = next && thread.getByText(next, { exact: true });
+      await expect(lower ?? upper).toBeVisible();
+      await expect(cues).toHaveCount(1);
+      await expect
+        .poll(async () => {
+          const [cue, top, bottom] = await Promise.all([
+            cues.boundingBox(),
+            upper.boundingBox(),
+            lower?.boundingBox(),
+          ]);
+          return (
+            !!cue &&
+            !!top &&
+            cue.y >= top.y + top.height &&
+            (!lower || (!!bottom && cue.y + cue.height <= bottom.y))
+          );
+        })
+        .toBe(true);
+    };
+    const signed = (author, content, parent) => {
+      const key = new Uint8Array(32);
+      key[31] = author;
+      return finalizeEvent(inThread(content, false, parent), key);
+    };
+    // The frames sampled below watch each of the agent's messages from
+    // before it shows.
+    const agentSays = async (content, parent) => {
+      const event = signed(1, content, parent);
+      await page.evaluate((id) => window.workFrames.replies.push(id), event.id);
+      app.relay.publish("primary", event);
+      return event;
+    };
+    const someoneSays = (content) => {
+      const event = signed(2, content);
+      app.relay.publish("primary", event);
+      return event;
+    };
+    // Under its agent's own message the work is the next row of that
+    // message's group, drawn as a second message from the agent would be.
+    const row = (message) =>
+      thread.locator(`[data-message-id="${message.id}"]`);
+    const profile = (message) =>
+      row(message).getByRole("button", {
+        name: "View Local tester profile",
+        exact: true,
+      });
+    const named = cues.getByText("Local tester", { exact: true });
+    // The avatar a message's work draws for the message's group.
+    const ends = (message) =>
+      row(message).locator("[data-message-activity]").getByRole("button", {
+        name: "View Local tester profile",
+        exact: true,
+      });
+    // How far a row's last bubble, its message's or its work's, is from the
+    // row's end, and how far its work's bubble is from its message's.
+    const places = (message) =>
+      row(message).evaluate((node) => {
+        const box = (element) => element?.getBoundingClientRect();
+        const bubble = box(node.querySelector("[data-message-action-anchor]"));
+        const work = box(
+          node.querySelector(
+            '[data-message-activity]:not([aria-hidden]) button[aria-label^="View agent activity:"]',
+          ),
+        );
+        return {
+          tail: box(node).bottom - (work ?? bubble).bottom,
+          gap: work && work.top - bubble.bottom,
+        };
+      });
+    // The gap between two messages' bubbles, both measured at once.
+    const between = ([upper, lower]) =>
+      thread.evaluate(
+        (node, ids) => {
+          const [first, second] = ids.map((id) =>
+            node
+              .querySelector(
+                `[data-message-id="${id}"] [data-message-action-anchor]`,
+              )
+              .getBoundingClientRect(),
+          );
+          return second.top - first.bottom;
+        },
+        [upper.id, lower.id],
+      );
+    // The work continues the message `reply`: no name of its own, as close as
+    // `pair`, one person's two messages in a row, and the group's avatar stays
+    // on its first row (`reply`), never duplicated onto the activity row. The
+    // group ends as `last` does, a message that ends its own group.
+    const joined = async (reply, last, pair) => {
+      await expect(named).toHaveCount(0);
+      await expect(profile(reply)).toBeVisible();
+      await expect(ends(reply)).toHaveCount(0);
+      await expect(profile(reply)).toHaveCount(1);
+      const [group, single, gap] = await Promise.all([
+        places(reply),
+        places(last),
+        pair && between(pair),
+      ]);
+      expect(group.tail).toBeCloseTo(single.tail, 1);
+      if (pair) expect(group.gap).toBeCloseTo(gap, 1);
+    };
+    // With no work under it, `reply` has its own avatar and ends as `last`
+    // does.
+    const whole = async (reply, last) => {
+      await expect(profile(reply)).toBeVisible();
+      await expect(ends(reply)).toHaveCount(0);
+      const [was, single] = await Promise.all([places(reply), places(last)]);
+      expect(was.gap).toBeUndefined();
+      expect(was.tail).toBeCloseTo(single.tail, 1);
+    };
+    // Until the agent posts, its work stays under the request, and another
+    // person's message goes below it. Under another sender's message it
+    // keeps its own name.
+    await under(request.content);
+    await expect(named).toBeVisible();
+    // From here to the end of the work, every frame shows it exactly once,
+    // and shows each of the agent's messages with one name and one avatar
+    // that opens its profile, on the message or on the work joined to it.
+    // Work that is leaving is hidden from assistive technology and still
+    // painted, so an avatar on it counts.
+    await page.evaluate(() => {
+      const state = {
+        frames: new Set(),
+        groups: new Set(),
+        replies: [],
+        working: true,
+      };
+      window.workFrames = state;
+      const { frames, groups, replies } = state;
+      const sample = () => {
+        if (state.working)
+          frames.add(
+            [
+              ...document.querySelectorAll(
+                "[data-thread-rows] :is([data-message-activity]:not([aria-hidden]), [data-conversation-activity])",
+              ),
+            ].filter((node) => node.textContent.includes("Reading notes.txt"))
+              .length,
+          );
+        for (const id of replies) {
+          const row = document.querySelector(
+            `[data-thread-rows] [data-message-id="${id}"]`,
+          );
+          if (!row) continue;
+          const shown = (node) => !node.closest("[aria-hidden], .sr-only");
+          groups.add(
+            [
+              row.querySelectorAll(
+                'button[aria-label="View Local tester profile"]',
+              ).length,
+              [...row.querySelectorAll("strong")].filter(
+                (name) => shown(name) && name.textContent === "Local tester",
+              ).length,
+            ].join(),
+          );
+        }
+        state.next = requestAnimationFrame(sample);
+      };
+      sample();
+    });
+    const anyone = someoneSays("Any update?");
+    await under(request.content, "Any update?");
+    // A branch that is closed mounts no row for the reply inside it.
+    const nested = requestIs === "a reply answered in its own branch";
+    const first = await agentSays(
+      "Checking that now",
+      nested ? request : undefined,
+    );
+    if (nested) {
+      await expect(branch(request)).toBeVisible();
+      await under(request.content, "Any update?");
+      await openBranch(request);
+    }
+    await under("Checking that now");
+    await joined(first, anyone);
+    // Another person's messages do not move it from the agent's reply. The
+    // one below the work starts with its sender's name, as below any other
+    // sender's message.
+    const pair = [someoneSays("Thanks"), someoneSays("Thanks again")];
+    await under("Checking that now", "Thanks");
+    await expect(
+      thread.getByText("Thanks again", { exact: true }),
+    ).toBeVisible();
+    await joined(first, pair[1], pair);
+    await expect(
+      row(nested ? anyone : pair[0]).getByText(anyone.pubkey.slice(0, 10), {
+        exact: true,
+      }),
+    ).toBeVisible();
+    // The agent's next message does, and takes the keyboard focus that was
+    // on the work's Stop. The message it left is whole again.
+    const stop = cues.getByRole("button", { name: /^Stop / });
+    await stop.focus();
+    const second = await agentSays("Still checking");
+    await under("Still checking");
+    await expect(stop).toBeFocused();
+    await joined(second, pair[1], pair);
+    await whole(first, pair[1]);
+    someoneSays("No rush");
+    await under("Still checking", "No rush");
+    // The agent's latest message can be inside the branch of a reply above
+    // the request. Closed, that branch mounts no row for it; open, its row is
+    // above the request. The work stays under the agent's latest message
+    // below the request both times.
+    if (requestIs === "a reply") {
+      await agentSays("About the earlier one", earlier);
+      await expect(branch(earlier)).toBeVisible();
+      await under("Still checking", "No rush");
+      await openBranch(earlier);
+      await expect(
+        thread.getByText("About the earlier one", { exact: true }),
+      ).toBeVisible();
+      await under("Still checking", "No rush");
+    }
+    expect(
+      await page.evaluate(() => {
+        window.workFrames.working = false;
+        return [...window.workFrames.frames];
+      }),
+    ).toEqual([1]);
+    // When the work ends, the message it was joined to is whole again from
+    // the frame the work starts to leave.
+    await page.evaluate(
+      (id) => window.localAgentFixture.finish(id, true),
+      request.id,
+    );
+    await expect(cues).toHaveCount(0);
+    await whole(second, pair[1]);
+    expect(
+      await page.evaluate(() => {
+        cancelAnimationFrame(window.workFrames.next);
+        return [...window.workFrames.groups];
+      }),
+    ).toEqual(["1,1"]);
+  });

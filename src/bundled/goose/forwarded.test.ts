@@ -58,6 +58,7 @@ function generation(
     }),
     revoked: revocation,
     isRevoked: () => revoked,
+    refused: () => undefined,
     associate: async (session) => void calls.push(`associate ${session}`),
     registerChild: vi.fn(async (call: string, child: string) => {
       calls.push(`register ${call} ${child}`);

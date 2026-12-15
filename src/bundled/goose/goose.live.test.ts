@@ -1417,6 +1417,7 @@ describe.skipIf(!BIN)("goose-acp", () => {
         close: async () => void calls.push("close"),
         revoked: new Promise<void>(() => undefined),
         isRevoked: () => false,
+        refused: () => undefined,
         associate: async (session) => void calls.push(`associate ${session}`),
         registerChild: async () => ({ type: "registered" }),
       };
@@ -1639,6 +1640,7 @@ describe.skipIf(!BIN)("goose-acp", () => {
         close: async () => undefined,
         revoked: new Promise<void>(() => undefined),
         isRevoked: () => false,
+        refused: () => undefined,
         associate: async () => undefined,
         registerChild: async () => ({ type: "registered" }),
       };

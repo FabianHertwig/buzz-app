@@ -257,6 +257,7 @@ test.describe("Inline", () => {
     page,
     app,
   }) => {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     await open(page, app);
     const [, long] = roots(app);
     for (let index = 0; index < 30; index++) app.reply(long.id, false, false);

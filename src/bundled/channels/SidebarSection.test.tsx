@@ -176,6 +176,42 @@ it("sorts from the card's Sort submenu and turns unreads first off", async () =>
   expect(first).not.toBeChecked();
 });
 
+it("renders plugin sort modifiers as checkboxes beside Unreads first in the Sort submenu", async () => {
+  const user = userEvent.setup();
+  const toggle = vi.fn();
+  render(
+    <SidebarSection
+      sectionKey="channels"
+      title="Channels"
+      open
+      onToggle={() => {}}
+      heightScope="sort-modifiers-menu-test"
+      sort={{ value: "alpha", change: () => {} }}
+      sortModifiers={[
+        {
+          id: "plugin:example.plugin/rows/unmuted",
+          label: "Unmuted first",
+          on: false,
+          set: toggle,
+        },
+      ]}
+    >
+      <p>Rows</p>
+    </SidebarSection>,
+  );
+  await user.click(
+    screen.getByRole("button", { name: "More actions for Channels" }),
+  );
+  await user.click(await screen.findByRole("menuitem", { name: "Sort" }));
+  const sort = await screen.findByRole("menu", { name: "Sort Channels" });
+  const unmuted = within(sort).getByRole("menuitemcheckbox", {
+    name: "Unmuted first",
+  });
+  expect(unmuted).not.toBeChecked();
+  fireEvent.click(unmuted);
+  expect(toggle).toHaveBeenCalledExactlyOnceWith(true);
+});
+
 it("filters from the card's Filter submenu, applies a custom window and opens what it hides", async () => {
   const user = userEvent.setup();
   const change = vi.fn();
@@ -550,22 +586,29 @@ it.each([0, 2])(
 it("offers Move up and Move down for reorderable groups, disabled at each end", async () => {
   const user = userEvent.setup();
   const down = vi.fn();
-  render(
+  const card = (move: { up?: () => void; down?: () => void }) => (
     <SidebarSection
       sectionKey="group:work"
       title="Work"
       open
       onToggle={() => {}}
-      move={{ down }}
+      move={move}
     >
       <button type="button">General</button>
-    </SidebarSection>,
+    </SidebarSection>
   );
+  const { rerender } = render(card({ up: vi.fn() }));
   const trigger = screen.getByRole("button", { name: "More actions for Work" });
   await user.click(trigger);
   expect(
-    await screen.findByRole("menuitem", { name: "Move up" }),
+    await screen.findByRole("menuitem", { name: "Move down" }),
   ).toHaveAttribute("aria-disabled", "true");
+  // The group can move while the menu stays open.
+  rerender(card({ down }));
+  expect(screen.getByRole("menuitem", { name: "Move up" })).toHaveAttribute(
+    "aria-disabled",
+    "true",
+  );
   await user.click(screen.getByRole("menuitem", { name: "Move down" }));
   expect(down).toHaveBeenCalledOnce();
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());

@@ -1,7 +1,7 @@
 use super::agent::{exact, key, relay, verified, AgentEvent};
 use super::Result;
 use crate::{app_agents::AppAgentHost, identity::IdentityHost};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use nostr::key::{PublicKey, SecretKey};
 use nostr::nips::nip44::{self, v2::ConversationKey};
 use serde::Deserialize;

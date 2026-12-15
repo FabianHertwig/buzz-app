@@ -1,5 +1,6 @@
 import {
   ChannelLifecycleDialog,
+  lifecycleFocusFallback,
   lifecycleNoun,
 } from "../../bundled/channels/ChannelLifecycleDialog";
 import { ToastNotice } from "../../shared/design-system/ui/Toast";
@@ -54,8 +55,64 @@ function createMenuActions() {
     },
   };
 }
+/** A panel's button on the selected channel's sidebar row. */
+export type ChannelRowButton = Readonly<{
+  key: string;
+  /** Visible text after the host's plus. */
+  text: string;
+  /** Accessible name: the panel's channel menu label. */
+  label: string;
+  activate(trigger: HTMLElement | null): void;
+}>;
+type RowButtons = Readonly<{
+  channelId: string;
+  /** Read when the row renders, so eligibility is current as it is shown. */
+  buttons(channel: ChannelSummary): readonly ChannelRowButton[];
+}>;
+/** The open conversation lends its row the channel menu's row buttons. */
+function createRowButtons() {
+  let current: RowButtons | undefined;
+  const listeners = new Set<() => void>();
+  const notify = () => {
+    for (const listener of [...listeners]) listener();
+  };
+  return {
+    snapshot: () => current,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    publish(buttons: RowButtons) {
+      current = buttons;
+      notify();
+      return () => {
+        if (current !== buttons) return;
+        current = undefined;
+        notify();
+      };
+    },
+  };
+}
 const noActions = () => undefined;
 const noSubscribe = () => () => {};
+const noRowButtons: readonly ChannelRowButton[] = [];
+/**
+ * The row buttons of the channel the conversation shows, if this is its row.
+ * `lent` holds whenever the row is lent buttons, even if none is eligible now,
+ * so the row knows to read their eligibility again.
+ */
+export function useChannelRowButtons(channel: ChannelSummary, shown: boolean) {
+  const handoff = useChannelNavigation();
+  const lent = useSyncExternalStore(
+    handoff?.rowButtons.subscribe ?? noSubscribe,
+    handoff?.rowButtons.snapshot ?? noActions,
+  );
+  return shown && lent?.channelId === channel.id
+    ? { lent: true, buttons: lent.buttons(channel) }
+    : { lent: false, buttons: noRowButtons };
+}
 export function useChannelMenuActions() {
   const handoff = useChannelNavigation();
   return useSyncExternalStore(
@@ -70,6 +127,18 @@ type LifecycleCallbacks = {
    * current destination, including a reopened visit to the deleted chat. */
   depart(visit: "origin" | "current"): void;
 };
+
+type FocusOrigin = {
+  trigger?: HTMLElement | undefined;
+  focusFallback?: HTMLElement | undefined;
+};
+/** The action's trigger, or the pane's fallback once the trigger is retired. */
+const focusOrigin = (origin: FocusOrigin | undefined) =>
+  origin?.trigger?.isConnected
+    ? origin.trigger
+    : origin?.focusFallback?.isConnected
+      ? origin.focusFallback
+      : undefined;
 
 type PreparingDm = { existing: Set<string>; members: Set<string | undefined> };
 type State = {
@@ -120,6 +189,7 @@ type ActivityAgent = {
 };
 type Handoff = State & {
   menuActions: ReturnType<typeof createMenuActions>;
+  rowButtons: ReturnType<typeof createRowButtons>;
   mute: ReturnType<typeof useOptimisticMute>;
   muteRecovery: RefObject<
     { focus(channelId: string): void; closeMenu(): void } | undefined
@@ -166,6 +236,8 @@ export function ChannelNavigationProvider({
   >(undefined);
   // biome-ignore lint/correctness/useExhaustiveDependencies: retire all sidebar callbacks when the relay session or scope changes.
   const menuActions = useMemo(createMenuActions, [connection.session, scope]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: retire the row's buttons when the relay session or scope changes.
+  const rowButtons = useMemo(createRowButtons, [connection.session, scope]);
   const lifecycleCallbacks = useRef<LifecycleCallbacks | undefined>(undefined);
   const soloNeighbors = useRef<((channelId: string) => string[]) | undefined>(
     undefined,
@@ -177,6 +249,9 @@ export function ChannelNavigationProvider({
     session: RelaySession;
     title: string;
     message: string;
+    refresh: boolean;
+    action: ChannelLifecycleAction | undefined;
+    origin: FocusOrigin | undefined;
   }>();
   const activityThread = useRef<ActivityThread | undefined>(undefined);
   const activityAgent = useRef<ActivityAgent | undefined>(undefined);
@@ -266,6 +341,7 @@ export function ChannelNavigationProvider({
     () => ({
       ...state,
       menuActions,
+      rowButtons,
       mute,
       muteRecovery,
       lifecycleCallbacks,
@@ -299,18 +375,7 @@ export function ChannelNavigationProvider({
                   action,
                   callbacks,
                   ...(trigger ? { trigger } : {}),
-                  // Settings actions can remount after an archive-state change;
-                  // the tab header lives outside the settings aside.
-                  focusFallback:
-                    trigger
-                      ?.closest("[data-panel-workspace]")
-                      ?.querySelector<HTMLElement>(
-                        'button[aria-label="Close Channel settings tab"]',
-                      ) ??
-                    trigger
-                      ?.closest("aside")
-                      ?.querySelector<HTMLElement>("button") ??
-                    undefined,
+                  focusFallback: trigger && lifecycleFocusFallback(trigger),
                   ...(origin ? { origin } : {}),
                 },
               },
@@ -364,6 +429,7 @@ export function ChannelNavigationProvider({
     [
       state,
       menuActions,
+      rowButtons,
       mute,
       connection.session,
       connection.viewer,
@@ -448,6 +514,12 @@ export function ChannelNavigationProvider({
             action={state.lifecycleDialog.action}
             confirmed={state.lifecycleDialog.confirmed ?? false}
             autoJoin={state.lifecycleDialog.channel.autoJoin ?? false}
+            visibility={
+              state.lifecycleDialog.channel.archived ||
+              state.lifecycleDialog.channel.metadataCached
+                ? undefined
+                : state.lifecycleDialog.channel.visibility
+            }
             undo={() => {
               // The toast outlives this dialog: Undo restores the channel it archived.
               if (archived) value.undoArchive(archived);
@@ -456,14 +528,7 @@ export function ChannelNavigationProvider({
             onSubmit={value.beginLifecycle}
             // Submission closes asynchronously; use the same captured origin
             // as cancellation instead of Base UI's older focus-history entry.
-            finalFocus={() => {
-              const { trigger, focusFallback } = state.lifecycleDialog ?? {};
-              return trigger?.isConnected
-                ? trigger
-                : focusFallback?.isConnected
-                  ? focusFallback
-                  : true;
-            }}
+            finalFocus={() => focusOrigin(state.lifecycleDialog) ?? true}
             close={() => {
               (
                 state.lifecycleDialog?.callbacks ?? lifecycleCallbacks.current
@@ -476,13 +541,16 @@ export function ChannelNavigationProvider({
               )?.depart(departOnSubmit ? "current" : "origin");
               endLifecycle(state.lifecycleDialog, true);
             }}
-            failed={(title, message, unconfirmed) => {
+            failed={(title, message, unconfirmed, refresh) => {
               setFailure({
                 session: connection.session,
                 title,
                 message: departOnSubmit
                   ? `${state.lifecycleDialog?.channel.name}: ${message}`
                   : message,
+                refresh,
+                action: state.lifecycleDialog?.action,
+                origin: state.lifecycleDialog,
               });
               endLifecycle(state.lifecycleDialog, unconfirmed);
             }}
@@ -493,7 +561,35 @@ export function ChannelNavigationProvider({
           title={failure.title}
           description={failure.message}
           onDismiss={() => setFailure(undefined)}
-        />
+        >
+          {failure.refresh && (
+            <Button
+              type="button"
+              size="sm"
+              onClick={(event) => {
+                // Read the writer, not a replica that may predate the change.
+                connection.session.channels.refreshList?.({
+                  consistency: "strong",
+                });
+                // Hide's effect is DM visibility, which the list does not read.
+                if (failure.action === "hide")
+                  void connection.session.channelLifecycle.refreshVisibility(
+                    undefined,
+                    { consistency: "strong" },
+                  );
+                // Removing the toast drops its focus. Return it to the failed
+                // action unless the person is already elsewhere; Settings
+                // hands it on if the refresh retires that action.
+                const active = document.activeElement;
+                if (active === event.currentTarget || active === document.body)
+                  focusOrigin(failure.origin)?.focus({ preventScroll: true });
+                setFailure(undefined);
+              }}
+            >
+              Refresh channels
+            </Button>
+          )}
+        </ToastNotice>
       )}
     </ChannelNavigationContext>
   );

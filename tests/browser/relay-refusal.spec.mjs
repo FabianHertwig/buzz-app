@@ -42,9 +42,9 @@ test("a community that refuses this key says so once, with no raw status", async
   await expect(
     page.getByText("Saved sidebar preferences couldn’t refresh"),
   ).toHaveCount(0);
-  await expect(
-    page.getByRole("dialog", { name: "Buzz is having trouble connecting" }),
-  ).toHaveCount(0);
+  await expect(page.getByText("Buzz is having trouble connecting")).toHaveCount(
+    0,
+  );
   await page.screenshot({ path: testInfo.outputPath("refused.png") });
 
   // The notice follows the person to another page.

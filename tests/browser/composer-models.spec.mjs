@@ -266,6 +266,7 @@ test("Solo shows removed model and effort fallbacks until Reset", async ({
 test("entrance keeps the fill and delayed model button attached to the handle", async ({
   page,
 }, testInfo) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.goto("/tests/fixtures/composer-models.html");
   await holdPickerMotion(page);
   await page

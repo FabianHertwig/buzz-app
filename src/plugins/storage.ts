@@ -88,8 +88,9 @@ export function createPluginStorage(bundledCatalog: () => Catalog["plugins"]) {
       if (plugin.manifest.id === "buzz.channels") plugin.enabled = true;
     return { status: "ready", catalog, externalPluginsPaused: false };
   }
-  async function getCatalog(): Promise<StorageResult> {
-    return desktop ? invoke("plugin_catalog") : webCatalog();
+  /** `inUse`: plugins running agent work, which an update with no review must not stop. */
+  async function getCatalog(inUse?: readonly string[]): Promise<StorageResult> {
+    return desktop ? invoke("plugin_catalog", { inUse }) : webCatalog();
   }
   async function refreshManaged(): Promise<StorageResult> {
     return desktop ? invoke("plugin_managed_refresh") : webCatalog();
@@ -161,7 +162,11 @@ export function createPluginStorage(bundledCatalog: () => Catalog["plugins"]) {
             path: scope?.path,
             checkOnly: true,
           }),
-        url: (url, sha256) => invoke("plugin_import_url", { url, sha256 }),
+        url: (url, sha256, reviewedUpdate) =>
+          invoke(
+            "plugin_import_url",
+            reviewedUpdate ? { url, sha256, reviewedUpdate } : { url, sha256 },
+          ),
         install: (token, path) =>
           invoke("plugin_import_install", { token, path }),
         discard: (token) => invoke("plugin_import_discard", { token }),

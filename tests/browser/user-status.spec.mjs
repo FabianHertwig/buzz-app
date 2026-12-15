@@ -7,6 +7,7 @@ import { watchPageErrors } from "./page-errors.mjs";
 test("statuses edit, synchronize, clear, reject stale traffic and retain failed drafts", async ({
   page,
 }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   const server = await createServer({
     root: fileURLToPath(new URL("../../", import.meta.url)),
     configFile: false,
@@ -405,7 +406,7 @@ test("statuses edit, synchronize, clear, reject stale traffic and retain failed 
     await page.goto(
       new URL("?name=Alexandra Kowalski-Nguyen", page.url()).href,
     );
-    await page.setViewportSize({ width: 1440, height: 950 });
+    await page.setViewportSize({ width: 800, height: 950 });
     await page
       .getByRole("button", { name: "Free-text Bob", exact: true })
       .click();

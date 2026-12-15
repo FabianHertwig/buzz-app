@@ -1,14 +1,16 @@
 import {
-  AlarmIcon,
   BellIcon,
+  BookmarkIcon,
   BrowserIcon,
   ChatsCircleIcon,
+  ClockIcon,
   NoteIcon,
   GearIcon,
   LightningIcon,
   RobotIcon,
   SendIcon,
   StorefrontIcon,
+  WebhooksLogoIcon,
 } from "../../shared/design-system/icons/index";
 import type { RegisteredPage } from "../../features/pages/service";
 
@@ -25,6 +27,7 @@ const bundledOrder = [
   "buzz.channels/channels",
   "buzz.inbox/inbox",
   "buzz.drafts-and-sent/drafts-sent",
+  "buzz.scheduled/scheduled",
   "buzz.reminders/reminders",
   "buzz.bestie/bestie",
 ];
@@ -47,12 +50,14 @@ export function orderPages(pages: readonly RegisteredPage[]) {
 const bundledIcons = new Map<string, typeof BrowserIcon>([
   ["buzz.inbox/inbox", BellIcon],
   ["buzz.drafts-and-sent/drafts-sent", SendIcon],
-  ["buzz.reminders/reminders", AlarmIcon],
+  ["buzz.scheduled/scheduled", ClockIcon],
+  ["buzz.reminders/reminders", BookmarkIcon],
   ["buzz.agents/agents", RobotIcon],
   ["buzz.workflows/workflows", LightningIcon],
   ["buzz.relay-notes/notes", NoteIcon],
   ["buzz.docs/docs", NoteIcon],
   ["buzz.community-marketplace/marketplace", StorefrontIcon],
+  ["buzz.webhooks/webhooks", WebhooksLogoIcon],
 ]);
 /** The plugins pinned to the sidebar's Plugins card, in the person's order.
  * Before they ever choose, every built-in plugin that's on is a pin, A–Z,

@@ -14,6 +14,7 @@ import {
 import {
   SPEECH_FAILURES,
   isCallSeconds,
+  isSpeechDelay,
   listenHosted,
   type ListenOptions,
   type Listening,
@@ -23,9 +24,10 @@ export type {
   ListenOptions,
   Listening,
   ListenState,
+  SpeechDelay,
   SpeechFailure,
 } from "./listen";
-import type { SpeechFailure } from "./listen";
+import type { SpeechDelay, SpeechFailure } from "./listen";
 
 /**
  * - `checking`: not known yet. A listen waits for it.
@@ -51,6 +53,10 @@ export type SpeechConnectRequest = Readonly<{
    * provider uses its default, as voice commands do; a longer call is
    * always one the caller asked for. */
   maxSeconds?: number;
+  /** How long the model may wait for more speech before it writes a word.
+   * Without one the provider uses its default. A provider that can't set
+   * it ignores it. */
+  delay?: SpeechDelay;
 }>;
 
 /** What a provider's `connect` resolves with. `maxSeconds` is the cap the
@@ -252,6 +258,7 @@ export class SpeechService extends Service implements Speech {
               ...(isCallSeconds(options.maxSeconds)
                 ? { maxSeconds: options.maxSeconds }
                 : {}),
+              ...(isSpeechDelay(options.delay) ? { delay: options.delay } : {}),
               timeoutMs: CONNECT_TIMEOUT_MS,
             }),
             { signal: abort.signal },

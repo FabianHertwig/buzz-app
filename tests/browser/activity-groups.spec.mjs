@@ -3,6 +3,8 @@ import { createServer } from "./vite-server.mjs";
 import { activate } from "./navigation.mjs";
 import { clickRow, virtuaIdle } from "./timeline.mjs";
 
+test.use({ reducedMotion: "no-preference" });
+
 function observeScrollWrites(element, afterFocus) {
   const offsets = afterFocus ? [] : [element.scrollTop];
   let recording = !afterFocus;

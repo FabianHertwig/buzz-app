@@ -50,12 +50,17 @@ export function PluginMenu({
   const [rollbackError, setRollbackError] = useState<string | null>(null);
   const [showAccess, setShowAccess] = useState(false);
   if (plugin.source !== "external") return null;
+  const updates =
+    plugin.updateSource && !("url" in plugin.updateSource)
+      ? plugin.manifest.updates
+      : undefined;
+  const openUpdateChoice = openUpdateSettings && !!updates;
   return (
     <>
       <MenuRoot
-        defaultOpen={openUpdateSettings}
+        defaultOpen={openUpdateChoice}
         onOpenChangeComplete={(open) => {
-          if (open && openUpdateSettings) updateChoice.current?.focus();
+          if (open && openUpdateChoice) updateChoice.current?.focus();
         }}
       >
         <MenuTrigger
@@ -79,25 +84,21 @@ export function PluginMenu({
           }
         >
           <MenuItem onClick={() => setShowAccess(true)}>Review access</MenuItem>
-          {plugin.manifest.updates &&
-            plugin.updateSource &&
-            "repository" in plugin.updateSource && (
-              <MenuCheckboxItem
-                ref={updateChoice}
-                checked={
-                  plugin.updateChecks ?? plugin.manifest.updates.defaultEnabled
-                }
-                disabled={busy}
-                onCheckedChange={(checked) =>
-                  void plugins.change(
-                    checked ? "enable-update-checks" : "disable-update-checks",
-                    plugin.manifest.id,
-                  )
-                }
-              >
-                Check for updates automatically
-              </MenuCheckboxItem>
-            )}
+          {updates && (
+            <MenuCheckboxItem
+              ref={updateChoice}
+              checked={plugin.updateChecks ?? updates.defaultEnabled}
+              disabled={busy}
+              onCheckedChange={(checked) =>
+                void plugins.change(
+                  checked ? "enable-update-checks" : "disable-update-checks",
+                  plugin.manifest.id,
+                )
+              }
+            >
+              Check for updates automatically
+            </MenuCheckboxItem>
+          )}
           {toggle && (
             <MenuItem disabled={toggle.disabled} onClick={toggle.run}>
               {toggle.label}

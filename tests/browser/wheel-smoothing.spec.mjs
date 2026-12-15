@@ -11,7 +11,10 @@ import { settlePanelMotion } from "./navigation.mjs";
 // Smoothing runs only on Mac WebKit, so both engines report it here. That also
 // turns on the Virtua patch's Mac overflow toggle in Chromium for this file.
 // Untrusted wheel events have no native scroll, so any movement is the glide's.
-test.use({ historyCounts: { alpha: 60, beta: 1 } });
+test.use({
+  historyCounts: { alpha: 60, beta: 1 },
+  reducedMotion: "no-preference",
+});
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(navigator, "platform", { value: "MacIntel" });

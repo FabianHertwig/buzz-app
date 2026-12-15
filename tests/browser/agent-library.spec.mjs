@@ -439,7 +439,6 @@ test("agent cards expose selection and creation preserves focus and avatar choic
 test("owner profile keeps its pane and caret stable during inline name editing", async ({
   page,
 }, info) => {
-  await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto("/tests/fixtures/agent-library.html");
   await page.getByRole("gridcell", { name: "Ada", exact: true }).click();
   const profile = page.getByRole("region", {

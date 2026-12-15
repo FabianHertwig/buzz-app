@@ -48,6 +48,10 @@ import {
   type ArtifactSyncSink,
 } from "./artifact-sync-filter.ts";
 import { freezeArray } from "../../shared/freeze-array.ts";
+import {
+  SCHEDULED_SEND_EXTENSION,
+  SCHEDULE_MAX_RELEASE_WINDOW_SECS,
+} from "./scheduled-sends-protocol.ts";
 
 export const LIVE_CHANNEL_CAPACITY = 1022;
 export const LIVE_BATCH_SIZE = 2048; // Relay limit for explicit channel IDs per REQ.
@@ -59,6 +63,8 @@ const REPLAY_BATCH_SIZE = 10; // Relay limit for filters per REQ.
 const COMBINED_REPLAY_CHANNELS = 256;
 export const LIVE_REPLAY_LIMIT = 500;
 export const LIVE_RECOVERY_INTERVAL = 60_000;
+/** How long a socket may wait for its AUTH answer. */
+const LIVE_AUTH_TIMEOUT_MS = 10_000;
 /** How long a socket asked to prove itself (`check`) has to answer. */
 export const LIVE_CHECK_TIMEOUT_MS = 5_000;
 /** A probe answered this recently already proves the socket; `check` skips. */
@@ -67,6 +73,8 @@ const LIVE_CHECK_FRESH_MS = 15_000;
  * grant notice never arrived (a dropped frame, or a duplicate notice the
  * relay stored once and did not fan out again). */
 export const LIVE_BATCH_REFRESH_INTERVAL = 15 * 60_000;
+/** Live-only own-record REQs held at once. */
+const OWN_MAX_SYNCS = 4;
 /** Channel REQs awaiting EOSE at once. `scripts/live-setup-probe.mjs` compares others. */
 export const SETUP_CONCURRENCY = 4;
 /** How long one channel REQ may wait for EOSE before its route fails. */
@@ -95,6 +103,31 @@ export const LIVE_RESUME_LAG = RELAY_TIMESTAMP_DRIFT_SECS + 60;
  * behind the listener's. Kind 24200 frames are not stored, so asking from
  * earlier replays nothing. */
 export const OBSERVER_SKEW_SECS = 300;
+
+/** How far live replay must reach back on this relay. A released scheduled
+ * message keeps its created_at but can be stored up to `release_window` later,
+ * so any reader's overlap covers that window plus the shared minute, never less
+ * than the relay's timestamp drift allows. Any window a relay listing NIP-SL
+ * advertises counts, even where the descriptor is otherwise incomplete, up to
+ * `SCHEDULE_MAX_RELEASE_WINDOW_SECS`. */
+export function liveReplayLag(info: Record<string, unknown>) {
+  if (
+    !Array.isArray(info.supported_extensions) ||
+    !info.supported_extensions.includes(SCHEDULED_SEND_EXTENSION)
+  )
+    return undefined;
+  const descriptor = info.send_later as
+    | { limitation?: { release_window?: unknown } }
+    | undefined;
+  const window = descriptor?.limitation?.release_window;
+  if (
+    !Number.isSafeInteger(window) ||
+    (window as number) <= 0 ||
+    (window as number) > SCHEDULE_MAX_RELEASE_WINDOW_SECS
+  )
+    return undefined;
+  return Math.max(LIVE_RESUME_LAG, (window as number) + 60);
+}
 /** A continuous replay starts `LIVE_RESUME_LAG` before the drop, so it closes
  * the gap only back to then. A live frame the relay dropped earlier (a full
  * send buffer drops it without a notice) is not in it; only a read after that
@@ -126,8 +159,12 @@ export type LiveCursor = Readonly<{ liveUntil: number }>;
  * last heard the relay, never before `original`, the first window of the session.
  * The cursor exists only for a route that reached EOSE, so everything after the
  * EOSE was delivered live until `liveUntil`; the lag keeps the overlap. */
-export function liveResumeSince(original: number, cursor: LiveCursor): number {
-  return Math.max(original, cursor.liveUntil - LIVE_RESUME_LAG);
+export function liveResumeSince(
+  original: number,
+  cursor: LiveCursor,
+  lag = LIVE_RESUME_LAG,
+): number {
+  return Math.max(original, cursor.liveUntil - lag);
 }
 /** Delay before the next connection attempt. A restarting relay (1001/1012),
  * or the drop of an `established` (authenticated) connection, gets full jitter
@@ -205,6 +242,12 @@ export type LiveSnapshot = Readonly<{
   status: "unavailable" | "connecting" | "connected" | "retrying" | "error";
   routes: readonly LiveRoute[];
   error?: string;
+  /** This community admitted the socket through its own federated (NIP-FI)
+   * authorization, not merely a relay that let it in. */
+  federated?: true;
+  /** A wake or network check sent a probe this socket has not answered yet:
+   * it may have died while the machine slept, so `connected` is unproven. */
+  checking?: true;
 }>;
 /** Transport provenance, not a history-completeness claim or permission to alert. */
 export type LiveProvenance = Readonly<{
@@ -262,6 +305,20 @@ export function liveGlobal(value: unknown): LiveGlobal | undefined {
     return undefined;
   return Object.freeze({ route, continuous });
 }
+const LIST_SET_MIN = 16;
+const listSets = new WeakMap<readonly string[], ReadonlySet<string>>();
+/** `list.includes(id)` for a channel list that is never mutated once built
+ * (route scopes, replay subsets). A long list answers from a Set cached for
+ * that array, so a burst of events over a 2048-channel batch is not quadratic. */
+function listHas(list: readonly string[], id: string) {
+  if (list.length < LIST_SET_MIN) return list.includes(id);
+  let set = listSets.get(list);
+  if (!set) {
+    set = new Set(list);
+    listSets.set(list, set);
+  }
+  return set.has(id);
+}
 /** Host-relayed continuous channels: only well-formed IDs of the channels
  * established with them. Anything else reports none, so each channel catches
  * up as if its replay was cut. */
@@ -269,11 +326,14 @@ export function liveContinuous(
   value: unknown,
   channels: readonly string[],
 ): string[] {
-  return Array.isArray(value)
-    ? [...new Set(value)].filter(
-        (id): id is string => typeof id === "string" && channels.includes(id),
-      )
-    : [];
+  if (!Array.isArray(value)) return [];
+  const allowed =
+    channels.length < LIST_SET_MIN ? undefined : new Set(channels);
+  return [...new Set(value)].filter(
+    (id): id is string =>
+      typeof id === "string" &&
+      (allowed ? allowed.has(id) : channels.includes(id)),
+  );
 }
 export type LiveCallbacks = {
   /** Legacy/missing provenance reconciles quietly; it is never implicitly fresh. */
@@ -301,6 +361,17 @@ export type LiveCallbacks = {
   /** Periodic repair hint, not membership or historical-completeness evidence. */
   recover?(): void;
   denied(channelId: string, reason: string): void;
+};
+export type OwnFilter = Readonly<{
+  kinds: readonly number[];
+  authors?: readonly [string];
+  "#p"?: readonly [string];
+  limit: 0;
+}>;
+export type OwnSink = {
+  event(event: RelayEvent): void;
+  eose(): void;
+  closed(reason: string): void;
 };
 export type LiveSubscription = {
   /** Local broker handle; not a relay subscription ID. */
@@ -339,6 +410,10 @@ export type LiveSubscription = {
     filter: VerifiedProfileFilter,
     sink: VerifiedProfileSink,
   ): () => void;
+  /** A live-only REQ for the viewer's own records, such as NIP-SL schedules:
+   * every filter names the viewer as its only author or `#p` and asks for no
+   * stored events. A lost socket ends it with `disconnected:`. */
+  followOwn?(filters: readonly OwnFilter[], sink: OwnSink): () => void;
   retry(): void;
   /** A hint (wake, network, focus) that an open socket may have died unseen:
    * probe it now and replace it if it does not answer in time. `network`: the
@@ -457,6 +532,8 @@ export { CHANNEL_KINDS } from "./channel-kinds.ts";
 export interface LiveSocket {
   readonly readyState: number;
   readonly connectionTimeoutMs?: number;
+  /** Admitted by the community's federated authorization (NIP-FI). */
+  readonly federated?: boolean;
   onopen: ((event: Event) => unknown) | null;
   onmessage: ((event: MessageEvent) => unknown) | null;
   onerror: ((event: Event) => unknown) | null;
@@ -478,7 +555,22 @@ export function subscribeRelayTraffic(
   setupTimeoutMs = SETUP_TIMEOUT_MS,
   channelBatchSize = LIVE_BATCH_SIZE,
   random: () => number = Math.random,
+  /** Replay overlap, at least `LIVE_RESUME_LAG`, where a relay advertises a
+   * scheduled-send release window: it can store an event that much later
+   * than its created_at, so a new route also replays it. The overlap
+   * only retrieves such an event; unread state still compares created_at with
+   * the shared read frontier, so a release behind the frontier counts as read
+   * (NIP-SL: a message for 10:00, read through 10:03 and released at 10:04,
+   * shows read). Classifying it needs shared storage order or per-id read state. */
+  released?: number,
 ): LiveSubscription {
+  if (
+    released !== undefined &&
+    (!Number.isSafeInteger(released) || released < LIVE_RESUME_LAG)
+  )
+    throw new Error("Invalid live replay overlap");
+  const lag = released ?? LIVE_RESUME_LAG;
+  const fresh = released ?? 300;
   if (
     !Number.isInteger(channelBatchSize) ||
     channelBatchSize < 1 ||
@@ -501,6 +593,7 @@ export function subscribeRelayTraffic(
   let generation = 0,
     serial = 0;
   let authenticated = false;
+  let federated = false;
   let pendingSince: number | undefined;
   let clearIncoming = () => {};
   // Whether the relay sent anything since the last recovery tick, the probe
@@ -519,7 +612,14 @@ export function subscribeRelayTraffic(
   // A `check` waiting for a probe answer, and when a probe was last answered.
   // Only a probe answer proves the socket: other frames may predate a sleep.
   let checkDeadline: ReturnType<typeof setTimeout> | undefined;
+  /** A check a relay cooldown postponed: no probe's answer ends it. */
+  let checkDelay: ReturnType<typeof setTimeout> | undefined;
+  // A wake check that came while AUTH was pending runs once it succeeds.
+  let checkOnAuth = false;
   let answeredAt = 0;
+  /** When the outstanding probe was sent: its answer proves the socket only
+   * from then, so a probe sent before a sleep proves nothing after it. */
+  let probedAt = 0;
   let unresponsive: ((reason: string) => void) | undefined;
   // A policy close (1008) gets one fresh-evidence reconnect; only NIP-42
   // admission restores it, so a post-admission denial cannot loop.
@@ -572,7 +672,7 @@ export function subscribeRelayTraffic(
   const routes = new Map<string, Route>();
   const wires = new Map<string, Route>();
   // What the first connect replayed; a resume never reaches back past it.
-  const original = Math.floor(Date.now() / 1000) - 300;
+  const original = Math.floor(Date.now() / 1000) - fresh;
   // Per channel (`channel:<id>`) or global route id: when a connection that had
   // established it last heard the relay. A later connection that never
   // establishes it leaves the cursor, so flapping does not lose it.
@@ -597,7 +697,7 @@ export function subscribeRelayTraffic(
     Math.min(
       ...cursorKeys(route).map((key) => {
         const cursor = cursors.get(key);
-        return cursor ? liveResumeSince(original, cursor) : route.since;
+        return cursor ? liveResumeSince(original, cursor, lag) : route.since;
       }),
     );
   // A replay resumes the stream `key` names when it starts from that stream's
@@ -605,7 +705,7 @@ export function subscribeRelayTraffic(
   // can truncate that allowance even when the replay ends below the limit.
   const covered = (route: Route, key: string) => {
     const cursor = cursors.get(key);
-    return !!cursor && route.since <= cursor.liveUntil - LIVE_RESUME_LAG;
+    return !!cursor && route.since <= cursor.liveUntil - lag;
   };
   type SyncWire = (
     | { filter: ArtifactSyncFilter; sink: ArtifactSyncSink; resumable?: never }
@@ -614,6 +714,12 @@ export function subscribeRelayTraffic(
         sink: VerifiedProfileSink;
         /** An ordinary REQ (NIP-FI), not a NIP-AR sync, which has no resume. */
         resumable: true;
+      }
+    | {
+        filters: readonly OwnFilter[];
+        sink: OwnSink;
+        resumable?: never;
+        filter?: never;
       }
   ) & {
     wire?: string;
@@ -624,6 +730,7 @@ export function subscribeRelayTraffic(
   // Artifact and verified-profile syncs share the wire budget but are admitted
   // from separate pools, so a large roster cannot refuse an artifact view.
   const profileSyncs = new Set<SyncWire>();
+  const ownSyncs = new Set<SyncWire>();
   const syncWires = new Map<string, SyncWire>();
   function endSync(
     sync: SyncWire,
@@ -631,6 +738,7 @@ export function subscribeRelayTraffic(
     resume?: Readonly<{ since: number }>,
   ) {
     profileSyncs.delete(sync);
+    ownSyncs.delete(sync);
     if (!syncs.delete(sync)) return;
     if (sync.wire) syncWires.delete(sync.wire);
     // A NIP-AR sink keeps its one-argument contract; only a resume adds one.
@@ -729,6 +837,13 @@ export function subscribeRelayTraffic(
           renewing && connection === "connecting" ? "connected" : connection,
         routes: freezeArray([...next.values()]),
         ...(connectionError ? { error: connectionError } : {}),
+        ...(federated ? { federated: true as const } : {}),
+        // A renewal's replacement socket is unproven until it authenticates.
+        ...(checkDeadline ||
+        checkDelay ||
+        (renewing && connection === "connecting")
+          ? { checking: true as const }
+          : {}),
       }),
     );
     // A history replay that ended without its EOSE (it failed, stopped or no
@@ -775,11 +890,11 @@ export function subscribeRelayTraffic(
       ? (previous === route
           ? scope(route)
           : (route.previousChannels ?? scope(previous))
-        ).filter((id) => ids.includes(id))
+        ).filter((id) => listHas(ids, id))
       : [];
     const replayChannels =
       route.status !== "live"
-        ? route.replayChannels?.filter((id) => ids.includes(id))
+        ? route.replayChannels?.filter((id) => listHas(ids, id))
         : undefined;
     delete route.previous;
     if (previous !== route) closeWire(route); // Never retain a third wire.
@@ -823,7 +938,7 @@ export function subscribeRelayTraffic(
       if (other.history && other.resumedChannels)
         other.resumedChannels = new Set(
           [...other.resumedChannels].filter(
-            (channel) => !channels.includes(channel),
+            (channel) => !listHas(channels, channel),
           ),
         );
     replace(route);
@@ -833,7 +948,7 @@ export function subscribeRelayTraffic(
     grantsOwed.add(id);
     let sent = false;
     for (const route of [...routes.values()]) {
-      if (!route.channelIds?.includes(id)) continue;
+      if (!route.channelIds || !listHas(route.channelIds, id)) continue;
       if (route.status === "live" && !route.previous) {
         regrant(route);
         sent = true;
@@ -855,6 +970,7 @@ export function subscribeRelayTraffic(
   function sendProbe() {
     if (probe) send(["CLOSE", probe]);
     probe = `probe-${++serial}`;
+    probedAt = Date.now();
     send(["REQ", probe, { kinds: [44100], "#p": [viewer], limit: 0 }]);
   }
   function recover() {
@@ -1027,7 +1143,7 @@ export function subscribeRelayTraffic(
         replay: "unknown",
         count: 0,
         quotaRetries: 0,
-        since: Math.floor(Date.now() / 1000) - 300,
+        since: Math.floor(Date.now() / 1000) - fresh,
       };
       route.since = resumeSince(route);
       if (ids.length > REPLAY_BATCH_SIZE) {
@@ -1084,13 +1200,14 @@ export function subscribeRelayTraffic(
         (id) =>
           !(
             next.previous?.status === "live" &&
-            next.previousChannels?.includes(id)
+            next.previousChannels &&
+            listHas(next.previousChannels, id)
           ),
       );
       next.liveOnly = !next.replayChannels.length;
       next.since = resumeSince({
         ...next,
-        since: Math.floor(Date.now() / 1000) - 300,
+        since: Math.floor(Date.now() / 1000) - fresh,
       });
       if (expanded.length > REPLAY_BATCH_SIZE) {
         for (const id of next.replayChannels) replayQueue.set(id, next.since);
@@ -1224,7 +1341,7 @@ export function subscribeRelayTraffic(
         : scope(route).filter(
             (id) =>
               route.resumedChannels?.has(id) &&
-              (!route.replayChannels || route.replayChannels.includes(id)) &&
+              (!route.replayChannels || listHas(route.replayChannels, id)) &&
               (route.counts?.get(id) ?? 0) < LIVE_REPLAY_LIMIT &&
               !route.repairs?.has(id),
           );
@@ -1291,7 +1408,11 @@ export function subscribeRelayTraffic(
       }
       sync.wire = `sync-${++serial}`;
       syncWires.set(sync.wire, sync);
-      send(["REQ", sync.wire, sync.filter]);
+      send([
+        "REQ",
+        sync.wire,
+        ...("filters" in sync && sync.filters ? sync.filters : [sync.filter]),
+      ]);
     }
     let active = [...routes.values()].filter(
       (route) => route.wire && route.status === "pending",
@@ -1453,8 +1574,10 @@ export function subscribeRelayTraffic(
                   route.liveOnly ||
                   (route.replayChannels &&
                     "#h" in filter &&
-                    !filter["#h"].some((id) =>
-                      route.replayChannels?.includes(id),
+                    !filter["#h"].some(
+                      (id) =>
+                        route.replayChannels &&
+                        listHas(route.replayChannels, id),
                     ))
                     ? 0
                     : LIVE_REPLAY_LIMIT,
@@ -1567,6 +1690,7 @@ export function subscribeRelayTraffic(
     generation++;
     clearIncoming();
     authenticated = false;
+    federated = false;
     presenceReceipt?.finish(false);
     admission.setup(routes, false);
     clearTimeout(dispatchTimer);
@@ -1574,6 +1698,9 @@ export function subscribeRelayTraffic(
     clearTimeout(deadline);
     clearTimeout(checkDeadline);
     checkDeadline = undefined;
+    clearTimeout(checkDelay);
+    checkDelay = undefined;
+    checkOnAuth = false;
     for (const route of routes.values()) clearTimeout(route.deadline);
     awaitingReplay.clear();
     replayQueue.clear();
@@ -1591,7 +1718,7 @@ export function subscribeRelayTraffic(
         sync,
         "disconnected: live connection lost",
         sync.resumable && sync.eose && liveUntil !== undefined
-          ? { since: Math.max(0, liveUntil - LIVE_RESUME_LAG) }
+          ? { since: Math.max(0, liveUntil - lag) }
           : undefined,
       );
     if (socket) log.info(`${peer} disconnect`);
@@ -1689,10 +1816,11 @@ export function subscribeRelayTraffic(
       return;
     }
     let authId: string | undefined;
+    let authSentAt = 0;
     let authenticating = false;
     deadline = setTimeout(
       () => reconnect("Live authentication timed out"),
-      ws.connectionTimeoutMs ?? 10000,
+      ws.connectionTimeoutMs ?? LIVE_AUTH_TIMEOUT_MS,
     );
     ws.onopen = () => {
       if (!valid()) return;
@@ -1701,7 +1829,7 @@ export function subscribeRelayTraffic(
         clearTimeout(deadline);
         deadline = setTimeout(
           () => reconnect("Live authentication timed out"),
-          10000,
+          LIVE_AUTH_TIMEOUT_MS,
         );
       }
     };
@@ -1711,11 +1839,17 @@ export function subscribeRelayTraffic(
       receivedAt: number;
       done: () => void;
     }[] = [];
+    // Frames before `head` are delivered; the queue is `incoming.slice(head)`.
+    // A head index keeps a frame's removal O(1) on a queue that can hold
+    // `VERIFY_QUEUE_FRAMES`, where `shift()` is linear.
+    let head = 0;
+    const spent = { data: [], bytes: 0, receivedAt: 0, done: () => {} };
     let incomingBytes = 0;
     let draining = false;
     clearIncoming = () => {
-      for (const frame of incoming) frame.done();
+      for (let i = head; i < incoming.length; i++) incoming[i]?.done();
       incoming.length = 0;
+      head = 0;
       incomingBytes = 0;
       pendingSince = undefined;
     };
@@ -1728,11 +1862,11 @@ export function subscribeRelayTraffic(
     const drain = async () => {
       draining = true;
       try {
-        while (valid() && incoming.length) {
+        while (valid() && incoming.length > head) {
           // Coalesce a burst and let rendering/input run between hash batches.
           await yieldToHost();
           if (!valid()) return;
-          const batch = incoming.slice(0, VERIFY_BATCH_SIZE);
+          const batch = incoming.slice(head, head + VERIFY_BATCH_SIZE);
           const prepared = new Map<unknown[], PreparedEvent>();
           for (const { data } of batch) {
             if (data[0] !== "EVENT" || !active(data)) continue;
@@ -1796,10 +1930,15 @@ export function subscribeRelayTraffic(
           flush();
           if (!valid()) return;
           for (const frame of batch) {
-            incoming.shift();
+            // A callback may have cleared the queue; there is then nothing to drop.
+            if (head < incoming.length) incoming[head++] = spent;
             incomingBytes -= frame.bytes;
-            pendingSince = incoming[0]?.receivedAt;
+            pendingSince = incoming[head]?.receivedAt;
             frame.done();
+          }
+          if (head > 1024 && head * 2 > incoming.length) {
+            incoming.splice(0, head);
+            head = 0;
           }
         }
       } catch {
@@ -1844,9 +1983,20 @@ export function subscribeRelayTraffic(
           admission.pause(hint ? Math.min(Number(hint[1]), 86400) : 5);
         }
         probe = undefined;
-        clearTimeout(checkDeadline);
-        checkDeadline = undefined;
-        answeredAt = Date.now();
+        // An answer past its check's deadline may have been buffered through
+        // a sleep: it proves nothing, so the check asks again.
+        if (checkDeadline && Date.now() - probedAt >= LIVE_CHECK_TIMEOUT_MS) {
+          clearTimeout(checkDeadline);
+          checkDeadline = undefined;
+          live.check?.(true);
+          return;
+        }
+        answeredAt = probedAt;
+        if (checkDeadline) {
+          clearTimeout(checkDeadline);
+          checkDeadline = undefined;
+          notify();
+        }
         return;
       }
       if (
@@ -1871,6 +2021,7 @@ export function subscribeRelayTraffic(
             return;
           }
           authId = auth.id;
+          authSentAt = Date.now();
           send(["AUTH", auth]);
         } catch {
           terminal("Live authentication signing failed");
@@ -1884,6 +2035,7 @@ export function subscribeRelayTraffic(
         }
         clearTimeout(deadline);
         authenticated = true;
+        federated = ws.federated === true;
         heardAt = provenAt = tickedAt = Date.now();
         authFailures = 0;
         policyRecovery = true;
@@ -1891,7 +2043,11 @@ export function subscribeRelayTraffic(
         connection = "connected";
         recoveryTimer = setTimeout(recover, LIVE_RECOVERY_INTERVAL);
         pump();
-        notify();
+        // An AUTH OK buffered across a sleep proves nothing about the network.
+        if (checkOnAuth || Date.now() - authSentAt >= LIVE_AUTH_TIMEOUT_MS) {
+          checkOnAuth = false;
+          live.check?.(true);
+        } else notify();
         return;
       }
       if (data[0] === "OK" && presenceReceipt?.id === data[1]) {
@@ -1931,7 +2087,7 @@ export function subscribeRelayTraffic(
         return;
       const bytes = event.data.length * 2;
       if (
-        incoming.length >= VERIFY_QUEUE_FRAMES ||
+        incoming.length - head >= VERIFY_QUEUE_FRAMES ||
         incomingBytes + bytes > VERIFY_QUEUE_BYTES
       ) {
         reconnect("Live event verification backlog exceeded");
@@ -2013,7 +2169,7 @@ export function subscribeRelayTraffic(
               ? incoming.tags.find(([name]) => name === "d")?.[1]
               : undefined;
         const channelId =
-          destination && ids.includes(destination)
+          destination && listHas(ids, destination)
             ? destination
             : !tags.length && route.channelId
               ? route.channelId
@@ -2021,7 +2177,7 @@ export function subscribeRelayTraffic(
         if (
           ids.length &&
           tags.length &&
-          !tags.some(([, id]) => id && ids.includes(id))
+          !tags.some(([, id]) => id && listHas(ids, id))
         ) {
           // The relay stored it in one of these channels and spent that
           // channel's replay slot on it.
@@ -2034,8 +2190,8 @@ export function subscribeRelayTraffic(
           // the original source fence; the replacement can deliver fresh copies.
           if (
             channelId
-              ? !retained.includes(channelId)
-              : ids.some((id) => !retained.includes(id))
+              ? !listHas(retained, channelId)
+              : ids.some((id) => !listHas(retained, id))
           )
             return;
         }
@@ -2046,7 +2202,7 @@ export function subscribeRelayTraffic(
           !route.liveOnly &&
           (!route.replayChannels ||
             !channelId ||
-            route.replayChannels.includes(channelId));
+            listHas(route.replayChannels, channelId));
         if (replaying) {
           route.count++;
           // An event that names no single channel of the scope counts against
@@ -2341,7 +2497,7 @@ export function subscribeRelayTraffic(
     };
   }
   connect();
-  return {
+  const live: LiveSubscription = {
     syncArtifacts(filter, sink) {
       const sync: SyncWire = { filter, sink };
       if (closed) {
@@ -2350,7 +2506,10 @@ export function subscribeRelayTraffic(
         );
         return () => {};
       }
-      if (syncs.size - profileSyncs.size >= ARTIFACT_SYNC_MAX_VIEWS) {
+      if (
+        syncs.size - profileSyncs.size - ownSyncs.size >=
+        ARTIFACT_SYNC_MAX_VIEWS
+      ) {
         queueMicrotask(() =>
           sink.closed("error: artifact sync capacity reached"),
         );
@@ -2391,6 +2550,48 @@ export function subscribeRelayTraffic(
       syncInterests();
       return () => {
         profileSyncs.delete(sync);
+        if (!syncs.delete(sync)) return;
+        if (sync.wire) {
+          syncWires.delete(sync.wire);
+          send(["CLOSE", sync.wire]);
+        }
+        syncInterests();
+      };
+    },
+    followOwn(filters, sink) {
+      const own = (value?: readonly string[]) =>
+        value === undefined || (value.length === 1 && value[0] === viewer);
+      if (
+        !filters.length ||
+        filters.some(
+          (filter) =>
+            filter.limit !== 0 ||
+            !filter.kinds.length ||
+            !(filter.authors || filter["#p"]) ||
+            !own(filter.authors) ||
+            !own(filter["#p"]),
+        )
+      )
+        throw new Error("Invalid own filter");
+      const sync: SyncWire = {
+        filters: filters.map((filter) => ({ ...filter })),
+        sink,
+      };
+      if (closed || ownSyncs.size >= OWN_MAX_SYNCS) {
+        queueMicrotask(() =>
+          sink.closed(
+            closed
+              ? "unsupported: relay session disposed"
+              : "error: own sync capacity reached",
+          ),
+        );
+        return () => {};
+      }
+      syncs.add(sync);
+      ownSyncs.add(sync);
+      syncInterests();
+      return () => {
+        ownSyncs.delete(sync);
         if (!syncs.delete(sync)) return;
         if (sync.wire) {
           syncWires.delete(sync.wire);
@@ -2518,7 +2719,9 @@ export function subscribeRelayTraffic(
     },
     prioritize(input) {
       liveChannels(input); // Same bounded ID validation, but preserve demand order.
-      priority = [...new Set(input)].slice(0, 64);
+      const next = [...new Set(input)].slice(0, 64);
+      if (sameStrings(next, priority)) return;
+      priority = next;
       priorityRanks = new WeakMap();
       if (!closed) syncInterests();
     },
@@ -2562,15 +2765,36 @@ export function subscribeRelayTraffic(
       } else connect();
     },
     check(network = false) {
-      // A socket not yet admitted has its own deadline; a cooldown forbids requests.
-      if (closed || !authenticated || checkDeadline || admission.delay())
+      // A socket not yet admitted has its own deadline.
+      if (closed || checkDelay) return;
+      if (!authenticated) {
+        checkOnAuth = true;
         return;
-      if (!network && Date.now() - answeredAt < LIVE_CHECK_FRESH_MS) return;
+      }
+      // A check's probe sent before a sleep is replaced, not waited on.
+      if (checkDeadline) {
+        if (Date.now() - probedAt < LIVE_CHECK_TIMEOUT_MS) return;
+        clearTimeout(checkDeadline);
+        checkDeadline = undefined;
+      } else if (!network && Date.now() - answeredAt < LIVE_CHECK_FRESH_MS)
+        return;
+      // A cooldown forbids the probe, not the doubt: the socket stays
+      // unproven (`checking`) until the cooldown lets it ask.
+      const delay = admission.delay();
+      if (delay > 0) {
+        checkDelay = setTimeout(() => {
+          checkDelay = undefined;
+          live.check?.(true);
+        }, delay);
+        notify();
+        return;
+      }
       sendProbe();
       checkDeadline = setTimeout(() => {
         checkDeadline = undefined;
         unresponsive?.("Live connection did not answer a wake check");
       }, LIVE_CHECK_TIMEOUT_MS);
+      notify();
     },
     dispose() {
       if (closed) return;
@@ -2580,6 +2804,7 @@ export function subscribeRelayTraffic(
       const ending = [...syncs];
       syncs.clear();
       profileSyncs.clear();
+      ownSyncs.clear();
       clearSocket();
       routes.clear();
       routeSnapshots.clear();
@@ -2587,4 +2812,5 @@ export function subscribeRelayTraffic(
         sync.sink.closed("unsupported: relay session disposed");
     },
   };
+  return live;
 }

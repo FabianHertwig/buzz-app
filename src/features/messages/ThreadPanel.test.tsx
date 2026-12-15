@@ -20,6 +20,7 @@ import { selectNewestMessage } from "./message-selection";
 import type { MessageRowProps } from "./MessageRow";
 import type { MessageComposerProps } from "./MessageComposer";
 import { createAgentLibrary } from "../agents/library";
+import { readyAgentChoices } from "../agents/test-fakes";
 import { createRelaySession, type RelaySession } from "../relay/session";
 import type { RelayEvent } from "../relay/events";
 import type { ReadStateSigning } from "../relay/read-state-host";
@@ -69,15 +70,19 @@ vi.mock("./MessageRow", () => ({
       <button type="button" onClick={() => retry?.(row.id)}>
         Retry {row.id}
       </button>
-      {row.attachments.map((attachment) => (
-        <button
-          key={attachment.url}
-          type="button"
-          onClick={() => onOpenMediaReview?.(row.id, attachment, 0)}
-        >
-          Open {row.content}
-        </button>
-      ))}
+      {/* Listed as a row lists its cards; a rail hides a card that draws nothing. */}
+      <div data-message-attachments="">
+        {row.attachments.map((attachment) => (
+          <div key={attachment.url} hidden={attachment.name === "blank"}>
+            <button
+              type="button"
+              onClick={() => onOpenMediaReview?.(row.id, attachment, 0)}
+            >
+              Open {attachment.name ?? row.content}
+            </button>
+          </div>
+        ))}
+      </div>
     </article>
   ),
 }));
@@ -98,6 +103,7 @@ vi.mock("./MessageComposer", () => ({
       aria-label="Composer"
       data-root={threadRootId}
       data-seed={threadSeed?.mentions.join(",")}
+      data-seed-id={threadSeed?.id}
       data-channel={channelId}
       data-scope={scope}
       data-own-solo={ownSoloConversation}
@@ -206,11 +212,15 @@ function messagesHarness(
     .mockImplementation(makeView);
   const ensure = vi.fn(async () => {});
   const profiles = new Map();
+  const agents = { snapshot: readyAgentChoices([]) };
   const session = {
     viewer,
     thread,
     profiles: { ensure, snapshot: () => profiles, subscribe: () => () => {} },
-    agentChoices: createAgentLibrary(undefined).queries,
+    agentChoices: {
+      ...createAgentLibrary(undefined).queries,
+      snapshot: () => agents.snapshot,
+    },
     messages: { retry: vi.fn() },
     media: () => undefined,
     unread: {
@@ -278,6 +288,7 @@ function messagesHarness(
   return {
     snapshot,
     session,
+    agents,
     views,
     thread,
     ensure,
@@ -1998,6 +2009,105 @@ it.each([
     expect(composerSeed()).toBeNull();
   },
 );
+it("seeds with the viewer's own agent in a thread only that agent wrote in, keyed by its root", () => {
+  const agent = row.authorId;
+  const h = messagesHarness();
+  h.agents.snapshot = readyAgentChoices([{ pubkey: agent, name: "Agent" }]);
+  h.snapshot.replies = [{ ...row, id: "r1", createdAt: 2 }];
+  h.render();
+  const composer = screen.getByRole("region", { name: "Composer" });
+  expect(composerSeed()).toBe(agent);
+  expect(composer).toHaveAttribute("data-seed-id", row.id);
+  // The agent's next reply must not reseed a tag the viewer removed.
+  h.snapshot.replies = [
+    ...h.snapshot.replies,
+    { ...row, id: "r2", createdAt: 3 },
+  ];
+  h.render();
+  expect(composer).toHaveAttribute("data-seed-id", row.id);
+});
+it.each([
+  { case: "another author", author: "e".repeat(64) },
+  { case: "the viewer", author: viewer },
+])(
+  "keeps the agent seed when $case replied only under a reply, a level down",
+  ({ author }) => {
+    const h = messagesHarness();
+    h.agents.snapshot = readyAgentChoices([
+      { pubkey: row.authorId, name: "Agent" },
+    ]);
+    h.snapshot.replies = [
+      { ...row, id: "r1", createdAt: 2, replyParentId: row.id },
+      {
+        ...row,
+        id: "r2",
+        createdAt: 3,
+        authorId: author,
+        mentions: ["f".repeat(64)],
+        replyParentId: "r1",
+      },
+    ];
+    h.render();
+    expect(composerSeed()).toBe(row.authorId);
+    expect(screen.getByRole("region", { name: "Composer" })).toHaveAttribute(
+      "data-seed-id",
+      row.id,
+    );
+  },
+);
+it("never seeds from the viewer's nested reply, even before its parent loads", () => {
+  const h = messagesHarness();
+  const nested = {
+    ...row,
+    id: "r2",
+    createdAt: 3,
+    authorId: viewer,
+    mentions: ["f".repeat(64)],
+    replyParentId: "r1",
+  };
+  // The first page lands without the parent, so the reply sits at the top.
+  h.snapshot.seeking = true;
+  h.snapshot.canLoadMore = true;
+  h.snapshot.replies = [nested];
+  h.render();
+  expect(composerSeed()).toBeNull();
+  h.snapshot.seeking = undefined;
+  h.snapshot.canLoadMore = false;
+  h.snapshot.replies = [
+    { ...row, id: "r1", createdAt: 2, replyParentId: row.id },
+    nested,
+  ];
+  h.render();
+  expect(composerSeed()).toBeNull();
+});
+it.each([
+  { case: "another author has replied", other: "e".repeat(64), mine: true },
+  { case: "the agent is someone else's", mine: false },
+  { case: "older replies are not loaded", mine: true, more: true },
+  { case: "the thread hit its page cap", mine: true, limited: true },
+  {
+    case: "the rows are resumed from a closed view",
+    mine: true,
+    resumed: true,
+  },
+])(
+  "passes no agent seed when $case",
+  ({ other, mine, more, limited, resumed }) => {
+    const h = messagesHarness();
+    if (mine)
+      h.agents.snapshot = readyAgentChoices([
+        { pubkey: row.authorId, name: "Agent" },
+      ]);
+    h.snapshot.canLoadMore = !!more;
+    h.snapshot.limited = !!limited;
+    if (resumed) h.snapshot.resumed = true;
+    h.snapshot.replies = [
+      { ...row, id: "r1", createdAt: 2, authorId: other ?? row.authorId },
+    ];
+    h.render();
+    expect(composerSeed()).toBeNull();
+  },
+);
 it("passes no seed until the first page lands", () => {
   const h = messagesHarness();
   h.snapshot.status = "loading";
@@ -3619,6 +3729,89 @@ it("reveals a completed step selected by an exact thread link", async () => {
   ).toBeVisible();
 });
 
+const pageRect = (top: number, height: number) =>
+  new DOMRect(0, top, 400, height);
+
+/** Scrolls a thread showing `replies` to 500, asks for an older page, and
+ * delivers one reply above them that moves the page 300 down. `place` gives
+ * each other row's box, by its message ID, before (`shifted` 0) and after. */
+function pageInOlderReply(
+  h: ReturnType<typeof messagesHarness>,
+  replies: ChannelMessage[],
+  place: (
+    element: HTMLElement,
+    id: string | undefined,
+    shifted: number,
+  ) => DOMRect | undefined,
+) {
+  const olderReply = {
+    ...row,
+    id: "reply-older",
+    content: "older reply",
+    createdAt: 5,
+    createdAtMs: 5_000,
+    threadRootId: row.id,
+    replyParentId: row.id,
+  };
+  let shifted = 0;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      if (this === h.element) return pageRect(0, 600);
+      if (this.tagName === "OL") return pageRect(-400 + shifted, 1200);
+      const id =
+        this.dataset.messageId ??
+        (this.tagName === "LI"
+          ? this.querySelector<HTMLElement>("[data-message-id]")?.dataset
+              .messageId
+          : undefined);
+      if (id === olderReply.id) return pageRect(-700 + shifted, 300);
+      return place(this, id, shifted) ?? pageRect(-500, 80);
+    },
+  );
+  fireEvent.wheel(h.element, { deltaY: -1 });
+  h.scroll(500);
+  expect(h.view.loadMore).toHaveBeenCalledOnce();
+  shifted = 300;
+  h.resize(4300);
+  h.snapshot.replies = [olderReply, ...replies];
+  h.render();
+}
+
+it("anchors older pages on a captionless reply's first card that draws, past a hidden blank one", () => {
+  const h = messagesHarness();
+  const files = {
+    ...row,
+    id: "reply-files",
+    content: "",
+    createdAt: 12,
+    createdAtMs: 12_000,
+    threadRootId: row.id,
+    replyParentId: row.id,
+    attachments: [
+      { url: "https://relay.test/blank", kind: "file" as const, name: "blank" },
+      { url: "https://relay.test/notes", kind: "file" as const, name: "notes" },
+    ],
+  };
+  h.snapshot.direction = "older";
+  h.snapshot.canLoadMore = true;
+  h.snapshot.replies = [files];
+  const section = h.render();
+  expect(
+    within(section).getByRole("button", { name: "Open notes" }),
+  ).toBeVisible();
+
+  pageInOlderReply(h, [files], (element, id, shifted) => {
+    // A hidden card has no box, wherever its row moves.
+    if (element.hidden) return new DOMRect(0, 0, 0, 0);
+    if (element.parentElement?.hasAttribute("data-message-attachments"))
+      return pageRect(140 + shifted, 60);
+    // The older page takes the row's day divider: its card moves less.
+    if (id === files.id) return pageRect(shifted ? 460 : 100, 120);
+    return undefined;
+  });
+  expect(h.element.scrollTop).toBe(800);
+});
+
 it("anchors older pages on a visible top-level reply when an earlier branch is expanded", () => {
   const h = messagesHarness();
   const branchParent = {
@@ -3648,15 +3841,6 @@ it("anchors older pages on a visible top-level reply when an earlier branch is e
     threadRootId: row.id,
     replyParentId: row.id,
   };
-  const olderReply = {
-    ...row,
-    id: "reply-older",
-    content: "older reply",
-    createdAt: 5,
-    createdAtMs: 5_000,
-    threadRootId: row.id,
-    replyParentId: row.id,
-  };
   h.snapshot.direction = "older";
   h.snapshot.canLoadMore = true;
   h.snapshot.replies = [branchParent, branchChild, topLevel];
@@ -3667,38 +3851,20 @@ it("anchors older pages on a visible top-level reply when an earlier branch is e
   );
   expect(within(section).getByText("branch child")).toBeVisible();
 
-  let shifted = 0;
-  const rect = (top: number, height: number) =>
-    new DOMRect(0, top, 400, height);
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
-    function (this: HTMLElement) {
-      if (this === h.element) return rect(0, 600);
-      if (this.tagName === "OL") return rect(-400 + shifted, 1200);
-      const id =
-        this.dataset.messageId ??
-        (this.tagName === "LI"
-          ? this.querySelector<HTMLElement>("[data-message-id]")?.dataset
-              .messageId
-          : undefined);
-      if (id === olderReply.id) return rect(-700 + shifted, 300);
+  pageInOlderReply(
+    h,
+    [branchParent, branchChild, topLevel],
+    (element, id, shifted) => {
       if (id === branchParent.id)
-        return rect(-400 + shifted, this.tagName === "LI" ? 300 : 120);
-      if (id === branchChild.id) return rect(-250 + shifted, 100);
-      if (id === topLevel.id) return rect(100 + shifted, 120);
-      return rect(-500, 80);
+        return pageRect(-400 + shifted, element.tagName === "LI" ? 300 : 120);
+      if (id === branchChild.id) return pageRect(-250 + shifted, 100);
+      if (id === topLevel.id) return pageRect(100 + shifted, 120);
+      return undefined;
     },
   );
-
-  fireEvent.wheel(section, { deltaY: -1 });
-  h.scroll(500);
-  expect(h.view.loadMore).toHaveBeenCalledOnce();
-
-  shifted = 300;
-  h.resize(4300);
-  h.snapshot.replies = [olderReply, branchParent, branchChild, topLevel];
-  h.render();
   expect(h.element.scrollTop).toBe(800);
 });
+
 it.each([
   ["first loads without its parent", true],
   ["first loads with its parent", false],

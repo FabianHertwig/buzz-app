@@ -197,18 +197,28 @@ it.each(["during", "after", "reconnect"])(
     });
     const skipped = vi.fn();
     let first = true;
-    h.read.mockImplementation(async (authors) => {
-      if (first) {
-        first = false;
-        await transit;
-      }
-      const release = lane.tryPresence();
-      if (!release) {
-        skipped();
-        return null;
-      }
-      release();
-      return new Map(authors.map((author) => [author, "online"]));
+    // Like fetch: an abort settles locally at once, but a sent request still
+    // reaches the broker, which starts its five-second gate on admission.
+    h.read.mockImplementation((authors, signal) => {
+      const remote = (async () => {
+        if (first) {
+          first = false;
+          await transit;
+        }
+        const release = lane.tryPresence();
+        if (!release) {
+          skipped();
+          return null;
+        }
+        release();
+        return new Map(authors.map((author) => [author, "online" as const]));
+      })();
+      return new Promise((resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+        remote.then(resolve, reject);
+      });
     });
     try {
       h.owner.subscribe(key(3), () => {});
@@ -219,6 +229,7 @@ it.each(["during", "after", "reconnect"])(
       if (demand === "reconnect") {
         h.owner.connected(false);
         h.owner.connected(true);
+        await vi.advanceTimersByTimeAsync(50);
       }
       releaseTransit();
       await vi.advanceTimersByTimeAsync(0);
@@ -238,7 +249,117 @@ it.each(["during", "after", "reconnect"])(
   },
 );
 
-it("local skips expire evidence; network failures enforce a minute delay even for new demand", async () => {
+it("a retired read's refusal still paces the next read by its retry hint", async () => {
+  const h = setup();
+  let refuse!: () => void;
+  h.read.mockImplementationOnce(
+    () =>
+      new Promise((_, reject) => {
+        refuse = () =>
+          reject(Object.assign(new Error("busy"), { retryAfterMs: 20000 }));
+      }),
+  );
+  h.owner.subscribe(key(3), () => {});
+  await vi.advanceTimersByTimeAsync(100);
+  expect(h.read).toHaveBeenCalledOnce();
+  h.owner.connected(false);
+  h.owner.connected(true);
+  await vi.advanceTimersByTimeAsync(50);
+  refuse();
+  await vi.advanceTimersByTimeAsync(19999);
+  expect(h.read).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(h.read).toHaveBeenCalledTimes(2);
+  expect(h.owner.status(key(3))).toBe("online");
+  h.owner.dispose();
+});
+
+it("disposal cancels a retired read, so its late refusal cannot reach a successor session", async () => {
+  const refusals = new Set<() => void>();
+  const old = setup();
+  let refuse!: () => void;
+  let signal!: AbortSignal;
+  // Like native reads: a cancel stops the request, and a refusal that does
+  // arrive is reported to every session for the same origin.
+  old.read.mockImplementationOnce(
+    (_authors, owned) =>
+      new Promise((_resolve, reject) => {
+        signal = owned;
+        refuse = () => {
+          if (owned.aborted) return;
+          for (const listener of refusals) listener();
+          reject(new Error("403"));
+        };
+        owned.addEventListener("abort", () => reject(owned.reason), {
+          once: true,
+        });
+      }),
+  );
+  const listener = vi.fn();
+  old.owner.subscribe(key(3), listener);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(old.read).toHaveBeenCalledOnce();
+  // A refusal elsewhere denies access, then the session is replaced.
+  old.owner.clear();
+  expect(signal.aborted).toBe(false);
+  old.owner.dispose();
+  expect(signal.aborted).toBe(true);
+  const successor = vi.fn();
+  refusals.add(successor);
+  listener.mockClear();
+  refuse();
+  await vi.advanceTimersByTimeAsync(120000);
+  expect(successor).not.toHaveBeenCalled();
+  expect(listener).not.toHaveBeenCalled();
+  expect(old.read).toHaveBeenCalledOnce();
+});
+
+it.each(["held", "retired", "hidden"])(
+  "leaving a community or hiding a tab cancels its %s read, so the shared broker slot passes on",
+  async (how) => {
+    const a = setup();
+    const b = setup();
+    let flight = false;
+    let signal!: AbortSignal;
+    // Like the development broker: one presence read in flight across all
+    // communities and tabs; a read that meets a held slot gets 204 (null).
+    a.read.mockImplementationOnce(
+      (_authors, owned) =>
+        new Promise((_resolve, reject) => {
+          signal = owned;
+          flight = true;
+          owned.addEventListener(
+            "abort",
+            () => {
+              flight = false;
+              reject(owned.reason);
+            },
+            { once: true },
+          );
+        }),
+    );
+    b.read.mockImplementation(async (authors) =>
+      flight ? null : new Map(authors.map((author) => [author, "online"])),
+    );
+    const leave = a.owner.subscribe(key(3), () => {});
+    await vi.advanceTimersByTimeAsync(100);
+    expect(a.read).toHaveBeenCalledOnce();
+    if (how === "hidden") a.hide();
+    else {
+      if (how === "retired") a.owner.clear();
+      leave();
+    }
+    expect(signal.aborted).toBe(true);
+    b.owner.subscribe(key(4), () => {});
+    await vi.advanceTimersByTimeAsync(100);
+    expect(b.read).toHaveBeenCalledOnce();
+    expect(b.owner.status(key(4))).toBe("online");
+    a.owner.dispose();
+    b.owner.dispose();
+  },
+);
+
+it("local skips expire evidence; repeated network failures wait a minute even for new demand", async () => {
   const h = setup();
   h.owner.subscribe(key(3), () => {});
   await vi.advanceTimersByTimeAsync(100);
@@ -251,10 +372,81 @@ it("local skips expire evidence; network failures enforce a minute delay even fo
   await vi.advanceTimersByTimeAsync(5000);
   const calls = h.read.mock.calls.length;
   h.owner.subscribe(key(4), () => {});
+  // The first failure retries at the start gate; repeated ones wait a minute.
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(h.read).toHaveBeenCalledTimes(calls + 1);
+  await vi.advanceTimersByTimeAsync(59999);
+  expect(h.read).toHaveBeenCalledTimes(calls + 1);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(h.read).toHaveBeenCalledTimes(calls + 2);
+  // A sustained outage stays at one read a minute.
+  await vi.advanceTimersByTimeAsync(59999);
+  expect(h.read).toHaveBeenCalledTimes(calls + 2);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(h.read).toHaveBeenCalledTimes(calls + 3);
+  h.owner.dispose();
+});
+it("a failure after a long retry hint does not retry at the start gate", async () => {
+  const h = setup();
+  h.owner.subscribe(key(3), () => {});
+  await vi.advanceTimersByTimeAsync(100);
+  h.read.mockRejectedValueOnce(
+    Object.assign(new Error("quota"), { retryAfterMs: 61000 }),
+  );
+  h.read.mockRejectedValue(new Error("network"));
+  await vi.advanceTimersByTimeAsync(60000 + 61000);
+  const calls = h.read.mock.calls.length;
+  expect(calls).toBe(3);
   await vi.advanceTimersByTimeAsync(59999);
   expect(h.read).toHaveBeenCalledTimes(calls);
-  await vi.advanceTimersByTimeAsync(1);
-  expect(h.read).toHaveBeenCalledTimes(calls + 1);
+  h.owner.dispose();
+});
+it("keeps unexpired status through one fast failed read, and a later wake retries at the start gate", async () => {
+  const h = setup();
+  const seen: string[] = [];
+  h.owner.subscribe(key(3), () => seen.push(h.owner.status(key(3))));
+  await vi.advanceTimersByTimeAsync(100);
+  expect(h.owner.status(key(3))).toBe("online");
+  seen.length = 0;
+  h.read.mockRejectedValueOnce(new Error("network"));
+  // The renewal read fails about a minute in; the retry lands inside the lease.
+  await vi.advanceTimersByTimeAsync(80000);
+  expect(h.read).toHaveBeenCalledTimes(3);
+  expect(h.owner.status(key(3))).toBe("online");
+  expect(seen).not.toContain("unknown");
+  // A failure before a hide must not turn the first failure after a later
+  // show into the minute backoff.
+  // The next renewal starts at 125,100ms; hide before its retry.
+  h.read.mockRejectedValueOnce(new Error("network"));
+  await vi.advanceTimersByTimeAsync(45001);
+  const failed = h.read.mock.calls.length;
+  expect(failed).toBe(4);
+  h.hide();
+  await vi.advanceTimersByTimeAsync(180000);
+  h.read.mockRejectedValueOnce(new Error("network"));
+  h.show();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(h.read).toHaveBeenCalledTimes(failed + 1);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(h.read).toHaveBeenCalledTimes(failed + 2);
+  expect(h.owner.status(key(3))).toBe("online");
+  h.owner.dispose();
+});
+it("hiding across the start-gate retry does not skip the minute backoff", async () => {
+  const h = setup();
+  h.owner.subscribe(key(3), () => {});
+  await vi.advanceTimersByTimeAsync(100);
+  h.read.mockRejectedValue(new Error("network"));
+  await vi.advanceTimersByTimeAsync(60000);
+  const failed = h.read.mock.calls.length;
+  for (let cycle = 0; cycle < 10; cycle++) {
+    await vi.advanceTimersByTimeAsync(1000);
+    h.hide();
+    await vi.advanceTimersByTimeAsync(4100);
+    h.show();
+  }
+  await vi.advanceTimersByTimeAsync(100);
+  expect(h.read).toHaveBeenCalledTimes(failed + 1);
   h.owner.dispose();
 });
 it("real session wiring owns publication, snapshot lifetime and ordinary retention separately", async () => {

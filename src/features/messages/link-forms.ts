@@ -94,8 +94,33 @@ function parsedLinks(source: string): WrittenLink[] {
   return tree ? writtenLinks(tree, source) : [];
 }
 
-/** `source` with exactly one occurrence of a link rewritten to `<url>`, which
- * asks for no preview, or undefined when it is not there as described or
+/** Where the address of a `[label](url)` link without a title is written in
+ * `source`, without the space around it, and whether it is in angle brackets,
+ * which keeps its label and asks for no preview. */
+export function labeledAddress(
+  node: Readonly<{
+    title?: string | null | undefined;
+    children?: readonly Pick<LinkNode, "position">[] | undefined;
+  }>,
+  source: string,
+  start: number,
+  end: number,
+): Readonly<{ start: number; text: string; angle: boolean }> | undefined {
+  if (node.title != null || source[end - 1] !== ")") return undefined;
+  const from = (node.children?.at(-1)?.position?.end.offset ?? start + 1) + 1;
+  if (source.slice(from - 1, from + 1) !== "](") return undefined;
+  const raw = source.slice(from + 1, end - 1);
+  const text = raw.trim();
+  return {
+    start: from + 1 + raw.indexOf(text),
+    text,
+    angle: text.startsWith("<"),
+  };
+}
+
+/** `source` with exactly one occurrence of a link rewritten to `<url>`, or to
+ * `[label](<url>)` when it has a label of its own, which asks for no preview,
+ * or undefined when it is not there as described or
  * cannot be written that way. */
 export function angleLink(
   source: string,
@@ -126,8 +151,16 @@ export function angleLinkEdit(
     (match.node.children?.length !== 1 ||
       label?.type !== "text" ||
       label.value !== match.url)
-  )
-    return undefined;
+  ) {
+    const address = labeledAddress(match.node, source, match.start, match.end);
+    return address && !address.angle && !/[\s<>]/.test(address.text)
+      ? {
+          start: match.start,
+          end: match.end,
+          text: `${source.slice(match.start, address.start)}<${address.text}>${source.slice(address.start + address.text.length, match.end)}`,
+        }
+      : undefined;
+  }
   const text = source.slice(match.start, match.end);
   const target = /^[a-z][a-z\d+.-]*:/i.test(text) ? text : match.url;
   return /[\s<>]/.test(target)
