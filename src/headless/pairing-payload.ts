@@ -24,7 +24,7 @@ export type PairedBatch = Readonly<{
 }>;
 
 const KEY = /^[0-9a-f]{64}$/;
-const CONTROL = /\p{Cc}/u;
+const CONTROL = /[\p{Cc}\p{Cf}]/u;
 const ENTRY = ["pubkey", "nsec", "auth", "name", "tool"];
 
 /** Checks the whole batch in a decrypted NIP-AB `payload` message, all or
@@ -34,7 +34,7 @@ export async function readPairingPayload(
   message: string,
   now = Math.floor(Date.now() / 1000),
 ): Promise<PairedBatch> {
-  const outer: unknown = JSON.parse(message);
+  const outer: unknown = parseUnique(message);
   if (
     !outer ||
     typeof outer !== "object" ||
@@ -43,7 +43,7 @@ export async function readPairingPayload(
     !("payload" in outer && typeof outer.payload === "string")
   )
     throw new Error("Not a custom pairing payload");
-  const body: unknown = JSON.parse(outer.payload);
+  const body: unknown = parseUnique(outer.payload);
   if (!exactly(body, ["app", "version", "agents"]))
     throw new Error("The payload has missing or unknown fields");
   if (body.app !== REMOTE_AGENTS_APP)
@@ -79,10 +79,11 @@ export async function readPairingPayload(
       typeof name !== "string" ||
       bytes < 1 ||
       bytes > 64 ||
+      !name.trim() ||
       CONTROL.test(name)
     )
       throw new Error(
-        "An agent's name must be 1 to 64 bytes, without control characters",
+        "An agent's name must be 1 to 64 bytes, not only spaces, without control or format characters",
       );
     if (!TOOLS.includes(tool as PairedAgent["tool"]))
       throw new Error("An agent's tool is not one this host runs");
@@ -108,6 +109,33 @@ function usableNow(conditions: string, now: number) {
     if (clause.startsWith("created_at>")) return now > value;
     return false;
   });
+}
+
+/** `JSON.parse`, refusing an object that names a key twice, which
+ * `JSON.parse` would silently resolve to the last one. */
+function parseUnique(text: string): unknown {
+  const value: unknown = JSON.parse(text);
+  // Valid JSON: every string is a key exactly when a `:` follows it.
+  const objects: Set<string>[] = [];
+  const string = /"(?:[^"\\]|\\.)*"/y;
+  const colon = /\s*:/y;
+  for (let at = 0; at < text.length; at++) {
+    const char = text[at];
+    if (char === "{" || char === "[") objects.push(new Set());
+    else if (char === "}" || char === "]") objects.pop();
+    else if (char === '"') {
+      string.lastIndex = at;
+      const raw = string.exec(text)?.[0] ?? "";
+      at += raw.length - 1;
+      colon.lastIndex = at + 1;
+      if (!colon.test(text)) continue;
+      const keys = objects.at(-1);
+      const key = JSON.parse(raw) as string;
+      if (keys?.has(key)) throw new Error("The payload names a field twice");
+      keys?.add(key);
+    }
+  }
+  return value;
 }
 
 function exactly(

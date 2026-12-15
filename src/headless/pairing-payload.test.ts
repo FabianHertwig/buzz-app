@@ -80,10 +80,31 @@ describe("readPairingPayload", () => {
       payload([good, await entry("Bo", generateSecretKey())]),
       payload([{ ...good, name: "" }]),
       payload([{ ...good, name: "a\nb" }]),
+      payload([{ ...good, name: " \u3000 " }]),
+      payload([{ ...good, name: "Ada\u200b" }]),
+
       payload([{ ...good, tool: "buzz.pi/pi" }]),
       payload([{ ...good, name: "x".repeat(9000) }]),
     ];
     for (const text of cases)
       await expect(readPairingPayload(text)).rejects.toThrow();
+  });
+
+  it("test_field_named_twice_is_rejected", async () => {
+    const good = payload([await entry()]);
+    for (const text of [
+      good.replace('\\"version\\":1', '\\"version\\":1,\\"version\\":1'),
+      good.replace(
+        '"type":"payload"',
+        '"type":"payload","t\\u0079pe":"payload"',
+      ),
+      good.replace('\\"name\\":', '\\"name\\":\\"Bo\\",\\"name\\":'),
+    ]) {
+      expect(text).not.toBe(good);
+      await expect(readPairingPayload(text)).rejects.toThrow(
+        "names a field twice",
+      );
+    }
+    await expect(readPairingPayload(good)).resolves.toBeDefined();
   });
 });
