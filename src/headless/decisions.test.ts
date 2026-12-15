@@ -258,3 +258,33 @@ it("test_error_response_body_is_cancelled_before_the_slot_frees", async () => {
     });
   expect(cancelled).toBe(17);
 });
+
+it("test_choice_named_like_an_object_property_is_answered", async () => {
+  const asked: DecisionRequest = {
+    state: "x",
+    community: relay,
+    questions: {
+      kind: {
+        type: "choice",
+        instructions: "Which?",
+        options: { constructor: "a", other: "b" },
+      },
+    },
+  };
+  const post = (async () =>
+    reply({
+      model: JEV_MODEL,
+      answers: {
+        kind: {
+          type: "choice",
+          choice: "constructor",
+          confidence: 0.9,
+          probabilities: [{ value: "constructor", probability: 0.9 }],
+        },
+      },
+    })) as never;
+  expect(await (await service(post)).decide(asked)).toMatchObject({
+    outcome: "answered",
+    answers: { kind: { choice: "constructor" } },
+  });
+});

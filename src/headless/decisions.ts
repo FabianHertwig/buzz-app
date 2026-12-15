@@ -59,7 +59,7 @@ function probabilities(value: unknown, key: string) {
     : object(value)
       ? Object.entries(value)
       : [[undefined, undefined] as const];
-  const map: Record<string, number> = {};
+  const map: Record<string, number> = Object.create(null);
   for (const [name, p] of entries) {
     if (name === undefined || !unit(p) || name in map) return undefined;
     map[name] = p as number;
