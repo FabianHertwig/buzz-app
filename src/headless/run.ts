@@ -18,7 +18,7 @@ import { connectAgent } from "./agent-connection";
 import { agentSigner } from "./agent-signer";
 import { watchArchive } from "./archive-watch";
 import { readConfig } from "./config-reader";
-import { AgentStore } from "./agent-store";
+import { AgentStore, StoreLocked } from "./agent-store";
 import { fileStorage } from "./file-storage";
 import { fileStore } from "./file-store";
 import { type HostedAgent, headlessNative } from "./native";
@@ -38,7 +38,10 @@ export async function run(root: string) {
   // Waits out a pair or remove, so it never reads a batch half moved in.
   let release: (() => Promise<void>) | undefined;
   while (!release) {
-    release = await store.lock().catch(() => undefined);
+    release = await store.lock().catch((error: unknown) => {
+      if (error instanceof StoreLocked) return undefined;
+      throw error;
+    });
     if (!release) await new Promise((done) => setTimeout(done, 1000));
   }
   const grants = await store

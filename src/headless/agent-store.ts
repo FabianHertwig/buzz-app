@@ -16,6 +16,13 @@ import type { PairedAgent, PairedBatch } from "./pairing-payload";
  * unknown until `recover` or the owner settles it. */
 export class RollbackFailed extends Error {}
 
+/** The host lock is held by a running pair, remove or start. */
+export class StoreLocked extends Error {
+  constructor() {
+    super("Another pair or remove is running on this host");
+  }
+}
+
 /** Whether a process with this pid is running. */
 function alive(pid: number) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -62,9 +69,11 @@ export class AgentStore {
         if (error.code !== "EEXIST") throw error;
         // A lock whose process is gone was left by a killed pair or remove.
         if (alive(Number(await readFile(path, "utf8").catch(() => ""))))
-          throw new Error("Another pair or remove is running on this host");
+          throw new StoreLocked();
         await rm(path, { force: true });
-        return open(path, "wx");
+        return open(path, "wx").catch((again: NodeJS.ErrnoException) => {
+          throw again.code === "EEXIST" ? new StoreLocked() : again;
+        });
       },
     );
     await file.writeFile(String(process.pid));
@@ -159,7 +168,8 @@ export class AgentStore {
     } catch {
       throw new RollbackFailed("A committed batch couldn't be moved in");
     }
-    await rm(stage, { recursive: true, force: true });
+    // Every agent is in place; `recover` clears a stage left here.
+    await rm(stage, { recursive: true, force: true }).catch(() => {});
   }
 
   /** Moves a staged agent into place, unless a crash already did. */

@@ -189,7 +189,7 @@ async function pairOver(
       receiving = true;
       const stored =
         message !== TOO_LARGE &&
-        (await target.receive(message).catch(() => false));
+        (await target.receive(message).catch(() => undefined));
       receiving = false;
       if (!closed && stored !== undefined) {
         const id = send({ type: "complete", success: stored });

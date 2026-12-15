@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { expect, it, vi } from "vitest";
-import { AgentStore, RollbackFailed } from "./agent-store";
+import { AgentStore, RollbackFailed, StoreLocked } from "./agent-store";
 import type { PairedBatch } from "./pairing-payload";
 
 const batch = (owner: string, count = 2): PairedBatch => ({
@@ -56,7 +56,7 @@ it("test_another_owners_batch_is_refused_and_nothing_written", async () => {
 it("test_second_lock_fails_until_released", async () => {
   const agents = await store();
   const release = await agents.lock();
-  await expect(agents.lock()).rejects.toThrow("Another pair or remove");
+  await expect(agents.lock()).rejects.toBeInstanceOf(StoreLocked);
   await release();
   await (await agents.lock())();
 });
@@ -141,6 +141,15 @@ it("test_failed_move_after_commit_is_unknown_and_recovered_forward", async () =>
   await agents.recover();
   expect((await agents.list()).length).toBe(2);
   expect(await readdir(join(root, ".staging"))).toEqual([]);
+});
+
+it("test_lock_that_cannot_be_made_is_not_reported_as_held", async () => {
+  const root = await temp();
+  await mkdir(root, { recursive: true });
+  await writeFile(join(root, "file"), "");
+  const error = await new AgentStore(join(root, "file")).lock().catch((e) => e);
+  expect(error).toBeInstanceOf(Error);
+  expect(error).not.toBeInstanceOf(StoreLocked);
 });
 
 it("test_lock_left_by_a_dead_process_is_taken_over", async () => {

@@ -40,8 +40,8 @@ export async function acceptBatch(
   origin: string,
   fetcher: typeof fetch = fetch,
 ) {
-  await store.save(batch);
   try {
+    await store.save(batch);
     await publish(batch, store, origin, fetcher);
   } finally {
     // The keys are on disk now, or gone again: no copy stays in memory.
