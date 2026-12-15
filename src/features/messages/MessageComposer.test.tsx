@@ -6521,6 +6521,55 @@ it("keeps a pending Solo Send through a scope notification and holds its draft",
   expect(replaced.messages.send).not.toHaveBeenCalled();
 });
 
+it.each(["empty", "saved", "left"])(
+  "handles Enter during the first New chat choices read (%s)",
+  async (scenario) => {
+    const gate = deferred<void>();
+    const transact = modelStorage.transactModelPicks;
+    const storage = vi
+      .spyOn(modelStorage, "transactModelPicks")
+      .mockImplementation((...args) =>
+        gate.promise.then(() => transact(...args)),
+      );
+    onTestFinished(() => storage.mockRestore());
+    const key = "solo:model-picks:solo:new-draft";
+    if (scenario === "saved")
+      writeView("scope", key, {
+        [first.pubkey]: { model: "deep", type: "test/agent" },
+      });
+    const submit = vi.fn();
+    const { mountChat, write } = soloModelPreferenceHarness();
+    const chat = mountChat("channel", {
+      submission: {
+        draftKey: "solo:new-draft",
+        modelPicksKey: key,
+        locked: false,
+        disabled: false,
+        submit,
+      },
+    });
+    await write(chat, "Start now");
+    fireEvent.keyDown(chat.input(), { key: "Enter" });
+    fireEvent.keyDown(chat.input(), { key: "Enter" });
+    expect(submit).not.toHaveBeenCalled();
+    if (scenario === "left") chat.unmount();
+    await act(async () => gate.resolve());
+    if (scenario === "left") {
+      expect(submit).not.toHaveBeenCalled();
+      return;
+    }
+    await choicesLoaded();
+    if (scenario === "saved") {
+      expect(submit).not.toHaveBeenCalled();
+      expect(screen.getByRole("alert")).toHaveTextContent(/choices changed/);
+      fireEvent.keyDown(chat.input(), { key: "Enter" });
+    }
+    expect(submit).toHaveBeenCalledOnce();
+    expect(submit.mock.calls[0]?.[0].text).toContain("Start now");
+    expect(submit.mock.calls[0]?.[5]).toBeDefined();
+  },
+);
+
 it("keeps New chat on its loading gate after a confirmed read", async () => {
   const transact = modelStorage.transactModelPicks;
   let held: ReturnType<typeof deferred<void>> | undefined;

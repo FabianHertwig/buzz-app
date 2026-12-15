@@ -3714,6 +3714,69 @@ function Composer({
     }
     return { recipients, references };
   }
+  // Enter can beat the first storage read in a new Solo chat. Hold one
+  // attempt until React has committed the result, then use the current
+  // submit handler. A reread or a changed audience still needs a fresh Send.
+  const pendingStart = useRef<{
+    attempt: AbortController;
+    key: string;
+    scope: string;
+    draft: MentionDraft;
+    files: readonly { id: string }[];
+    recipients: string;
+    human: boolean;
+  } | null>(null);
+  const finishStart = useEffectEvent(() => {
+    const start = pendingStart.current;
+    if (!start || sendAttempt.current !== start.attempt) return;
+    pendingStart.current = null;
+    sendAttempt.current = null;
+    setSending(false);
+    if (
+      start.attempt.signal.aborted ||
+      !submission ||
+      !presented ||
+      scope !== start.scope ||
+      draftKey !== start.key ||
+      pickReadFailed ||
+      !picksLoaded
+    )
+      return;
+    if (
+      valueRef.current !== start.draft ||
+      !sameAttachmentSelection(attachments.store.snapshot(), start.files) ||
+      sendRecipients()
+        .map((item) => item.pubkey)
+        .join() !== start.recipients
+    ) {
+      setError("The message or recipients changed. Check them and send again.");
+      return;
+    }
+    if (Object.keys(picks).length) {
+      setError(
+        "Saved model and effort choices changed. Check them and send again.",
+      );
+      return;
+    }
+    void send(start.human);
+  });
+  useEffect(() => {
+    const start = pendingStart.current;
+    if (!sending || !start) return;
+    if (!presented || !pickReadPending) {
+      finishStart();
+      return;
+    }
+    // A stalled storage read must not hold the editor or send much later.
+    const timer = setTimeout(() => {
+      if (pendingStart.current !== start) return;
+      start.attempt.abort();
+      finishStart();
+      setError("Saved choices are still loading. Check them and send again.");
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [sending, presented, pickReadPending]);
+
   async function send(human = false, at?: number) {
     const broadcast = canBroadcast && alsoSendToChannel;
     const replaced = replacingRef.current;
@@ -3838,7 +3901,7 @@ function Composer({
     }
     // Picks shown from a saved chat's copy wait for this mount's read. A newer
     // version stops Send, so the user sees the new picks before they are sent.
-    // New chat never shows a copy; its rereads stay on the missing-revision guard.
+    // New chat handles its first read separately below. Rereads still block Send.
     const shownPicksVersion = committedPicks.current.revision;
     if (
       reusePicks &&
@@ -3923,6 +3986,28 @@ function Composer({
         (!sentFiles.length && !gifs?.length))
     )
       return;
+    if (
+      submission &&
+      stickyPicks &&
+      pickReadPending &&
+      !picksLoaded &&
+      !pickReadFailed
+    ) {
+      const attempt = new AbortController();
+      pendingStart.current = {
+        attempt,
+        scope,
+        key: draftKey,
+        draft: valueRef.current,
+        files: attachments.store.snapshot(),
+        recipients: recipientsNow.map((item) => item.pubkey).join(),
+        human,
+      };
+      sendAttempt.current = attempt;
+      setSending(true);
+      setError(undefined);
+      return;
+    }
     const recovering = !submission && recoveryFor(session).get(recoveryKey);
     if (recovering) {
       setAccepted(recovering);
