@@ -1,11 +1,13 @@
 import type { Node as EditorNode } from "prosemirror-model";
-import { EditorState, TextSelection } from "prosemirror-state";
+import { AllSelection, EditorState, TextSelection } from "prosemirror-state";
 import { expect, it } from "vitest";
 import {
+  activeBlockFormats,
   composerBlockPrefix,
   composerCodeBlockExit,
   composerJoinBackward,
   composerJoinForward,
+  toggleComposerBlock,
 } from "./composer-blocks";
 import {
   projectComposerDocument,
@@ -440,4 +442,115 @@ it("deletes a blank line above a list or quote without unwrapping its first bloc
     "- one\n- two",
   );
   expect(joined.selection.$from.parent.textContent).toBe("two");
+});
+
+// A table holds no caret, so a selection through one that ends at the start of
+// the next line ends with the table: the table is formatted, that next line is
+// not, the selection stays put, and the toggle turns back off.
+it.each([
+  ["blockquote", 'blockquote(paragraph("one"), markdown_table)'],
+  ["bullet_list", 'bullet_list(list_item(paragraph("one"), markdown_table))'],
+  ["ordered_list", 'ordered_list(list_item(paragraph("one"), markdown_table))'],
+  ["code_block", 'code_block("one"), markdown_table'],
+] as const)(
+  "formats a table a selection ends just past with %s",
+  (format, formatted) => {
+    const node = doc.create(null, [
+      prose("one"),
+      schema.nodes.markdown_table.create({ source: "| a |\n| - |\n| 1 |" }),
+      prose("after"),
+    ]);
+    const source = projectComposerDocument(node);
+    const end = source.position(source.draft.text.indexOf("after"));
+    const state = at(node, end, 2);
+    const on = toggleComposerBlock(state, format);
+    const next = state.apply(on as NonNullable<typeof on>);
+    expect(next.doc.toString()).toBe(`doc(${formatted}, paragraph("after"))`);
+    const projected = projectComposerDocument(next.doc);
+    expect(
+      projected.draft.text.slice(
+        projected.source(next.selection.from),
+        projected.source(next.selection.to),
+      ),
+    ).toBe("ne\n| a |\n| - |\n| 1 |\n");
+    const off = toggleComposerBlock(next, format);
+    expect(next.apply(off as NonNullable<typeof off>).doc.eq(node)).toBe(true);
+  },
+);
+
+// Select all over a block that ends with an empty line, as Enter leaves one,
+// shows the block's format, and the toggle turns all of it off, empty line
+// included.
+it.each([
+  ["blockquote", blockquote.create(null, [prose("one"), paragraph.create()])],
+  [
+    "bullet_list",
+    bullet_list.create(null, [
+      list_item.create(null, prose("one")),
+      list_item.create(null, paragraph.create()),
+    ]),
+  ],
+  ["code_block", code("one\n")],
+] as const)(
+  "shows %s for select all ending in an empty line",
+  (format, block) => {
+    const node = doc.create(null, block);
+    const state = EditorState.create({
+      doc: node,
+      selection: new AllSelection(node),
+    });
+    expect(activeBlockFormats(state)).toContain(format);
+    const off = toggleComposerBlock(state, format);
+    const next = state.apply(off as NonNullable<typeof off>);
+    expect(activeBlockFormats(next)).not.toContain(format);
+    next.doc.descendants((child) => {
+      expect(child.type.name).not.toBe(format);
+    });
+  },
+);
+
+// Joining plain lines onto a loose list keeps it loose, whichever side the
+// plain lines are on, so the document keeps its blank lines between items.
+it.each(["before", "after"] as const)(
+  "keeps a loose list loose when joining a paragraph %s it",
+  (side) => {
+    const loose = bullet_list.create({ spread: true }, [
+      list_item.create(null, prose("one")),
+      list_item.create(null, prose("two")),
+    ]);
+    const node = doc.create(
+      null,
+      side === "before" ? [prose("zero"), loose] : [loose, prose("three")],
+    );
+    const state = at(node, node.content.size - 1, 1);
+    const on = toggleComposerBlock(state, "bullet_list");
+    const next = state.apply(on as NonNullable<typeof on>);
+    expect(next.doc.childCount).toBe(1);
+    expect(next.doc.firstChild?.type).toBe(bullet_list);
+    expect(next.doc.firstChild?.childCount).toBe(3);
+    expect(next.doc.firstChild?.attrs.spread).toBe(true);
+    expect(
+      composerMarkdown(projectComposerDocument(next.doc).draft, {
+        mode: "document",
+      }),
+    ).toBe(
+      side === "before"
+        ? "- zero\n\n- one\n\n- two"
+        : "- one\n\n- two\n\n- three",
+    );
+  },
+);
+
+// Retyping a loose list to the other kind keeps it loose too.
+it("keeps a loose list loose when a paragraph joins it as the other kind", () => {
+  const loose = bullet_list.create({ spread: true }, [
+    list_item.create(null, prose("one")),
+  ]);
+  const node = doc.create(null, [prose("zero"), loose]);
+  const state = at(node, node.content.size - 1, 1);
+  const on = toggleComposerBlock(state, "ordered_list");
+  const next = state.apply(on as NonNullable<typeof on>);
+  expect(next.doc.childCount).toBe(1);
+  expect(next.doc.firstChild?.type).toBe(schema.nodes.ordered_list);
+  expect(next.doc.firstChild?.attrs.spread).toBe(true);
 });

@@ -50,7 +50,7 @@ import {
 } from "./reader";
 import type { ProfileDirectory } from "./profile-directory";
 import { VERIFIED_PROFILE_KIND } from "./verified-profile";
-import type { ReadTransport } from "./transport";
+import type { MediaSize, ReadTransport } from "./transport";
 import {
   NOTICE_PAGE_SIZE,
   noticeFilter,
@@ -361,7 +361,7 @@ export function createChannelStore(
         relayAuthor: string;
         /** Explicit NIP-11 self; only it may attribute messages to others. */
         archiveAuthority?: string | undefined;
-        media(url: string, size?: "small"): string | undefined;
+        media(url: string, size?: MediaSize): string | undefined;
         /** Statuses kept with the profiles: shown beside the same bylines and
          * saved with the profile copy. */
         statuses?: {

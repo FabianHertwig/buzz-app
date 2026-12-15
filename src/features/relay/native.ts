@@ -98,7 +98,6 @@ import {
   acceptReadStatePublish,
   admitSignedRequest,
   connectSignedTransport,
-  admittedSignedWorkflowRead,
   type ReadTransport,
   type Signer,
 } from "./transport";
@@ -215,11 +214,20 @@ function nativeResponse(result: {
 
 /** Relay media through the native `buzz-media` scheme (`src-tauri/src/relay.rs`),
  * which signs each Blossom `get`, including every `Range` request. An image is
- * saved with its `channel`, which forgets it when the channel's messages go. */
-export function nativeMediaUrl(url: string, channel?: string | null): string {
-  const source = convertFileSrc(url, "buzz-media");
-  if (channel === null) return `${source}?cache=no-store`;
-  return channel ? `${source}?channel=${encodeURIComponent(channel)}` : source;
+ * saved with its `channel`, which forgets it when the channel's messages go.
+ * A variant names its `original`, so a copy an older build saved still shows
+ * offline. */
+export function nativeMediaUrl(
+  url: string,
+  channel?: string | null,
+  original?: string,
+): string {
+  const query = new URLSearchParams();
+  if (channel === null) query.set("cache", "no-store");
+  else if (channel) query.set("channel", channel);
+  if (original) query.set("original", original);
+  const search = query.toString();
+  return `${convertFileSrc(url, "buzz-media")}${search ? `?${search}` : ""}`;
 }
 
 /** Forgets the images the native `buzz-media` scheme saved for a community. */
@@ -623,8 +631,8 @@ export async function connectNativeTransport(
                     signal,
                   ),
                 signal,
-                "background",
                 activityFailure,
+                signed ? "request" : "read",
               );
             },
           },
@@ -632,15 +640,15 @@ export async function connectNativeTransport(
       : {}),
     ...(artifactSummaryCapability(info)
       ? {
-          artifactSummaries: createArtifactSummaryReader(
-            (filter, signal, priority) =>
-              admitSignedRequest(
-                origin,
-                transport.viewer,
-                () => nativeRelayRequest(origin, "/query", [filter], signal),
-                signal,
-                priority,
-              ),
+          artifactSummaries: createArtifactSummaryReader((filter, signal) =>
+            admitSignedRequest(
+              origin,
+              transport.viewer,
+              () => nativeRelayRequest(origin, "/query", [filter], signal),
+              signal,
+              undefined,
+              "read",
+            ),
           ),
         }
       : {}),
@@ -651,10 +659,10 @@ export async function connectNativeTransport(
               admitSignedRequest(
                 origin,
                 transport.viewer,
-                () => nativeRelayRequest(origin, "/query", [filter]),
+                () => nativeRelayRequest(origin, "/query", [filter], signal),
                 signal,
-                "background",
                 artifactIncrementalFailure,
+                "read",
               ),
           ),
         }
@@ -663,7 +671,7 @@ export async function connectNativeTransport(
       if (route !== "workflow-runs") throw new Error("Invalid workflow read");
       workflowRunsPath(body);
       signal.throwIfAborted();
-      const response = await admittedSignedWorkflowRead(
+      const response = await admitSignedRequest(
         origin,
         transport.viewer,
         async () => {
@@ -681,6 +689,8 @@ export async function connectNativeTransport(
           return nativeResponse(result);
         },
         signal,
+        undefined,
+        "read",
       );
       signal.throwIfAborted();
       return response;
@@ -1090,7 +1100,6 @@ export async function connectNativeTransport(
             return nativeResponse(result);
           },
           signal,
-          "foreground",
           readStateRefusal,
         );
         signal.throwIfAborted();
@@ -1133,7 +1142,6 @@ export async function connectNativeTransport(
             return nativeResponse(result);
           },
           signal,
-          "foreground",
           readStateRefusal,
         );
         signal.throwIfAborted();
@@ -1142,7 +1150,7 @@ export async function connectNativeTransport(
     },
     ...(readCommunity
       ? {
-          async readStateSnapshot(signal: AbortSignal, _requestId, priority) {
+          async readStateSnapshot(signal: AbortSignal) {
             const response = await admitSignedRequest(
               origin,
               transport.viewer,
@@ -1151,9 +1159,11 @@ export async function connectNativeTransport(
                   origin,
                   "/query",
                   readSnapshotFilter(transport.viewer),
+                  signal,
                 ),
               signal,
-              priority,
+              undefined,
+              "read",
             );
             signal.throwIfAborted();
             if (!response.ok)

@@ -24,7 +24,7 @@ Plugins run on Cordis (`@deepseek-ai/cordis`), a small library for services and
 lifetimes. Each plugin gets a Cordis context, `ctx`:
 
 - **Services.** The app provides everything through named services: `pages`,
-  `react`, `shortcuts`, `notifications`, and so on. A plugin lists the ones it
+  `react`, `shortcuts`, `commands`, `uiContext`, `notifications`, and so on. A plugin lists the ones it
   needs in `inject`, and its `apply(ctx)` runs only once all of them are
   available.
 - **Lifetimes.** Everything a plugin registers through `ctx` belongs to it. When

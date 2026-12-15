@@ -374,6 +374,7 @@ function declarationsByMode(
 const SITS_ON = new Map([
   ["--affordance-mention", "--surface-message"],
   ["--affordance-mention-hover", "--surface-message"],
+  ["--affordance-mention-pressed", "--surface-message"],
   ["--affordance-mention-own", "--surface-message-own"],
   ["--affordance-mention-own-hover", "--surface-message-own"],
   ["--affordance-message-own-hover", "--surface-message-own"],

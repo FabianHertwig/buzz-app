@@ -1682,6 +1682,184 @@ it.each([
   },
 );
 
+// Block toggles format every whole line a selection touches, and only the
+// caret's own line of a multi-line paragraph, then toggle off to the original
+// text. One undo restores the draft each time, and the selection stays put.
+const blockLines = {
+  bullet_list: (lines: string[]) => lines.map((line) => `- ${line}`),
+  ordered_list: (lines: string[]) => lines.map((l, i) => `${i + 1}. ${l}`),
+  blockquote: (lines: string[]) => lines.map((line) => `> ${line}`),
+  code_block: (lines: string[]) => ["```", ...lines, "```"],
+};
+it.each(
+  (Object.keys(blockLines) as (keyof typeof blockLines)[]).flatMap((format) =>
+    (
+      [
+        ["a caret", 12, 12, [1]],
+        ["part of one line", 11, 13, [1]],
+        ["lines from mid-word to mid-word", 3, 14, [0, 1]],
+        ["lines selected backward", 14, 3, [0, 1]],
+        ["up to the next line's start", 3, 19, [0, 1]],
+        ["every line", 0, 30, [0, 1, 2]],
+      ] as const
+    ).map(
+      ([shape, anchor, head, touched]) =>
+        [format, shape, anchor, head, touched] as const,
+    ),
+  ),
+)("toggles %s on whole lines from %s", (format, _, anchor, head, touched) => {
+  const text = "alpha one\nbeta two\ngamma three";
+  const lines = text.split("\n");
+  const h = mount(text);
+  const [start, end] = [Math.min(anchor, head), Math.max(anchor, head)];
+  const selected = text.slice(start, end).replace(/\n$/, "");
+  act(() => {
+    h.input.setSelectionRange(
+      start,
+      end,
+      anchor > head ? "backward" : "forward",
+    );
+    h.input.toggleFormat(format);
+  });
+  const first = touched[0],
+    last = touched.at(-1) ?? first;
+  const expected = [
+    lines.slice(0, first).join("\n"),
+    blockLines[format](lines.slice(first, last + 1)).join("\n"),
+    lines.slice(last + 1).join("\n"),
+  ].filter(Boolean);
+  expect(h.markdown()).toBe(expected.join("\n\n"));
+  const { selectionStart, selectionEnd } = h.input;
+  expect(h.input.value.slice(selectionStart ?? 0, selectionEnd ?? 0)).toBe(
+    selected,
+  );
+  const formatted = h.markdown();
+  act(() => h.input.toggleFormat(format));
+  expect(h.markdown()).toBe(text);
+  act(() => h.input.undo(false));
+  expect(h.markdown()).toBe(formatted);
+  act(() => h.input.undo(false));
+  expect(h.markdown()).toBe(text);
+});
+
+// A list or quote the selection reaches joins the new block instead of
+// nesting inside it, whichever end of the selection it is at.
+it.each([
+  ["bullet_list", [[8, "bullet_list"]], "- one\n- two\n- three"],
+  ["bullet_list", [[0, "bullet_list"]], "- one\n- two\n- three"],
+  ["bullet_list", [[8, "ordered_list"]], "- one\n- two\n- three"],
+  [
+    "ordered_list",
+    [
+      [0, "ordered_list"],
+      [8, "ordered_list"],
+    ],
+    "1. one\n2. two\n3. three",
+  ],
+  ["blockquote", [[8, "blockquote"]], "> one\n> two\n> three"],
+] as const)(
+  "joins existing blocks when toggling %s over %j",
+  (format, existing, joined) => {
+    const h = mount("one\ntwo\nthree");
+    for (const [caret, block] of existing)
+      act(() => {
+        h.input.setSelectionRange(caret, caret);
+        h.input.toggleFormat(block);
+      });
+    const before = h.markdown();
+    act(() => {
+      h.input.setSelectionRange(1, 10);
+      h.input.toggleFormat(format);
+    });
+    expect(h.markdown()).toBe(joined);
+    act(() => h.input.undo(false));
+    expect(h.markdown()).toBe(before);
+    act(() => {
+      h.input.undo(true);
+      h.input.toggleFormat(format);
+    });
+    expect(h.markdown()).toBe("one\ntwo\nthree");
+  },
+);
+
+it("never lists only part of a selection holding a quote", () => {
+  const h = mount("one\ntwo\nthree");
+  act(() => {
+    h.input.setSelectionRange(0, 0);
+    h.input.toggleFormat("bullet_list");
+    h.input.setSelectionRange(4, 4);
+    h.input.toggleFormat("blockquote");
+  });
+  const before = h.markdown();
+  act(() => {
+    h.input.setSelectionRange(0, 13);
+    h.input.toggleFormat("ordered_list");
+  });
+  expect(h.markdown()).toBe(before);
+});
+
+it("unquotes only the touched lines of a multi-line quote", () => {
+  const h = mount("one\ntwo\nthree");
+  act(() => {
+    h.input.setSelectionRange(0, 13);
+    h.input.toggleFormat("blockquote");
+    h.input.setSelectionRange(5, 6);
+    h.input.toggleFormat("blockquote");
+  });
+  expect(h.markdown()).toBe("> one\n\ntwo\n\n> three");
+  act(() => h.input.undo(false));
+  expect(h.markdown()).toBe("> one\n> two\n> three");
+  act(() => {
+    h.input.setSelectionRange(0, 0);
+    h.input.toggleFormat("blockquote");
+  });
+  expect(h.markdown()).toBe("one\n\n> two\n> three");
+});
+
+// A selection ending at the start of the line after a block, as Shift+Down
+// leaves it, selects only the block's lines, so the toolbar shows the block's
+// format and the toggle turns it off.
+it.each([
+  ["bullet_list", "- one\n- two\n\nthree"],
+  ["ordered_list", "1. one\n2. two\n\nthree"],
+  ["blockquote", "> one\n> two\n\nthree"],
+  ["code_block", "```\none\ntwo\n```\n\nthree"],
+] as const)(
+  "turns %s off over its lines up to the next line's start",
+  (format, formatted) => {
+    const h = mount("one\ntwo\nthree");
+    act(() => {
+      h.input.setSelectionRange(0, 7);
+      h.input.toggleFormat(format);
+    });
+    expect(h.markdown()).toBe(formatted);
+    act(() => h.input.setSelectionRange(0, h.input.value.indexOf("three")));
+    expect(h.formats()).toContain(format);
+    act(() => h.input.toggleFormat(format));
+    expect(h.markdown()).toBe("one\ntwo\nthree");
+  },
+);
+
+it("quotes or lists a list item's whole line and lists typed lines whole", async () => {
+  const h = mount("one\ntwo\nthree");
+  act(() => {
+    h.input.setSelectionRange(0, 13);
+    h.input.toggleFormat("bullet_list");
+    h.input.setSelectionRange(5, 6);
+    h.input.toggleFormat("blockquote");
+  });
+  expect(h.markdown()).toBe("- one\n\n> two\n\n- three");
+  const typed = mount();
+  await typed.user.keyboard(
+    "alpha{Shift>}{Enter}{/Shift}beta{Shift>}{Enter}{/Shift}gamma",
+  );
+  act(() => {
+    typed.input.setSelectionRange(2, 8);
+    typed.input.toggleFormat("ordered_list");
+  });
+  expect(typed.markdown()).toBe("1. alpha\n2. beta\n\ngamma");
+});
+
 it("switches an existing list in place, including a nested list's first item", async () => {
   const h = mount("one\ntwo\nthree");
   act(() => {
@@ -5564,6 +5742,31 @@ it("keeps typing right after a removed mention out of the removal's undo step", 
   expect(h.input).toHaveValue("");
   act(() => h.input.undo(false));
   expect(h.input).toHaveValue("@Honey ");
+});
+
+it("keeps typing right after replaced recipients out of the replacement's undo step", async () => {
+  const bea = { pubkey: "b".repeat(64), name: "Bea" };
+  const h = mount({
+    text: "Ask @Bea ",
+    recipients: [{ ...bea, start: 4, end: 8 }],
+  });
+  // History joins edits less than 500ms apart; hold the clock still.
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+  try {
+    act(() => expect(h.input.replaceRecipients([])).toBe(true));
+    expect(h.input).toHaveValue("Ask ");
+    act(() => h.input.focus());
+    await h.user.keyboard("x");
+    expect(h.input).toHaveValue("Ask x");
+  } finally {
+    now.mockRestore();
+  }
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("Ask ");
+  expect(h.draft().recipients).toEqual([]);
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("Ask @Bea ");
+  expect(h.draft().recipients).toMatchObject([{ pubkey: bea.pubkey }]);
 });
 
 it("keeps retained recipients in place while adding and removing others", () => {

@@ -2,6 +2,16 @@ import type { LocalAgentSource } from "../agents/local-activity";
 // FOUNDATION: One relay session owns reads, local intent, delivery and shared views.
 import { mergeLegacyWorkspaces } from "./workspace-migration";
 import { hasMember } from "./membership";
+import { relayedFromClaim } from "./relayed-from";
+import {
+  quietAgentMessage,
+  relayedAgentPending,
+  scopedRelayedAgent,
+  sentEvent,
+  verifiedRelayedAgent,
+  withoutDms,
+  type QuietAgentRegistry,
+} from "./quiet-agents";
 import { npubEncode } from "nostr-tools/nip19";
 import { createMemberAdditions } from "../channel-members/operations";
 import {
@@ -110,7 +120,7 @@ import type {
   ChannelReadOptions,
   ChannelSummary,
 } from "./contracts";
-import { createChannelActivity } from "./channel-activity";
+import { activityChannel, createChannelActivity } from "./channel-activity";
 import { sharePositions } from "./list-index";
 import {
   readSidebarPreferences,
@@ -138,7 +148,7 @@ import {
 } from "./attachments";
 import { PRODUCT_FEEDBACK_KIND } from "./product-feedback";
 import { attemptEnded } from "./withdraw";
-import type { ReadTransport } from "./transport";
+import type { MediaSize, ReadTransport } from "./transport";
 import type {
   LiveGlobal,
   LiveProvenance,
@@ -302,6 +312,9 @@ export function createRelaySession(
     /** Live evidence for conversations that are not shown reaches subscribers
      * at a fixed rate (`BACKGROUND_MS`) instead of once per event. */
     backgroundLane?: boolean;
+    /** Conversations plugins made quiet for agents, read for this session's
+     * viewer and community. */
+    quietAgents?: QuietAgentRegistry;
   } = {},
 ) {
   let closed = false;
@@ -1403,6 +1416,74 @@ export function createRelaySession(
       : undefined,
     lanes,
   );
+  /** Whether each channel whose metadata the list has shown this session is
+   * a DM. */
+  const channelDms = new Map<string, boolean>();
+  const dmListeners = new Set<() => void>();
+  const quietAgents =
+    options.quietAgents && transport?.viewer && transport.scope
+      ? // Agents' messages in a DM always count, whatever a list names.
+        withoutDms(
+          options.quietAgents.view({
+            viewer: transport.viewer,
+            communityOrigin: transport.scope,
+          }),
+          {
+            mayBeDm: (channelId) => channelDms.get(channelId) !== false,
+            subscribe: (listener) => {
+              dmListeners.add(listener);
+              return () => dmListeners.delete(listener);
+            },
+          },
+        )
+      : undefined;
+  /** The thread an event is in, resolved through unread's retained ancestry
+   * once unread exists, whether or not unread holds the event itself. */
+  let threadRoot: ((event: EventData) => string) | undefined;
+  const retainedRoot = (event: EventData) => threadRoot?.(event);
+  /** Unread's sticky classification of a retained message, once unread
+   * exists. */
+  /** Unread's newest retained activity in a channel that is not quiet. */
+  let latestEligible:
+    | ((channelId: string) => RelayEvent | undefined)
+    | undefined;
+  let retainedQuiet:
+    | ((id: string) => "quiet" | "mention" | undefined)
+    | undefined;
+  /** A live message's thread, resolved again now that more of its ancestry
+   * may be retained. */
+  const incomingRoot = (message: IncomingMessage) => {
+    const event = threadRoot && unread.event(message.messageId);
+    return event && threadRoot
+      ? threadRoot(event)
+      : (message.threadRootId ?? message.messageId);
+  };
+  /** An agent's message in a conversation a plugin made quiet for agents,
+   * apart from a mention of the viewer its contributions still count. */
+  const quietAgentEvent = (event: EventData) => {
+    // Classified once, a message stays as unread classed it, even after its
+    // conversation leaves every list.
+    const held = retainedQuiet?.(event.id);
+    if (held) return held === "quiet";
+    // Recent's events: channel rows, and forum posts and comments.
+    const channelId = activityChannel(event);
+    return (
+      !!channelId &&
+      !!quietAgents?.names(channelId) &&
+      quietAgentMessage(quietAgents, profiles.queries, {
+        ...sentEvent(event, retainedRoot),
+        channelId,
+        // Never a DM, whose recipient tag would read as a mention, and
+        // never an agents-only post, which no mention makes count.
+        mentioned:
+          !!transport?.viewer &&
+          !agentAudience(event) &&
+          event.tags.some(
+            ([name, value]) => name === "p" && value === transport.viewer,
+          ),
+      })
+    );
+  };
   const channelActivity = createChannelActivity(
     transport?.channelActivity
       ? // A transient failure retries quietly before Recent shows its notice.
@@ -1415,7 +1496,11 @@ export function createRelaySession(
           )
       : undefined,
     notify,
+    quietAgentEvent,
+    (channelId) => latestEligible?.(channelId),
   );
+  /** Recency's reclassification subscriptions; see unread below. */
+  const stopActivityQuiet: (() => void)[] = [];
   /** When the last full channel-list read completed, whatever started it. */
   let rosterReadAt = 0;
   const channels = createChannelStore(
@@ -1433,7 +1518,7 @@ export function createRelaySession(
           statuses: {
             image: (author) => {
               const url = statuses.queries.snapshot().get(author)?.emojiUrl;
-              return url && transport.media(url);
+              return url && transport.media(url, "emoji");
             },
             saved: () => statuses.saved(),
             restore: (events) => statuses.restore(events),
@@ -1470,6 +1555,25 @@ export function createRelaySession(
     },
   );
   canAccess = channels.canAccess;
+  // Kept for the session: a channel's type never changes, though leaving it
+  // or losing access drops it from the list. Only a type the metadata names
+  // settles it: a read that omits the channel leaves it unknown.
+  const readDms = () => {
+    let added = false;
+    for (const item of channels.queries.list().channels) {
+      if (item.metadataPending || !item.channelType || channelDms.has(item.id))
+        continue;
+      channelDms.set(item.id, item.channelType === "dm");
+      added = true;
+    }
+    if (added) for (const listener of [...dmListeners]) listener();
+  };
+  readDms();
+  // A type or metadata change is a list change; preview-only traffic is not.
+  if (quietAgents)
+    stopActivityQuiet.push(
+      channels.queries.subscribeList(readDms, { traffic: false }),
+    );
   retainedChannelEvent = channels.retainedEvent;
   retainedChannelRevision = channels.retainedRevision;
   retainedChannelEvents = channels.retainedEvents;
@@ -1665,6 +1769,7 @@ export function createRelaySession(
   void reads.ready.then(() => threadFollows.refresh());
   const unread = createUnread({
     profiles: profiles.queries,
+    ...(quietAgents ? { quietAgents } : {}),
     reads,
     channels: channels.queries,
     // Repair owns evidence only, not timeline/history ingestion. The shared
@@ -1679,6 +1784,32 @@ export function createRelaySession(
     notify,
     follows: threadFollows,
   });
+  threadRoot = unread.threadRoot;
+  retainedQuiet = unread.agentQuiet;
+  latestEligible = unread.latestEligible;
+  // An agent's message that advanced a channel before its profile, its
+  // attestation or its conversation's list arrived stops counting then, and
+  // so does one whose thread ancestry arrived later. Subscribed after unread,
+  // so unread reclassifies (and publishes) before recency reads its index.
+  if (quietAgents)
+    stopActivityQuiet.push(
+      profiles.queries.subscribe(() => channelActivity.reclassify()),
+      // A list may now count agents' mentions in the channels it names.
+      quietAgents.subscribe(() =>
+        channelActivity.reclassify(
+          channels.queries
+            .list()
+            .channels.flatMap((item) =>
+              quietAgents.names(item.id) ? [item.id] : [],
+            ),
+        ),
+      ),
+      // New messages or ancestry there can also make a retained message
+      // the newest that counts.
+      unread.subscribeQuietAgents((channelIds) =>
+        channelActivity.reclassify(channelIds),
+      ),
+    );
   unreadRevision = unread.eventsRevision;
   // The relay's read state, when this build takes unread from it
   // (`activityV1Enabled`) and the relay serves `/buzz/v1`: row state comes
@@ -1985,9 +2116,7 @@ export function createRelaySession(
   }
   function validateMentions(channelId: string, pubkeys: readonly string[]) {
     if (!pubkeys.length) return;
-    const channel = channels.queries
-      .list()
-      .channels.find((item) => item.id === channelId);
+    const channel = channels.queries.get?.(channelId);
     // A one-to-one DM's partner is addressed by every message there, so a
     // plain message must still queue while the live stream reconnects.
     // Publication still reads the roster fresh (preflightMentions).
@@ -3483,6 +3612,77 @@ export function createRelaySession(
       snapshot: relayActivity.snapshot,
       subscribe: relayActivity.subscribe,
     },
+    /** Conversations plugins made quiet for agents, for this session's viewer
+     * and community; absent without a connection or registry. */
+    quietAgents,
+    /** Whether this event is an agent's in such a conversation, apart from a
+     * mention of the viewer its contributions still count. */
+    quietAgentEvent,
+    /** `quietAgentEvent` for a live message, with the profiles held now:
+     * `mentioned` says it mentions the viewer. */
+    /** Notifies when the quiet agent lists, their mention settings or the
+     * DMs they skip change, after unread has reclassified. */
+    subscribeQuietAgentPolicy(listener: () => void) {
+      return quietAgents?.subscribe(listener) ?? (() => {});
+    },
+    /** How agents' messages are treated in the thread holding `messageId`
+     * (resolved through retained ancestry), or in the channel's top level
+     * without one. */
+    quietAgentMatch(channelId: string, messageId?: string) {
+      if (!quietAgents?.names(channelId)) return undefined;
+      const event = messageId ? unread.event(messageId) : undefined;
+      return quietAgents.match(
+        channelId,
+        event ? unread.threadRoot(event) : messageId,
+      );
+    },
+    /** The verified agent a live message the viewer or a teammate relayed
+     * came from, only in such a conversation; elsewhere it stays the
+     * signer's message. */
+    quietRelayedAgent(message: IncomingMessage) {
+      const sent = {
+        signer: message.authorId,
+        relayedFrom: message.relayedFrom,
+        channelId: message.channelId,
+        rootId: incomingRoot(message),
+      };
+      // Classified once, it stays its verified agent's after its
+      // conversation leaves every list.
+      return retainedQuiet?.(message.messageId)
+        ? verifiedRelayedAgent(sent, profiles.queries)
+        : scopedRelayedAgent(quietAgents, profiles.queries, sent);
+    },
+    /** For the viewer's relay that unread kept as its agent's counted
+     * mention: `wait` while the agent's ownership is unresolved, `lost` once
+     * it no longer verifies as the viewer's agent. Otherwise undefined. */
+    quietRelayUnverified(message: IncomingMessage) {
+      if (!message.own || retainedQuiet?.(message.messageId) !== "mention")
+        return undefined;
+      const sent = {
+        signer: message.authorId,
+        relayedFrom: message.relayedFrom,
+      };
+      if (verifiedRelayedAgent(sent, profiles.queries)) return undefined;
+      return relayedAgentPending(sent, profiles.queries)
+        ? ("wait" as const)
+        : ("lost" as const);
+    },
+    quietAgentIncoming(message: IncomingMessage, mentioned = false) {
+      // Classified once, a message stays as unread classed it, as in
+      // `quietAgentEvent`.
+      const held = retainedQuiet?.(message.messageId);
+      if (held) return held === "quiet";
+      return (
+        !!quietAgents?.names(message.channelId) &&
+        quietAgentMessage(quietAgents, profiles.queries, {
+          signer: message.authorId,
+          relayedFrom: message.relayedFrom,
+          channelId: message.channelId,
+          rootId: incomingRoot(message),
+          mentioned,
+        })
+      );
+    },
     sidebarPreferences: sidebarPreferences.queries,
     /** The account's saved main agent, shared by every install. */
     mainAgent,
@@ -3942,7 +4142,7 @@ export function createRelaySession(
         : undefined,
     agentMemories: memories.capability,
     archives: archives.queries,
-    media: (url: string, size?: "small", channel?: string | null) =>
+    media: (url: string, size?: MediaSize, channel?: string | null) =>
       transport?.media(url, size, channel),
     /** A plugin may request writes from this same interface when the host supports them. */
     outbox: writes?.outbox,
@@ -4799,7 +4999,10 @@ export function createRelaySession(
                   (event.kind === 9 ||
                     event.kind === 40002 ||
                     event.kind === 40008) &&
-                  event.pubkey !== transport.viewer &&
+                  // The viewer's own messages, except one relaying an agent's
+                  // text: its mention of the viewer may count as the agent's.
+                  (event.pubkey !== transport.viewer ||
+                    !!relayedFromClaim(event)) &&
                   destinations.length === 1 &&
                   destinations[0]?.[1] === provenance.channelId &&
                   recent.peek(event.id)?.incoming !== "live" &&
@@ -4918,6 +5121,20 @@ export function createRelaySession(
                 : content
               ).slice(0, 4096),
               ...(agentAudience(event) ? { audience: "agents" as const } : {}),
+              ...(() => {
+                const sent = sentEvent(event, threadRoot);
+                return {
+                  ...(sent.rootId !== event.id
+                    ? { threadRootId: sent.rootId }
+                    : {}),
+                  ...(sent.relayedFrom
+                    ? { relayedFrom: sent.relayedFrom }
+                    : {}),
+                  ...(event.pubkey === transport.viewer
+                    ? { own: true as const }
+                    : {}),
+                };
+              })(),
             }),
           ];
         }),
@@ -5211,6 +5428,7 @@ export function createRelaySession(
       activity.dispose();
       memories.dispose();
       presence.dispose();
+      for (const stop of stopActivityQuiet) stop();
       channelActivity.dispose();
       stopActivityRoster();
       stopActivityPreferences();

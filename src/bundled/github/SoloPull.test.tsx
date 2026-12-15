@@ -216,6 +216,7 @@ it("gives agents a github_link_pr tool for the Solo chat they work in", async ()
       registerChatMenu: () => {},
       registerMessageAction: () => {},
       registerLink: () => {},
+      registerLinkPreview: () => {},
     },
     relay,
     agents: {
@@ -268,6 +269,7 @@ it("lets github_link_pr link a Solo chat its agent started for the owner", async
       registerChatMenu: () => {},
       registerMessageAction: () => {},
       registerLink: () => {},
+      registerLinkPreview: () => {},
     },
     relay,
     agents: {

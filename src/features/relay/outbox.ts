@@ -212,6 +212,13 @@ function storedAsExistingReaction(item: OutgoingEvent) {
   return SAVED_EXISTING_REACTION_ERRORS.has(refusal);
 }
 
+/** Whether a saved record still counts as pending when the outbox loads. */
+const pendingRecord = (item: OutgoingEvent) =>
+  ((!(item.event.kind === 9000 && item.acknowledged) &&
+    item.delivery !== "seen") ||
+    !!item.recovery) &&
+  !storedAsExistingReaction(item);
+
 export { browserOutboxStorage } from "./outbox-storage";
 /** The desktop host's answer to a retry the relay would refuse as too old,
  * when the event cannot be read back. */
@@ -451,6 +458,67 @@ export function createOutbox(
       for (const listener of dismissListeners)
         notifyListener(() => listener(dismissed));
   };
+  /** Retires unresolved entries the relay now refuses as too old (15
+   * minutes), that are not sending, hold no caller's draft and carry no text
+   * only this device has: accepted by the relay, a reaction, or empty. It
+   * uses the guarded save a replacement uses, so none another window has
+   * since taken for recovery is lost. A retry could only confirm them, and
+   * removing one never undoes its send. False when there are none. */
+  let clearing: Promise<void> | undefined;
+  /** Pending rows on disk that this window does not hold, such as other
+   * windows' sends, as of the last read at the limit. A restart loads them
+   * all, so they count toward the limit. */
+  let elsewhere = 0;
+  const countElsewhere = (items: readonly OutgoingEvent[]) => {
+    elsewhere = items.filter(
+      (item) => pendingRecord(item) && !find(item.event.id),
+    ).length;
+  };
+  const clearExpired = () => {
+    void Promise.resolve(storage.load({ readOnly: true })).then(
+      countElsewhere,
+      () => {},
+    );
+    if (clearing) return true;
+    const cutoff = Math.floor(Date.now() / 1000) - 15 * 60;
+    const expired = new Set(
+      snapshot
+        .filter(
+          ({ event, delivery, recovery }) =>
+            (delivery === "failed" ||
+              delivery === "unknown" ||
+              delivery === "accepted") &&
+            (delivery === "accepted" || event.kind === 7 || !event.content) &&
+            !recovery &&
+            event.created_at < cutoff &&
+            !attempts.has(event.id) &&
+            !dismissing.has(event.id) &&
+            !swaps.has(event.id),
+        )
+        .map(({ event }) => event.id),
+    );
+    if (!expired.size) return false;
+    clearing = persist("expired", undefined, undefined, expired)
+      .catch(async () => {
+        // Storage refuses to retire a row another window has taken for
+        // recovery. Leave it to that window, so no save here overwrites it.
+        const items = await storage.load({ readOnly: true });
+        for (const item of items)
+          if (item.recovery && expired.has(item.event.id)) {
+            storage.forget?.(item.event.id);
+            restoredReceipts.delete(item.event.id);
+            drop(item.event.id);
+          }
+        // Rows dropped here or by another window's clear free no place
+        // while that window's sends still fill the journal.
+        countElsewhere(items);
+      })
+      .catch(() => {})
+      .finally(() => {
+        clearing = undefined;
+      });
+    return true;
+  };
   /** Drop entries another window already removed, so a retry stops naming them. */
   const forgetRemoved = async (ids: ReadonlySet<string>) => {
     const present = new Set(
@@ -616,13 +684,7 @@ export function createOutbox(
     void persist(id).catch(() => {});
   }
   function restore(restored: readonly OutgoingEvent[]) {
-    const pending = restored.filter(
-      (item) =>
-        ((!(item.event.kind === 9000 && item.acknowledged) &&
-          item.delivery !== "seen") ||
-          !!item.recovery) &&
-        !storedAsExistingReaction(item),
-    );
+    const pending = restored.filter(pendingRecord);
     // Queued behind hydration; the save drops the retired records from disk.
     if (restored.some(storedAsExistingReaction))
       void persist("existing-reactions").catch(() => {});
@@ -994,9 +1056,11 @@ export function createOutbox(
           : byteSize(input) > OUTBOX_INPUT_MAX_BYTES)
     )
       throw new Error("Message is empty or too large");
-    if (kept.length >= MAX_PENDING)
+    if (kept.length + elsewhere >= MAX_PENDING)
       throw new Error(
-        "Too many outstanding operations; resolve a pending operation",
+        clearExpired()
+          ? "Clearing sends too old to retry. Try again in a moment."
+          : "Too many outstanding operations; resolve a pending operation",
       );
     // Rendered messages carry send order within their second; the optimistic
     // row and the signed event share this exact ms and created_at.

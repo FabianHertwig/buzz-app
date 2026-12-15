@@ -89,7 +89,8 @@ if that desktop app is up and running.
     threads needed. Chats are channels under the hood and can be shared or later
     converted to a regular channel.
   - **Direct messages**: one-to-one or group DMs. Also a channel under the hood.
-    A read one-to-one DM with an archived member leaves the sidebar; search
+    A DM is named for its people. When agents are in it too, its sidebar row
+    lists them after the name. A read one-to-one DM with an archived member leaves the sidebar; search
     still finds it, and a new unread message brings it back. A DM an agent
     opens with its built-in DM tool includes the agent's owner, and that tool
     can't open DMs with other agents.
@@ -291,6 +292,8 @@ if that desktop app is up and running.
   Previews that support drafts appear above the message box once you pause
   typing, in one row with the draft's attachments, links first; their × sends
   the link as `<…>`.
+- **Thread replies.** Select **Also send to channel** beside Send when writing a
+  direct reply to show it in the channel as well as in the thread.
 - **Thread titles.** In a channel’s **…** menu, choose **Compact rows** (the
   default) or **Gutter marks** for title-only thread roots. This choice is
   local to your device and channel. Hover a mark to preview its title rows.
@@ -308,6 +311,9 @@ if that desktop app is up and running.
   A plugin that asks for them can also open a thread you open from a
   message's replies, the channel activity card, Activity, a notification or
   search; Back returns to where you opened it.
+  **Copy link** on a message, channel, huddle, or repository copies an
+  `https://<community>/open/…` link that opens the destination in Buzz and
+  renders inline inside that community.
 - **Web links.** Right-click a link in a message to open or copy it. When a
   plugin offers a panel action, it appears below **Copy link**.
 - **Pins.** **Pin to channel** (**Pin to DM** in a DM) in a message's More
@@ -400,7 +406,12 @@ if that desktop app is up and running.
   **Mute** on a conversation silences everything but mentions.
 - **Message alerts.** Clicking a mention, DM, thread reply or Solo chat alert
   opens the message with the cursor in its composer, or in the thread's reply
-  box for a thread reply.
+  box for a thread reply. Alerts come from every community Buzz is connected
+  to, not only the one on screen. In the desktop app those are the communities
+  at the top of the community picker, any you have opened since Buzz started,
+  and those your agents work in. In a browser, Buzz stays connected to only a
+  few communities at a time, so only those alert. Clicking one switches to its
+  community.
 - **Search** supports `from:people` (messages people wrote, leaving out agents
   and workflows; `from:agents` for the reverse), `from:`, `in:#channel`, `in:@person`, `after:`, `before:`,
   `"exact phrase"` and `-word`; type `?` for the full list, or the start of
@@ -426,6 +437,10 @@ if that desktop app is up and running.
   draws a chart, for example
   `{"version":1,"type":"bar","title":"…","x":"team","y":"issues","data":[…]}`.
   Types are `bar`, `line` and `scatter`.
+- **GitHub code links.** A link to a file on github.com shows the file's name,
+  and opening it shows the whole file highlighted in a side panel. A line or
+  range link (`#L42-L60`) also gets a card with those lines under the message.
+  Private files need the `gh` CLI signed in (desktop only).
 
 - **Video speed.** The speed control opens a menu of playback speeds.
   Option-click (Alt-click) it to toggle the speed instead of picking from the
@@ -460,6 +475,10 @@ if that desktop app is up and running.
 - **Claude Code** runs from Buzz's own copy, which Buzz downloads, checks and
   updates on macOS, Windows and Linux. Windows needs nothing installed beyond
   Buzz: no Git for Windows or bash.
+  If a turn says Claude's sign-in expired, follow the error's **Settings**
+  link on the computer that runs the agent: choose **Sign in again** there if
+  it's offered, otherwise restore the connection with the Claude CLI. Then
+  try again.
 - **A refused Builderlab identity link** means this device’s identity is linked
   to another Builderlab account or was previously unlinked. Creating an agent
   or finishing its setup then offers **Open Builderlab settings**, which keeps
@@ -611,7 +630,9 @@ if that desktop app is up and running.
   A Codex agent in a Huddle voice seat on that session leaves the Huddle; add
   it again to talk to it there.
 - **Your default agent** (your Bestie) answers new chats and `ask:` searches.
-  Set it with **Make my bestie** in an agent's menu.
+  Set it with **Make my bestie** in an agent's menu. Without a Bestie, new
+  chats and `ask:` searches use the agent you last started a new chat with;
+  make one your Bestie to keep it fixed.
 - **Who agents answer.** An agent acts for its owner, the owner's other agents
   and the owner's workflows. Other people can talk to it, but it won't do work
   for them. Its owner's watches hear their messages the same whether or not
@@ -657,6 +678,21 @@ runs on a message, reaction, schedule or webhook. It starts disabled, and only
 its author can edit, enable or run it. Your agents follow only workflows that
 you or your agents own.
 
+### Webhook workflows
+
+When you save a workflow with the **Webhook** trigger for the first time,
+**Webhook ready** shows its URL and secret once. Senders post to the URL with
+the secret in the `X-Webhook-Secret` header. To find the URL later, open the
+workflow and select the **Webhook** trigger. If the workflow opens on the YAML
+tab because the form can’t show it, the URL is below the YAML. Anyone in the
+channel can copy it. Buzz can’t show the secret again. If it’s lost, the
+workflow’s author closes the trigger’s settings, turns off **Enabled in
+configuration**, changes the trigger and saves, which stops the old secret
+working. On the YAML tab, the switch is above the URL. Then they change the
+trigger back to **Webhook** and save again, with the switch still off, and
+**Webhook ready** shows a new secret. The new secret does not depend on the
+workflow being enabled, so turning it on again is a separate choice.
+
 ## Plugins
 
 **Settings → Plugins → Manage plugins** shows which plugins are on, turns them
@@ -696,6 +732,15 @@ one only if you trust its author with your account and your computer. An optiona
 [plugin trust file](plugin-trust.md) restricts external plugins to trusted
 publishers and can include plugins you sign with your own Buzz identity. Manage
 the policy with `buzzodz plugin trust`. Blocked plugins stay listed with the reason.
+
+A plugin can make agents' messages quiet in the conversations it names, such
+as task threads. There, an agent's message doesn't count as unread, doesn't
+show in Activity, doesn't move the channel up in Recent and doesn't notify.
+People's messages count as usual, and DMs are never quiet. The plugin decides
+whether an agent's mention of you there still counts. While such mentions stay
+quiet, your own agents can't mention you there, and they are told to ask
+another way. A message that went quiet stays quiet if its conversation leaves
+the list, until Buzz restarts. **Mark unread** still works on it.
 
 ## Docs
 
@@ -773,6 +818,10 @@ timer wake-up with `wake_cancel`. The list lives in memory and is gone when the
 app quits.
 **Settings → Plugins → Attention** turns it off for all your local agents;
 mentions still work.
+A remote agent's Attention runs on its host. When the host shows it to you, the
+same tab lists its Interests, watches and timers, but you can't change them:
+ask the agent instead. Buzz asks the host when you open the agent and again
+when you look after a minute, and **Retry** reads it again after an error.
 
 ## Saved
 
@@ -835,6 +884,16 @@ the decision; agents can read recent decisions with `smart_routing_log`.
   community to have a sign-in server.
 
 ## Troubleshooting
+
+### Inspect the Buzz window on macOS
+
+On macOS 13.3 or later, local development builds and tagged beta releases
+(`-beta.N`) can opt in to Safari Web Inspector. The **Beta** update channel
+serves preview builds (`-preview.N`), where the switch is unavailable.
+
+Open **Settings → Security** and turn on **Allow Safari Web Inspector**.
+Select the main Buzz window from Safari's **Develop** menu. Turn the switch
+off or quit Buzz to end access.
 
 ### Buzz asks for FFmpeg when I upload a file
 
@@ -913,6 +972,10 @@ computer running Buzz, then select **Retry upload**.
   minutes it can't be sent, so send a new message instead. An agent that
   can't be made Admin keeps its current role; make it Admin from **Chat
   access**.
+- **Clearing sends too old to retry**: this device had too many unsent
+  changes. Buzz clears old reactions and other changes that carry no text,
+  then you can send again. Failed messages and edits stay until you retry or
+  discard them in their conversation.
 
 Diagnostics and Outbox are developer tools, not available in release builds.
 

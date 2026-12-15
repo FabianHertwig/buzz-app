@@ -213,7 +213,7 @@ it("uses whole-thread totals from window summaries and live additions/deletions 
   expect(h.session.channels.window("c").rows).toHaveLength(1);
 });
 
-it("counts and shows the viewer's own reply on top of the relay summary until a later summary counts it", async () => {
+it("counts a signed reply sent to its channel once until the relay summary includes it", async () => {
   const root = message(other, "c", "root", 10);
   const summary = (total: number, at: number, participants: string[] = []) =>
     signed(relay, {
@@ -231,16 +231,34 @@ it("counts and shows the viewer's own reply on top of the relay summary until a 
   const row = () => h.session.channels.window("c").rows[0];
   const thread = () => [row()?.replyCount, row()?.participants];
   expect(thread()).toEqual([2, [other.pubkey]]);
-  h.session.messages.reply("c", root.id, "mine");
+  h.session.messages.reply(
+    "c",
+    root.id,
+    "mine",
+    [],
+    [],
+    undefined,
+    [],
+    {},
+    undefined,
+    true,
+  );
   expect(thread()).toEqual([3, [viewer.pubkey, other.pubkey]]);
   const event = await h.sign();
+  expect(event.tags).toContainEqual(["e", root.id, "", "reply"]);
+  expect(event.tags).toContainEqual(["broadcast", "1"]);
+  expect(h.signings).toHaveLength(0);
+  expect(h.publications.map(({ event }) => event.id)).toEqual([event.id]);
   expect(thread()).toEqual([3, [viewer.pubkey, other.pubkey]]);
   h.emit([event]);
   await h.acknowledge(event);
   assert.exists(h.session.outbox);
   expect(h.session.outbox.snapshot()).toHaveLength(0);
   expect(thread()).toEqual([3, [viewer.pubkey, other.pubkey]]);
-  expect(h.session.channels.window("c").rows).toHaveLength(1);
+  expect(h.session.channels.window("c").rows.map(({ id }) => id)).toEqual([
+    root.id,
+    event.id,
+  ]);
   // The relay's next summary counts the reply once, in the relay's order.
   h.emit([summary(3, 20, [other.pubkey, viewer.pubkey])]);
   expect(thread()).toEqual([3, [other.pubkey, viewer.pubkey]]);
