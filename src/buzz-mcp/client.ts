@@ -160,6 +160,17 @@ export interface BuzzClient {
   threadsApart?(channel: string): boolean | undefined;
   /** An exact, saved task anchor for this agent. */
   isTaskThread?(channel: string, root: string): boolean;
+  /** Whether a mention of the agent's owner in this conversation (`root`
+   * names its thread as the message's own tags do, or the message itself; a
+   * top-level post has none; the host resolves it further through the
+   * ancestry it holds) would stay quiet for the owner, because a plugin made
+   * agents quiet there, keeps their mentions quiet and classes this agent as
+   * an agent: then the plugin's hint, if it gave one. Undefined when the
+   * mention would count, or the host can't tell. */
+  quietOwnerMentions?(
+    channel: string,
+    root?: string,
+  ): Readonly<{ hint?: string }> | undefined;
   /** The agent's owner, as its host records it. */
   readonly owner?: string | undefined;
   /** The community's normalized HTTPS origin, when known, for parsing

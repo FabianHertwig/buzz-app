@@ -138,7 +138,7 @@ import {
 } from "./MessageAttachments";
 import { createMediaSeek, type MediaSeek } from "./collapsed-media";
 import { useComposerScope } from "./composer-overlay";
-import { projectMarkdownAttachments } from "../relay/message-content";
+import { projectForward } from "../relay/fold";
 import styles from "./Messages.module.css";
 import { isAttachmentOnly, ownsSurface } from "./message-grouping";
 import { LinkPreviews } from "./LinkPreviews";
@@ -188,6 +188,9 @@ export type MessageLinkOrigin = Readonly<{
 }>;
 export type MessageRowProps = {
   row: ChannelMessage;
+  /** The signed thread root for a broadcast shown in the channel timeline. */
+  broadcastRoot?: string | undefined;
+  broadcastExcerpt?: string | undefined;
   /** Floating actions stay below this header while it is mounted. The caller
    * owns the ref and sticky layout; omitted or detached refs use normal bounds. */
   actionHeaderRef?: RefObject<HTMLElement | null> | undefined;
@@ -365,6 +368,8 @@ const FullMessageRow = memo(function MessageRow(props: MessageContentProps) {
 });
 function MessageRowContent({
   row,
+  broadcastRoot,
+  broadcastExcerpt,
   actionHeaderRef,
   bodyContent,
   fullWidth = false,
@@ -423,6 +428,9 @@ function MessageRowContent({
   agentPubkeys,
 }: MessageContentProps) {
   const [avatarFocused, setAvatarFocused] = useState(false);
+  const sentFromThread = broadcastRoot
+    ? { rootId: broadcastRoot, excerpt: broadcastExcerpt }
+    : row.sentFromThread;
   // Work its author still runs, drawn under this row, is the next row of this
   // row's group for as long as it shows, as a second message would be. The
   // group's avatar is this row's, drawn where the group ends.
@@ -1029,24 +1037,42 @@ function MessageRowContent({
   const communityOrigin =
     explicitCommunityOrigin ??
     splitPartition(scope ?? session?.scope ?? "")?.communityOrigin;
-  const previewed = useMemo(
+  const timedNote = timeReply?.content;
+  const forwardProjection = useMemo(
     () =>
-      linkPreviewRegistry && markdownBody && !row.agentEnvelope
-        ? previewCards(
-            displayRow.content,
-            row.attachments.map((attachment) => attachment.url),
-            communityOrigin,
-          )
-        : [],
-    [
-      linkPreviewRegistry,
-      markdownBody,
-      row.agentEnvelope,
-      displayRow.content,
-      row.attachments,
-      communityOrigin,
-    ],
+      row.forward &&
+      projectForward(
+        timedNote === undefined
+          ? row.forward
+          : { ...row.forward, note: timedNote },
+        new Set(row.attachments.map(({ url }) => url)),
+      ),
+    [row.forward, row.attachments, timedNote],
   );
+  const previewed = useMemo(() => {
+    if (!linkPreviewRegistry || !markdownBody || row.agentEnvelope) return [];
+    const attachmentUrls = row.attachments.map(({ url }) => url);
+    if (!forwardProjection)
+      return previewCards(displayRow.content, attachmentUrls, communityOrigin);
+    const { note, snapshot, snapshotUrls } = forwardProjection;
+    // Like any message, a note previews no link to one of the row's attachments.
+    const links = previewCards(note.content, attachmentUrls, communityOrigin);
+    // Copied links have no editable offset in the note.
+    const copied = previewCards(
+      snapshot.content,
+      [...snapshotUrls, ...links.map((link) => link.url)],
+      communityOrigin,
+    );
+    return [...links, ...copied.map(({ url }) => ({ url }))];
+  }, [
+    linkPreviewRegistry,
+    markdownBody,
+    row.agentEnvelope,
+    displayRow.content,
+    row.attachments,
+    communityOrigin,
+    forwardProjection,
+  ]);
   const claimed = (attachment: ChannelMessage["attachments"][number]) => {
     try {
       return !!claims?.call(messageRenderer, row, attachment);
@@ -1118,23 +1144,12 @@ function MessageRowContent({
         onMedia={trackMedia}
       />
     );
-  const forwardProjection = useMemo(
-    () =>
-      row.forward
-        ? projectMarkdownAttachments(
-            row.forward.snapshot.content,
-            new Set(row.attachments.map((attachment) => attachment.url)),
-          )
-        : undefined,
-    [row.forward, row.attachments],
-  );
   const { edited: _forwardEdited, ...forwardDisplayRow } = displayRow;
-  const forwardNote = timeReply?.content ?? row.forward?.note;
   const body =
     bodyContent ??
     (row.forward ? (
       <>
-        {forwardNote && (
+        {forwardProjection?.note.content && (
           <MessageMarkdown
             directory={directory}
             session={references}
@@ -1142,11 +1157,8 @@ function MessageRowContent({
             communityOrigin={communityOrigin}
             row={{
               ...displayRow,
-              content: projectMarkdownAttachments(
-                forwardNote,
-                new Set(row.attachments.map(({ url }) => url)),
-              ).content,
-              attachmentSeams: [],
+              content: forwardProjection.note.content,
+              attachmentSeams: forwardProjection.note.seams,
             }}
             media={media}
             onOpenLink={openLink}
@@ -1178,13 +1190,14 @@ function MessageRowContent({
             row={{
               ...forwardDisplayRow,
               content:
-                forwardProjection?.content ?? row.forward.snapshot.content,
+                forwardProjection?.snapshot.content ??
+                row.forward.snapshot.content,
               mentions: [],
               mentionReferences:
                 row.forward.snapshot.mentionLabels?.map(({ id }) => id) ?? [],
               mentionLabels: row.forward.snapshot.mentionLabels ?? [],
               emoji: row.forward.snapshot.emoji ?? [],
-              attachmentSeams: forwardProjection?.seams ?? [],
+              attachmentSeams: forwardProjection?.snapshot.seams ?? [],
             }}
             media={media}
             onOpenLink={openLink}
@@ -1980,19 +1993,19 @@ function MessageRowContent({
                   <PinnedLineMark session={session} row={row} continuation />
                 )}
             </div>
-            {row.sentFromThread && (
+            {sentFromThread && (
               <div className={styles.sentFromThread}>
                 Sent from{" "}
                 <MessageLink
-                  url={`buzz://message?${new URLSearchParams({ channel: row.channelId, id: row.sentFromThread.rootId, thread: row.sentFromThread.rootId })}`}
+                  url={`buzz://message?${new URLSearchParams({ channel: row.channelId, id: sentFromThread.rootId, thread: sentFromThread.rootId })}`}
                   registry={extensions?.links}
                   session={session}
                   scope={scope}
                   communityOrigin={communityOrigin}
                   onOpenLink={openLink}
                   label={
-                    row.sentFromThread.excerpt
-                      ? `Thread — ${row.sentFromThread.excerpt}`
+                    sentFromThread.excerpt
+                      ? `Thread — ${sentFromThread.excerpt}`
                       : "Thread"
                   }
                 />

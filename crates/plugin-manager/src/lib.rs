@@ -639,6 +639,7 @@ const BUILDERLAB_FI_ROUTES: &[&str] = &[
     "v3/beekeeper/get-agent-turn-status",
     "v3/beekeeper/list-agent-sessions",
     "v3/beekeeper/get-agent-session-messages",
+    "v3/beekeeper/get-agent-attention",
     "GET v1/auth/me",
     "v1/buzz/nostr-identities/current",
     "v1/buzz/nostr-identities/delete",
