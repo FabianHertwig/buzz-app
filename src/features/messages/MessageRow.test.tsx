@@ -72,8 +72,11 @@ import {
   formatItemTimestamp,
 } from "../../shared/datetime";
 import { MessageManagement } from "./MessageManagement";
-import type { ChannelMessage, Profile } from "../relay/contracts";
-import type { AttachmentRendererProps } from "../conversation/contracts";
+import type { Attachment, ChannelMessage, Profile } from "../relay/contracts";
+import type {
+  AttachmentRendererProps,
+  CardSizes,
+} from "../conversation/contracts";
 import type { UnreadCapability, UnreadSnapshot } from "../relay/unread";
 import { createRelaySession, type RelaySession } from "../relay/session";
 import type { TypingEntry } from "../relay/typing";
@@ -3989,6 +3992,143 @@ it("puts photos first, then files, and link cards last", () => {
   expect(html.indexOf('href="https://files.test/notes.md"')).toBeLessThan(
     html.indexOf("Frame card"),
   );
+});
+
+it("draws a plugin's large file card in the large rail, ahead of large link cards, and one that prefers small in the small rail", () => {
+  const plugin = (
+    id: string,
+    matches: (subject: never) => boolean,
+    sizes: () => CardSizes = () => ({ large: { aspect: 1 } }),
+  ) => ({
+    id,
+    title: id,
+    key: id,
+    pluginId: id,
+    revision: "1",
+    matches,
+    rail: true,
+    sizes,
+    component: ({ size }: { size?: string }) => (
+      <span>
+        {id} {size}
+      </span>
+    ),
+  });
+  const registry = (...entries: unknown[]) => ({
+    snapshot: () => entries,
+    subscribe: () => () => {},
+  });
+  const html = renderToStaticMarkup(
+    <MessageRow
+      row={{
+        ...row,
+        content: "Latest frame https://frames.example/1",
+        attachments: [
+          { kind: "file", url: "https://files.test/notes.md" },
+          { kind: "file", url: "https://files.test/log.txt" },
+        ],
+      }}
+      extensions={
+        {
+          linkPreviews: registry(
+            plugin("frames", (url: string) =>
+              url.startsWith("https://frames.example/"),
+            ),
+          ),
+          attachments: registry(
+            plugin("reader", ({ url }: Attachment) => url.endsWith(".md")),
+            plugin(
+              "skim",
+              ({ url }: Attachment) => url.endsWith(".txt"),
+              () => ({ small: true, large: { aspect: 1 }, prefer: "small" }),
+            ),
+          ),
+          inline: { snapshot: () => [], subscribe: () => () => {} },
+          links: { snapshot: () => [], subscribe: () => () => {} },
+        } as never
+      }
+      profile={undefined}
+      media={(url) => url}
+      onOpenLink={() => false}
+      onOpenMediaReview={() => {}}
+      day={false}
+      retry={undefined}
+    />,
+  );
+  const document = new DOMParser().parseFromString(html, "text/html");
+  expect(
+    document.querySelector('[aria-label="Large link previews and attachments"]')
+      ?.textContent,
+  ).toBe("reader largeframes large");
+  expect(
+    document.querySelector('[aria-label="Attachments"]')?.textContent,
+  ).toBe("skim small");
+});
+
+it("reveals message actions over a captionless message's only card when it draws large, and names the empty small rail for it", async () => {
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+  vi.stubGlobal("matchMedia", () => ({
+    matches: true,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  // Stable snapshots: useSyncExternalStore re-renders on every new array.
+  const nothing: never[] = [];
+  const none = { snapshot: () => nothing, subscribe: () => () => {} };
+  const reader = {
+    id: "reader",
+    title: "reader",
+    key: "reader",
+    pluginId: "reader",
+    revision: "1",
+    matches: () => true,
+    rail: true,
+    sizes: () => ({ large: { aspect: 1 } }),
+    component: ({ size }: { size?: string }) => <span>reader {size}</span>,
+  };
+  const readers = [reader];
+  const { container } = renderDom(
+    <MessageRow
+      row={{
+        ...row,
+        content: "",
+        attachments: [{ kind: "file", url: "https://files.test/notes.md" }],
+      }}
+      extensions={
+        {
+          linkPreviews: none,
+          attachments: { snapshot: () => readers, subscribe: () => () => {} },
+          inline: none,
+          links: none,
+        } as never
+      }
+      profile={undefined}
+      media={(url) => url}
+      onOpenLink={() => false}
+      onOpenMediaReview={() => {}}
+      day={false}
+      retry={undefined}
+    />,
+  );
+  expect(
+    screen.getByRole("group", { name: "Attachments" }),
+  ).toBeEmptyDOMElement();
+  const card = screen.getByText("reader large");
+  const message = container.firstElementChild as HTMLElement;
+  fireEvent.pointerEnter(message);
+  fireEvent.pointerOver(card, { relatedTarget: message });
+  await waitFor(() =>
+    expect(container.querySelector("[data-actions-revealed]")).not.toBeNull(),
+  );
+  expect(
+    screen.getByRole("button", { name: "More message actions", hidden: true }),
+  ).toBeInTheDocument();
 });
 
 it("keeps the image runs a file splits, moves the file to the rail, and counts unavailable images but not unsafe URLs", () => {

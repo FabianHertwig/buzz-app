@@ -142,6 +142,7 @@ import { projectForward } from "../relay/fold";
 import styles from "./Messages.module.css";
 import { isAttachmentOnly, ownsSurface } from "./message-grouping";
 import { LinkPreviews } from "./LinkPreviews";
+import { useAttachmentRenderers } from "../conversation/AttachmentView";
 import { LinkDismissalScope } from "./LinkDismissalScope";
 import { previewCards } from "./preview-links";
 import { splitPartition } from "../relay/partition";
@@ -507,6 +508,7 @@ function MessageRowContent({
   const pictureSize = useMessageAvatarSize();
   const resolveName = useChannelIdentityNames(references, row.channelId);
   const directory = useReferenceDirectory(references, participantProfiles);
+  const attachmentRenderers = useAttachmentRenderers(extensions?.attachments);
   const reactions = row.reactions;
   const interactiveReactionContext =
     session && scope && extensions ? { session, scope, extensions } : undefined;
@@ -1120,6 +1122,7 @@ function MessageRowContent({
   const railCards = (copied = false) =>
     attachmentCards({
       ...attachmentList,
+      renderers: attachmentRenderers,
       attachments: copiedGroups(copied).filter(inRail).flat(),
       onLent: trackLent,
     });
