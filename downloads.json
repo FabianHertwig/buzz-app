@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
   "channel": "stable",
-  "version": "1.0.17",
-  "release": "v1.0.17",
+  "version": "1.0.18",
+  "release": "v1.0.18",
   "downloads": {
-    "macos-arm64": "https://github.com/block/buzz-app/releases/download/v1.0.17/Buzz_1.0.17_aarch64.dmg",
-    "macos-x64": "https://github.com/block/buzz-app/releases/download/v1.0.17/Buzz_1.0.17_x64.dmg",
-    "windows-x64": "https://github.com/block/buzz-app/releases/download/v1.0.17/Buzz_1.0.17_x64_unsigned.exe",
-    "linux-appimage": "https://github.com/block/buzz-app/releases/download/v1.0.17/Buzz_1.0.17_x86_64.AppImage",
-    "linux-deb": "https://github.com/block/buzz-app/releases/download/v1.0.17/Buzz_1.0.17_amd64.deb"
+    "macos-arm64": "https://github.com/block/buzz-app/releases/download/v1.0.18/Buzz_1.0.18_aarch64.dmg",
+    "macos-x64": "https://github.com/block/buzz-app/releases/download/v1.0.18/Buzz_1.0.18_x64.dmg",
+    "windows-x64": "https://github.com/block/buzz-app/releases/download/v1.0.18/Buzz_1.0.18_x64_unsigned.exe",
+    "linux-appimage": "https://github.com/block/buzz-app/releases/download/v1.0.18/Buzz_1.0.18_x86_64.AppImage",
+    "linux-deb": "https://github.com/block/buzz-app/releases/download/v1.0.18/Buzz_1.0.18_amd64.deb"
   }
 }
