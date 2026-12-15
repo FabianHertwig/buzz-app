@@ -429,6 +429,9 @@ export type MessageComposerProps = {
   requireMention?: boolean | undefined;
   chatPresentation?: boolean | undefined;
   trailingTool?: ReactNode;
+  /** Agents the send reaches without a tag (a new chat's To field): model
+   * and effort are offered for them as for tagged ones. */
+  modelAgents?: readonly string[] | undefined;
   /** Only while the chat is new: `#` then offers its workspaces first. */
   workspace?: WorkspaceCompletionTarget | undefined;
   inviteAgents?: boolean | undefined;
@@ -781,6 +784,7 @@ function Composer({
   textTagsOnly = false,
   trailingTool,
   workspace,
+  modelAgents,
   ownerProvenance,
 }: OwnedComposerProps) {
   const active = useConversationPresentation();
@@ -1902,7 +1906,12 @@ function Composer({
     : named;
   // The agents a send addresses: model, effort and session controls are
   // offered for each, so a one-to-one DM with an agent always has them.
-  const addressedKeys = sessionTargets(addressed.map((item) => item.pubkey));
+  const addressedKeys = sessionTargets([
+    ...new Set([
+      ...addressed.map((item) => item.pubkey),
+      ...(modelAgents ?? []),
+    ]),
+  ]);
   const sessionState = useSessionState(agents, addressedKeys, sessionPlace);
   const compacting = sessionState === "compacting";
   // An explicit pick stays with its draft across remounts. Saved chats clear

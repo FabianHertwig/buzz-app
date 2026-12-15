@@ -199,6 +199,13 @@ function NewChatEditor({
       ),
     [people, verified, profiles],
   );
+  // To holds text that is not a recipient yet: Send waits, as in New message.
+  const [toTyped, setToTyped] = useState(false);
+  const toAgents = useMemo(
+    () =>
+      people.filter((person) => person.isAgent).map((person) => person.pubkey),
+    [people],
+  );
   const [error, setError] = useState<string>();
   const submitting = useRef(false);
   const mounted = useRef(true);
@@ -297,10 +304,12 @@ function NewChatEditor({
         );
       }
       void ready.catch(() => {});
-      // Model and effort go only to agents the first message reaches.
+      // Model and effort ride the message as tags, which the relay layer
+      // accepts only for agents it addresses: those tagged in the text. A pick
+      // for an agent only in To is dropped for now.
       const firstPicks: MentionPicks = Object.fromEntries(
         Object.entries(picks ?? {}).filter(([pubkey]) =>
-          members.includes(pubkey),
+          textTags.includes(pubkey),
         ),
       );
       try {
@@ -403,7 +412,7 @@ function NewChatEditor({
                 )
                 ?.focus()
             }
-            onTyped={() => {}}
+            onTyped={setToTyped}
           />
         </div>
         <div data-new-chat-prompt="" ref={prompt}>
@@ -419,6 +428,7 @@ function NewChatEditor({
             label="Start a chat"
             inviteAgents
             textTagsOnly
+            modelAgents={toAgents}
             trailingTool={
               session.sidebarPreferences ? (
                 <WorkspaceControl
@@ -440,7 +450,7 @@ function NewChatEditor({
             submission={{
               draftKey: composerKey,
               locked: busy,
-              disabled: busy || !available,
+              disabled: busy || !available || toTyped,
               attachments: true,
               models: true,
               onDraftChange: draftEdited,

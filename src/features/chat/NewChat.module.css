@@ -19,18 +19,6 @@
   margin: 0 auto var(--space-3);
 }
 
-/* The no-recipient notice takes no room: it rises from the composer's top
-   edge, so showing or hiding it never moves the composer. */
-.noticeAnchor {
-  position: relative;
-  height: 0;
-}
-.noticeAnchor > * {
-  position: absolute;
-  inset-inline: 0;
-  bottom: 0;
-}
-
 /* Who the chat is with: a row resting on the composer, sharing its edges,
    with its text set in from them as the composer's notices are. */
 .to {
