@@ -252,6 +252,26 @@ describe("plugin pins", () => {
     ).toEqual(["buzz.inbox", "buzz.reminders", "new.plugin"]);
   });
 
+  test("a label the sidebar shows in place of a title places the pin", () => {
+    const shown = new Map([[reminders.key, "Agenda"]]);
+    expect(resolvePluginPins(undefined, builtInOn, pages, shown)).toEqual([
+      "buzz.reminders",
+      "buzz.inbox",
+    ]);
+    expect(
+      addPinsByLabel(["buzz.inbox"], ["buzz.reminders"], pages, shown),
+    ).toEqual(["buzz.reminders", "buzz.inbox"]);
+    // A saved order is the person's, whatever the label.
+    expect(
+      resolvePluginPins(
+        ["buzz.inbox", "buzz.reminders"],
+        builtInOn,
+        pages,
+        shown,
+      ),
+    ).toEqual(["buzz.inbox", "buzz.reminders"]);
+  });
+
   test("A–Z sorts pins by label and keeps pins without a page last", () => {
     expect(
       sortPinsByLabel(

@@ -59,25 +59,32 @@ const bundledIcons = new Map<string, typeof BrowserIcon>([
   ["buzz.community-marketplace/marketplace", StorefrontIcon],
   ["buzz.webhooks/webhooks", WebhooksLogoIcon],
 ]);
+/** Labels the sidebar shows in place of a page's title, by page key. */
+export type ShownLabels = ReadonlyMap<string, string>;
+
 /** The plugins pinned to the sidebar's Plugins card, in the person's order.
- * Before they ever choose, every built-in plugin that's on is a pin, A–Z,
- * whether or not its page has arrived yet; undefined while it isn't known
- * which plugins are built in. */
+ * Before they ever choose, every built-in plugin that's on is a pin, A–Z by
+ * the label the sidebar shows, whether or not its page has arrived yet;
+ * undefined while it isn't known which plugins are built in. */
 export function resolvePluginPins(
   saved: readonly string[] | undefined,
   builtInOn: readonly string[] | undefined,
   pages: readonly RegisteredPage[],
+  shown?: ShownLabels,
 ): readonly string[] | undefined {
   if (saved) return saved;
   if (!builtInOn) return undefined;
-  return sortPinsByLabel([...new Set(builtInOn)], pages);
+  return sortPinsByLabel([...new Set(builtInOn)], pages, shown);
 }
 
-function pinLabels(pages: readonly RegisteredPage[]) {
+function pinLabels(pages: readonly RegisteredPage[], shown?: ShownLabels) {
   const labels = new Map<string, string>();
   for (const page of pages)
     if (!labels.has(page.pluginId))
-      labels.set(page.pluginId, pagePresentation(page).label);
+      labels.set(
+        page.pluginId,
+        shown?.get(page.key) ?? pagePresentation(page).label,
+      );
   return labels;
 }
 
@@ -92,10 +99,11 @@ const byLabel =
 export function sortPinsByLabel(
   pins: readonly string[],
   pages: readonly RegisteredPage[],
+  shown?: ShownLabels,
 ): readonly string[] {
-  const labels = pinLabels(pages);
-  const shown = pins.filter((id) => labels.has(id)).sort(byLabel(labels));
-  return [...shown, ...pins.filter((id) => !labels.has(id))];
+  const labels = pinLabels(pages, shown);
+  const sorted = pins.filter((id) => labels.has(id)).sort(byLabel(labels));
+  return [...sorted, ...pins.filter((id) => !labels.has(id))];
 }
 
 /** Adds pins where they fall A–Z: before the first shown pin that sorts after
@@ -105,8 +113,9 @@ export function addPinsByLabel(
   pins: readonly string[],
   ids: readonly string[],
   pages: readonly RegisteredPage[],
+  shown?: ShownLabels,
 ): readonly string[] {
-  const labels = pinLabels(pages);
+  const labels = pinLabels(pages, shown);
   const compare = byLabel(labels);
   const next = [...pins];
   for (const id of ids) {

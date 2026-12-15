@@ -65,11 +65,12 @@ const companionLauncher = (page, name) =>
   button(page, name).and(page.locator("button[aria-expanded]"));
 // Every page is a row in the Messages sidebar's Plugins card.
 const destinationTitles = ["Create an agent", "Workflows"];
+const PERSONAL_ORDER = ["Workflows", "Your agent"];
 const dockDestinations = (page, options = {}) =>
   page
     .getByRole("navigation", { name: "Pages", ...options })
     .getByRole("button", {
-      name: /^(Create an agent|Bestie|Workflows)(?: \d+ unread)?$/,
+      name: /^(Create an agent|Your agent|Workflows)(?: \d+ unread)?$/,
       ...options,
     });
 const companionReadingTest = readingTest.extend({ companionFixture: true });
@@ -143,7 +144,7 @@ async function link(page, app, target) {
     );
   });
 }
-async function shellFits(page, width, bestieLabel = "Create an agent") {
+async function shellFits(page, width, order = destinationTitles) {
   // The Workflows page renders no toggle at wide widths, so settle only when
   // the drawer is in play.
   if (width <= 650) await settleShellToggle(page);
@@ -157,7 +158,7 @@ async function shellFits(page, width, bestieLabel = "Create an agent") {
     exact: true,
   });
   const destinations = dockDestinations(page);
-  await expect(destinations).toHaveText([bestieLabel, "Workflows"]);
+  await expect(destinations).toHaveText(order);
   const sidebarBounds = await box(sidebar);
   // Pages, including the bundled Drafts & sent, are rows of the sidebar's
   // Plugins card. A row's draft count may follow its label.
@@ -892,7 +893,7 @@ companionTest(
       [390, 400],
     ]) {
       await page.setViewportSize({ width, height });
-      await shellFits(page, width, "Bestie");
+      await shellFits(page, width, PERSONAL_ORDER);
       await expect(
         button(page, "Close Companion fixture panel"),
       ).toBeInViewport();

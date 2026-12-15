@@ -81,3 +81,50 @@ test("built-in plugins still starting are default pins, so a first save keeps th
   );
   expect(result.current.pins).toEqual(["buzz.inbox", "buzz.reminders"]);
 });
+
+test("default pins sort by the label shown, and a saved order outlives naming and reopening", () => {
+  const plugins = manager(
+    { "buzz.bestie": "active", "buzz.workflows": "active" },
+    "bundled",
+  );
+  const pages = [
+    page("buzz.workflows", "Workflows"),
+    { ...page("buzz.bestie", "Your agent"), key: "buzz.bestie/bestie" },
+  ];
+  const navigation = (shown?: ReadonlyMap<string, string>) =>
+    renderHook(
+      ({ shown }) =>
+        usePluginNavigation({
+          plugins,
+          pages,
+          selected: "",
+          onSelect: () => {},
+          shown,
+        }),
+      { initialProps: { shown } },
+    );
+  const prompt = new Map([["buzz.bestie/bestie", "Create an agent"]]);
+  const named = new Map([["buzz.bestie/bestie", "Zephyr"]]);
+  // While the page loads it shows its title; then the creation prompt.
+  const loading = navigation();
+  expect(loading.result.current.pins).toEqual([
+    "buzz.workflows",
+    "buzz.bestie",
+  ]);
+  loading.rerender({ shown: prompt });
+  expect(loading.result.current.pins).toEqual([
+    "buzz.bestie",
+    "buzz.workflows",
+  ]);
+  // Sorting untouched pins never saves a preference.
+  expect(savedPluginPins()).toBeUndefined();
+  loading.unmount();
+  // Once the person saves an order, naming the agent and reopening keep it.
+  writeView("shell", "plugin-pins", ["buzz.bestie", "buzz.workflows"]);
+  const reopened = navigation(named);
+  expect(reopened.result.current.pins).toEqual([
+    "buzz.bestie",
+    "buzz.workflows",
+  ]);
+  expect(savedPluginPins()).toEqual(["buzz.bestie", "buzz.workflows"]);
+});

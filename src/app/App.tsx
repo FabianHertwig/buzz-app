@@ -90,6 +90,8 @@ import {
 } from "../features/federated-identity/LaunchSignIn";
 import { launchVisible, setLaunchReady, subscribeLaunch } from "./launch";
 import { usePluginNavigation } from "./shell/plugin-navigation";
+import { useBestieLabel } from "./shell/BestieNavigation";
+import { BESTIE_PAGE } from "./shell/bestie-context";
 import type { RegisteredPage } from "../features/pages/service";
 import { AgentCompletionNotifications } from "../features/notifications/AgentCompletionNotifications";
 
@@ -597,11 +599,21 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
         ]
       : []),
   ];
+  const shellPages = startup === "ready" ? route.pages : noPages;
+  const bestieLabel = useBestieLabel(shellPages, services.relay);
+  const shownLabels = useMemo(
+    () =>
+      bestieLabel === undefined
+        ? undefined
+        : new Map([[BESTIE_PAGE, bestieLabel]]),
+    [bestieLabel],
+  );
   const pluginNavigation = usePluginNavigation({
     plugins,
-    pages: startup === "ready" ? route.pages : noPages,
+    pages: shellPages,
     selected: workspace.selected,
     onSelect: select,
+    shown: shownLabels,
   });
   const presentation = workspace.page
     ? pagePresentation(workspace.page)

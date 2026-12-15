@@ -135,7 +135,7 @@ test.extend({ companionFixture: true })(
       else
         await pages
           .getByRole("button", {
-            name: name === "Bestie" ? "Create an agent" : name,
+            name: name === "Your agent" ? "Create an agent" : name,
             exact: true,
           })
           .click();
@@ -152,7 +152,7 @@ test.extend({ companionFixture: true })(
       let body = await openPage("Activity");
       await launcher.click();
       await checkGeometry(body, width <= 1000);
-      body = await openPage("Bestie");
+      body = await openPage("Your agent");
       await checkGeometry(body, width <= 1000);
       await launcher.click();
       await expect(companion).not.toBeVisible();
@@ -326,7 +326,7 @@ test("Bestie stays clickable while its invitation artwork rotates", async ({
   }
   await expect(bestie).toHaveAttribute("aria-current", "page");
   await expect(
-    page.getByRole("region", { name: "Bestie", exact: true }),
+    page.getByRole("region", { name: "Your agent", exact: true }),
   ).toBeVisible();
   await page
     .getByRole("navigation", { name: "Subscribed channels" })
