@@ -1119,12 +1119,20 @@ export class AgentsService extends Service implements Agents {
   private readonly communityConfigs = new Map<string, CommunityConfig>();
   /** The relay attention of each agent whose attention is stored there, for
    * the binding it reads through. */
-  /** Whether each community's relay can hold attention (NIP-AP), once its
-   * NIP-11 answered; a read in flight until then. */
-  private readonly attentionHeld = new Map<string, boolean | Promise<void>>();
+  /** Whether each binding's relay can hold attention (NIP-AP), once its
+   * NIP-11 answered; a read in flight until then. Kept per binding, so a new
+   * session at the same origin reads it afresh. */
+  private readonly attentionHeld = new WeakMap<
+    Binding,
+    boolean | Promise<void>
+  >();
   private readonly relayAttention = new Map<
     AgentKey,
-    { relay: RelayAttention; binding: Binding | OwnConnection }
+    {
+      relay: RelayAttention;
+      binding: Binding | OwnConnection;
+      held: boolean | undefined;
+    }
   >();
   /** Agents whose relay attention has shown a complete set in this session. */
   private readonly attentionLive = new Set<AgentKey>();
@@ -6695,7 +6703,10 @@ export class AgentsService extends Service implements Agents {
     const held = attentionSupport(
       await nativeRelayInfo(binding.origin, signal),
     );
-    this.attentionHeld.set(binding.origin, held);
+    if (this.attentionHeld.get(binding) !== held) {
+      this.attentionHeld.set(binding, held);
+      this.update();
+    }
     if (!held) return;
     const channels = attentionChannels(binding.session, binding.viewer);
     if (!channels) throw new Error("This community can't hold agent attention");
@@ -8281,7 +8292,11 @@ export class AgentsService extends Service implements Agents {
   private reconcileAttention(identities: readonly Member[]) {
     const wanted = new Map<
       AgentKey,
-      { identity: Member; binding: Binding | OwnConnection; held?: boolean }
+      {
+        identity: Member;
+        binding: Binding | OwnConnection;
+        held?: boolean;
+      }
     >();
     for (const identity of identities) {
       const binding = this.hearerOf(identity);
@@ -8298,7 +8313,7 @@ export class AgentsService extends Service implements Agents {
     for (const identity of this.selfHostedMembers()) {
       const binding = this.bindingOf(identity);
       if (!binding || this.liveMember(identity.key)) continue;
-      const held = this.holdsAttention(binding.origin);
+      const held = this.holdsAttention(binding);
       if (held === undefined) continue;
       if (this.records[identity.key]?.attentionStorage !== "relay")
         this.records = {
@@ -8308,7 +8323,10 @@ export class AgentsService extends Service implements Agents {
       wanted.set(identity.key, { identity, binding, held });
     }
     for (const [key, entry] of this.relayAttention)
-      if (wanted.get(key)?.binding !== entry.binding) {
+      if (
+        wanted.get(key)?.binding !== entry.binding ||
+        wanted.get(key)?.held !== entry.held
+      ) {
         entry.relay.dispose();
         this.relayAttention.delete(key);
         this.attentionLive.delete(key);
@@ -8355,7 +8373,7 @@ export class AgentsService extends Service implements Agents {
         },
         signal: binding.controller.signal,
       });
-      this.relayAttention.set(key, { relay, binding });
+      this.relayAttention.set(key, { relay, binding, held });
     }
   }
   /** Mirrors `set` into the agent's record, still showing this device's
@@ -8678,22 +8696,24 @@ export class AgentsService extends Service implements Agents {
   }
   /** Whether `origin`'s relay can hold attention; undefined while its
    * NIP-11 is read, and read again after a failed read. */
-  private holdsAttention(origin: string) {
-    const known = this.attentionHeld.get(origin);
+  private holdsAttention(binding: Binding) {
+    const known = this.attentionHeld.get(binding);
     if (typeof known === "boolean") return known;
-    if (!known)
-      this.attentionHeld.set(
-        origin,
-        nativeRelayInfo(origin).then(
-          (info) => {
-            this.attentionHeld.set(origin, attentionSupport(info));
-            this.update();
-          },
-          () => {
-            this.attentionHeld.delete(origin);
-          },
-        ),
+    if (!known) {
+      const read: Promise<void> = nativeRelayInfo(binding.origin).then(
+        (info) => {
+          // A pairing check may have answered first; that one is newer.
+          if (this.attentionHeld.get(binding) !== read) return;
+          this.attentionHeld.set(binding, attentionSupport(info));
+          this.update();
+        },
+        () => {
+          if (this.attentionHeld.get(binding) === read)
+            this.attentionHeld.delete(binding);
+        },
       );
+      this.attentionHeld.set(binding, read);
+    }
     return undefined;
   }
   /** A self-hosted agent's attention, as read from its owner's attention

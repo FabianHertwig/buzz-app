@@ -22166,6 +22166,34 @@ it("shows a self-hosted agent's attention from the relay and saves its owner's e
   ).rejects.toThrow("Attention changed");
 });
 
+it("stops a self-hosted agent's relay attention when a later check finds its relay can't hold it", async () => {
+  fakeCoordinator();
+  onTestFinished(() => {
+    coordinators.make = undefined;
+  });
+  const f = await relayAttentionSetup({ selfHosted: true });
+  await f.seed("interest/default", { type: "interest", instructions: "Hi." });
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.attention["interest/default"]).toBeDefined(),
+  );
+  // A pairing on the same binding reads its relay's NIP-11 afresh: now 499.
+  relayInfo.max = 499;
+  await f.service
+    .addRemoteAgents([{ pubkey: bot, name: "Bot", tool: "buzz.goose/goose" }])
+    .catch(() => {});
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.attentionProblem).toMatch(
+      /can't store attention/,
+    ),
+  );
+  await expect(
+    f.service.save(bot, {
+      attention: { "interest/x": { type: "interest", instructions: "X" } },
+    }),
+  ).rejects.toThrow();
+  expect(f.ownerWrites).toHaveLength(0);
+});
+
 it.each([
   [true, 500],
   [false, 499],
