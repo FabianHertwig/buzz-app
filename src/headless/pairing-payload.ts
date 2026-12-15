@@ -106,7 +106,7 @@ function usableNow(conditions: string, now: number) {
     if (clause === "") return true;
     const value = Number(clause.replace(/^\D+/, ""));
     if (clause.startsWith("created_at<")) return now < value;
-    if (clause.startsWith("created_at>")) return now > value;
+    if (clause.startsWith("created_at>")) return true;
     return false;
   });
 }

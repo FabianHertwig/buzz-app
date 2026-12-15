@@ -1,7 +1,7 @@
 import { createInterface } from "node:readline/promises";
 import { nip19 } from "nostr-tools";
 import { communityDestination } from "../features/communities/destination";
-import { AgentStore } from "./agent-store";
+import { AgentStore, RollbackFailed } from "./agent-store";
 import { toolStatus } from "./node-host";
 import { acceptBatch } from "./profiles";
 import { pairAsTarget, parsePairingLink } from "./nip-ab";
@@ -48,11 +48,18 @@ async function pair(link: string | undefined) {
           await acceptBatch(await readPairingPayload(message), store, origin);
           return true;
         } catch (error) {
+          if (error instanceof RollbackFailed) {
+            return undefined;
+          }
           console.error(`Not added: ${(error as Error).message}`);
           return false;
         }
       },
     });
+    if (stored === undefined)
+      throw new Error(
+        "A failed add couldn't be undone; check: buzz-agent-host status",
+      );
     if (!stored) throw new Error("No agents were added");
     console.log("Agents added. Start them with: buzz-agent-host run");
   });

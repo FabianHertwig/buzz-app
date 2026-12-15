@@ -23,7 +23,6 @@ const HEX32 = /^[0-9a-f]{64}$/;
  * 8,192 bytes: padded to 8,192, plus 99 bytes, in base64. */
 export const MAX_CONTENT = 11_012;
 /** Stands in for a payload too large to decrypt, which is rejected. */
-const TOO_LARGE = Symbol("too large");
 const text = (value: string) => new TextEncoder().encode(value);
 const hkdf32 = (ikm: Uint8Array, salt: Uint8Array, info: string) =>
   hkdf(sha256, ikm, salt, text(info), 32);
@@ -81,8 +80,9 @@ export type PairingTarget = Readonly<{
   /** Shows the 6-digit code; resolves true once the user confirms it here. */
   confirm(code: string): Promise<boolean>;
   /** Handles the decrypted `payload` message after both users confirmed;
-   * resolves whether it was stored, which `complete` reports. */
-  receive(message: string): Promise<boolean>;
+   * resolves whether it was stored, which `complete` reports, or undefined
+   * when that is unknown, so no `complete` is sent. */
+  receive(message: string): Promise<boolean | undefined>;
   socket?: (url: string) => WebSocket;
   now?: () => number;
 }>;
@@ -91,12 +91,13 @@ export type PairingTarget = Readonly<{
 class Unreachable extends Error {}
 
 /** Runs one pairing as target over the link's relays, trying the next only
- * when one can't be reached. Resolves whether the payload was stored;
+ * when one can't be reached. Resolves whether the payload was stored, or
+ * undefined when that is unknown;
  * rejects on abort, denial, mismatch or timeout. */
 export async function pairAsTarget(
   link: PairingLink,
   target: PairingTarget,
-): Promise<boolean> {
+): Promise<boolean | undefined> {
   try {
     for (const [index, relay] of link.relays.entries()) {
       try {
@@ -116,7 +117,7 @@ async function pairOver(
   relay: string,
   link: PairingLink,
   target: PairingTarget,
-): Promise<boolean> {
+): Promise<boolean | undefined> {
   const now = target.now ?? (() => Math.floor(Date.now() / 1000));
   const own = generateSecretKey();
   const ownPub = getPublicKey(own);
@@ -152,7 +153,7 @@ async function pairOver(
   const seen = new Set<string>();
   let verified = false;
   let confirmed = false;
-  let buffered: string | typeof TOO_LARGE | undefined;
+  let buffered: string | undefined;
   let received = false;
   let finished = false;
   let offer: string | undefined;
@@ -163,7 +164,7 @@ async function pairOver(
   /** Resolves when the relay answers `complete`. */
   let acknowledged: ((id: string) => void) | undefined;
 
-  return new Promise<boolean>((resolve, reject) => {
+  return new Promise<boolean | undefined>((resolve, reject) => {
     const timer = setTimeout(() => fail("timeout"), SESSION_MS);
     const end = (result: () => void) => {
       if (finished) return;
@@ -185,11 +186,9 @@ async function pairOver(
       // The session timer can't cut a save short and leave keys behind.
       clearTimeout(timer);
       receiving = true;
-      const stored =
-        message !== TOO_LARGE &&
-        (await target.receive(message).catch(() => false));
+      const stored = await target.receive(message).catch(() => false);
       receiving = false;
-      if (!closed) {
+      if (!closed && stored !== undefined) {
         const id = send({ type: "complete", success: stored });
         // Closed only once the relay has taken it, or after a short wait.
         await new Promise<void>((done) => {
@@ -252,14 +251,8 @@ async function pairOver(
       } catch {
         return;
       }
-      // Only a payload can be this large; it is rejected undecrypted.
-      if (event.content.length > MAX_CONTENT) {
-        if (received) return;
-        received = true;
-        seen.add(event.id);
-        buffered = TOO_LARGE;
-        return void deliver();
-      }
+      // Only a payload can be this large; it is discarded undecrypted.
+      if (event.content.length > MAX_CONTENT) return;
       let message: { type?: unknown; transcript_hash?: unknown };
       let plain: string;
       try {

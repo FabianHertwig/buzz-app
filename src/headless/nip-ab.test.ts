@@ -80,7 +80,10 @@ it("test_bad_links_are_refused", () => {
 
 /** Plays the app's side of one pairing over a fake relay, sending `payload`
  * as the payload event's content once the target's offer arrives. */
-async function pairWith(payload: (key: Uint8Array) => string) {
+async function pairWith(
+  payload: (key: Uint8Array) => string | string[],
+  outcome?: boolean,
+) {
   const appKey = generateSecretKey();
   const pairSecret = generateSecretKey();
   const link = parsePairingLink(
@@ -137,7 +140,7 @@ async function pairWith(payload: (key: Uint8Array) => string) {
             key,
           ),
         );
-        deliver(payload(key));
+        for (const content of [payload(key)].flat()) deliver(content);
       });
     },
     onopen: undefined as (() => void) | undefined,
@@ -145,7 +148,7 @@ async function pairWith(payload: (key: Uint8Array) => string) {
     onerror: undefined as (() => void) | undefined,
     onclose: undefined as (() => void) | undefined,
   };
-  const receive = vi.fn(async () => true);
+  const receive = vi.fn(async () => outcome);
   const paired = pairAsTarget(link, {
     confirm: async () => true,
     receive,
@@ -154,7 +157,7 @@ async function pairWith(payload: (key: Uint8Array) => string) {
       return socket as unknown as WebSocket;
     },
   });
-  return { stored: await paired, receive, sent };
+  return { stored: await paired.catch((error: Error) => error), receive, sent };
 }
 
 it("test_payload_under_content_bound_is_received", async () => {
@@ -165,17 +168,27 @@ it("test_payload_under_content_bound_is_received", async () => {
     const content = nip44.v2.encrypt(plain, key);
     expect(content).toHaveLength(MAX_CONTENT);
     return content;
-  });
+  }, true);
   expect(stored).toBe(true);
   expect(receive).toHaveBeenCalledOnce();
   expect(sent.at(-1)).toEqual({ type: "complete", success: true });
 });
 
-it("test_payload_over_content_bound_is_rejected_undecrypted", async () => {
-  const { stored, receive, sent } = await pairWith((key) =>
+it("test_payload_over_content_bound_is_discarded_silently", async () => {
+  const { stored, receive, sent } = await pairWith((key) => [
     nip44.v2.encrypt("x".repeat(8193), key),
-  );
-  expect(stored).toBe(false);
+    nip44.v2.encrypt(JSON.stringify({ type: "abort", reason: "x" }), key),
+  ]);
+  expect(stored).toBeInstanceOf(Error);
   expect(receive).not.toHaveBeenCalled();
-  expect(sent.at(-1)).toEqual({ type: "complete", success: false });
+  expect(sent.some((message) => message.type === "complete")).toBe(false);
+});
+
+it("test_unknown_outcome_sends_no_complete", async () => {
+  const { stored, sent } = await pairWith(
+    (key) => nip44.v2.encrypt(JSON.stringify({ type: "payload" }), key),
+    undefined,
+  );
+  expect(stored).toBeUndefined();
+  expect(sent.some((message) => message.type === "complete")).toBe(false);
 });

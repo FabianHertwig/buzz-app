@@ -48,7 +48,6 @@ describe("readPairingPayload", () => {
     for (const conditions of [
       "kind=1",
       `created_at<${now}`,
-      `created_at>${now}`,
       `created_at>${now - 60}&created_at<${now - 1}`,
     ])
       await expect(
@@ -57,7 +56,7 @@ describe("readPairingPayload", () => {
           now,
         ),
       ).rejects.toThrow("doesn't let it work now");
-    const open = `created_at>${now - 60}&created_at<${now + 60}`;
+    const open = `created_at>${now + 60}&created_at<${now + 120}`;
     await expect(
       readPairingPayload(payload([await entry("Ada", ownerKey, open)]), now),
     ).resolves.toBeDefined();

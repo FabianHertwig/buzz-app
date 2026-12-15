@@ -12,6 +12,9 @@ import { join } from "node:path";
 import { bytesToHex } from "nostr-tools/utils";
 import type { PairedAgent, PairedBatch } from "./pairing-payload";
 
+/** A failed save that couldn't delete what it moved: its outcome is unknown. */
+export class RollbackFailed extends Error {}
+
 /** What a removed agent's key file holds instead of its key. */
 const REMOVED = "removed";
 /** Written in a staged batch once all of it is staged: from then on the
@@ -107,7 +110,8 @@ export class AgentStore {
   /** Saves a checked batch, all or nothing, while holding the lock: the whole
    * batch is staged, then marked committed, then moved into place, so a crash
    * leaves either all of it or none of it once `recover` runs. On a failure it
-   * deletes only what it staged or moved, and rethrows. */
+   * deletes only what it staged or moved, and rethrows, or throws
+   * `RollbackFailed` when that delete fails. */
   async save(batch: PairedBatch) {
     const owner = await this.owner();
     if (owner && owner !== batch.owner)
@@ -136,7 +140,11 @@ export class AgentStore {
         moved.push(pubkey);
       }
     } catch (error) {
-      await Promise.all(moved.map((pubkey) => this.remove(pubkey)));
+      await Promise.all(moved.map((pubkey) => this.remove(pubkey))).catch(
+        () => {
+          throw new RollbackFailed("A failed save couldn't delete its agents");
+        },
+      );
       throw error;
     } finally {
       await rm(stage, { recursive: true, force: true });
