@@ -2090,6 +2090,7 @@ function dropFiles(
 async function mountUploadComposer(
   options: {
     threadRootId?: string;
+    allowChannelBroadcast?: boolean;
     sourceRootId?: string;
     sourceMessages?: boolean;
     sourcePrivacy?: "private" | "dm" | "solo" | "public";
@@ -2266,6 +2267,7 @@ async function mountUploadComposer(
         {...(options.threadRootId
           ? { threadRootId: options.threadRootId }
           : {})}
+        allowChannelBroadcast={options.allowChannelBroadcast ?? false}
         sourceRootId={options.sourceRootId}
         {...(options.replyParentId
           ? { replyParentId: options.replyParentId }
@@ -20968,9 +20970,16 @@ it.each(["channel", "thread", "task"])(
     );
   },
 );
-it("holds a reply typed in a task subthread under the thread's root and publishes it there", async () => {
+const heldReplies = [
+  { name: "checked direct reply", subthread: false, broadcast: true },
+  { name: "unchecked direct reply", subthread: false, broadcast: false },
+  { name: "task subthread reply", subthread: true, broadcast: false },
+];
+it.each(heldReplies)("holds $name until release", async (testCase) => {
+  const { subthread, broadcast } = testCase;
   const root = "b".repeat(64);
   const invocation = "c".repeat(64);
+  const parentId = subthread ? invocation : undefined;
   const empty: [] = [];
   const none = { snapshot: () => empty, subscribe: () => () => {} };
   const held = deferred<{ message: OutgoingMessage; session: RelaySession }>();
@@ -20986,9 +20995,9 @@ it("holds a reply typed in a task subthread under the thread's root and publishe
     },
   };
   const h = await mountUploadComposer({
-    threadRootId: invocation,
-    sourceRootId: root,
-    replyParentId: invocation,
+    threadRootId: parentId ?? root,
+    ...(parentId ? { sourceRootId: root, replyParentId: parentId } : {}),
+    allowChannelBroadcast: !subthread,
     publish: async (event) => published.resolve(event),
     extensions: {
       tools: none,
@@ -20998,22 +21007,31 @@ it("holds a reply typed in a task subthread under the thread's root and publishe
     },
   });
   fireEvent.change(h.input(), { target: { value: "Held reply" } });
+  if (broadcast)
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: "Also send to channel" }),
+    );
   await waitFor(() => expect(h.send()).toBeEnabled());
   fireEvent.click(h.send());
   const { message, session } = await held.promise;
   expect(message).toMatchObject({
     channelId: "channel",
     threadRootId: root,
-    parentId: invocation,
+    ...(parentId ? { parentId } : {}),
     text: "Held reply",
   });
+  await waitFor(() => expect(h.input()).toHaveValue(""));
   expect(h.publish).not.toHaveBeenCalled();
   await publishOutgoing(session, message);
   const event = await published.promise;
   expect(event.tags.filter(([name]) => name === "e")).toEqual([
-    ["e", root, "", "root"],
-    ["e", invocation, "", "reply"],
+    ...(subthread ? [["e", root, "", "root"]] : []),
+    ["e", parentId ?? root, "", "reply"],
   ]);
+  expect(event.tags.filter(([name]) => name === "broadcast")).toEqual(
+    broadcast ? [["broadcast", "1"]] : [],
+  );
+  expect(h.publish).toHaveBeenCalledOnce();
 });
 it("gives a later send gate the recipients and chips the composer prepared, whatever an earlier gate tried to change", async () => {
   const chips = folderChips();

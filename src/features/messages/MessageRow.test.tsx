@@ -41,6 +41,7 @@ import {
   claimTranscriptFocus,
 } from "../profiles/target";
 import { renderToStaticMarkup } from "react-dom/server";
+import { forwardBody, forwardTag } from "../relay/forwarded-message";
 import { foldMessages } from "../relay/fold";
 import { eventDto } from "../relay/events";
 import { createProfileDirectory } from "../relay/profile-directory";
@@ -1618,6 +1619,65 @@ it.each(["~~~js\nconst delimiter = '~~~';\n@Mic\n~~~\nOutside @Mic"])(
     );
   },
 );
+
+it("links the forward note, preserves mention boundaries and shows the copied preview", () => {
+  const recipient = keypair();
+  const url = "https://team-chat.example.org/a-b";
+  const page = "https://example.org/report";
+  const file = "https://example.org/report.pdf";
+  const note = `${url} ${file}\n\n@M![x](https://example.org/x.png)ic\n\n~~~`;
+  const snapshot = {
+    id: "a".repeat(64),
+    channelId: "source",
+    authorId: "b".repeat(64),
+    authorName: "Author",
+    createdAt: 1,
+    content: `${page} [Report.pdf](${file})`,
+    attachmentUrls: [file],
+  };
+  const [folded] = foldMessages("channel", recipient.pubkey, [
+    message(keypair(), "channel", forwardBody(snapshot, note), 2, [
+      forwardTag(snapshot),
+      ["imeta", `url ${file}`, "m application/pdf"],
+      ["p", recipient.pubkey],
+    ]),
+  ]);
+  if (!folded) throw new Error("missing forward");
+  const previews = [
+    {
+      id: "report",
+      key: "report",
+      pluginId: "report",
+      revision: "1",
+      title: "Report",
+      matches: (link: string) => link === page || link === file,
+      component: ({ url }: { url: string }) => <span>Preview {url}</span>,
+    },
+  ];
+  const view = renderMessage({
+    row: folded,
+    participantProfiles: new Map([[recipient.pubkey, { name: "Mic" }]]),
+    extensions: {
+      linkPreviews: { snapshot: () => previews, subscribe: () => () => {} },
+    } as never,
+  });
+  try {
+    expect(screen.getByRole("link", { name: url })).toHaveAttribute(
+      "href",
+      url,
+    );
+    expect(view.container).toHaveTextContent("@Mic");
+    expect(
+      view.container.querySelector('[data-mention-name="Mic"]'),
+    ).toBeNull();
+    // A note link to the copied file previews nothing, as in any message.
+    expect(
+      screen.getAllByText(/^Preview /).map((card) => card.textContent),
+    ).toEqual([`Preview ${page}`]);
+  } finally {
+    view.unmount();
+  }
+});
 
 it.each([9, 40002])(
   "does not manufacture profile bindings when kind %s images are removed",

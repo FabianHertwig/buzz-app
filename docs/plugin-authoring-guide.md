@@ -53,7 +53,7 @@ export function apply(ctx) {
 - **Plugin id:** lowercase letters, digits, `.` and `-`, starting with a letter, at most 80 bytes, no empty segments, no underscores. Bundled plugins’ IDs are reserved. Use `buzz.*` for new Buzz-owned bundled plugins and a publisher-specific namespace for external plugins. Before bundling an existing plugin under its published ID, verify an upgrade from an installed copy. Updates match on `id`.
 - **Contribution ids** (pages, panels, shortcuts and so on) match `/^[a-z0-9][a-z0-9._-]*$/` and are unique within the plugin.
 - **No work at module top level.** Do everything in `apply`. Enabled plugins activate even when their page is never opened.
-- **Declare every service in `inject`.** `apply` runs only once all are available, so a missing one means it never runs; check `plugin_status` after installing. Optional services (`sidebarSections`, `sidebarRows`, `subjectLift`, `notices`, `pluginInstaller`, `seen`, `tours`, `ui`, `communityJoin`) aren't listed in `inject`: read them with `ctx.reflect.get("name")`, which returns `undefined` on hosts without them.
+- **Declare every service in `inject`.** `apply` runs only once all are available, so a missing one means it never runs; check `plugin_status` after installing. Optional services (`sidebarSections`, `sidebarRows`, `subjectLift`, `notices`, `pluginInstaller`, `seen`, `tours`, `ui`, `communityJoin`, `unread`) aren't listed in `inject`: read them with `ctx.reflect.get("name")`, which returns `undefined` on hosts without them.
 - **Own everything you start** with `ctx.effect(() => { start(); return () => stop(); })`. Everything you register through `ctx` is removed when the plugin is disabled or replaced.
 - **State:** React state resets on reload. The module is evaluated once per revision per app session. Use the `seen` service to remember a one-time experience. A tour or other introduction that opens on its own is declared to the `tours` service in `apply`, then asks it for a turn before opening.
 - **Errors:** an invalid `register` call fails activation, and the error shows in Settings and `plugin_status`. Pages and panels render in error boundaries, but loops and global side effects aren't contained.
@@ -95,6 +95,7 @@ Each line is the main call. Read the types for every field.
 | `uiContext` | Read-only UI state (`modalOpen`, `menuOpen`, `suggestionOpen`, `activePane`) | `ctx.uiContext.snapshot()`, `ctx.uiContext.subscribe(fn)` |
 | `navigation` | Open a destination | `await ctx.navigation.open({ version: 1, kind: "plugin", pluginId, pageId? })` |
 | `notifications` | OS notifications or a macOS Dock count | `ctx.notifications.register({ id, label }).submit({ sourceKey, target, title?, body? })`; `ctx.notifications.dockBadge({ id, count, subscribe, order? })` lets one plugin owner contribute a positive count; competing external owners leave the host dot in place. |
+| `unread` (optional) | Conversations where agents' messages are quiet, below | `ctx.reflect.get("unread")?.quietAgentConversations({ id, conversations(scope), mentionsOfMe?, mentionRefusalHint?, subscribe })` returns a remover. |
 | `decisions` | Typed judgments about text | `await ctx.decisions.decide({ state, questions, community })`. It never rejects. |
 | `speech` | Speech to text | `ctx.speech.listen({ community, delay?, onText, onPause?, onEnd, onError? })` returns `{ stop, cancel }`; failures arrive on `onError`. `delay` (`minimal`, `low`, `medium`, `high` or `xhigh`) lets the model wait longer for more speech before it writes a word, for more accurate dictation. To be a provider, `ctx.speech.registerProvider(...)`, below. |
 | `browser` | An embedded website (macOS) | `ctx.browser.View` inside a panel |
@@ -575,6 +576,42 @@ access and resolve the link again. Settings resumes an ordinary Channels visit.
 If Settings covered a contributed page, Buzz rechecks the link and preserves the
 page's local state when the same page and route return.
 
+## Quiet agent conversations
+
+A plugin whose conversations are mostly agent output, such as a run channel
+or a review thread, can name them so agents' messages there ask for no
+attention. `ctx.reflect.get("unread")?.quietAgentConversations(contribution)` registers a
+list and returns a remover; disabling the plugin removes it too.
+
+- `conversations({ viewer, communityOrigin })` returns `{ channelId,
+  rootId? }` items: a whole channel, or one thread (its root, replies and
+  subthreads). The host asks once per relay session and again after
+  `subscribe(listener)` calls the listener. The host ignores DMs: agents'
+  messages in a DM always count, even when a list names it.
+- In those conversations, a message written by an agent doesn't count as
+  unread, doesn't show in Activity, doesn't move the channel up in Recent
+  and doesn't notify. People's messages there count and notify as usual,
+  and every row still draws normally.
+- The host decides who is an agent: a sender whose profile says so, or the
+  viewer relaying a message their verified agent wrote (a `relayed-from`
+  tag). An unknown sender counts as a person.
+- `mentionsOfMe()` returns `"quiet"` (default) or `"count"`. With `"count"`,
+  an agent's mention of the viewer still counts as a mention, and its alert
+  still passes **Messages from your agents**. When lists overlap, `"count"`
+  wins.
+- While mentions stay quiet, the viewer's own agents can't mention the viewer
+  there: `send` and `edit` refuse and post nothing. `mentionRefusalHint`
+  (plain text) is added to that refusal, for example to name the setting
+  that makes such mentions count.
+- A message classified as quiet stays quiet after its conversation leaves
+  the list, and a mention that counted keeps counting. **Mark unread** still
+  works on it. The host remembers this per relay session for the messages it
+  still holds: after a restart, or once it drops an old message, an unlisted
+  conversation's messages count like anyone's.
+
+Read `unread` with `ctx.reflect.get`, not `inject`. Older hosts don't provide
+it, and agents' messages there count like anyone's.
+
 ## Speech providers
 
 The host owns speech to text end to end: the microphone, a WebRTC peer
@@ -680,6 +717,23 @@ Declare in `manifest.json` the commands, processes, network origins and files yo
 - `webhookGateway: true` enables `ctx.host.webhookGateway` (desktop only). `relay` is one of the user's communities, by its `wss://` or `https://` origin; `ctx.host` refuses any other before a request, but the native command doesn't, so an unsandboxed plugin can reach the gateway another relay names. The host discovers the community’s gateway with `discover(relay)` and signs calls as the user. `createIntegration(relay, body)` returns the gateway-assigned ID and delivery URL. `putIntegration(relay, integrationId, body)` updates an existing webhook's settings. `putIntegrationSecret(relay, integrationId, body)` sets or rotates its provider signing secret, with the gateway's `operation_id`, next `revision` and `secret`. `listIntegrations(relay, after?)` lists the user’s webhooks. `deleteIntegration(relay, integrationId)` deletes one. Each call rejects on a non-2xx answer, a 2xx that isn't a JSON object, a redirect, a sign-in or proxy page, or a local failure. A rejection carries `status`, the gateway's error `code` and, for a `stale_revision` conflict, the gateway's `current` revision. A write was refused only when `status` is a 4xx and `code` is set. Any other rejection, with or without a `status`, may have been applied, so retry it with the same `operation_id` and revision. A delete has no `operation_id` and a repeat delete returns 404, so after an uncertain delete, a 404 or the webhook's absence from `listIntegrations` means it's gone. The grant names a well-behaved plugin, not proof: an unsandboxed plugin can call the host command with another plugin's id.
 
 Other grants (`mcp`, `managedFiles`, `publicImages`, `publicPages`, `agentHooks`, `agentPromptSections`, `deviceSettingWrites`) are in the types. A host that doesn't know a `host` field refuses the whole manifest.
+
+## Inline embeds on desktop
+
+macOS builds allow plugins to frame the Buzz Pages relay at `https://block.github.io/buzz/embed/` ([source](https://github.com/block/buzz/blob/pages/embed/index.html)). The default development window loads from `http://localhost:1430`, which is outside the relay's accepted parent origins, so the relay replies `refused` there. Windows and Linux keep their existing frame policy (no `frame-src` allowlist, so `default-src 'self'` applies): WebView2 adds the app's initialization scripts to subframes on Windows, and the `webkit2gtk` bindings do not expose the target frame to distinguish subframes from page navigations on Linux. Keep the original destination available as a link on every platform.
+
+Set the outer `<iframe>`'s `sandbox` to `allow-scripts allow-same-origin allow-presentation allow-popups allow-popups-to-escape-sandbox`, its `allow` to `autoplay; encrypted-media; picture-in-picture; fullscreen`, and enable `allowfullscreen`. The relay applies the same `sandbox`, `allow`, and `allowfullscreen` attributes to the inner provider frame (no `allow-top-navigation` on either frame) and sets `referrerpolicy="strict-origin-when-cross-origin"`.
+
+1. Install a `message` listener on `window` before loading the relay. Accept messages only when `event.source === iframe.contentWindow` and `event.origin === "https://block.github.io"`.
+2. On `{ type: "buzz-embed:ready" }`, post `{ type: "buzz-embed:mount", src }` to `iframe.contentWindow` with target origin `"https://block.github.io"`. The relay accepts one mount per load from its direct parent at `tauri://localhost`, `http://tauri.localhost`, or `https://tauri.localhost`.
+3. Supply an absolute HTTPS `src` on a different origin from `https://block.github.io`. The relay frames only the origins in its allowlist (currently `https://www.youtube-nocookie.com`); adding a new provider origin requires a reviewed PR to `block/buzz` updating both the allowlist and `frame-src` in `embed/index.html`. It also rejects embedded credentials, `localhost` and `*.localhost` names, trailing-dot hosts, `127.x` addresses, `0.0.0.0`, and IPv6 literals, and inserts `<meta http-equiv="Content-Security-Policy" content="frame-src <origin>">` before adding the child frame so later navigations and redirects stay on that origin.
+4. The relay sends `{ type: "buzz-embed:mounted" }` after inserting the child frame, or `{ type: "buzz-embed:refused" }` if it rejects the mount.
+
+Handle failures as follows:
+
+- **CSP refusal or rejected mount:** remove the iframe and restore the preview. For `securitypolicyviolation`, require `disposition === "enforce"`, `effectiveDirective === "frame-src"`, and a blocked URI and policy identifying a block of the relay. Open the original link once for a pending attempt, and retire the attempt when it mounts or ends (including when the reader opens the link manually).
+- **Missing or unreachable relay page:** `buzz-embed:ready` never arrives and the handshake stays unanswered; keep a preview visible until `buzz-embed:mounted`.
+- **Failure after `mounted`:** the relay confirms insertion only and sends no further load status (a provider may show its own error, or a network failure or blocked cross-origin redirect can leave the frame empty), so keep the original link usable.
 
 ## UI
 
@@ -1046,6 +1100,37 @@ change.
 - Buzz asks defaults in contribution-key order and uses the first answer it
   can tag. Any other answer, or a throw, passes to the next.
 - Older hosts lack the method, so call it as `registerComposerDefault?.()`.
+
+## Attention of hosted agents
+
+A hosted agent type (one with `remote`) can offer its agents' Interests and
+watches by adding `remote.attention`. Other plugins read them with
+`ctx.agents.hostedAttention(agentKey)`; showing them is up to the plugin that
+reads them.
+
+- `read({ pubkey, community, signal })` answers `{ shown: false }` when the
+  provider shows this owner nothing, such as when it denies the read. Otherwise
+  it answers `{ shown: true, attention, skipped?, timers }`, keyed by slug as
+  an agent here holds them. Buzz stops `signal` with the agent's community
+  connection.
+- `session()` names the current sign-in, or answers `undefined` while there is
+  none; then Buzz offers no attention. Answer a new value after each sign-in,
+  even as the same account. Leave it out if the provider has no sign-in. Call
+  the `subscribe` listener whenever `session()` may answer differently.
+- `hostedAttention(agentKey)` answers `undefined` unless the agent is hosted
+  here, set up, and its provider offers attention. It returns `{ key, read }`.
+  `key` stays the same while the session, the agent's type and its membership
+  in the community stay the same. Cache what `read` answers by `key`, and drop
+  anything cached under another key.
+- Ask `hostedAttention` again for each read instead of keeping a handle. Once
+  the handle is no longer current (the key would differ, the connection
+  reconnected, or the provider registered again), `read` of an old handle
+  rejects with an `AbortError` and calls the provider no more. Treat that as a
+  dropped read, not a failure.
+- A provider's `session()` that throws counts as no session.
+- Older hosts ignore `remote.attention` and lack `hostedAttention`. Call it as
+  `ctx.agents.hostedAttention?.(agentKey)` and treat a missing method as no
+  attention.
 
 ## Embedded New chat
 

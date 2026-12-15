@@ -432,6 +432,7 @@ function setup(
     unarchive: vi.fn(async (): Promise<string | undefined> => undefined),
     interruptible: () => false,
     hostedInstructions: () => undefined,
+    hostedAttention: () => undefined,
     interrupt: vi.fn(async () => false),
     assignConversationFolder: vi.fn(async () => "/folder"),
     conversationFolder: () => undefined,

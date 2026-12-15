@@ -21,3 +21,6 @@ Preview GitHub repositories, pull requests, issues, and commits without leaving 
    first. With the `gh` CLI signed in, add a comment at the end.
 3. Switch a pull request from **Summary** to **Changes** to read its diff.
 4. Choose **Open on GitHub** to see the full page.
+5. A link to a file shows the file's name and opens the whole file in a
+   panel. A link to lines also gets a card with those lines under the
+   message.

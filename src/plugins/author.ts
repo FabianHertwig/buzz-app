@@ -241,6 +241,12 @@ export type {
   ReadingHandle,
 } from "../features/relay/unread";
 export type { ReadTarget } from "../features/relay/read-state-model";
+export type { Unread } from "../features/relay/unread-service";
+export type {
+  QuietAgentConversation,
+  QuietAgentConversations,
+  QuietAgentScope,
+} from "../features/relay/quiet-agents";
 export type {
   ReadMutationResult,
   ReadSyncSnapshot,

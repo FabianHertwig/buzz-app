@@ -963,6 +963,38 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
         "This message shows an edit by someone else or structured data an edit can't keep. Nothing was edited.",
       );
     await checkCodeBlocks(content);
+    // An edit tags no one, but a mention of the owner it adds would read as
+    // an ask that never reaches them. One the message already had stays, so
+    // fixing a typo in an older message still works.
+    const editRoot = threadReference(target)?.rootId ?? target.id;
+    if (
+      tools.client.owner &&
+      tools.client.quietOwnerMentions?.(channel, editRoot)
+    ) {
+      // Who each text names, even beside an @name the send path would
+      // refuse. A failed lookup can't tell, so nothing is edited.
+      const named = (text: string) =>
+        tools
+          .mentions(channel, text, [], undefined, true)
+          .catch((error: unknown) => {
+            throw new Error(
+              `Couldn't check whether this edit mentions your owner: ${error instanceof Error ? error.message : String(error)}. Nothing was edited.`,
+            );
+          });
+      const before = new Set([
+        ...target.tags.flatMap(([name, value]) =>
+          name === "p" && value ? [value] : [],
+        ),
+        ...(await named(effective.content)),
+      ]);
+      refuseQuietOwnerMention(
+        tools,
+        channel,
+        editRoot,
+        (await named(content)).filter((mention) => !before.has(mention)),
+        "edited",
+      );
+    }
     const after = (effective.created_at + 1) * 1000;
     if (after - Date.now() > 5000)
       throw new Error(
@@ -2318,6 +2350,36 @@ function ownConversation(
   );
 }
 
+/** The thread a reply's e-tags put it in, by the rule relay ingest and
+ * unread use: the last valid marked root, else the last valid reply marker.
+ * The host resolves it further through the ancestry it holds. */
+const threadRootOf = (thread: readonly string[][]) =>
+  threadReference({ tags: thread })?.rootId;
+
+/** A mention of the agent's owner that would stay quiet, because a plugin
+ * made agents quiet in this conversation and keeps their mentions quiet, is
+ * refused rather than silently notifying no one. Other people's mentions
+ * pass: their own devices decide. */
+function refuseQuietOwnerMention(
+  tools: Tools,
+  channel: string,
+  root: string | undefined,
+  mentions: readonly string[],
+  verb: "posted" | "edited",
+) {
+  const owner = tools.client.owner && pubkey(tools.client.owner);
+  if (!owner || !mentions.includes(owner)) return;
+  const quiet = tools.client.quietOwnerMentions?.(channel, root);
+  if (!quiet) return;
+  throw new Error(
+    [
+      `Mentioning your owner here would not notify them: agents' mentions of them in this conversation stay quiet. Nothing was ${verb}.`,
+      "If you need their answer or approval, ask through a tool that notifies them instead. Otherwise send again without the mention, and decide whether to tell your owner about this.",
+      ...(quiet.hint ? [quiet.hint] : []),
+    ].join(" "),
+  );
+}
+
 function messageWithAttachmentLinks(
   body: string,
   links: readonly string[],
@@ -2399,6 +2461,13 @@ async function post(
     throw new Error(
       "Self-mentions do not wake your other sessions. Nothing was posted. Use self_handoff with channel, text, and thread outside a Solo chat.",
     );
+  refuseQuietOwnerMention(
+    tools,
+    channel,
+    threadRootOf(thread),
+    mentions,
+    "posted",
+  );
   const warning = await tools.unarchived(
     mentions,
     "Nothing was posted.",
@@ -3525,6 +3594,10 @@ class Tools {
     content: string,
     explicit: readonly string[],
     deadline = archiveDeadline(),
+    /** Only who the text names, all of them, with no recipient limit: names
+     * that would be refused are skipped rather than thrown. A failed member
+     * or directory read still throws. */
+    lenient = false,
   ) {
     const keys = new Set(explicit.map(pubkey));
     for (const match of content.matchAll(/nostr:(npub1[02-9ac-hj-np-z]{58})/g))
@@ -3537,7 +3610,7 @@ class Tools {
     const outside = [...keys].filter(
       (key) => !members.some((member) => member.pubkey === key),
     );
-    if (outside.length)
+    if (outside.length && !lenient)
       throw new Error(`Not in this channel: ${outside.join(", ")}`);
     if (tags.length) {
       const directory = await this.directory(
@@ -3617,6 +3690,7 @@ class Tools {
         const { name, found, captured } = resolve(rest);
         // A non-member key refuses only when it qualifies this one name.
         if (
+          !lenient &&
           qualified &&
           key &&
           !members.some((member) => member.pubkey === key) &&
@@ -3624,7 +3698,7 @@ class Tools {
           rest.slice(name.length).startsWith(` (${key})`)
         )
           throw new Error(`Not in this channel: ${key}`);
-        if (captured) {
+        if (captured && !lenient) {
           const written = prose.slice(at, at + captured.length);
           throw new Error(
             `${quoted(`@${prose.slice(at, at + (name ?? "").length)}`)} would tag a name someone gave themselves, not the verified ${quoted(written)}. ${bestNamed(
@@ -3646,6 +3720,7 @@ class Tools {
           if (token) unknown.push({ token, ambiguous: found.length > 1 });
         }
       }
+      if (lenient) return [...keys];
       if (unknown.length && !explicit.length)
         throw new Error(
           `No single channel member is ${unknownText()}. Pass their pubkeys in mentions, or drop the @.`,
@@ -3692,7 +3767,8 @@ class Tools {
           `No single channel member is ${unknownText()}, and ${untagged.length > 1 ? "these recipients don't" : "this recipient doesn't"} show as a tag: ${untagged.map(who).join("; ")}. Write that instead, or drop the @. Nothing was posted.`,
         );
     }
-    return [...keys].slice(0, 50);
+    // Tags notify at most 50 recipients.
+    return lenient ? [...keys] : [...keys].slice(0, 50);
   }
 
   /** Uploads each file and returns its `imeta` tags and the links to append.

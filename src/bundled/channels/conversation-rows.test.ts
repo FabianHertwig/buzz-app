@@ -169,14 +169,18 @@ it("steps into rows past a card's edge, but not past a collapsed section or into
     <div data-card-rows="">
       <div data-card-row=""><button data-channel-id="a" aria-current="page"></button></div>
       <div data-card-row="" data-card-clipped="" inert><button data-channel-id="b"></button></div>
+      <div data-card-row="" data-card-stub="" data-card-clipped="" inert aria-hidden="true" style="display: none"><button data-channel-id="stub"></button></div>
       <div data-card-row="" data-card-clipped="" inert><button data-channel-id="c">${needs}</button></div>
       <div data-card-row="" data-card-clipped="" data-card-leaving="" inert aria-hidden="true"><button data-channel-id="gone">${needs}</button></div>
     </div>
-    <div inert><div data-card-row="" data-card-clipped="" inert><button data-channel-id="closed"></button></div></div>
+    <div inert>
+      <div data-card-row="" data-card-clipped="" inert><button data-channel-id="closed"></button></div>
+      <div data-card-row="" data-card-stub="" data-card-clipped="" inert aria-hidden="true" style="display: none"><button data-channel-id="closed-stub"></button></div>
+    </div>
     <div hidden data-card-clipped=""><button data-channel-id="pane"></button></div>
     <button data-channel-id="d"></button>
   </nav>`;
-  expect(conversationRows().map(id)).toEqual(["a", "b", "c", "d"]);
+  expect(conversationRows().map(id)).toEqual(["a", "b", "stub", "c", "d"]);
   expect(step("next")).toBe("b");
   expect(step("next", true)).toBe("c");
 });
