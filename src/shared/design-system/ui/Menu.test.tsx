@@ -15,6 +15,7 @@ import { Menu as BaseMenu } from "@base-ui/react/menu";
 import { StrictMode, Suspense, useState } from "react";
 import { Button } from "./Button";
 import { ChoiceRow } from "./ChoiceRow";
+import { useKeyboardFocusVisibility } from "../useKeyboardFocusVisibility";
 import {
   ContextMenuRoot,
   ContextMenuTrigger,
@@ -333,6 +334,53 @@ test("context menus reuse the shared popup and action boundary", async () => {
   await waitFor(() =>
     expect(screen.queryByRole("menu")).not.toBeInTheDocument(),
   );
+});
+
+test("a context menu opened from the keyboard highlights its first enabled item; a right click highlights nothing", async () => {
+  const action = vi.fn();
+  const user = userEvent.setup();
+  function Example() {
+    useKeyboardFocusVisibility();
+    const [open, setOpen] = useState(false);
+    return (
+      <ContextMenuRoot open={open} onOpenChange={setOpen}>
+        <ContextMenuTrigger
+          render={<button type="button">Context target</button>}
+          onKeyDown={(event) => {
+            if (event.shiftKey && event.key === "F10") {
+              event.preventDefault();
+              setOpen(true);
+            }
+          }}
+        />
+        <MenuPopup>
+          <MenuItem disabled>Unavailable</MenuItem>
+          <MenuItem onClick={action}>Copy context link</MenuItem>
+          <MenuItem>Mute</MenuItem>
+        </MenuPopup>
+      </ContextMenuRoot>
+    );
+  }
+  render(<Example />);
+  const target = screen.getByRole("button", { name: "Context target" });
+  await user.pointer({ keys: "[MouseRight]", target });
+  const item = await screen.findByRole("menuitem", {
+    name: "Copy context link",
+  });
+  expect(item).not.toHaveAttribute("data-highlighted");
+  await user.keyboard("{Escape}");
+  await waitFor(() =>
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument(),
+  );
+  target.focus();
+  await user.keyboard("{Shift>}{F10}{/Shift}");
+  const landed = await screen.findByRole("menuitem", {
+    name: "Copy context link",
+  });
+  await waitFor(() => expect(landed).toHaveFocus());
+  expect(landed).toHaveAttribute("data-highlighted");
+  await user.keyboard("{Enter}");
+  expect(action).toHaveBeenCalledTimes(1);
 });
 
 test("context targets do not become present when an open is canceled or controlled closed", async () => {

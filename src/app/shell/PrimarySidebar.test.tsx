@@ -36,6 +36,7 @@ import type {
   SidebarScope,
 } from "../../features/channel-navigation/sidebar-scope-service";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
+import { useKeyboardFocusVisibility } from "../../shared/design-system/useKeyboardFocusVisibility";
 import { createSidebarPreferencesStore } from "../../features/relay/sidebar-preferences-store";
 import { SOLO_LABEL } from "../../features/solo/labels";
 import type { ChannelDetailsCapability } from "../../features/relay/channel-details";
@@ -2541,6 +2542,49 @@ it("keeps an ordinary chat editor and pending save through layout changes and ta
     release();
     view.unmount();
     preferences.dispose();
+    await h.dispose();
+  }
+});
+
+it("highlights New chat when the New shortcut opens the menu, so Enter starts it", async () => {
+  const h = createSoloRegionFixture(viewer);
+  const open = vi.fn(async () => ({ status: "opened" as const }));
+  const navigator = { ...h.navigator, open };
+  let shortcut = () => {};
+  function Host() {
+    useKeyboardFocusVisibility();
+    const [menu, setMenu] = useState(false);
+    shortcut = () => setMenu(true);
+    return (
+      <NewMenu
+        relay={h.relay}
+        navigator={navigator}
+        open={menu}
+        onOpenChange={setMenu}
+      />
+    );
+  }
+  const view = render(
+    <ToastProvider>
+      <Host />
+    </ToastProvider>,
+  );
+  const user = userEvent.setup();
+  try {
+    await user.click(screen.getByRole("button", { name: "New options" }));
+    expect(
+      await screen.findByRole("menuitem", { name: "New chat" }),
+    ).not.toHaveAttribute("data-highlighted");
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    act(() => shortcut());
+    const first = await screen.findByRole("menuitem", { name: "New chat" });
+    await waitFor(() => expect(first).toHaveFocus());
+    expect(first).toHaveAttribute("data-highlighted");
+    await user.keyboard("{Enter}");
+    expect(open).toHaveBeenLastCalledWith(soloDraftTarget(h.session.scope));
+  } finally {
+    view.unmount();
     await h.dispose();
   }
 });

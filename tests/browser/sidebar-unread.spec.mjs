@@ -386,7 +386,7 @@ test("edge controls follow scroll and reveal the nearest unread without selectio
   if (info.project.name === "chromium") {
     await page.keyboard.press("Shift+F10");
     const menu = page.getByRole("menu", { name: /Actions for / });
-    await expect(menu).toBeFocused();
+    await expect(menu.getByRole("menuitem").first()).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(row(page, "dm-030")).toBeFocused();
   }

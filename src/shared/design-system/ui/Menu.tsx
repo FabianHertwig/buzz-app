@@ -9,6 +9,7 @@ import {
   useContext,
   useState,
   type ComponentProps,
+  type FocusEvent,
   type ReactNode,
 } from "react";
 import {
@@ -125,6 +126,23 @@ type PopupProps = Omit<ComponentProps<typeof BaseMenu.Popup>, "className"> &
 
 type SubmenuSide = "left" | "right" | "inline-start" | "inline-end";
 
+const ITEM =
+  ':is([role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"])';
+
+function landOnFirstItem(event: FocusEvent<HTMLDivElement>) {
+  const popup = event.currentTarget;
+  if (
+    event.target !== popup ||
+    popup.contains(event.relatedTarget as Node | null) ||
+    popup.ownerDocument.documentElement.dataset.keyboardInput === undefined ||
+    popup.querySelector(`${ITEM}[data-highlighted]`)
+  )
+    return;
+  popup
+    .querySelector<HTMLElement>(`${ITEM}:not([aria-disabled="true"])`)
+    ?.focus();
+}
+
 const SubmenuSideContext = createContext<SubmenuSide | undefined>(undefined);
 
 function cascadeSubmenuSide(side: BaseMenu.Positioner.State["side"]) {
@@ -183,6 +201,10 @@ function PositionedPopup({
         <BaseMenu.Popup
           {...props}
           ref={focus.ref}
+          onFocus={(event) => {
+            props.onFocus?.(event);
+            if (!propagateSide) landOnFirstItem(event);
+          }}
           finalFocus={focus.finalFocus}
           data-buzz-ui=""
           data-size={size}

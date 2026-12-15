@@ -523,7 +523,7 @@ test("thread buttons show observed unread independently, clear only after readin
   await expect(actions).toHaveCount(0);
   await expect(alpha).toBeFocused();
   await alpha.press("Shift+F10");
-  await expect(actions).toBeFocused();
+  await expect(actions.getByRole("menuitem").first()).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(actions).toHaveCount(0);
   await expect(alpha).toBeFocused();

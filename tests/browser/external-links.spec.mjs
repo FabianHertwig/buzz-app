@@ -279,8 +279,6 @@ test("message link context menus open a pull request in the browser or GitHub pa
 
   await anchor.focus();
   await page.keyboard.press("Shift+F10");
-  await expect(menu).toBeFocused();
-  await page.keyboard.press("ArrowDown");
   await expect(external).toBeFocused();
   await page.keyboard.press("ArrowDown");
   await expect(
@@ -301,7 +299,7 @@ test("message link context menus open a pull request in the browser or GitHub pa
   await expect(menu).toHaveCount(0);
   await page.keyboard.press("Shift+F10");
   const openGitHub = menu.getByRole("menuitem", { name: "Open in GitHub" });
-  await expect(menu).toBeFocused();
+  await expect(external).toBeFocused();
   await expect(openGitHub).toBeVisible();
   await page.keyboard.press("End");
   await expect(openGitHub).toBeFocused();
@@ -325,8 +323,6 @@ test("message link context menus open a pull request in the browser or GitHub pa
 
   await link(page, ordinary).filter({ visible: true }).focus();
   await page.keyboard.press("Shift+F10");
-  await expect(menu).toBeFocused();
-  await page.keyboard.press("ArrowDown");
   await expect(external).toBeFocused();
   expect(await popup(page, external)).toBe(ordinary);
   await expect(menu).toHaveCount(0);
@@ -407,7 +403,7 @@ test("composer link menu opens the GitHub pane, copies the URL and opens ordinar
   }, target);
   await page.keyboard.press("Shift+F10");
   await expect(openGitHub).toBeVisible();
-  await expect(menu).toBeFocused();
+  await expect(menu.getByRole("menuitem").first()).toBeFocused();
   await page.keyboard.press("End");
   await expect(openGitHub).toBeFocused();
   await page.keyboard.press("Enter");
@@ -469,7 +465,7 @@ test("composer link menu preserves a formatted draft's selection and dismisses o
   await input.evaluate((element) => element.setSelectionRange(8, 8));
   await page.keyboard.press("ContextMenu");
   await expect(menu.getByRole("menuitem", { name: "Copy link" })).toBeVisible();
-  await expect(menu).toBeFocused();
+  await expect(menu.getByRole("menuitem").first()).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(menu).toHaveCount(0);
 

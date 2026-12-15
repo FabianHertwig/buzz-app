@@ -134,7 +134,7 @@ test.describe("menu placement lifetime", () => {
       await expect(menu).toHaveCount(0);
       await beta.focus();
       await page.keyboard.press("Shift+F10");
-      await expect(menu).toBeFocused();
+      await expect(menu.getByRole("menuitem").first()).toBeFocused();
       await page.keyboard.press("Escape");
       await expect(menu).toHaveCount(0);
       await expect(beta).toBeFocused();
