@@ -1,6 +1,7 @@
 // Agent and team config channels (NIP-AP "Config channels"): the relay
 // support check, labels, and the only calls this app makes into the NIP-CL
 // system-channel API.
+import { HEAD_LIMIT } from "./attention-relay";
 import {
   administerMember,
   type MemberResult,
@@ -63,6 +64,26 @@ export function configSupport(info: unknown): ConfigSupport {
     supported: true,
     maxEventBytes: Math.min(ARTIFACT_MAX_EVENT_BYTES, advertised),
   };
+}
+
+/** Whether the relay can hold an agent's attention (NIP-AP): config
+ * channels, plus a complete head sync of a full attention set. */
+export function attentionSupport(info: unknown) {
+  if (!configSupport(info).supported) return false;
+  const artifacts = (info as Record<string, unknown>).artifacts as
+    | {
+        modes?: unknown;
+        sync?: { version?: unknown; max_events?: unknown };
+      }
+    | undefined;
+  const max = artifacts?.sync?.max_events;
+  return (
+    artifacts?.sync?.version === 1 &&
+    Array.isArray(artifacts.modes) &&
+    artifacts.modes.includes("head") &&
+    Number.isSafeInteger(max) &&
+    (max as number) >= HEAD_LIMIT
+  );
 }
 
 /** The subject label of an agent's or team's config channel. */

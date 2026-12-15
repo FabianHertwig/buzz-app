@@ -254,6 +254,26 @@ vi.mock("./community-config", async (original) => {
         : actual.communityConfig(...args),
   };
 });
+/** The relay's NIP-11, once a test gives one; until then discovery fails. */
+const relayInfo = vi.hoisted(() => ({ max: undefined as number | undefined }));
+vi.mock("../relay/native", async (actual) => {
+  const native = await actual<typeof import("../relay/native")>();
+  return {
+    ...native,
+    nativeRelayInfo: (...args: Parameters<typeof native.nativeRelayInfo>) =>
+      relayInfo.max === undefined
+        ? native.nativeRelayInfo(...args)
+        : Promise.resolve({
+            supported_extensions: ["nip-cl", "nip-ar"],
+            artifacts: {
+              version: 1,
+              revision_kind: 45010,
+              modes: ["current", "head"],
+              sync: { version: 1, max_events: relayInfo.max },
+            },
+          }),
+  };
+});
 vi.mock("./relay-removal", async (actual) => ({
   // The real archive step, over the fake community's archives.
   archiveAgent: (await actual<typeof import("./relay-removal")>()).archiveAgent,
@@ -33099,6 +33119,10 @@ const fakeCoordinator = (
 /** Its owner's attention channels on `session` (NIP-AP): with `there`, each
  * agent's is there with it a member; without, none is until one is made. */
 function attentionChannelsOn(session: RelaySession, there = true) {
+  relayInfo.max = 500;
+  onTestFinished(() => {
+    relayInfo.max = undefined;
+  });
   const made = new Set<string>();
   const create = vi.fn(async ({ labels }: { labels: string[] }) => {
     made.add(labels[1] ?? "");
@@ -33368,6 +33392,21 @@ it("makes a remote agent's attention channel when it has none, adding only an ag
       ]),
     ).rejects.toThrow("Not an agent you own");
     expect(create).toHaveBeenCalledTimes(1);
+  } finally {
+    coordinators.make = undefined;
+  }
+});
+
+it("leaves a remote agent's attention on its server when the relay can't hold it", async () => {
+  fakeCoordinator();
+  try {
+    const { service, session } = await setup();
+    const create = attentionChannelsOn(session, false);
+    relayInfo.max = 499;
+    await service.addRemoteAgents([
+      { pubkey: sibling, name: "Scout", tool: "buzz.goose/goose" },
+    ]);
+    expect(create).not.toHaveBeenCalled();
   } finally {
     coordinators.make = undefined;
   }

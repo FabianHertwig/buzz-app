@@ -77,6 +77,7 @@ import {
 import { headFields, type Saved } from "./config-writes";
 import {
   agentSubject,
+  attentionSupport,
   createConfigChannels,
   importedTeamId as syncedTeamId,
 } from "./config-channels";
@@ -6684,6 +6685,9 @@ export class AgentsService extends Service implements Agents {
     name: string,
     signal: AbortSignal,
   ) {
+    // A relay that can't hold its attention leaves it on its server.
+    if (!attentionSupport(await nativeRelayInfo(binding.origin, signal)))
+      return;
     const channels = attentionChannels(binding.session, binding.viewer);
     if (!channels) throw new Error("This community can't hold agent attention");
     const channel = await channels.ensure(

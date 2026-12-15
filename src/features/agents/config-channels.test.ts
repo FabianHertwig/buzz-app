@@ -11,6 +11,7 @@ import { keypair, signed } from "../relay/testing";
 import type { RelaySession } from "../relay/session";
 import { ARTIFACT_MAX_EVENT_BYTES, uuidv5 } from "./agent-config-artifacts";
 import {
+  attentionSupport,
   BUZZ_TEAM_IMPORT_NS,
   configSupport,
   createConfigChannels,
@@ -38,6 +39,33 @@ describe("relay support", () => {
       configSupport({ supported_extensions: ["nip-cl", "nip-ar"] }),
     ).toMatchObject({ supported: false });
     expect(configSupport(null)).toMatchObject({ supported: false });
+  });
+
+  it("holds attention only with a head sync of a full attention set", () => {
+    const relay = (sync: object, modes = ["current", "head"]) => ({
+      supported_extensions: ["nip-cl", "nip-ar"],
+      artifacts: { ...artifacts, modes, sync },
+    });
+    expect(attentionSupport(relay({ version: 1, max_events: 500 }))).toBe(true);
+    expect(attentionSupport(relay({ version: 1, max_events: 499 }))).toBe(
+      false,
+    );
+    expect(attentionSupport(relay({ version: 1, max_events: 500.5 }))).toBe(
+      false,
+    );
+    expect(attentionSupport(relay({ version: 1 }))).toBe(false);
+    expect(
+      attentionSupport(relay({ version: 1, max_events: 500 }, ["current"])),
+    ).toBe(false);
+    expect(attentionSupport(relay({ version: 2, max_events: 500 }))).toBe(
+      false,
+    );
+    expect(
+      attentionSupport({
+        ...relay({ version: 1, max_events: 500 }),
+        supported_extensions: ["nip-ar"],
+      }),
+    ).toBe(false);
   });
 
   it("keeps signed artifacts within a smaller advertised frame", () => {
