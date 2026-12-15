@@ -88,3 +88,7 @@ export function eligibleSolo(
         viewerMember(channel, viewer)))
   );
 }
+
+/** Top-level mentions in chats with threads still get top-level replies.
+ * Like the Solo label this affects presentation only, never permission. */
+export const FLAT_CHAT_LABEL = "buzz.chat.flat";

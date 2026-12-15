@@ -439,7 +439,8 @@ export function useOutsideMentions({
                   ) : isPrivate ? (
                     <span className={styles.warning}>
                       {" "}
-                      This channel is private, so they'll see its full history.
+                      This channel is private, so they'll see its full history,
+                      including every thread and the Canvas.
                     </span>
                   ) : null}
                 </>
@@ -447,6 +448,13 @@ export function useOutsideMentions({
                 <>
                   <strong>{person.name}</strong> isn't in this {place} and won't
                   be notified.
+                  {isPrivate && !dm && (
+                    <span className={styles.warning}>
+                      {" "}
+                      Adding them shares the whole chat, including every thread
+                      and the Canvas.
+                    </span>
+                  )}
                 </>
               ) : (
                 <>

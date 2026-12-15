@@ -1073,6 +1073,7 @@ export function SoloWorkspaces({
           session={session}
           channelId={sharing.id}
           navigator={navigationController}
+          enableThreads={() => setConverting(sharing)}
           signal={sharing.visit}
           trigger={{
             // Read on close: focus returns to the row's current button.

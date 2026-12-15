@@ -1,4 +1,8 @@
 import {
+  HISTORY_WARNING,
+  rememberPrivateHistory,
+} from "../../features/solo/private-history";
+import {
   useCallback,
   useEffect,
   useRef,
@@ -53,6 +57,8 @@ export type ChannelGeneralAccessProps = {
   /** False only when the signed member-role snapshot verifies no Guests. */
   mayHaveGuestMembers?: boolean;
   policy?: GeneralAccessPolicy;
+  privacyScope?: string | undefined;
+  privateHistory?: boolean | undefined;
 };
 
 /** General access uses the same signed save/readback owner as channel details.
@@ -64,6 +70,8 @@ export function ChannelGeneralAccess({
   channel,
   mayHaveGuestMembers = true,
   policy,
+  privacyScope,
+  privateHistory,
 }: ChannelGeneralAccessProps) {
   const place =
     policy?.subject ?? (channel?.channelType === "solo" ? "chat" : "channel");
@@ -118,6 +126,8 @@ export function ChannelGeneralAccess({
       summary={channel && capability.summaryAccess?.(channel)}
       autoJoin={channel?.autoJoin ?? false}
       policy={policy}
+      privacyScope={privacyScope}
+      privateHistory={privateHistory}
     />
   );
 }
@@ -130,6 +140,8 @@ function ChannelGeneralAccessEditor({
   summary,
   autoJoin,
   policy,
+  privacyScope,
+  privateHistory,
 }: {
   capability: ChannelDetailsCapability;
   recovery: RelayRecovery | undefined;
@@ -139,6 +151,8 @@ function ChannelGeneralAccessEditor({
   summary: ChannelAccess | undefined;
   autoJoin: boolean;
   policy: GeneralAccessPolicy | undefined;
+  privacyScope?: string | undefined;
+  privateHistory?: boolean | undefined;
 }) {
   const attempt = useSyncExternalStore(capability.subscribe, () =>
     capability.snapshot(channelId),
@@ -202,6 +216,7 @@ function ChannelGeneralAccessEditor({
     if (!known && signal && !signal.aborted) void load(signal);
   }, [known, load]);
   const shown = summary ?? base;
+  const restricted = !!privateHistory && shown?.visibility === "private";
   const locked = loading || pending || !!attempt || !shown?.canEdit;
   const solo = soloLabels(shown?.labels);
   const place = policy?.subject ?? (solo ? "chat" : "channel");
@@ -218,7 +233,7 @@ function ChannelGeneralAccessEditor({
         ? EyeIcon
         : LockIcon;
   async function choose(value: string) {
-    if (locked || !shown) return;
+    if (locked || restricted || !shown) return;
     const option = Object.values(generalAccessOptions).find(
       (option) => option.value === value,
     );
@@ -252,7 +267,7 @@ function ChannelGeneralAccessEditor({
       busy.current ||
       (check
         ? attempt?.status !== "unconfirmed"
-        : !base || !choice || locked || !policyAllowsChoice)
+        : !base || !choice || restricted || locked || !policyAllowsChoice)
     )
       return;
     if (check) section.current?.focus();
@@ -274,7 +289,12 @@ function ChannelGeneralAccessEditor({
     } catch (reason) {
       if (!controller.signal.aborted) {
         setStatus("");
-        setError(reason instanceof Error ? reason.message : String(reason));
+        const detail =
+          reason instanceof Error ? reason.message : String(reason);
+        if (privacyScope && /cannot be made open/i.test(detail)) {
+          rememberPrivateHistory(privacyScope, channelId);
+          setError(HISTORY_WARNING);
+        } else setError(detail);
       }
     } finally {
       if (!controller.signal.aborted) {
@@ -352,10 +372,12 @@ function ChannelGeneralAccessEditor({
                   options: [
                     {
                       ...generalAccessOptions.public,
+                      disabled: restricted,
                       leading: <GlobeIcon size={20} />,
                     },
                     {
                       ...generalAccessOptions["view-only"],
+                      disabled: restricted,
                       leading: <EyeIcon size={20} />,
                     },
                   ].filter(
@@ -377,6 +399,9 @@ function ChannelGeneralAccessEditor({
             />
           </div>
         </div>
+        {restricted && shown?.canEdit && (
+          <p className="text-caption text-subtle">{HISTORY_WARNING}</p>
+        )}
         {choice && base && (
           <AlertDialog
             title="Change general access?"
@@ -426,7 +451,7 @@ function ChannelGeneralAccessEditor({
                 </Button>
                 <Button
                   variant="prominent"
-                  disabled={locked || !policyAllowsChoice}
+                  disabled={locked || restricted || !policyAllowsChoice}
                   onClick={() => void apply()}
                 >
                   Change access

@@ -1,4 +1,4 @@
-import { AccessProvider } from "./AccessDialog";
+import { registerChatActions } from "./chat-actions";
 import type { SidebarContextProps } from "../../features/sidebar/contracts";
 import { useSyncExternalStore } from "react";
 import { MessagesSidebar } from "./MessagesSidebar";
@@ -57,26 +57,21 @@ export const apply: PluginModule["apply"] = (ctx) => {
       return (
         <SeenContext.Provider value={ctx.reflect.get("seen")}>
           <ToursContext.Provider value={ctx.reflect.get("tours")}>
-            <AccessProvider
+            <MessagesSidebar
+              {...props}
               relay={ctx.relay}
-              reader={ctx.conversation.accessDialogs}
+              navigator={ctx.navigation}
+              agents={ctx.agents}
+              federatedIdentity={ctx.reflect.get("federatedIdentity")}
+              memberships={client.memberships}
+              chatIcons={ctx.conversation.chatIcons}
+              chatMenus={ctx.conversation.chatMenus}
+              sidebarSections={ctx.reflect.get("sidebarSections")}
+              sidebarScope={ctx.reflect.get("sidebarScope")}
+              sidebarRows={ctx.reflect.get("sidebarRows")}
             >
-              <MessagesSidebar
-                {...props}
-                relay={ctx.relay}
-                navigator={ctx.navigation}
-                agents={ctx.agents}
-                federatedIdentity={ctx.reflect.get("federatedIdentity")}
-                memberships={client.memberships}
-                chatIcons={ctx.conversation.chatIcons}
-                chatMenus={ctx.conversation.chatMenus}
-                sidebarSections={ctx.reflect.get("sidebarSections")}
-                sidebarScope={ctx.reflect.get("sidebarScope")}
-                sidebarRows={ctx.reflect.get("sidebarRows")}
-              >
-                {props.children}
-              </MessagesSidebar>
-            </AccessProvider>
+              {props.children}
+            </MessagesSidebar>
           </ToursContext.Provider>
         </SeenContext.Provider>
       );
@@ -84,6 +79,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
   });
   ctx.reflect.get("sidebarSections")?.registerSource?.(soloSidebarSource);
   ctx.reflect.get("sidebarSections")?.registerSource?.(teamSidebarSource);
+  registerChatActions(ctx);
   registerCanvas(ctx);
   registerPins(ctx);
   ctx.conversation.registerCompletion({
@@ -226,26 +222,24 @@ export const apply: PluginModule["apply"] = (ctx) => {
     handlesNavigation: true,
     route: { version: 1, validate: isChannelRoute },
     component: ({ companion, navigation }) => (
-      <AccessProvider relay={ctx.relay} reader={ctx.conversation.accessDialogs}>
-        <ChannelsPage
-          chatMenus={ctx.conversation.chatMenus}
-          navigation={navigation}
-          navigator={navigator}
-          extensions={extensions}
-          relay={relay}
-          panels={panels}
-          archive={archive}
-          read={read}
-          focus={focus.publish}
-          companion={companion}
-          agents={agents}
-          communities={ctx.communityReader}
-          membership={membership}
-          seen={ctx.reflect.get("seen")}
-          claimsMessageLinks={() => claimsMessageLinks(ctx.pages)}
-          claimsThreadOpens={() => claimsThreadOpens(ctx.pages)}
-        />
-      </AccessProvider>
+      <ChannelsPage
+        chatMenus={ctx.conversation.chatMenus}
+        navigation={navigation}
+        navigator={navigator}
+        extensions={extensions}
+        relay={relay}
+        panels={panels}
+        archive={archive}
+        read={read}
+        focus={focus.publish}
+        companion={companion}
+        agents={agents}
+        communities={ctx.communityReader}
+        membership={membership}
+        seen={ctx.reflect.get("seen")}
+        claimsMessageLinks={() => claimsMessageLinks(ctx.pages)}
+        claimsThreadOpens={() => claimsThreadOpens(ctx.pages)}
+      />
     ),
   });
 };

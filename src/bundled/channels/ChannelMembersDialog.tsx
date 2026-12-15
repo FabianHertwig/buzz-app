@@ -1,3 +1,4 @@
+import { privateHistory } from "../../features/solo/private-history";
 import { ChannelHeaderIdentity, memberAccess } from "./ChannelHeaderIdentity";
 import { useHeaderChannel } from "../../features/relay/listed-channel";
 import {
@@ -629,6 +630,7 @@ export type ChannelMembersDialogProps = {
 
 /** Host navigation and visit lifetimes stay outside the plugin contract. */
 type HostChannelMembersDialogProps = ChannelMembersDialogProps & {
+  enableThreads?: (() => void) | undefined;
   agents?: Agents;
   communities?: CommunityReader | undefined;
   navigator?: Navigation | undefined;
@@ -656,6 +658,7 @@ export function ChannelMembersDialog({
   communities,
   navigator,
   signal,
+  enableThreads,
   visit = false,
 }: HostChannelMembersDialogProps) {
   const [changingMember, setChangingMember] = useState(false);
@@ -2394,6 +2397,8 @@ export function ChannelMembersDialog({
     ) : generalAccess ? (
       <ChannelGeneralAccess
         key={channelId}
+        privacyScope={session.scope}
+        privateHistory={privateHistory(session, channel)}
         capability={session.channelDetails}
         recovery={session.recovery}
         channelId={channelId}
@@ -2451,7 +2456,15 @@ export function ChannelMembersDialog({
             <span className="min-w-0 break-words">{selectedName}</span>
           </span>
         ) : (
-          description
+          (description ??
+          (channel && !memberActions && !dm && !channel.huddle ? (
+            <span className="break-words">
+              {channel.name}
+              {channel.visibility === "private" &&
+                canAddPeople &&
+                " · Inviting someone shares the full history, including threads and Canvas. Use Share a copy for one message."}
+            </span>
+          ) : undefined))
         )
       }
       closeLabel={selection ? "Back to members" : "Close"}
@@ -2622,6 +2635,28 @@ export function ChannelMembersDialog({
             data-refreshing={refreshing}
           >
             {accessControl}
+            {solo &&
+              enableThreads &&
+              !channel?.readOnly &&
+              (channel?.viewerRole === "owner" ||
+                channel?.viewerRole === "admin" ||
+                (!channel?.viewerRole && ownSolo(channel, session.viewer))) && (
+                <div className="flex items-center justify-between gap-2 px-control-inset py-2">
+                  <span className="text-caption text-subtle">
+                    Allow threaded replies or open participation.
+                  </span>
+                  <Button
+                    size="sm"
+                    disabled={memberPending || share.busy}
+                    onClick={() => {
+                      close();
+                      enableThreads();
+                    }}
+                  >
+                    Turn on threads
+                  </Button>
+                </div>
+              )}
             {!memberActions &&
               !canAdd &&
               !readOnlyAccess &&

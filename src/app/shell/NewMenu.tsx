@@ -1,5 +1,6 @@
 import { createPortal } from "react-dom";
-import { useEffect, useRef, useState } from "react";
+import { Button } from "../../shared/design-system/ui/Button";
+import { useSyncExternalStore, useEffect, useRef, useState } from "react";
 import type { Agents } from "../../features/agents/service";
 import type { CommandsService } from "../../features/commands/service";
 import { CreateChannelDialog } from "../../bundled/channels/CreateChannelDialog";
@@ -141,20 +142,36 @@ function ReadyNewMenu({
       for (const remove of removes) remove();
     };
   }, [commands]);
+  const target = useSyncExternalStore(
+    navigator.subscribe,
+    () => navigator.snapshot().entry?.target,
+    () => undefined,
+  );
+  const resume =
+    target && resumeSoloDraftTarget(session.scope, target) === target;
   const controls = (
-    <MenuTrigger
-      render={
-        <IconButton
-          ref={caret}
-          disabled={!available}
-          aria-label="New options"
-          title="New options"
-          shape="round"
-          size="md"
-          icon={<PlusIcon strokeWidth={2.5} size={18} />}
-        />
-      }
-    />
+    <>
+      <Button
+        variant="prominent"
+        disabled={disabled("chat")}
+        onClick={() => run("chat", false)}
+      >
+        {resume ? "Continue writing" : "New chat"}
+      </Button>
+      <MenuTrigger
+        render={
+          <IconButton
+            ref={caret}
+            disabled={!available}
+            aria-label="New options"
+            title="New options"
+            shape="round"
+            size="md"
+            icon={<PlusIcon strokeWidth={2.5} size={18} />}
+          />
+        }
+      />
+    </>
   );
   return (
     <>

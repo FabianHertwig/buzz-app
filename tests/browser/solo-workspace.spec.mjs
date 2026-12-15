@@ -67,9 +67,7 @@ async function showSharedMark(page, app, row) {
     });
   });
   await row.click({ button: "right" });
-  await page
-    .getByRole("menuitem", { name: "Share access", exact: true })
-    .click();
+  await page.getByRole("menuitem", { name: "Share", exact: true }).click();
   const dialog = page.getByRole("dialog", {
     name: "Share access",
     exact: true,

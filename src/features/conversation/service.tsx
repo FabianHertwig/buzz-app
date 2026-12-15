@@ -70,7 +70,6 @@ import {
   RelayImageViewer,
   type ImageViewerProps,
 } from "../messages/ImageViewer";
-import type { ChannelSummary } from "../relay/contracts";
 import type { RelaySession } from "../relay/session";
 import {
   ChannelMembersDialog,
@@ -91,16 +90,8 @@ export type ChatIconProps = Readonly<{
   session: RelaySession;
   channelId: string;
   fallback: ReactNode;
-  channel?: ChannelSummary | undefined;
-}>;
-export type AccessDialog = Readonly<{
-  id: string;
-  label: string;
-  matches(target: { session: RelaySession; channel: ChannelSummary }): boolean;
-  component: ComponentType<ChatMenuProps & { close(): void }>;
 }>;
 export type ChatIcon = Readonly<{
-  channels?: boolean;
   id: string;
   component: ComponentType<ChatIconProps>;
 }>;
@@ -231,19 +222,11 @@ export type Conversation = {
    * when the provider declares none or the host predates slots; a caller
    * then keeps the controls in its own page. */
   readonly workspaceSlots?: WorkspaceSlots | undefined;
-  /** The lowest matching key supplies the access dialog. Throwing matches
-   * are skipped. A dialog does not authorize changes to access. */
-  accessDialogs: ContributionReader<AccessDialog>;
-  registerAccessDialog(value: AccessDialog): void;
-  /** Icons delegate via fallback in registration order. */
-  readonly channelRowIcons: true;
+  /** Solo chat icons; the sidebar shows the first one. */
   chatIcons: ContributionReader<ChatIcon>;
   /** Shows `component` as each Solo chat's sidebar icon while the providing
    * plugin runs. */
-  registerChatIcon(
-    component: ComponentType<ChatIconProps>,
-    options?: { channels?: boolean },
-  ): void;
+  registerChatIcon(component: ComponentType<ChatIconProps>): void;
   /** The host's date labels, so plugin text reads like the message rows. */
   format: {
     /** "9:05 AM", "Yesterday", "Monday", "Sat, Jun 20", "Jun 20, 2025";
@@ -333,9 +316,6 @@ export class ConversationService extends Service implements Conversation {
   private readonly workspaceEntries;
   readonly chatMenus;
   private readonly chatMenuEntries;
-  readonly channelRowIcons = true as const;
-  readonly accessDialogs;
-  private readonly accessEntries;
   readonly chatIcons;
   private readonly chatIconEntries;
   readonly ui: Conversation["ui"];
@@ -469,12 +449,6 @@ export class ConversationService extends Service implements Conversation {
       snapshot: chatMenus.snapshot,
       subscribe: chatMenus.subscribe,
     };
-    const access = createContributions<AccessDialog>(ctx);
-    this.accessEntries = access;
-    this.accessDialogs = {
-      snapshot: access.snapshot,
-      subscribe: access.subscribe,
-    };
     const chatIcons = createContributions<ChatIcon>(ctx);
     this.chatIconEntries = chatIcons;
     this.chatIcons = {
@@ -562,32 +536,15 @@ export class ConversationService extends Service implements Conversation {
   get workspaceSlots() {
     return this.workspaceEntries.snapshot()[0]?.slots;
   }
-  registerAccessDialog(value: AccessDialog) {
-    if (
-      !value.id ||
-      !value.label?.trim() ||
-      typeof value.matches !== "function" ||
-      typeof value.component !== "function"
-    )
-      throw new Error("Invalid access dialog");
-    this.accessEntries.register(this.ctx, value);
-  }
   registerChatMenu(component: ComponentType<ChatMenuProps>) {
     if (typeof component !== "function")
       throw new Error("A chat menu needs a component");
     this.chatMenuEntries.register(this.ctx, { id: "chat-menu", component });
   }
-  registerChatIcon(
-    component: ComponentType<ChatIconProps>,
-    options?: { channels?: boolean },
-  ) {
+  registerChatIcon(component: ComponentType<ChatIconProps>) {
     if (typeof component !== "function")
       throw new Error("A chat icon needs a component");
-    this.chatIconEntries.register(this.ctx, {
-      id: "chat-icon",
-      component,
-      channels: options?.channels === true,
-    });
+    this.chatIconEntries.register(this.ctx, { id: "chat-icon", component });
   }
   registerMessageAction(value: MessageAction) {
     validate(value);

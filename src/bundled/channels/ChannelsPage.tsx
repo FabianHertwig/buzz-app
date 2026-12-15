@@ -1,4 +1,4 @@
-import { AccessButton } from "./AccessDialog";
+import { ShareButton } from "./ShareButton";
 import { viewerMember } from "../../features/relay/membership";
 import { splitPartition } from "../../features/relay/partition";
 import { useChannelHistoryFocus } from "./useChannelHistoryFocus";
@@ -4116,7 +4116,7 @@ function ChannelWorkspace({
                         <>
                           {drawer.launchers}
                           {current && (
-                            <AccessButton session={queries} channel={current} />
+                            <ShareButton channel={current} open={openMembers} />
                           )}
                           {channelHeaderMenu(settingsTrigger)}
                           {current &&

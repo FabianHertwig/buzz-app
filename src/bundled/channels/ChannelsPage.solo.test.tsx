@@ -1718,9 +1718,8 @@ it("offers the header's chat actions from the sidebar row, plus inline Rename", 
   expect(header).toEqual([
     "Chat settings",
     "Move to",
-    "Share access",
+    "Share",
     "Copy link",
-    "Convert to channel",
     "Archive chat",
     "Delete chat",
   ]);

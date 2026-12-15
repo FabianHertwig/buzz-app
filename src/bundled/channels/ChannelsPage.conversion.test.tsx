@@ -218,14 +218,15 @@ async function openConversion() {
   const user = userEvent.setup();
   const trigger = await screen.findByRole("button", { name: "Chat actions" });
   await user.click(trigger);
+  await user.click(await screen.findByRole("menuitem", { name: "Share" }));
   await user.click(
-    await screen.findByRole("menuitem", { name: "Convert to channel" }),
+    await screen.findByRole("button", { name: "Turn on threads" }),
   );
   const dialog = await screen.findByRole("dialog", {
-    name: "Convert to channel",
+    name: "Turn on threads",
   });
   const confirm = within(dialog).getByRole("button", {
-    name: "Convert to channel",
+    name: "Turn on threads",
   });
   await waitFor(() => expect(confirm).toBeEnabled());
   return { user, trigger, dialog, confirm };
@@ -247,14 +248,14 @@ it("Messages conversion survives signed type replacement, announces completion a
     ).toBe("stream");
     expect(dialog).toBeVisible();
     expect(confirm).toBeDisabled();
-    expect(screen.queryByText("Converted to channel.")).toBeNull();
+    expect(screen.queryByText("Threads enabled.")).toBeNull();
   } finally {
     await act(async () => {
       t.release();
     });
   }
   await waitFor(() => expect(dialog).not.toBeInTheDocument());
-  expect(await screen.findByText("Converted to channel.")).toBeVisible();
+  expect(await screen.findByText("Threads enabled.")).toBeVisible();
   await waitFor(() =>
     expect(screen.getByRole("textbox", { name: "Message Work" })).toHaveFocus(),
   );
@@ -292,6 +293,6 @@ it("a retired Messages visit receives no late conversion completion", async () =
       await t.save.mock.results[0]?.value;
     });
   }
-  expect(screen.queryByText("Converted to channel.")).toBeNull();
+  expect(screen.queryByText("Threads enabled.")).toBeNull();
   expect(t.publish).toHaveBeenCalledOnce();
 });

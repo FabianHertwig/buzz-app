@@ -1,3 +1,4 @@
+import { privateHistory } from "./private-history";
 import { prepareSoloMove } from "../channel-navigation/solo-navigation";
 import {
   useCallback,
@@ -27,6 +28,7 @@ import {
   type ChatConversion,
 } from "./conversion";
 import {
+  FLAT_CHAT_LABEL,
   SOLO_ACCESS_DISCLOSURE,
   SOLO_LABEL,
   soloLabels,
@@ -59,12 +61,19 @@ export function canConvertToChannel(
   );
 }
 
-const withoutSolo = (labels: readonly string[] | undefined) =>
-  (labels ?? []).filter((label) => label !== SOLO_LABEL);
+const withoutSolo = (labels: readonly string[] | undefined) => [
+  ...new Set(
+    (labels ?? []).map((label) =>
+      label === SOLO_LABEL ? FLAT_CHAT_LABEL : label,
+    ),
+  ),
+];
 
 function matchesConversion(base: ChannelDetails, receipt: ChatConversion) {
   return (
     !soloLabels(base.labels) &&
+    (!receipt.draft.labels ||
+      sameLabels(base.labels ?? [], receipt.draft.labels)) &&
     base.name === receipt.draft.name &&
     base.visibility === receipt.draft.visibility &&
     (receipt.draft.joinRole === undefined ||
@@ -80,12 +89,14 @@ export function ConvertToChannel({
   signal,
   close,
   finalFocus,
+  reply = false,
   onConverted,
 }: {
   session: RelaySession;
   id: string;
   signal?: AbortSignal | undefined;
   close(): void;
+  reply?: boolean;
   onConverted?: (() => void) | undefined;
   finalFocus?: ComponentProps<typeof Dialog>["finalFocus"];
 }) {
@@ -137,13 +148,14 @@ export function ConvertToChannel({
     ? generalAccessValue(savedDraft)
     : (access ?? (base ? generalAccessValue(base) : "private"));
   const shownName = savedDraft ? savedDraft.name : (name ?? base?.name ?? "");
-  const channelName = canonicalDetailsName(shownName);
+  const channelName = reply ? shownName : canonicalDetailsName(shownName);
   const nameError =
     base && eligible && !savedDraft
       ? detailsDraftErrors({ ...base, name: channelName }).name
       : undefined;
   const preview = { private: selectedAccess === "private" || undefined };
   const PreviewIcon = channelIcon(preview);
+  const restricted = privateHistory(session, session.channels.get?.(id));
   const locked =
     busy ||
     converted ||
@@ -205,10 +217,12 @@ export function ConvertToChannel({
       prepareSoloMove(session, id)
     )
       return;
-    const active = AbortSignal.any([
-      controller.signal,
-      ...(signal ? [signal] : []),
-    ]);
+    // A successful type change replaces the message row that opened the
+    // dialog. Finish that reply under the navigation visit, not the row.
+    const active =
+      reply && signal
+        ? signal
+        : AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]);
     pending.current = true;
     setBusy(true);
     setError("");
@@ -225,7 +239,10 @@ export function ConvertToChannel({
           (!base ||
             (action === "check"
               ? !matchingAttempt || attempt?.status !== "unconfirmed"
-              : !eligible || !!attempt || !!nameError))
+              : !eligible ||
+                !!attempt ||
+                !!nameError ||
+                (restricted && selectedAccess !== "private")))
         )
           return;
         if (action === "finish" && !canFinish) return;
@@ -234,7 +251,9 @@ export function ConvertToChannel({
           draft: {
             name: channelName,
             description: base?.description ?? "",
-            ...generalAccessPolicy(selectedAccess, base?.joinRole),
+            ...(reply && base
+              ? { visibility: base.visibility, joinRole: base.joinRole }
+              : generalAccessPolicy(selectedAccess, base?.joinRole)),
             ttlSeconds: base?.ttlSeconds,
             labels: withoutSolo(base?.labels),
           },
@@ -267,7 +286,8 @@ export function ConvertToChannel({
         active.throwIfAborted();
         updateChatConversion(session, id, undefined);
         if (!active.aborted) {
-          notify("Converted to channel.", "success");
+          notify("Threads enabled.", "success");
+          if (reply) onConverted?.();
           completed.current = true;
           setOpen(false);
         }
@@ -299,10 +319,10 @@ export function ConvertToChannel({
       onOpenChangeComplete={(open) => {
         if (open) return;
         close();
-        if (completed.current && !signal?.aborted) onConverted?.();
+        if (!reply && completed.current && !signal?.aborted) onConverted?.();
       }}
       initialFocus={cancel}
-      title="Convert to channel"
+      title={reply ? "Turn on threads for this chat?" : "Turn on threads"}
       size="compact"
       footerGap="compact"
       description={
@@ -311,7 +331,7 @@ export function ConvertToChannel({
           : (base &&
               selectedAccess === "private" &&
               soloRetainedAccessWarning(base)) ||
-            "Change this chat to a channel. It keeps its workspace, history, Canvas, members and lifetime."
+            "This chat keeps its history, Canvas, members and lifetime. Threads can’t be turned off again."
       }
       onOpenChange={(open) => {
         if (!open) setOpen(false);
@@ -348,11 +368,12 @@ export function ConvertToChannel({
                 !!receipt?.running ||
                 !!attempt ||
                 !eligible ||
+                (restricted && selectedAccess !== "private") ||
                 !!nameError ||
                 !!signal?.aborted
               }
             >
-              Convert to channel
+              Turn on threads
             </Button>
           )}
         </>
@@ -366,29 +387,35 @@ export function ConvertToChannel({
           void run("convert");
         }}
       >
-        <ChannelTextField
-          field="name"
-          // The icon the sidebar will show for the chosen access. It stays
-          // decorative: General access states the choice in words.
-          leading={<PreviewIcon size={16} />}
-          value={shownName}
-          error={nameError}
-          disabled={locked}
-          onChange={setName}
-        />
-        <Select
-          label="General access"
-          variant="field"
-          value={selectedAccess}
-          groups={[{ label: "", options: Object.values(generalAccessOptions) }]}
-          disabled={locked}
-          onValueChange={(value) => {
-            const option = Object.values(generalAccessOptions).find(
-              (option) => option.value === value,
-            );
-            if (option) setAccess(option.value);
-          }}
-        />
+        {!reply && (
+          <>
+            <ChannelTextField
+              field="name"
+              // The icon the sidebar will show for the chosen access. It stays
+              // decorative: General access states the choice in words.
+              leading={<PreviewIcon size={16} />}
+              value={shownName}
+              error={nameError}
+              disabled={locked}
+              onChange={setName}
+            />
+            <Select
+              label="General access"
+              variant="field"
+              value={selectedAccess}
+              groups={[
+                { label: "", options: Object.values(generalAccessOptions) },
+              ]}
+              disabled={locked || restricted}
+              onValueChange={(value) => {
+                const option = Object.values(generalAccessOptions).find(
+                  (option) => option.value === value,
+                );
+                if (option) setAccess(option.value);
+              }}
+            />
+          </>
+        )}
       </form>
       {converted && (
         <p role="status">

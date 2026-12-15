@@ -1,0 +1,37 @@
+import { readView, writeView } from "../../shared/view-state";
+import type { RelaySession } from "../relay/session";
+import type { ChannelSummary } from "../relay/contracts";
+
+// Only a hint. The relay also knows about people who joined on other devices.
+export function rememberPrivateHistory(scope: string, id: string) {
+  writeView(scope, `chat:private-history:${id}`, true);
+}
+
+export function privateHistory(
+  session: RelaySession,
+  channel: ChannelSummary | undefined,
+) {
+  if (
+    channel?.visibility !== "private" ||
+    channel.cached ||
+    channel.metadataCached
+  )
+    return false;
+  if (readView(session.scope, `chat:private-history:${channel.id}`, false))
+    return true;
+  const { identities } = session.agentChoices.snapshot();
+  return (
+    channel.members?.some((key) => {
+      if (
+        key === session.viewer ||
+        identities.some((agent) => agent.pubkey === key)
+      )
+        return false;
+      const profile = session.profiles.snapshot().get(key);
+      return profile && !profile.isAgent && !profile.nameIsFallback;
+    }) ?? false
+  );
+}
+
+export const HISTORY_WARNING =
+  "This chat can’t be made public because someone besides you and your agents has had access. Use Share a copy for one message.";

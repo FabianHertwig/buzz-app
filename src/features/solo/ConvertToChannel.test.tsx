@@ -15,7 +15,7 @@ import { finalizeEvent, getPublicKey, type EventTemplate } from "nostr-tools";
 import { createChannelDetails } from "../relay/channel-details";
 import { createRelaySession } from "../relay/session";
 import { PublishRejected } from "../relay/outbox";
-import { SOLO_LABEL } from "./labels";
+import { FLAT_CHAT_LABEL, SOLO_LABEL } from "./labels";
 import { chatConversion, conversionLabel } from "./conversion";
 import { ConvertToChannel, canConvertToChannel } from "./ConvertToChannel";
 
@@ -153,15 +153,16 @@ function setup(
         ? "member"
         : joinRole,
     ) => {
-      labels = labels.filter((label) => label !== SOLO_LABEL);
+      labels = labels.map((label) =>
+        label === SOLO_LABEL ? FLAT_CHAT_LABEL : label,
+      );
       visibility = next;
       joinRole = admission;
       clock++;
     },
   };
 }
-const confirm = () =>
-  screen.getByRole("button", { name: "Convert to channel" });
+const confirm = () => screen.getByRole("button", { name: "Turn on threads" });
 const accessControl = () =>
   screen.getByRole("combobox", { name: "General access" });
 const nameField = () => screen.getByRole("textbox", { name: "Name" });
@@ -199,7 +200,7 @@ it("preselects View only and preserves Guest admission when converting a view-on
   expect(await h.details.capability.load(id)).toMatchObject({
     visibility: "public",
     joinRole: "guest",
-    labels: ["work"],
+    labels: [FLAT_CHAT_LABEL, "work"],
     ttlSeconds: 86400,
   });
 });
@@ -237,6 +238,7 @@ it.each(["private", "public"])(
       ["name", "Original"],
       ["about", "Notes"],
       ...(visibility === "public" ? [["visibility", "open"]] : []),
+      ["t", FLAT_CHAT_LABEL],
       ["t", "work"],
     ]);
     const saved = await h.details.capability.load(id);
@@ -245,7 +247,7 @@ it.each(["private", "public"])(
       description: "Notes",
       visibility,
       ttlSeconds: 86400,
-      labels: ["work"],
+      labels: [FLAT_CHAT_LABEL, "work"],
     });
   },
 );
@@ -292,7 +294,7 @@ it.each(policies.flatMap((from) => policies.map((to) => ({ from, to }))))(
     expect(await h.details.capability.load(id)).toMatchObject({
       visibility: to.visibility,
       joinRole: to.visibility === "private" ? from.joinRole : to.joinRole,
-      labels: ["work"],
+      labels: [FLAT_CHAT_LABEL, "work"],
       ttlSeconds: 86400,
     });
   },
@@ -419,7 +421,10 @@ it.each(["authority", "conflict"])(
     await waitFor(() => expect(h.close).toHaveBeenCalledOnce());
     expect(h.publish).toHaveBeenCalledOnce();
     expect(h.sign.mock.calls[0]?.[0].tags).toContainEqual(["t", "work"]);
-    expect((await h.details.capability.load(id)).labels).toEqual(["work"]);
+    expect((await h.details.capability.load(id)).labels).toEqual([
+      FLAT_CHAT_LABEL,
+      "work",
+    ]);
   },
 );
 it.each([

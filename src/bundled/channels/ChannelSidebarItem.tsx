@@ -1,3 +1,4 @@
+import { ChatRowIcon } from "./ChatIcon";
 import type { ChatIcon } from "../../features/conversation/service";
 import type { Navigation } from "../../features/navigation/controller";
 import { UserStatusDisplay } from "../../features/user-status/StatusDisplay";
@@ -346,17 +347,13 @@ function ChannelSidebarItemCore({
               <Icon size={16} />
             )}
           </DmTypingBadge>
-        ) : ChatIconComponent ? (
-          <ContributionBoundary fallback={<Icon size={16} />}>
-            <ChatIconComponent
-              channel={channel}
-              session={session}
-              channelId={channel.id}
-              fallback={<Icon size={16} />}
-            />
-          </ContributionBoundary>
         ) : (
-          <Icon size={16} />
+          <ChatRowIcon
+            channel={channel}
+            session={session}
+            provider={ChatIconComponent}
+            fallback={<Icon size={16} />}
+          />
         )
       }
       nameAccessory={

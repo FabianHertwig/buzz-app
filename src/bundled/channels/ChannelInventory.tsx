@@ -1,5 +1,3 @@
-import { useChatIcon } from "./useChatIcon";
-import { AccessMenuItem } from "./AccessDialog";
 import {
   newMessageTarget,
   starredMessageTarget,
@@ -10,6 +8,8 @@ import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { SoloRegionCard, visibleSoloRegions } from "./SoloRegions";
 import type { ChatIcon, ChatMenu } from "../../features/conversation/service";
 import type { ContributionReader } from "../../features/conversation/contracts";
+import { shareableChat } from "./ShareButton";
+import { ShareIcon } from "../../shared/design-system/icons";
 import { SoloChatMenuItems } from "./SoloChatMenu";
 import { SoloChatName } from "./SoloChatName";
 import { ChannelMembersDialog } from "./ChannelMembersDialog";
@@ -630,8 +630,10 @@ export function ChannelInventory({
         : registeredSections,
     [chatsOnly, registeredSections],
   );
-  const chatIcon = useChatIcon(chatIcons);
-  const channelIconProvider = useChatIcon(chatIcons, true);
+  const chatIcon = useSyncExternalStore(
+    chatIcons?.subscribe ?? noSubscription,
+    () => chatIcons?.snapshot()[0]?.component,
+  );
   const chatMenuEntries = useSyncExternalStore(
     chatMenus?.subscribe ?? noSubscription,
     () => chatMenus?.snapshot(),
@@ -1849,7 +1851,14 @@ export function ChannelInventory({
       (channel.channelType === "stream" || channel.channelType === "forum")
     )
       actions.push(
-        <AccessMenuItem key="access" session={queries} channel={channel} />,
+        shareableChat(channel) && (
+          <MenuItem key="share" onClick={() => openChatTool(channel, "share")}>
+            <MenuIcon>
+              <ShareIcon size={14} />
+            </MenuIcon>
+            Share
+          </MenuItem>
+        ),
         <TeamRowControlMenuItems
           key="team-row-controls"
           session={queries}
@@ -3207,10 +3216,7 @@ export function ChannelInventory({
                                   chatIcon={
                                     channel.channelType === "solo"
                                       ? chatIcon
-                                      : channel.channelType === "stream" ||
-                                          channel.channelType === "forum"
-                                        ? channelIconProvider
-                                        : undefined
+                                      : undefined
                                   }
                                   rowContributions={rowContributions}
                                   onHiddenChange={setRowHidden}
@@ -3597,6 +3603,7 @@ export function ChannelInventory({
             key={chatTool.channel.id}
             session={queries}
             channelId={chatTool.channel.id}
+            enableThreads={() => openChatTool(chatTool.channel, "convert")}
             navigator={navigator}
             signal={chatTool.visit}
             trigger={{

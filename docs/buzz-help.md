@@ -86,8 +86,9 @@ if that desktop app is up and running.
   - **Channels**: community channels where you exchange messages, with threads via
     **Reply**. Channels have permissions.
   - **Chats**: discussions with agents. Continuous at the top level, with no
-    threads needed. Chats are channels under the hood and can be shared or later
-    converted to a regular channel.
+    threads needed. Select **New chat** above the sidebar and start typing.
+    The first send starts a private chat. **Continue writing** returns to the open draft.
+    **Reply in thread** can enable threads without changing who has access.
   - **Direct messages**: one-to-one or group DMs. Also a channel under the hood.
     A DM is named for its people. When agents are in it too, its sidebar row
     lists them after the name. A read one-to-one DM with an archived member leaves the sidebar; search
@@ -370,9 +371,12 @@ if that desktop app is up and running.
 - **Chats** are **Ongoing** or **Temporary**, which archive after a while
   without messages. The model picker beside Send changes the model for that
   chat. Sharing a chat with a channel shares its whole history.
-  A plugin can provide the same sharing dialog in the chat header and the
-  sidebar context menu. The globe means everyone in this community can read
-  the chat. The lock means only members can read it.
+  Select **Share** in the header or right-click a sidebar row and choose **Share**.
+  Participant avatars identify personal chats, a group with a lock means members
+  only, and a globe means the community can read. **View only** allows reading.
+  **Turn on threads** also offers public participation and can’t be undone.
+  For just one message, choose **Share a copy** in its menu, edit the text
+  and pick recipients. They get a new private chat. Check file links before sending.
   If Buzz chooses an automatic title while you’re renaming the chat in the
   same session, you can still save the name you typed.
 - **Link a PR to a chat.** With the GitHub plugin on, open a PR message's

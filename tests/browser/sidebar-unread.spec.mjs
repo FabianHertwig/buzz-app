@@ -868,14 +868,13 @@ test.describe("DM preview wiring", () => {
         const sidebar = pane.getBoundingClientRect();
         const cue = button.getBoundingClientRect();
         const action = pane
-          .querySelector("[data-sidebar-floating-action]")
+          .querySelector("[data-sidebar-creation]")
           .getBoundingClientRect();
         return {
           centerDelta: Math.abs(
             cue.left + cue.width / 2 - (sidebar.left + sidebar.width / 2),
           ),
-          horizontalGap: cue.left - action.right,
-          verticalGap: action.top - cue.bottom,
+          verticalGap: cue.top - action.bottom,
         };
       });
     const expectCentered = () =>
@@ -893,7 +892,7 @@ test.describe("DM preview wiring", () => {
         .toBeLessThanOrEqual(1);
     await expectCentered();
     await expect
-      .poll(async () => (await geometry()).horizontalGap)
+      .poll(async () => (await geometry()).verticalGap)
       .toBeGreaterThanOrEqual(7);
     await expect(below.locator("..")).toHaveCSS("bottom", "12px");
     await sidebar(page).screenshot({
@@ -903,10 +902,10 @@ test.describe("DM preview wiring", () => {
     await resize.press("Home");
     await expectCentered();
     await expect
-      .poll(async () => (await geometry()).horizontalGap)
+      .poll(async () => (await geometry()).verticalGap)
       .toBeGreaterThanOrEqual(7);
     await expect(below.locator("..")).toHaveCSS("bottom", "12px");
-    await expect.poll(() => visibleAvatars.count()).toBeLessThan(3);
+
     await expectReadable();
     await action.click({ trial: true });
     await below.click({ trial: true });
@@ -916,8 +915,7 @@ test.describe("DM preview wiring", () => {
     await page.evaluate(() => {
       document.documentElement.style.fontSize = "200%";
     });
-    const lowerWrapper = below.locator("..");
-    await expect(lowerWrapper).toHaveAttribute("data-lifted", "");
+
     const narrowPreviews = await visibleAvatars.count();
     await expectCentered();
     await expect
@@ -929,7 +927,7 @@ test.describe("DM preview wiring", () => {
 
     for (let step = 0; step < 4; step++) await resize.press("Shift+ArrowRight");
     await expect(resize).toHaveAttribute("aria-valuenow", "412");
-    await expect(lowerWrapper).not.toHaveAttribute("data-lifted");
+
     expect(await visibleAvatars.count()).toBeGreaterThanOrEqual(narrowPreviews);
     await resize.press("End");
     await expect(visibleAvatars).toHaveCount(3);

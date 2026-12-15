@@ -19,6 +19,8 @@ function registered(
     provide,
     shortcuts,
     conversation: {
+      registerTool() {},
+      registerComposerDefault() {},
       registerCompletion() {},
       registerTabs() {},
       registerWorkspace,
@@ -29,7 +31,7 @@ function registered(
     navigation: {},
     relay: {},
     panels: {},
-    agents: {},
+    agents: { addInstructions() {} },
     adminAccess: { membership: undefined },
     communityReader: {},
   } as unknown as Parameters<typeof apply>[0]);

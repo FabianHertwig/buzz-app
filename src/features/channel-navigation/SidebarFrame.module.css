@@ -37,18 +37,13 @@
   min-height: 0;
 }
 @media (hover: hover) and (pointer: fine) {
-  .sidebar
-    [data-icon-variant="ghost"]:hover:not(
-      [data-disabled],
-      [data-sidebar-floating-action] *
-    ) {
+  .sidebar [data-icon-variant="ghost"]:hover:not([data-disabled]) {
     background: var(--affordance-panel-hover);
   }
 }
 .sidebar
   [data-icon-variant="ghost"]:is(:active, [aria-expanded="true"]):not(
-    [data-disabled],
-    [data-sidebar-floating-action] *
+    [data-disabled]
   ) {
   background: var(--affordance-panel-hover);
 }
@@ -233,39 +228,6 @@
   ) {
   --text-standard: var(--text-row-selected);
 }
-/* The New button and list share a leading edge. Reserve its size and a gap. */
-.sidebar[data-has-floating-action] {
-  --sidebar-scroll-tail: calc(
-    var(--sidebar-floating-action-clearance) +
-    var(--space-3)
-  );
-  --sidebar-floating-action-clearance: calc(
-    var(--size-control) +
-    var(--space-2)
-  );
-}
-/* Let the pinned header scroll when it would squeeze the floating row. */
-.sidebar[data-has-floating-action] .sidebarFilter {
-  display: flex;
-  flex-direction: column;
-  flex-shrink: 1;
-  min-block-size: 0;
-}
-.sidebar[data-has-floating-action] .sidebarBody {
-  min-block-size: var(--sidebar-floating-action-clearance);
-}
-.sidebar[data-stacked-cues] .sidebarBody {
-  --sidebar-stacked-cue-height: max(24px, var(--space-5));
-  min-block-size: calc(2 * var(--sidebar-stacked-cue-height) + var(--space-2));
-}
-.sidebar[data-has-floating-action] .channelListFrame {
-  min-height: 0;
-}
-/* Put the clearance on the rows so the scrollport can shrink in a short drawer. */
-.sidebar[data-has-floating-action]
-.channelListContent:not(.channelListPageContent) {
-  padding-block-end: var(--sidebar-scroll-tail);
-}
 /* Cards: the sidebar has no surface of its own. Its sections are Panels (see
    `.panel` in components.css) on the window's tint, and the controls around
    them use the tint's quiet fills, as the header's do. */
@@ -290,9 +252,8 @@
 }
 /* Inside a sheet, the sheet pulls the cards up into its top gap and sets
    `--sidebar-scroll-overhang` to that gap, so a scrolled list fades out at
-   the sheet's own edge. The first card keeps its place at rest. An empty
-   header still lays out when a floating action makes it flex, so only a
-   header with something in it takes the overhang. */
+   the sheet's own edge. The first card keeps its place at rest. Only a nonempty
+   header takes the overhang. */
 .cards .sidebar .sidebarFilter:not(:empty) {
   padding-block-start: var(--sidebar-scroll-overhang);
 }

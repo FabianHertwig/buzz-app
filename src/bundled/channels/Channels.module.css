@@ -240,9 +240,6 @@
 .unreadEdge[data-edge="below"] {
   bottom: var(--space-3);
 }
-.unreadEdge[data-edge="below"][data-lifted] {
-  bottom: calc(var(--space-3) + var(--sidebar-floating-action-clearance));
-}
 .unreadEdge[data-preview-limit="0"] .unreadDmPreviews,
 .unreadEdge[data-preview-limit="1"] .unreadDmAvatar:nth-child(n + 2),
 .unreadEdge[data-preview-limit="2"] .unreadDmAvatar:nth-child(n + 3) {
@@ -250,52 +247,6 @@
 }
 .unreadEdge[data-edge="below"] [class~="buzz-button-label"] {
   flex-wrap: wrap;
-}
-.unreadEdge[data-edge][data-beside-action] {
-  --unread-edge-inline-start: var(--sidebar-floating-action-clearance);
-  top: auto;
-  bottom: calc(var(--space-2) + (var(--size-control) - var(--space-6)) / 2);
-}
-.unreadEdge[data-share-action-row="split"] {
-  --unread-row-split: calc(
-    (
-      100% +
-      var(--sidebar-floating-action-clearance) -
-      var(--sidebar-padding-end) -
-      var(--space-1)
-    ) /
-    2
-  );
-}
-.unreadEdge[data-edge="above"][data-share-action-row="split"] {
-  --unread-edge-inline-start: calc(var(--unread-row-split) + var(--space-1));
-}
-.unreadEdge[data-edge="below"][data-share-action-row="split"] {
-  --unread-edge-inline-end: calc(
-    100% -
-    var(--unread-row-split) +
-    var(--space-1)
-  );
-}
-.unreadEdge[data-beside-action] > [class~="buzz-button"] {
-  padding-inline: var(--space-1);
-}
-.unreadEdge[data-edge="above"][data-share-action-row="stacked"] {
-  top: var(--space-half);
-  bottom: auto;
-}
-.unreadEdge[data-edge="below"][data-share-action-row="stacked"] {
-  bottom: var(--space-half);
-}
-.unreadEdge[data-share-action-row="stacked"] > [class~="buzz-button"] {
-  min-block-size: var(--sidebar-stacked-cue-height);
-  padding-block: var(--space-half);
-}
-.unreadEdge[data-beside-action] [class~="buzz-button-label"] {
-  flex-wrap: nowrap;
-}
-.unreadEdge[data-beside-action] :is(.unreadDmPreviews, .unreadEdgeSuffix) {
-  display: none;
 }
 /* Sections carry no outside margin: the sidebar's list spaces its cards
    (SidebarFrame's --sidebar-card-gap), however each card is wrapped. */
@@ -1332,7 +1283,6 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  scroll-padding-block-end: var(--sidebar-scroll-tail, 0px);
   scrollbar-width: thin;
 }
 

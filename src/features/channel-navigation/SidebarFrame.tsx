@@ -10,14 +10,11 @@ export function SidebarFrame({
   launchPending,
   children,
   header,
-  footer,
   panelId,
   cards = false,
 }: {
   label: string;
   header?: ReactNode;
-  /** Floats over the list's end and follows it in tab order. */
-  footer?: ReactNode;
   panelId?: string | undefined;
   busy?: boolean | undefined;
   launchPending?: "required" | "settling" | undefined;
@@ -31,11 +28,7 @@ export function SidebarFrame({
     "data-buzz-launch-pending": launchPending,
   };
   const content = (
-    <div
-      className={styles.sidebar}
-      data-sidebar-frame=""
-      data-has-floating-action={footer ? "" : undefined}
-    >
+    <div className={styles.sidebar} data-sidebar-frame="">
       <SidebarNavigation>
         {header && <div className={styles.sidebarFilter}>{header}</div>}
         <div
@@ -48,7 +41,6 @@ export function SidebarFrame({
           {children}
         </div>
       </SidebarNavigation>
-      {footer}
     </div>
   );
   return cards ? (

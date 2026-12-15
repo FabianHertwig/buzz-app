@@ -221,6 +221,7 @@ import {
   type RelayEvent,
 } from "../relay/events";
 import { relayPartition } from "../relay/partition";
+import { FLAT_CHAT_LABEL } from "../solo/labels";
 import { threadReference } from "../relay/thread-reference";
 import { agentSender as classedAsAgent } from "../relay/quiet-agents";
 import {
@@ -1154,8 +1155,26 @@ export class AgentsService extends Service implements Agents {
     /** The catch-up progress this program last read or saved. */
     let savedProgress: Checkpoints = {};
     const runners = new AgentRunners({
-      placeMention: (agent, channel, event, signal) =>
-        this.mentionPlacements.place(agent.key, channel, event, signal),
+      placeMention: async (agent, channel, event, signal) => {
+        const answer = await this.mentionPlacements.place(
+          agent.key,
+          channel,
+          event,
+          signal,
+        );
+        if (answer.placement || threadReference(event)) return answer;
+        const snapshot = this.relay(agent.key)?.snapshot();
+        if (
+          snapshot?.status === "ready" &&
+          snapshot.viewer === agent.owner &&
+          !snapshot.cached
+        ) {
+          const chat = snapshot.session.channels.get?.(channel);
+          if (!chat?.metadataCached && chat?.labels?.includes(FLAT_CHAT_LABEL))
+            return { ...answer, placement: { topLevel: true } };
+        }
+        return answer;
+      },
       mentionContext: (agent, channel, event) =>
         this.contextForMention(agent, channel, event),
       routeConversation: (

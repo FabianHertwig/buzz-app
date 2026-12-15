@@ -122,14 +122,12 @@ export function SidebarUnread({
   adjustScrollAnchor,
   captureScrollAnchor,
   dmPreviews,
-  floatingAction,
 }: {
   children: ReactNode;
   listRef?: RefObject<HTMLElement | null>;
   adjustScrollAnchor?: (top: number) => void;
   captureScrollAnchor?: RefObject<(() => void) | undefined>;
   dmPreviews?: ReadonlyMap<string, UnreadDmPreview>;
-  floatingAction?: RefObject<HTMLDivElement | null> | undefined;
 }) {
   const ownList = useRef<HTMLElement>(null);
   const list = listRef ?? ownList;
@@ -187,76 +185,15 @@ export function SidebarUnread({
     };
     const cue = lowerCue.current;
     const upper = upperCue.current;
-    const action = floatingAction?.current;
-    const sidebarFrame = viewport.closest<HTMLElement>("[data-sidebar-frame]");
     let positionFrame = 0;
     const schedulePosition = () => {
-      if (!cue || !upper || !action || positionFrame) return;
+      if (!cue || !upper || positionFrame) return;
       // The adjustments below change an observed width. Do them outside the
       // ResizeObserver delivery so each pass settles before another runs.
       positionFrame = requestAnimationFrame(() => {
         positionFrame = 0;
-        upper.removeAttribute("data-beside-action");
-        upper.removeAttribute("data-share-action-row");
-        cue.removeAttribute("data-beside-action");
-        cue.removeAttribute("data-share-action-row");
-        sidebarFrame?.removeAttribute("data-stacked-cues");
-        const cueRect = cue.getBoundingClientRect();
-        const actionRect = action.getBoundingClientRect();
-        const center = cueRect.left + cueRect.width / 2;
-        // The floating row uses the same gap around New as below it.
-        const gap =
-          Number.parseFloat(getComputedStyle(action).insetBlockEnd) || 0;
-        const available =
-          2 * Math.max(center - actionRect.right, actionRect.left - center) -
-          2 * gap;
         cue.removeAttribute("data-preview-limit");
         upper.removeAttribute("data-preview-limit");
-        if (actionRect.width > 0 && cue.offsetWidth > available) {
-          // Try the widest option first and drop the farthest avatars first.
-          const previews = cue.querySelectorAll("[data-unread-dm]").length;
-          for (
-            let limit = previews - 1;
-            limit >= 0 && cue.offsetWidth > available;
-            limit--
-          ) {
-            cue.dataset.previewLimit = String(limit);
-          }
-        }
-        const lifted = actionRect.width > 0 && cue.offsetWidth > available;
-        cue.toggleAttribute("data-lifted", lifted);
-
-        // Measure in the list frame so the entrance animation cannot change fit.
-        const upperVisible = upper.dataset.visible === "true";
-        const lowerVisible = cue.dataset.visible === "true";
-        const upperEnd = upperVisible
-          ? upper.offsetTop + upper.offsetHeight + gap
-          : 0;
-        if (lifted && cue.offsetTop < upperEnd) {
-          cue.dataset.besideAction = "";
-        }
-        const actionTop = actionRect.top - viewport.getBoundingClientRect().top;
-        if (
-          upperVisible &&
-          actionRect.width > 0 &&
-          (upperEnd > actionTop || (lowerVisible && upperEnd > cue.offsetTop))
-        ) {
-          upper.dataset.besideAction = "";
-          if (lowerVisible) {
-            cue.dataset.besideAction = "";
-            cue.dataset.shareActionRow = "split";
-            upper.dataset.shareActionRow = "split";
-            const clippedCount = [cue, upper].some((edge) => {
-              const label = edge.querySelector(`.${styles.unreadEdgeLabel}`);
-              return label && label.scrollWidth > label.clientWidth;
-            });
-            if (clippedCount) {
-              cue.dataset.shareActionRow = "stacked";
-              upper.dataset.shareActionRow = "stacked";
-              sidebarFrame?.setAttribute("data-stacked-cues", "");
-            }
-          }
-        }
         // The count outranks faces: drop the farthest faces before it clips.
         for (const edge of [upper, cue]) {
           const label = edge.querySelector(`.${styles.unreadEdgeLabel}`);
@@ -281,10 +218,9 @@ export function SidebarUnread({
     });
     resize.observe(viewport);
     resize.observe(rows);
-    if (cue && upper && action) {
+    if (cue && upper) {
       resize.observe(cue);
       resize.observe(upper);
-      resize.observe(action);
       schedulePosition();
     }
     const indicatorTarget = (target: Node) =>
@@ -333,7 +269,7 @@ export function SidebarUnread({
         "data-card-leaving",
       ],
     });
-    if (cue && upper && action) {
+    if (cue && upper) {
       for (const edge of [cue, upper]) {
         mutations.observe(edge, {
           subtree: true,
@@ -364,17 +300,11 @@ export function SidebarUnread({
         if (captureScrollAnchor) captureScrollAnchor.current = undefined;
         viewport.style.removeProperty("overflow-anchor");
       }
-      for (const edge of [cue, upper]) {
-        edge?.removeAttribute("data-beside-action");
-        edge?.removeAttribute("data-share-action-row");
-      }
-      sidebarFrame?.removeAttribute("data-stacked-cues");
-      cue?.removeAttribute("data-lifted");
       cue?.removeAttribute("data-preview-limit");
       upper?.removeAttribute("data-preview-limit");
       upper?.style.removeProperty("--unread-edge-top-offset");
     };
-  }, [list, floatingAction, adjustScrollAnchor, captureScrollAnchor]);
+  }, [list, adjustScrollAnchor, captureScrollAnchor]);
   const reveal = (edge: keyof Edges) => {
     const listViewport = list.current;
     if (!listViewport) return;
