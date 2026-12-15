@@ -242,6 +242,12 @@ impl Record {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    fn page_terminated(&self) {
+        self.append(Kind::WebProcess, Outcome::Terminated, true);
+        self.save(true);
+    }
+
     fn page_started(&self) {
         let mut ring = self
             .ring
@@ -418,6 +424,13 @@ pub(crate) fn record(kind: Kind, outcome: Outcome) {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn page_terminated() {
+    if let Some(record) = RECORD.get() {
+        record.page_terminated();
+    }
+}
+
 pub(crate) fn page_started() {
     if let Some(record) = RECORD.get() {
         record.page_started();
@@ -532,20 +545,19 @@ mod tests {
     #[test]
     fn persists_page_and_host_lifecycle_boundaries_across_open() {
         let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(FILE_NAME);
         {
             let record = Record::open(directory.path()).unwrap();
             record.append(Kind::App, Outcome::Started, true);
             record.page_started();
-            record.append(Kind::WebProcess, Outcome::Terminated, true);
-            record.save(true);
+            record.page_terminated();
+            assert_eq!(
+                Ring::load(&path).unwrap().0.back().unwrap().outcome,
+                Outcome::Terminated,
+            );
             record.page_started();
             assert_eq!(
-                Ring::load(&directory.path().join(FILE_NAME))
-                    .unwrap()
-                    .0
-                    .back()
-                    .unwrap()
-                    .outcome,
+                Ring::load(&path).unwrap().0.back().unwrap().outcome,
                 Outcome::Started,
             );
             record.append(Kind::App, Outcome::Stopped, true);
@@ -558,7 +570,6 @@ mod tests {
         record.append(Kind::WindowRead, Outcome::Failed, true);
         drop(record); // An abrupt exit could lose the pending failure.
 
-        let path = directory.path().join(FILE_NAME);
         let text = fs::read_to_string(&path).unwrap();
         let header: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
         let saved = Ring::load(&path).unwrap();

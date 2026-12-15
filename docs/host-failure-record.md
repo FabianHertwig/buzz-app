@@ -42,11 +42,10 @@ produce no terminal marker.
 An `app` / `stopped` row marks a clean exit after shutdown. An `app` / `started`
 row with no later stop has a potentially incomplete tail.
 
-The WebKit process-end hook depends on [the shared recovery handler](https://github.com/block/buzz-app/pull/4995).
-Once wired, it will save a `web_process` / `terminated` row before recovery.
-The next `web_process` / `started` row will trigger a save to record the new
-document load. An intervening app start shows that the host relaunched.
-A document load marker establishes that the new page started loading.
+When the main WebKit content process ends, the shared recovery handler
+requests an immediate save of a `web_process` / `terminated` row before
+recovery. The next `web_process` / `started` row triggers a save when the new
+document starts loading. An intervening app start shows that the host relaunched.
 
 ## Access and consent
 

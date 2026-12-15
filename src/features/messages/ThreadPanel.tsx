@@ -77,6 +77,7 @@ import { TargetOpenerProvider } from "../conversation/opener";
 import { MessageContextMenus } from "./MessageActionBar";
 import {
   continuesMessageGroup,
+  liveAgentsStackWithPrevious,
   publicMessageNeighbor,
   ownsSurface,
 } from "./message-grouping";
@@ -1877,7 +1878,7 @@ function ThreadMessages({
     !!lastMessage &&
     !lastMessage.membership &&
     lastMessage.audience !== "agents" &&
-    lastMessage.authorId === liveAgents[0];
+    liveAgentsStackWithPrevious(liveAgents, lastMessage.authorId);
   const hasMediaComments =
     (snapshot.root?.replyCount ?? 0) > 0 ||
     snapshot.replies.length > 0 ||
@@ -2660,6 +2661,27 @@ function ThreadMessages({
           return next;
         });
       };
+      const rowActivity = presentation.byRow.get(row.id);
+      const effectiveContainer = groupedIds.has(row.id)
+        ? "history"
+        : rowActivity?.container;
+      const isExecutionFailure =
+        row.notice === "execution-failure" &&
+        !row.edited &&
+        !row.attachments.length;
+      // Stacked continuations share the previous reply's avatar so nested
+      // branch hooks and spines skip them while non-bubble rows keep theirs.
+      const replyContinuation =
+        !group &&
+        (isExecutionFailure
+          ? effectiveContainer === "history" &&
+            !rowActivity?.showAuthor &&
+            continuation
+          : row.relayedFrom?.verified
+            ? false
+            : row.audience === "agents"
+              ? effectiveContainer === "bubble"
+              : continuation);
       const message = (
         <ActivityExpansion
           open={!hidden.has(row.id) && !groupedIds.has(row.id)}
@@ -2678,6 +2700,7 @@ function ThreadMessages({
           }
           className={styles.replyItem}
           data-layout={continuation ? "continuation" : "thread"}
+          data-reply-continuation={replyContinuation || undefined}
         >
           {!parent && row.id === lineRow && (
             <div
