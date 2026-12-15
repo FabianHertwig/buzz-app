@@ -8,10 +8,13 @@ import {
   BACKGROUND_UNREAD_LIMIT,
   createCommunityUnreads,
   observeCommunityUnread,
+  relayCommunityUnread,
   type CommunityUnread,
   type UnreadGates,
 } from "./community-unread";
 import { soloConversation } from "../../bundled/focus/status";
+import type { ActivityTotals } from "../relay/activity-api";
+import type { ActivityState } from "../relay/activity-store";
 
 const viewer = "a".repeat(64);
 const one = "https://one.example";
@@ -756,4 +759,68 @@ it("cancels a pending admission on leave, viewer change and dispose", () => {
   unreads.dispose();
   vi.advanceTimersByTime(BACKGROUND_JITTER_MS);
   expect(asked()).not.toContain(two);
+});
+
+const relayTotals = (fields: Partial<ActivityTotals> = {}): ActivityTotals => ({
+  channel: 0,
+  dm: 0,
+  solo: 0,
+  thread: 0,
+  mention: 0,
+  ...fields,
+});
+const relayState = (
+  totals: ActivityTotals | null,
+  status: ActivityState["status"] = "ready",
+): ActivityState => ({
+  status,
+  totals,
+  rows: new Map(),
+});
+
+it("on /buzz/v1, attention sums DMs, solo chats, threads and mentions", () => {
+  expect(
+    relayCommunityUnread(
+      relayState(
+        relayTotals({ channel: 4, dm: 1, solo: 2, thread: 3, mention: 5 }),
+      ),
+    ),
+  ).toEqual({ unread: true, attention: 11 });
+});
+
+it("on /buzz/v1, channels alone are a dot, and nothing is nothing", () => {
+  expect(relayCommunityUnread(relayState(relayTotals({ channel: 2 })))).toEqual(
+    {
+      unread: true,
+      attention: 0,
+    },
+  );
+  expect(relayCommunityUnread(relayState(relayTotals()))).toEqual({
+    unread: false,
+    attention: 0,
+  });
+});
+
+it("on /buzz/v1, an unloaded list or no totals leave the NIP-RS count", () => {
+  expect(relayCommunityUnread(relayState(relayTotals(), "empty"))).toBe(
+    undefined,
+  );
+  expect(relayCommunityUnread(relayState(null))).toBe(undefined);
+});
+
+it("a session on /buzz/v1 publishes from its totals and follows their changes", () => {
+  const fake = fakeSession();
+  const changes = signal();
+  let state = relayState(relayTotals({ dm: 1 }));
+  Object.assign(fake.session, {
+    relayActivity: { snapshot: () => state, subscribe: changes.subscribe },
+  });
+  const published = observe(fake);
+  fake.join("a");
+  // NIP-RS evidence says otherwise; the relay's totals win.
+  fake.set("a", { observedCount: 3, attentionCount: 3 });
+  expect(published()).toEqual({ unread: true, attention: 1 });
+  state = relayState(relayTotals());
+  changes.emit();
+  expect(published()).toEqual({ unread: false, attention: 0 });
 });

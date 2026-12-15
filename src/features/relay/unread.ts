@@ -208,11 +208,19 @@ export type ReadingHandle = Readonly<{
     messageIds: readonly string[],
     visible: (messageId: string, measured: boolean) => boolean,
   ): void;
-  /** Only message IDs actually visible to the active consumer; no caller timestamps. */
-  observe(messageIds: readonly string[]): Promise<void>;
+  /** Only message IDs actually visible to the active consumer; no caller
+   * timestamps. Resolves to the IDs this call read (or found read already),
+   * leaving out any the lease declined; undefined from older hosts. */
+  observe(
+    messageIds: readonly string[],
+  ): Promise<readonly string[] | undefined>;
   /** Bottom dwell through verified evidence; channel catch-up reads the
-   * timeline's mentions and broadcasts by message, never other replies. */
-  catchUp(messageId: string, rootId?: string): Promise<void>;
+   * timeline's mentions and broadcasts by message, never other replies.
+   * Resolves to false when the lease declined it and nothing was read: the
+   * lease is no longer valid (a newer Mark as unread), the message is not
+   * the live bottom, or it is a broadcast reply. Undefined from older
+   * hosts. */
+  catchUp(messageId: string, rootId?: string): Promise<boolean | undefined>;
   dispose(): void;
 }>;
 export interface UnreadCapability {
@@ -3475,6 +3483,17 @@ export function createUnread({
       rows.reduce((newest, row) => Math.max(newest, row.event.created_at), -1),
     );
   }
+  /** The `ids` a DM read covered: verified, and at or before its `cut`. */
+  function dmCovered(channelId: string, ids: readonly string[], cut: number) {
+    return ids.filter((id) => {
+      try {
+        const target = { kind: "message" as const, channelId, messageId: id };
+        return requireMessage(target, id).created_at <= cut;
+      } catch {
+        return false;
+      }
+    });
+  }
   // Capture evidence and time once per click, including every channel in a sweep.
   function channelReadIntent(
     channelId: string,
@@ -3684,6 +3703,7 @@ export function createUnread({
       // and observe share the first cutoff: a message arriving between them
       // waits for the next dwell. Returns undefined outside DMs.
       let dmRead: Promise<unknown> | undefined;
+      let dmReadCut = -1;
       const readDm = (
         witnesses: readonly Readonly<{ target: ReadTarget; id: string }>[],
       ) => {
@@ -3711,6 +3731,7 @@ export function createUnread({
             .filter(
               (local) => reads.localUnread(local) && !shields(local, stay),
             );
+          dmReadCut = cut;
           dmRead =
             (ownValue(reads.state().frontiers, channelId) ?? -1) < cut ||
             manual(channelId) ||
@@ -3730,7 +3751,8 @@ export function createUnread({
               : Promise.resolve();
           return dmRead;
         }
-        return Promise.resolve();
+        // No witness verified: nothing here can be read.
+        return null;
       };
       return Object.freeze({
         dispose,
@@ -3754,18 +3776,20 @@ export function createUnread({
           });
         },
         async catchUp(id: string, rootId?: string) {
-          if (!valid()) return;
+          if (!valid()) return false;
           const target = rootId
             ? { kind: "thread" as const, channelId, rootId }
             : { kind: "channel" as const, channelId };
           const dm = readDm([{ target, id }]);
+          if (dm === null) return false;
           if (dm) {
             await dm;
-            return;
+            // The lease's first cutoff: a newer message waits for the next.
+            return dmCovered(channelId, [id], dmReadCut).length > 0;
           }
           const event = requireMessage(target, id);
           // A broadcast reply is shown in the channel but never its cutoff.
-          if (!rootId && threadReference(event)) return;
+          if (!rootId && threadReference(event)) return false;
           // Catch-up moves the main read mark: a channel's to its newest
           // top-level message reached (never past a reply), a thread's to its
           // newest reply. Everything at or below it is read on every device.
@@ -3781,7 +3805,7 @@ export function createUnread({
                 ? entry.rootId === rootId
                 : !threadReference(entry.event)),
           );
-          if (newer) return;
+          if (newer) return false;
           const cut = event.created_at;
           const state = reads.state();
           const current = (journal: ReadJournal) =>
@@ -3841,19 +3865,22 @@ export function createUnread({
             if (reminders.length)
               await ordered.clearLocalUnread(key, reminders, fresh);
           }
+          return true;
         },
         async observe(ids: readonly string[]) {
-          if (!valid() || ids.length > 128) return;
+          if (!valid() || ids.length > 128) return [];
           const dm = readDm(
             ids.map((id) => ({
               target: { kind: "message" as const, channelId, messageId: id },
               id,
             })),
           );
+          if (dm === null) return [];
           if (dm) {
             await dm;
-            return;
+            return dmCovered(channelId, ids, dmReadCut);
           }
+          const read: string[] = [];
           for (const id of ids) {
             if (!valid() || observed.has(id)) continue;
             const target = {
@@ -3886,12 +3913,15 @@ export function createUnread({
               // Shown: its own local reminder ends with no new read mark.
               if (ends) await ordered.clearLocalUnread(local, [local], current);
               observed.add(id);
+              read.push(id);
               continue;
             }
             await ordered.read(local, event.created_at, current, false);
             if (ends) await ordered.clearLocalUnread(local, [local], current);
             observed.add(id);
+            read.push(id);
           }
+          return read;
         },
       });
     },

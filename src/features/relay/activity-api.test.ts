@@ -116,6 +116,35 @@ test("a row with no string kind fails a list read, as a removed entry does", () 
   }
 });
 
+test("a conversation row whose channel_id names another channel fails a list read", () => {
+  const row = {
+    kind: "channel",
+    id: channel,
+    at: 1796742805,
+    preview: null,
+    unread: false,
+    state: "default",
+  };
+  const elsewhere = { ...row, channel_id: "another-channel" };
+  expect(() => parseActivityPage({ ...page, rows: [elsewhere] })).toThrow();
+  // The relay never sends a null channel_id, so one is malformed too.
+  expect(() =>
+    parseActivityPage({ ...page, rows: [{ ...row, channel_id: null }] }),
+  ).toThrow();
+  // A write's echoed rows are only a hint, so there it is skipped.
+  expect(
+    parseIntentResponse({ outcomes: [], rows: [elsewhere] }, 0).rows,
+  ).toEqual([]);
+  // Without a channel_id the row is still its own channel.
+  expect(parseActivityPage({ ...page, rows: [row] }).rows).toEqual([
+    expect.objectContaining({
+      kind: "channel",
+      id: channel,
+      channelId: channel,
+    }),
+  ]);
+});
+
 test("a /buzz/v1 error keeps its code and request id, and says who refused", () => {
   const headers = new Headers();
   const body = (code: unknown) => ({

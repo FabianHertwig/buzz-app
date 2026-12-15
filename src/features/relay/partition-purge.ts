@@ -5,6 +5,7 @@ import { relayPartition } from "./partition";
 import { clearNativeMedia, nativeMediaUsage } from "./native";
 import { createHeadPersistence } from "./persistence";
 import { purgeReadStateStorage } from "./read-state-storage";
+import { purgeActivityStorage } from "./activity-storage";
 import { purgeSoloModelPicks } from "../messages/solo-model-picks-storage";
 
 type Attempt = (store: string, work: () => Promise<void>) => Promise<void>;
@@ -30,6 +31,9 @@ export async function purgeRelayCache(
   });
   await attempt("saved images", () => clearNativeMedia(origin));
   await attempt("usage", () => purgeUsageCache(relayPartition(origin, viewer)));
+  await attempt("relay activity list", async () =>
+    purgeActivityStorage(relayPartition(origin, viewer)),
+  );
 }
 
 /** The bytes `purgeRelayCache` would free on disk. */

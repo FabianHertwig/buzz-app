@@ -2359,11 +2359,13 @@ it.each([false, true])(
     h.snapshot.root = undefined;
     h.snapshot.replies = [reply];
     h.resize(600);
-    const observe = vi.fn(async () => {});
-    const catchUp = vi.fn(async (_id: string, rootId?: string) => {
-      if (rootId !== physicalRoot)
-        throw new Error("The reply belongs to a different thread");
-    });
+    const observe = vi.fn(async () => undefined);
+    const catchUp = vi.fn(
+      async (_id: string, rootId?: string): Promise<undefined> => {
+        if (rootId !== physicalRoot)
+          throw new Error("The reply belongs to a different thread");
+      },
+    );
     h.props.session = {
       ...h.session,
       unread: {
@@ -2430,7 +2432,7 @@ it("a closed relayed group at the bottom catches up through its latest reply, sa
   }));
   h.snapshot.replies = relayed;
   h.resize(600);
-  const catchUp = vi.fn(async () => {});
+  const catchUp = vi.fn(async () => undefined);
   h.props.session = {
     ...h.session,
     unread: {
