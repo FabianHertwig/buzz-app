@@ -28,6 +28,26 @@ const doc = (...blocks: ReturnType<typeof paragraph>[]) =>
   schema.nodes.doc.create(null, blocks);
 const serialize = (...children: ReturnType<typeof schema.text>[]) =>
   composerMarkdown(projectComposerDocument(doc(paragraph(...children))).draft);
+const longCrew = (prose: number) =>
+  doc(
+    paragraph(
+      bold("x".repeat(prose)),
+      schema.nodes.token.create(
+        {
+          source: "@Crew",
+          group: {
+            label: "Crew",
+            members: Array.from({ length: 20 }, (_, index) => ({
+              pubkey: index.toString(16).padStart(64, "0"),
+              name: `Member ${index}`,
+            })),
+          },
+        },
+        null,
+        [schema.marks.italic.create()],
+      ),
+    ),
+  );
 
 describe("composer document boundary", () => {
   it("keeps document snapshot bounds and cached decoding separate from chat", () => {
@@ -40,6 +60,19 @@ describe("composer document boundary", () => {
       doc(paragraph(bold("x".repeat(524_289)))),
     ).draft.document;
     expect(readComposerSnapshot(oversized, "document")).toBeUndefined();
+    expect(
+      readComposerSnapshot(
+        projectComposerDocument(longCrew(15996)).draft.document,
+      ),
+    ).toBeUndefined();
+  });
+  it("reads back a draft at the chat limit with its formatting and one group chip", () => {
+    const original = longCrew(15995);
+    expect(
+      readComposerSnapshot(
+        projectComposerDocument(original).draft.document,
+      )?.eq(original),
+    ).toBe(true);
   });
   it("preserves distinct block and hard-break structures through persisted drafts", () => {
     const blocks = doc(paragraph(bold("a")), paragraph(schema.text("b")));

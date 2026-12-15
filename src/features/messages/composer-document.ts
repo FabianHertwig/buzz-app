@@ -1028,7 +1028,7 @@ function read(
           return;
       }
     }
-    if (length > limit) return;
+    if (length > limit * 2) return;
     if (node.content !== undefined) {
       if (!Array.isArray(node.content)) return;
       for (const child of node.content)
@@ -1039,7 +1039,11 @@ function read(
     const doc = regrouped(composerSchema.nodeFromJSON(value.content));
     if (doc.type !== composerSchema.nodes.doc) return;
     doc.check();
-    return doc;
+    let size = 0;
+    doc.descendants((node) => {
+      size += (node.text ?? node.attrs.source ?? "").length;
+    });
+    return size > limit ? undefined : doc;
   } catch {
     return;
   }
