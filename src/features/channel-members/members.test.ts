@@ -2269,7 +2269,7 @@ it.each([
     if (interrupt === "shared bytes") {
       expect(swappedAtFirstPublish).toBe(true);
       expect(t.records().filter((item) => item.event.kind === 9)).toEqual(
-        messages,
+        structuredClone(messages),
       );
     }
     expect(t.published.filter((event) => event.kind === 9000)).toHaveLength(
