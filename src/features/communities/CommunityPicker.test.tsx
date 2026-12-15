@@ -658,7 +658,7 @@ it.each([
   { role: "admin" as const, invites: true },
   { role: "member" as const, invites: false },
 ])(
-  "shows Invite to community for a $role: $invites",
+  "shows Invite to community and Invite people for a $role: $invites",
   async ({ role, invites }) => {
     const h = harness({ role });
     render(
@@ -680,6 +680,19 @@ it.each([
         within(menu).queryByRole("menuitem", { name: "Invite to community" }),
       ).toBeNull();
     }
+    fireEvent.keyDown(menu, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    openSwitcher();
+    const invite = screen.queryByRole("button", { name: "Invite people" });
+    if (!invites) return expect(invite).toBeNull();
+    fireEvent.click(invite as HTMLElement);
+    expect(h.onOpenTarget).toHaveBeenLastCalledWith({
+      version: 1,
+      kind: "settings",
+      section: MEMBERSHIP_SECTION,
+      route: { version: 1, params: "invite" },
+      scope: { viewer, communityOrigin: primary },
+    });
   },
 );
 
