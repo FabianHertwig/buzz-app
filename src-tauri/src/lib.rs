@@ -32,6 +32,7 @@ mod decisions;
 mod deep_links;
 mod dock;
 mod draft_diagnostics;
+mod failure_record;
 mod huddle_window;
 use huddle_window::{
     huddle_window_action, huddle_window_open, huddle_window_reset_incoming, huddle_window_update,
@@ -1144,6 +1145,10 @@ pub fn run() {
         .manage(federated_identity::access::Registrations::default())
         .manage(federated_identity::socket::Sockets::default())
         .setup(move |app| {
+            match app.path().app_data_dir() {
+                Ok(directory) if failure_record::start(&directory).is_ok() => {}
+                _ => eprintln!("Could not start the host failure record"),
+            }
             #[cfg(target_os = "linux")]
             {
                 use gtk::prelude::GtkSettingsExt;
@@ -1465,6 +1470,7 @@ pub fn run() {
                 eprintln!("OAuth callback cleanup failed: {error}");
             }
             if webview.label() == "main" && matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                failure_record::record(failure_record::Kind::WebProcess, failure_record::Outcome::Started);
                 webview.state::<HostCalls>().page_load();
                 webview.state::<pairing::Pairing>().cancel_all();
                 webview.state::<NsecBackupHost>().document_load();
@@ -1519,6 +1525,8 @@ pub fn run() {
                 // The window-state plugin has just saved; record the scale it measured at.
                 window_state::save_scale(app);
                 shut_down(app);
+                failure_record::record(failure_record::Kind::App, failure_record::Outcome::Stopped);
+                failure_record::save();
                 #[cfg(target_os = "macos")]
                 relaunch::on_exit(app);
                 // AppKit exits through libc exit(), whose C++ static destructors can

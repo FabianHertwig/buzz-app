@@ -1,5 +1,6 @@
 //! Only upgrade/frame transport. The renderer retains subscriptions and reconnects.
 use super::{config::canonical_relay, FederatedIdentity};
+use crate::failure_record::{self, Kind, Outcome};
 use crate::identity::IdentityHost;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -114,6 +115,17 @@ pub(crate) async fn relay_socket_connect(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&id);
+            if let Err(error) = &result {
+                if !stop.is_cancelled() {
+                    let outcome = match error.as_str() {
+                        "relay-unauthorized" | "relay-forbidden" => Outcome::Refused,
+                        "relay-unavailable" => Outcome::ServerError,
+                        "Native socket timed out" => Outcome::Timeout,
+                        _ => Outcome::Failed,
+                    };
+                    failure_record::record(Kind::Socket, outcome);
+                }
+            }
             return result.map(|_| SocketMode::Public);
         }
     };
@@ -194,6 +206,14 @@ pub(crate) async fn relay_socket_connect(
             .filter(|_| closing.as_ref().is_some_and(|(code, _)| *code == 1008))
         {
             host.reject_assertion(assertion).await;
+        }
+        if !stop.is_cancelled() && !renew {
+            let outcome = if refused.is_some() {
+                Outcome::Refused
+            } else {
+                Outcome::Closed
+            };
+            failure_record::record(Kind::Socket, outcome);
         }
         let (code, reason) = match closing {
             Some((code, reason)) => (Some(code), Some(reason)),

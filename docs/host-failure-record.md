@@ -1,0 +1,61 @@
+# Host failure record
+
+The desktop host keeps a local record so you can see which failures preceded a
+restart. The record works while performance capture is off.
+
+## What the file contains
+
+The first JSON line contains only `last_flush_ms`, the host's UTC Unix time in
+milliseconds when it began writing the published snapshot. The remaining lines
+are in order of their most recent occurrence. Each line has these five fields.
+
+| Field | Allowed values |
+| --- | --- |
+| `kind` | `window_read`, `window_send`, `agent_relay`, `auth`, `socket`, `host_process`, `web_process`, `app` |
+| `outcome` | `failed`, `network`, `timeout`, `refused`, `rate_limited`, `client_error`, `server_error`, `unexpected_status`, `closed`, `capacity`, `terminated`, `started`, `stopped`, `panic` |
+| `first_ms`, `last_ms` | Host UTC Unix milliseconds. The first and most recent occurrence. Unsigned 64-bit integers. |
+| `count` | An unsigned 32-bit occurrence count from 1 through 4,294,967,295. |
+
+All strings are fixed enum values. The host keeps only HTTP failure classes.
+It discards status numbers, socket close codes, channel IDs, pubkeys, URLs,
+tokens, paths, request and response bodies, message text, and panic details.
+
+## Retention and restart
+
+The ring holds 400 rows at most. The published file uses at most 61,440 bytes
+(60 KiB), including its first line. The host drops the oldest rows to meet
+these limits. Consecutive occurrences of the same kind and outcome merge if
+at most ten minutes have passed since the last occurrence and no app or page
+lifecycle marker intervened. Lifecycle rows always keep their own position.
+There is no age-based expiry.
+
+The host reloads the saved rows on startup and saves a start marker. A dedicated
+thread checks for changes every five seconds. A page end and clean app exit
+request a save immediately. The panic hook attempts an immediate save if it
+can take the record locks. An abrupt host kill can lose everything after the
+last successful flush, normally up to five seconds. Failed or delayed I/O can
+extend that gap. A host kill, an OS crash, or a panic before record setup may
+produce no terminal marker.
+
+An `app` / `stopped` row marks a clean exit after shutdown. An `app` / `started`
+row with no later stop has a potentially incomplete tail. A `web_process` /
+`terminated` row followed by the next `web_process` / `started` row records a
+new document load. An intervening app start shows that the host relaunched.
+A document load marker establishes that the new page started loading.
+
+## Access and consent
+
+The file is `relay-failures.jsonl` in the desktop bundle's app data directory,
+as resolved by Tauri. On macOS that is
+`~/Library/Application Support/<bundle identifier>/relay-failures.jsonl`.
+The current snapshot and its staging file use mode `0600` on Unix. The
+desktop account and processes with its access can read them. OS administrators
+may also have access. Windows uses the access control inherited from the
+account's app data directory.
+
+The proposed default for signed builds is always on. This preserves evidence
+of unexpected failures before anyone starts a capture. The host keeps the data
+on the device and has no app, plugin or agent command to fetch it. To share it,
+the desktop account holder or someone with file access must copy it. The
+timestamps may reveal when the app was in use. Security review must approve
+the default or require a consent setting before release.

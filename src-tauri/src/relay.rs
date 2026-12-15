@@ -1,6 +1,7 @@
 //! Packaged human relay access. Credentials stay with IdentityHost; redirects never carry auth.
 pub(crate) mod agent;
 mod huddle;
+use crate::failure_record::{self, Kind, Outcome};
 use crate::federated_identity::{
     assertion::{Authorization, HEADER, SIGNED_OUT},
     FederatedIdentity,
@@ -733,6 +734,31 @@ pub(crate) async fn relay_http(
     body: Option<String>,
     id: Option<String>,
 ) -> Result<RelayResponse> {
+    let kind = match (method.as_str(), path.as_str()) {
+        ("GET", _) | ("POST", "/query" | "/gifs/search" | "/profiles/search") => Kind::WindowRead,
+        _ => Kind::WindowSend,
+    };
+    let result = window_request(host, fi, community, path, method, body, id).await;
+    let outcome = match &result {
+        Ok(response) if response.status == CANCELLED_READ => None,
+        Ok(response) => failure_record::http_failure(response.status),
+        Err(_) => Some(Outcome::Failed),
+    };
+    if let Some(outcome) = outcome {
+        failure_record::record(kind, outcome);
+    }
+    result
+}
+
+async fn window_request(
+    host: tauri::State<'_, IdentityHost>,
+    fi: tauri::State<'_, FederatedIdentity>,
+    community: String,
+    path: String,
+    method: String,
+    body: Option<String>,
+    id: Option<String>,
+) -> Result<RelayResponse> {
     let url = request_url(&community, &path, &method)?;
     if body.as_ref().is_some_and(|b| b.len() > MAX_BODY)
         || (method == "GET" && body.is_some())
@@ -867,7 +893,9 @@ async fn send(
     let community = url.clone();
     let result = async {
         let assertion = if authenticated {
-            evidence(host, fi, &url).await?
+            evidence(host, fi, &url).await.inspect_err(|_| {
+                failure_record::record(Kind::Auth, Outcome::Failed);
+            })?
         } else {
             None
         };

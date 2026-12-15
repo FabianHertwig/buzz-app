@@ -189,6 +189,8 @@ impl HostProcesses {
             return Err("The page reloaded".into());
         }
         if registry.entries.len() >= MAX_PROCESSES {
+            use crate::failure_record::{self, Kind, Outcome};
+            failure_record::record(Kind::HostProcess, Outcome::Capacity);
             return Err("Too many processes are running".into());
         }
         // A job, unlike killing the child, also ends the helpers it starts.
