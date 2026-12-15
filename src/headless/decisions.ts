@@ -41,13 +41,30 @@ function encode(request: DecisionRequest) {
   return JSON.stringify({ state: request.state, model: JEV_MODEL, questions });
 }
 
-/** Probabilities as a map, from a map or a list of `{<key>, probability}`. */
+const unit = (p: unknown) => typeof p === "number" && p >= 0 && p <= 1;
+/** Probabilities as a map, from a map or a list of `{<key>, probability}`,
+ * or undefined when any entry is malformed. */
 function probabilities(value: unknown, key: string) {
   if (value === undefined || value === null) return {};
-  if (!Array.isArray(value)) return value;
-  return Object.fromEntries(
-    value.map((entry: Wire) => [String(entry?.[key]), entry?.probability]),
-  );
+  const entries = Array.isArray(value)
+    ? value.map((entry: unknown) => {
+        const name = object(entry) ? entry[key] : undefined;
+        return [
+          typeof name === "string" || typeof name === "number"
+            ? String(name)
+            : undefined,
+          object(entry) ? entry.probability : undefined,
+        ] as const;
+      })
+    : object(value)
+      ? Object.entries(value)
+      : [[undefined, undefined] as const];
+  const map: Record<string, number> = {};
+  for (const [name, p] of entries) {
+    if (name === undefined || !unit(p) || name in map) return undefined;
+    map[name] = p as number;
+  }
+  return map;
 }
 
 /** The answers in the service's shape; it checks every value. */
@@ -60,6 +77,14 @@ function decode(request: DecisionRequest, reply: unknown): DecisionReply {
     const given = reply.answers[name];
     const kind = question.type === "yes_no" ? "noul" : question.type;
     if (!object(given) || given.type !== kind) return invalid;
+    const p =
+      question.type === "yes_no"
+        ? {}
+        : probabilities(
+            given.probabilities,
+            question.type === "choice" ? "value" : "level",
+          );
+    if (!p) return invalid;
     answers[name] = (
       question.type === "yes_no"
         ? { type: "yes_no", probability: given.noul }
@@ -67,10 +92,7 @@ function decode(request: DecisionRequest, reply: unknown): DecisionReply {
             type: question.type,
             [question.type]: given[question.type],
             confidence: given.confidence,
-            probabilities: probabilities(
-              given.probabilities,
-              question.type === "choice" ? "value" : "level",
-            ),
+            probabilities: p,
           }
     ) as DecisionAnswer;
   }
@@ -143,14 +165,22 @@ export function hostTypeSafe(
           redirect: "manual",
           signal,
         });
-        if (response.status === 401 || response.status === 403)
-          return { outcome: "failed", reason: "unauthorized" };
-        if (response.status >= 300 && response.status < 400)
-          return { outcome: "failed", reason: "unauthorized" };
-        if (response.status === 400 || response.status === 422)
-          return { outcome: "failed", reason: "invalid_request" };
-        if (response.status !== 200)
-          return { outcome: "failed", reason: "service_error" };
+        if (response.status !== 200) {
+          // An unread body holds its connection open past this slot.
+          await response.body?.cancel().catch(() => {});
+          const status = response.status;
+          return {
+            outcome: "failed",
+            reason:
+              status === 401 ||
+              status === 403 ||
+              (status >= 300 && status < 400)
+                ? "unauthorized"
+                : status === 400 || status === 422
+                  ? "invalid_request"
+                  : "service_error",
+          };
+        }
         const text = await limited(response);
         if (text === undefined)
           return { outcome: "failed", reason: "invalid_response" };

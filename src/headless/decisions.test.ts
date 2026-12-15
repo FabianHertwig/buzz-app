@@ -171,6 +171,35 @@ it.each([
       answers: { ...answered.answers, relevant: { type: "noul", noul: 2 } },
     }),
   ],
+  [
+    "a duplicate probability, first out of range",
+    reply({
+      ...answered,
+      answers: {
+        ...answered.answers,
+        kind: {
+          ...answered.answers.kind,
+          probabilities: [
+            { value: "review", probability: 2 },
+            { value: "review", probability: 0.7 },
+          ],
+        },
+      },
+    }),
+  ],
+  [
+    "a probability with no key",
+    reply({
+      ...answered,
+      answers: {
+        ...answered.answers,
+        kind: {
+          ...answered.answers.kind,
+          probabilities: [{ probability: 0.5 }],
+        },
+      },
+    }),
+  ],
   ["not JSON", reply("<html>")],
   ["an oversized body", reply("x".repeat(64 * 1024 + 1))],
 ])("test_malformed_response_with_%s_is_invalid", async (_, response) => {
@@ -209,4 +238,23 @@ it("test_timeout_aborts_the_request", async () => {
   expire();
   expect(await pending).toMatchObject({ outcome: "failed", reason: "timeout" });
   expect(aborted).toBe(true);
+});
+
+it("test_error_response_body_is_cancelled_before_the_slot_frees", async () => {
+  let cancelled = 0;
+  const post = (async () =>
+    new Response(
+      new ReadableStream({
+        pull: () => new Promise(() => {}),
+        cancel: () => void cancelled++,
+      }),
+      { status: 429 },
+    )) as never;
+  const decisions = await service(post);
+  for (let i = 0; i < 17; i++)
+    expect(await decisions.decide(request)).toMatchObject({
+      outcome: "failed",
+      reason: "service_error",
+    });
+  expect(cancelled).toBe(17);
 });

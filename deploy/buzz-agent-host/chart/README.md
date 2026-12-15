@@ -38,6 +38,6 @@ keys. The host answers only for `relayUrl`'s community, removes the
 variable from its environment at startup, and never passes it to an agent
 tool. With it set, the host sends TypeSafe each classified message's text,
 its context and the classifier's instructions, as the Buzz app's Jev does,
-and agents also get the `decisions_ask` tool. Without it, or when TypeSafe
+and agents also get the `decisions_ask` tool, which sends TypeSafe whatever state and questions the agent passes it, apart from any watch. Without it, or when TypeSafe
 fails, a classified watch wakes its agent on every matching message, and the
 watch reports why it wasn't filtered.
