@@ -111,7 +111,10 @@ test("a native draft resumes in a plugin and starts one chat", async ({
   await expect(published).toBeVisible();
   await published.click();
   await expect(composer).toHaveText("Before the audience changed");
+  await expect(composer).toBeEditable();
   await composer.press("Enter");
+  await expect(warning).toContainText("Everyone in the community");
+  expect(sentDraft()).toHaveLength(0);
   await warning.getByRole("button", { name: "Send anyway" }).click();
   await expect.poll(sentDraft).toHaveLength(1);
   await expect
