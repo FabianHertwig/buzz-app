@@ -88,7 +88,8 @@ isn't available yet.
 Saved values live only in the OS credential store: one item per build, plugin
 home, app data location and signed-in identity, holding every value that
 identity saved there. Copies of Buzz using the same plugin home and data
-folder share them; any other copy never sees or removes them. Plugin profiles
+folder share them. Any other copy never sees them, and removes them only by
+Sign out and erase from the same data folder. Plugin profiles
 in one home keep their values apart in the same item. Items name plugins and
 slots only by hashes. On Windows an item stays on that computer rather than
 roaming with a domain account, and holds at most 2,560 bytes, so a save that
@@ -100,13 +101,15 @@ would exceed it is refused until you clear another credential.
   a label keeps them. Returning to an earlier policy never brings a value
   back. Plugin management never reads or writes the credential store; the
   next save or read for that identity in that profile drops the forgotten
-  values, which stay in the store, unreadable, until then.
+  values, which stay in the store, unreadable, until then. Restoring an older
+  copy of that file, from a backup say, can make such a value readable again.
 - A malformed item is unreadable, never treated as absent. Only an explicit
   reset clears it. Reading never creates an item.
 - Sign out is recorded beside the app's data, shared by every copy using that
   data folder, and the next launch there finishes it: it deletes the departing
   identity's item for the plugin home, and Sign out and erase deletes every
-  identity's, found by name. Until the sign-out finishes, saved credentials
+  identity's under every plugin home used with that data folder, found by
+  name. Until the sign-out finishes, saved credentials
   refuse every use. A copy that was running when another finished a sign-out
   refuses them until it restarts.
 - Older builds can finish the native sign-out or erase using the same marker.

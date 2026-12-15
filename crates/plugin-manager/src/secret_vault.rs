@@ -425,19 +425,22 @@ impl Custodian {
         }
     }
 
-    /// Delete every identity's item for the plugin home `home` here, found by
-    /// name. Continues past a failure and returns the first; some identities
+    /// Delete every identity's item here, under every plugin home, found by
+    /// name: an erase covers what was saved while another plugin home was in
+    /// use. Continues past a failure and returns the first; some identities
     /// may be erased.
-    pub fn remove_all(&self, keys: &dyn Keys, home: &str) -> Result<()> {
-        if !valid_hash(home) {
-            return Err(Error::Invalid("plugin home"));
-        }
-        let prefix = prefix(home, &self.id);
+    pub fn remove_all(&self, keys: &dyn Keys) -> Result<()> {
         let mut outcome = Ok(());
-        for found in keys.list(&prefix)? {
-            let Some(viewer) = found.strip_prefix(&prefix).filter(|v| valid_viewer(v)) else {
+        for found in keys.list("v2.")? {
+            let mut parts = found.split('.').skip(1);
+            let (Some(home), Some(native), Some(viewer), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
                 continue;
             };
+            if native != self.id || !valid_hash(home) || !valid_viewer(viewer) {
+                continue;
+            }
             let result = self.retire_owner(keys, home, viewer);
             if outcome.is_ok() {
                 outcome = result;
@@ -548,7 +551,7 @@ impl Custodian {
             .filter(|leftover| {
                 match &leftover.owner {
                     Some(owner) => self.retire_owner(keys, &leftover.home, owner),
-                    None => self.remove_all(keys, &leftover.home),
+                    None => self.remove_all(keys),
                 }
                 .is_err()
             })
@@ -581,8 +584,8 @@ impl Drop for LeftLock {
 }
 
 /// Credentials a finished sign-out couldn't delete: one identity's item for a
-/// plugin home at this native location, or every identity's when `owner` is
-/// none.
+/// plugin home at this native location, or, when `owner` is none, every
+/// identity's under every plugin home here; `home` is then the erase's own.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Leftover {
@@ -594,7 +597,9 @@ impl Leftover {
         valid_hash(&self.home) && self.owner.as_deref().is_none_or(valid_viewer)
     }
     fn covers(&self, home: &str, viewer: &str) -> bool {
-        self.home == home && self.owner.as_deref().is_none_or(|owner| owner == viewer)
+        self.owner
+            .as_deref()
+            .is_none_or(|owner| self.home == home && owner == viewer)
     }
 }
 #[derive(Deserialize, Serialize)]
@@ -745,6 +750,22 @@ impl Incarnations {
                     })
             })
     }
+    fn authorize(&mut self, plugin: &str, slots: &[(String, String)]) {
+        let recorded = &mut self.plugins.entry(plugin.into()).or_default().slots;
+        for (slot, policy) in slots {
+            let record = recorded.entry(slot.clone()).or_default();
+            if record.policy != *policy {
+                record.policy.clone_from(policy);
+                record.incarnation += 1;
+            }
+        }
+        for (slot, record) in recorded.iter_mut() {
+            if !record.policy.is_empty() && !slots.iter().any(|(declared, _)| declared == slot) {
+                record.policy.clear();
+                record.incarnation += 1;
+            }
+        }
+    }
 }
 impl Profile {
     /// The profile `profile` of the plugin home `home`, whose folder is `dir`.
@@ -779,26 +800,33 @@ impl Profile {
     /// brings back a credential saved under it. The caller holds the
     /// profile's registry lock.
     pub fn authorize(&self, plugin: &str, slots: &[(String, String)]) -> Result<()> {
+        self.record(|file| file.authorize(plugin, slots))
+    }
+
+    /// [`Self::authorize`] for each of `plugins` that declares a slot or has
+    /// one recorded, in one write. For plugins that start enabled without a
+    /// management action, checked on every catalog read.
+    pub fn authorize_declared(&self, plugins: &[(String, Vec<(String, String)>)]) -> Result<()> {
+        self.record(|file| {
+            for (plugin, slots) in plugins {
+                let recorded = |p: &PluginIncarnation| !p.slots.is_empty();
+                if !slots.is_empty() || file.plugins.get(plugin).is_some_and(recorded) {
+                    file.authorize(plugin, slots);
+                }
+            }
+        })
+    }
+
+    /// Change the file, starting one that isn't there or can't be used
+    /// afresh, and write it if it changed.
+    fn record(&self, change: impl FnOnce(&mut Incarnations)) -> Result<()> {
         let mut file = match self.read() {
             Ok(Some(file)) => file,
             Ok(None) | Err(Error::Invalid(_)) => Incarnations::fresh()?,
             Err(error) => return Err(error),
         };
         let before = file.clone();
-        let recorded = &mut file.plugins.entry(plugin.into()).or_default().slots;
-        for (slot, policy) in slots {
-            let record = recorded.entry(slot.clone()).or_default();
-            if record.policy != *policy {
-                record.policy.clone_from(policy);
-                record.incarnation += 1;
-            }
-        }
-        for (slot, record) in recorded.iter_mut() {
-            if !record.policy.is_empty() && !slots.iter().any(|(declared, _)| declared == slot) {
-                record.policy.clear();
-                record.incarnation += 1;
-            }
-        }
+        change(&mut file);
         if file == before {
             return Ok(());
         }
