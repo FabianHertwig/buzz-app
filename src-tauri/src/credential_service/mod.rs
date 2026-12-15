@@ -229,12 +229,13 @@ impl CredentialService {
         }));
         service
     }
-    /// The OS keychain item this instance's pairings live in.
+    /// The OS keychain items this instance's pairings live in.
     /// `data` holds the marker for a revoke-all still owed.
     pub(crate) fn keychain(instance: &str, data: &std::path::Path) -> Arc<dyn keychain::Keychain> {
         #[cfg(not(test))]
         return Arc::new(keychain::Os(
             keychain::account(instance),
+            keychain::restricted_account(instance),
             data.join(format!("{}.revoke-owed", keychain::account(instance))),
         ));
         #[cfg(test)]

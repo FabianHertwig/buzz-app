@@ -1,7 +1,7 @@
 //! `pair`: a command-line tool asks to act as the human; the human approves
 //! it in Buzz. Only each token's SHA-256 is kept, in the OS keychain, bound
 //! to the human, store account and NIP-FI account that approved it.
-use super::keychain::{Keychain, Lease, LEASED};
+use super::keychain::{Keychain, Lease, Slot, LEASED};
 use super::{digest, unix_now, Failure};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -44,6 +44,62 @@ pub(crate) struct Record {
     /// before the grant existed lack it, and keep posting.
     #[serde(default = "granted")]
     pub(crate) posting: bool,
+}
+
+/// What a restricted pairing's anchor row holds in place of a digest: no
+/// token's hex digest has this prefix, so no token ever matches it.
+const ANCHOR: &str = "restricted:";
+
+/// Restricted pairings are saved apart from the granted ones, where an older
+/// build never finds their tokens. Each leaves an anchor in the granted item,
+/// shaped as an older build's record, so it still lists, expires and revokes
+/// them; a restricted pairing whose anchor is gone has been revoked there.
+fn anchor(record: &Record) -> Record {
+    Record {
+        digest: format!("{ANCHOR}{}", record.id),
+        ..record.clone()
+    }
+}
+
+/// The pairings saved in both items, and whether either held rows that
+/// no longer count: revoked by an older build, or left without a partner.
+struct Merged {
+    records: Vec<Record>,
+    dropped: bool,
+}
+
+fn merge(stored: Vec<Record>, mut restricted: Vec<Record>) -> Merged {
+    let (stored_len, restricted_len) = (stored.len(), restricted.len());
+    let mut records = Vec::with_capacity(stored_len);
+    for row in stored {
+        if !row.digest.starts_with(ANCHOR) {
+            records.push(row);
+        } else if let Some(at) = restricted.iter().position(|r| r.id == row.id) {
+            let mut record = restricted.swap_remove(at);
+            record.posting = false;
+            records.push(record);
+        }
+    }
+    let kept_restricted = restricted_len - restricted.len();
+    Merged {
+        dropped: records.len() != stored_len || kept_restricted != restricted_len,
+        records,
+    }
+}
+
+/// The rows of the granted item, and those of the restricted one.
+fn split(records: &[Record]) -> (Vec<Record>, Vec<&Record>) {
+    let rows = records
+        .iter()
+        .map(|record| {
+            if record.posting {
+                record.clone()
+            } else {
+                anchor(record)
+            }
+        })
+        .collect();
+    (rows, records.iter().filter(|r| !r.posting).collect())
 }
 
 fn granted() -> bool {
@@ -122,6 +178,8 @@ struct State {
     records: Option<Result<Vec<Record>, String>>,
     /// When `last_used` last reached the keychain.
     flushed: u64,
+    /// Whether the restricted item may hold rows, so a save rewrites it.
+    restricted_saved: bool,
     /// The request waiting for the human: its id, relay and answer.
     pending: Option<(String, String, oneshot::Sender<Answer>)>,
     asked: VecDeque<Instant>,
@@ -256,20 +314,35 @@ impl Pairings {
         let read = tokio::task::spawn_blocking(move || {
             // A revoke-all an earlier run could not save is still owed.
             let owed = keychain.owed();
-            keychain.read().map(|value| (owed, value))
+            let granted = keychain.read(Slot::Granted)?;
+            let restricted = keychain.read(Slot::Restricted)?;
+            Ok((owed, granted, restricted))
         })
         .await
         .unwrap_or_else(|_| Err("Paired tools could not be read".into()))
-        .and_then(|(owed, value)| {
+        .and_then(|(owed, granted, restricted)| {
             if owed {
                 self.state().owed = true;
             }
-            match value {
+            let decode = |value: Option<zeroize::Zeroizing<Vec<u8>>>| match value {
                 None => Ok(Vec::new()),
                 Some(bytes) => serde_json::from_slice::<Vec<Record>>(&bytes)
-                    .map_err(|_| "Saved paired tools are unreadable".into()),
-            }
+                    .map_err(|_| "Saved paired tools are unreadable".to_string()),
+            };
+            self.state().restricted_saved = restricted.is_some();
+            Ok(merge(decode(granted)?, decode(restricted)?))
         });
+        let read = match read {
+            Ok(merged) => {
+                if merged.dropped {
+                    // Only tidies the keychain: a failure is retried by the
+                    // next save, and the dropped rows act in neither case.
+                    let _ = self.persist(&merged.records).await;
+                }
+                Ok(merged.records)
+            }
+            Err(message) => Err(message),
+        };
         self.state().records = Some(read.clone());
         read
     }
@@ -309,20 +382,43 @@ impl Pairings {
         let Some(out) = change(&mut records) else {
             return Ok(None);
         };
-        let value = (!records.is_empty())
-            .then(|| serde_json::to_vec(&records))
-            .transpose()
-            .map_err(|_| "Paired tools could not be saved")?;
-        let keychain = self.keychain.clone();
-        tokio::task::spawn_blocking(move || keychain.write(value.as_deref()))
-            .await
-            .unwrap_or_else(|_| Err("Paired tools could not be saved".into()))?;
+        self.persist(&records).await?;
         let mut state = self.state();
         state.records = Some(Ok(records));
         state.flushed = unix_now().unwrap_or(0);
         drop(state);
         (self.notify)(Notice::Changed);
         Ok(Some(out))
+    }
+
+    /// Saves `records` to both items. The restricted item goes first: its
+    /// rows admit nothing without an anchor, so a failure between the two
+    /// writes never leaves a restricted pairing admissible or unrestricted.
+    async fn persist(&self, records: &[Record]) -> Result<(), String> {
+        fn encode<T: Serialize>(rows: &[T]) -> Result<Option<Vec<u8>>, String> {
+            (!rows.is_empty())
+                .then(|| serde_json::to_vec(rows))
+                .transpose()
+                .map_err(|_| "Paired tools could not be saved".into())
+        }
+        let (rows, restricted) = split(records);
+        let (rows, restricted) = (encode(&rows)?, encode(&restricted)?);
+        let saved = restricted.is_some();
+        let write_restricted = saved || self.state().restricted_saved;
+        if saved {
+            self.state().restricted_saved = true;
+        }
+        let keychain = self.keychain.clone();
+        tokio::task::spawn_blocking(move || {
+            if write_restricted {
+                keychain.write(Slot::Restricted, restricted.as_deref())?;
+            }
+            keychain.write(Slot::Granted, rows.as_deref())
+        })
+        .await
+        .unwrap_or_else(|_| Err("Paired tools could not be saved".into()))?;
+        self.state().restricted_saved = saved;
+        Ok(())
     }
 
     /// The current revoke-all generation, while none is owed.
@@ -729,9 +825,11 @@ impl Pairings {
         let keychain = self.keychain.clone();
         tokio::task::spawn_blocking(move || {
             let recorded = keychain.set_owed(true).is_ok();
-            keychain
-                .write(None)
-                .map_err(|message| Unrevoked { recorded, message })?;
+            for slot in [Slot::Granted, Slot::Restricted] {
+                keychain
+                    .write(slot, None)
+                    .map_err(|message| Unrevoked { recorded, message })?;
+            }
             // Once the records are cleared, the marker no longer matters: one
             // that cannot be removed only revokes again next launch.
             let _ = keychain.set_owed(false);
@@ -746,6 +844,7 @@ impl Pairings {
         })?;
         let mut state = self.state();
         state.records = Some(Ok(Vec::new()));
+        state.restricted_saved = false;
         state.owed = false;
         drop(state);
         (self.notify)(Notice::Changed);

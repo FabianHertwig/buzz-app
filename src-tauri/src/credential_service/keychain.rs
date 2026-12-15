@@ -1,12 +1,20 @@
-//! Where paired-token records persist: one OS keychain item per app instance,
+//! Where paired-token records persist: two OS keychain items per app instance,
 //! under the human key's service, so debug and release builds never share.
 use zeroize::Zeroizing;
 
+/// Which item holds a record. Older builds read only the granted item, so
+/// the records of tools that may not post are kept out of their sight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Slot {
+    Granted,
+    Restricted,
+}
+
 pub(crate) trait Keychain: Send + Sync {
-    /// The saved records, or `None` when none are saved.
-    fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, String>;
-    /// Replaces the saved records; `None` deletes them.
-    fn write(&self, value: Option<&[u8]>) -> Result<(), String>;
+    /// The records saved in `slot`, or `None` when none are saved.
+    fn read(&self, slot: Slot) -> Result<Option<Zeroizing<Vec<u8>>>, String>;
+    /// Replaces the records saved in `slot`; `None` deletes them.
+    fn write(&self, slot: Slot, value: Option<&[u8]>) -> Result<(), String>;
     /// Whether a revoke-all is owed: set before the records are cleared and
     /// unset once they are, so a clear that fails is finished next launch.
     fn owed(&self) -> bool;
@@ -75,6 +83,11 @@ pub(crate) fn account(instance: &str) -> String {
     format!("credential-pairings.v1.{instance}")
 }
 
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn restricted_account(instance: &str) -> String {
+    format!("credential-pairings.v2-restricted.{instance}")
+}
+
 /// Saves `value`, or deletes on `None`. Saved records are updated in place,
 /// never deleted first, so a failed write keeps them.
 #[cfg_attr(test, allow(dead_code))]
@@ -93,39 +106,55 @@ fn save(
     }
 }
 
-/// The keychain account, and the owed-clear marker's path.
+/// The granted and restricted keychain accounts, and the owed-clear marker's
+/// path.
 #[cfg(not(test))]
-pub(crate) struct Os(pub(crate) String, pub(crate) std::path::PathBuf);
+pub(crate) struct Os(
+    pub(crate) String,
+    pub(crate) String,
+    pub(crate) std::path::PathBuf,
+);
+
+#[cfg(not(test))]
+impl Os {
+    fn account(&self, slot: Slot) -> &str {
+        match slot {
+            Slot::Granted => &self.0,
+            Slot::Restricted => &self.1,
+        }
+    }
+}
 
 #[cfg(all(
     not(test),
     any(target_os = "macos", target_os = "windows", target_os = "linux")
 ))]
 impl Keychain for Os {
-    fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    fn read(&self, slot: Slot) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
         use buzz_credential_store as store;
-        match store::read(store::HUMAN_SERVICE, &self.0) {
+        match store::read(store::HUMAN_SERVICE, self.account(slot)) {
             Ok(value) => Ok(Some(value)),
             Err(store::Error::Absent) => Ok(None),
             Err(_) => Err("Paired tools could not be read from secure storage".into()),
         }
     }
-    fn write(&self, value: Option<&[u8]>) -> Result<(), String> {
+    fn write(&self, slot: Slot, value: Option<&[u8]>) -> Result<(), String> {
         use buzz_credential_store as store;
+        let account = self.account(slot);
         save(
             value,
-            |value| store::replace(store::HUMAN_SERVICE, &self.0, value),
-            || store::delete(store::HUMAN_SERVICE, &self.0),
+            |value| store::replace(store::HUMAN_SERVICE, account, value),
+            || store::delete(store::HUMAN_SERVICE, account),
         )
     }
     fn owed(&self) -> bool {
-        marker_owed(&self.1)
+        marker_owed(&self.2)
     }
     fn set_owed(&self, owed: bool) -> Result<(), String> {
-        set_marker(&self.1, owed)
+        set_marker(&self.2, owed)
     }
     fn lease(&self) -> Result<Lease, String> {
-        lease_at(&self.1)
+        lease_at(&self.2)
     }
 }
 
@@ -134,20 +163,20 @@ impl Keychain for Os {
     not(any(target_os = "macos", target_os = "windows", target_os = "linux"))
 ))]
 impl Keychain for Os {
-    fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    fn read(&self, _: Slot) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
         Err("Secure storage is not available on this platform".into())
     }
-    fn write(&self, _: Option<&[u8]>) -> Result<(), String> {
+    fn write(&self, _: Slot, _: Option<&[u8]>) -> Result<(), String> {
         Err("Secure storage is not available on this platform".into())
     }
     fn owed(&self) -> bool {
-        marker_owed(&self.1)
+        marker_owed(&self.2)
     }
     fn set_owed(&self, owed: bool) -> Result<(), String> {
-        set_marker(&self.1, owed)
+        set_marker(&self.2, owed)
     }
     fn lease(&self) -> Result<Lease, String> {
-        lease_at(&self.1)
+        lease_at(&self.2)
     }
 }
 
@@ -157,6 +186,7 @@ impl Keychain for Os {
 #[derive(Default)]
 pub(crate) struct Memory {
     pub(crate) value: std::sync::Mutex<Option<Vec<u8>>>,
+    pub(crate) restricted: std::sync::Mutex<Option<Vec<u8>>>,
     pub(crate) owed: std::sync::atomic::AtomicBool,
     pub(crate) fail_read: std::sync::atomic::AtomicBool,
     pub(crate) fail_write: std::sync::atomic::AtomicBool,
@@ -168,19 +198,28 @@ pub(crate) struct Memory {
     pub(crate) gate: std::sync::Mutex<Option<Gate>>,
 }
 #[cfg(test)]
+impl Memory {
+    fn slot(&self, slot: Slot) -> &std::sync::Mutex<Option<Vec<u8>>> {
+        match slot {
+            Slot::Granted => &self.value,
+            Slot::Restricted => &self.restricted,
+        }
+    }
+}
+#[cfg(test)]
 pub(crate) struct Gate {
     pub(crate) entered: std::sync::mpsc::Sender<()>,
     pub(crate) release: std::sync::mpsc::Receiver<()>,
 }
 #[cfg(test)]
 impl Keychain for std::sync::Arc<Memory> {
-    fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    fn read(&self, slot: Slot) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
         if self.fail_read.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("read failed".into());
         }
-        Ok(self.value.lock().unwrap().clone().map(Zeroizing::new))
+        Ok(self.slot(slot).lock().unwrap().clone().map(Zeroizing::new))
     }
-    fn write(&self, value: Option<&[u8]>) -> Result<(), String> {
+    fn write(&self, slot: Slot, value: Option<&[u8]>) -> Result<(), String> {
         let gate = self.gate.lock().unwrap().take();
         if let Some(gate) = gate {
             gate.entered.send(()).unwrap();
@@ -189,7 +228,7 @@ impl Keychain for std::sync::Arc<Memory> {
         if self.fail_write.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("write failed".into());
         }
-        *self.value.lock().unwrap() = value.map(<[u8]>::to_vec);
+        *self.slot(slot).lock().unwrap() = value.map(<[u8]>::to_vec);
         Ok(())
     }
     fn owed(&self) -> bool {

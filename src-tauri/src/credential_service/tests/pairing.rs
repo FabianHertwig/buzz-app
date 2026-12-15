@@ -542,14 +542,38 @@ async fn a_pairing_approved_with_the_grant_signs_posting_kinds() {
     }
 }
 
+fn saved(slot: &std::sync::Mutex<Option<Vec<u8>>>) -> Vec<Value> {
+    serde_json::from_slice(slot.lock().unwrap().as_ref().unwrap()).unwrap()
+}
+
+fn restarted(fixture: Fixture) -> Fixture {
+    drop(fixture.service);
+    Fixture {
+        service: service_over(
+            &fixture.host,
+            &fixture.identity,
+            &fixture.keychain,
+            &fixture.notices,
+            IdentityHost::fixture(),
+        ),
+        ..fixture
+    }
+}
+
+fn hex_digest(token: &str) -> String {
+    digest(token).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[tokio::test]
 async fn the_grant_is_saved_with_the_pairing_and_listed() {
     let fixture = fixture();
-    paired_with(&fixture, NOT_POSTING).await;
+    let refused = paired_with(&fixture, NOT_POSTING).await;
     paired_with(&fixture, POSTING).await;
-    let saved: Vec<Value> =
-        serde_json::from_slice(fixture.keychain.value.lock().unwrap().as_ref().unwrap()).unwrap();
-    let granted: Vec<_> = saved
+    let restricted = saved(&fixture.keychain.restricted);
+    assert_eq!(restricted.len(), 1);
+    assert_eq!(restricted[0]["posting"], json!(false));
+    assert_eq!(restricted[0]["digest"], hex_digest(&refused));
+    let granted: Vec<_> = saved(&fixture.keychain.value)
         .iter()
         .map(|record| record["posting"].clone())
         .collect();
@@ -560,6 +584,179 @@ async fn the_grant_is_saved_with_the_pairing_and_listed() {
         .map(|tool| serde_json::to_value(tool).unwrap()["posting"].clone())
         .collect();
     assert_eq!(listed, [json!(false), json!(true)]);
+}
+
+/// A paired-tool record as the 1.0.17 build reads and writes it: it has no
+/// `posting`, and drops one it finds.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OlderRecord {
+    id: String,
+    digest: String,
+    client: String,
+    relay: String,
+    created: u64,
+    last_used: u64,
+    approved_by: super::super::pairing::Approver,
+}
+
+/// The older build's whole use of the keychain: it reads and writes only the
+/// original item.
+struct OlderBuild<'a>(&'a Fixture);
+impl OlderBuild<'_> {
+    fn records(&self) -> Vec<OlderRecord> {
+        match self.0.keychain.value.lock().unwrap().as_ref() {
+            Some(bytes) => serde_json::from_slice(bytes).unwrap(),
+            None => Vec::new(),
+        }
+    }
+    fn save(&self, records: &[OlderRecord]) {
+        *self.0.keychain.value.lock().unwrap() =
+            (!records.is_empty()).then(|| serde_json::to_vec(records).unwrap());
+    }
+    fn find(&self, token: &str) -> Option<OlderRecord> {
+        let key = hex_digest(token);
+        self.records()
+            .into_iter()
+            .find(|record| record.digest == key)
+    }
+    fn touch(&self, token: &str) {
+        let key = hex_digest(token);
+        let mut records = self.records();
+        records
+            .iter_mut()
+            .find(|record| record.digest == key)
+            .unwrap()
+            .last_used += 1;
+        self.save(&records);
+    }
+}
+
+/// The token the older build is not given, and one it is.
+async fn paired_both(fixture: &Fixture) -> (String, String) {
+    let restricted = paired_with(fixture, NOT_POSTING).await;
+    let granted = paired_with(fixture, POSTING).await;
+    (restricted, granted)
+}
+
+#[tokio::test]
+async fn an_older_build_finds_no_restricted_token() {
+    let fixture = fixture();
+    let (restricted, granted) = paired_both(&fixture).await;
+    let older = OlderBuild(&fixture);
+    assert!(older.find(&restricted).is_none());
+    assert!(older.find(&granted).is_some());
+    let bytes = fixture.keychain.value.lock().unwrap().clone().unwrap();
+    assert!(!String::from_utf8(bytes)
+        .unwrap()
+        .contains(&hex_digest(&restricted)));
+}
+
+#[tokio::test]
+async fn an_older_build_lists_a_restricted_pairing_and_the_new_one_lists_it_once() {
+    let fixture = fixture();
+    let (restricted, _) = paired_both(&fixture).await;
+    assert_eq!(OlderBuild(&fixture).records().len(), 2);
+    let fixture = restarted(fixture);
+    assert_eq!(fixture.service.0.pairings.list().await.unwrap().len(), 2);
+    let reply = signs(&fixture, &restricted, POSTING_KINDS[0]).await;
+    assert_eq!(error(&reply), (StatusCode::FORBIDDEN, "denied"));
+}
+
+#[tokio::test]
+async fn a_restricted_pairing_stays_restricted_after_an_older_build_writes() {
+    let fixture = fixture();
+    let (restricted, granted) = paired_both(&fixture).await;
+    let older = OlderBuild(&fixture);
+    older.touch(&granted);
+    let fixture = restarted(fixture);
+    for kind in POSTING_KINDS {
+        let reply = signs(&fixture, &restricted, kind).await;
+        assert_eq!(error(&reply), (StatusCode::FORBIDDEN, "denied"), "{kind}");
+        let reply = signs(&fixture, &granted, kind).await;
+        assert_eq!(reply.0, StatusCode::OK, "{kind}: {}", reply.1);
+    }
+    for kind in NON_POSTING_KINDS {
+        let reply = signs(&fixture, &restricted, kind).await;
+        assert_eq!(reply.0, StatusCode::OK, "{kind}: {}", reply.1);
+    }
+    let listed = fixture.service.0.pairings.list().await.unwrap();
+    let listed: Vec<_> = listed
+        .iter()
+        .map(|tool| serde_json::to_value(tool).unwrap()["posting"].clone())
+        .collect();
+    assert_eq!(listed, [json!(false), json!(true)]);
+}
+
+#[tokio::test]
+async fn revoking_a_restricted_pairing_in_an_older_build_revokes_it() {
+    let fixture = fixture();
+    let (restricted, granted) = paired_both(&fixture).await;
+    let older = OlderBuild(&fixture);
+    let mut records = older.records();
+    records.retain(|record| record.digest == hex_digest(&granted));
+    older.save(&records);
+    let fixture = restarted(fixture);
+    let reply = ask(&fixture, &restricted, "describe", &[]).await;
+    assert_eq!(error(&reply), (StatusCode::UNAUTHORIZED, "revoked"));
+    assert!(fixture.keychain.restricted.lock().unwrap().is_none());
+    assert_eq!(fixture.service.0.pairings.list().await.unwrap().len(), 1);
+    assert_eq!(
+        ask(&fixture, &granted, "describe", &[]).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn an_older_build_revoking_every_pairing_revokes_restricted_ones() {
+    let fixture = fixture();
+    let (restricted, granted) = paired_both(&fixture).await;
+    OlderBuild(&fixture).save(&[]);
+    let fixture = restarted(fixture);
+    for token in [&restricted, &granted] {
+        let reply = ask(&fixture, token, "describe", &[]).await;
+        assert_eq!(error(&reply), (StatusCode::UNAUTHORIZED, "revoked"));
+    }
+    assert!(fixture.keychain.restricted.lock().unwrap().is_none());
+    assert!(fixture.keychain.value.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn an_anchor_without_its_restricted_pairing_is_dropped() {
+    let fixture = fixture();
+    let (restricted, granted) = paired_both(&fixture).await;
+    *fixture.keychain.restricted.lock().unwrap() = None;
+    let fixture = restarted(fixture);
+    let reply = ask(&fixture, &restricted, "describe", &[]).await;
+    assert_eq!(error(&reply), (StatusCode::UNAUTHORIZED, "revoked"));
+    let listed = fixture.service.0.pairings.list().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(OlderBuild(&fixture).records().len(), 1);
+    assert!(OlderBuild(&fixture).find(&granted).is_some());
+}
+
+#[tokio::test]
+async fn revoking_a_restricted_pairing_removes_its_anchor_and_record() {
+    let fixture = fixture();
+    let (restricted, _) = paired_both(&fixture).await;
+    let listed = fixture.service.0.pairings.list().await.unwrap();
+    let id = serde_json::to_value(&listed[0]).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fixture.service.0.pairings.revoke(&id).await.unwrap();
+    assert!(fixture.keychain.restricted.lock().unwrap().is_none());
+    assert_eq!(OlderBuild(&fixture).records().len(), 1);
+    let reply = ask(&fixture, &restricted, "describe", &[]).await;
+    assert_eq!(error(&reply), (StatusCode::UNAUTHORIZED, "revoked"));
+}
+
+#[tokio::test]
+async fn revoking_every_pairing_clears_both_items() {
+    let fixture = fixture();
+    paired_both(&fixture).await;
+    fixture.service.0.pairings.clear().await.unwrap();
+    assert!(fixture.keychain.restricted.lock().unwrap().is_none());
+    assert!(fixture.keychain.value.lock().unwrap().is_none());
 }
 
 /// Pairings saved before the grant existed carry no `posting`, and keep
