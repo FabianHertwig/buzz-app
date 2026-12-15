@@ -69,4 +69,4 @@ export function privateHistory(
 }
 
 export const HISTORY_WARNING =
-  "This chat can’t be made public because someone besides you and your agents has had access. Use Share a copy for one message.";
+  "This chat can’t be made public because someone besides you and your agents has been a member. Use Share a copy for one message.";

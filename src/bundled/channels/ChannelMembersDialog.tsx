@@ -144,8 +144,9 @@ const accessFilterLabel = (role: MemberRole | undefined) =>
     ? undefined
     : memberAccessLabel(role);
 
-const invitationWarning =
-  "They’ll be able to read the full history, including threads and Canvas. You won’t be able to make this chat Public or View only, even after you remove them.";
+const sharingLimit =
+  "You won’t be able to make this chat Public or View only, even after you remove them.";
+const invitationWarning = `They’ll be able to read the full history, including threads and Canvas. ${sharingLimit}`;
 
 const additionRoles = [
   {
@@ -1872,14 +1873,6 @@ export function ChannelMembersDialog({
     },
     [dm, memberActions, channel, session, ownership.owners, known],
   );
-  const grantsHistory = useCallback(
-    (change: MemberChange) =>
-      (change.expectedRole === "absent" || change.expectedRole === "writer") &&
-      change.role !== "remove" &&
-      change.role !== "writer" &&
-      privateReader(change.pubkey),
-    [privateReader],
-  );
   const changeMember = useCallback(
     async (change: MemberChange, signal: AbortSignal) => {
       if (
@@ -1908,13 +1901,8 @@ export function ChannelMembersDialog({
           }
           await memberActions.change(change, signal);
         } else await session.memberAdministration.run(channelId, change);
-        if (
-          grantsHistory(change) ||
-          (change.role === "remove" &&
-            change.expectedRole !== "writer" &&
-            channel?.visibility === "private" &&
-            privateReader(change.pubkey))
-        )
+        // The relay counts every membership, including post-only and removed members.
+        if (channel?.visibility === "private" && privateReader(change.pubkey))
           rememberPrivateHistory(session.scope, channelId);
         return !signal.aborted;
       } catch (error) {
@@ -1932,7 +1920,7 @@ export function ChannelMembersDialog({
         }
       }
     },
-    [memberActions, session, channelId, grantsHistory, channel, privateReader],
+    [memberActions, session, channelId, channel, privateReader],
   );
   const admit = useCallback(
     async (key: string) => {
@@ -2590,7 +2578,10 @@ export function ChannelMembersDialog({
               ? `${selectedName} becomes the owner of this ${place} and you'll become an admin. They can change your role, remove you or delete the ${place}. Only an owner can make you an owner again.`
               : (selectedAddition?.description ??
                 `Change access from ${memberAccessLabel(selection.expectedRole)} to ${memberAccessLabel(selection.role)}. ${selection.role === "admin" ? `Admins can manage this ${place} and its members.` : selection.role === "writer" ? `They can post in this ${place} but can't read it.` : `This changes what they can do in this ${place}.`}`)}
-            {grantsHistory(selection) && <> {invitationWarning}</>}
+            {(selection.expectedRole === "absent" ||
+              selection.expectedRole === "writer") &&
+              privateReader(selection.pubkey) &&
+              ` ${selection.role === "writer" ? sharingLimit : invitationWarning}`}
           </p>
         )
       ) : (

@@ -423,6 +423,9 @@ it.each([
     );
     const dialog = await screen.findByRole("dialog", { name: "Add member?" });
     expect(dialog).toHaveAccessibleDescription("Morgan");
+    expect(dialog).toHaveTextContent("even after you remove them");
+    if (role === "writer")
+      expect(dialog).not.toHaveTextContent("read the full history");
     expect(t.publish).not.toHaveBeenCalled();
     const add = within(dialog).getByRole("button", {
       name:
