@@ -802,9 +802,10 @@ test("identity menus preserve modal focus and addition returns focus only to its
     }
     await add.focus();
     await page.keyboard.press("Enter");
+    await page.getByRole("button", { name: "Share history" }).click();
     await page.evaluate(() => window.focusFixture.published);
     await expect(add).toHaveAttribute("aria-disabled", "true");
-    await expect(add).toBeFocused();
+    await expect(search).toBeFocused();
     if (moved) await dialog.getByRole("button", { name: "Close" }).focus();
     await page.evaluate(() => window.focusFixture.confirm());
     await expect(dialog.getByText("Morgan is in the channel.")).toBeVisible();
@@ -926,6 +927,7 @@ test("multiword candidate Add actions stay clickable", async ({ page }) => {
         ),
       ).toBe(true);
       await page.mouse.click(point.x, point.y);
+      await page.getByRole("button", { name: "Share history" }).click();
       await expect
         .poll(() => page.evaluate(() => window.focusFixture.additions.length))
         .toBe(1);
@@ -2148,6 +2150,18 @@ test("Solo adds an agent with pointer or Enter and retains the search focus", as
       await search.fill("Morgan");
       await search.press("Enter");
     } else await add.click();
+    // This library agent has no ownership proof.
+    const confirmation = page.getByRole("alertdialog", {
+      name: "Share full history?",
+    });
+    await expect(confirmation).toContainText("Morgan");
+    await expect(
+      confirmation.getByRole("button", { name: "Cancel" }),
+    ).toBeFocused();
+    expect(await page.evaluate(() => window.focusFixture.additions)).toEqual(
+      [],
+    );
+    await confirmation.getByRole("button", { name: "Share history" }).click();
     await expect(add).toHaveAttribute("aria-disabled", "true");
     await expect
       .poll(() => page.evaluate(() => window.focusFixture.additions.length))

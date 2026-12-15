@@ -75,6 +75,7 @@ import { MEDIA_TARGET_TAG, type ChannelMessage } from "../relay/contracts";
 import { useListedChannel } from "../relay/listed-channel";
 import { FileDropOverlay } from "./FileDropOverlay";
 import { useFileDrop } from "./use-file-drop";
+import { AlertDialog } from "../../shared/design-system/ui/AlertDialog";
 import { Button } from "../../shared/design-system/ui/Button";
 import { Checkbox } from "../../shared/design-system/ui/Checkbox";
 import { LoadingRegion } from "../../shared/design-system/ui/LoadingRegion";
@@ -156,6 +157,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
+import { currentVisibility } from "../solo/labels";
 import { fullSession, type ComposerSession } from "./composer-session";
 import { sendWithOwnerMentions } from "../relay/owner-mentions";
 import {
@@ -182,6 +184,7 @@ import styles from "./Messages.module.css";
 import { messageViewKey } from "./view-key";
 import { isEmojiOnly, usesLargeEmojiPresentation } from "./emoji-size";
 import {
+  hasDraftContent,
   legacyFollowupDraft,
   MAX_DRAFT_GIFS,
   mentionBoundary,
@@ -722,6 +725,27 @@ function sameAttachmentSelection(
     left.length === right.length &&
     left.every((item, index) => item.id === right[index]?.id)
   );
+}
+
+function draftAudience(session: ComposerSession, id: string) {
+  const chat = mentionChannel(session, id);
+  if (!chat || chat.channelType === "dm") return;
+  const visibility = currentVisibility(chat);
+  return visibility === "public"
+    ? ("public" as const)
+    : visibility === "private"
+      ? chat.members
+      : undefined;
+}
+
+function wider(
+  readers: readonly string[] | "public",
+  previous: readonly string[] | "public",
+) {
+  if (previous === "public" || readers === previous) return false;
+  if (readers === "public") return true;
+  const allowed = new Set(previous);
+  return readers.some((key) => !allowed.has(key));
 }
 
 function Composer({
@@ -1647,6 +1671,23 @@ function Composer({
         ...(gifs ? { gifs: next.gifs ?? gifs } : {}),
       });
     else next = restoreChatLinks(next);
+    // Preserve the audience across editor projections, reloads and thread drafts.
+    if (
+      source !== "prefill" &&
+      !editing.target &&
+      !replacingRef.current &&
+      !submission
+    ) {
+      const readers = hasDraftContent(next, attachments.store.snapshot().length)
+        ? (valueRef.current.privateReaders ?? draftAudience(session, channelId))
+        : undefined;
+      if (readers && readers !== "public")
+        next = { ...next, privateReaders: readers };
+      else if (next.privateReaders) {
+        next = { ...next };
+        delete next.privateReaders;
+      }
+    }
     if (
       source === "action" &&
       JSON.stringify(next) === JSON.stringify(valueRef.current)
@@ -2079,6 +2120,27 @@ function Composer({
   );
   const composerFiles = replacing ? scheduledFiles : attachments;
   const sentFiles = composerFiles.items;
+  // A file can be the entire draft. Persist its audience with the caption
+  // on the same empty/nonempty transition, never on upload progress.
+  const syncFileAudience = useEffectEvent(() => {
+    if (
+      !submission &&
+      !editing.target &&
+      !replacingRef.current &&
+      !accepted &&
+      !conflict &&
+      !hasDraftContent(valueRef.current)
+    )
+      saveDraft(valueRef.current);
+  });
+  const hasFiles = attachments.items.length > 0;
+  const hadFiles = useRef(false);
+  useLayoutEffect(() => {
+    if (hasFiles !== hadFiles.current) {
+      hadFiles.current = hasFiles;
+      syncFileAudience();
+    }
+  }, [hasFiles]);
   // The relay refuses a type only at upload, after the file's chip is shown.
   // Its notice names the files refused while this composer held them, until
   // dismissed. A file that arrives already refused is left to its chip: its
@@ -3788,7 +3850,19 @@ function Composer({
     return () => clearTimeout(timer);
   }, [sending, presented, pickReadPending]);
 
-  async function send(human = false, at?: number) {
+  const [widerAudience, setWiderAudience] = useState<{
+    human: boolean;
+    at: number | undefined;
+    draft: MentionDraft;
+    files: readonly { id: string }[];
+    readers: readonly string[] | "public";
+  }>();
+  const cancelAudience = useRef<HTMLButtonElement>(null);
+  async function send(
+    human = false,
+    at?: number,
+    consent?: typeof widerAudience,
+  ) {
     const broadcast = canBroadcast && alsoSendToChannel;
     const replaced = replacingRef.current;
     if (replaced) at = replaced.at;
@@ -4067,6 +4141,26 @@ function Composer({
           "Saved model and effort choices are still loading. Try sending again shortly.",
       );
       return;
+    }
+    const original = replaced ? undefined : valueRef.current.privateReaders;
+    const readers = original && draftAudience(session, channelId);
+    if (original) {
+      if (!readers) {
+        setError(
+          "Can’t verify who can read this draft. Refresh the chat before sending.",
+        );
+        return;
+      }
+      if (wider(readers, consent?.readers ?? original)) {
+        setWiderAudience({
+          human,
+          at,
+          draft: valueRef.current,
+          files: attachments.store.snapshot(),
+          readers,
+        });
+        return;
+      }
     }
     const savedRevision = revision.current;
     const retirementCursor = draftRetirementCursor(scope, draftKey);
@@ -4369,6 +4463,19 @@ function Composer({
           threadRootId ? (sourceRootId ?? threadRootId) : sent,
         );
       };
+      // Preparation, uploads and queued replies can outlive another
+      // membership change. Allow the additions approved by this send.
+      function checkAudience(sender: ComposerSession) {
+        if (!readers || readers === "public") return;
+        const latest = draftAudience(sender, channelId);
+        if (
+          !latest ||
+          (latest !== readers && wider(latest, [...readers, ...recipients]))
+        )
+          throw new Error(
+            "The audience changed. Review the draft and send again.",
+          );
+      }
       // Destination and content are fixed here; a background send never retargets.
       function publishNow(
         uploaded: readonly UploadedAttachment[],
@@ -4384,6 +4491,7 @@ function Composer({
       ) {
         if (compactingNow(recipients))
           throw new Error("Wait for compaction to finish, or interrupt it.");
+        checkAudience(sender);
         const publish = () =>
           sendWithOwnerMentions(
             sender,
@@ -4662,6 +4770,7 @@ function Composer({
                 throw new Error(
                   "Wait for compaction to finish, or interrupt it.",
                 );
+              checkAudience(host);
               return send.publish(recovery);
             },
             onSend: (id) => {
@@ -6124,6 +6233,51 @@ function Composer({
           )}
         </form>
       </ComposerDockSlot>
+      {presented && widerAudience && widerAudience.draft === value && (
+        <AlertDialog
+          title="Send to a wider audience?"
+          description={
+            widerAudience.readers === "public"
+              ? "Everyone in the community can now read this message. You started it in a private chat."
+              : "New members can now read this message. You started it before they joined."
+          }
+          initialFocus={cancelAudience}
+          finalFocus={() => (permitted.current ? input.current : false)}
+          onClose={() => setWiderAudience(undefined)}
+          actions={
+            <>
+              <Button
+                ref={cancelAudience}
+                onClick={() => setWiderAudience(undefined)}
+              >
+                Cancel
+              </Button>
+              <Button
+                variant="prominent"
+                onClick={() => {
+                  setWiderAudience(undefined);
+                  if (
+                    valueRef.current === widerAudience.draft &&
+                    sameAttachmentSelection(
+                      attachments.store.snapshot(),
+                      widerAudience.files,
+                    )
+                  )
+                    void send(
+                      widerAudience.human,
+                      widerAudience.at,
+                      widerAudience,
+                    );
+                }}
+              >
+                {widerAudience.at === undefined
+                  ? "Send anyway"
+                  : "Schedule anyway"}
+              </Button>
+            </>
+          }
+        />
+      )}
       {active && linkEdit && (
         <ComposerLinkDialog
           edit={linkEdit}

@@ -1,3 +1,4 @@
+import { privateHistory } from "../../features/solo/private-history";
 import { cachedRoster } from "../../features/relay/testing";
 // @vitest-environment jsdom
 import { SOLO_LABEL } from "../../features/solo/labels";
@@ -396,6 +397,8 @@ async function setup(
   else await screen.findByText("Carl (you)");
   return {
     user,
+    confirmHistory: () =>
+      user.click(screen.getByRole("button", { name: "Share history" })),
     trigger,
     agent,
     control,
@@ -1100,6 +1103,7 @@ it("shows the real rejection, keeps the query, and remembers only the successful
   t.fail("Only the owner can add this agent");
   const add = await t.search();
   await t.user.click(add);
+  await t.confirmHistory();
   await screen.findByText(/Only the owner can add this agent/);
   expect(screen.getByRole("searchbox")).toHaveValue("Morgan");
   const typed = pickerText("channel-members", "morgan");
@@ -1109,6 +1113,7 @@ it("shows the real rejection, keeps the query, and remembers only the successful
   ).toBeUndefined();
   t.fail("");
   await t.user.click(screen.getByRole("button", { name: /^Retry adding / }));
+  await t.confirmHistory();
   await screen.findByText("Morgan is in the channel.");
   expect(readSearchUsage(t.session.scope).pick(typed, new Set([key]))).toBe(
     key,
@@ -1279,6 +1284,7 @@ it.each(["name", "npub"] as const)(
     await t.user.click(
       await screen.findByRole("button", { name: /^Add glilienfeld/ }),
     );
+    await t.confirmHistory();
     await vi.waitFor(() =>
       expect(
         t.publish.mock.calls.some(([event]) =>
@@ -1349,6 +1355,7 @@ it("names a pasted key once a later search returns its new verified head", async
   await t.user.click(
     await screen.findByRole("button", { name: /^Add glilienfeld/ }),
   );
+  await t.confirmHistory();
   await vi.waitFor(() =>
     expect(
       t.publish.mock.calls.some(([event]) =>
@@ -1534,6 +1541,7 @@ it("searches outside the roster, prevents double submission, and moves confirmed
   const add = await t.search();
   t.hold();
   await t.user.click(add);
+  await t.confirmHistory();
   await vi.waitFor(() => expect(t.publish).toHaveBeenCalledOnce());
   expect(add).toHaveAttribute("aria-disabled", "true");
   await t.user.click(add);
@@ -1568,23 +1576,40 @@ it("sends a relay member search only from two typed characters", async () => {
   await act(() => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
   expect(searches()).toHaveLength(1);
 });
-it("highlights the first person not in the channel so Enter adds them once", async () => {
+it("selects a private reader on Enter and remembers confirmed access after removal", async () => {
   const t = await setup();
   const add = await t.search();
   const input = screen.getByRole("searchbox");
   expect(add.closest("[data-highlighted]")).not.toBeNull();
-  expect(screen.getByText("Morgan. Press Enter to add.")).toHaveAttribute(
+  expect(screen.getByText("Morgan. Press Enter to select.")).toHaveAttribute(
     "role",
     "status",
   );
-  t.hold();
   await t.user.keyboard("{Enter}");
-  await vi.waitFor(() => expect(t.publish).toHaveBeenCalledOnce());
+  const dialog = screen.getByRole("alertdialog");
+  expect(dialog).toHaveTextContent("Morgan");
+  expect(dialog).toHaveTextContent(
+    "full history, including threads and Canvas",
+  );
+  expect(dialog).toHaveTextContent("even after you remove them");
+  await vi.waitFor(() =>
+    expect(
+      within(dialog).getByRole("button", { name: "Cancel" }),
+    ).toHaveFocus(),
+  );
   await t.user.keyboard("{Enter}");
-  expect(t.publish).toHaveBeenCalledOnce();
-  await act(async () => t.release());
+  expect(t.publish).not.toHaveBeenCalled();
+  await vi.waitFor(() => expect(input).toHaveFocus());
+  await t.user.keyboard("{Enter}");
+  await t.confirmHistory();
   await screen.findByText("Morgan is in the channel.");
-  expect(input).toHaveFocus();
+  expect(t.publish).toHaveBeenCalledOnce();
+  act(() => t.replaceRoster([t.viewer.pubkey]));
+  await vi.waitFor(() => {
+    const channel = t.session.channels.list().channels[0];
+    expect(channel?.members).toEqual([t.viewer.pubkey]);
+    expect(privateHistory(t.session, channel)).toBe(true);
+  });
 });
 it("ranks a matching agent of yours by name and keeps the highlight on its row as it arrives", async () => {
   const t = await setup();
@@ -1883,6 +1908,7 @@ it.each(["pending", "failed"])(
         expect(add).toBeEnabled();
       }
       await t.user.click(add);
+      await t.confirmHistory();
       await screen.findByText("Morgan is in the channel.");
       expect(t.publish).toHaveBeenCalledOnce();
     } finally {
@@ -1895,6 +1921,7 @@ it("one refresh retries every failed data source and never replays a failed invi
   const t = await setup("stream", true);
   t.fail("Invitation denied");
   await t.user.click(await t.search());
+  await t.confirmHistory();
   await screen.findByText(/Invitation denied/);
   expect(
     screen.getByRole("button", { name: "Retry member data" }),
@@ -2281,6 +2308,7 @@ it("invites only through the separate Add button and leaves profile navigation a
   t.hold();
   try {
     await t.user.click(add);
+    await t.confirmHistory();
     await vi.waitFor(() => expect(t.publish).toHaveBeenCalledOnce());
     expect(onOpenLink).not.toHaveBeenCalled();
     await t.user.click(
@@ -2315,6 +2343,7 @@ it("keeps Add separate and usable when non-member profile navigation is declined
     screen.queryByRole("button", { name: /Open profile for Morgan/ }),
   ).not.toBeInTheDocument();
   await t.user.click(screen.getByRole("button", { name: /Add Morgan/ }));
+  await t.confirmHistory();
   await screen.findByText("Morgan is in the channel.");
   expect(t.publish).toHaveBeenCalledOnce();
   expect(onOpenLink).toHaveBeenCalledOnce();
@@ -2870,6 +2899,7 @@ it("adds a team's members not in the channel with one button", async () => {
   expect(within(teams).getByText("Ada, Cy")).toBeInTheDocument();
   await t.user.type(screen.getByRole("searchbox"), "ew");
   await t.user.click(screen.getByRole("button", { name: "Add team Crew" }));
+  await t.confirmHistory();
   await screen.findByText("Crew is in the channel.");
   const added = t.publish.mock.calls
     .map(([event]) => event)
@@ -2914,6 +2944,7 @@ it("groups a team's refusals with one reason into one alert whose Retry adds the
   const t = await teamSetup();
   t.fail("Invitation denied");
   await t.user.click(screen.getByRole("button", { name: "Add team Crew" }));
+  await t.confirmHistory();
   const refusals = () =>
     screen
       .getAllByRole("alert")
@@ -2924,6 +2955,7 @@ it("groups a team's refusals with one reason into one alert whose Retry adds the
   const retry = screen.getByRole("button", { name: "Retry adding Ada and Cy" });
   t.fail("");
   await t.user.click(retry);
+  await t.confirmHistory();
   expect(screen.getByRole("searchbox")).toHaveFocus();
   await vi.waitFor(() => expect(refusals()).toHaveLength(0));
   // One combined notice, instead of each retry announcing its own.
@@ -2938,6 +2970,7 @@ it("keeps only the still-refused member in the alert after a partial retry", asy
   const t = await teamSetup();
   t.fail("Invitation denied");
   await t.user.click(screen.getByRole("button", { name: "Add team Crew" }));
+  await t.confirmHistory();
   await screen.findByText(/^Ada and Cy: Invitation denied/);
   const base = t.publish.getMockImplementation();
   if (!base) throw new Error("Missing publish fixture");
@@ -2950,6 +2983,7 @@ it("keeps only the still-refused member in the alert after a partial retry", asy
   await t.user.click(
     screen.getByRole("button", { name: "Retry adding Ada and Cy" }),
   );
+  await t.confirmHistory();
   await screen.findByText(/^Cy: Invitation denied/);
   expect(
     screen
@@ -2970,6 +3004,7 @@ it("names three refused members and counts the rest", async () => {
   const t = await teamSetup(["Di", "Ada", "Cy", "Bo"]);
   t.fail("Invitation denied");
   await t.user.click(screen.getByRole("button", { name: "Add team Crew" }));
+  await t.confirmHistory();
   await screen.findByText(/^Ada, Bo, Cy, and 1 more: Invitation denied/);
   expect(
     screen.getByRole("button", {
@@ -2989,6 +3024,7 @@ it("shows a team's refusals with different reasons as separate alerts", async ()
   });
   t.fail("Invitation denied");
   await t.user.click(screen.getByRole("button", { name: "Add team Crew" }));
+  await t.confirmHistory();
   const refusals = () =>
     screen
       .getAllByRole("alert")
@@ -3078,9 +3114,7 @@ it("lets the Solo owner add an agent without sending a message", async () => {
   });
   expect(screen.queryByText(/Join this channel/)).not.toBeInTheDocument();
   expect(input).not.toHaveAttribute("aria-describedby");
-  expect(screen.getByRole("dialog")).toHaveAccessibleDescription(
-    /Design .*Inviting someone shares the full history/,
-  );
+  expect(screen.getByRole("dialog")).toHaveAccessibleDescription("");
   expect(
     screen.queryByRole("region", { name: "Not in this chat" }),
   ).toBeVisible();
@@ -3258,6 +3292,7 @@ it("gives Solo the channel invitation groups, ranking and independent four-row e
   await t.user.click(
     await screen.findByRole("button", { name: /^Add Helper saved 0/ }),
   );
+  await t.confirmHistory();
   await screen.findByText("Helper saved 0 added.");
   expect(
     readSearchUsage(t.session.scope).pick(
@@ -3381,6 +3416,7 @@ it("routes a Solo owner's person and agent additions through their own paths", a
   await t.user.click(
     await screen.findByRole("button", { name: /^Add Morgan/ }),
   );
+  await t.confirmHistory();
   await screen.findByText(/Morgan is in the chat\./);
   await t.user.clear(input);
   await t.user.type(input, "Fixture agent");
@@ -3495,6 +3531,7 @@ it.each([false, true])(
     const t = await setup("stream", true);
     t.fail("Invitation denied");
     await t.user.click(await t.search());
+    await t.confirmHistory();
     await screen.findByText(/Invitation denied/);
     const publishes = t.publish.mock.calls.length;
     const query = t.query.getMockImplementation();

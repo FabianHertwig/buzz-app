@@ -2762,6 +2762,11 @@ export function ChannelInventory({
       collapsed: sidebar.collapsed,
       toggle: sidebar.toggle,
       registerFrame: registerWorkspaceFrame,
+      // The composed row can move to a host section as soon as Share reads the roster.
+      share(id) {
+        const channel = queries.channels.get?.(id);
+        if (channel) openChatTool(channel, "share");
+      },
       newAction: workspaceNewAction,
     },
     dmPreviews: unreadDmPreviews,

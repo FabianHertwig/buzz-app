@@ -77,6 +77,7 @@ test("a native draft resumes in a plugin and starts one chat", async ({
         )?.event.tags,
     )
     .toContainEqual(["p", app.soloAgents[0].pubkey]);
+  await composer.fill("Before the audience changed");
   app.setChannelMetadata(id, [
     ["name", "A shared draft"],
     ["t", "stream"],
@@ -93,9 +94,26 @@ test("a native draft resumes in a plugin and starts one chat", async ({
   await expect(pill).toHaveCount(0);
   await message.hover();
   await expect(reply).toBeVisible();
+  await composer.press("Enter");
+  const warning = page.getByRole("alertdialog", {
+    name: "Send to a wider audience?",
+  });
+  await expect(warning).toContainText("Everyone in the community");
+  await warning.getByRole("button", { name: "Cancel" }).click();
+  await expect(composer).toHaveText("Before the audience changed");
+  const sentDraft = () =>
+    app.report.publications.filter(
+      ({ event }) => event.content === "Before the audience changed",
+    );
+  expect(sentDraft()).toHaveLength(0);
   await page.reload();
   await openPage(page, "Messages");
   await expect(published).toBeVisible();
+  await published.click();
+  await expect(composer).toHaveText("Before the audience changed");
+  await composer.press("Enter");
+  await warning.getByRole("button", { name: "Send anyway" }).click();
+  await expect.poll(sentDraft).toHaveLength(1);
   await expect
     .poll(
       () =>
@@ -180,11 +198,50 @@ for (const [visibility, section] of [
     expect(app.report.publications.some(({ event }) => event.kind === 9)).toBe(
       false,
     );
+    await firstSentence(page, app, tags);
     await page.reload();
     await openPage(page, "Messages");
     await expect(row).toBeVisible();
   });
 }
+
+async function firstSentence(page, app, tags) {
+  await expect(
+    page.locator("[data-message-composer] [role=textbox]:focus"),
+  ).toBeVisible();
+  await page.keyboard.type("Ready note");
+  await page.keyboard.press("Enter");
+  const events = (kind) =>
+    app.report.publications.filter(({ event }) => event.kind === kind);
+  await expect.poll(() => events(9).length).toBe(1);
+  expect(events(9007)).toHaveLength(1);
+  expect(events(9)[0].event.content).toBe("Ready note");
+  expect(events(9)[0].event.tags).toContainEqual(
+    tags.find(([key]) => key === "h"),
+  );
+}
+
+test("creating private from Public sends the first sentence only to that chat", async ({
+  page,
+  app,
+}) => {
+  await page.goto(app.origin);
+  await openPage(page, "Messages");
+  await clickSidebarHeadingAction(
+    page.getByRole("button", { name: "New public chat", exact: true }),
+  );
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("switch", { name: "Private" }).click();
+  await dialog.getByRole("button", { name: "Continue" }).click();
+  await dialog.getByRole("textbox", { name: "Name" }).fill("Private room");
+  await dialog.getByRole("button", { name: "Create channel" }).click();
+  await expect(dialog).toBeHidden();
+  const { tags } = app.report.publications.find(
+    ({ event }) => event.kind === 9007,
+  ).event;
+  expect(tags).toContainEqual(["visibility", "private"]);
+  await firstSentence(page, app, tags);
+});
 
 test.describe("custom chat sections", () => {
   test.use({ savedSidebar: true });

@@ -828,6 +828,38 @@ const outsideNotice = () =>
 const addSwitch = (name: string) =>
   screen.getByRole("switch", { name: `Add ${name} when I send` });
 
+it("holds a private draft for newly admitted readers and checks again on confirmation", async () => {
+  const h = mount();
+  const chat = {
+    id: "channel",
+    name: "General",
+    channelType: "stream" as const,
+    visibility: "private" as const,
+    members: [first.pubkey],
+  };
+  const list = { status: "ready" as const, channels: [chat] };
+  h.retarget({
+    session: {
+      ...h.session,
+      channels: { ...h.session.channels, list: () => list },
+    },
+  });
+  const input = h.input();
+  h.fill("For the original readers");
+  chat.members = [...chat.members, second.pubkey];
+  h.submit();
+  const confirm = () => screen.getByRole("button", { name: "Send anyway" });
+  expect(await screen.findByRole("alertdialog")).toHaveTextContent(
+    "New members",
+  );
+  chat.members = [...chat.members, "c".repeat(64)];
+  fireEvent.click(confirm());
+  expect(h.messages.send).not.toHaveBeenCalled();
+  expect(input).toHaveValue("For the original readers");
+  fireEvent.click(confirm());
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+});
+
 it("consumes a handled slash command without publishing it", async () => {
   const onCommand = vi.fn((command: string) =>
     command === "/leave" ? Promise.resolve(true) : false,

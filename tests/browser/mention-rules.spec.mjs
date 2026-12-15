@@ -195,7 +195,7 @@ test("in a private channel, Enter twice sends outside people as references, and 
   await expect(two).toBeChecked();
   await expect(two).toBeFocused();
   await expect(outside).toContainText(
-    "Outside Two will be added to this channel when you send. This channel is private, so they'll see its full history.",
+    "Outside Two will be added to this channel when you send. This channel is private, so they'll see its full history, including every thread and the Canvas.",
   );
   // Switched on, the chip reads as an ordinary mention again.
   const chips = input.locator(".inline-chip");

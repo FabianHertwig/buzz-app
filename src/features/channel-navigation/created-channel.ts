@@ -31,5 +31,8 @@ export function revealCreatedChannel(
   );
   clientMetrics.channelIntent(channelId, window.event);
   writeView(session.scope, "selected-channel", channelId);
-  void navigator.open({ version: 1, kind: "conversation", channelId, scope });
+  void navigator.open(
+    { version: 1, kind: "conversation", channelId, scope },
+    { focus: "composer" },
+  );
 }

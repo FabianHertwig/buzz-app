@@ -428,11 +428,6 @@ test("Solo sidebar shares working activity, keyboard preview and local panel nav
     document.documentElement.dataset.colorMode = "light";
   });
   await resize.press("Home");
-  const shared = await showSharedMark(page, app, alpha);
-  await page.mouse.move(0, 0);
-  await expectTrailingAlignment(alpha, badge);
-  // Pointer rows show one trailing status; working outranks Shared.
-  await expect(shared).toBeHidden();
   await alpha.press("Enter");
   await expect(alpha).toHaveAttribute("aria-current", "page");
   await page.keyboard.press("Escape");
@@ -456,7 +451,6 @@ test("Solo sidebar shares working activity, keyboard preview and local panel nav
   await action.hover();
   await expect(action).toHaveCSS("opacity", "1");
   await expect(badge).toBeVisible();
-  await expect(shared).toBeHidden();
   // Bare row actions keep standard artwork, unlike glyph-state toggles.
   await expect(action.locator("svg")).toHaveCSS("width", "16px");
   await expect(action.locator("svg")).toHaveCSS("height", "16px");
@@ -472,10 +466,6 @@ test("Solo sidebar shares working activity, keyboard preview and local panel nav
     return color;
   });
   await expect(alpha).toHaveCSS("color", selectedInk);
-  // The revealed menu takes the trailing slot; Shared stays hidden.
-  await expect(
-    page.locator(`[data-solo-menu-id="${id}"] [data-solo-shared]`),
-  ).toBeHidden();
   await action.click();
   // Base UI focuses the menu on the next frame. Escape before then leaves
   // focus on the trigger, and the menu keeps focus where it already is.
@@ -539,6 +529,15 @@ test("Solo sidebar shares working activity, keyboard preview and local panel nav
     page.getByRole("menuitem", { name: "Chat settings", exact: true }),
   ).toBeVisible();
   await page.keyboard.press("Escape");
+  // Sharing transfers this plugin row to the host's Group section.
+  const shared = await showSharedMark(page, app, alpha);
+  await expect(
+    sidebar
+      .locator('[data-sidebar-section="channels"]')
+      .locator(`[data-solo-destination-id="${id}"]`),
+  ).toBeVisible();
+  await expect(badge).toBeVisible();
+  await expect(shared).toBeHidden();
   app.observer(event("turn_completed"), key);
   await expect(badge).toHaveCount(0);
 });
@@ -875,9 +874,6 @@ test.describe("touch sidebar activity", () => {
     );
     await expect(menu).toHaveCSS("opacity", "1");
     await expectTrailingAlignment(row, badge, true);
-    const shared = await showSharedMark(page, app, row);
-    await expectTrailingAlignment(row, badge, true);
-    await expect(shared).toBeVisible();
     // Touch keeps adjacent actions and status aligned at wider layouts and
     // larger text too, without a hard-coded extra action-width offset.
     await page
@@ -907,6 +903,8 @@ test.describe("touch sidebar activity", () => {
     expect(after.x).toBeCloseTo(before.x, 1);
     expect(after.y).toBeCloseTo(before.y, 1);
     await expect(menu).toBeFocused();
+    const shared = await showSharedMark(page, app, row);
+    await expect(shared).toBeVisible();
   });
 });
 

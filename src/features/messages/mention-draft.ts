@@ -56,6 +56,8 @@ export type PendingMention = Readonly<{
   end: number;
 }>;
 export type MentionDraft = {
+  /** Local draft only. A send must check for newly admitted readers. */
+  privateReaders?: readonly string[];
   text: string;
   forward?: ForwardReference | null;
   /** Chat links staged above the editor; serialized with the caption. */
@@ -141,6 +143,10 @@ export function mentionDraft(value: unknown): MentionDraft {
     : record.sessionCards;
   return {
     text,
+    ...(Array.isArray(record.privateReaders) &&
+    record.privateReaders.every((key) => typeof key === "string")
+      ? { privateReaders: record.privateReaders }
+      : {}),
     ...("forward" in record
       ? { forward: forwardReference(record.forward) ?? null }
       : {}),

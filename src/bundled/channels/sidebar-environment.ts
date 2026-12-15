@@ -14,6 +14,7 @@ export type WorkspaceSidebarComposition = Readonly<{
   collapsed: readonly string[];
   toggle(section: string, open: boolean): void;
   registerFrame(section: string): () => void;
+  share?(id: string): void;
   newAction(
     workspace: string,
     name: string,

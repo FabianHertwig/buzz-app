@@ -44,6 +44,7 @@ export function NewGroupChat({
 }) {
   const input = useRef<HTMLInputElement>(null);
   const create = useRef<HTMLButtonElement>(null);
+  const [created, setCreated] = useState(false);
   const [open, setOpen] = useState(true);
   const [name, setName] = useState("");
   const [isPublic, setPublic] = useState(false);
@@ -131,8 +132,10 @@ export function NewGroupChat({
     if (current()) {
       const result = await navigator.open(
         conversationTarget(session.scope, id),
+        { focus: "composer" },
       );
       if (result.status !== "failed") {
+        setCreated(true);
         dismiss();
         return;
       }
@@ -155,11 +158,12 @@ export function NewGroupChat({
         <span aria-live="polite">
           {isPublic
             ? privacyConsequence("public")
-            : "Only members can read and post. Once another person joins a private chat, you can’t make it public, even if they leave."}
+            : "Only members can read and post. Once another person joins a private chat, you can’t make it public, even if they leave."}{" "}
+          Mention an agent to get a reply. Reply in its thread to continue.
         </span>
       }
       initialFocus={input}
-      finalFocus={finalFocus}
+      finalFocus={created ? false : finalFocus}
       actions={
         <>
           <Button onClick={dismiss}>{busy ? "Close" : "Cancel"}</Button>

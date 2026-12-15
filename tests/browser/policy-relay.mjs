@@ -329,6 +329,31 @@ export function policyRelay({
             );
           });
         }
+        // The first admin grant reads its receipt, ownership proof and roster together.
+        if (filters.length === 3 && filters[0].kinds?.includes(9000)) {
+          const strong = { limit: 1, consistency: "strong" };
+          expect(filters).toEqual([
+            {
+              ...strong,
+              kinds: [9000],
+              ids: [expect.any(String)],
+              authors: [viewer],
+            },
+            { ...strong, kinds: [0], authors: [expect.any(String)] },
+            {
+              ...strong,
+              kinds: [39002],
+              authors: [relayAuthor],
+              "#d": [expect.any(String)],
+            },
+          ]);
+          const community = communityOf(url);
+          for (const filter of filters)
+            report.queries.push({ community, filter, at: performance.now() });
+          return Response.json(
+            filters.flatMap((filter) => answer(community, filter)),
+          );
+        }
         if (filters.length === 2 && filters[1].kinds?.includes(13534)) {
           // Identity archive consent: the target's profile plus the relay roster.
           expect(filters).toEqual([

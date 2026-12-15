@@ -94,6 +94,8 @@ if that desktop app is up and running.
     with threads. **Continue writing** returns to the open draft.
     Each section’s **+** starts that kind of chat. **New group chat** lets you
     name a private chat and add people or agents before sending a message.
+    Group chats always have threads, even when you only add your agents.
+    Mention an agent to get a reply and continue in its thread.
     Turn on **Public** to let everyone in the community read the full history.
     You can still add people and agents when creating a public chat.
     **New public chat** opens channel creation with public access selected.
@@ -385,6 +387,9 @@ if that desktop app is up and running.
   without messages. The model picker beside Send changes the model for that
   chat. Sharing a chat with a channel shares its whole history.
   Select **Share** in the header or right-click a sidebar row and choose **Share**.
+  In a private chat, Enter selects a search result. Check the name before you
+  confirm **Share history**. They can read earlier messages, threads and Canvas.
+  If more people can now read a draft, Buzz asks before sending it.
   Participant avatars identify personal chats, a group with a lock means members
   only, and a globe means the community can read. **View only** allows reading.
   Choose **Public** for public participation. In older Solo chats, first choose

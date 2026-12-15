@@ -334,6 +334,7 @@ ctx.provide("communityReader", {
 // Channels needs Agents for its members/templates; this fixture has no agents.
 const noAgents = { status: "unavailable", agents: [], running: [], teams: [] };
 ctx.provide("agents", {
+  addInstructions() {},
   snapshot: () => noAgents,
   subscribe: () => () => {},
 });

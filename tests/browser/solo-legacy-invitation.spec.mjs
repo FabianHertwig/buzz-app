@@ -152,6 +152,7 @@ test("People Add retires a recorded then removed Solo invitation without replayi
       .getByRole("searchbox", { name: "Search people and channels" })
       .fill("Aria");
     await access.getByRole("button", { name: /^Add Aria / }).click();
+    await page.getByRole("button", { name: "Share history" }).click();
   };
 
   // The saved invitation may still arrive, so Add neither replays nor replaces it.
