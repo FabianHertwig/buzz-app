@@ -4253,6 +4253,45 @@ it("registers a stopper that interrupts the turn it is running", async () => {
   });
 });
 
+it("stops a request while the managed release read is pending", async () => {
+  const f = fixture();
+  const replacement = fixture();
+  const interruptible = vi.fn<NonNullable<Delivery["interruptible"]>>();
+  const readStarted = deferred<void>();
+  const releaseRead = deferred<boolean>();
+  f.launcher.runsOutdatedRelease.mockImplementation(async (process) => {
+    if (process !== f.process) return false;
+    readStarted.resolve();
+    return releaseRead.promise;
+  });
+  try {
+    f.runtime.warm();
+    await vi.waitFor(() => expect(servers(f)).toHaveLength(1));
+    f.spawn.mockImplementationOnce(replacement.spawn);
+    await f.runtime.run({ ...f.delivery("STOPPED_REQUEST"), interruptible });
+    await readStarted.promise;
+    const stop = interruptible.mock.calls[0]?.[0];
+    expect(stop).toBeDefined();
+    await stop?.();
+    await expect(f.workingUntil.mock.calls[0]?.[0]).resolves.toEqual({
+      ok: true,
+      stopped: true,
+    });
+    releaseRead.resolve(true);
+    await f.runtime.run(f.delivery("NEXT_REQUEST"));
+    await vi.waitFor(() => expect(replacement.starts()).toHaveLength(1));
+    expect(inputText(replacement.starts()[0])).toContain("NEXT_REQUEST");
+    expect(inputText(replacement.starts()[0])).not.toContain("STOPPED_REQUEST");
+    expect(f.starts()).toHaveLength(0);
+    await replacement.complete(0, "NEXT FINISHED");
+    expect(contents(f.publish)).toEqual(["NEXT FINISHED"]);
+  } finally {
+    releaseRead.resolve(true);
+    f.runtime.dispose();
+    replacement.runtime.dispose();
+  }
+});
+
 it("refuses to stop a request still waiting for its turn, and leaves the running turn alone", async () => {
   const f = fixture();
   const running = vi.fn<NonNullable<Delivery["interruptible"]>>();

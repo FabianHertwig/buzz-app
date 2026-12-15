@@ -355,6 +355,8 @@ type Lane = {
   steering: Promise<void>;
   /** How many of them are still being placed. */
   behind: number;
+  /** Work that has left the queue but has not started a native turn. */
+  admission?: { request: TextRequest; abort: AbortController };
   active?: Active;
   voice?: {
     server: Server;
@@ -1148,8 +1150,9 @@ export class CodexRuntime {
             request.current = () => false;
             request.answered(true);
           }
-      const active = entry.lanes.get(key)?.active;
-      if (active) await this.interrupt(entry, key, active.reply);
+      const lane = entry.lanes.get(key);
+      const request = lane?.active?.reply ?? lane?.admission?.request;
+      if (request) await this.interrupt(entry, key, request);
       return;
     }
     if (this.sessionState(agent, place) !== "idle")
@@ -3799,7 +3802,18 @@ export class CodexRuntime {
       request.answered(true);
       return Promise.resolve();
     }
-    const active = entry.lanes.get(key)?.active;
+    const lane = entry.lanes.get(key);
+    const active = lane?.active;
+    const admission = lane?.admission;
+    if (
+      admission?.request === request &&
+      (!active || active.finished || !active.requests.includes(request))
+    ) {
+      admission.abort.abort(new Error("The owner stopped the turn"));
+      request.current = () => false;
+      request.answered(true);
+      return Promise.resolve();
+    }
     if (!active?.requests.includes(request) || active.finished)
       return Promise.resolve();
     active.stopped = true;
@@ -3984,38 +3998,43 @@ export class CodexRuntime {
           request.answered();
           return;
         }
-        // Its model route chooses as the turn begins; messages behind it
-        // steer in on that choice.
-        if (request.route) {
-          let chosen: Awaited<ReturnType<NonNullable<Delivery["route"]>>>;
-          try {
-            chosen = await request.route();
-          } finally {
-            delete request.route;
-          }
-          if (!chosen) {
-            request.answered(true);
-            return;
-          }
-          if (chosen.model) request.model = chosen.model;
-          if (chosen.effort) request.effort = chosen.effort;
-          if (entry.abort.signal.aborted) {
-            request.failActivity("Codex was stopped");
-            return;
-          }
-          if (request.current && !request.current()) {
-            request.answered();
-            return;
-          }
-        }
+        const admission = new AbortController();
+        current.admission = { request, abort: admission };
         try {
-          await entry.after;
+          // Its model route chooses as the turn begins; messages behind it
+          // steer in on that choice.
+          if (request.route) {
+            let chosen: Awaited<ReturnType<NonNullable<Delivery["route"]>>>;
+            try {
+              chosen = await abortable(request.route(), admission.signal);
+            } finally {
+              delete request.route;
+            }
+            if (!chosen) {
+              request.answered(true);
+              return;
+            }
+            if (chosen.model) request.model = chosen.model;
+            if (chosen.effort) request.effort = chosen.effort;
+            if (entry.abort.signal.aborted) {
+              request.failActivity("Codex was stopped");
+              return;
+            }
+            if (request.current && !request.current()) {
+              request.answered();
+              return;
+            }
+          }
+          await abortable(entry.after, admission.signal);
           // A rerun waits for the retired Huddle seat to let go of the lane.
           while (await this.execute(request, key, current, entry, next))
             await current.voice?.rejectedSpeechClosing;
         } catch (error) {
+          if (admission.signal.aborted) return;
           request.failActivity(message(error));
           throw error;
+        } finally {
+          delete current.admission;
         }
       })
       // Messages that joined a turn that never began queue on their own.
@@ -4975,10 +4994,15 @@ export class CodexRuntime {
     let release!: () => void;
     const turnAbort = new AbortController();
     const voiceSignal = adopted !== undefined ? lane.voice?.signal : undefined;
+    const admission =
+      lane.admission?.request === request
+        ? lane.admission.abort.signal
+        : undefined;
     // No deadline of our own: a turn runs until Codex ends it.
     const signal = AbortSignal.any([
       entry.abort.signal,
       turnAbort.signal,
+      ...(admission ? [admission] : []),
       ...(request.unaddressed ? [request.unaddressed.signal] : []),
       ...(voiceSignal ? [voiceSignal] : []),
     ]);
@@ -4996,6 +5020,7 @@ export class CodexRuntime {
     }
     if (!use || signal.aborted) {
       use?.release();
+      if (admission?.aborted) return;
       // As a turn cancelled once started ends, without publishing.
       if (entry.abort.signal.aborted) request.failActivity("Codex was stopped");
       else {
