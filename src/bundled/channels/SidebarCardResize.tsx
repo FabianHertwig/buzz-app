@@ -663,6 +663,9 @@ export function SidebarCardResize({
                 const moving = room && Math.abs(velocity) > settleSpeed;
                 if (moving) {
                   exact += velocity * elapsed;
+                  // The last downward step can exceed the remaining scroll.
+                  if (velocity > 0 && pointerY <= startY)
+                    exact = Math.min(exact, roomBelow);
                   const pixel = window.devicePixelRatio || 1;
                   carried = Math.round(exact * pixel) / pixel;
                 } else velocity = 0;
