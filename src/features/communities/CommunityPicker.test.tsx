@@ -380,12 +380,13 @@ it("keeps the keyboard anchor when a synthesised contextmenu event re-enters the
       settingsCards={settingsCards}
     />,
   );
-  await waitFor(() => expect(h.read).toHaveBeenCalledTimes(1));
+  // Read on mount and again as the switcher opens.
+  await waitFor(() => expect(h.read).toHaveBeenCalledTimes(2));
   const target = button("Primary");
   target.focus();
   fireEvent.keyDown(target, { key: "F10", shiftKey: true });
   const menu = await screen.findByRole("menu", { name: "Actions for Primary" });
-  await waitFor(() => expect(h.read).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(h.read).toHaveBeenCalledTimes(3));
   expect(menu).toHaveAttribute("data-side", "right");
   // Chromium and Firefox synthesise a contextmenu event for Shift+F10 unless the
   // keydown is cancelled; Base UI turns it into a second open request. The
@@ -394,10 +395,10 @@ it("keeps the keyboard anchor when a synthesised contextmenu event re-enters the
   fireEvent.contextMenu(target, { clientX: 20, clientY: 20 });
   await act(async () => {});
   expect(menu).toHaveAttribute("data-side", "right");
-  expect(h.read).toHaveBeenCalledTimes(2);
+  expect(h.read).toHaveBeenCalledTimes(3);
   // A read scheduled by the re-entrant request would land after this flush.
   await act(async () => {});
-  expect(h.read).toHaveBeenCalledTimes(2);
+  expect(h.read).toHaveBeenCalledTimes(3);
   fireEvent.keyDown(document.activeElement ?? menu, { key: "Escape" });
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   await waitFor(() => expect(document.activeElement).toBe(target));
@@ -412,18 +413,19 @@ it("re-reads the roster for a keyboard open exactly as for a pointer open", asyn
       settingsCards={settingsCards}
     />,
   );
-  // The selected community's roster is read once on mount.
-  await waitFor(() => expect(h.read).toHaveBeenCalledTimes(1));
+  // The selected community's roster is read on mount and again as the
+  // switcher opens.
+  await waitFor(() => expect(h.read).toHaveBeenCalledTimes(2));
   const target = button("Primary");
   target.focus();
   fireEvent.keyDown(target, { key: "F10", shiftKey: true });
   const menu = await screen.findByRole("menu", { name: "Actions for Primary" });
-  await waitFor(() => expect(h.read).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(h.read).toHaveBeenCalledTimes(3));
   await within(menu).findByRole("menuitem", { name: "Invite to community" });
   fireEvent.keyDown(document.activeElement ?? menu, { key: "Escape" });
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   await openMenu("Primary");
-  await waitFor(() => expect(h.read).toHaveBeenCalledTimes(3));
+  await waitFor(() => expect(h.read).toHaveBeenCalledTimes(4));
 });
 
 it("returns focus after a pointer open to the field the right-click interrupted, not to the picker", async () => {

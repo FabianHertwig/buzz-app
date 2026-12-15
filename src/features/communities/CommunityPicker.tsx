@@ -183,6 +183,14 @@ export function CommunityPicker({
   );
   const invites = !!onOpenTarget && membershipAvailable;
   const role = useCommunityRole(invites ? session : undefined, client.viewer);
+  // Invite people trusts the role, so each later open re-reads the roster, as
+  // the row's right-click menu does; the role reads it once on mount.
+  const refreshRole = role.refresh;
+  const wasOpen = useRef(switcherOpen);
+  useEffect(() => {
+    if (switcherOpen && !wasOpen.current && invites) void refreshRole();
+    wasOpen.current = switcherOpen;
+  }, [switcherOpen, invites, refreshRole]);
   useEffect(() => communities.retainPresentation(), [communities]);
   const select = (id: string | null) => {
     setSwitcherOpen(false);
