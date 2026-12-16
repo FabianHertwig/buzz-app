@@ -27,7 +27,7 @@ test.use({
 test("archive confirmation returns focus on cancel and retains the conversation on completion", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.addInitScript(() =>
     localStorage.setItem("buzz-appearance.v1", "dark"),
   );
@@ -81,7 +81,6 @@ test("archive confirmation returns focus on cancel and retains the conversation 
   await expect(
     menu.getByText("Transfer ownership before leaving the channel."),
   ).toHaveCount(0);
-  await menu.screenshot({ path: testInfo.outputPath("lifecycle-menu.png") });
   await menu
     .getByRole("menuitem", { name: "Archive channel", exact: true })
     .click();
@@ -91,9 +90,6 @@ test("archive confirmation returns focus on cancel and retains the conversation 
   await expect(dialog).toBeVisible();
   const cancel = dialog.getByRole("button", { name: "Cancel" });
   await expect(cancel).toBeFocused();
-  await dialog.screenshot({
-    path: testInfo.outputPath("lifecycle-confirmation.png"),
-  });
   await dialog.getByRole("heading").click();
   await expect(dialog).toBeVisible();
   await page.mouse.click(8, 8);
@@ -705,7 +701,7 @@ test.describe("remote archive focus", () => {
     test(`remote archive preserves ${surface} focus and offers active unsent text for copying`, async ({
       page,
       app,
-    }, testInfo) => {
+    }) => {
       // Intercept only the OS clipboard boundary; the app uses its shared owner.
       await page.addInitScript(() => {
         window.copiedArchiveText = [];
@@ -827,9 +823,6 @@ test.describe("remote archive focus", () => {
                   .map((animation) => animation.finished.catch(() => {})),
               ),
             );
-            await page.screenshot({
-              path: testInfo.outputPath(`${surface}-archive-copy.png`),
-            });
             // The toast action remains reachable with the keyboard after handoff.
             await copy.focus();
             await copy.press("Enter");

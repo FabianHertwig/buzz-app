@@ -56,6 +56,10 @@ import {
   useUnreadFirstPreference,
 } from "../features/search/unread-first-preference";
 import {
+  setNewChannelsPrivatePreference,
+  useNewChannelsPrivatePreference,
+} from "../features/channels/new-channel-privacy-preference";
+import {
   setMessageSortPreference,
   useMessageSortPreference,
 } from "../features/search/message-sort-preference";
@@ -134,6 +138,7 @@ export function AppearanceSettings({
   const emoticons = useEmoticonPreference();
   const unreadFirst = useUnreadFirstPreference();
   const linksInBrowser = useOpenLinksInBrowser();
+  const newChannelsPrivate = useNewChannelsPrivatePreference();
   const messageSort = useMessageSortPreference();
   const clock = useClockPreference();
   const names = useNamePreference();
@@ -622,6 +627,33 @@ export function AppearanceSettings({
               description="An emoticon typed as its own word, such as :D or <3, becomes its emoji when you press Space or Enter."
               checked={emoticons.enabled}
               onCheckedChange={setEmoticonPreference}
+            />
+            <SwitchPreferenceRow
+              label="Start new channels as private"
+              description="New channel opens with Private turned on, so only members you add have access. You can still turn it off before creating a channel."
+              checked={newChannelsPrivate.enabled}
+              onCheckedChange={setNewChannelsPrivatePreference}
+              feedback={
+                newChannelsPrivate.unsaved && (
+                  <>
+                    <p role="alert">
+                      This choice is active, but could not be saved on this
+                      device.
+                    </p>
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() =>
+                        setNewChannelsPrivatePreference(
+                          newChannelsPrivate.enabled,
+                        )
+                      }
+                    >
+                      Retry saving channel privacy preference
+                    </Button>
+                  </>
+                )
+              }
             />
             <SwitchPreferenceRow
               label="Show unread first in search"

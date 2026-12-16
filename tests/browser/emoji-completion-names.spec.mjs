@@ -5,7 +5,7 @@ import { watchPageErrors } from "./page-errors.mjs";
 // Reuse the emoji fixture's real composer/provider with only its small catalog.
 test("truncated emoji names reveal their full value without taking composer focus", async ({
   page,
-}, testInfo) => {
+}) => {
   const errors = watchPageErrors(page);
   await page.route("**/emoji-media/**", (route) =>
     route.fulfill({
@@ -62,9 +62,6 @@ test("truncated emoji names reveal their full value without taking composer focu
         }),
       )
       .toBe(true);
-    await page.screenshot({
-      path: testInfo.outputPath(`emoji-name-${mode}-${width}.png`),
-    });
     await input.press("Escape");
     await expect(page.getByRole("listbox")).toHaveCount(0);
     await expect(tooltip).toHaveCount(0);

@@ -31,9 +31,6 @@ test("Move to saves a DM in a workspace and restores it there after reload", asy
   await expect(
     page.getByRole("menu", { name: "Actions for Alice Fixture" }),
   ).toBeVisible();
-  await page.screenshot({
-    path: test.info().outputPath("dm-move-row-menu.png"),
-  });
   const move = page.getByRole("menuitem", {
     name: "Move to",
     exact: true,
@@ -52,7 +49,6 @@ test("Move to saves a DM in a workspace and restores it there after reload", asy
   await expect(
     destinations.getByRole("menuitemradio", { name: "Direct messages" }),
   ).toHaveCount(0);
-  await page.screenshot({ path: test.info().outputPath("dm-move-menu.png") });
 
   const starSaved = page.waitForResponse((response) =>
     new URL(response.url()).pathname.endsWith("/sidebar-star"),

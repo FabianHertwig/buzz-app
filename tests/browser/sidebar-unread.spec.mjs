@@ -118,7 +118,7 @@ const heads = (app) =>
 test("DM hide control removes a row and a new message restores it", async ({
   page,
   app,
-}, info) => {
+}) => {
   await open(page, app);
   await showAllRows(page);
   const dm = row(page, "dm-030");
@@ -134,10 +134,7 @@ test("DM hide control removes a row and a new message restores it", async ({
       return { x: marker.x - row.x, y: marker.y - row.y };
     });
   const before = await badgePosition();
-  const container = dm.locator("xpath=ancestor::*[@data-channel-sidebar-row]");
-  await container.screenshot({ path: info.outputPath("dm-row-default.png") });
   await dm.hover();
-  await container.screenshot({ path: info.outputPath("dm-row-hover.png") });
   const after = await badgePosition();
   expect(after.x).toBeCloseTo(before.x, 0);
   expect(after.y).toBeCloseTo(before.y, 0);
@@ -301,9 +298,6 @@ test("edge controls follow scroll and reveal the nearest unread without selectio
   await page.evaluate(() => {
     document.documentElement.dataset.colorMode = "dark";
   });
-  await sidebar(page).screenshot({
-    path: info.outputPath("sidebar-unread-hierarchy.png"),
-  });
   await expect(cue(page, "below")).toBeVisible();
   await expect(cue(page, "below")).toHaveText(/\d+ unread$/);
   await expect(cue(page, "below").locator("..")).toHaveCSS("bottom", "12px");
@@ -330,9 +324,6 @@ test("edge controls follow scroll and reveal the nearest unread without selectio
   await expect(cue(page, "below")).toBeVisible();
   const before = heads(app).length;
   const size = await list(page).boundingBox();
-  await sidebar(page).screenshot({
-    path: info.outputPath("sidebar-unread-both.png"),
-  });
   await cue(page, "above").focus();
   await cue(page, "above").press("Enter");
   await expect.poll(() => inView(page, "dm-030")).toBe(true);
@@ -781,7 +772,7 @@ test.describe("DM preview wiring", () => {
   test("production sidebar wires 1:1 DM avatars and preserves their shape and overlap", async ({
     page,
     app,
-  }, info) => {
+  }) => {
     await page.setViewportSize({ width: 1440, height: 500 });
     await page.emulateMedia({ colorScheme: "dark" });
     await open(page, app);
@@ -890,9 +881,6 @@ test.describe("DM preview wiring", () => {
       .poll(async () => (await geometry()).horizontalGap)
       .toBeGreaterThanOrEqual(7);
     await expect(below.locator("..")).toHaveCSS("bottom", "12px");
-    await sidebar(page).screenshot({
-      path: info.outputPath("unread-centered.png"),
-    });
 
     await resize.press("Home");
     await expectCentered();
@@ -904,9 +892,6 @@ test.describe("DM preview wiring", () => {
     await expectReadable();
     await action.click({ trial: true });
     await below.click({ trial: true });
-    await sidebar(page).screenshot({
-      path: info.outputPath("unread-centered-compact.png"),
-    });
     await page.evaluate(() => {
       document.documentElement.style.fontSize = "200%";
     });

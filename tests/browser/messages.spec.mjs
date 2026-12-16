@@ -282,7 +282,7 @@ test("media review hands off the thread draft, contains focus and keeps narrow c
 
 test("shared thread UI auto-loads, follows live replies, retries and isolates retargeted drafts", async ({
   page,
-}, testInfo) => {
+}) => {
   const server = await createMessagesServer();
   const errors = watchPageErrors(page);
   try {
@@ -401,21 +401,6 @@ test("shared thread UI auto-loads, follows live replies, retries and isolates re
     );
     await page.evaluate(() => {
       document.documentElement.dataset.colorMode = "dark";
-    });
-    const evidence = testInfo.outputPath("human-agent-thread-avatars.png");
-    const agentBox = await threadAgentAvatar.boundingBox();
-    const panelBox = await panel.boundingBox();
-    if (!agentBox || !panelBox)
-      throw new Error("Missing avatar evidence bounds");
-    const top = Math.max(0, agentBox.y - panelBox.y - 36);
-    const bottom = agentBox.y + agentBox.height - panelBox.y + 72;
-    await panel.screenshot({
-      path: evidence,
-      clip: { x: 0, y: top, width: 440, height: bottom - top },
-    });
-    await testInfo.attach("human-agent-thread-avatars", {
-      path: evidence,
-      contentType: "image/png",
     });
     await expect(
       history.getByText("Rendered from an agent envelope", { exact: true }),
@@ -1265,9 +1250,6 @@ for (const privateSource of [false, true]) {
             await expect(notice).toBeVisible();
             const box = await notice.boundingBox();
             expect(box.x + box.width).toBeLessThanOrEqual(480);
-            await form.screenshot({
-              path: test.info().outputPath(`paste-notice-${mode}.png`),
-            });
           }
         }
         await form.getByRole("button", { name: "Send message" }).click();
