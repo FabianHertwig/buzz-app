@@ -39,6 +39,7 @@ import { reserveDirectMessageMentions } from "../messages/mention-admission";
 import {
   attachmentDraft,
   clearAttachmentDraft,
+  forgetAttachmentDraft,
   subscribeAttachmentDraftCounts,
   transferAttachmentDraft,
   MAX_ATTACHMENT_FILES,
@@ -1044,7 +1045,7 @@ async function finish(
     ) ||
       !live ||
       replaced);
-  if (edited && live && replaced) adoptSaved(keeping, draftKey, saved);
+  if (edited && live && replaced) adoptSaved(keeping, draftKey);
   // Its files leave this session with their saved copy, before the
   // acknowledgement, so a failed one leaves neither to return.
   if (!edited) {
@@ -1090,16 +1091,18 @@ const savedFiles = (saved: unknown) =>
 function savedChoice(saved: unknown, sent: readonly UploadedAttachment[]) {
   const files = savedFiles(saved);
   if (sameFiles(files, sent) || sameFiles(files, distinct(sent))) return "same";
-  const urls = new Set(sent.map((file) => file.url));
-  return files.every(({ uploaded }) => urls.has(uploaded?.url))
+  // The send's own by address and published name; a renamed one is not.
+  const own = new Set(sent.map((file) => `${file.url}\n${file.name}`));
+  return files.every(({ uploaded }) =>
+    own.has(`${uploaded?.url}\n${uploaded?.name}`),
+  )
     ? "partial"
     : "other";
 }
 /** Drops this session's copy of the files at `key` for the selection
  * another window saved there, so the next Send uses that selection. */
-function adoptSaved({ session, scope }: Keeping, key: string, saved: unknown) {
-  clearAttachmentDraft(session, `${scope}:${key}`);
-  writeView(scope, `${key}:files`, saved);
+function adoptSaved({ session, scope }: Keeping, key: string) {
+  forgetAttachmentDraft(session, `${scope}:${key}`);
 }
 /** Whether two drafts say the same, chat links included. */
 const sameDraft = (a: MentionDraft, b: MentionDraft) =>
@@ -1196,8 +1199,7 @@ function keepDraft(
     replaced
   ) {
     // This session's copy of the send loses to the selection saved since.
-    if (replaced && live.length > 0 && sameFiles(live, uploads))
-      adoptSaved(keeping, own, before);
+    if (replaced && sameFiles(live, uploads)) adoptSaved(keeping, own);
     return undefined;
   }
   const kept: Kept = {};

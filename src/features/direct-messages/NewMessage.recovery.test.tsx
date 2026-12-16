@@ -2380,33 +2380,45 @@ it("keeps a replacement photo saved in another window when an hour-old send read
   expect(readView(scope, `${own}:files`, [])).toEqual([replacement]);
 });
 
-it("sends the replacement photo saved in another window once a refused send is released", async () => {
-  const t = setup();
-  const f = await heldPhoto(t);
-  const own = `direct-message:draft:${other.pubkey}`;
-  const replacement = {
-    ...photo,
-    url: `https://relay.example/media/${"e".repeat(64)}.png`,
-    sha256: "e".repeat(64),
-  };
-  writeView(scope, `${own}:files`, [replacement]);
-  vi.useFakeTimers({ toFake: ["Date"] });
-  vi.setSystemTime(Date.now() + 60 * 60_000);
-  t.publish.mockRejectedValue(new PublishRejected(OLD_EVENT_NOT_FOUND));
-  t.mount(f.owner);
-  await waitFor(() =>
-    expect(t.records().some((item) => item.recovery)).toBe(false),
-  );
-  t.publish.mockResolvedValue();
-  await waitFor(() => expect(send()).toBeEnabled());
-  await t.user.click(send());
-  await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
-  const tags = t.publish.mock.lastCall?.[0].tags ?? [];
-  const urls = tags
-    .filter(([name]) => name === "imeta")
-    .flatMap((fields) => fields.filter((field) => field.startsWith("url ")));
-  expect(urls).toEqual([`url ${replacement.url}`]);
-});
+it.each([false, true])(
+  "sends the replacement photo saved in another window once a refused send is released (storage full: %s)",
+  async (full) => {
+    const t = setup();
+    const f = await heldPhoto(t);
+    const own = `direct-message:draft:${other.pubkey}`;
+    const replacement = {
+      ...photo,
+      url: `https://relay.example/media/${"e".repeat(64)}.png`,
+      sha256: "e".repeat(64),
+    };
+    writeView(scope, `${own}:files`, [replacement]);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 60 * 60_000);
+    t.publish.mockRejectedValue(new PublishRejected(OLD_EVENT_NOT_FOUND));
+    const setItem = Storage.prototype.setItem;
+    const writes = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(function (this: Storage, key: string, value: string) {
+        if (full && key.includes(":files")) throw new Error("Quota exceeded");
+        setItem.call(this, key, value);
+      });
+    t.mount(f.owner);
+    await waitFor(() =>
+      expect(t.records().some((item) => item.recovery)).toBe(false),
+    );
+    expect(readView(scope, `${own}:files`, [])).toEqual([replacement]);
+    writes.mockRestore();
+    t.publish.mockResolvedValue();
+    await waitFor(() => expect(send()).toBeEnabled());
+    await t.user.click(send());
+    await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
+    const tags = t.publish.mock.lastCall?.[0].tags ?? [];
+    const urls = tags
+      .filter(([name]) => name === "imeta")
+      .flatMap((fields) => fields.filter((field) => field.startsWith("url ")));
+    expect(urls).toEqual([`url ${replacement.url}`]);
+  },
+);
 
 it.each([false, true])(
   "saves both photos of a refused send whose second photo storage first refused (restarted: %s)",
@@ -2464,6 +2476,23 @@ it.each([false, true])(
     expect(readView<unknown[]>(scope, `${own}:files`, [])).toHaveLength(2);
   },
 );
+
+it("keeps a photo renamed since a refused send was made", async () => {
+  const t = setup();
+  const f = await heldPhoto(t);
+  f.owner.dispose();
+  const own = `direct-message:draft:${other.pubkey}`;
+  const renamed = { ...photo, name: "renamed.png" };
+  writeView(scope, `${own}:files`, [renamed]);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 60 * 60_000);
+  t.publish.mockRejectedValue(new PublishRejected(OLD_EVENT_NOT_FOUND));
+  attachable(t);
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  expect(readView(scope, `${own}:files`, [])).toEqual([renamed]);
+});
 
 it("clears a delivered draft that carried the same photo twice", async () => {
   const t = setup();

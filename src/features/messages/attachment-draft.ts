@@ -606,6 +606,13 @@ export function clearAttachmentDraft(session: ComposerSession, key: string) {
   if (owners?.get(key) === store) owners.delete(key);
 }
 
+/** Drops this session's copy of the uploaded files at `key`, leaving their
+ * saved copy, so the next use reads what is saved there. Only for a store
+ * whose files are all uploaded; local bytes would be lost. */
+export function forgetAttachmentDraft(session: ComposerSession, key: string) {
+  drafts.get(session)?.delete(key);
+}
+
 export function useAttachmentDraft(
   session: ComposerSession,
   key: string,
