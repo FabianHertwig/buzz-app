@@ -2,13 +2,22 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import type { ComponentProps } from "react";
 import { readyAgentChoices } from "../../features/agents/test-fakes";
 import type { MessageComposerProps } from "../../features/messages/MessageComposer";
 import type { Navigation } from "../../features/navigation/controller";
 import type { RelaySession } from "../../features/relay/session";
 import { createRelaySession } from "../../features/relay/session";
+import {
+  bounds,
+  keypair,
+  metadata,
+  roster,
+  signed,
+} from "../../features/relay/testing";
+import { PublishRejected } from "../../features/relay/outbox";
+import type { RelayEvent } from "../../features/relay/events";
 import { askWorkspaceId } from "../../features/solo/ask-workspace";
 import { registerAskSidePane } from "../../features/solo/ask-side-pane";
 import type { SoloDraft } from "../../features/solo/SoloDraft";
@@ -164,6 +173,78 @@ function fixture(recentCount = 0) {
   } as unknown as Navigation;
   return { session, navigation, assign };
 }
+
+it("shows a rejected Ask message and retries the original signed message", async () => {
+  const { session, navigation } = fixture();
+  const viewer = keypair(),
+    authority = keypair();
+  const publish = vi.fn(async (_event: RelayEvent) => {});
+  publish.mockRejectedValueOnce(new PublishRejected("Temporarily refused"));
+  const owner = createRelaySession(
+    {
+      viewer: viewer.pubkey,
+      relayAuthor: authority.pubkey,
+      scope: "https://ask.example",
+      media: () => undefined,
+      query: async (filters) =>
+        filters.some((f) => f.kinds?.includes(39002))
+          ? [
+              roster(authority, "second-chat", [viewer.pubkey]),
+              metadata(authority, "second-chat", "Second chat"),
+            ]
+          : filters.some((f) => f.kinds?.includes(9))
+            ? [
+                bounds(authority, "second-chat", "head", {
+                  has_more: false,
+                  next_cursor: null,
+                }),
+              ]
+            : [],
+      writer: { sign: async (event) => signed(viewer, event), publish },
+    },
+    { outboxStorage: { load: () => [], save() {} } },
+  );
+  onTestFinished(owner.dispose);
+  await owner.session.read([
+    { kinds: [39000, 39002], "#d": ["second-chat"], limit: 10 },
+  ]);
+  await owner.session.outbox?.ready();
+  owner.session.messages.send("second-chat", "Keep my question");
+  await waitFor(() =>
+    expect(owner.session.outbox?.snapshot()[0]?.delivery).toBe("failed"),
+  );
+  Object.assign(session, {
+    viewer: viewer.pubkey,
+    messages: owner.session.messages,
+    channels: {
+      ...session.channels,
+      ensure: owner.session.channels.ensure,
+      window: owner.session.channels.window,
+      subscribeWindow: owner.session.channels.subscribeWindow,
+    },
+  });
+  const user = userEvent.setup();
+  render(<AgentAsk session={session} navigation={navigation} />);
+  await user.click(screen.getByRole("button", { name: "Ask an agent" }));
+  await user.click(
+    screen.getByRole("button", { name: "Choose agent. Selected: First agent" }),
+  );
+  await user.click(screen.getByRole("button", { name: "Second agent" }));
+  await user.click(screen.getByRole("button", { name: "Second chat" }));
+  expect(await screen.findByText("Keep my question")).toBeVisible();
+  expect(
+    await screen.findByText("Couldn’t send this message."),
+  ).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(publish).toHaveBeenCalledTimes(2));
+  expect(publish.mock.calls[1]?.[0]).toEqual(publish.mock.calls[0]?.[0]);
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("button", { name: "Retry" }),
+    ).not.toBeInTheDocument(),
+  );
+  expect(screen.getByText("Keep my question")).toBeVisible();
+});
 
 it("keeps a temporary chat ongoing before filing it, and leaves it in Ask if that change is refused", async () => {
   const { session, navigation, assign } = fixture();

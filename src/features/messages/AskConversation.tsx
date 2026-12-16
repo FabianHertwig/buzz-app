@@ -54,6 +54,7 @@ import { MessageAttachments, useAttachmentGroups } from "./MessageAttachments";
 import { TypingIndicator } from "./TypingIndicator";
 import { MessageComposer } from "./MessageComposer";
 import { MessageMarkdown } from "./MessageMarkdown";
+import { DeliveryNotice } from "./DeliveryNotice";
 import { hostComposerProvenance } from "./mention-draft";
 import styles from "./Messages.module.css";
 
@@ -572,6 +573,7 @@ function AskMessage({
             onOpenLink={onOpenLink}
           />
         )}
+        {own && <DeliveryNotice row={row} retry={session.messages.retry} />}
       </motion.div>
     </div>
   );
