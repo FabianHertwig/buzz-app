@@ -27,14 +27,27 @@ export function CommunityAgents({
   name(pubkey: string): string;
 }) {
   const [state, setState] = useState<State>({ kind: "loading" });
+  const refresh = useRef<HTMLButtonElement>(null);
+  const more = useRef<HTMLButtonElement>(null);
+  // When a refusal or error removes the controls, return focus to the panel
+  // only if the user has not already moved elsewhere.
+  const actions = useCallback((node: HTMLDivElement | null) => {
+    if (!node) return;
+    return () => {
+      if (node.contains(document.activeElement))
+        node.closest<HTMLElement>('[role="tabpanel"]')?.focus();
+    };
+  }, []);
   const request = useRef<AbortController>(undefined);
   const load = useCallback(
     (previous?: CommunityAgentPage) => {
       request.current?.abort();
       const controller = new AbortController();
       request.current = controller;
-      setState(
-        previous ? { kind: "loading", page: previous } : { kind: "loading" },
+      setState((current) =>
+        current.kind === "ready"
+          ? { kind: "loading", page: current.page }
+          : { kind: "loading" },
       );
       void readCommunityAgents(
         community,
@@ -44,6 +57,13 @@ export function CommunityAgents({
       ).then(
         (result) => {
           if (controller.signal.aborted) return;
+          if (
+            result.kind === "ready" &&
+            !result.page.next_cursor &&
+            more.current &&
+            document.activeElement === more.current
+          )
+            refresh.current?.focus();
           if (result.kind === "ready" && previous) {
             setState({
               kind: "ready",
@@ -94,55 +114,59 @@ export function CommunityAgents({
           <Button onClick={() => load()}>Retry</Button>
         </div>
       )}
-      {state.kind === "ready" && !state.page.agents.length && (
-        <EmptyState
-          icon={<RobotIcon />}
-          title="No owner-linked agents"
-          action={<Button onClick={() => load()}>Refresh</Button>}
-        />
-      )}
-      {page && page.agents.length > 0 && (
+      {page && (
         <div className="flex flex-col items-start gap-4">
-          <ul
-            className={`${styles.members} w-full`}
-            aria-label="Community agents"
-          >
-            {page.agents.map((agent) => {
-              const label = labels.get(agent.pubkey) ?? agent.pubkey;
-              return (
-                <li key={agent.pubkey} className={styles.member}>
-                  <Avatar
-                    alt=""
-                    shape="squircle"
-                    fallback={agent.display_name || label}
-                    fallbackContent={<RobotIcon />}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <p
-                      className="m-0 truncate text-body-sm"
-                      title={agent.pubkey}
-                    >
-                      {agent.display_name
-                        ? `${agent.display_name} · ${label}`
-                        : label}
-                    </p>
-                    <p
-                      className="m-0 truncate text-caption text-muted"
-                      title={agent.owner_pubkey}
-                    >
-                      Owner: {name(agent.owner_pubkey)}
-                    </p>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-          <div className="flex gap-2">
-            <Button disabled={state.kind === "loading"} onClick={() => load()}>
+          {!page.agents.length ? (
+            <EmptyState icon={<RobotIcon />} title="No owner-linked agents" />
+          ) : (
+            <ul
+              className={`${styles.members} w-full`}
+              aria-label="Community agents"
+            >
+              {page.agents.map((agent) => {
+                const label = labels.get(agent.pubkey) ?? agent.pubkey;
+                return (
+                  <li key={agent.pubkey} className={styles.member}>
+                    <Avatar
+                      alt=""
+                      shape="squircle"
+                      fallback={agent.display_name || label}
+                      fallbackContent={<RobotIcon />}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p
+                        className="m-0 truncate text-body-sm"
+                        title={agent.pubkey}
+                      >
+                        {agent.display_name
+                          ? `${agent.display_name} · ${label}`
+                          : label}
+                      </p>
+                      <p
+                        className="m-0 truncate text-caption text-muted"
+                        title={agent.owner_pubkey}
+                      >
+                        Owner: {name(agent.owner_pubkey)}
+                      </p>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          <div ref={actions} className="flex gap-2">
+            <Button
+              ref={refresh}
+              focusableWhenDisabled
+              disabled={state.kind === "loading"}
+              onClick={() => load()}
+            >
               Refresh
             </Button>
             {page.next_cursor && (
               <Button
+                ref={more}
+                focusableWhenDisabled
                 disabled={state.kind === "loading"}
                 onClick={() => load(page)}
               >

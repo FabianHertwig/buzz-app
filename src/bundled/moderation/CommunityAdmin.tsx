@@ -794,14 +794,12 @@ function MembershipContent({
         <section
           role="tabpanel"
           id="membership-agents-panel"
+          tabIndex={-1}
           aria-labelledby="membership-agents-panel-tab"
         >
-          {locked ? (
+          {stale ? null : refreshing ? (
             <p role="status" className="text-body-sm">
-              {stale
-                ? "Could not confirm community access."
-                : "Checking community access…"}
-              {stale && <Button onClick={retry}>Retry</Button>}
+              Checking community access…
             </p>
           ) : active() ? (
             <CommunityAgents

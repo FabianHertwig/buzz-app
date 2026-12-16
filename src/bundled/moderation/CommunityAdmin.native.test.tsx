@@ -732,6 +732,7 @@ it("shows the desktop agent directory separately and clears it when access is re
 
   await user.click(screen.getByRole("button", { name: "Show more" }));
   expect(await screen.findByText(/no longer have access/)).toBeVisible();
+  expect(screen.getByRole("tabpanel", { name: "Agents" })).toHaveFocus();
   expect(screen.queryByText(/^Scout · /)).toBeNull();
   await user.click(screen.getByRole("tab", { name: "Members" }));
   expect(shownRole(admin)).toBe("Admin");
@@ -789,4 +790,70 @@ it("discards a late agent page after the community and viewer change", async () 
   await act(async () => resolvePage(directoryResponse([late])));
   expect(screen.queryByText(/^Late agent · /)).toBeNull();
   expect(screen.queryByText("No owner-linked agents")).toBeNull();
+});
+
+it("keeps keyboard focus across refresh and the last page, then offers one retry for a stale roster", async () => {
+  const user = userEvent.setup();
+  const first = directoryRow("Scout");
+  const last = directoryRow("Guide", "6".repeat(64));
+  const fixture = relay(owner);
+  let finish!: (page: ReturnType<typeof directoryResponse>) => void;
+  vi.mocked(invoke)
+    .mockResolvedValueOnce(directoryResponse([first], first.pubkey))
+    .mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+  render(
+    <CommunityAdmin
+      relay={fixture.relay}
+      active={() => true}
+      selectedMethod="agents"
+    />,
+  );
+  const refresh = await screen.findByRole("button", { name: "Refresh" });
+  refresh.focus();
+  await user.keyboard("{Enter}");
+  expect(refresh).toHaveFocus();
+  await act(async () => finish(directoryResponse([first], first.pubkey)));
+  expect(refresh).toHaveFocus();
+  await user.tab();
+  const more = screen.getByRole("button", { name: "Show more" });
+  expect(more).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(more).toHaveFocus();
+  await act(async () => finish(directoryResponse([last])));
+  expect(await screen.findByText(/^Guide · /)).toBeVisible();
+  expect(refresh).toHaveFocus();
+  fixture.read.mockRejectedValueOnce(new Error("offline"));
+  act(() => fixture.emit());
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+  expect(screen.queryByRole("list", { name: "Community agents" })).toBeNull();
+});
+
+it("allows retry after a proxy refusal and respects a shared API pause", async () => {
+  const fixture = relay(owner, "https://paused.example");
+  const user = userEvent.setup();
+  vi.mocked(invoke)
+    .mockResolvedValueOnce({ status: 403, body: "<html>Proxy error</html>" })
+    .mockResolvedValueOnce({
+      status: 429,
+      headers: { "retry-after": "60" },
+      body: JSON.stringify({ error: { code: "rate_limited" } }),
+    })
+    .mockResolvedValue(directoryResponse([directoryRow("Scout")]));
+  render(
+    <CommunityAdmin
+      relay={fixture.relay}
+      active={() => true}
+      selectedMethod="agents"
+    />,
+  );
+  await user.click(await screen.findByRole("button", { name: "Retry" }));
+  await user.click(await screen.findByRole("button", { name: "Retry" }));
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(vi.mocked(invoke)).toHaveBeenCalledTimes(2);
 });

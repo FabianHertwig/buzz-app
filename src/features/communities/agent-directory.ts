@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import { activityFailure } from "../relay/activity-api";
+import { admitSignedRequest } from "../relay/transport";
 import { communityDestination } from "./destination";
 
 export type CommunityAgent = {
@@ -64,19 +66,36 @@ export async function readCommunityAgents(
   after?: string,
 ): Promise<CommunityAgentResult> {
   signal.throwIfAborted();
-  const response = await invoke<{
-    status: number;
-    body: string;
-  } | null>("relay_community_agents", {
-    community: communityDestination(community).url,
+  const origin = communityDestination(community).url;
+  const response = await admitSignedRequest(
+    origin,
     viewer,
-    after: after ?? null,
-  });
+    async () => {
+      signal.throwIfAborted();
+      const result = await invoke<{
+        status: number;
+        headers: Record<string, string>;
+        body: string;
+      } | null>("relay_community_agents", {
+        community: origin,
+        viewer,
+        after: after ?? null,
+      });
+      if (!result) return new Response(null, { status: 404 });
+      return new Response(result.body, {
+        status: result.status,
+        headers: result.headers,
+      });
+    },
+    signal,
+    activityFailure,
+    "read",
+  );
   signal.throwIfAborted();
-  if (!response || response.status === 404) return { kind: "unavailable" };
+  if (response.status === 404) return { kind: "unavailable" };
   if (response.status === 401 || response.status === 403)
     return { kind: "denied" };
   if (response.status !== 200)
     throw new Error("The community agent directory could not be read");
-  return { kind: "ready", page: page(JSON.parse(response.body), after) };
+  return { kind: "ready", page: page(await response.json(), after) };
 }

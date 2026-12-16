@@ -32,27 +32,32 @@ async fn read(
     if host.viewer().await? != viewer {
         return Err("Community identity changed".into());
     }
-    let assertion = evidence(host, Some(fi), &url).await?;
-    // A role refusal for this directory says nothing about ordinary community
-    // access, so do not send it to the shared relay-refusal observer.
-    let result = send_authorized(
-        host,
-        AuthorizationContext {
-            fi: Some(fi),
-            assertion: assertion.as_ref(),
-            expected_viewer: Some(viewer),
-        },
-        url,
-        "GET",
-        None,
-        true,
-        MAX_BODY,
-    )
-    .await?;
+    let result = async {
+        let assertion = evidence(host, Some(fi), &url).await?;
+        send_authorized(
+            host,
+            AuthorizationContext {
+                fi: Some(fi),
+                assertion: assertion.as_ref(),
+                expected_viewer: Some(viewer),
+            },
+            url.clone(),
+            "GET",
+            None,
+            true,
+            MAX_BODY,
+        )
+        .await
+    }
+    .await;
     if host.viewer().await? != viewer {
         return Err("Community identity changed".into());
     }
-    Ok(Some(result))
+    // Losing the directory role alone does not end community access.
+    if super::community_refusal(&result) == Some("sign-in") {
+        super::observe_refusal(&url, &result);
+    }
+    result.map(Some)
 }
 
 #[tauri::command]
@@ -149,6 +154,7 @@ mod tests {
             reply("200 OK", &discovery(version, "/buzz/v1")),
             reply("200 OK", r#"{"agents":[],"next_cursor":null}"#),
             reply("403 Forbidden", "authorization denied\n"),
+            reply("403 Forbidden", "evidence rejected\n"),
         ]);
         let read_as = |viewer, after| read(&community.host, &community.fi, address, viewer, after);
         for unadvertised in ["missing capability", "unknown version", "wrong base path"] {
@@ -160,14 +166,24 @@ mod tests {
         assert_eq!(read_as(&viewer, None).await.unwrap().unwrap().status, 200);
         assert!(read_as(&other_viewer, Some(&cursor)).await.is_err());
         assert!(read_as(&viewer, Some("key&unsafe")).await.is_err());
-        assert_eq!(
-            read_as(&viewer, Some(&cursor))
-                .await
-                .unwrap()
-                .unwrap()
-                .status,
-            403
-        );
+        let mut refusals = super::super::refusals().subscribe();
+        for _ in 0..2 {
+            assert_eq!(
+                read_as(&viewer, Some(&cursor))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                403
+            );
+        }
+        let mut observed = Vec::new();
+        while let Ok(event) = refusals.try_recv() {
+            if event.community == community.origin.origin().ascii_serialization() {
+                observed.push(event.refusal);
+            }
+        }
+        assert_eq!(observed, ["sign-in"]);
 
         let heads = server.heads().await;
         assert!(heads[..4].iter().all(|head| head.starts_with("GET / ")));
@@ -176,9 +192,10 @@ mod tests {
             .all(|head| !head.lines().any(|line| line.starts_with("authorization:"))));
         let with_cursor = format!("/buzz/v1/community/agents?after={cursor}");
         let mut event_ids = Vec::new();
-        for (head, path) in heads[4..]
-            .iter()
-            .zip(["/buzz/v1/community/agents", &with_cursor])
+        for (head, path) in
+            heads[4..]
+                .iter()
+                .zip(["/buzz/v1/community/agents", &with_cursor, &with_cursor])
         {
             assert!(head.starts_with(&format!("GET {path} ")), "{head}");
             community.assert_carried(head);
