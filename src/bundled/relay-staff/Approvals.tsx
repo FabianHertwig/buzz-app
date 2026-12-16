@@ -150,6 +150,9 @@ function Pending({
   busy: boolean;
   onDecide(route: Decision["route"]): void;
 }) {
+  // Approving a rename needs the second operator's signed kind:9002, which
+  // only the CLI can supply.
+  const cliOnly = command.kind === "channel_rename";
   return (
     <li>
       <SettingsGroup>
@@ -164,22 +167,24 @@ function Pending({
           trailing={
             canMutate && (
               <span className="flex items-center gap-1">
-                <Button
-                  size="sm"
-                  variant="prominent"
-                  aria-label={`Approve ${summary}`}
-                  disabled={mine || busy}
-                  focusableWhenDisabled={mine || undefined}
-                  title={
-                    mine
-                      ? "You proposed this. Another operator must approve it."
-                      : undefined
-                  }
-                  loading={working === "approveCommand"}
-                  onClick={() => onDecide("approveCommand")}
-                >
-                  Approve
-                </Button>
+                {!cliOnly && (
+                  <Button
+                    size="sm"
+                    variant="prominent"
+                    aria-label={`Approve ${summary}`}
+                    disabled={mine || busy}
+                    focusableWhenDisabled={mine || undefined}
+                    title={
+                      mine
+                        ? "You proposed this. Another operator must approve it."
+                        : undefined
+                    }
+                    loading={working === "approveCommand"}
+                    onClick={() => onDecide("approveCommand")}
+                  >
+                    Approve
+                  </Button>
+                )}
                 <Button
                   size="sm"
                   variant="ghost"
@@ -194,6 +199,14 @@ function Pending({
             )
           }
         />
+        {cliOnly && (
+          <p className="py-2 text-body-sm text-secondary">
+            Approve with{" "}
+            <code className="select-all">
+              buzz operator approve {command.id}
+            </code>
+          </p>
+        )}
         <div className="py-2 text-body-sm">
           <Person
             pubkey={command.proposed_by}

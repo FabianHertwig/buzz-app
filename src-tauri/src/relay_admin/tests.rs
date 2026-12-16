@@ -2265,6 +2265,7 @@ async fn command_answers_settle_only_when_they_echo_the_request() {
 
 #[tokio::test]
 async fn command_refusals_and_dual_control_are_definite_rejections() {
+    let nested = |code: &str| beta_error("409 Conflict", code, false);
     let flat = |code: &str| {
         reply(
             "409 Conflict",
@@ -2283,13 +2284,13 @@ async fn command_refusals_and_dual_control_are_definite_rejections() {
     let cases: Vec<(&StaffRequest, Reply, Category, Option<&str>)> = vec![
         (
             &approve,
-            flat("same_signer"),
+            nested("same_signer"),
             Category::Rejected,
             Some("same_signer"),
         ),
         (
             &approve,
-            flat("cancelled"),
+            nested("cancelled"),
             Category::Rejected,
             Some("cancelled"),
         ),
@@ -2301,21 +2302,34 @@ async fn command_refusals_and_dual_control_are_definite_rejections() {
         ),
         (
             &put,
-            flat("dual_control_required"),
+            nested("dual_control_required"),
             Category::Rejected,
             Some("dual_control_required"),
         ),
         (
             &start,
-            flat("dual_control_required"),
+            nested("dual_control_required"),
             Category::Rejected,
             Some("dual_control_required"),
         ),
-        // Only the dual-control code, and only where the relay sends it.
-        (&put, flat("conflict"), Category::Ambiguous, None),
+        (
+            &approve,
+            nested("command_id_reused"),
+            Category::Rejected,
+            Some("command_id_reused"),
+        ),
+        // The flat form is not the admin host's envelope, and a paused
+        // control answers only a control refusal.
+        (&approve, flat("same_signer"), Category::Ambiguous, None),
+        (
+            &put,
+            flat("dual_control_required"),
+            Category::Ambiguous,
+            None,
+        ),
         (
             &pause,
-            flat("dual_control_required"),
+            nested("dual_control_required"),
             Category::Ambiguous,
             None,
         ),

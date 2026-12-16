@@ -1826,6 +1826,34 @@ it("Approvals lists pending commands; only another operator's can be approved", 
   ]);
 });
 
+it("a pending channel rename is approved from the CLI, not the app", async () => {
+  const rename = pendingCommand({
+    id: "2a6c9f3e-4d2b-4d8f-8b54-3c7e1e2f0b22",
+    kind: "channel_rename",
+    intent: {
+      community_host: "c.example",
+      expected_name: "old",
+      new_name: "new",
+    },
+    proposed_by: "c".repeat(64),
+  });
+  routes.probe = () => probe({ role: "operator", canStaff: true });
+  routes.listCommands = () => ok({ signers: 2, commands: [rename] });
+  mount();
+  fireEvent.click(await screen.findByRole("tab", { name: "Approvals" }));
+  const summary = 'Rename "old" to "new" on c.example';
+  expect(await screen.findByText(summary)).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: `Approve ${summary}` }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.getByText(`buzz operator approve ${rename.id}`),
+  ).toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: `Cancel ${summary}` }),
+  ).toBeEnabled();
+});
+
 it("operator changes without a request id start fresh each time", async () => {
   routes.probe = () => probe({ role: "operator", canStaff: true });
   routes.listOperators = () => ok([]);
