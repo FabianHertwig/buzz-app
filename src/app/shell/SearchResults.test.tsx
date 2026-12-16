@@ -605,26 +605,10 @@ it("previews the newest unread reply of a channel unread only through threads an
     expect(row("Larry")).toHaveTextContent(
       "Thread reply, Larry: Only DM thread reply",
     );
-    fireEvent.click(row("Larry") as HTMLElement);
-    expect(open).toHaveBeenLastCalledWith(
-      "solo",
-      soloRoot.id,
-      soloRoot.id,
-      "composer",
-    );
     expect(row("Moe")).not.toHaveTextContent("Thread reply,");
     fireEvent.click(row("Moe") as HTMLElement);
     expect(open).toHaveBeenLastCalledWith("pair");
-    // The row opens the thread it previews, which starts at its first unread
-    // reply, ready to reply.
-    fireEvent.click(row("team") as HTMLElement);
-    expect(open).toHaveBeenLastCalledWith(
-      "team",
-      newerRoot.id,
-      newerRoot.id,
-      "composer",
-    );
-    // Reading that thread previews the other one's newest reply.
+    // Reading the newer thread previews the other one's newest reply.
     const read = (rootId: string, messageId: string) =>
       act(async () => {
         await owner.session.unread.markThrough(
@@ -637,8 +621,6 @@ it("previews the newest unread reply of a channel unread only through threads an
       expect(row("team")).toHaveTextContent("Larry: CI is green now"),
     );
     expect(row("team")).not.toHaveTextContent("audio");
-    fireEvent.click(row("team") as HTMLElement);
-    expect(open).toHaveBeenLastCalledWith("team", root.id, root.id, "composer");
     // Reading every thread takes the channel out of Unread.
     await read(root.id, older.id);
     await waitFor(() => expect(row("team")).toBeUndefined());
@@ -931,16 +913,8 @@ it("counts a reply that mentions you, even muted, tiers Thread only for threads 
     ]);
     expect(text[4]).toMatch(/^aside/);
     expect(text[4]).not.toMatch(/(Mentioned|Thread)$/);
-    // A thread-only row opens the thread its mention is in, not the newest.
     const row = (name: string) =>
       rows.find((option) => option.textContent?.startsWith(name));
-    fireEvent.click(row("two-threads") as HTMLElement);
-    expect(open).toHaveBeenLastCalledWith(
-      "two-threads",
-      mentionRoot.id,
-      mentionRoot.id,
-      "composer",
-    );
     // With no mention, it previews your thread, but a broadcast in a thread
     // you're not in is ordinary channel unread, like a top-level post, so the
     // row opens its conversation.

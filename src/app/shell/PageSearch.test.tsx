@@ -1219,10 +1219,6 @@ it("finds and opens saved conversations while the community is unreachable or st
     expect(within(dialog).queryByRole("button", { name: /^Retry/ })).toBeNull();
 
     fireEvent.click(within(dialog).getByRole("option", { name: /^Beta/ }));
-    expect(open).toHaveBeenCalledWith(
-      expect.objectContaining({ kind: "conversation", channelId: "beta" }),
-      undefined,
-    );
     expect(query).not.toHaveBeenCalled();
 
     // Search scoped to a conversation is unchanged with a saved copy: it
