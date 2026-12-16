@@ -278,8 +278,8 @@ function setup(
     extensions?: ConversationExtensions,
     visit?: PageNavigation,
     intent?: MessageIntent,
-  ) =>
-    render(
+  ) => {
+    const view = render(
       <Draft
         owner={owner}
         extensions={extensions}
@@ -287,6 +287,20 @@ function setup(
         intent={intent}
       />,
     );
+    return {
+      ...view,
+      /** Shows the same page with `next`, such as once its outbox loads. */
+      show: (next: ReturnType<typeof create>) =>
+        view.rerender(
+          <Draft
+            owner={next}
+            extensions={extensions}
+            visit={visit}
+            intent={intent}
+          />,
+        ),
+    };
+  };
   const user = userEvent.setup();
   const compose = async () => {
     await user.click(await screen.findByRole("option", { name: "Avery" }));
@@ -648,6 +662,23 @@ it("leaves a refused send another window already completed, without bringing its
   expect(
     readView(scope, `direct-message:draft:${other.pubkey}`, null),
   ).toBeNull();
+});
+
+it("says a refused send became a draft when the page opened before the outbox loaded", async () => {
+  const t = setup();
+  await stuck(t);
+  const owner = t.create();
+  // A cold start shows the page before the community's outbox is there.
+  const page = t.mount({
+    ...owner,
+    session: { ...owner.session, outbox: undefined },
+  });
+  await waitFor(() => expect(screen.getByRole("combobox")).toBeEnabled());
+  page.show(owner);
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  expect(await screen.findByText(/too old to retry/)).toBeInTheDocument();
 });
 
 it("undoes the draft it kept when the refused send cannot be removed", async () => {
