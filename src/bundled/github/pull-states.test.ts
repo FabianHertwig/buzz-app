@@ -2129,6 +2129,40 @@ it("keeps showing what was remembered while GitHub is out of reach, but not one 
   }
 });
 
+it.each([
+  ["GitHub can no longer read it", async () => ({ r0: null }), undefined],
+  [
+    "a read fails for the moment",
+    async () => {
+      throw new GitHubError("HTTP 502");
+    },
+    "Read",
+  ],
+])(
+  "after a read this session, a link %s is remembered on the next launch as GitHub said",
+  async (_, later, next) => {
+    let answer: () => Promise<unknown> = async () => ({
+      r0: rollup("OPEN", { title: "Read" }),
+    });
+    const gh = mockGh(() => answer());
+    const states = createPullStates(gh, {
+      remembered: createRememberedStates(localStorage),
+    });
+    const stop = states.watch(pull, () => {});
+    try {
+      await states.read(pull, { maxAge: 0 });
+      answer = later;
+      await states.read(pull, { maxAge: 0 }).catch(() => {});
+      // This session still shows what it last read.
+      expect(states.get(pull)).toMatchObject({ title: "Read" });
+      expect(createRememberedStates(localStorage).get(pull)?.title).toBe(next);
+    } finally {
+      stop();
+      localStorage.clear();
+    }
+  },
+);
+
 it("reads a remembered merged pull request again once it was read a day ago", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   const remembered = createRememberedStates(null);

@@ -1132,10 +1132,10 @@ export function createPullStates(
           unreadable.delete(url);
         }
         if (error?.message !== failed) failing.push(url);
-        // Gone or out of reach: links show it unavailable rather than as it
-        // was.
-        if (gone && state === "failed") lost.push(url);
-        else if (!error && state !== "failed") read.push([url, state]);
+        // Gone or out of reach: the next launch must not show it as it was,
+        // even while this session keeps showing what it last read.
+        if (gone) lost.push(url);
+        else if (!error) read.push([url, state as PullState]);
         const at = readAt.get(url) ?? now;
         for (const { resolve } of asked.get(url)?.waiting ?? [])
           resolve({ state, readAt: at, error });
