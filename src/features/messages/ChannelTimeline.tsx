@@ -3,7 +3,6 @@ import { findMessageRenderer } from "../conversation/MessageBody";
 import { TargetOpenerProvider } from "../conversation/opener";
 import { GutterMarkRun } from "./GutterMarkRun";
 import { useGutterArrivalPreview } from "./use-gutter-arrival-preview";
-import { useMessageDensity } from "../../shared/theme/message-density";
 import { isThreadTitleLine } from "./thread-title-line";
 import { useThreadTitlePresentation } from "./thread-title-preference";
 import type { DetailsState } from "./DetailsMessage";
@@ -1346,7 +1345,6 @@ function Timeline({
   // bottom a reader follows, until the head read that replaces it.
   const detached = useRef(false);
   detached.current = !!window.hasNewer && !window.refreshing;
-  const messageDensity = useMessageDensity();
   const gutterArrival = useGutterArrivalPreview({
     enabled: titlePresentation === "gutter" && !!onOpenThread,
     runs: titleRuns,
@@ -1362,8 +1360,6 @@ function Timeline({
       !showJumpToLatest &&
       !detached.current &&
       (!scroller.current || nearBottom(scroller.current)),
-    viewer: viewer ?? queries.viewer,
-    compact: messageDensity === "compact",
     expandedIds: expandedActivity,
   });
   const dismissGutterArrival = gutterArrival.dismiss;
@@ -3215,11 +3211,9 @@ function Timeline({
                                   disclosure.ids[0]
                                     ? (gutterArrival.exiting ?? undefined)
                                     : undefined,
-                                pulseSide:
+                                pulse:
                                   gutterArrival.pulse?.runId ===
-                                  disclosure.ids[0]
-                                    ? gutterArrival.pulse?.side
-                                    : undefined,
+                                  disclosure.ids[0],
                                 reducedMotion: gutterArrival.reducedMotion,
                                 getProgress: gutterArrival.getProgress,
                                 subscribeProgress:
@@ -3233,7 +3227,6 @@ function Timeline({
                         session={queries}
                         profiles={profiles}
                         agentPubkeys={agentPubkeys}
-                        viewer={viewer ?? queries.viewer}
                         expanded={disclosure.expanded}
                         onToggle={toggleDisclosure}
                         onReveal={(target) => {

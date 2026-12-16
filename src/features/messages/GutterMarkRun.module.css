@@ -70,9 +70,7 @@
   right: auto;
   left: calc(-1 * var(--space-half));
 }
-:where(html[data-message-density="compact"])
-  .mark[data-gutter-side="right"]
-  .badge {
+.mark[data-gutter-side="right"] .badge {
   left: auto;
   right: calc(-1 * var(--space-half));
 }
@@ -100,9 +98,7 @@
   right: auto;
   left: calc(-1 * var(--space-1h));
 }
-:where(html[data-message-density="compact"])
-  .mark[data-gutter-side="right"]
-  .count {
+.mark[data-gutter-side="right"] .count {
   left: auto;
   right: calc(-1 * var(--space-1h));
 }
@@ -200,7 +196,7 @@
   color: var(--text-subtle);
 }
 
-:where(html[data-message-density="compact"]) .run {
+.run {
   --gutter-text-start: calc(var(--size-message-avatar) + var(--space-5));
 }
 

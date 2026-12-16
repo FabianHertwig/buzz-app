@@ -171,7 +171,13 @@
 }
 
 .typing > [data-agent-response-preview] {
-  width: min(100%, var(--timeline-measure, var(--buzz-message-width, 52rem)));
+  width: min(
+    100%,
+    var(
+      --timeline-measure,
+      var(--buzz-message-width, var(--message-measure-narrow))
+    )
+  );
 }
 
 .dots {
@@ -222,7 +228,13 @@
 }
 
 .typing[data-in-flow] {
-  width: min(100%, var(--timeline-measure, var(--buzz-message-width, 52rem)));
+  width: min(
+    100%,
+    var(
+      --timeline-measure,
+      var(--buzz-message-width, var(--message-measure-narrow))
+    )
+  );
   margin-inline: auto;
   padding: 0;
 }
@@ -236,7 +248,7 @@
     calc(var(--space-4) + var(--timeline-aside-width, 0px));
   inline-size: min(
     calc(100% - var(--timeline-aside-width, 0px) - 2 * var(--space-4)),
-    var(--buzz-message-width, 52rem)
+    var(--buzz-message-width, var(--message-measure-narrow))
   );
   margin-inline: auto;
   z-index: 1;
@@ -244,7 +256,7 @@
   pointer-events: none;
 }
 /* Matches the composer, which spans a compact list's full width. */
-:where(html[data-message-density="compact"]) .typing[data-audience="humans"] {
+.typing[data-audience="humans"] {
   inline-size: calc(
     100% -
     var(--timeline-aside-width, 0px) -

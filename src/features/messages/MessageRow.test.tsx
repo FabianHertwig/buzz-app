@@ -3153,7 +3153,7 @@ it.each(
         thread,
       );
       expect(
-        !!screen.getByText("Brain working").closest("[data-viewer-message]"),
+        !!screen.getByText("Brain working").closest("[class*=messageBody]"),
       ).toBe(placement === "message");
       expect(screen.getByText("Brain working")).toBeInTheDocument();
       expect(!!screen.queryByRole("button", { name: /^View thread/ })).toBe(
@@ -4254,7 +4254,7 @@ it("keeps video between its image runs and moves audio to the rail", () => {
 });
 
 it.each([true, false])(
-  "keeps timeline-sized thread avatars and one step smaller nested ones (clickable=%s)",
+  "keeps timeline-sized thread avatars and small ones beside other content (clickable=%s)",
   (clickable) => {
     const props = {
       row: { ...row, authorId: "a".repeat(64) },
@@ -4266,7 +4266,7 @@ it.each([true, false])(
       retry: undefined,
       layout: "thread" as const,
     };
-    const view = renderDom(<MessageRow {...props} compactAvatar />);
+    const view = renderDom(<MessageRow {...props} smallAvatar />);
     expect(view.container.querySelector(".buzz-avatar")).toHaveAttribute(
       "data-size",
       "small",
@@ -5208,7 +5208,7 @@ it("lets a menu action in a list's shared menu open targets as its row", async (
 });
 
 it.each(["timeline", "thread", "continuation"] as const)(
-  "right-aligns own %s rows and keeps only the first grouped avatar",
+  "lists own %s rows unaligned, with the first grouped avatar",
   (layout) => {
     const props = {
       layout,
@@ -5221,52 +5221,6 @@ it.each(["timeline", "thread", "continuation"] as const)(
       day: false,
       retry: undefined,
     };
-    try {
-      const { container, rerender } = renderDom(
-        <MessageRow {...props} stackPrevious={false} stackNext />,
-      );
-      expect(container.querySelector("[data-own]")).toHaveTextContent("Root");
-      expect(
-        container.querySelector("[data-viewer-message]"),
-      ).toHaveTextContent("Root");
-      expect(
-        screen.getByRole("button", { name: "View author profile" }),
-      ).toBeInTheDocument();
-      rerender(<MessageRow {...props} stackPrevious />);
-      expect(
-        screen.queryByRole("button", { name: "View author profile" }),
-      ).toBeNull();
-      expect(
-        container.querySelector("[data-viewer-message]"),
-      ).toHaveTextContent("Root");
-      rerender(<MessageRow {...props} viewer="someone-else" />);
-      expect(container.querySelector("[data-own]")).toBeNull();
-      expect(container.querySelector("[data-viewer-message]")).toBeNull();
-      rerender(<MessageRow {...props} viewer={undefined} />);
-      expect(container.querySelector("[data-viewer-message]")).toBeNull();
-    } finally {
-      cleanup();
-    }
-  },
-);
-
-it.each(["timeline", "thread", "continuation"] as const)(
-  "lists own %s rows unaligned in compact density, with the first grouped avatar",
-  async (layout) => {
-    const props = {
-      layout,
-      compactAvatar: true,
-      row: { ...row, authorId: "ab".repeat(32) },
-      viewer: "ab".repeat(32),
-      profile: { name: "author" },
-      media: () => undefined,
-      onOpenLink: () => true,
-      canOpenLink: () => true,
-      day: false,
-      retry: undefined,
-    };
-    const root = document.documentElement;
-    root.dataset.messageDensity = "compact";
     try {
       // The first row of a group, which is the one a flat list gives an avatar.
       const { container, rerender } = renderDom(
@@ -5289,26 +5243,7 @@ it.each(["timeline", "thread", "continuation"] as const)(
       expect(
         container.querySelector('time > [aria-hidden="true"]'),
       ).toHaveTextContent(/\d+:\d+/);
-      // Choosing Default while mounted restores bubbles without a remount.
-      rerender(<MessageRow {...props} stackPrevious={false} />);
-      act(() => {
-        root.dataset.messageDensity = "default";
-      });
-      await waitFor(() =>
-        expect(
-          container.querySelector("[data-viewer-message]"),
-        ).toHaveTextContent("Root"),
-      );
-      expect(container.querySelector("[data-own]")).toHaveTextContent("Root");
-      expect(container.querySelector(".buzz-avatar")).toHaveAttribute(
-        "data-size",
-        "small",
-      );
-      expect(
-        screen.getByRole("button", { name: "View author profile" }),
-      ).toBeInTheDocument();
     } finally {
-      delete root.dataset.messageDensity;
       cleanup();
     }
   },
@@ -5398,7 +5333,7 @@ it.each(["image", "file"] as const)(
 );
 
 it.each([true, false])(
-  "aligns only own agent-audience entries and preserves expanded prose (own=%s)",
+  "lists agent-audience entries unaligned and preserves expanded prose (own=%s)",
   (own) => {
     try {
       const { container } = renderDom(
@@ -5417,7 +5352,7 @@ it.each([true, false])(
         />,
       );
       const audience = container.querySelector('[data-audience="agents"]');
-      expect(audience?.hasAttribute("data-viewer-message")).toBe(own);
+      expect(audience?.hasAttribute("data-viewer-message")).toBe(false);
       fireEvent.click(
         screen.getByRole("button", { name: "author: A short preview…" }),
       );
@@ -5432,7 +5367,7 @@ it.each([true, false])(
 );
 
 it.each(["", "Please review "])(
-  "keeps chat links in their authored bubble with normal message interactions (caption=%s)",
+  "keeps chat links in their authored message with normal message interactions (caption=%s)",
   async (caption) => {
     const suffix = caption ? " before merge." : "";
     const content = `${caption}[Session: PR 45 fixes](buzz://channel/session-id)${suffix}`;
@@ -5469,7 +5404,7 @@ it.each(["", "Please review "])(
         `${caption}Session: PR 45 fixes${suffix}`,
       );
       expect(container.querySelector("[data-bubble]")).not.toBeNull();
-      expect(container.querySelector("[data-own]")).not.toBeNull();
+      expect(container.querySelector("[data-own]")).toBeNull();
       expect(container.querySelectorAll("[data-message-id=root]")).toHaveLength(
         1,
       );
@@ -6414,22 +6349,20 @@ const styleTargets = (container: HTMLElement) => {
   };
 };
 it.each([
-  { kind: "own text", viewer: row.authorId, attachments: [], own: true },
+  { kind: "own text", viewer: row.authorId, attachments: [] },
   {
     kind: "another author's text",
     viewer: "viewer",
     attachments: [],
-    own: false,
   },
   {
     kind: "own attachment-only",
     viewer: row.authorId,
     attachments: [{ kind: "image" as const, url: "https://image.test/a.png" }],
-    own: false,
   },
 ])(
-  "marks $kind rows for own-message, bubble and attachment styling",
-  ({ viewer, attachments, own }) => {
+  "marks $kind rows for bubble and attachment styling, never own-message",
+  ({ viewer, attachments }) => {
     const { container } = renderDom(
       <MessageRow
         row={{
@@ -6448,7 +6381,7 @@ it.each([
     try {
       const { message, content, payload } = styleTargets(container);
       const bubble = attachments.length === 0;
-      expect(message?.hasAttribute("data-own")).toBe(own);
+      expect(message?.hasAttribute("data-own")).toBe(false);
       expect(content.hasAttribute("data-bubble")).toBe(bubble);
       expect(payload.hasAttribute("data-attachments")).toBe(!bubble);
     } finally {

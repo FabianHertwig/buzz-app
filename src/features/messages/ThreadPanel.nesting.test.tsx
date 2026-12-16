@@ -35,7 +35,6 @@ vi.mock("./MessageRow", () => ({
     row,
     onReply,
     layout,
-    compactAvatar,
     stackPrevious,
     stackNext,
     day,
@@ -52,7 +51,6 @@ vi.mock("./MessageRow", () => ({
       data-layout={layout}
       data-stack-previous={stackPrevious || undefined}
       data-stack-next={stackNext || undefined}
-      data-compact-avatar={compactAvatar}
     >
       {day && <DayDivider createdAt={row.createdAt} />}
       <span>{row.content}</span>
@@ -240,10 +238,6 @@ it("shows automatic failure captions beside their request while ordinary replies
   expect(
     screen.queryByText("Earlier reply unavailable in loaded history."),
   ).not.toBeInTheDocument();
-  expect(screen.getByText("failure").closest("article")).not.toHaveAttribute(
-    "data-compact-avatar",
-    "true",
-  );
   expect(screen.queryByText("child")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "View 1 reply" }));
   expect(screen.getByText("child")).toBeVisible();
@@ -782,22 +776,6 @@ it("returns focus to the parent when the newly revealed focused child is deleted
   expect(screen.getByText("child").closest("article")).toHaveFocus();
   await act(async () => h.update([row("parent", "root")]));
   expect(screen.getByText("parent").closest("article")).toHaveFocus();
-});
-
-it("uses compact avatars only below ordinary thread replies", () => {
-  setup("grandchild");
-  for (const id of ["root", "parent"]) {
-    expect(screen.getByText(id).closest("article")).not.toHaveAttribute(
-      "data-compact-avatar",
-      "true",
-    );
-  }
-  for (const id of ["child", "grandchild"]) {
-    expect(screen.getByText(id).closest("article")).toHaveAttribute(
-      "data-compact-avatar",
-      "true",
-    );
-  }
 });
 
 for (const focused of ["row", "button", "link"] as const) {

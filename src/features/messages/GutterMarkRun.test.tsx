@@ -95,7 +95,6 @@ it("keeps the matching mark stable across reactivation and falls back after refu
             session={owner.session}
             profiles={new Map([["author", { name: "Avery" }]])}
             agentPubkeys={new Set()}
-            viewer="viewer"
             expanded={false}
             onToggle={toggle}
             onOpenThread={fallback}
@@ -213,7 +212,6 @@ it("shows one face per author, counts the threads without one, and opens rows an
             ])
           }
           agentPubkeys={new Set()}
-          viewer="viewer"
           expanded={expanded}
           onToggle={() => {}}
           onOpenThread={fallback}
@@ -324,7 +322,6 @@ it("expands a single mark on a plain click or Enter, even when its mark has a de
           session={owner.session}
           profiles={new Map([["author", { name: "Avery" }]])}
           agentPubkeys={new Set()}
-          viewer="viewer"
           expanded={false}
           onToggle={toggle}
           onOpenThread={fallback}

@@ -209,7 +209,7 @@
     var(--thread-row-lead)
   );
 }
-:where(html[data-message-density="compact"]) .sheet[data-contained-composer] {
+.sheet[data-contained-composer] {
   --thread-row-lead: calc(var(--space-1) + var(--space-half));
 }
 .sheet[data-contained-composer]

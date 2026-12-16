@@ -36,7 +36,7 @@
 }
 .feed {
   --message-hover-inset: var(--space-panel-inset);
-  --timeline-measure: var(--buzz-message-width, 52rem);
+  --timeline-measure: var(--buzz-message-width, var(--message-measure-narrow));
 
   flex: 1;
   min-height: 0;
@@ -106,7 +106,7 @@
 }
 /* The floating typing label is a 24px pill 2px above the composer; with the
    history inset and a row's end padding, this still clears it. */
-:where(html[data-message-density="compact"]) .timelineEnd {
+.timelineEnd {
   height: calc(var(--space-6) + var(--channel-preview-inset, 0px));
 }
 /* A workspace's trailing card covers the end of the history, and a box of its
@@ -123,7 +123,7 @@
    it, then slides it up; it never scrolls the history. */
 .trailingSheet {
   /* The history's measure, so the card lines up with its rows. */
-  --timeline-measure: var(--buzz-message-width, 52rem);
+  --timeline-measure: var(--buzz-message-width, var(--message-measure-narrow));
   position: absolute;
   z-index: 1;
   overflow-y: auto;
@@ -187,14 +187,14 @@
   justify-content: center;
   gap: var(--space-4);
   padding: var(--space-2) 0;
-  color: var(--text-subtle);
+  color: var(--text-metadata);
   @apply text-caption;
   margin: var(--space-5) auto;
 }
 /* Compact density tightens vertical rhythm only; Interface size owns text.
    :where() keeps each override at its default's specificity, so the layout
    and stacking rules that follow it still apply. */
-:where(html[data-message-density="compact"]) .day {
+.day {
   margin-block: var(--space-3);
 }
 .day::before,
@@ -221,8 +221,7 @@
 /* Nested thread replies keep their compact avatar in the small column. In
    bubbles everything inside a reply branch is nested; MessageRow marks the
    rows it draws small so the column and the picture agree everywhere. */
-.message[data-nested-avatar],
-:where(html:not([data-message-density="compact"])) .replyBranchPanel {
+.message[data-nested-avatar] {
   --size-message-avatar: var(--size-control-sm);
 }
 /* Shared horizontal gap between an avatar and its message body/byline;
@@ -237,15 +236,14 @@
 ) {
   --message-avatar-offset: var(--space-2);
 }
-:where(html[data-message-density="compact"])
-  :is(
-    .feed,
-    .threadHistory,
-    .mediaReviewThread,
-    .message,
-    .relayedRow,
-    .relayedRun
-  ) {
+:is(
+  .feed,
+  .threadHistory,
+  .mediaReviewThread,
+  .message,
+  .relayedRow,
+  .relayedRun
+) {
   --message-avatar-offset: calc(var(--space-2) + var(--space-half));
 }
 .message {
@@ -259,7 +257,7 @@
   /* Match continuation bottom padding so regrouping preserves reading anchors. */
   padding: calc(var(--space-3) + var(--space-half)) 0 var(--space-half);
 }
-:where(html[data-message-density="compact"]) .message {
+.message {
   isolation: isolate;
   gap: var(--space-5);
   /* Keep the 12px group rhythm centered around each message. */
@@ -269,9 +267,6 @@
 .message[data-layout="continuation"] {
   gap: var(--space-2);
 }
-.message[data-viewer-message] {
-  flex-direction: row-reverse;
-}
 .message[data-layout="continuation"] {
   padding-block: var(--space-half);
 }
@@ -279,14 +274,11 @@
 .feed .message[data-layout="continuation"] {
   gap: var(--space-3);
 }
-:where(html[data-message-density="compact"])
-  .message:is([data-layout="thread"], [data-layout="continuation"]) {
+.message:is([data-layout="thread"], [data-layout="continuation"]) {
   gap: var(--space-5);
   padding-block: calc(var(--space-1) + var(--space-half));
 }
-:where(html[data-message-density="compact"])
-  .feed
-  .message[data-layout="continuation"] {
+.feed .message[data-layout="continuation"] {
   gap: var(--space-5);
 }
 .nestedAvatar {
@@ -326,12 +318,6 @@
 .message:where([data-full-width]):has(> .messageGutter) > .messageBody {
   max-width: none;
 }
-.message[data-viewer-message] > .messageBody {
-  flex: 0 1 auto;
-  width: fit-content;
-  margin-inline-start: auto;
-  text-align: start;
-}
 .byline {
   display: flex;
   flex-wrap: wrap;
@@ -347,7 +333,7 @@
   gap: var(--space-half);
 }
 .byline time {
-  color: var(--text-subtle);
+  color: var(--text-tertiary);
   font-size: var(--text-caption);
   line-height: var(--text-caption--line-height);
   letter-spacing: var(--text-caption--letter-spacing);
@@ -360,6 +346,7 @@
   min-width: 0;
 }
 .author {
+  color: var(--text-strong);
   font-weight: var(--type-weight-medium);
   flex-shrink: 0;
   min-width: 0;
@@ -435,7 +422,7 @@ html[data-keyboard-navigation] .agentAvatarGroupItem:focus-visible {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-1);
+  gap: var(--space-half);
   margin: var(--space-1h) 0 0;
   /* Keep reaction groups out of text selection; copy uses data-copy-text. */
   user-select: none;
@@ -446,12 +433,6 @@ html[data-keyboard-navigation] .agentAvatarGroupItem:focus-visible {
   align-self: flex-start;
   width: fit-content;
   max-width: 100%;
-}
-.reactions[data-populated] {
-  padding: var(--space-half);
-}
-:where(html[data-message-density="compact"]) .reactions[data-populated] {
-  padding: var(--space-1) var(--space-half);
 }
 .reactions:empty {
   margin-top: 0;
@@ -486,8 +467,23 @@ html[data-keyboard-navigation] .agentAvatarGroupItem:focus-visible {
   border-radius: var(--radius-capsule);
   background: var(--reaction-surface, var(--affordance-reaction));
 }
-/* Your reactions take the other bubble's fill: yours on a received message,
-   the received one inside your bubble. */
+/* A quiet chip: the emoji and count on one caption line, in a tight capsule.
+   The pointer target extends past the chip to 24px without growing it. */
+.reactionItem [data-reaction] {
+  /* A lone emoji keeps the width of one with a count, so it reads as a chip. */
+  min-width: calc(var(--space-8) + var(--space-1));
+  min-height: 0;
+  width: auto;
+  height: auto;
+  padding: var(--space-1) var(--space-1h);
+}
+.reactionItem [data-reaction]::after {
+  content: "";
+  position: absolute;
+  inset-block: min(0px, calc(50% - var(--space-3)));
+  inset-inline: min(0px, calc(50% - var(--space-3)));
+}
+/* A reaction you made is marked by its fill alone. */
 .reactionItem[data-mine] {
   background: var(--reaction-self-surface, var(--affordance-reaction-self));
 }
@@ -507,7 +503,7 @@ html[data-keyboard-navigation] .agentAvatarGroupItem:focus-visible {
 }
 .reactionGlyph[data-grouped] {
   max-width: none;
-  gap: var(--space-1);
+  gap: var(--space-half);
 }
 .reactionFallback .reactionGlyph[data-grouped] {
   min-width: 0;
@@ -593,12 +589,6 @@ html[data-keyboard-navigation] .agentAvatarGroupItem:focus-visible {
   display: block;
   width: 0.75rem;
   height: 0.75rem;
-}
-/* Paint 12px artwork at 14px (10.5pt), keeping the capsule's layout box. */
-.reactionGlyph [data-reaction-artwork],
-.reactionGlyph .reactionCustomEmoji,
-.reactionGlyph .reactionPlaceholder {
-  scale: calc(7 / 6);
 }
 .reactionPreviewContent {
   display: grid;
@@ -697,8 +687,44 @@ html[data-keyboard-navigation] .agentAvatarGroupItem:focus-visible {
 .inlineReactionTool:empty {
   display: none;
 }
-/* Give the icon a stable backing layer across neighboring hover animations. */
+/* Adding a reaction is offered with the row's other actions: on hover, while
+   the row is held, or with keyboard focus inside it. Touch keeps it. */
+@media (hover: hover) and (pointer: fine) {
+  .message:not(:hover, [data-actions-revealed], [data-thread-open])
+    .inlineReactionTool:not(:has([aria-expanded="true"])) {
+    visibility: hidden;
+  }
+  .message:focus-within .inlineReactionTool {
+    visibility: visible;
+  }
+}
+.inlineReactionTool [data-icon-variant] {
+  box-sizing: border-box;
+  min-height: 0;
+  width: auto;
+  /* The same height as a chip: a caption-sized emoji with its ink clearance,
+     plus the chip's block padding. */
+  height: calc(
+    var(--text-caption) +
+    2 *
+    var(--space-half) +
+    2 *
+    var(--space-1)
+  );
+  padding: var(--space-1) var(--space-1h);
+}
+.inlineReactionTool [data-icon-variant]::after {
+  content: "";
+  position: absolute;
+  inset-block: min(0px, calc(50% - var(--space-3)));
+  inset-inline: min(0px, calc(50% - var(--space-3)));
+}
+/* The add icon matches the emoji beside it, so the button and chips share a
+   height. The stable backing layer steadies it across neighboring hover
+   animations. */
 .inlineReactionTool svg {
+  width: var(--space-3);
+  height: var(--space-3);
   transform: translateZ(0);
   opacity: 0.65;
 }
@@ -889,7 +915,7 @@ html[data-keyboard-navigation] .agentAvatarGroupItem:focus-visible {
               [data-message-attachments] > *
             ):hover
         ),
-        :where(html[data-message-density="compact"]) :hover
+        :hover
       ):not(:has(:is([data-message-reactions], [data-media-timecode]):hover))
     )
     .mediaGroup:not([data-collapsed])
@@ -968,13 +994,16 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   min-width: 0;
   align-self: stretch;
   position: relative;
-  border: 1px solid var(--border-standard);
+  /* A quiet card: no rest border or shadow. The transparent border keeps the
+     card's geometry and shows in forced colors; focus and a file drag paint it. */
+  border: 1px solid transparent;
   background: var(--surface-composer);
-  /* Match the send control plus its inset, measured from the outer border. */
-  border-radius: calc(var(--radius-icon-button) + var(--space-1h) + 1px);
-  box-shadow: var(--shadow-xs);
+  border-radius: var(--radius-container);
   padding: var(--space-3) var(--space-1h) var(--space-1h);
-  width: min(calc(100% - 2 * var(--space-4)), var(--buzz-message-width, 52rem));
+  width: min(
+    calc(100% - 2 * var(--space-4)),
+    var(--buzz-message-width, var(--message-measure-narrow))
+  );
   margin: 0 auto var(--space-4);
   display: flex;
   flex-shrink: 0;
@@ -997,10 +1026,6 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
 .composer[data-chat-presentation] {
   margin-bottom: var(--space-3);
 }
-/* The composer spans the same full width as a compact list. */
-:where(html[data-message-density="compact"]) .composer {
-  width: calc(100% - 2 * var(--space-4));
-}
 .empty {
   padding: var(--space-8) var(--space-4);
   color: var(--text-subtle);
@@ -1018,7 +1043,7 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   .composer {
     width: min(
       calc(100% - 2 * var(--space-3)),
-      var(--buzz-message-width, 52rem)
+      var(--buzz-message-width, var(--message-measure-narrow))
     );
     margin: 0 auto var(--space-3);
   }
@@ -1026,7 +1051,7 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
 /* In a view the composer sits in a dock, which takes its place in the layout
    and holds the sheets opened from the view's rows, drawn around it. */
 .composerDock {
-  --composer-radius: calc(var(--radius-icon-button) + var(--space-1h) + 1px);
+  --composer-radius: var(--radius-container);
   position: relative;
   z-index: 2;
   box-sizing: border-box;
@@ -1035,20 +1060,17 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   flex-shrink: 0;
   width: min(
     calc(100% - var(--timeline-aside-width, 0px) - 2 * var(--space-4)),
-    var(--buzz-message-width, 52rem)
+    var(--buzz-message-width, var(--message-measure-narrow))
   );
   margin: 0 auto var(--space-4);
   /* Beside a docked workspace aside, centered in the history's width. */
   inset-inline-start: calc(var(--timeline-aside-width, 0px) / -2);
 }
-:where(html[data-message-density="compact"]) .composerDock {
-  width: calc(100% - var(--timeline-aside-width, 0px) - 2 * var(--space-4));
-}
 @media (max-width: 40.625rem) {
   .composerDock {
     width: min(
       calc(100% - 2 * var(--space-3)),
-      var(--buzz-message-width, 52rem)
+      var(--buzz-message-width, var(--message-measure-narrow))
     );
     margin: 0 auto var(--space-3);
   }
@@ -1110,6 +1132,7 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
 }
 .composerInput {
   @apply text-message;
+  color: var(--text-strong);
   box-sizing: border-box;
   position: relative;
   min-width: 0;
@@ -1248,28 +1271,6 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   letter-spacing: var(--text-caption--letter-spacing);
   margin-top: var(--space-1h);
 }
-.dayCalendar {
-  display: grid;
-  flex: none;
-  width: var(--space-5);
-  height: var(--space-5);
-  -webkit-user-select: none;
-  user-select: none;
-}
-.dayCalendar > * {
-  grid-area: 1 / 1;
-}
-.dayCalendar svg {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-/* Matches the former SVG numeral: half the tile, centred below the red band. */
-.dayCalendar [data-calendar-date] {
-  place-self: center;
-  padding-top: calc(var(--space-5) * 7 / 24);
-  line-height: 1;
-}
 .threadUnread {
   width: 0.5rem;
   height: 0.5rem;
@@ -1321,13 +1322,22 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   user-select: none;
 }
 /* Compact summaries keep their 24px participants but drop the control's
-   spare block padding. */
-:where(html[data-message-density="compact"])
-  .messageBody
-  [data-thread-summary] {
+   spare block padding. Their participants' separator ring takes the
+   capsule's fill. */
+.messageBody [data-thread-summary] {
   min-height: 0;
   margin-top: var(--space-half);
   padding-block: var(--space-half);
+  --avatar-stack-ring: var(--interaction-fill);
+  color: var(--text-secondary);
+}
+@media (hover: hover) and (pointer: fine) {
+  .messageBody [data-thread-summary]:hover {
+    --avatar-stack-ring: var(--interaction-hover);
+  }
+}
+.messageBody [data-thread-summary]:active {
+  --avatar-stack-ring: var(--interaction-pressed);
 }
 /* The summary is the thread's own control, so it sits above
    the title line's button. */
@@ -1387,7 +1397,7 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   align-self: auto;
   margin-top: 0;
 }
-:where(html[data-message-density="compact"]) .messageBody .summaryLine {
+.messageBody .summaryLine {
   margin-top: var(--space-half);
 }
 
@@ -1411,7 +1421,7 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
 }
 .threadHistory {
   --message-hover-inset: var(--space-4);
-  --timeline-measure: var(--buzz-message-width, 52rem);
+  --timeline-measure: var(--buzz-message-width, var(--message-measure-narrow));
   position: relative;
   flex: 1;
   min-height: 0;
@@ -1434,15 +1444,6 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
 /* Beside a docked workspace aside, as in .feed. */
 [data-aside-docked] .threadHistory {
   padding-inline-end: calc(var(--space-4) + var(--timeline-aside-width));
-}
-/* Compact gives conversations the window's full width, as list layouts do. */
-:where(html[data-message-density="compact"]) :is(.feed, .threadHistory) {
-  --timeline-measure: 100%;
-  --message-hover-start-inset: var(--space-3);
-  padding-inline-start: var(--space-3);
-}
-:where(html[data-message-density="compact"]) .trailingSheet {
-  --timeline-measure: 100%;
 }
 /* Measure loaded rows without painting a scroll position we will replace,
    then fade them in once positioned. */
@@ -1507,7 +1508,7 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  width: min(100%, var(--timeline-measure, 52rem));
+  width: min(100%, var(--timeline-measure, var(--message-measure-narrow)));
   margin-inline: auto;
   padding: var(--space-2) var(--space-4);
 }
@@ -2286,9 +2287,6 @@ button.mediaPreview {
 .text:not(p) > :has(+ .edited:last-child) {
   margin-bottom: var(--space-1);
 }
-.message[data-viewer-message] .messagePayload > .edited {
-  text-align: end;
-}
 
 .membership {
   position: relative;
@@ -2410,6 +2408,11 @@ html[data-keyboard-navigation] .membership .membershipName:focus-visible {
   color: var(--text-standard);
 }
 
+/* Standalone :focus-within, as for message rows, so WebKit restyles only the
+   composer on focus changes. */
+.composer:focus-within {
+  border-color: var(--border-focus);
+}
 .composer[data-file-drag] {
   border-color: var(--border-focus);
   background: var(--surface-inset);
@@ -2718,7 +2721,6 @@ html[data-keyboard-navigation] .replyBranchCollapse:focus-visible {
       .messageBubble *,
       .audienceRow *,
       .relayedRow *,
-      [data-viewer-message] *,
       :has(> .messageBubble)
     )
     > .messageAttachments
@@ -2873,177 +2875,6 @@ html[data-keyboard-navigation] .replyBranchCollapse:focus-visible {
   border-inline-start: 1px solid var(--border-message-thread);
   pointer-events: none;
 }
-/* A branch started by the viewer sits on the right, so its spine, hooks
-   and summary mirror to stay beside the avatar that started it. The summary
-   follows the whole message, or sits inside a row that places it. */
-[data-message-id] > [data-viewer-message] ~ .replyBranchSummary,
-.replyBranch:has(
-    > .replyBranchMessage > [data-message-id] > [data-viewer-message]
-  )
-  > .replyBranchSummary {
-  display: flex;
-  justify-content: flex-end;
-  /* Clears the avatar of the message that started the branch. */
-  margin-inline: 0 calc(var(--size-message-avatar) + var(--space-2));
-}
-.replyBranch[data-open="true"]:has(
-    > .replyBranchMessage > [data-message-id] > [data-viewer-message]
-  )
-  > .replyBranchMessage::after {
-  inset-inline: auto var(--reply-spine-offset);
-  border-inline-start: 0;
-  border-inline-end: 1px solid var(--border-message-thread);
-}
-.replyBranch:has(
-    > .replyBranchMessage > [data-message-id] > [data-viewer-message]
-  )
-  > .replyBranchPanel
-  > .replyBranchCollapse {
-  inset-inline: auto calc(var(--reply-spine-offset) - var(--space-2));
-}
-.replyBranch:has(
-    > .replyBranchMessage > [data-message-id] > [data-viewer-message]
-  )
-  > .replyBranchPanel
-  > ol
-  > .replyItem::before {
-  inset-inline: auto calc(var(--reply-spine-offset) - var(--reply-indent));
-  border-inline-start: 0;
-  border-inline-end: 1px solid var(--border-message-thread);
-  border-end-start-radius: 0;
-  border-end-end-radius: var(--radius-control);
-}
-@supports (anchor-name: --reply-avatar) and (anchor-scope: --reply-avatar) {
-  .replyBranch:has(
-      > .replyBranchMessage > [data-message-id] > [data-viewer-message]
-    )
-    > .replyBranchPanel
-    > ol
-    > .replyItem::before {
-    inset-inline-start: calc(anchor(--reply-avatar end, 100%) + var(--space-1));
-  }
-}
-.replyBranch:has(
-    > .replyBranchMessage > [data-message-id] > [data-viewer-message]
-  )
-  > .replyBranchPanel
-  > ol
-  > .replyItem:not(:last-child)::after {
-  inset-inline: auto calc(var(--reply-spine-offset) - var(--reply-indent));
-  border-inline-start: 0;
-  border-inline-end: 1px solid var(--border-message-thread);
-}
-
-/* A reply on the other side of the branch has its avatar out of reach behind
-   its bubble, so the hook curves in at the avatar's height and stops short of
-   the bubble's near edge. */
-@supports (anchor-name: --reply-avatar) and (anchor-scope: --reply-avatar) {
-  .replyBranch:not(
-      :has(> .replyBranchMessage > [data-message-id] > [data-viewer-message])
-    )
-    > .replyBranchPanel
-    > ol
-    > .replyItem:has(
-      > .replyBranch
-        > .replyBranchMessage
-        > [data-message-id]
-        > [data-viewer-message]
-    )::before,
-  .replyBranch:has(
-      > .replyBranchMessage > [data-message-id] > [data-viewer-message]
-    )
-    > .replyBranchPanel
-    > ol
-    > .replyItem:not(
-      :has(
-        > .replyBranch
-          > .replyBranchMessage
-          > [data-message-id]
-          > [data-viewer-message]
-      )
-    )::before {
-    /* The inset that leaves the hook no width, so a row with no bubble to
-       find shows only the line. */
-    --reply-hook-closed: calc(
-      100% +
-      var(--reply-indent) -
-      var(--reply-spine-offset) -
-      var(--space-1) -
-      1px
-    );
-  }
-  .replyBranch:not(
-      :has(> .replyBranchMessage > [data-message-id] > [data-viewer-message])
-    )
-    > .replyBranchPanel
-    > ol
-    > .replyItem:has(
-      > .replyBranch
-        > .replyBranchMessage
-        > [data-message-id]
-        > [data-viewer-message]
-    )::before {
-    inset-inline-end: calc(
-      anchor(--reply-edge start, var(--reply-hook-closed)) +
-      var(--space-1)
-    );
-  }
-  .replyBranch:has(
-      > .replyBranchMessage > [data-message-id] > [data-viewer-message]
-    )
-    > .replyBranchPanel
-    > ol
-    > .replyItem:not(
-      :has(
-        > .replyBranch
-          > .replyBranchMessage
-          > [data-message-id]
-          > [data-viewer-message]
-      )
-    )::before {
-    inset-inline-start: calc(
-      anchor(--reply-edge end, var(--reply-hook-closed)) +
-      var(--space-1)
-    );
-  }
-}
-/* Browsers without scoped anchor positioning cannot find the bubble, so the
-   line runs straight past the whole reply. */
-@supports not (
-    (anchor-name: --reply-avatar) and
-    (anchor-scope: --reply-avatar)
-  ) {
-  .replyBranch:not(
-      :has(> .replyBranchMessage > [data-message-id] > [data-viewer-message])
-    )
-    > .replyBranchPanel
-    > ol
-    > .replyItem:has(
-      > .replyBranch
-        > .replyBranchMessage
-        > [data-message-id]
-        > [data-viewer-message]
-    )::before,
-  .replyBranch:has(
-      > .replyBranchMessage > [data-message-id] > [data-viewer-message]
-    )
-    > .replyBranchPanel
-    > ol
-    > .replyItem:not(
-      :has(
-        > .replyBranch
-          > .replyBranchMessage
-          > [data-message-id]
-          > [data-viewer-message]
-      )
-    )::before {
-    inset-block-end: 0;
-    border-block-end: 0;
-    border-end-start-radius: 0;
-    border-end-end-radius: 0;
-  }
-}
-
 /* Bound visual indentation without limiting reply ancestry. */
 .replyBranch[data-depth="6"] {
   --reply-indent: 0px;
@@ -3082,13 +2913,6 @@ html[data-keyboard-navigation] .replyBranchCollapse:focus-visible {
     --reply-indent: 0px;
     --reply-spine-offset: calc(0px - var(--space-3));
     --reply-spine-start: 0px;
-  }
-  /* The end padding is a step narrower, so a right-side spine keeps the same
-     inset from the edge as a left-side one. */
-  .replyBranch[data-depth="0"]:has(
-    > .replyBranchMessage > [data-message-id] > [data-viewer-message]
-  ) {
-    --reply-spine-offset: calc(0px - var(--space-2));
   }
 }
 
@@ -3286,14 +3110,10 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
 .mediaReviewViewer .mediaReviewComment[data-stack-previous] {
   padding-top: var(--space-half);
 }
-:where(html[data-message-density="compact"])
-  .mediaReviewViewer
-  .mediaReviewComment[data-stack-next] {
+.mediaReviewViewer .mediaReviewComment[data-stack-next] {
   padding-bottom: var(--space-1);
 }
-:where(html[data-message-density="compact"])
-  .mediaReviewViewer
-  .mediaReviewComment[data-stack-previous] {
+.mediaReviewViewer .mediaReviewComment[data-stack-previous] {
   padding-top: var(--space-1);
 }
 .mediaReviewComment[data-selected] {
@@ -3620,7 +3440,8 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   overflow-wrap: anywhere;
 }
 
-/* Content hugs short messages while rich content can use the available width. */
+/* Message text sits flat on the row: no bubble surface or padding. Content
+   hugs short messages while rich content can use the available width. */
 .messageBubble {
   position: relative;
   /* Like the Markdown boxes inside it: no WebKit selection fill in the
@@ -3628,7 +3449,7 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   translate: 0 0;
   --message-link: var(--text-message-link);
   --message-inset: var(--space-2);
-  --message-inline-padding: var(--space-4);
+  --message-inline-padding: 0px;
   --message-radius: var(--radius-container);
   --message-inner-radius: max(
     0px,
@@ -3639,72 +3460,35 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   font-size: var(--text-body-sm);
   max-width: 100%;
   min-width: 0;
-  margin-top: var(--space-1);
-  padding: var(--space-3) var(--message-inline-padding);
-  border-radius: var(--message-radius);
-  background: var(--surface-message);
   color: var(--text-standard);
   overflow-wrap: anywhere;
 }
-/* Compact is a flat list without a bubble surface; see the flat list rules. */
-:where(html[data-message-density="compact"]) .messageBubble {
-  --message-inline-padding: 0px;
-  --surface-message: transparent;
-  --surface-message-hover: transparent;
-  margin-top: 0;
-  padding: 0;
-  border-radius: 0;
-}
-/* The compact hover and open-thread marker share geometry and paint. A pseudo
-   element is generated only by the state selectors below. */
-:where(html[data-message-density="compact"])
-.message:not(.messageHighlight)::before {
+/* One wash marks a whole row in every state: hover, held while its actions or
+   thread are open, the arrival flash and keyboard selection. They share this
+   geometry, reaching into the history's inset without changing the row's
+   layout box; each state only chooses the paint. A pseudo element is
+   generated only by the state selectors below. Agent-audience and relayed
+   lines hover and hold with the same wash; membership lines take it on
+   arrival. */
+:is(.message, .audienceEntry, .relayedEntry, .messageHighlight)::before {
   position: absolute;
   inset-block: 0;
-  inset-inline: calc(-1 * var(--message-hover-inset, 0px));
-  inset-inline-start: calc(
-    -1 *
-    var(--message-hover-start-inset, var(--message-hover-inset, 0px))
-  );
+  inset-inline: calc(-1 * var(--space-2));
   z-index: -1;
+  border-radius: var(--radius-block);
+  background: var(--affordance-navigation-quiet);
   pointer-events: none;
-  background: var(--affordance-subtle-hover);
-  opacity: 0.5;
 }
-
-:where(html[data-message-density="compact"])
-  .message:not(.messageHighlight):is(
-    [data-actions-revealed],
-    [data-thread-open]
-  )::before {
+.message:is([data-actions-revealed], [data-thread-open])::before,
+:is(.audienceEntry, .relayedEntry)[data-thread-open]::before {
   content: "";
 }
 @media (hover: hover) and (pointer: fine) {
-  :where(html[data-message-density="compact"])
-    .message:not(.messageHighlight):hover::before {
+  .message:hover::before,
+  .audienceEntry:has(> .audienceLine:hover)::before,
+  .relayedEntry:has(> .relayedHeader:hover)::before {
     content: "";
   }
-}
-/* An arrival cue replaces hover on its bubble rather than stacking on it. */
-.message:is([data-actions-revealed], [data-thread-open]):not(.messageHighlight)
-  > .messageBody
-  > .messageContent
-  .messageBubble:not([data-emoji-only], [data-unboxed]):not(
-    :has(> .text > table:only-child),
-    :has(> .text > table:first-child + .edited:last-child)
-  ) {
-  background: var(--surface-message-hover);
-}
-.message[data-own]:is([data-actions-revealed], [data-thread-open]):not(
-    .messageHighlight
-  )
-  > .messageBody
-  > .messageContent
-  .messageBubble:not([data-emoji-only], [data-unboxed]):not(
-    :has(> .text > table:only-child),
-    :has(> .text > table:first-child + .edited:last-child)
-  ) {
-  background: var(--surface-message-own-hover);
 }
 .message[data-layout="continuation"] .messageBubble {
   margin-top: 0;
@@ -3718,11 +3502,6 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   min-width: 0;
   width: fit-content;
   max-width: 100%;
-}
-
-/* A wide byline must not pull a short own bubble away from its avatar. */
-.message[data-viewer-message] :is(.messagePayload, .messageBubble) {
-  margin-inline-start: auto;
 }
 
 /* Percentage-sized media needs a definite available width, unlike text bubbles. */
@@ -3747,7 +3526,7 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
 /* A flat list's avatar centres on the byline and first message line. A
    picture taller than those two lines starts at the row's top instead, and the
    row grows to hold it, so it never reaches into the next row. */
-:where(html[data-message-density="compact"]) .message .messageAvatar {
+.message .messageAvatar {
   top: max(
     calc(var(--size-message-avatar) / 2),
     calc(var(--text-message) * var(--text-message--line-height))
@@ -3772,10 +3551,6 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   font-variant-numeric: tabular-nums;
   -webkit-user-select: none;
   user-select: none;
-}
-.message[data-viewer-message] .messageAvatar {
-  right: auto;
-  left: calc(100% + var(--message-avatar-offset));
 }
 .messageBubble > :is(.text, .plainText) {
   margin: 0;
@@ -3835,28 +3610,6 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   max-width: 100%;
   margin-block: 0;
 }
-
-.messageBubble[data-own] {
-  --selection-fill: var(--surface-text-selection-own);
-  --selection-text: var(--text-on-selection-own);
-  color: var(--text-message-own);
-  background: var(--surface-message-own);
-  --message-link: var(--text-message-link-own);
-  --mention-fill: var(--affordance-mention-own);
-  --mention-hover: var(--affordance-mention-own-hover);
-  --mention-text: var(--text-mention-own);
-  /* Only reactions on your bubble take its ink and overlay. Reactions outside
-     it, under an emoji-only message, or under a table-only one, keep the panel's. */
-  --reaction-surface: var(--affordance-reaction-own);
-  --reaction-ink: var(--text-message-own);
-  --reaction-self-surface: var(--affordance-reaction-self-own);
-  --reaction-self-ink: var(--text-reaction-self-own);
-  /* State icons inside the bubble take their -own pair: the link ink at Buzzin’. */
-  --message-icon-subtle: var(--icon-subtle-own);
-  --message-metadata: var(--text-metadata-own);
-  --message-icon-success: var(--icon-success-own);
-  --message-icon-categorical-purple: var(--icon-categorical-purple-own);
-}
 /* Neutral content and unboxed renderers keep selection paired with their surface. */
 .messageBubble[data-emoji-only],
 .messageBubble[data-unboxed],
@@ -3872,36 +3625,10 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   --message-metadata: initial;
 }
 
-.messageBubble[data-own] .text :is(code, pre, .codeBlock) {
-  color: var(--text-standard);
-}
-.messageBubble[data-own] .spoilerMask {
-  color: inherit;
-}
-.messageBubble[data-own]
-  :is(
-    .spoilerMask:hover,
-    .spoilerMask:focus-visible,
-    .spoiler[data-revealed="true"]
-  ) {
-  /* Revealed content uses the same neutral inset as code and tables. */
-  background: var(--surface-panel);
-  color: var(--text-standard);
-  --message-link: var(--text-link);
-  /* Neutral insets drop own-bubble mention and state icon pairing back to the
-     shared roles. */
-  --mention-fill: initial;
-  --mention-hover: initial;
-  --mention-text: initial;
-  --message-icon-subtle: initial;
-  --message-icon-success: initial;
-  --message-icon-categorical-purple: initial;
-}
-
 .message[data-layout="timeline"] {
   padding-block: var(--space-2);
 }
-:where(html[data-message-density="compact"]) .message[data-layout="timeline"] {
+.message[data-layout="timeline"] {
   /* Keep the 12px group rhythm centered around a single-line message. */
   padding-block: calc(var(--space-1) + var(--space-half));
 }
@@ -3913,10 +3640,10 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
 }
 /* A flat list keeps 8px between stacked rows, such as one author's run, so
    each reads as its own message rather than a wrapped line of the last. */
-:where(html[data-message-density="compact"]) .message[data-stack-next] {
+.message[data-stack-next] {
   padding-bottom: var(--space-1);
 }
-:where(html[data-message-density="compact"]) .message[data-stack-previous] {
+.message[data-stack-previous] {
   padding-top: var(--space-1);
 }
 /* A renderer that draws its own frame would touch the rows it stacks with, so
@@ -3934,16 +3661,14 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
 ) {
   padding-bottom: calc(var(--space-4) - var(--space-half));
 }
-:where(html[data-message-density="compact"])
-  .message[data-unboxed-row][data-stack-previous]:not(
-    [data-previous-unboxed]
-  ):not(:is(.audienceBody, .relayedBody) *) {
+.message[data-unboxed-row][data-stack-previous]:not(
+  [data-previous-unboxed]
+):not(:is(.audienceBody, .relayedBody) *) {
   padding-top: var(--space-2);
 }
-:where(html[data-message-density="compact"])
-  .message[data-unboxed-row][data-stack-next]:not(
-    :is(.audienceBody, .relayedBody) *
-  ) {
+.message[data-unboxed-row][data-stack-next]:not(
+  :is(.audienceBody, .relayedBody) *
+) {
   padding-bottom: var(--space-2);
 }
 .message .byline {
@@ -3959,7 +3684,7 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   margin-inline-start: var(--space-2);
   max-width: calc(100% - var(--space-2));
 }
-:where(html[data-message-density="compact"]) .message .reactions {
+.message .reactions {
   margin-inline-start: 0;
   max-width: 100%;
 }
@@ -3991,140 +3716,47 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
 /* Compact is a flat list: no bubble surface, the avatar beside the byline
    that starts each group, and metadata aligned with the prose. MessageRow
    places that avatar and leaves every row unaligned and unpainted as own. */
-:where(html[data-message-density="compact"])
-  .message:has(> .messageGutter)
-  > .messageBody {
+.message:has(> .messageGutter) > .messageBody {
   max-width: none;
 }
-:where(html[data-message-density="compact"])
-  .message
-  :is(.byline, .delivery, .sentFromThread) {
+.message :is(.byline, .delivery, .sentFromThread) {
   padding-inline-start: 0;
 }
-:where(html[data-message-density="compact"]) .message .byline {
+.message .byline {
   @apply text-message;
 }
-:where(html[data-message-density="compact"]) .message .byline time {
+.message .byline time {
   @apply text-caption;
 }
-:where(html[data-message-density="compact"]) .message .continuationTime {
+.message .continuationTime {
   opacity: 0;
   pointer-events: none;
 }
 /* Standalone :focus-within: compounded with :is() or :not(), WebKit
    restyles the whole document on every focus change. */
-:where(html[data-message-density="compact"])
-  .message:is(:hover, [data-actions-revealed])
-  .continuationTime,
-:where(html[data-message-density="compact"])
-  .message:focus-within
-  .continuationTime {
+.message:is(:hover, [data-actions-revealed]) .continuationTime,
+.message:focus-within .continuationTime {
   opacity: 1;
   pointer-events: auto;
 }
-:where(html[data-message-density="compact"]) .message .author {
+.message .author {
   font-weight: var(--type-weight-medium);
 }
-:where(html[data-message-density="compact"])
-  .messageBubble
-  .text
-  [data-mention-kind] {
+.messageBubble .text [data-mention-kind] {
   padding-inline-start: var(--space-half);
 }
-:where(html[data-message-density="compact"])
-  .message
-  .messageBubble
-  > .reactions {
+.message .messageBubble > .reactions {
   margin: var(--space-half) 0 0;
   min-inline-size: 0;
   max-width: 100%;
 }
-/* The summary's own inset puts its first participant on the prose edge. */
-:where(html[data-message-density="compact"])
-  .messageBody
-  :is([data-thread-summary], [data-reply-connector]) {
-  margin-inline-start: calc(-1 * var(--space-1));
+/* The summary is one quiet capsule whose edge sits on the prose edge. */
+.messageBody :is([data-thread-summary], [data-reply-connector]) {
+  margin-inline-start: 0;
   max-width: none;
 }
-:where(html[data-message-density="compact"])
-  .messageBody
-  [data-reply-connector]::before {
+.messageBody [data-reply-connector]::before {
   content: none;
-}
-
-/* Outgoing metadata follows the bubble edge, even when media widens its body. */
-.message[data-viewer-message] > .messageBody > .messageContent .byline {
-  margin-inline-start: auto;
-  justify-content: flex-end;
-  padding-inline: 0;
-  text-align: end;
-}
-.message[data-viewer-message] > .messageBody > .delivery {
-  justify-content: flex-end;
-  padding-inline: 0 var(--space-4);
-  text-align: end;
-}
-.message[data-viewer-message] > .messageBody > .messageContent .sentFromThread {
-  padding-inline: 0 var(--space-4);
-  text-align: end;
-}
-.message[data-viewer-message] > .messageBody > .reactions {
-  align-self: flex-end;
-  margin-inline: 0 var(--space-2);
-}
-.message[data-viewer-message] > .messageBody > [data-message-activity] {
-  align-self: flex-end;
-}
-.message[data-viewer-message] > .messageBody > [data-thread-summary] {
-  align-self: flex-end;
-  margin-inline: 0 var(--space-3);
-}
-.message[data-viewer-message] > .messageBody > [data-reply-connector] {
-  margin-inline-end: calc(var(--space-4) + var(--space-3));
-}
-/* An own row's summary line mirrors: summary at the end, accessories before it. */
-.message[data-viewer-message] > .messageBody > .summaryLine {
-  align-self: flex-end;
-  flex-direction: row-reverse;
-}
-.message[data-viewer-message]
-  > .messageBody
-  > .summaryLine
-  > [data-thread-summary] {
-  margin-inline: 0 var(--space-3);
-}
-.message[data-viewer-message]
-  > .messageBody
-  > .summaryLine
-  > [data-reply-connector] {
-  margin-inline: 0 calc(var(--space-4) + var(--space-3));
-}
-.message[data-viewer-message] > .messageBody > [data-reply-connector]::before,
-.message[data-viewer-message]
-  > .messageBody
-  > .summaryLine
-  > [data-reply-connector]::before {
-  inset-inline-start: auto;
-  inset-inline-end: calc(0px - var(--space-3));
-  border-inline-start: 0;
-  border-inline-end: 2px solid var(--border-message-thread);
-  border-end-start-radius: 0;
-  border-end-end-radius: var(--radius-control);
-}
-.message[data-viewer-message]
-  > .messageBody
-  > .messageContent
-  :is(.messageAttachments, .imageList:not(.imageGrid)) {
-  align-items: flex-end;
-}
-
-.message[data-viewer-message]
-  > .messageBody
-  > .messageContent
-  .messageAttachments
-  > .mediaGroup
-  > .mediaList {
-  align-items: flex-end;
 }
 
 .messageAttachments[data-forwarded-attachments] > .mediaGroup[data-collapsed] {
@@ -4133,13 +3765,6 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
 
 .text pre {
   text-wrap-style: auto;
-}
-
-.messageBubble[data-own] .text :is(h1, h2, h3, h4, h5, h6) {
-  color: inherit;
-}
-.messageBubble[data-own] .text th {
-  color: var(--text-standard);
 }
 
 .messageAttachments .imageList {
@@ -4211,7 +3836,7 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   margin-inline: auto;
   padding-block: var(--space-half) 0;
 }
-:where(html[data-message-density="compact"]) .audienceRow {
+.audienceRow {
   padding-block: calc(var(--space-1) + var(--space-half));
 }
 .audienceRow[data-layout="timeline"],
@@ -4239,14 +3864,14 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   border-radius: var(--radius-control);
   background: none;
   cursor: pointer;
-  color: var(--text-standard);
+  color: var(--text-subtle);
   font-size: var(--text-caption);
   line-height: var(--text-caption--line-height);
   letter-spacing: var(--text-caption--letter-spacing);
   font-weight: var(--type-weight-regular);
   text-align: start;
 }
-:where(html[data-message-density="compact"]) .audienceLine {
+.audienceLine {
   padding-inline: var(--space-2);
 }
 html[data-keyboard-navigation] .audienceEntry:has(.audienceLine:focus-visible) {
@@ -4378,50 +4003,15 @@ html[data-keyboard-navigation] .audienceEntry:has(.audienceLine:focus-visible) {
 .audienceRow:has(.audienceBody) .audiencePreviewText {
   display: none;
 }
-.audienceLine:hover,
-.audienceEntry:where([data-thread-open]):not(.messageHighlight)
-  > .audienceLine {
-  background: var(--affordance-subtle-hover);
-}
 
 /* Arriving at a message, by link, search or returning from its thread,
-   briefly marks it. A filled bubble takes a see-through layer, chosen like its
-   chips, so they stay readable on top. A row without one (membership lines,
-   emoji, attachments, tables, diffs) is washed instead; the wash extends into
-   the feed's inset without changing the row's layout box. A :has() inside
-   another :has() is invalid and drops the whole rule, so a table's bubble is
-   its own case. */
+   briefly washes its row, in place of any hover or held wash. */
 .messageHighlight {
   isolation: isolate;
 }
-.messageHighlight:is(
-  :not(
-    :has(
-      > .messageBody
-        > .messageContent
-        .messageBubble:not([data-emoji-only], [data-unboxed])
-    )
-  ),
-  :has(
-    > .messageBody > .messageContent .messageBubble > .text > table:only-child
-  ),
-  :has(
-    > .messageBody
-      > .messageContent
-      .messageBubble
-      > .text
-      > table:first-child
-      + .edited:last-child
-  )
-)::after {
+[data-highlight-surface].messageHighlight::before {
   content: "";
-  position: absolute;
-  inset-block: 0;
-  inset-inline: calc(-1 * var(--space-2));
-  z-index: -1;
-  border-radius: var(--radius-row);
   background: var(--surface-message-highlight);
-  pointer-events: none;
   animation: message-highlight calc(var(--duration-settle) * 10) ease-out both;
 }
 /* The pending response and a recorded step share a normal message line box. */
@@ -4434,37 +4024,10 @@ html[data-keyboard-navigation] .audienceEntry:has(.audienceLine:focus-visible) {
   font-weight: var(--text-message--font-weight);
 }
 
-:where(html[data-message-density="compact"])
-  .message[data-agent-response-preview]
-  .messageBubble {
+.message[data-agent-response-preview] .messageBubble {
   border-radius: calc(var(--radius-chip) - var(--space-1));
 }
 
-.messageHighlight > .messageBody > .messageContent .messageBubble {
-  isolation: isolate;
-}
-.messageHighlight
-  > .messageBody
-  > .messageContent
-  .messageBubble:not([data-emoji-only], [data-unboxed]):not(
-    :has(> .text > table:only-child),
-    :has(> .text > table:first-child + .edited:last-child)
-  )::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  border-radius: inherit;
-  background: var(--affordance-message-highlight);
-  pointer-events: none;
-  animation: message-highlight calc(var(--duration-settle) * 10) ease-out both;
-}
-.messageHighlight
-  > .messageBody
-  > .messageContent
-  .messageBubble[data-own]::after {
-  background: var(--affordance-message-own-highlight);
-}
 /* Held about a second so it reads as intentional, then a slow fade. */
 @keyframes message-highlight {
   0%,
@@ -4476,8 +4039,7 @@ html[data-keyboard-navigation] .audienceEntry:has(.audienceLine:focus-visible) {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .messageHighlight::after,
-  .messageHighlight .messageBubble::after {
+  [data-highlight-surface].messageHighlight::before {
     animation-timing-function: steps(1, end);
   }
 }
@@ -4488,16 +4050,10 @@ html[data-keyboard-navigation] .message:focus-visible {
   outline: none;
   isolation: isolate;
 }
-html[data-keyboard-navigation] .message:focus-visible::after {
+html[data-keyboard-navigation] .message:focus-visible::before {
   content: "";
-  position: absolute;
-  inset-block: 0;
-  inset-inline: calc(-1 * var(--space-2));
-  z-index: -1;
-  border-radius: var(--radius-row);
   background: var(--surface-message-highlight);
   box-shadow: inset 0 0 0 2px var(--border-focus);
-  pointer-events: none;
 }
 @media (forced-colors: active) {
   html[data-keyboard-navigation] .message:focus-visible {
@@ -4557,22 +4113,6 @@ html[data-keyboard-navigation] .message:focus-visible::after {
   height: 100%;
   min-width: 0;
   min-height: 0;
-}
-
-/* Keyboard users can read a grouped message's time without opening a popup. */
-.keyboardMessageTime {
-  display: none;
-  -webkit-user-select: none;
-  user-select: none;
-}
-html[data-keyboard-navigation]
-  .messageActions:focus-within
-  .keyboardMessageTime {
-  @apply text-caption;
-  display: inline-block;
-  color: var(--text-subtle);
-  padding-inline: var(--space-2);
-  white-space: nowrap;
 }
 
 /* A standalone renderer already owns its surface. Mixed prose keeps its bubble. */
@@ -4697,22 +4237,6 @@ html[data-keyboard-navigation] .activityExpansion {
   font-weight: var(--text-message--font-weight);
 }
 
-.audienceRow[data-message-notice][data-viewer-message] .audienceEntry {
-  inline-size: fit-content;
-  max-inline-size: calc(
-    100% -
-    var(--activity-avatar-size) -
-    var(--activity-gap)
-  );
-  margin-inline-start: auto;
-  margin-inline-end: calc(var(--activity-avatar-size) + var(--activity-gap));
-}
-.audienceRow[data-message-notice][data-viewer-message] .audienceLine {
-  align-self: flex-end;
-  max-inline-size: 100%;
-  margin-inline-start: 0;
-}
-
 /* Keep a working team inside the same footprint as one message avatar. */
 .agentAvatarGroup {
   position: relative;
@@ -4813,8 +4337,7 @@ html[data-keyboard-navigation] .activityExpansion {
 .messageBubble:has(> :is(.activityBubbleTrigger, .activityBubbleControls)) {
   padding: 0;
 }
-:where(html[data-message-density="compact"])
-  .message[data-agent-response-preview]
+.message[data-agent-response-preview]
   .messageBubble:has(> :is(.activityBubbleTrigger, .activityBubbleControls)) {
   @apply text-caption;
   border-radius: var(--radius-capsule);
@@ -4827,12 +4350,8 @@ html[data-keyboard-navigation] .activityExpansion {
   padding: var(--space-2) var(--space-4);
   border-radius: inherit;
 }
-:where(html[data-message-density="compact"])
-  .messageBubble
-  > .activityBubbleTrigger,
-:where(html[data-message-density="compact"])
-  .activityBubbleControls
-  > .activityBubbleTrigger {
+.messageBubble > .activityBubbleTrigger,
+.activityBubbleControls > .activityBubbleTrigger {
   min-height: calc(var(--space-6) + var(--space-half));
   padding: calc(var(--space-1) + var(--space-half) / 2)
     calc(var(--space-1h) + var(--space-half) / 2);
@@ -4840,15 +4359,14 @@ html[data-keyboard-navigation] .activityExpansion {
 /* Compact removes the bubble inset. A collapsed activity disclosure ("Stopped",
    or a standalone failure reply inside its notice) has no trigger inset, so its
    outlined box takes the activity bubble's inset. */
-:where(html[data-message-density="compact"])
-  .message[data-agent-response-preview]
-  .messageBubble:has(
-    > .standaloneActivity > .activityGroupHeader:not([data-expanded]),
+.message[data-agent-response-preview]
+.messageBubble:has(
+  > .standaloneActivity > .activityGroupHeader:not([data-expanded]),
+  > .standaloneActivity
+    > [data-message-notice]
     > .standaloneActivity
-      > [data-message-notice]
-      > .standaloneActivity
-      > .activityGroupHeader:not([data-expanded])
-  ) {
+    > .activityGroupHeader:not([data-expanded])
+) {
   padding: calc(var(--space-1) + var(--space-half) / 2)
     calc(var(--space-1h) + var(--space-half) / 2);
 }
@@ -4866,14 +4384,10 @@ html[data-keyboard-navigation] .activityExpansion {
   align-self: stretch;
 }
 
-/* Activity interactions paint their shared bubble, never a second pill inside it. */
-.message[data-agent-response-preview] .audienceLine:hover {
-  background: none;
-}
-@media (hover: hover) and (pointer: fine) {
-  .message[data-agent-response-preview] .messageBubble:hover {
-    background: var(--affordance-subtle-hover);
-  }
+/* Activity interactions take the row's wash, never a second one inside it. */
+.message[data-agent-response-preview]
+.audienceEntry:not(.messageHighlight)::before {
+  content: none;
 }
 
 /* Activity bubbles retain their aligned 24px identity column. */
@@ -4933,7 +4447,7 @@ html[data-keyboard-navigation] .activityExpansion {
 .relayedRun[data-layout="thread"] {
   --relayed-text-start: calc(var(--size-message-avatar) + var(--space-2));
 }
-:where(html[data-message-density="compact"]) :is(.relayedRow, .relayedRun) {
+:is(.relayedRow, .relayedRun) {
   --relayed-text-start: calc(var(--size-message-avatar) + var(--space-5));
 }
 .relayedRunItems .relayedRow {
@@ -4956,8 +4470,9 @@ html[data-keyboard-navigation] .activityExpansion {
     var(--relayed-text-start);
   border-radius: var(--radius-chip);
   color: var(--text-subtle);
-  font-size: var(--text-body-sm);
-  line-height: var(--text-body-sm--line-height);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
   white-space: nowrap;
 }
 /* A stack of senders is wider than the avatar lane. Half its artwork is 15px
@@ -4988,22 +4503,10 @@ html[data-keyboard-navigation] .activityExpansion {
     )
   );
 }
-.relayedHeader:hover {
-  background: var(--affordance-subtle-hover);
-}
-/* A relayed line and a fold's line stay filled; lines inside an opened fold
-   fill only while open or while their thread is, and a jump to a line shows
-   its highlight through it. */
-.relayedRun > .relayedHeader:not(:hover),
-.relayedHeader[data-open]:not(:hover),
-.relayedEntry:where([data-thread-open]):not(.messageHighlight)
-  > .relayedHeader:not(:hover),
-.relayedEntry:not(.relayedRunItems .relayedEntry, .messageHighlight)
-  > .relayedHeader:not(:hover) {
-  background: var(--affordance-subtle);
-}
+/* Relayed lines and fold lines are unfilled at rest: hover, a held thread
+   and a jump show the row's wash through the line. */
 html[data-keyboard-navigation]
-  .relayedHeader:has(> .relayedTrigger:focus-visible) {
+.relayedHeader:has(> .relayedTrigger:focus-visible) {
   outline: 2px solid var(--border-focus);
   outline-offset: -2px;
 }
@@ -5040,7 +4543,6 @@ html[data-keyboard-navigation]
   text-overflow: ellipsis;
 }
 .relayedName {
-  color: var(--text-standard);
   font-weight: var(--type-weight-semibold);
 }
 .relayedSubtle {
@@ -5052,7 +4554,6 @@ html[data-keyboard-navigation]
   /* The link's hover padding overhangs it; this box takes the overhang, so a
      chat name that fits is not clipped into an ellipsis. */
   margin-inline: calc(-1 * var(--space-half));
-  color: var(--text-standard);
 }
 .relayedHeader > .relayedChat > * {
   margin-inline: 0;
@@ -5104,24 +4605,10 @@ html[data-keyboard-navigation]
   inline-size: 100%;
   block-size: 100%;
 }
-/* Reactions and the work the title started sit under its text, inside the
-   line's fill: the entry takes the fill from its header and grows to hold
-   them. A jump highlight still shows through. */
+/* Reactions and the work the title started sit under its text, on the
+   title's text edge. */
 .threadTitleBelow {
   padding: 0 var(--space-2) var(--space-1) var(--relayed-text-start);
-}
-.relayedRow[data-thread-title]
-  > .relayedEntry:has(> .threadTitleBelow)
-  > .relayedHeader {
-  background: none;
-}
-.relayedRow[data-thread-title]
-  > .relayedEntry:has(> .threadTitleBelow):not(.messageHighlight) {
-  background: var(--affordance-subtle);
-}
-.relayedRow[data-thread-title]
-  > .relayedEntry:has(> .threadTitleBelow):has(> .relayedHeader:hover) {
-  background: var(--affordance-subtle-hover);
 }
 /* The line is one row tall, so its hover toolbar sits above it, as a
    continuation message's does. */
@@ -5213,7 +4700,7 @@ html[data-keyboard-navigation]
 .relayedHeader > .pinnedMarker {
   position: relative;
 }
-.message:not([data-viewer-message]) .byline > .pinnedMarker:only-child {
+.message .byline > .pinnedMarker:only-child {
   margin-inline-start: auto;
 }
 

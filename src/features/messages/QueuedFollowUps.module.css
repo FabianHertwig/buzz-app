@@ -4,7 +4,7 @@
   position: relative;
   width: min(
     calc(100% - var(--timeline-aside-width, 0px) - 2 * var(--space-4)),
-    var(--buzz-message-width, 52rem)
+    var(--buzz-message-width, var(--message-measure-narrow))
   );
   margin: 0 auto var(--space-2);
   /* Beside a docked workspace aside, as the composer is. */
@@ -99,7 +99,7 @@ html[data-keyboard-navigation] .preview:focus-visible {
   .queue {
     width: min(
       calc(100% - 2 * var(--space-3)),
-      var(--buzz-message-width, 52rem)
+      var(--buzz-message-width, var(--message-measure-narrow))
     );
   }
 }

@@ -128,8 +128,6 @@ export function useGutterArrivalPreview({
   documentActive,
   scrollerRef,
   isAtBottom,
-  viewer,
-  compact,
   expandedIds,
 }: {
   enabled: boolean;
@@ -142,8 +140,6 @@ export function useGutterArrivalPreview({
   documentActive: boolean;
   scrollerRef: RefObject<HTMLElement | null>;
   isAtBottom(): boolean;
-  viewer?: string | undefined;
-  compact: boolean;
   expandedIds: ReadonlySet<string>;
 }): GutterArrivalController {
   const reducedMotion = useSyncExternalStore(
@@ -568,15 +564,8 @@ export function useGutterArrivalPreview({
       if (!run || !runId || expandedIds.has(runId)) continue;
       const arrivedInRun = run.gutter.filter((row) => newRowIds.has(row.id));
       if (!arrivedInRun.length) continue;
-      const sideOf = (row: ChannelMessage): GutterArrivalSide =>
-        compact || row.authorId === viewer ? "right" : "left";
-      const newestRow = arrivedInRun.at(-1);
-      if (!newestRow) continue;
-      const newestSide = sideOf(newestRow);
-      const winnerRows = arrivedInRun.filter(
-        (row) => sideOf(row) === newestSide,
-      );
-      enqueue(runId, newestSide, winnerRows);
+      // Every gutter mark sits at the right edge of a flat row.
+      enqueue(runId, "right", arrivedInRun);
       break;
     }
   }, [
@@ -587,8 +576,6 @@ export function useGutterArrivalPreview({
     loadingOlder,
     detached,
     enabled,
-    viewer,
-    compact,
     expandedIds,
     scrollerRef,
     enqueue,

@@ -23,22 +23,18 @@ it("clears when its own wash ends, not another animation", () => {
   animationEnd(row.querySelector("span") as Element, "");
   animationEnd(row, "");
   expect(row.classList.contains(painted)).toBe(true);
-  animationEnd(row, "::after");
+  animationEnd(row, "::before");
   expect(row.classList.contains(painted)).toBe(false);
 });
 
-it("clears when the cue on its bubble ends, not another inner one", () => {
-  const bubble = styles.messageBubble ?? "";
+it("clears only when the row's own wash ends, not an inner one", () => {
   const row = item(
-    `<div data-message-id="a" data-highlight-surface><div class="${bubble}"><span></span></div></div>`,
+    '<div data-message-id="a" data-highlight-surface><div><span></span></div></div>',
   );
   highlightMessage(row);
-  animationEnd(row.querySelector("span") as Element, "::after");
-  animationEnd(row.querySelector(`.${CSS.escape(bubble)}`) as Element, "");
+  animationEnd(row.querySelector("span") as Element, "::before");
+  animationEnd(row.querySelector("div") as Element, "::before");
   expect(row.classList.contains(painted)).toBe(true);
-  animationEnd(
-    row.querySelector(`.${CSS.escape(bubble)}`) as Element,
-    "::after",
-  );
+  animationEnd(row, "::before");
   expect(row.classList.contains(painted)).toBe(false);
 });

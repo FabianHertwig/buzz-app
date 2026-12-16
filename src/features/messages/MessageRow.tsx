@@ -22,10 +22,7 @@ import { useActivityIndicator } from "./use-activity-indicator";
 import type { ActivityRowPresentation } from "./activity-presentation";
 import { ShimmerText } from "../../shared/design-system/ui/ShimmerText";
 import { Collapsible } from "@base-ui/react/collapsible";
-import {
-  formatFullTimestamp,
-  formatItemTimestamp,
-} from "../../shared/datetime";
+import { formatFullTimestamp } from "../../shared/datetime";
 import { ProfilePeek } from "../profiles/ProfilePeek";
 import { AgentAvatar } from "../agents/AgentAvatar";
 import {
@@ -73,8 +70,7 @@ import { UserStatusDisplay } from "../user-status/StatusDisplay";
 import {
   MESSAGE_AVATAR,
   useMessageAvatarSize,
-  useMessageDensity,
-} from "../../shared/theme/message-density";
+} from "../../shared/theme/message-avatar-size";
 import { useLocalDay } from "../../shared/use-local-day";
 import {
   IconButton,
@@ -261,10 +257,8 @@ export type MessageRowProps = {
   /** Replaces the message management items: pin, edit, delete and follow. */
   overflowItems?: ReactNode;
   layout?: "timeline" | "thread" | "continuation";
-  /** A nested reply: the small avatar in bubbles, the chosen size in a flat list. */
-  compactAvatar?: boolean;
-  /** The small avatar in every density, for rows beside other content such
-   * as media comments. */
+  /** The small avatar, for rows beside other content such as media
+   * comments. */
   smallAvatar?: boolean;
   viewer?: string | undefined;
   stackPrevious?: boolean;
@@ -272,7 +266,6 @@ export type MessageRowProps = {
   /** The row it stacks under also owns its surface (see `ownsSurface`), so
    * the two share one ungrouped gap instead of each adding its own. */
   previousOwnsSurface?: boolean;
-  alignViewer?: boolean;
 
   mediaMode?: "inline" | "thread";
   mediaSeekTo?: number;
@@ -503,7 +496,6 @@ function MessageRowContent({
   overflowItems,
   participantProfiles,
   layout = "timeline",
-  compactAvatar = false,
   smallAvatar = false,
   viewer = session?.viewer,
   stackPrevious = layout === "continuation",
@@ -516,7 +508,6 @@ function MessageRowContent({
   anchorsWork,
   stoppedRequest,
   branchSummary,
-  alignViewer = true,
 
   mediaMode = "inline",
   mediaSeek,
@@ -589,8 +580,6 @@ function MessageRowContent({
     () => (anchorsWork && !branchSummary ? { join: joinGroup } : undefined),
     [anchorsWork, branchSummary, joinGroup],
   );
-  // Compact is a flat list: everyone's rows start at the left, with no own surface.
-  const flat = useMessageDensity() === "compact";
   const pictureSize = useMessageAvatarSize();
   const resolveName = useChannelIdentityNames(references, row.channelId);
   const directory = useReferenceDirectory(references, participantProfiles);
@@ -849,16 +838,6 @@ function MessageRowContent({
       ? { ...shown, content: timeReply.content }
       : shown;
   const attachmentOnly = isAttachmentOnly(row);
-  // Own-message surface colours apply to a bubble, never to a shown thread root.
-  const ownBubble =
-    !flat &&
-    !shownRow &&
-    !row.workflowOwnerId &&
-    !!viewer &&
-    row.authorId === viewer;
-  // The viewer's own message sits at the end edge, with everything under it.
-  const viewerAligned =
-    !flat && alignViewer && !row.workflowOwnerId && row.authorId === viewer;
   const emojiOnly = usesLargeEmojiPresentation(displayRow.content, row.emoji);
   const canReact = !!(
     extensions &&
@@ -1361,9 +1340,9 @@ function MessageRowContent({
         />
       </LinkDismissalScope>
     ));
-  // Nested thread replies keep a smaller avatar; every other row follows the
-  // profile picture size from Appearance.
-  const nestedAvatar = smallAvatar || (compactAvatar && !flat);
+  // Rows beside other content keep a smaller avatar; every other row follows
+  // the profile picture size from Appearance.
+  const nestedAvatar = smallAvatar;
   const avatarSize = nestedAvatar ? "small" : MESSAGE_AVATAR[pictureSize];
   const authorName = (
     <>
@@ -1486,32 +1465,19 @@ function MessageRowContent({
         />
       }
       quickControls={
-        <>
-          {stackPrevious && showTime && !flat && (
-            <span
-              className={styles.keyboardMessageTime}
-              data-message-keyboard-time
-              aria-hidden="true"
-            >
-              {formatItemTimestamp(row.createdAt, {
-                withTime: true,
-              })}
-            </span>
-          )}
-          {quickControls ??
-            (canReact && session && scope && extensions ? (
-              <MessageReactionControls
-                row={row}
-                session={session}
-                scope={scope}
-                tools={extensions.tools}
-                inline={extensions.inline}
-                disabled={
-                  !!row.delivery && !["accepted", "seen"].includes(row.delivery)
-                }
-              />
-            ) : undefined)}
-        </>
+        quickControls ??
+        (canReact && session && scope && extensions ? (
+          <MessageReactionControls
+            row={row}
+            session={session}
+            scope={scope}
+            tools={extensions.tools}
+            inline={extensions.inline}
+            disabled={
+              !!row.delivery && !["accepted", "seen"].includes(row.delivery)
+            }
+          />
+        ) : undefined)
       }
       menuItems={{
         primary: (
@@ -1596,7 +1562,7 @@ function MessageRowContent({
                 if (node) handBackSummaryFocus(node);
               };
             }}
-            variant="ghost"
+            variant="subtle"
             size="sm"
             data-thread-summary=""
             data-activity-summary={activity ? "" : undefined}
@@ -1875,8 +1841,6 @@ function MessageRowContent({
         data-stack-next={stackNext || undefined}
         data-unboxed-row={unboxed || undefined}
         data-previous-unboxed={previousOwnsSurface || undefined}
-        data-viewer-message={viewerAligned ? "" : undefined}
-        data-own={(!attachmentOnly && !row.huddle && ownBubble) || undefined}
       >
         {!renderMessage && <span className={styles.messageGutter} />}
 
@@ -1904,7 +1868,7 @@ function MessageRowContent({
                 {avatar}
               </div>
             )}
-            {!renderMessage && flat && stackPrevious && (
+            {!renderMessage && stackPrevious && (
               <span className={styles.continuationTime}>
                 <MessageTimestamp
                   createdAt={row.createdAt}
@@ -2067,11 +2031,7 @@ function MessageRowContent({
               </div>
             )}
             <MessageTimestampHint
-              createdAt={
-                !renderMessage && stackPrevious && !flat
-                  ? row.createdAt
-                  : undefined
-              }
+              createdAt={undefined}
               attachments={attachmentGroups.length > 0}
             >
               {bodyShown && (
@@ -2082,7 +2042,6 @@ function MessageRowContent({
                   data-message-action-anchor
                   data-emoji-only={emojiOnly || undefined}
                   data-unboxed={unboxed || undefined}
-                  data-own={ownBubble || undefined}
                 >
                   {timeReply && (
                     <div className={styles.mediaTimeLink} data-media-timecode>
@@ -2138,7 +2097,7 @@ function MessageRowContent({
                     registry={linkPreviewRegistry}
                     settings={extensions?.settings}
                     attachments={cards}
-                    align={viewerAligned ? "end" : "start"}
+                    align="start"
                   />
                 </LinkDismissalScope>
               )}
@@ -2312,7 +2271,6 @@ function AgentsMessageRow(
     failure = false,
   } = props;
   const view = useComposerScope();
-  const flat = useMessageDensity() === "compact";
   const references = props.references ?? session;
   const [open, setOpen] = useState(false);
   const activity = failure ? undefined : props.recordedActivity;
@@ -2429,7 +2387,6 @@ function AgentsMessageRow(
     <FullMessageRow
       {...props}
       shownRow={row}
-      alignViewer={false}
       day={false}
       layout="continuation"
       stackPrevious
@@ -2473,14 +2430,6 @@ function AgentsMessageRow(
             data-layout={props.layout ?? "timeline"}
             data-stack-previous={props.stackPrevious || undefined}
             data-stack-next={props.stackNext || undefined}
-            data-viewer-message={
-              !flat &&
-              (props.alignViewer ?? true) &&
-              !row.workflowOwnerId &&
-              row.authorId === (props.viewer ?? session?.viewer)
-                ? ""
-                : undefined
-            }
             data-open={open || undefined}
           >
             {props.day && !bubble && <DayDivider createdAt={row.createdAt} />}
@@ -2678,7 +2627,6 @@ function RelayedMessageRow(props: InternalMessageRowProps) {
       {...props}
       shownRow={shown}
       withoutReactions
-      alignViewer={false}
       day={false}
       layout="continuation"
       stackPrevious
@@ -2855,7 +2803,6 @@ function ThreadTitleRow(props: MessageRowProps) {
       withToolbar
       opensRow
       summaryWithoutAuthor
-      alignViewer={false}
       day={false}
       layout="continuation"
       stackPrevious

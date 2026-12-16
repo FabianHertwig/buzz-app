@@ -60,7 +60,7 @@ export function ReplySummary({
   return (
     <>
       <AvatarStack
-        size="small"
+        size="mini"
         fit={fitAvatars}
         max={shown}
         items={stacked.map((id) => {

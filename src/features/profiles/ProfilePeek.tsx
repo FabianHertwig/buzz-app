@@ -20,7 +20,6 @@ import {
 import { PreviewCard } from "../../shared/design-system/ui/PreviewCard";
 import { AgentAvatar } from "../agents/AgentAvatar";
 import { usePresenceStatus } from "../presence/react";
-import { useMessageDensity } from "../../shared/theme/message-density";
 import type { RelaySession } from "../relay/session";
 import { UserStatusDisplay } from "../user-status/StatusDisplay";
 import { ProfileBackdrop } from "./ProfileBackdrop";
@@ -307,7 +306,6 @@ export function ProfilePeek({
   onFocusChange,
 }: ProfilePeekProps) {
   const [open, setOpen] = useState(false);
-  const compact = useMessageDensity() === "compact";
   const [handedOff, setHandedOff] = useState(false);
   const profileButton = useRef<HTMLButtonElement>(null);
   const openingRef = useRef(false);
@@ -404,21 +402,6 @@ export function ProfilePeek({
           details.reason === "trigger-hover" &&
           mountPointerSeq.current !== null &&
           getPointerTracker(document).seq === mountPointerSeq.current
-        ) {
-          details.cancel();
-          return;
-        }
-        // Crossing an avatar on the active toolbar's safe pointer route must
-        // not put a new preview between the message and its actions. A compact
-        // row reveals its actions anywhere in the row, avatar included, so
-        // there they do not mark a route.
-        const avatar = document.getElementById(triggerId);
-        if (
-          next &&
-          !compact &&
-          details.reason === "trigger-hover" &&
-          document.activeElement !== avatar &&
-          avatar?.closest("[data-actions-revealed]")
         ) {
           details.cancel();
           return;

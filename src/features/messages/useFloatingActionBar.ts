@@ -12,7 +12,6 @@ import {
   rememberMessagePointer,
   messageActionScroller,
 } from "./messageActionHover";
-import { useMessageDensity } from "../../shared/theme/message-density";
 import {
   behindActiveOverlay,
   observeOverlays,
@@ -116,7 +115,6 @@ export function useFloatingActionBar(
   actionHeaderRef?: RefObject<HTMLElement | null>,
 ) {
   const floating = useSyncExternalStore(subscribe, snapshot, () => false);
-  const compact = useMessageDensity() === "compact";
   const [revealed, setRevealed] = useState(false);
   const contentBounds = useRef<{
     content: DOMRect;
@@ -129,10 +127,6 @@ export function useFloatingActionBar(
     const row = rowRef?.current;
     const bar = barRef.current;
     if (!floating || !row || !bar) return;
-    const contentAt = (target: EventTarget | null) =>
-      target instanceof Element && row.contains(target)
-        ? target.closest(contentSelector)
-        : null;
     // Retain local gaps and the scroller gutter here. Travel over neighboring
     // rows belongs to the shared hover owner.
     let scroller: HTMLElement | null | undefined;
@@ -146,8 +140,7 @@ export function useFloatingActionBar(
     const hit = (target: EventTarget | null) =>
       target instanceof Element &&
       !target.closest("[data-media-timecode], [data-message-reactions]") &&
-      (bar.contains(target) ||
-        !!(compact ? row.contains(target) : contentAt(target)));
+      (bar.contains(target) || row.contains(target));
     const hoverTarget = (
       target: EventTarget | null,
       { x, y }: { x: number; y: number },
@@ -207,10 +200,9 @@ export function useFloatingActionBar(
       );
       return x >= left && x <= right;
     };
-    // Compact activates across the row; Default uses painted message content.
-    const initialContent = row.querySelector(`:is(${contentSelector}):hover`);
+    // Actions activate across the whole row.
     let hovered =
-      ((compact ? row.matches(":hover") : !!initialContent) &&
+      (row.matches(":hover") &&
         !row.querySelector(
           ":is([data-media-timecode], [data-message-reactions]):hover",
         )) ||
@@ -292,7 +284,7 @@ export function useFloatingActionBar(
       row.removeAttribute("data-actions-hovered");
       row.removeAttribute("data-actions-hover-tracked");
     };
-  }, [floating, compact, open, rowRef, barRef]);
+  }, [floating, open, rowRef, barRef]);
 
   useLayoutEffect(() => {
     const row = rowRef?.current;
@@ -397,12 +389,10 @@ export function useFloatingActionBar(
       // The payload wrapper can be full width. Measure only rendered content,
       // excluding bylines, reactions, activity and the row's empty side space.
       let whole = anchor;
-      let first: Element = visual;
       for (const element of row.querySelectorAll(contentSelector)) {
         const rect =
           element === visual ? anchor : element.getBoundingClientRect();
         if (!rect.width || !rect.height) continue;
-        if (rect.top < whole.top) first = element;
         const left = Math.min(whole.left, rect.left);
         const top = Math.min(whole.top, rect.top);
         whole = new DOMRect(
@@ -412,10 +402,6 @@ export function useFloatingActionBar(
           Math.max(whole.bottom, rect.bottom) - top,
         );
       }
-      // The author's name opens a profile; the bar must not cover it.
-      const author = row
-        .querySelector("[data-message-author]")
-        ?.getBoundingClientRect();
       const pin = row
         .querySelector("[data-message-pin]")
         ?.getBoundingClientRect();
@@ -434,7 +420,7 @@ export function useFloatingActionBar(
       const messageId =
         row.closest<HTMLElement>("[data-message-id]")?.dataset.messageId;
       const seamMarks =
-        compact && messageId && scroller?.hasAttribute("data-message-scroller")
+        messageId && scroller?.hasAttribute("data-message-scroller")
           ? [
               ...(scroller?.querySelectorAll<HTMLElement>(
                 "[data-gutter-next-message]",
@@ -455,6 +441,8 @@ export function useFloatingActionBar(
       const rowRevealed = updateVisibility(false);
       // Style reads are cheap here: the rect reads above already left layout clean.
       const style = getComputedStyle(bar);
+      // How far inside the row's top the bar sits when there's no room to
+      // straddle that edge.
       const overlap = Number.parseFloat(style.scrollMarginBlockStart) || 0;
       const gap = Number.parseFloat(style.scrollMarginInlineEnd) || 0;
       const rtl = getComputedStyle(row).direction === "rtl";
@@ -468,24 +456,29 @@ export function useFloatingActionBar(
         hide();
         return;
       }
-      const start =
-        Math.max(0, viewport?.left ?? rowBounds.left) + (viewport ? gap : 0);
-      let end =
-        Math.min(
-          document.documentElement.clientWidth,
-          viewport?.right ?? rowBounds.right,
-        ) - (viewport ? gap : 0);
+      // The bar belongs to its row: it stays inside the row's box, whose edges
+      // are the wash's inset by its own reach, and inside the visible pane.
+      const start = Math.max(
+        0,
+        rowBounds.left,
+        viewport ? viewport.left + gap : rowBounds.left,
+      );
+      let end = Math.min(
+        document.documentElement.clientWidth,
+        rowBounds.right,
+        viewport ? viewport.right - gap : rowBounds.right,
+      );
       // A closed popover has no measurable size. Reveal it once to measure;
       // an already open bar keeps its constraint through positioning frames.
       if (!bar.matches(":popover-open")) {
         bar.style.maxWidth = `${Math.max(0, end - start)}px`;
         bar.showPopover?.();
       }
-      // Compact actions sit above their row, beside its preceding seam. Give
+      // Actions straddle their row's top edge, beside its preceding seam. Give
       // that mark room in the top layer without covering or clipping controls.
       // An expanded tray moves the mark away, so it reserves nothing here.
-      const seamBottom = rowBounds.top + overlap;
       const initialHeight = bar.offsetHeight;
+      const seamBottom = rowBounds.top + initialHeight / 2;
       for (const mark of seamMarks) {
         if (mark.top < seamBottom && mark.bottom > seamBottom - initialHeight)
           end = Math.max(start, Math.min(end, mark.left - 6));
@@ -495,22 +488,17 @@ export function useFloatingActionBar(
       const width = bar.offsetWidth;
       // Layout height: an opening scale transition must not move the bar.
       const height = bar.offsetHeight;
-      // Only a text-first message has bubble padding to overlap.
-      const aboveOverlap = first.closest("[data-message-attachments]")
-        ? 0
-        : overlap;
-      const aboveTop = compact
-        ? rowBounds.top + overlap
-        : whole.top + aboveOverlap;
+      // Centred on the row's top edge, so it reads as attached to this row.
+      const aboveTop = rowBounds.top + height / 2;
       const abovePaintedTop = aboveTop - height;
-      // Thread roots nest below the sticky header. A Compact byline can scroll
+      // Thread roots nest below the sticky header. A byline can scroll
       // away while its payload stays visible, so its actions need the same boundary.
       const nested =
         threadRoot &&
         !!viewport &&
         abovePaintedTop < clipTop + height + overlap;
       const headerClipped = !!headerBounds && abovePaintedTop < clipTop;
-      const compactClipped = compact && !!viewport && abovePaintedTop < clipTop;
+      const rowClipped = !!viewport && abovePaintedTop < clipTop;
       if (headerClipped && whole.bottom - clipTop < height) {
         hide();
         return;
@@ -518,34 +506,16 @@ export function useFloatingActionBar(
       const rawPaintedTop =
         nested || headerClipped
           ? Math.max(rowBounds.top + overlap, clipTop + overlap)
-          : compactClipped
-            ? clipTop + overlap
+          : rowClipped
+            ? // No room above: sit just inside the row's top instead.
+              Math.max(rowBounds.top, clipTop) + overlap
             : abovePaintedTop;
       const paintedTop = headerClipped
         ? Math.max(clipTop, Math.min(rawPaintedTop, whole.bottom - height))
         : rawPaintedTop;
       const top = paintedTop + height;
-      const left = compact
-        ? rtl
-          ? start
-          : end - width
-        : rtl
-          ? whole.left - overlap
-          : whole.right - width + overlap;
-      // Over a short message the bar would cover the name, so it clears the
-      // name on the side with room. A mirrored row keeps its place: its bar
-      // already ends at the avatar.
-      const cleared =
-        !compact &&
-        author?.width &&
-        author.bottom > paintedTop &&
-        author.top < top &&
-        !row.hasAttribute("data-viewer-message")
-          ? rtl
-            ? Math.min(left, author.left - gap - width)
-            : Math.max(left, author.right + gap)
-          : left;
-      const placedLeft = Math.max(start, Math.min(cleared, end - width));
+      const left = rtl ? start : end - width;
+      const placedLeft = Math.max(start, Math.min(left, end - width));
       // The bar paints in the top layer, so an overlapping bar would take
       // clicks meant for the pin beside the timestamp.
       const coversPin =
@@ -567,7 +537,7 @@ export function useFloatingActionBar(
       bar.style.transformOrigin = (
         coversPin
           ? !pinAbove
-          : nested || compactClipped || headerClipped
+          : nested || rowClipped || headerClipped
       )
         ? rtl
           ? "left top"
@@ -588,15 +558,14 @@ export function useFloatingActionBar(
       contentBounds.current = {
         content: whole,
         toolbar,
-        clearance:
-          cleared === left && !coversPin
-            ? null
-            : new DOMRect(
-                clearanceLeft,
-                barTop,
-                Math.max(whole.right, toolbar.right) - clearanceLeft,
-                coversPin ? Math.max(height, whole.top - barTop) : height,
-              ),
+        clearance: !coversPin
+          ? null
+          : new DOMRect(
+              clearanceLeft,
+              barTop,
+              Math.max(whole.right, toolbar.right) - clearanceLeft,
+              coversPin ? Math.max(height, whole.top - barTop) : height,
+            ),
       };
       bar.style.top = `${barTop + height}px`;
       bar.style.left = `${placedLeft}px`;
@@ -722,7 +691,7 @@ export function useFloatingActionBar(
       // hover update removing it and React committing the hidden bar.
       row.removeAttribute("data-actions-revealed");
     };
-  }, [floating, compact, revealed, rowRef, barRef, slotRef, actionHeaderRef]);
+  }, [floating, revealed, rowRef, barRef, slotRef, actionHeaderRef]);
 
   return floating;
 }

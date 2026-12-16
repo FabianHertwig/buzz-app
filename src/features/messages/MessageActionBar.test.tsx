@@ -299,7 +299,7 @@ it("defers desktop controls until row interaction and retains them after leaving
   ).toBe(trigger);
 });
 
-it("reveals actions only over message content or the toolbar, not the row's empty space", () => {
+it("reveals actions anywhere over the row or the toolbar", () => {
   pointerMedia();
   render(
     <StrictMode>
@@ -307,25 +307,30 @@ it("reveals actions only over message content or the toolbar, not the row's empt
     </StrictMode>,
   );
   const row = screen.getByTestId("message");
-  // First entry prepares the lazy controls without revealing them over whitespace.
+  // First entry prepares the lazy controls.
   fireEvent.pointerEnter(row);
   const bar = screen.getByRole("group", { hidden: true });
   fireEvent.pointerLeave(row);
   fireEvent.pointerEnter(row);
   fireEvent.pointerOver(row);
-  expect(row.hasAttribute("data-actions-revealed")).toBe(false);
-  for (const content of ["Message bubble", "Message attachment"]) {
+  expect(row.hasAttribute("data-actions-revealed")).toBe(true);
+  for (const content of [
+    "Message bubble",
+    "Message attachment",
+    "Message author",
+  ]) {
     const target = screen.getByText(content);
     fireEvent.pointerOver(target, { relatedTarget: row });
     expect(row.hasAttribute("data-actions-revealed")).toBe(true);
     fireEvent.pointerOut(target, { relatedTarget: bar });
-    expect(row.hasAttribute("data-actions-revealed")).toBe(true);
     fireEvent.pointerOver(bar, { relatedTarget: target });
     expect(row.hasAttribute("data-actions-revealed")).toBe(true);
     fireEvent.pointerOut(bar, { relatedTarget: row });
-    expect(row.hasAttribute("data-actions-revealed")).toBe(false);
+    fireEvent.pointerOver(row, { relatedTarget: bar });
+    expect(row.hasAttribute("data-actions-revealed")).toBe(true);
   }
-  fireEvent.pointerOver(screen.getByText("Message author"));
+  fireEvent.pointerOut(row, { relatedTarget: document.body });
+  fireEvent.pointerLeave(row);
   expect(row.hasAttribute("data-actions-revealed")).toBe(false);
 });
 
@@ -375,11 +380,11 @@ it("keeps actions under the row's own open preview card until it closes", async 
   // The row never hears the pointer leave the portaled card; its close ends it.
   await act(async () => view.rerender(<PreviewRow open={false} />));
   expect(row.hasAttribute("data-actions-revealed")).toBe(false);
-  // A closed card holds nothing: the row's empty space hides the actions.
+  // A closed card holds nothing: leaving the row hides the actions.
   fireEvent.pointerOver(link, { relatedTarget: row });
   expect(row.hasAttribute("data-actions-revealed")).toBe(true);
-  fireEvent.pointerOut(link, { relatedTarget: row });
-  fireEvent.pointerOver(row, { relatedTarget: link });
+  fireEvent.pointerOut(link, { relatedTarget: document.body });
+  fireEvent.pointerLeave(row);
   expect(row.hasAttribute("data-actions-revealed")).toBe(false);
   await act(async () => view.rerender(<PreviewRow open />));
   expect(row.hasAttribute("data-actions-revealed")).toBe(false);
@@ -437,11 +442,11 @@ it("keeps actions under a preview card that reopens during its exit", async () =
     });
     const animations = vi.fn(() => [{ finished }]);
     Object.defineProperty(card, "getAnimations", { value: animations });
-    // Off the bubble's edge into the row's empty space until the card's close
-    // grace ends. Its close releases the hold on the actions.
-    fireEvent.pointerOut(link, { relatedTarget: row });
-    fireEvent.pointerOver(row, { relatedTarget: link });
-    fireEvent.mouseLeave(link, { relatedTarget: row });
+    // Out of the row until the card's close grace ends. Its close releases
+    // the hold on the actions.
+    fireEvent.pointerOut(link, { relatedTarget: document.body });
+    fireEvent.pointerLeave(row);
+    fireEvent.mouseLeave(link, { relatedTarget: document.body });
     await rest(hoverOpenTiming.preview.closeDelay);
     expect(link.hasAttribute("data-popup-open")).toBe(false);
     // Base UI reads the exit's animations a frame after the close.
@@ -452,9 +457,9 @@ it("keeps actions under a preview card that reopens during its exit", async () =
     // shows the actions again and reopens the same card before React commits
     // either, so the card must join the top layer after that commit.
     act(() => {
-      fireEvent.pointerOut(row, { relatedTarget: link });
-      fireEvent.pointerOver(link, { relatedTarget: row });
-      fireEvent.mouseEnter(link, { relatedTarget: row });
+      fireEvent.pointerEnter(row);
+      fireEvent.pointerOver(link, { relatedTarget: document.body });
+      fireEvent.mouseEnter(link, { relatedTarget: document.body });
     });
     await rest(0);
     expect(link.hasAttribute("data-popup-open")).toBe(true);
@@ -560,8 +565,9 @@ it("keeps reaction hover separate from message actions without losing keyboard a
   expect(row.hasAttribute("data-actions-revealed")).toBe(false);
   fireEvent.pointerOver(screen.getByRole("button", { name: "First reaction" }));
   expect(row.hasAttribute("data-actions-revealed")).toBe(false);
+  // Space beside the reactions is the row's own and reveals the actions.
   fireEvent.pointerOver(screen.getByText("Unused reaction space"));
-  expect(row.hasAttribute("data-actions-revealed")).toBe(false);
+  expect(row.hasAttribute("data-actions-revealed")).toBe(true);
   fireEvent.pointerOver(reaction);
   expect(row.hasAttribute("data-actions-revealed")).toBe(false);
   document.documentElement.setAttribute("data-keyboard-navigation", "");

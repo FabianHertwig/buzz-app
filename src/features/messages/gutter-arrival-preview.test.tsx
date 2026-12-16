@@ -1080,10 +1080,10 @@ it("clears active previews and re-baselines across React Activity hide/reveal wi
   ).toBeVisible();
 });
 
-it("scopes Tab handoff to each timeline's own callout and preserves focused cards across mixed batches", () => {
-  // 1. Mixed same-run batch while a peer arrival is already active and focused:
-  //    delivering [viewer1 (right), peer1 (left)] in one update coalesces peer1
-  //    into the existing left card, retains focus on peer0, and flashes no viewer card.
+it("scopes Tab handoff to each timeline's own callout and preserves a focused card across a burst", () => {
+  // 1. A same-run arrival while another arrival is already active and focused
+  //    coalesces into the existing card at the right edge and retains focus on
+  //    peer0.
   const mixed = createHarness();
   const peer0 = makeMessage("mix-peer-0", {
     createdAt: 1792152020,
@@ -1101,23 +1101,17 @@ it("scopes Tab handoff to each timeline's own callout and preserves focused card
   peer0Button.focus();
   expect(document.activeElement).toBe(peer0Button);
 
-  const viewer1 = makeMessage("mix-viewer-1", {
-    createdAt: 1792152021,
-    authorId: VIEWER,
-    content: "Viewer title in middle of batch",
-    threadTitle: true,
-  });
   const peer1 = makeMessage("mix-peer-1", {
     createdAt: 1792152022,
     authorId: PEER_TWO,
     content: "Newest peer title in batch",
     threadTitle: true,
   });
-  mixed.update([...mixed.initialRows, peer0, viewer1, peer1]);
+  mixed.update([...mixed.initialRows, peer0, peer1]);
   const activeMixed = requireElement<HTMLElement>(
     '[data-gutter-arrival="active"]',
   );
-  expect(activeMixed).toHaveAttribute("data-side", "left");
+  expect(activeMixed).toHaveAttribute("data-side", "right");
   expect(document.querySelector('[data-gutter-arrival="settling"]')).toBeNull();
   expect(document.activeElement).toBe(peer0Button);
   expect(
@@ -1126,9 +1120,6 @@ it("scopes Tab handoff to each timeline's own callout and preserves focused card
   expect(
     within(activeMixed).getByText("Newest peer title in batch"),
   ).toBeVisible();
-  expect(
-    within(activeMixed).queryByText("Viewer title in middle of batch"),
-  ).toBeNull();
   // Focus pause stayed intact across the mixed update.
   act(() => {
     vi.advanceTimersByTime(5000);
@@ -1137,7 +1128,7 @@ it("scopes Tab handoff to each timeline's own callout and preserves focused card
     document.querySelector('[data-gutter-arrival="active"]'),
   ).not.toBeNull();
 
-  // 2. Two mounted timelines each showing an active left-side callout:
+  // 2. Two mounted timelines each showing an active callout:
   //    Tab from mark B focuses callout B's item, never callout A's.
   cleanup();
   const ownerA = createRelaySession({
@@ -1220,7 +1211,7 @@ it("scopes Tab handoff to each timeline's own callout and preserves focused card
     document.querySelectorAll('[data-gutter-arrival="active"]'),
   ).toHaveLength(2);
   const markB = requireElement<HTMLButtonElement>(
-    '[data-pane="b"] [data-gutter-side="left"]',
+    '[data-pane="b"] [data-gutter-side="right"]',
   );
   markB.focus();
   const tabEvent = new KeyboardEvent("keydown", {

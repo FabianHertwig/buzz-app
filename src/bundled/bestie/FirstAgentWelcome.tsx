@@ -6,7 +6,7 @@ import { Avatar } from "../../shared/design-system/ui/Avatar";
 import {
   MESSAGE_AVATAR,
   useMessageAvatarSize,
-} from "../../shared/theme/message-density";
+} from "../../shared/theme/message-avatar-size";
 import {
   replaceView,
   subscribeView,

@@ -2633,7 +2633,6 @@ function ThreadMessages({
             canOpenLink={canOpenLink}
             day={!inside && day}
             layout={continuation ? "continuation" : "thread"}
-            compactAvatar={depth > 0}
             retry={session.messages.retry}
             onExpandDetails={expandDetails}
             onAutoOpenDetails={openedDetails}
