@@ -18,7 +18,7 @@ test.use({
 test("Canvas restores a revision directly from the diff", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   const old = app.sign({
     kind: 40100,
     content: "# Earlier notes",
@@ -139,9 +139,6 @@ test("Canvas restores a revision directly from the diff", async ({
       .getByRole("region", { name: "Selected version", exact: true })
       .getByText("# Earlier notes", { exact: true }),
   ).toBeVisible();
-  await confirmation.screenshot({
-    path: testInfo.outputPath("canvas-version-diff.png"),
-  });
   await confirmation
     .getByRole("button", { name: "Cancel", exact: true })
     .click();
@@ -171,7 +168,6 @@ test("Canvas restores a revision directly from the diff", async ({
   await expect(
     dialog.getByRole("button", { name: "Restore this version", exact: true }),
   ).toBeEnabled();
-  await dialog.screenshot({ path: testInfo.outputPath("canvas-history.png") });
   const restore = dialog.getByRole("button", {
     name: "Restore this version",
     exact: true,
@@ -232,9 +228,6 @@ test("Canvas restores a revision directly from the diff", async ({
   await page.setViewportSize({ width: 390, height: 844 });
   await openCanvasHistory(dialog);
   await expect(dialog.getByRole("radio")).toHaveCount(4);
-  await dialog.screenshot({
-    path: testInfo.outputPath("canvas-history-narrow.png"),
-  });
   const bounds = await dialog.boundingBox();
   expect(bounds.x).toBeGreaterThanOrEqual(0);
   expect(bounds.x + bounds.width).toBeLessThanOrEqual(390);

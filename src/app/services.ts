@@ -23,6 +23,7 @@ import {
   createCommunityUnreads,
   type UnreadGates,
 } from "../features/notifications/community-unread";
+import { NavigationToolbarService } from "../features/navigation/toolbar";
 import { provideNavigation } from "../features/navigation/service";
 import { openPluginsForRequest } from "./plugin-request-settings";
 import {
@@ -46,7 +47,10 @@ import { CommandsService } from "../features/commands/service";
 import { UiContextService } from "../features/commands/ui-context";
 import { DecisionsService } from "../features/decisions/service";
 import { SpeechService } from "../features/speech/service";
-import { AgentsService } from "../features/agents/service";
+import {
+  AgentsService,
+  agentRestartControls,
+} from "../features/agents/service";
 import { deviceSettings, provideDeviceSettings } from "./device-settings";
 import { createShortcutBindings } from "../features/shortcuts/preferences";
 import { ConversationService } from "../features/conversation/service";
@@ -72,6 +76,7 @@ import {
 } from "../features/relay/native";
 import { createUpdates } from "../features/updates/updates";
 import { createInstallSchedule } from "../features/updates/schedule";
+import { createAutomaticInstalls } from "../features/updates/automatic";
 import type { HuddleStatus } from "../features/huddle/service";
 import { PanelsService } from "../features/panels/service";
 import { BackdropsService } from "../features/backdrops/service";
@@ -90,7 +95,6 @@ import { SidebarScopeService } from "../features/channel-navigation/sidebar-scop
 import { bundledPlugins } from "../bundled";
 import { bundledFederatedIdentity } from "../bundled/builderlab/oauth/first-run";
 import { nativeBuilderlab } from "../bundled/builderlab/session";
-import { builderlabPhone } from "../features/identity/builderlab-account";
 import { conversationFeatures } from "./conversation-features";
 import { PluginDevelopmentService } from "../features/plugin-development/service";
 import { createPluginManager, pluginEnabled } from "../plugins/manager";
@@ -98,6 +102,11 @@ import {
   DRAFTS_AND_SENT,
   hasUnsentDraft,
 } from "../features/messages/draft-places";
+import { hasUnsavedAttachment } from "../features/messages/attachment-draft";
+import { backgroundSendAtRisk } from "../features/messages/background-upload";
+import { voiceCaptureActive } from "../features/messages/useVoiceCapture";
+import { unsavedEditsHeld } from "../features/messages/unsaved-edits";
+import type { RelaySession } from "../features/relay/session";
 import {
   createPluginInstallCore,
   createPluginInstallRequests,
@@ -105,6 +114,23 @@ import {
 } from "../plugins/installer";
 import { withTimeout } from "../plugins/timeout";
 import { createExternalApps } from "../features/agents/external-connection";
+
+/** Work an automatic restart would lose even with Drafts & sent on: a voice
+ * note being captured, a composer's edits that only its editor holds, or, in
+ * any held community, a send in progress, an outbox operation not yet saved,
+ * or a draft's file held only in memory. */
+function unsavedWorkAtRisk(sessions: readonly RelaySession[]) {
+  return (
+    voiceCaptureActive() ||
+    unsavedEditsHeld() ||
+    sessions.some(
+      (session) =>
+        hasUnsavedAttachment(session) ||
+        backgroundSendAtRisk(session) ||
+        !!session.outbox?.unsaved?.(),
+    )
+  );
+}
 
 export function createServices() {
   const appearance = createAppearance();
@@ -129,6 +155,7 @@ export function createServices() {
   const localActivity = createLocalAgentActivity();
   const navigationHost = provideNavigation(ctx);
   const navigation = navigationHost.navigation;
+  const navigationToolbar = new NavigationToolbarService(ctx);
   const browser = new BrowserService(ctx);
   const shortcuts = new ShortcutsService(ctx, undefined, shortcutBindings);
   const commands = new CommandsService(ctx);
@@ -190,12 +217,6 @@ export function createServices() {
     pending: communities.pendingSync,
     apply: communities.applySync,
   });
-  // The mobile card's one question of the Builderlab account, asked through
-  // app-owned code so the pairing plugin never calls as the Builderlab plugin.
-  ctx.provide(
-    "builderlabPhone",
-    builderlabPhone(firstRunFederatedIdentity, identity),
-  );
   const relay = communities.relay;
   // Views that read a community, such as `UserStatus`, use the host's session.
   ctx.provide(
@@ -228,7 +249,7 @@ export function createServices() {
   // the day rather than drop a call: the owner's Huddle, or a phone call whose
   // agent voice runs here. Unsent drafts hold it the same way while Drafts &
   // sent, which lists them after the restart, is off.
-  const installSchedule = createInstallSchedule(updates, {
+  const installGuards = {
     agentsWorking: agents.isWorking,
     draftsAtRisk: () =>
       !pluginEnabled(plugins.snapshot().configuration, DRAFTS_AND_SENT) &&
@@ -240,7 +261,25 @@ export function createServices() {
           ctx.reflect.get("huddleStatus") as HuddleStatus | undefined
         )?.phase() ?? "idle",
       ),
-  });
+  };
+  const installSchedule = createInstallSchedule(updates, installGuards);
+  // An automatic install also waits for queued agent work, and holds new
+  // turns from starting between its last check and the restart.
+  const agentRestart = agentRestartControls(agents);
+  const automaticInstalls = createAutomaticInstalls(
+    updates,
+    {
+      ...installGuards,
+      agentsWorking: agentRestart.hasPendingWork,
+      unsavedWorkAtRisk: () =>
+        unsavedWorkAtRisk([
+          relay.snapshot().session,
+          ...communities.heldSessions(),
+        ]),
+    },
+    agentRestart,
+  );
+  ctx.effect(() => plugins.holdUpdates(agents.workingPlugins));
   ctx.effect(() =>
     plugins.protectRemoval({
       protects: (id) => agents.protectedBy(id),
@@ -508,6 +547,7 @@ export function createServices() {
     agentActivity: localActivity.reader,
     navigation,
     navigationHost,
+    navigationToolbar,
     shortcuts,
     commands,
     uiContext,
@@ -546,6 +586,7 @@ export function createServices() {
       identity?.dispose();
       appearance.dispose();
       installSchedule.dispose();
+      automaticInstalls.dispose();
       updates.dispose();
       shortcutBindings.dispose();
       // Start root cancellation without waiting for plugin-owned cleanup. Cordis

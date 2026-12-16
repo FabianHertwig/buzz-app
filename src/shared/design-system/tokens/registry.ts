@@ -1277,7 +1277,7 @@ export const ROLE_GROUPS: RoleGroup[] = [
         token: "--text-navigation-unread",
         variable: "--text-navigation-unread",
         pointsAt: "neutral-navigation-unread light / neutral-12 dark",
-        use: "Unread sidenav labels and notification numerals: neutral-800 and Semibold.",
+        use: "Unread sidenav labels and notification numerals: neutral-800; labels pair it with --type-weight-unread (bold).",
         status: "proposed",
       },
       {
@@ -1714,6 +1714,13 @@ export const ROLE_GROUPS: RoleGroup[] = [
         status: "core",
       },
       {
+        token: "media-caption",
+        variable: "--bg-media-caption",
+        pointsAt: "black 60%",
+        use: "Glass behind white captions, including over bright images.",
+        status: "core",
+      },
+      {
         token: "border-image",
         variable: "--border-image",
         pointsAt: "black 10% in light; white 10% in dark",
@@ -2088,10 +2095,12 @@ export const TYPE_RAMPS = [
   {
     id: "weight",
     name: "Weight",
-    description: "400 for reading, 500 for labels and structure.",
+    description:
+      "400 for reading, 500 for labels and structure. 700 only for unread navigation labels.",
     steps: [
       { step: 400, job: "reading", value: "400" },
       { step: 500, job: "structure", value: "500" },
+      { step: 700, job: "unread navigation", value: "700" },
     ],
   },
 ];
@@ -2333,8 +2342,8 @@ export const BLUR = [
 /** The entire exception list. Everything else points at a ramp step. */
 export const EXCEPTIONS = [
   {
-    name: "--bg-media-glass, --border-media-glass, --text-on-media, --bg-media-track",
-    why: "Media preview glass remains black at 35% with a white 10% rim and white icons in either app mode; the unplayed track remains white at 16%. These paired values preserve the video beneath it.",
+    name: "--bg-media-glass, --bg-media-caption, --border-media-glass, --text-on-media, --bg-media-track",
+    why: "Media preview glass remains black at 35% with a white 10% rim and white icons in either app mode; the unplayed track remains white at 16%. Caption glass uses 60% black to keep white text readable over white images.",
   },
   {
     name: "text-on-accent, text-on-inverse, and the four status pairings",

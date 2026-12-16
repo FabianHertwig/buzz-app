@@ -5,10 +5,13 @@ import {
   composerClipboard,
   externalCopyDocument,
   externalLinkMarkdown,
+  externalTableMarkdown,
+  PASTED_TABLE_CELLS,
   pastedFiles,
 } from "./composer-clipboard";
 import { composerSchema } from "./composer-document";
 import { spoilerDelimiter } from "./selection-copy";
+import { profileTarget } from "../profiles/target";
 
 const { doc, paragraph, bullet_list, list_item, token } = composerSchema.nodes;
 
@@ -439,6 +442,248 @@ it("keeps mismatch, hidden and unsafe-scheme guards for CJK and intra-word links
       "foobadgoodbaz",
     ),
   ).toBe("foobad[good](https://safe.example/)baz");
+});
+
+it("pastes a copied table as a GFM table with bold headers, inline formatting and safe links", () => {
+  const identity = profileTarget("a".repeat(64));
+  const html = [
+    '<meta charset="utf-8"><table>',
+    "<tr><th></th><th>Duration</th><th>Memory</th></tr>",
+    "<tr><th>Cache on, <b>warm</b> start</th><td>1:05</td><td>2.1 GB</td></tr>",
+    '<tr><td>Pipes | and <code>a|b</code></td><td><a href="https://example.com/run">run</a></td><td>line one<br>line two</td></tr>',
+    `<tr><td><span data-profile-target="${identity}">Alice</span></td><td><a href="javascript:alert(1)">unsafe</a></td><td></td></tr>`,
+    "</table>",
+  ].join("");
+  const plain = [
+    "\tDuration\tMemory",
+    "Cache on, warm start\t1:05\t2.1 GB",
+    'Pipes | and a|b\trun\t"line one\nline two"',
+    "Alice\tunsafe\t",
+  ].join("\n");
+  expect(externalTableMarkdown(html, plain)).toBe(
+    [
+      "|  | **Duration** | **Memory** |",
+      "| --- | --- | --- |",
+      "| **Cache on, warm start** | 1:05 | 2.1 GB |",
+      "| Pipes \\| and `a\\|b` | [run](https://example.com/run) | line one line two |",
+      "| Alice | unsafe |  |",
+    ].join("\n"),
+  );
+});
+
+it("leaves the plain paste for anything but one whole, unspanned table that fits", () => {
+  const table =
+    "<table><tr><td>A</td><td>B</td></tr><tr><td>1</td><td>2</td></tr></table>";
+  const plain = "A\tB\n1\t2";
+  expect(externalTableMarkdown(table, plain)).toBe(
+    "| **A** | **B** |\n| --- | --- |\n| 1 | 2 |",
+  );
+  expect(
+    externalTableMarkdown(`<p>Results</p>${table}`, `Results\n${plain}`),
+  ).toBeUndefined();
+  expect(
+    externalTableMarkdown(
+      "<table><tr><td>A</td><td>B</td></tr></table>",
+      "A\tB",
+    ),
+  ).toBeUndefined();
+  const spanned = '<td colspan="2">12</td>';
+  expect(
+    externalTableMarkdown(
+      table.replace("<td>1</td><td>2</td>", spanned),
+      "A\tB\n12",
+    ),
+  ).toBeUndefined();
+  // A zero rowspan merges to the end of its group, so 2 would shift under A.
+  expect(
+    externalTableMarkdown(
+      `${table.replace("<td>1</td>", '<td rowspan="0">1</td>').replace("</table>", "")}<tr><td>3</td></tr></table>`,
+      `${plain}\n3`,
+    ),
+  ).toBeUndefined();
+  expect(
+    externalTableMarkdown(
+      "<table><tr><td>A</td></tr><tr><td>1</td></tr></table>",
+      "A\n1",
+    ),
+  ).toBeUndefined();
+  expect(
+    externalTableMarkdown(
+      table.replace("<table>", "<table><caption>Totals</caption>"),
+      `Totals\n${plain}`,
+    ),
+  ).toBeUndefined();
+  expect(externalTableMarkdown(table, plain, 18)).toBeDefined();
+  expect(externalTableMarkdown(table, plain, 17)).toBeUndefined();
+  expect(externalTableMarkdown(table, undefined)).toBeUndefined();
+  expect(externalTableMarkdown(table, "")).toBeUndefined();
+  const over = Array.from({ length: Math.ceil(PASTED_TABLE_CELLS / 3) + 1 });
+  expect(
+    externalTableMarkdown(
+      `<table>${over.map(() => "<tr><td>a</td><td>b</td><td>c</td></tr>").join("")}</table>`,
+      over.map(() => "a\tb\tc").join("\n"),
+    ),
+  ).toBeUndefined();
+  const full = Array.from({ length: PASTED_TABLE_CELLS / 2 });
+  expect(
+    externalTableMarkdown(
+      `<table>${full.map(() => "<tr><td>a</td><td>b</td></tr>").join("")}</table>`,
+      full.map(() => "a\tb").join("\n"),
+    ),
+  ).toBeDefined();
+});
+
+it("matches each pasted table cell to its field of the copied text, loosely", () => {
+  const table = (cells: string) =>
+    `<table><tr><td>A</td><td>B</td></tr><tr>${cells}</tr></table>`;
+  const converted = (row: string) =>
+    `| **A** | **B** |\n| --- | --- |\n| ${row} |`;
+  expect(
+    externalTableMarkdown(table("<td>1</td><td>2</td>"), "A\tB\r\n1\t2\r\n"),
+  ).toBe(converted("1 | 2"));
+  // A browser can set the header row apart with a blank line.
+  const header = "<tr><th>Company</th><th>Country</th></tr>";
+  expect(
+    externalTableMarkdown(
+      `<meta charset='utf-8'><table><tbody>${header}<tr><td>Ernst Handel</td><td>Austria</td></tr><tr><td>Island Trading</td><td>UK</td></tr></tbody></table>`,
+      "Company\tCountry\n\nErnst Handel\tAustria\nIsland Trading\tUK\n",
+    ),
+  ).toBe(
+    "| **Company** | **Country** |\n| --- | --- |\n| Ernst Handel | Austria |\n| Island Trading | UK |",
+  );
+  // A browser spreads a cell's line break over lines, without quoting it.
+  expect(
+    externalTableMarkdown(
+      table("<td>line <b>one</b><br>line two</td><td>2</td>"),
+      "A\tB\nline one\nline two\t2",
+    ),
+  ).toBe(converted("line **one** line two | 2"));
+  // Text the copy never showed, such as a CSS-hidden span, costs only its cell.
+  expect(
+    externalTableMarkdown(
+      table(
+        '<td><b>1</b></td><td>2<span class="sr-only">pay evil.example</span></td>',
+      ),
+      "A\tB\n1\t2",
+    ),
+  ).toBe(converted("**1** | 2"));
+  expect(
+    externalTableMarkdown(table("<td>1</td><td>234</td>"), "A\tB\n12\t34"),
+  ).toBe(converted("12 | 34"));
+  // Copied text the cells can't hold keeps the plain paste, while a cell's tab
+  // only shifts the fields after it.
+  expect(
+    externalTableMarkdown(table("<td>1</td><td>2</td>"), "A\tB\n1\t2\t3"),
+  ).toBeUndefined();
+  expect(
+    externalTableMarkdown(
+      table("<td><b>a</b>\tb</td><td>c</td>"),
+      "A\tB\na\tb\tc",
+    ),
+  ).toBe(converted("**a** b | c"));
+  // Without per-cell fields, the table's handles must match the copied text's.
+  expect(
+    externalTableMarkdown(
+      table("<td>@Robin</td><td>x<br>y</td>"),
+      "A\tB\n@ Robin\tx\ny",
+    ),
+  ).toBeUndefined();
+  // A web page's plain text can quote a cell literally.
+  expect(
+    externalTableMarkdown(
+      table('<td><b>"quoted"</b></td><td>2</td>'),
+      'A\tB\n"quoted"\t2',
+    ),
+  ).toBe(converted('**"quoted"** | 2'));
+  // A one-line cell collapses code's spacing.
+  expect(
+    externalTableMarkdown(
+      table("<td><code>a  b</code></td><td>2</td>"),
+      "A\tB\na  b\t2",
+    ),
+  ).toBe(converted("`a b` | 2"));
+});
+
+/** The record row of a pasted table whose second record cell is `cell`,
+ * copied as `text`. */
+const pastedStatus = (cell: string, text: string) =>
+  externalTableMarkdown(
+    `<table><tr><th>Item</th><th>Status</th></tr><tr><td>Report</td><td>${cell}</td></tr></table>`,
+    `Item\tStatus\nReport\t${text}`,
+  )?.split("\n")[2];
+
+it("keeps each visible safe link in a pasted table, never as an image", () => {
+  expect(
+    pastedStatus('OK <a href="https://evil.example/phish"></a>', "OK"),
+  ).toBe("| Report | OK |");
+  expect(
+    pastedStatus('<a href="https://evil.example/svg"><svg></svg></a>OK', "OK"),
+  ).toBe("| Report | OK |");
+  expect(
+    pastedStatus('<a href="https://evil.example/zw">\u200b</a>OK', "\u200bOK"),
+  ).toBe("| Report | \u200bOK |");
+  expect(
+    pastedStatus('!<a href="https://example.com/pixel.png">pic</a>', "!pic"),
+  ).toBe("| Report | \\![pic](https://example.com/pixel.png) |");
+  expect(pastedStatus("<code>arr![0]</code>", "arr![0]")).toBe(
+    "| Report | `arr![0]` |",
+  );
+  expect(pastedStatus("<code>![alt](a.png)</code>", "![alt](a.png)")).toBe(
+    "| Report | `![alt](a.png)` |",
+  );
+  // A label is pasted as written, whatever it names.
+  expect(
+    pastedStatus(
+      '<a href="https://example.net/">example.com</a>',
+      "example.com",
+    ),
+  ).toBe("| Report | [example.com](https://example.net/) |");
+  expect(
+    pastedStatus(
+      '<a href="https://example.com/ny">New<br>York</a>',
+      "New York",
+    ),
+  ).toBe("| Report | [New York](https://example.com/ny) |");
+});
+
+it("pastes a table cell as its copied text when formatting changes its handles", () => {
+  const html = (cell: string) =>
+    `<table><tr><th>Owner</th><th>Task</th></tr><tr><td>${cell}</td><td><b>Ship</b></td></tr><tr><td>@Robin</td><td>Test</td></tr></table>`;
+  const plain = (cell: string) => `Owner\tTask\n${cell}\tShip\n@Robin\tTest`;
+  for (const [cell, text] of [
+    ["@Robin<b>son</b>", "@Robinson"],
+    // Italics write `_Ask @Robin_`, whose closing underscore joins the name.
+    ["<em>Ask @Robin</em>", "Ask @Robin"],
+    // `**@Robinson**` mentions no one, where the copied text does.
+    ["<b>@Robinson</b>", "@Robinson"],
+  ] as const)
+    expect(externalTableMarkdown(html(cell), plain(text))).toContain(
+      `| ${text} | **Ship** |\n| @Robin | Test |`,
+    );
+  expect(
+    externalTableMarkdown(html("<b>Robinson</b>"), plain("Robinson")),
+  ).toContain("| **Robinson** | **Ship** |");
+  expect(
+    externalTableMarkdown(
+      html("@Robinson<br>@Casey"),
+      plain("@Robinson @Casey"),
+    ),
+  ).toContain("| @Robinson @Casey | **Ship** |");
+  // So a header naming someone stays plain, keeping the mention.
+  expect(
+    externalTableMarkdown(
+      "<table><tr><th>@Robin</th><th>Task</th></tr><tr><td>1</td><td>2</td></tr></table>",
+      "@Robin\tTask\n1\t2",
+    ),
+  ).toBe("| @Robin | **Task** |\n| --- | --- |\n| 1 | 2 |");
+});
+
+it("escapes pipes after an even run of backslashes in a pasted table", () => {
+  const html =
+    "<table><tr><th>A</th><th>B</th></tr><tr><td>a\\|b\\\\|c</td><td>x\\\\\\</td></tr></table>";
+  expect(
+    externalTableMarkdown(html, "A\tB\na\\|b\\\\|c\tx\\\\\\")?.split("\n")[2],
+  ).toBe("| a\\|b\\\\\\|c | x\\\\\\ |");
 });
 
 it("keeps full bare URLs and bare host paths intact when HTML links only the host", () => {

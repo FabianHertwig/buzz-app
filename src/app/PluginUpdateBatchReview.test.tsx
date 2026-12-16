@@ -204,6 +204,7 @@ it("declines oversized, duplicate, or malformed batches before opening a review"
   f.render();
   const { installer } = await f.openCaller();
   const request = required(installer.requestUpdateBatch);
+  const withResults = required(installer.requestUpdateBatchWithResults);
   const oversized = Array.from({ length: 33 }, (_, index) => {
     const id = `example.plugin-${index}`;
     return { ...offer(notes), id, url: `${source}/${id}.json` };
@@ -214,6 +215,9 @@ it("declines oversized, duplicate, or malformed batches before opening a review"
     [offer(notes), { ...offer(weather), sha256: "invalid-digest" }],
   ]) {
     await expect(request(offers)).resolves.toBe("unavailable");
+    await expect(withResults(offers)).resolves.toEqual({
+      outcome: "unavailable",
+    });
   }
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   expect(f.url).not.toHaveBeenCalled();
@@ -224,11 +228,11 @@ it("reviews one exact set, leaves new access unchecked with Select all, and cont
   const f = setup();
   const user = userEvent.setup();
   const { installer } = await f.openCaller();
-  expect(
-    (await f.openCaller(false)).installer.requestUpdateBatch,
-  ).toBeUndefined();
+  const { installer: unissued } = await f.openCaller(false);
+  expect(unissued.requestUpdateBatch).toBeUndefined();
+  expect(unissued.requestUpdateBatchWithResults).toBeUndefined();
   f.render();
-  const request = required(installer.requestUpdateBatch);
+  const request = required(installer.requestUpdateBatchWithResults);
   let result!: ReturnType<typeof request>;
   await act(async () => {
     result = request([
@@ -300,17 +304,25 @@ it("reviews one exact set, leaves new access unchecked with Select all, and cont
     sha256: target,
   });
   await user.click(results.getByRole("button", { name: "Done" }));
-  await expect(result).resolves.toBe("completed");
+  await expect(result).resolves.toEqual({
+    outcome: "completed",
+    updatedIds: [shared.manifest.id],
+  });
   await f.root.fiber.dispose();
 });
 
-it.each(["unchanged", "different source", "unavailable"] as const)(
+it.each([
+  "unchanged",
+  "different source",
+  "target package",
+  "unavailable",
+] as const)(
   "reports a failed install using the native readback when it is %s",
   async (readback) => {
     const f = setup();
     const { installer } = await f.openCaller();
     f.render();
-    const request = required(installer.requestUpdateBatch);
+    const request = required(installer.requestUpdateBatchWithResults);
     let outcome!: ReturnType<typeof request>;
     await act(async () => {
       outcome = request([offer(notes)]);
@@ -320,7 +332,8 @@ it.each(["unchanged", "different source", "unavailable"] as const)(
       throw new Error("Missing fixture catalog");
     if (readback === "unavailable") {
       f.readCurrentConfiguration.mockResolvedValueOnce(undefined);
-    } else if (readback === "different source") {
+    } else if (readback !== "unchanged") {
+      const atTarget = readback === "target package";
       f.readCurrentConfiguration.mockResolvedValueOnce({
         ...configuration,
         catalog: {
@@ -329,10 +342,10 @@ it.each(["unchanged", "different source", "unavailable"] as const)(
             p === notes
               ? {
                   ...p,
-                  updateSource: {
-                    url: `${source}/replacement.json`,
-                    sha256: old,
-                  },
+                  revision: atTarget ? target : old,
+                  updateSource: atTarget
+                    ? { url: offer(notes).url, sha256: target }
+                    : { url: `${source}/replacement.json`, sha256: old },
                 }
               : p,
           ),
@@ -360,7 +373,10 @@ it.each(["unchanged", "different source", "unavailable"] as const)(
       ),
     ).toBeVisible();
     await user.click(results.getByRole("button", { name: "Done" }));
-    await expect(outcome).resolves.toBe("completed");
+    await expect(outcome).resolves.toEqual({
+      outcome: "completed",
+      updatedIds: [],
+    });
     await f.root.fiber.dispose();
   },
 );
@@ -386,7 +402,7 @@ it.each(["review", "updating"] as const)(
     });
     try {
       const { installer } = await f.openCaller();
-      const outcome = required(installer.requestUpdateBatch)([
+      const outcome = required(installer.requestUpdateBatchWithResults)([
         offer(notes),
         offer(boards),
       ]);
@@ -394,8 +410,10 @@ it.each(["review", "updating"] as const)(
         await review;
         f.requests.urlUpdates.confirm([notes.manifest.id, boards.manifest.id]);
       }
-      await expect(outcome).resolves.toBe(
-        stage === "review" ? "unavailable" : "completed",
+      await expect(outcome).resolves.toEqual(
+        stage === "review"
+          ? { outcome: "unavailable" }
+          : { outcome: "completed", updatedIds: [notes.manifest.id] },
       );
       expect(f.requests.urlUpdates.snapshot()).toBeUndefined();
       expect(f.installImport).toHaveBeenCalledTimes(stage === "review" ? 0 : 1);
@@ -423,7 +441,7 @@ it("releases a cancelled request only after its native preview settles, without 
   });
   f.render();
   const { installer } = await f.openCaller();
-  const request = required(installer.requestUpdateBatch);
+  const request = required(installer.requestUpdateBatchWithResults);
   let outcome!: ReturnType<typeof request>;
   act(() => {
     outcome = request([offer(notes), offer(boards)]);
@@ -434,7 +452,9 @@ it("releases a cancelled request only after its native preview settles, without 
   try {
     expect(dialog.getByRole("status")).toHaveTextContent("1 of 2");
     await userEvent.click(dialog.getByRole("button", { name: "Cancel" }));
-    await expect(request([offer(notes)])).resolves.toBe("unavailable");
+    await expect(request([offer(notes)])).resolves.toEqual({
+      outcome: "unavailable",
+    });
     expect(f.requests.tryHoldReview()).toBeUndefined();
   } finally {
     await act(async () => {
@@ -442,7 +462,7 @@ it("releases a cancelled request only after its native preview settles, without 
       await outcome;
     });
   }
-  await expect(outcome).resolves.toBe("cancelled");
+  await expect(outcome).resolves.toEqual({ outcome: "cancelled" });
   expect(f.url).toHaveBeenCalledTimes(1);
   expect(f.discard).toHaveBeenCalledTimes(1);
   expect(f.installImport).not.toHaveBeenCalled();
@@ -458,7 +478,10 @@ it.each(["requester", "host"] as const)(
     const f = setup();
     const { installer, dispose } = await f.openCaller();
     const ui = f.render();
-    const request = required(installer.requestUpdateBatch);
+    const request =
+      ending === "host"
+        ? required(installer.requestUpdateBatchWithResults)
+        : required(installer.requestUpdateBatch);
     let outcome!: ReturnType<typeof request>;
     await act(async () => {
       outcome = request([offer(notes), offer(boards)]);
@@ -501,7 +524,11 @@ it.each(["requester", "host"] as const)(
       expect(results.getAllByText("Updated.")).toHaveLength(2);
       await user.click(results.getByRole("button", { name: "Done" }));
     }
-    await expect(outcome).resolves.toBe("completed");
+    await expect(outcome).resolves.toEqual(
+      ending === "host"
+        ? { outcome: "completed", updatedIds: [notes.manifest.id] }
+        : "completed",
+    );
     expect(f.installImport).toHaveBeenCalledTimes(ending === "host" ? 1 : 2);
     await f.root.fiber.dispose();
   },

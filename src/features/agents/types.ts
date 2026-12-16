@@ -1,6 +1,7 @@
 import type { ArtifactSummaryReader } from "../relay/artifact-summaries";
 import type { VerifiedProfileAuthority } from "../relay/verified-profile";
 import type { PublishOptions } from "../../buzz-mcp/client";
+import type { AgentMessageDelivery } from "./message-delivery";
 import type { MemoryDelete, MemoryWrite } from "../../buzz-mcp/memory-write";
 import type {
   AgentModelSettings,
@@ -111,6 +112,7 @@ import type { AgentPlugins } from "../../plugins/requests";
 import type { DeviceSettings } from "../../shared/device-settings";
 import type { TurnContext } from "./gateway/contract";
 import type { BlockedReason, EligibleRoute } from "./gateway/route";
+import type { ImportedAttention } from "./snapshot-attention";
 
 /** Where an agent runs: `here`, with its key on this device; `hosted`, by its
  * type's provider; or `elsewhere`, on another of the owner's devices. Only an
@@ -900,8 +902,10 @@ export type Delivery<Config = unknown> = Readonly<{
   signal: AbortSignal;
   /** Keeps the run counted as working after `run` returns, until `done`
    * settles, for a type that hands its work off and returns early. `done`
-   * resolving `{ ok: false, error }` fails the request; `{ ok: true,
-   * stopped: true }` says the owner's Stop ended its turn. */
+   * resolving `{ ok: false, error }` fails the request, and with
+   * `signedOut: true` says it failed because the harness was signed out
+   * (`AgentType.credentialsRenewed`); `{ ok: true, stopped: true }` says the
+   * owner's Stop ended its turn. */
   workingUntil(done: PromiseLike<unknown>): void;
   /** Optional presentation evidence supplied by the harness, not inferred by the UI. */
   /** `origin` is "buzz" only for a call the harness knows is a Buzz tool. */
@@ -1277,6 +1281,8 @@ export type AgentType<Config = unknown> = {
    * missing. `sessions` lists each conversation that has a session, which
    * then gets no folder. Without it, its agents' conversations get none. */
   conversationFolders?: true;
+  /** Supports the device-local outbox option for a missing assigned folder. */
+  turnFolderFallback?: true;
   /** Builds each conversation session's base prompt with
    * `AgentHandle.promptSections` for that conversation, so
    * `Agents.setConversationSections` applies to its agents. Without it, the
@@ -1315,6 +1321,16 @@ export type AgentType<Config = unknown> = {
    * again marked `resumed` if the owner chooses to resume it, to carry on in
    * the conversation's saved session, or in a new one shown the conversation. */
   resumes?: boolean;
+  /** Calls `listener` when the harness can sign in again, such as after a
+   * sign-in finishes (never when credentials go), with which agents that
+   * covers when not all of its agents; returns a function that stops. The
+   * host listens only while turns wait for it: with `resumes`, a mention
+   * turn whose `workingUntil` result says `signedOut` is kept until then, or
+   * until a later turn of the same agent works, and is then offered to the
+   * owner like one closing the app stopped. */
+  credentialsRenewed?(
+    listener: (covers?: (agent: AgentKey) => boolean) => void,
+  ): () => void;
   /** The type can route inference through the agent gateway with
    * `Delivery.gateway`, under this stable harness name (e.g. "pi"). It does
    * only when this build configures an upstream for the harness and the
@@ -1582,8 +1598,6 @@ export type WatchReadFailure = Readonly<{
 }>;
 export type AgentsSnapshot = Readonly<{
   status: "unavailable" | "loading" | "ready" | "error";
-  /** Whether a watch's classifier can run on this device now. */
-  classifier: ClassifierAvailability;
   /** The selected community's agents, while it is connected. */
   agents: readonly Agent[];
   /** Every agent kept running here, whichever community is selected: the
@@ -1591,6 +1605,7 @@ export type AgentsSnapshot = Readonly<{
    * whose Delete or Remove there is unfinished. */
   running: readonly Agent[];
   /** Running agents that were working when the app last closed or reloaded,
+   * or whose turns failed signed out once their harness can sign in again,
    * until the owner resumes or forgets those turns. */
   interrupted: readonly Agent[];
   /** Interrupted agents this page resumed without asking, as the owner chose
@@ -1635,6 +1650,8 @@ export type PortInput = Readonly<
       picture?: string;
       instructions?: string;
       config?: unknown;
+      /** A snapshot file's attention, by slug, Interests first. */
+      attention?: ImportedAttention;
     }
 >;
 /** What Import can bring over, and the agents already in Yours. */
@@ -1795,6 +1812,8 @@ export type Agents = {
    * the tools there are when it starts, and one that cannot take a changed
    * list is replaced when it is next used. */
   addTool(tool: AddedTool): void;
+  /** Host receipts and a guarded wake for messages this plugin's tools queued. */
+  readonly messageDelivery?: AgentMessageDelivery | undefined;
   /** A provider keeps the resolver and shares only its operation descriptor. */
   createToolOperation(id: string): AgentToolProvider;
   /** The tools active plugins add now. A name is only ever one plugin's. */
@@ -1973,6 +1992,9 @@ export type Agents = {
   /** Whether a change of harness stopped some of an `interrupted` agent's
    * turns, rather than Buzz closing or reloading. */
   interruptedBySwitch(agent: Agent): boolean;
+  /** Whether some of an `interrupted` agent's turns failed because its
+   * harness was signed out. */
+  interruptedBySignIn?(agent: Agent): boolean;
   /** Reads an `interrupted` agent's mentions from the relay, as Resume reads
    * them. Resume reads them again, so what it finds can differ. */
   readInterrupted(agent: Agent, signal: AbortSignal): Promise<RelayEvent[]>;
@@ -2257,8 +2279,9 @@ export type Agents = {
    * owner's agents and defaults, so none is left bound to a missing plugin.
    * Rejects, leaving the plugin, if any agent cannot be released. */
   releaseProtection(provider: string): Promise<void>;
-  /** Whether a watch's classifier can run on this device now. */
-  classifier(): ClassifierAvailability;
+  /** Whether a watch's classifier can run now in `community`, an agent's
+   * relay. */
+  classifier(community: string): ClassifierAvailability;
   /** Creates a team, or replaces the one with `id`. Members, by pubkey, must
    * be agents on this device or, for a synced team, its home community's
    * hosted agents whose setup finished. Each community has the members that

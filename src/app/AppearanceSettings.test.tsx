@@ -41,6 +41,10 @@ import {
   setClockPreference,
 } from "../shared/clock-preference";
 import { smoothWheelPreference } from "../features/messages/smooth-wheel-preference";
+import {
+  openLinksInBrowser,
+  setOpenLinksInBrowser,
+} from "../features/browser/link-preference";
 
 const preferenceAppearances: ReturnType<typeof createAppearance>[] = [];
 function preferencesPage() {
@@ -58,6 +62,7 @@ afterEach(() => {
   setFollowUpBehaviorPreference("immediate");
   setMessageAutocorrectPreference(false);
   setUnreadFirstPreference(true);
+  setOpenLinksInBrowser(false);
   smoothWheelPreference.set(true);
   setMessageSortPreference("relevance");
   setClockPreference({
@@ -614,6 +619,77 @@ it("leads search with unread until this device turns it off", async () => {
     );
   });
   expect(toggle()).toBeChecked();
+});
+
+it("saves opening links in the browser and retries a failed save", async () => {
+  const user = userEvent.setup();
+  const name = "Open links in your browser";
+  render(preferencesPage(), { wrapper: ToastProvider });
+  await user.click(screen.getByRole("switch", { name }));
+  expect(localStorage.getItem("buzz.links.open-in-browser.v1")).toBe("on");
+  cleanup();
+  render(preferencesPage(), { wrapper: ToastProvider });
+  expect(screen.getByRole("switch", { name })).toBeChecked();
+  const write = vi
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(() => {
+      throw new Error("unavailable");
+    });
+  await user.click(screen.getByRole("switch", { name }));
+  expect(openLinksInBrowser()).toBe(false);
+  expect(await screen.findByRole("dialog")).toHaveTextContent(
+    "Link preference wasn’t saved",
+  );
+  write.mockRestore();
+  await user.click(
+    screen.getByRole("button", { name: "Retry saving link preference" }),
+  );
+  expect(localStorage.getItem("buzz.links.open-in-browser.v1")).toBe("off");
+  await waitFor(() =>
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+  );
+});
+
+it("retries a failed channel privacy save from the keyboard inside Settings", async () => {
+  const user = userEvent.setup();
+  const view = render(preferencesPage(), { wrapper: ToastProvider });
+  const toggle = screen.getByRole("switch", {
+    name: "Start new channels as private",
+  });
+  vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
+    throw new Error("Storage unavailable");
+  });
+  await user.click(toggle);
+  expect(toggle).toBeChecked();
+  const retry = screen.getByRole("button", {
+    name: "Retry saving channel privacy preference",
+  });
+  expect(view.container).toContainElement(retry);
+  await user.tab();
+  expect(retry).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(localStorage.getItem("buzz-new-channels-private.v1")).toBe("on");
+  expect(retry).not.toBeInTheDocument();
+});
+
+it("picks up a later channel privacy save while Settings is closed", async () => {
+  const user = userEvent.setup();
+  const name = "Start new channels as private";
+  const key = "buzz-new-channels-private.v1";
+  const view = render(preferencesPage(), { wrapper: ToastProvider });
+  vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
+    throw new Error("Storage unavailable");
+  });
+  await user.click(screen.getByRole("switch", { name }));
+  expect(screen.getByRole("switch", { name })).toBeChecked();
+  view.unmount();
+  localStorage.setItem(key, "off");
+  window.dispatchEvent(new StorageEvent("storage", { key, newValue: "off" }));
+  render(preferencesPage(), { wrapper: ToastProvider });
+  expect(screen.getByRole("switch", { name })).not.toBeChecked();
+  expect(
+    screen.queryByRole("button", { name: /Retry saving channel privacy/ }),
+  ).toBeNull();
 });
 
 it("saves the message sort default and restores it", async () => {

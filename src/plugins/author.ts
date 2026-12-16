@@ -17,9 +17,13 @@ export type {
   HostBytePostResponse,
   HostSavedBytes,
   HostMcpServer,
+  HostSecretEntryButtonOptions,
+  HostSecretEntryResult,
+  HostSecrets,
   WebhookGatewayError,
   WebhookGatewayHost,
   McpHandler,
+  SecretStatus,
 } from "../features/host/service";
 export type {
   IdentityNames,
@@ -111,11 +115,14 @@ export type {
   SidebarRowSortMode,
   SidebarRowSortModifier,
   SidebarRowContribution,
+  SidebarRowMenuGroup,
+  SidebarRowMenuItem,
   SidebarRows,
 } from "../features/channel-navigation/sidebar-rows-service";
 export type {
   SidebarCardBodyProps,
   SidebarCardContribution,
+  SidebarCardMenuAction,
   SidebarCardRowProps,
   SidebarSectionAction,
   SidebarSectionContribution,
@@ -133,6 +140,7 @@ export type {
 export type {
   UrlPluginUpdateOffer,
   PluginUpdateBatchOutcome,
+  PluginUpdateBatchResult,
 } from "./url-update-batch";
 export type {
   SidebarRestriction,
@@ -192,6 +200,9 @@ export type {
   ComposerCaptureProps,
   AttachmentRenderer,
   AttachmentRendererProps,
+  FileCardAction,
+  FileCardComponent,
+  FileCardProps,
   ComposerToolProps,
   ComposerTool,
   InlineContent,
@@ -283,6 +294,11 @@ export type {
   OpenResult,
   OpenFailure,
 } from "../features/navigation/controller";
+export type {
+  NavigationToolbarControl,
+  NavigationToolbarContentProps,
+  NavigationToolbar,
+} from "../features/navigation/toolbar";
 export type {
   OpenTarget,
   NavigationScope,
@@ -387,6 +403,11 @@ export type {
 } from "../features/federated-identity/service";
 
 export type { AddedTool } from "../buzz-mcp/session-tools";
+export type {
+  AgentMessageDelivery,
+  AgentMessageReceipt,
+  QueueAgentMessage,
+} from "../features/agents/message-delivery";
 export type {
   BuzzClient,
   Media,

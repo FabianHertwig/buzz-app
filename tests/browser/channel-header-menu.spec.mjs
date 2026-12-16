@@ -74,9 +74,6 @@ test("header actions use the full-size menu and retain pane/dialog focus owners"
     menu.getByRole("menuitem", { name: /Edit details|Review pending changes/ }),
   ).toHaveCount(0);
   expect(app.report.lifecyclePublications ?? []).toHaveLength(0);
-  await menu.screenshot({
-    path: testInfo.outputPath("channel-header-menu.png"),
-  });
   await page.keyboard.press("Escape");
   await expect(menu).toHaveCount(0);
   await expect(trigger).toBeFocused();
@@ -219,14 +216,8 @@ test("header actions use the full-size menu and retain pane/dialog focus owners"
     );
   }
   await expect(copy).toBeFocused();
-  await settings.screenshot({
-    path: testInfo.outputPath("channel-details-actions.png"),
-  });
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(title).toBeVisible();
-  await settings.screenshot({
-    path: testInfo.outputPath("channel-details-title-narrow.png"),
-  });
   await page.setViewportSize({ width: 320, height: 844 });
   await page.evaluate(() => {
     const clipboard = navigator.clipboard;
@@ -277,9 +268,6 @@ test("header actions use the full-size menu and retain pane/dialog focus owners"
       fallbackMetrics.clientWidth,
     );
     expect(fallbackMetrics.selected).toBe(channelId);
-    await settings.screenshot({
-      path: testInfo.outputPath("channel-details-copy-fallback-narrow.png"),
-    });
   } finally {
     await page.evaluate(() => {
       if (navigator.clipboard && globalThis.__savedClipboardWrite) {
@@ -356,9 +344,6 @@ test("header actions use the full-size menu and retain pane/dialog focus owners"
     menu.getByRole("menuitem", { name: "Delete channel", exact: true }),
   ).toBeVisible();
   await expect(menu).toBeInViewport({ ratio: 1 });
-  await menu.screenshot({
-    path: testInfo.outputPath("channel-header-menu-narrow.png"),
-  });
   await page.keyboard.press("Escape");
   expect(app.report.lifecyclePublications ?? []).toHaveLength(0);
   expect(app.report.unexpected).toEqual([]);
@@ -386,7 +371,7 @@ test.describe("sidebar actions in the header", () => {
     const openMove = async () => {
       await trigger.click();
       const move = menu.getByRole("menuitem", {
-        name: "Move to…",
+        name: "Move to",
         exact: true,
       });
       await move.focus();
@@ -576,7 +561,7 @@ test.describe("dialog origin retirement", () => {
             .click({ button: "right" });
         if (action === "create") {
           await page
-            .getByRole("menuitem", { name: "Move to…", exact: true })
+            .getByRole("menuitem", { name: "Move to", exact: true })
             .focus();
           await page.keyboard.press("ArrowRight");
           await page

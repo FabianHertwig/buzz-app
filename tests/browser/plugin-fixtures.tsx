@@ -27,8 +27,66 @@ import type { RelayData } from "../../src/features/relay/service";
 import { ModelPicker } from "../../src/features/agents/ModelPicker";
 import { PanelSubview } from "../../src/features/panels/PanelSubview";
 import { FolderOpenIcon } from "../../src/shared/design-system/icons";
+import { Dialog } from "../../src/shared/design-system/ui/Dialog";
+import { Button } from "../../src/shared/design-system/ui/Button";
+import type { SidebarCardBodyProps } from "../../src/features/channel-navigation/sidebar-sections-service";
 import type { PanelProps } from "../../src/features/panels/service";
 import type { NotificationInput } from "../../src/features/notifications/service";
+
+const fixtureBuilds = [
+  { id: "main", label: "main", status: "Passing" },
+  { id: "release", label: "release/1.2", status: "Failing" },
+  { id: "docs", label: "docs-refresh", status: "Passing" },
+];
+
+/** A card body that offers "Edit filter…" from its header's menu. */
+function MenuCardFixture({ Row, setMenuActions }: SidebarCardBodyProps) {
+  const [failingOnly, setFailingOnly] = useState(false);
+  const [editing, setEditing] = useState(false);
+  useEffect(() => {
+    setMenuActions?.([
+      { id: "edit", label: "Edit filter…", onSelect: () => setEditing(true) },
+    ]);
+    return () => setMenuActions?.([]);
+  }, [setMenuActions]);
+  return (
+    <>
+      <p>Showing: {failingOnly ? "Failing only" : "All builds"}</p>
+      {fixtureBuilds
+        .filter((build) => !failingOnly || build.status === "Failing")
+        .map((build) => (
+          <Row
+            key={build.id}
+            label={build.label}
+            trailing={build.status}
+            destination={{
+              version: 1,
+              kind: "page",
+              pluginId: "buzz.channels",
+              pageId: "channels",
+            }}
+          />
+        ))}
+      <Dialog
+        open={editing}
+        onOpenChange={setEditing}
+        title="Edit filter"
+        actions={
+          <Button
+            onClick={() => {
+              setFailingOnly(true);
+              setEditing(false);
+            }}
+          >
+            Failing only
+          </Button>
+        }
+      >
+        <p>Choose which builds this card shows.</p>
+      </Dialog>
+    </>
+  );
+}
 
 function DrillInFixture({ target, context }: PanelProps) {
   const [log, setLog] = useState(false);
@@ -102,6 +160,8 @@ declare global {
     fixtureHeaderlessCard?: boolean;
     /** Adds headerless and titled sidebar cards registered with `padding: false`. */
     fixtureUnpaddedCards?: boolean;
+    /** Adds a sidebar card whose body puts an item in its header's menu. */
+    fixtureMenuCard?: boolean;
     delayFixture?: { started: boolean; release?: () => void };
     stopFixtureDependency?: () => Promise<void>;
     startFixtureDependency?: () => void;
@@ -256,6 +316,23 @@ function messageLinkFixture(
 }
 
 export const fixturePlugins: readonly BundledPlugin[] = [
+  {
+    manifest: { id: "fixture.toolbar", name: "Toolbar fixture", apiVersion: 1 },
+    enabledByDefault: false,
+    module: {
+      inject: ["navigationToolbar"],
+      apply(ctx) {
+        for (let index = 1; index <= 24; index++) {
+          ctx.navigationToolbar?.register({
+            id: `tool-${index}`,
+            title: `Tool ${index}`,
+            icon: <FolderOpenIcon />,
+            content: () => <p>Plugin panel {index}</p>,
+          });
+        }
+      },
+    },
+  },
   messageLinkFixture("fixture.message-link", "Message link fixture", true),
   messageLinkFixture(
     "fixture.message-link-only",
@@ -390,14 +467,34 @@ export const fixturePlugins: readonly BundledPlugin[] = [
     enabledByDefault: false,
     module: {
       apply(ctx) {
+        let exported = "";
+        const listeners = new Set<() => void>();
+        const subscribe = (listener: () => void) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        };
+        const recordExport = (value: string) => {
+          exported = value;
+          for (const listener of listeners) listener();
+        };
+        function DecoratedRow({ children }: { children: React.ReactNode }) {
+          const last = useSyncExternalStore(subscribe, () => exported);
+          return (
+            <div
+              data-plugin-row="decorated"
+              data-plugin-row-exported={last || undefined}
+              title="Tracked by this plugin"
+            >
+              {children}
+            </div>
+          );
+        }
         ctx.reflect.get("sidebarRows")?.register({
           version: 1,
           id: "rows",
           render: (row, Default) =>
             row.id === "beta" ? (
-              <div data-plugin-row="decorated" title="Tracked by this plugin">
-                {Default}
-              </div>
+              <DecoratedRow>{Default}</DecoratedRow>
             ) : (
               Default
             ),
@@ -414,6 +511,38 @@ export const fixturePlugins: readonly BundledPlugin[] = [
               label: "Beta first",
               compare: (a, b) =>
                 Number(b.id === "beta") - Number(a.id === "beta"),
+            },
+          ],
+          menuItems: (row) => [
+            {
+              id: "export-text",
+              label: "Text file",
+              icon: <FolderOpenIcon size={14} />,
+              group: [
+                { id: "example.export", label: "Export" },
+                { id: "formats", label: "Formats" },
+              ],
+              onSelect: () => recordExport(`${row.id}:text`),
+            },
+            {
+              id: "export-calendar",
+              label: "Calendar events",
+              icon: <FolderOpenIcon size={14} />,
+              group: [
+                { id: "example.export", label: "Export" },
+                { id: "formats", label: "Formats" },
+              ],
+              onSelect: () => recordExport(`${row.id}:calendar`),
+            },
+            {
+              id: "export-summary",
+              label: "Summary",
+              icon: <FolderOpenIcon size={14} />,
+              group: [
+                { id: "example.export", label: "Export" },
+                { id: "single", label: "Single" },
+              ],
+              onSelect: () => recordExport(`${row.id}:summary`),
             },
           ],
         });
@@ -480,6 +609,12 @@ export const fixturePlugins: readonly BundledPlugin[] = [
             title: "Agenda",
             header: false,
             component: AgendaCardFixture,
+          });
+        if (window.fixtureMenuCard)
+          ctx.reflect.get("sidebarSections")?.registerCard?.({
+            id: "builds",
+            title: "Builds",
+            component: MenuCardFixture,
           });
         if (window.fixtureUnpaddedCards) {
           ctx.reflect.get("sidebarSections")?.registerCard?.({
