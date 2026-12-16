@@ -637,6 +637,11 @@ struct ManagedGates {
         tokio::sync::oneshot::Sender<()>,
         std::sync::mpsc::Receiver<()>,
     )>,
+    /// Holds the next source issuance after its blocking checks, before its fences.
+    source: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
 }
 #[cfg(test)]
 impl ManagedFiles {

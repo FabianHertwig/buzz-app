@@ -487,3 +487,103 @@ fn only_the_main_view_reads_a_source() {
     ));
     assert_eq!(read(&f, &source, &agents.agent).unwrap(), b"main");
 }
+
+fn delete(f: &Fixture, saved: &serde_json::Value) {
+    f.ipc(
+        "plugin_host_delete_managed_file",
+        tauri::ipc::InvokeBody::Json(serde_json::json!({
+            "id":"example.bytes","revision":f.revision,"path":saved["path"]
+        })),
+        Default::default(),
+    )
+    .unwrap();
+}
+
+/// What any registry save does, from a writer that retires nothing here.
+fn replace_registry(f: &Fixture) {
+    let registry = f.manager.storage_root().join("registry.json");
+    let next = registry.with_extension("next");
+    std::fs::copy(&registry, &next).unwrap();
+    std::fs::rename(&next, &registry).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn sources_of_a_replaced_registry_file_free_their_slots_but_live_sources_never_do() {
+    let _serial = commands();
+    let agents = agents();
+    let f = fixture(&agents);
+    let key = Secret::generate().unwrap();
+    let other = row(&key, &agents.agent.owner);
+    agents.host.also_holding_for_test(
+        agents.path.clone(),
+        &[&agents.agent, &other],
+        Secret::parse(&key.hex(), key.pubkey()).unwrap(),
+    );
+    agents.host.claim_for_test(&other.pubkey);
+    let full = |f: &Fixture| {
+        let error = issue(f, b"more", &agents.agent).unwrap_err();
+        assert!(error.contains("Too many managed sources"), "{error}");
+    };
+    let first = issue(&f, b"other", &other).unwrap();
+    let old: Vec<_> = (1..16u8)
+        .map(|n| issue(&f, &[n], &agents.agent).unwrap())
+        .collect();
+    full(&f);
+    // Room on disk frees no slot while every source can still be read.
+    delete(&f, &old[0]);
+    full(&f);
+    assert_eq!(read(&f, &token(&old[1]), &agents.agent).unwrap(), [2]);
+
+    // The same bytes in a new file are a new registry: no old source reads,
+    // and a refused read drops nothing.
+    replace_registry(&f);
+    assert!(read(&f, &token(&old[1]), &agents.agent)
+        .unwrap_err()
+        .contains("unavailable"));
+    assert_eq!(sources(&f), 16);
+
+    // One slot freed the ordinary way takes a source under the new registry.
+    agents.host.forget_row_for_test(&other.pubkey, &other.relay);
+    assert!(read(&f, &token(&first), &other).is_err());
+    let live = issue(&f, b"live", &agents.agent).unwrap();
+    assert_eq!(sources(&f), 16);
+    delete(&f, &old[1]);
+
+    // Full again: only the replaced registry's sources give way.
+    let fresh = issue(&f, b"fresh", &agents.agent).unwrap();
+    assert_eq!(sources(&f), 2);
+    assert_eq!(read(&f, &token(&live), &agents.agent).unwrap(), b"live");
+    assert_eq!(read(&f, &token(&fresh), &agents.agent).unwrap(), b"fresh");
+    assert!(read(&f, &token(&old[2]), &agents.agent).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn busy_custody_refuses_a_final_issuance_check_without_holding_its_fences() {
+    let _serial = commands();
+    let agents = agents();
+    let f = fixture(&agents);
+    let kept = token(&issue(&f, b"kept", &agents.agent).unwrap());
+    runtime().block_on(async {
+        let (gate, ready) = tokio::sync::oneshot::channel();
+        let (release, allowed) = std::sync::mpsc::channel();
+        f.app.state::<ManagedFiles>().2.lock().unwrap().source = Some((gate, allowed));
+        let reply = start_issue(&f, b"busy", &agents.agent);
+        entered(ready).await;
+        // Its blocking checks passed; custody now goes busy, as a runner
+        // claim or protection change holds it across disk work.
+        let custody = agents.host.hold_custody_for_test();
+        release.send(()).unwrap();
+        assert!(response(&reply).unwrap_err().contains("unavailable"));
+        assert_eq!(files(&f), 1, "the refused save was cleaned up");
+        assert_eq!(sources(&f), 1, "the map is free and keeps the live source");
+        let calls = f.app.state::<crate::host_request::HostCalls>();
+        let page = calls.page().unwrap();
+        calls.while_current(page, || Ok(())).unwrap();
+        drop(custody);
+    });
+    assert_eq!(read(&f, &kept, &agents.agent).unwrap(), b"kept");
+    let saved = issue(&f, b"after", &agents.agent).unwrap();
+    assert_eq!(read(&f, &token(&saved), &agents.agent).unwrap(), b"after");
+}

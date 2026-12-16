@@ -323,6 +323,15 @@ impl AppAgentHost {
         self.caller_live(&seen.pubkey, &seen.relay, seen.stamp, seen.retirements)
             && self.custodian(&seen.pubkey).is_ok()
     }
+    /// [`Self::recipient_live`] without waiting on custody, for checks under
+    /// short fences: custody holders do disk work, so `None` means it was busy
+    /// and is unknown, not that the agent stopped running here.
+    pub(crate) fn recipient_live_now(&self, seen: &Recipient) -> Option<bool> {
+        if !self.caller_live(&seen.pubkey, &seen.relay, seen.stamp, seen.retirements) {
+            return Some(false);
+        }
+        self.hosting.holds_now(&seen.pubkey)
+    }
     /// The agent and its key, for a local caller's operation that sends nothing.
     pub(crate) async fn caller_key(
         &self,
@@ -576,6 +585,11 @@ impl AppAgentHost {
     pub(crate) fn claim_for_test(&self, pubkey: &str) {
         assert!(self.hosting.claim(pubkey).unwrap());
     }
+    /// Holds the custody map until dropped, as a runner claim or protection
+    /// change does across its disk work.
+    pub(crate) fn hold_custody_for_test(&self) -> std::sync::MutexGuard<'_, HashMap<String, File>> {
+        self.hosting.held()
+    }
     /// Holds every key read until dropped, pausing work that needs a key.
     pub(crate) fn hold_keys_for_test(
         &self,
@@ -633,6 +647,17 @@ impl Hosting {
         self.held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// Whether this copy holds the agent's custody, if that is known without
+    /// waiting for the map.
+    fn holds_now(&self, pubkey: &str) -> Option<bool> {
+        match self.held.try_lock() {
+            Ok(held) => Some(held.contains_key(pubkey)),
+            Err(std::sync::TryLockError::Poisoned(held)) => {
+                Some(held.into_inner().contains_key(pubkey))
+            }
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
     /// Whether this copy runs the agent. The packaged app always does, so a
     /// stuck dev build can never silence it. A dev build takes the agent if no

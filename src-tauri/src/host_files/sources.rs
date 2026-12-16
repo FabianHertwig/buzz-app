@@ -21,6 +21,7 @@ const READ_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 /// A file's device and inode.
 type FileId = (u64, u64);
 const UNAVAILABLE: &str = "Managed source is unavailable";
+const FULL: &str = "Too many managed sources are open; try again later";
 const UNSUPPORTED: &str = "Managed sources are not supported on this platform";
 
 /// Whether this build can anchor a source's reads; see [`anchored_read`].
@@ -77,18 +78,45 @@ impl Sources {
         Ok(())
     }
     /// Drops sources that can no longer be read, then refuses when full.
-    fn make_room(&self, page: Option<u64>, agents: &AppAgentHost) -> Result<(), String> {
+    /// Busy custody is unknown, so it keeps its source. When full, sources
+    /// read from a registry file that `grants`, just observed, replaced are
+    /// dropped too, once a fresh look shows `grants` still current: those can
+    /// never be read again. Live sources are never evicted.
+    fn make_room(
+        &self,
+        page: Option<u64>,
+        agents: &AppAgentHost,
+        manager: &buzzodz_plugins::Manager,
+        grants: &buzzodz_plugins::HostGrantsSeen,
+        owner: &str,
+    ) -> Result<(), String> {
         let now = wall_ms()?;
         let epoch = self.epoch.load(Ordering::SeqCst);
+        let replaced: Vec<Arc<Source>> = {
+            let mut records = self.records.lock().map_err(|_| UNAVAILABLE)?;
+            records.retain(|_, source| {
+                source.epoch == epoch
+                    && Some(source.page) == page
+                    && now < source.expires_at
+                    && agents.recipient_live_now(&source.recipient) != Some(false)
+            });
+            if records.len() < SOURCES {
+                return Ok(());
+            }
+            records
+                .values()
+                .filter(|source| source.grants.replaced_by(grants))
+                .cloned()
+                .collect()
+        };
+        // The fresh look reads the registry, so it runs outside the map lock.
+        if replaced.is_empty() || manager.host_grants_current(grants, owner).is_err() {
+            return Err(FULL.into());
+        }
         let mut records = self.records.lock().map_err(|_| UNAVAILABLE)?;
-        records.retain(|_, source| {
-            source.epoch == epoch
-                && Some(source.page) == page
-                && now < source.expires_at
-                && agents.recipient_live(&source.recipient)
-        });
+        records.retain(|_, source| !replaced.iter().any(|old| Arc::ptr_eq(old, source)));
         if records.len() >= SOURCES {
-            return Err("Too many managed sources are open; try again later".into());
+            return Err(FULL.into());
         }
         Ok(())
     }
@@ -163,6 +191,8 @@ pub(crate) struct Issue {
     manager: buzzodz_plugins::Manager,
     grants: Arc<buzzodz_plugins::HostGrantsSeen>,
     recipient: Recipient,
+    #[cfg(test)]
+    gates: Arc<Mutex<super::ManagedGates>>,
 }
 
 /// Observes the plugin's registry and the recipient on a blocking thread that
@@ -177,6 +207,8 @@ pub(crate) async fn observe<R: tauri::Runtime>(
 ) -> Result<(tokio::sync::SemaphorePermit<'static>, Issue), String> {
     use tauri::Manager as _;
     let sources = app.state::<super::ManagedFiles>().1.clone();
+    #[cfg(test)]
+    let gates = app.state::<super::ManagedFiles>().2.clone();
     let identity = app.state::<IdentityHost>().inner().clone();
     let agents = app.state::<AppAgentHost>().inner().clone();
     let page = app.state::<HostCalls>().page();
@@ -199,7 +231,7 @@ pub(crate) async fn observe<R: tauri::Runtime>(
                 &owner,
             )?;
             sources.current(requested.epoch)?;
-            sources.make_room(page, &agents)?;
+            sources.make_room(page, &agents, &manager, &grants, &owner)?;
             Ok(Issue {
                 requested,
                 sources,
@@ -208,6 +240,8 @@ pub(crate) async fn observe<R: tauri::Runtime>(
                 manager,
                 grants,
                 recipient,
+                #[cfg(test)]
+                gates,
             })
         })();
         (place, issue)
@@ -245,6 +279,11 @@ impl Issue {
             .map_err(String::from)?;
         self.agents.recipient_current(&self.recipient)?;
         let (root_id, file_id) = created_anchor(created)?;
+        #[cfg(test)]
+        {
+            let gate = self.gates.lock().unwrap().source.take();
+            super::gated_work(gate);
+        }
         let token = uuid::Uuid::new_v4().to_string();
         let source = Arc::new(Source {
             root: created.root.to_owned(),
@@ -266,7 +305,7 @@ impl Issue {
             self.identity.try_commit_as(owner, || {
                 let mut records = self.sources.records.lock().map_err(|_| UNAVAILABLE)?;
                 if records.len() >= SOURCES {
-                    return Err("Too many managed sources are open; try again later".into());
+                    return Err(FULL.into());
                 }
                 records.insert(token.clone(), source);
                 // Retirement advances the epoch without this lock: check it
@@ -276,7 +315,8 @@ impl Issue {
                     .sources
                     .current(self.requested.epoch)
                     .and_then(|()| {
-                        if self.agents.recipient_live(&self.recipient) {
+                        // Busy custody refuses this issuance, never waits here.
+                        if self.agents.recipient_live_now(&self.recipient) == Some(true) {
                             Ok(())
                         } else {
                             Err(UNAVAILABLE.into())
@@ -423,7 +463,7 @@ impl Reader {
                         .is_some_and(|record| Arc::ptr_eq(record, source));
                     if !live
                         || self.sources.current(source.epoch).is_err()
-                        || !self.agents.recipient_live(&source.recipient)
+                        || self.agents.recipient_live_now(&source.recipient) != Some(true)
                         || wall_ms()? >= source.expires_at
                         || std::time::Instant::now() >= deadline
                     {
