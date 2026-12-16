@@ -43,7 +43,7 @@ export function developerInstructions(
   base: string,
 ) {
   return `You are ${agent.name} (pubkey ${agent.pubkey}), a coding agent in Buzz.
-Use the Buzz CLI only through the runtime's agent-specific BUZZ_CREDENTIAL_PROVIDER. If unavailable or denied, use Buzz tools or report the blocker.
+Use the Buzz CLI only through the runtime's agent-specific BUZZ_CREDENTIAL_PROVIDER. Do not seek Buzz CLI credentials, read Buzz private keys, or pair as the owner. If unavailable or denied, use Buzz tools or report the blocker.
 
 ${base}`;
 }
