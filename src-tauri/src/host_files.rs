@@ -6,6 +6,7 @@ use crate::{with_manager, PluginManager};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+pub(crate) mod sources;
 pub(crate) mod transcripts;
 pub(crate) mod writes;
 
@@ -360,6 +361,8 @@ pub(crate) struct SavedBytes {
     expires_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     release_after_send: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<sources::SourceReceipt>,
 }
 
 fn managed_granted(
@@ -414,12 +417,13 @@ fn save_header(
 
 #[tauri::command]
 pub(crate) async fn plugin_host_save_bytes<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
+    webview: tauri::Webview<R>,
     manager: tauri::State<'_, PluginManager>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<SavedBytes, String> {
     use tauri::Manager as _;
     let deadline = std::time::Instant::now() + SAVE_WINDOW;
+    let app = webview.app_handle().clone();
     let tauri::ipc::InvokeBody::Raw(body) = request.body() else {
         return Err("Managed save body must be raw bytes; outcome may be unknown".into());
     };
@@ -431,8 +435,28 @@ pub(crate) async fn plugin_host_save_bytes<R: tauri::Runtime>(
         Some(value) if value.as_bytes() == b"1" => true,
         _ => return Err("Invalid managed save release flag".into()),
     };
+    let recipient = match (
+        request.headers().get("x-buzz-recipient-pubkey"),
+        request.headers().get("x-buzz-recipient-relay"),
+    ) {
+        (None, None) => None,
+        (Some(_), Some(_)) if !release => Some(sources::RecipientInput::new(
+            save_header(&request, "x-buzz-recipient-pubkey", 64)?,
+            save_header(&request, "x-buzz-recipient-relay", 512)?,
+        )?),
+        _ => return Err("Invalid managed save recipient".into()),
+    };
     validate_save(body, &hash)?;
     let registry = app.state::<ManagedFiles>().inner().clone();
+    // Captured on entry, before admission: see `sources::Sources`.
+    let requested = match recipient {
+        Some(recipient) => {
+            let calls = app.state::<crate::host_request::HostCalls>();
+            let page = calls.context(webview.label())?.page;
+            Some(sources::requested(&registry.1, page, recipient)?)
+        }
+        None => None,
+    };
     let identity = release.then(|| app.state::<crate::identity::IdentityHost>().inner().clone());
     let root = managed_root(&app)?;
     // The outer future owns this guard before its first await. Renderer disposal
@@ -444,12 +468,29 @@ pub(crate) async fn plugin_host_save_bytes<R: tauri::Runtime>(
             None => None,
         };
         #[cfg(test)]
-        if let Some(entered) = registry.1.lock().unwrap().captured.take() {
+        if let Some(entered) = registry.2.lock().unwrap().captured.take() {
             let _ = entered.send(());
         }
         let place = byte_admission(tokio::time::Instant::from_std(deadline)).await?;
         let manager = manager.0.clone()?;
+        let (place, issue) = match requested {
+            Some(requested) => {
+                let (place, issue) = sources::observe(
+                    &app,
+                    place,
+                    requested,
+                    manager.clone(),
+                    id.clone(),
+                    revision.clone(),
+                )
+                .await?;
+                (place, Some(issue))
+            }
+            None => (place, None),
+        };
         let bytes = body.clone();
+        let flag = eligibility.flag();
+        let fence = app.clone();
         let consent = identity.zip(owner).map(|(identity, owner)| SaveConsent {
             identity,
             owner,
@@ -457,6 +498,12 @@ pub(crate) async fn plugin_host_save_bytes<R: tauri::Runtime>(
             eligibility: eligibility.0.clone(),
         });
         managed_writer(place, move || {
+            let finish = issue.as_ref().map(|issue| {
+                move |created: &sources::Created<'_>| {
+                    let calls = fence.state::<crate::host_request::HostCalls>();
+                    issue.finish(created, &calls, deadline, &flag).map(Some)
+                }
+            });
             save_managed(ManagedSave {
                 root: &root,
                 bytes: &bytes,
@@ -468,6 +515,7 @@ pub(crate) async fn plugin_host_save_bytes<R: tauri::Runtime>(
                 registry: Some(&registry),
                 consent: consent.as_ref(),
                 retrieval: None,
+                finish: finish.as_ref().map(|finish| finish as &Finish<'_>),
             })
         })
         .await
@@ -480,7 +528,7 @@ pub(crate) async fn plugin_host_save_bytes<R: tauri::Runtime>(
 
 /// Saves a retrieved body as a plain managed file, on a writer that keeps
 /// `place` until the save and any cleanup actually end. `reach` rechecks the
-/// retrieval's grant with each grant read; `commit` is its last refusal point.
+/// retrieval's grant with each grant read; `finish` is its last refusal point.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn save_retrieved<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
@@ -491,7 +539,10 @@ pub(crate) fn save_retrieved<R: tauri::Runtime>(
     bytes: Vec<u8>,
     deadline: std::time::Instant,
     reach: impl Fn(&buzzodz_plugins::HostGrants) -> bool + Send + Sync + 'static,
-    commit: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+    finish: impl Fn(&sources::Created<'_>) -> Result<Option<sources::SourceReceipt>, String>
+        + Send
+        + Sync
+        + 'static,
 ) -> Result<tauri::async_runtime::JoinHandle<Result<SavedBytes, String>>, String> {
     use sha2::{Digest as _, Sha256};
     use tauri::Manager as _;
@@ -512,8 +563,8 @@ pub(crate) fn save_retrieved<R: tauri::Runtime>(
             retrieval: Some(&Retrieval {
                 max_bytes: MAX_RETRIEVED_BYTES,
                 reach: &reach,
-                commit: &commit,
             }),
+            finish: Some(&finish),
         })
     }))
 }
@@ -522,8 +573,11 @@ pub(crate) fn save_retrieved<R: tauri::Runtime>(
 struct Retrieval<'a> {
     max_bytes: usize,
     reach: &'a (dyn Fn(&buzzodz_plugins::HostGrants) -> bool + Sync),
-    commit: &'a (dyn Fn() -> Result<(), String> + Sync),
 }
+
+/// A save's last refusal point, given what it created; it may add a source.
+type Finish<'a> =
+    dyn Fn(&sources::Created<'_>) -> Result<Option<sources::SourceReceipt>, String> + Sync + 'a;
 
 // Command-owned cancellation races atomically with the short identity/map commit.
 // Neither a lost reply nor JS-local retirement is evidence this guard was dropped.
@@ -567,6 +621,7 @@ struct SaveConsent {
 #[derive(Clone, Default)]
 pub(crate) struct ManagedFiles(
     std::sync::Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, Consent>>>,
+    pub(crate) std::sync::Arc<sources::Sources>,
     #[cfg(test)] std::sync::Arc<std::sync::Mutex<ManagedGates>>,
 );
 #[cfg(test)]
@@ -591,7 +646,7 @@ impl ManagedFiles {
         entered: tokio::sync::oneshot::Sender<()>,
         release: std::sync::mpsc::Receiver<()>,
     ) {
-        self.1.lock().unwrap().save = Some((entered, release));
+        self.2.lock().unwrap().save = Some((entered, release));
     }
 }
 #[cfg(test)]
@@ -761,7 +816,7 @@ pub(crate) fn release_after_send(
         .await;
         #[cfg(test)]
         {
-            let released = completion.1.lock().unwrap().released.take();
+            let released = completion.2.lock().unwrap().released.take();
             if let Some(released) = released {
                 let _ = released.send(());
             }
@@ -830,7 +885,7 @@ fn release_batch(
             }
             #[cfg(test)]
             {
-                let gate = registry.1.lock().unwrap().hash.take();
+                let gate = registry.2.lock().unwrap().hash.take();
                 gated_work(gate);
             }
             let mut hash = Sha256::new();
@@ -972,14 +1027,23 @@ fn managed_lock(root: &Path) -> Result<ManagedLock, String> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.to_string()),
     }
+    ownership_lock(root, true)
+}
+
+/// [`managed_lock`] for a root that must already exist, as for a read.
+fn existing_lock(root: &Path) -> Result<ManagedLock, String> {
+    ownership_lock(root, false)
+}
+
+fn ownership_lock(root: &Path, create: bool) -> Result<ManagedLock, String> {
     private_metadata(root, true)?;
     if dunce::canonicalize(root).map_err(|e| e.to_string())? != root {
         return Err("Managed storage path contains a link or alias".into());
     }
     let path = root.join(LOCK_NAME);
-    let lock = match private_options().create_new(true).open(&path) {
+    let lock = match private_options().create_new(create).open(&path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+        Err(e) if create && e.kind() == std::io::ErrorKind::AlreadyExists => {
             private_metadata(&path, false)?;
             private_options().open(&path).map_err(|e| e.to_string())?
         }
@@ -1166,6 +1230,7 @@ struct ManagedSave<'a> {
     registry: Option<&'a ManagedFiles>,
     consent: Option<&'a SaveConsent>,
     retrieval: Option<&'a Retrieval<'a>>,
+    finish: Option<&'a Finish<'a>>,
 }
 
 // Keep OS operations private and local; admission, result and cleanup stay in one sequence.
@@ -1187,6 +1252,7 @@ fn save_managed_with_io(
         registry,
         consent,
         retrieval,
+        finish,
     } = input;
     let max_bytes = retrieval.map_or(MAX_SAVE_BYTES, |retrieval| retrieval.max_bytes);
     validate_save_within(bytes, hash, max_bytes)?;
@@ -1202,11 +1268,8 @@ fn save_managed_with_io(
         registry.prune(root)?;
     }
     capacity?;
-    let path = root.join(format!(
-        "{expiry}-{}-{}",
-        uuid::Uuid::new_v4(),
-        managed_owner(id)
-    ));
+    let child = format!("{expiry}-{}-{}", uuid::Uuid::new_v4(), managed_owner(id));
+    let path = root.join(&child);
     let path_text = path
         .to_str()
         .ok_or("Managed file path is not UTF-8")?
@@ -1232,12 +1295,20 @@ fn save_managed_with_io(
         }
         #[cfg(test)]
         if let Some(registry) = registry {
-            let gate = registry.1.lock().unwrap().save.take();
+            let gate = registry.2.lock().unwrap().save.take();
             gated_work(gate);
         }
-        if let Some(retrieval) = retrieval {
-            (retrieval.commit)()?;
-        }
+        let source = match finish {
+            Some(finish) => finish(&sources::Created {
+                root,
+                child: &child,
+                file: &file,
+                size: bytes.len() as u64,
+                hash,
+                expires_at: expiry,
+            })?,
+            None => None,
+        };
         if let Some(consent) = consent {
             let metadata = private_metadata(&path, false)?;
             let opened = file.metadata().map_err(|e| e.to_string())?;
@@ -1254,29 +1325,27 @@ fn save_managed_with_io(
                 size: bytes.len() as u64,
                 identity: file_identity(&opened),
             };
-            consent
-                .identity
-                .try_commit_managed_consent(&consent.owner, || {
-                    let mut records = consent
-                        .registry
-                        .0
-                        .try_lock()
-                        .map_err(|_| "Managed consent is busy")?;
-                    if records.len() >= ROOT_FILES || std::time::Instant::now() >= deadline {
-                        return Err("Managed consent expired or full".into());
-                    }
-                    consent
-                        .eligibility
-                        .compare_exchange(
-                            0,
-                            1,
-                            std::sync::atomic::Ordering::SeqCst,
-                            std::sync::atomic::Ordering::SeqCst,
-                        )
-                        .map_err(|_| "Managed save cancelled")?;
-                    records.insert(path.clone(), record);
-                    Ok(())
-                })?;
+            consent.identity.try_commit_as(&consent.owner, || {
+                let mut records = consent
+                    .registry
+                    .0
+                    .try_lock()
+                    .map_err(|_| "Managed consent is busy")?;
+                if records.len() >= ROOT_FILES || std::time::Instant::now() >= deadline {
+                    return Err("Managed consent expired or full".into());
+                }
+                consent
+                    .eligibility
+                    .compare_exchange(
+                        0,
+                        1,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    )
+                    .map_err(|_| "Managed save cancelled")?;
+                records.insert(path.clone(), record);
+                Ok(())
+            })?;
         }
         Ok(SavedBytes {
             path: path_text,
@@ -1284,6 +1353,7 @@ fn save_managed_with_io(
             sha256: hash.into(),
             expires_at: expiry,
             release_after_send: consent.map(|_| true),
+            source,
         })
     })();
     drop(file);

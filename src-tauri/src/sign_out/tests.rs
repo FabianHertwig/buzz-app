@@ -1161,11 +1161,7 @@ fn an_uncertain_intent_closes_signing_before_identity_runs_again() {
     let instance = boot(&paths, no_agents, |_| panic!("no sign-out")).unwrap();
     let identity = crate::identity::IdentityHost::fixture();
     let viewer = identity.current_viewer().unwrap().unwrap();
-    let admitted = || {
-        identity
-            .try_commit_managed_consent(&viewer, || Ok(()))
-            .is_ok()
-    };
+    let admitted = || identity.try_commit_as(&viewer, || Ok(())).is_ok();
     let owner = || identity.prepare_sign_out();
     let folder = paths.app_data.parent().unwrap().to_owned();
     // Refused before the rename: nothing was recorded, so identity runs again.

@@ -266,6 +266,63 @@ impl AppAgentHost {
             && self.tokens.retirements() == retirements
             && self.tokens.admits(pubkey, relay, incarnation)
     }
+    /// The agent `pubkey` in the community at `relay`, given canonically, as a
+    /// recipient of `viewer`'s managed files: owned by them, run by this copy,
+    /// unprotected and neither joining nor being deleted. Never reads its key.
+    /// This blocks on the agent list, so run it only in work that already
+    /// holds its admission.
+    pub(crate) fn recipient_now(
+        &self,
+        pubkey: &str,
+        relay: &str,
+        viewer: &str,
+    ) -> Result<Recipient, String> {
+        let retirements = self.tokens.retirements();
+        let stamp = self.tokens.stamp(pubkey, relay)?;
+        crate::relay_policy::allowed(relay)?;
+        self.custodian(pubkey)?;
+        let row = self.agents.clone()?.get(pubkey, relay)?;
+        if row.relay != relay
+            || row.owner != viewer
+            || row.deleted
+            || row.deleting
+            || row.joining
+            || row.protection.is_some()
+        {
+            return Err(RECIPIENT_UNAVAILABLE.into());
+        }
+        let recipient = Recipient {
+            pubkey: row.pubkey,
+            relay: row.relay,
+            owner: row.owner,
+            agent_type: row.agent_type,
+            protection_revision: row.protection_revision,
+            stamp,
+            retirements,
+        };
+        if !self.recipient_live(&recipient) {
+            return Err(RECIPIENT_UNAVAILABLE.into());
+        }
+        Ok(recipient)
+    }
+    /// Whether `seen` still stands as [`Self::recipient_now`] found it, with
+    /// the same type and protection revision. Blocking, like that.
+    pub(crate) fn recipient_current(&self, seen: &Recipient) -> Result<(), String> {
+        let now = self.recipient_now(&seen.pubkey, &seen.relay, &seen.owner)?;
+        if now.agent_type != seen.agent_type
+            || now.protection_revision != seen.protection_revision
+            || !self.recipient_live(seen)
+        {
+            return Err(RECIPIENT_UNAVAILABLE.into());
+        }
+        Ok(())
+    }
+    /// [`Self::recipient_current`]'s check that needs no I/O: the agent's row
+    /// and the owner's account were not retired and this copy still runs it.
+    pub(crate) fn recipient_live(&self, seen: &Recipient) -> bool {
+        self.caller_live(&seen.pubkey, &seen.relay, seen.stamp, seen.retirements)
+            && self.custodian(&seen.pubkey).is_ok()
+    }
     /// The agent and its key, for a local caller's operation that sends nothing.
     pub(crate) async fn caller_key(
         &self,
@@ -466,6 +523,20 @@ impl AppAgentHost {
         })
         .await
     }
+}
+
+const RECIPIENT_UNAVAILABLE: &str = "That agent can't receive this file";
+
+/// A managed file's recipient as native storage showed it.
+#[derive(Clone)]
+pub(crate) struct Recipient {
+    pub(crate) pubkey: String,
+    pub(crate) relay: String,
+    pub(crate) owner: String,
+    agent_type: String,
+    protection_revision: u64,
+    stamp: Stamp,
+    retirements: u64,
 }
 
 #[cfg(test)]

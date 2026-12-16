@@ -1,0 +1,489 @@
+//! Managed sources through the registered commands, against one live
+//! synthetic registry, identity and agent list per fixture.
+use crate::host_files::managed_tests::{commands, digest, Fixture};
+use crate::host_files::{ManagedFiles, BYTE_WORK};
+use buzz_agent_controller::{AppAgent, Secret};
+use std::path::PathBuf;
+use tauri::Manager as _;
+
+const RELAY: &str = "wss://relay.example";
+
+pub(crate) struct Agents {
+    _dir: tempfile::TempDir,
+    pub(crate) host: crate::app_agents::AppAgentHost,
+    pub(crate) agent: AppAgent,
+    pub(crate) path: PathBuf,
+}
+
+/// One unprotected agent of the fixture identity's owner, run by this copy.
+pub(crate) fn agents() -> Agents {
+    let owner = crate::identity::IdentityHost::fixture()
+        .current_viewer()
+        .unwrap()
+        .unwrap();
+    let key = Secret::generate().unwrap();
+    let agent = row(&key, &owner);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identities.json");
+    let host = crate::app_agents::AppAgentHost::holding(
+        path.clone(),
+        &agent,
+        Secret::parse(&key.hex(), key.pubkey()).unwrap(),
+        crate::federated_identity::agent::AgentTokens::unconfigured(),
+    );
+    host.claim_for_test(&agent.pubkey);
+    Agents {
+        _dir: dir,
+        host,
+        agent,
+        path,
+    }
+}
+
+fn row(key: &Secret, owner: &str) -> AppAgent {
+    AppAgent {
+        pubkey: key.pubkey().into(),
+        relay: RELAY.into(),
+        owner: owner.into(),
+        auth: r#"["auth","owner","","sig"]"#.into(),
+        agent_type: "p/t".into(),
+        name: "Ada".into(),
+        picture: None,
+        profile: None,
+        about: None,
+        deleted: false,
+        deleting: false,
+        home: None,
+        joining: false,
+        protection: None,
+        protection_revision: 0,
+    }
+}
+
+pub(crate) fn fixture(agents: &Agents) -> Fixture {
+    Fixture::with_agents(
+        serde_json::json!({"managedFiles":true}),
+        agents.host.clone(),
+    )
+}
+
+fn headers(f: &Fixture, bytes: &[u8], recipient: Option<&AppAgent>) -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::from_iter([
+        (
+            reqwest::header::HeaderName::from_static("x-buzz-plugin-id"),
+            "example.bytes".parse().unwrap(),
+        ),
+        (
+            reqwest::header::HeaderName::from_static("x-buzz-plugin-revision"),
+            f.revision.parse().unwrap(),
+        ),
+        (
+            reqwest::header::HeaderName::from_static("x-buzz-sha256"),
+            digest(bytes).parse().unwrap(),
+        ),
+    ]);
+    if let Some(agent) = recipient {
+        headers.insert("x-buzz-recipient-pubkey", agent.pubkey.parse().unwrap());
+        headers.insert("x-buzz-recipient-relay", agent.relay.parse().unwrap());
+    }
+    headers
+}
+
+fn issue(f: &Fixture, bytes: &[u8], agent: &AppAgent) -> Result<serde_json::Value, String> {
+    f.ipc(
+        "plugin_host_save_bytes",
+        tauri::ipc::InvokeBody::Raw(bytes.to_vec()),
+        headers(f, bytes, Some(agent)),
+    )
+    .map(|r| r.deserialize().unwrap())
+}
+
+fn start_issue(
+    f: &Fixture,
+    bytes: &[u8],
+    agent: &AppAgent,
+) -> std::sync::mpsc::Receiver<tauri::ipc::InvokeResponse> {
+    f.start_ipc(
+        "plugin_host_save_bytes",
+        tauri::ipc::InvokeBody::Raw(bytes.to_vec()),
+        headers(f, bytes, Some(agent)),
+    )
+}
+
+fn read_body(source: &str, pubkey: &str, relay: &str) -> tauri::ipc::InvokeBody {
+    tauri::ipc::InvokeBody::Json(serde_json::json!({"source":source,"pubkey":pubkey,"relay":relay}))
+}
+
+pub(crate) fn read(f: &Fixture, source: &str, agent: &AppAgent) -> Result<Vec<u8>, String> {
+    f.ipc(
+        "app_agent_read_managed_source",
+        read_body(source, &agent.pubkey, &agent.relay),
+        Default::default(),
+    )
+    .map(raw)
+}
+
+fn raw(body: tauri::ipc::InvokeResponseBody) -> Vec<u8> {
+    match body {
+        tauri::ipc::InvokeResponseBody::Raw(bytes) => bytes,
+        tauri::ipc::InvokeResponseBody::Json(json) => panic!("expected raw bytes, got {json}"),
+    }
+}
+
+pub(crate) fn token(saved: &serde_json::Value) -> String {
+    saved["source"]["managedSource"]
+        .as_str()
+        .expect("requested source")
+        .to_owned()
+}
+
+fn files(f: &Fixture) -> usize {
+    std::fs::read_dir(f.root())
+        .map(|entries| entries.count().saturating_sub(1))
+        .unwrap_or(0)
+}
+
+fn sources(f: &Fixture) -> usize {
+    f.app
+        .state::<ManagedFiles>()
+        .1
+        .records
+        .lock()
+        .unwrap()
+        .len()
+}
+
+fn response(reply: &std::sync::mpsc::Receiver<tauri::ipc::InvokeResponse>) -> Result<(), String> {
+    match reply
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("native fixture IPC watchdog")
+    {
+        tauri::ipc::InvokeResponse::Ok(_) => Ok(()),
+        tauri::ipc::InvokeResponse::Err(error) => Err(error.0.to_string()),
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+async fn entered(ready: tokio::sync::oneshot::Receiver<()>) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), ready)
+        .await
+        .expect("gate watchdog")
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn issued_source_reads_exact_bytes_only_for_its_recipient_until_management_retires_it() {
+    let _serial = commands();
+    let agents = agents();
+    let f = fixture(&agents);
+    let bytes = [0, 159, 255, 1, 7];
+    let saved = issue(&f, &bytes, &agents.agent).unwrap();
+    let source = token(&saved);
+    assert_eq!(uuid::Uuid::parse_str(&source).unwrap().to_string(), source);
+    assert!(saved.get("releaseAfterSend").is_none());
+    assert_eq!(saved["sha256"], digest(&bytes));
+    let path = PathBuf::from(saved["path"].as_str().unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    // Reading neither consumes the source nor touches the file.
+    assert_eq!(read(&f, &source, &agents.agent).unwrap(), bytes);
+    assert_eq!(read(&f, &source, &agents.agent).unwrap(), bytes);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    // No other recipient, unknown or malformed token reads it.
+    let other = row(&Secret::generate().unwrap(), &agents.agent.owner);
+    assert!(read(&f, &source, &other).is_err());
+    assert!(read(&f, &uuid::Uuid::new_v4().to_string(), &agents.agent).is_err());
+    assert!(read(&f, &source.to_uppercase(), &agents.agent).is_err());
+    assert!(f
+        .ipc(
+            "app_agent_read_managed_source",
+            read_body(&source, &agents.agent.pubkey, "wss://relay.example/"),
+            Default::default(),
+        )
+        .is_err());
+
+    // Ordinary saves stay as they were: no source, no recipient needed.
+    let plain = f.save(b"plain", &digest(b"plain")).unwrap();
+    assert!(plain.get("source").is_none());
+
+    // Turning the plugin off and on again retires the source for good.
+    f.manager.change("disable", "example.bytes").unwrap();
+    f.manager.change("enable", "example.bytes").unwrap();
+    assert!(read(&f, &source, &agents.agent)
+        .unwrap_err()
+        .contains("unavailable"));
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        bytes,
+        "no cleanup on retirement"
+    );
+    let fresh = issue(&f, b"again", &agents.agent).unwrap();
+    assert_eq!(read(&f, &token(&fresh), &agents.agent).unwrap(), b"again");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_request_queued_behind_a_retirement_refuses_even_once_the_plugin_is_enabled_again() {
+    let _serial = commands();
+    let agents = agents();
+    let f = fixture(&agents);
+    runtime().block_on(async {
+        let held = BYTE_WORK.acquire().await.unwrap();
+        let (gate, ready) = tokio::sync::oneshot::channel();
+        f.app.state::<ManagedFiles>().2.lock().unwrap().captured = Some(gate);
+        let reply = start_issue(&f, b"queued", &agents.agent);
+        entered(ready).await;
+        // Its first registry sample would find this same release enabled.
+        f.manager.change("disable", "example.bytes").unwrap();
+        f.manager.change("enable", "example.bytes").unwrap();
+        drop(held);
+        assert!(response(&reply).unwrap_err().contains("unavailable"));
+    });
+    assert_eq!(files(&f), 0);
+    assert_eq!(sources(&f), 0);
+    // A request that enters after the retirement is issued.
+    let saved = issue(&f, b"later", &agents.agent).unwrap();
+    assert_eq!(read(&f, &token(&saved), &agents.agent).unwrap(), b"later");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_writer_past_its_observation_refuses_and_cleans_up_when_retired_before_commit() {
+    let _serial = commands();
+    let agents = agents();
+    let f = fixture(&agents);
+    runtime().block_on(async {
+        let (gate, ready) = tokio::sync::oneshot::channel();
+        let (release, allowed) = std::sync::mpsc::channel();
+        f.app.state::<ManagedFiles>().hold_save(gate, allowed);
+        let reply = start_issue(&f, b"in flight", &agents.agent);
+        entered(ready).await;
+        assert_eq!(files(&f), 1, "written and synced, not yet committed");
+        f.manager.change("disable", "example.bytes").unwrap();
+        f.manager.change("enable", "example.bytes").unwrap();
+        release.send(()).unwrap();
+        assert!(response(&reply).is_err());
+        assert_eq!(files(&f), 0, "the refused save was cleaned up");
+
+        // A retirement that leaves the plugin's save eligibility alone is
+        // caught by the epoch alone.
+        let (gate, ready) = tokio::sync::oneshot::channel();
+        let (release, allowed) = std::sync::mpsc::channel();
+        f.app.state::<ManagedFiles>().hold_save(gate, allowed);
+        let reply = start_issue(&f, b"in flight", &agents.agent);
+        entered(ready).await;
+        f.app.state::<ManagedFiles>().1.retire();
+        release.send(()).unwrap();
+        assert!(response(&reply).unwrap_err().contains("unavailable"));
+    });
+    assert_eq!(files(&f), 0, "the refused save was cleaned up");
+    assert_eq!(sources(&f), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_queued_behind_a_retirement_refuses() {
+    let _serial = commands();
+    let agents = agents();
+    let f = fixture(&agents);
+    let source = token(&issue(&f, b"held", &agents.agent).unwrap());
+    runtime().block_on(async {
+        let held = BYTE_WORK.acquire().await.unwrap();
+        let (gate, ready) = tokio::sync::oneshot::channel();
+        f.app.state::<ManagedFiles>().2.lock().unwrap().captured = Some(gate);
+        let reply = f.start_ipc(
+            "app_agent_read_managed_source",
+            read_body(&source, &agents.agent.pubkey, &agents.agent.relay),
+            Default::default(),
+        );
+        entered(ready).await;
+        // A retirement that can't take the map leaves the record in place:
+        // the epoch alone must end it.
+        let files = f.app.state::<ManagedFiles>();
+        let records = files.1.records.lock().unwrap();
+        files.1.retire();
+        drop(records);
+        assert_eq!(sources(&f), 1);
+        drop(held);
+        assert!(response(&reply).unwrap_err().contains("unavailable"));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn only_an_eligible_recipient_of_the_owner_run_here_can_be_issued_a_source() {
+    let _serial = commands();
+    let agents = agents();
+    let f = fixture(&agents);
+    let refused = |agent: &AppAgent| {
+        let error = issue(&f, b"nope", agent).unwrap_err();
+        assert_eq!(files(&f), 0, "{error}");
+        error
+    };
+    // Another owner's agent, then protected, joining and deleting rows.
+    let key = Secret::generate().unwrap();
+    let foreign = row(&key, &"f".repeat(64));
+    agents.host.also_holding_for_test(
+        agents.path.clone(),
+        &[&agents.agent, &foreign],
+        Secret::parse(&key.hex(), key.pubkey()).unwrap(),
+    );
+    agents.host.claim_for_test(&foreign.pubkey);
+    refused(&foreign);
+    let changes: [fn(&mut AppAgent); 3] = [
+        |agent| agent.joining = true,
+        |agent| agent.deleting = true,
+        |agent| {
+            agent.protection = Some(buzz_agent_controller::ProtectionBinding {
+                provider: "example.guard".into(),
+                policy: serde_json::json!({}),
+            })
+        },
+    ];
+    for change in changes {
+        let mut changed = agents.agent.clone();
+        change(&mut changed);
+        std::fs::write(&agents.path, serde_json::to_vec(&[&changed]).unwrap()).unwrap();
+        refused(&agents.agent);
+    }
+    std::fs::write(&agents.path, serde_json::to_vec(&[&agents.agent]).unwrap()).unwrap();
+    // A community given in another spelling, and recipient with cleanup.
+    let mut spelled = agents.agent.clone();
+    spelled.relay = "wss://relay.example/".into();
+    refused(&spelled);
+    let mut release = headers(&f, b"both", Some(&agents.agent));
+    release.insert("x-buzz-release-after-send", "1".parse().unwrap());
+    assert!(f
+        .ipc(
+            "plugin_host_save_bytes",
+            tauri::ipc::InvokeBody::Raw(b"both".to_vec()),
+            release,
+        )
+        .unwrap_err()
+        .contains("recipient"));
+    assert_eq!(files(&f), 0);
+    // The same row, now eligible again, is issued one.
+    assert!(issue(&f, b"yes", &agents.agent).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn page_row_and_account_retirement_each_end_a_source() {
+    let _serial = commands();
+    let agents = agents();
+    let f = fixture(&agents);
+    let source = token(&issue(&f, b"page", &agents.agent).unwrap());
+    f.app.state::<crate::host_request::HostCalls>().page_load();
+    assert!(read(&f, &source, &agents.agent).is_err());
+
+    let source = token(&issue(&f, b"row", &agents.agent).unwrap());
+    agents
+        .host
+        .forget_row_for_test(&agents.agent.pubkey, &agents.agent.relay);
+    assert!(read(&f, &source, &agents.agent).is_err());
+    agents
+        .host
+        .reopen_row_for_test(&agents.agent.pubkey, &agents.agent.relay);
+    assert!(
+        read(&f, &source, &agents.agent).is_err(),
+        "a reopened row is a new incarnation"
+    );
+
+    let source = token(&issue(&f, b"protected", &agents.agent).unwrap());
+    let mut changed = agents.agent.clone();
+    changed.protection_revision = 1;
+    std::fs::write(&agents.path, serde_json::to_vec(&[&changed]).unwrap()).unwrap();
+    assert!(read(&f, &source, &agents.agent).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_source_reads_only_its_own_private_regular_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _serial = commands();
+    let agents = agents();
+    let f = fixture(&agents);
+    let saved = issue(&f, b"anchored", &agents.agent).unwrap();
+    let source = token(&saved);
+    let path = PathBuf::from(saved["path"].as_str().unwrap());
+
+    // Same bytes under the same name, but another file: refused.
+    let copy = f.root().join("copy");
+    std::fs::write(&copy, b"anchored").unwrap();
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(&copy, &path).unwrap();
+    assert!(read(&f, &source, &agents.agent).is_err());
+
+    let saved = issue(&f, b"linked", &agents.agent).unwrap();
+    let source = token(&saved);
+    let path = PathBuf::from(saved["path"].as_str().unwrap());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(read(&f, &source, &agents.agent).is_err());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(read(&f, &source, &agents.agent).unwrap(), b"linked");
+    let second = f.temp.path().join("second-link");
+    std::fs::hard_link(&path, &second).unwrap();
+    assert!(read(&f, &source, &agents.agent).is_err());
+    std::fs::remove_file(&second).unwrap();
+    assert_eq!(read(&f, &source, &agents.agent).unwrap(), b"linked");
+
+    let saved = issue(&f, b"symlink", &agents.agent).unwrap();
+    let source = token(&saved);
+    let path = PathBuf::from(saved["path"].as_str().unwrap());
+    let elsewhere = f.temp.path().join("elsewhere");
+    std::fs::rename(&path, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    assert!(read(&f, &source, &agents.agent).is_err());
+    // The saver itself refuses a root holding a symlink.
+    std::fs::remove_file(&path).unwrap();
+
+    // A missing root is refused, never created by a read.
+    let saved = issue(&f, b"gone", &agents.agent).unwrap();
+    let source = token(&saved);
+    let moved = f.temp.path().join("moved-root");
+    std::fs::rename(f.root(), &moved).unwrap();
+    assert!(read(&f, &source, &agents.agent).is_err());
+    assert!(!f.root().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_main_view_reads_a_source() {
+    let _serial = commands();
+    let agents = agents();
+    let f = fixture(&agents);
+    let source = token(&issue(&f, b"main", &agents.agent).unwrap());
+    let other = tauri::WebviewWindowBuilder::new(&f.app, "other", Default::default())
+        .build()
+        .unwrap();
+    let (reply, result) = std::sync::mpsc::sync_channel(1);
+    other.as_ref().clone().on_message(
+        tauri::webview::InvokeRequest {
+            cmd: "app_agent_read_managed_source".into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: other.url().unwrap(),
+            body: read_body(&source, &agents.agent.pubkey, &agents.agent.relay),
+            headers: Default::default(),
+            invoke_key: tauri::test::INVOKE_KEY.into(),
+        },
+        Box::new(move |_window, _command, response, _callback, _error| {
+            let _ = reply.send(response);
+        }),
+    );
+    assert!(matches!(
+        result
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap(),
+        tauri::ipc::InvokeResponse::Err(_)
+    ));
+    assert_eq!(read(&f, &source, &agents.agent).unwrap(), b"main");
+}

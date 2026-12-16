@@ -37,6 +37,21 @@ impl Fixture {
             crate::identity::IdentityHost::fixture(),
             registry,
             None,
+            None,
+        )
+    }
+    /// [`Self::with_host`] in an app that also runs `agents`, with plugin
+    /// management retiring sources as the app wires it.
+    pub(crate) fn with_agents(
+        host: serde_json::Value,
+        agents: crate::app_agents::AppAgentHost,
+    ) -> Self {
+        Self::declared(
+            host,
+            crate::identity::IdentityHost::fixture(),
+            ManagedFiles::default(),
+            None,
+            Some(agents),
         )
     }
     fn configured(
@@ -50,18 +65,21 @@ impl Fixture {
             "managedFiles":managed,"files":files,"networkOrigins":["https://example.test"],
             "processes":[{"id":"read","program":"cat"},{"id":"read-protected","program":"cat"}]
         });
-        Self::declared(host, identity, registry, control)
+        Self::declared(host, identity, registry, control, None)
     }
     fn declared(
         host: serde_json::Value,
         identity: crate::identity::IdentityHost,
         registry: ManagedFiles,
         control: Option<CommandControl>,
+        agents: Option<crate::app_agents::AppAgentHost>,
     ) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(temp.path()).unwrap();
-        let manager =
+        let mut manager =
             buzzodz_plugins::Manager::open(Some(base.join("registry")), "test", false).unwrap();
+        let sources = registry.1.clone();
+        manager.on_retire(move |_| sources.retire());
         let source = base.join("source");
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();
@@ -88,7 +106,11 @@ impl Fixture {
         context.config_mut().app.app_directories_override = Some(
             tauri::utils::config::AppDirectoriesOverride::Root(base.clone()),
         );
-        let app = mock_builder()
+        let builder = match agents {
+            Some(agents) => mock_builder().manage(agents),
+            None => mock_builder(),
+        };
+        let app = builder
             .manage(PluginManager(Ok(manager.clone())))
             .manage(crate::host_process::HostProcesses::default())
             .manage(crate::agent_env::AgentEnvs::new())
@@ -110,9 +132,10 @@ impl Fixture {
                                     acl: &invoke.acl,
                                 })
                                 .unwrap();
-                            let app = invoke.message.webview().app_handle().clone();
+                            let webview = invoke.message.webview();
+                            let app = webview.app_handle().clone();
                             let result = plugin_host_save_bytes(
-                                app.clone(),
+                                webview,
                                 app.state::<PluginManager>(),
                                 request,
                             )
@@ -359,6 +382,7 @@ fn invalid_input_hash_mismatch_and_deadline_leave_no_published_file() {
         registry: None,
         consent: None,
         retrieval: None,
+        finish: None,
     });
     assert!(result.err().unwrap().contains("expired"));
     assert_eq!(std::fs::read_dir(f.root()).unwrap().count(), 1);
@@ -373,6 +397,7 @@ fn invalid_input_hash_mismatch_and_deadline_leave_no_published_file() {
         registry: None,
         consent: None,
         retrieval: None,
+        finish: None,
     })
     .is_err());
 }
@@ -647,6 +672,7 @@ fn save_failure_at(boundary: SaveBoundary) {
                 registry: None,
                 consent: None,
                 retrieval: None,
+                finish: None,
             },
             |file, bytes| {
                 if boundary == SaveBoundary::BeforeWrite {
@@ -1060,6 +1086,7 @@ fn managed_deletes_queue_behind_a_held_save_and_each_other() {
                 registry: None,
                 consent: None,
                 retrieval: None,
+                finish: None,
             },
             |file, bytes| {
                 file.write_all(bytes)?;
@@ -1315,7 +1342,7 @@ fn host_release_actual_command_timeout_and_abort_fence_dispatched_save() {
                 Some((tokio::runtime::Handle::current(), task.clone())),
             );
             let (entered, ready, release, allowed) = managed_gate();
-            registry.1.lock().unwrap().save = Some((entered, allowed));
+            registry.2.lock().unwrap().save = Some((entered, allowed));
             let response = start_release_save(&f);
             wait_for_managed_gate(ready).await.unwrap();
             let job = task.lock().unwrap().take().unwrap();
@@ -1380,9 +1407,9 @@ fn host_release_identity_close_while_queued_or_at_commit_refuses_without_reassig
             };
             let (entered, ready, release, allowed) = managed_gate();
             if queued {
-                registry.1.lock().unwrap().captured = Some(entered);
+                registry.2.lock().unwrap().captured = Some(entered);
             } else {
-                registry.1.lock().unwrap().save = Some((entered, allowed));
+                registry.2.lock().unwrap().save = Some((entered, allowed));
             }
             let response = start_release_save(&f);
             wait_for_managed_gate(ready).await.unwrap();
@@ -1434,7 +1461,7 @@ fn host_release_identity_close_while_queued_or_at_commit_refuses_without_reassig
 
 pub(crate) fn release_completion(registry: &ManagedFiles) -> tokio::sync::oneshot::Receiver<()> {
     let (released, complete) = tokio::sync::oneshot::channel();
-    registry.1.lock().unwrap().released = Some(released);
+    registry.2.lock().unwrap().released = Some(released);
     complete
 }
 
@@ -1608,7 +1635,7 @@ fn host_release_stalled_hash_has_one_budget_and_prompt_direct_and_process_read_r
         let path = candidates[0]["path"].as_str().unwrap().to_owned();
         let root = f.root();
         let (entered, ready, release, allowed) = managed_gate();
-        registry.1.lock().unwrap().hash = Some((entered, allowed));
+        registry.2.lock().unwrap().hash = Some((entered, allowed));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1963,6 +1990,7 @@ fn host_release_identity_and_consent_busy_refuse_without_true_ack_or_adoption() 
         registry: None,
         consent: Some(&consent),
         retrieval: None,
+        finish: None,
     });
     assert!(result.is_err());
     assert!(held_map.is_empty());
@@ -2003,7 +2031,7 @@ fn host_release_lost_renderer_waiter_is_not_native_command_cancellation() {
             Some((tokio::runtime::Handle::current(), task.clone())),
         );
         let (entered, ready, release, allowed) = managed_gate();
-        registry.1.lock().unwrap().save = Some((entered, allowed));
+        registry.2.lock().unwrap().save = Some((entered, allowed));
         let reply = start_release_save(&f);
         wait_for_managed_gate(ready).await.unwrap();
         drop(reply); // The native future remains alive: no cancel IPC exists.

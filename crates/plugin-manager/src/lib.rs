@@ -17,7 +17,7 @@ use std::{
 pub mod access;
 pub mod automatic;
 mod credential_target;
-pub use credential_target::{CredentialTarget, RegistryHold, Retire, Stale};
+pub use credential_target::{CredentialTarget, HostGrantsSeen, RegistryHold, Retire, Stale};
 pub mod gateway;
 pub mod imports;
 pub mod managed;

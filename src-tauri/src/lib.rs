@@ -1076,6 +1076,7 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         app_agents::app_agent_query,
         app_agents::app_agent_search_profiles,
         app_agents::app_agent_upload,
+        host_files::sources::app_agent_read_managed_source,
         app_agents::app_agent_media,
         app_agents::app_agent_git_auth,
         app_agents::app_agent_remember,
@@ -1230,9 +1231,14 @@ pub fn run() {
     // Before any manager clone escapes, so every management action retires forms.
     let baseline = instance.as_ref().and_then(sign_out::Instance::credentials);
     let secrets = HostSecrets::new(HostSecrets::custody(&plugins, baseline), entry);
+    let managed_files = host_files::ManagedFiles::default();
     if let Ok(manager) = &mut plugins {
         let (secrets, pruning) = (secrets.clone(), secrets.clone());
-        manager.on_retire(move |what| secrets.retire(what));
+        let sources = managed_files.1.clone();
+        manager.on_retire(move |what| {
+            secrets.retire(what);
+            sources.retire();
+        });
         manager.on_forget(move || pruning.prune());
     }
     let builder = if let Some(plugin) = native_mcp {
@@ -1549,7 +1555,7 @@ pub fn run() {
         .manage(HostCalls::default())
         .manage(HostProcesses::default())
         .manage(managed::ManagedLocks::default())
-        .manage(host_files::ManagedFiles::default())
+        .manage(managed_files)
         .manage(agent_control::ControlFrames::default())
         .manage(HostMcpServers::from_env())
         .manage(HostForward::default())

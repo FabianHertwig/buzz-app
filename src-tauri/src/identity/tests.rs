@@ -963,24 +963,19 @@ fn sidebar_plugin_sort_registers_are_bounded_and_namespaced() {
 async fn managed_consent_commit_is_fenced_by_identity_close_and_never_restores() {
     let host = IdentityHost::fixture();
     let owner = host.viewer().await.unwrap();
-    assert_eq!(
-        host.try_commit_managed_consent(&owner, || Ok(7)).unwrap(),
-        7
-    );
-    assert!(host
-        .try_commit_managed_consent(&"b".repeat(64), || Ok(()))
-        .is_err());
+    assert_eq!(host.try_commit_as(&owner, || Ok(7)).unwrap(), 7);
+    assert!(host.try_commit_as(&"b".repeat(64), || Ok(())).is_err());
     let guard = host.0.lock().unwrap();
-    assert!(host.try_commit_managed_consent(&owner, || Ok(())).is_err());
+    assert!(host.try_commit_as(&owner, || Ok(())).is_err());
     drop(guard);
     host.close();
     assert!(host
-        .try_commit_managed_consent::<()>(&owner, || panic!("closed identity committed"))
+        .try_commit_as::<()>(&owner, || panic!("closed identity committed"))
         .is_err());
     for readable in [true, false] {
         let host = IdentityHost::fixture_without_key(readable);
         assert!(host
-            .try_commit_managed_consent::<()>(&owner, || panic!("missing identity committed"))
+            .try_commit_as::<()>(&owner, || panic!("missing identity committed"))
             .is_err());
     }
 }
@@ -1055,7 +1050,7 @@ async fn a_sign_out_fence_holds_off_identity_changes_and_never_reopens_a_closed_
     let (owner, fence) = host.prepare_sign_out().unwrap();
     assert_eq!(owner, Some(created.clone()));
     assert!(host
-        .try_commit_managed_consent::<()>(&created, || panic!("fenced identity committed"))
+        .try_commit_as::<()>(&created, || panic!("fenced identity committed"))
         .is_err());
     assert!(host.viewer().await.is_err());
     // Committed: signing closes, and dropping the fence keeps it closed.

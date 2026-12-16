@@ -3,7 +3,7 @@
 //! a way to tell the form when management takes that authority away.
 use crate::{
     bundled_enabled, bundled_manifests_for, err, hash, read_file_limited, secret_slots,
-    secret_vault, valid_id, Manager, Registry, Result,
+    secret_vault, valid_id, HostGrants, Manager, Manifest, Registry, Result,
 };
 use cap_fs_ext::MetadataExt as _;
 use std::fs::{File, OpenOptions};
@@ -100,6 +100,15 @@ impl Incarnation {
     }
 }
 
+/// A release's host grants as one look at the registry found them; see
+/// [`Manager::host_grants_seen`].
+pub struct HostGrantsSeen {
+    pub id: String,
+    pub revision: String,
+    pub grants: HostGrants,
+    registry: Incarnation,
+}
+
 /// The registry lock, held: no management in any copy of Buzz using this
 /// profile commits until it drops.
 pub struct RegistryHold(#[allow(dead_code)] File);
@@ -162,8 +171,32 @@ impl Manager {
         slot: &str,
         viewer: &str,
     ) -> std::result::Result<CredentialTarget, Stale> {
-        valid_id(id)?;
         valid_id(slot)?;
+        let (manifest, seen) = self.release(id, revision, viewer)?;
+        let slot = manifest
+            .host
+            .iter()
+            .flat_map(|host| &host.secrets)
+            .find(|declared| declared.id == slot)
+            .cloned()
+            .ok_or("This plugin doesn't declare that credential")?;
+        Ok(CredentialTarget {
+            id: id.into(),
+            revision: revision.into(),
+            name: manifest.name,
+            slot,
+            registry: seen,
+        })
+    }
+    /// The manifest of plugin `id` at `revision`, if it is enabled and
+    /// current, and the registry file that says so, unchanged across the read.
+    fn release(
+        &self,
+        id: &str,
+        revision: &str,
+        viewer: &str,
+    ) -> std::result::Result<(Manifest, Incarnation), Stale> {
+        valid_id(id)?;
         let (registry, seen) = self.registry_seen()?;
         let manifest = if revision == "bundled" {
             let enabled = bundled_enabled(&registry, id);
@@ -187,23 +220,42 @@ impl Manager {
             })?
             .manifest
         };
-        let slot = manifest
-            .host
-            .iter()
-            .flat_map(|host| &host.secrets)
-            .find(|declared| declared.id == slot)
-            .cloned()
-            .ok_or("This plugin doesn't declare that credential")?;
         if !self.registry_seen()?.1.same(&seen) {
             return Err(CHANGED.into());
         }
-        Ok(CredentialTarget {
+        Ok((manifest, seen))
+    }
+
+    /// What plugin `id` at `revision` declares to the host, if it is enabled
+    /// and current, tied to the registry file it was read from as
+    /// [`Self::credential_target`] ties a slot. Trust and locking are as there.
+    pub fn host_grants_seen(
+        &self,
+        id: &str,
+        revision: &str,
+        viewer: &str,
+    ) -> std::result::Result<HostGrantsSeen, Stale> {
+        let (manifest, registry) = self.release(id, revision, viewer)?;
+        Ok(HostGrantsSeen {
             id: id.into(),
             revision: revision.into(),
-            name: manifest.name,
-            slot,
-            registry: seen,
+            grants: manifest.host.unwrap_or_default(),
+            registry,
         })
+    }
+    /// Whether `seen` still stands: the release declares the same grants and
+    /// the registry is the very file it was read from, unchanged. Turning the
+    /// plugin off and on again, or any registry rewrite, refuses it.
+    pub fn host_grants_current(
+        &self,
+        seen: &HostGrantsSeen,
+        viewer: &str,
+    ) -> std::result::Result<(), Stale> {
+        let now = self.host_grants_seen(&seen.id, &seen.revision, viewer)?;
+        if now.grants != seen.grants || !now.registry.same(&seen.registry) {
+            return Err(CHANGED.into());
+        }
+        Ok(())
     }
 
     /// A fresh target for one new save of what `shown` shows, refused unless

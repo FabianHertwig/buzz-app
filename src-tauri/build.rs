@@ -326,6 +326,7 @@ fn main() {
             "app_agent_query",
             "app_agent_search_profiles",
             "app_agent_upload",
+            "app_agent_read_managed_source",
             "app_agent_media",
             "app_agent_git_auth",
             "app_agent_remember",

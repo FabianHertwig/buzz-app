@@ -578,6 +578,57 @@ fn declared_https_file_over_the_small_byte_limit_is_saved_as_a_private_managed_f
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_retrieved_file_issued_as_a_source_reads_back_exactly_for_its_recipient() {
+    use crate::host_files::sources::tests as sources;
+    let _serial = commands();
+    let body: Vec<u8> = (0..17 * 1024 * 1024).map(|i| (i % 253) as u8).collect();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}",
+        body.len()
+    );
+    let (origin, server) = tls_server(vec![http(&head, &body), http(&head, &body)]);
+    let agents = sources::agents();
+    let f = Fixture::with_agents(
+        serde_json::json!({"managedFiles":true,"networkOrigins":[origin]}),
+        agents.host.clone(),
+    );
+    let request = |recipient: serde_json::Value| {
+        serde_json::json!({
+            "url":format!("{origin}/report.pdf"),
+            "maxBytes":crate::host_files::MAX_RETRIEVED_BYTES,
+            "recipient":recipient,
+        })
+    };
+    let reply = retrieve(
+        &f,
+        request(serde_json::json!({"pubkey":agents.agent.pubkey,"relay":agents.agent.relay})),
+    )
+    .unwrap();
+    let file = &reply["file"];
+    assert_eq!(reply["status"], 200);
+    assert!(file.get("releaseAfterSend").is_none());
+    assert_eq!(file["sha256"], digest(&body));
+    let source = sources::token(file);
+    assert!(sources::read(&f, &source, &agents.agent).unwrap() == body);
+
+    // Without a recipient the receipt is as before; an unknown field refuses.
+    let plain = retrieve(&f, request(serde_json::Value::Null)).unwrap();
+    assert!(plain["file"].get("source").is_none());
+    server.join().unwrap();
+    assert!(retrieve(
+        &f,
+        request(
+            serde_json::json!({"pubkey":agents.agent.pubkey,"relay":agents.agent.relay,"path":"/x"})
+        ),
+    )
+    .is_err());
+
+    f.manager.change("disable", "example.bytes").unwrap();
+    assert!(sources::read(&f, &source, &agents.agent).is_err());
+}
+
 #[test]
 fn retrieved_responses_other_than_a_whole_plain_200_save_nothing() {
     let _serial = commands();

@@ -1171,9 +1171,10 @@ impl IdentityHost {
             .ok_or_else(|| "Set up your identity first".into())
     }
 
-    /// Short creation-time consent fence. Never restores secure storage or waits.
-    /// Close uses this same mutex; callers must not perform I/O in `commit`.
-    pub(crate) fn try_commit_managed_consent<T>(
+    /// Short fence for a commit that must belong to `expected` as the signed-in
+    /// owner, refused while sign-out is preparing. Never restores secure storage
+    /// or waits. Close uses this same mutex; callers must not perform I/O in `commit`.
+    pub(crate) fn try_commit_as<T>(
         &self,
         expected: &str,
         commit: impl FnOnce() -> Result<T>,
@@ -1181,11 +1182,11 @@ impl IdentityHost {
         let identity = self
             .0
             .try_lock()
-            .map_err(|_| "Managed save identity is busy")?;
+            .map_err(|_| "Managed file identity is busy")?;
         let _admission = self.admit()?;
         match &identity.state {
             State::Ready(key) if key.viewer()? == expected => commit(),
-            _ => Err("Managed save identity is unavailable or changed".into()),
+            _ => Err("Managed file identity is unavailable or changed".into()),
         }
     }
 

@@ -16,7 +16,7 @@ mod scrub;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct CallContext {
     boot: String,
-    page: u64,
+    pub(crate) page: u64,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -70,7 +70,7 @@ impl HostCalls {
             state.consumed.clear();
         }
     }
-    fn context(&self, label: &str) -> Result<CallContext, String> {
+    pub(crate) fn context(&self, label: &str) -> Result<CallContext, String> {
         if label != "main" {
             return Err("Protected host calls require the main view".into());
         }
@@ -94,14 +94,17 @@ impl HostCalls {
         }
         Ok(())
     }
-    /// The last refusal point of a command started on `page`: under the page
-    /// lock, so a page change either refuses it or comes after its commit.
-    fn commit(
+    /// The page now, without failing: `None` once unavailable or exhausted.
+    pub(crate) fn page(&self) -> Option<u64> {
+        self.claims.lock().ok().and_then(|state| state.page)
+    }
+    /// Runs `then` under the page lock if `page` is still current, so a page
+    /// change either refuses it or comes after it. `then` must not do I/O.
+    pub(crate) fn while_current<T>(
         &self,
         page: u64,
-        deadline: std::time::Instant,
-        eligible: &std::sync::atomic::AtomicU8,
-    ) -> Result<(), String> {
+        then: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
         let state = self
             .claims
             .lock()
@@ -109,10 +112,21 @@ impl HostCalls {
         if state.page != Some(page) {
             return Err("The page changed; file not saved".into());
         }
-        if std::time::Instant::now() >= deadline {
-            return Err("Host file retrieval expired".into());
-        }
-        crate::host_files::commit_eligible(eligible)
+        then()
+    }
+    /// The last refusal point of a command started on `page`.
+    fn commit(
+        &self,
+        page: u64,
+        deadline: std::time::Instant,
+        eligible: &std::sync::atomic::AtomicU8,
+    ) -> Result<(), String> {
+        self.while_current(page, || {
+            if std::time::Instant::now() >= deadline {
+                return Err("Host file retrieval expired".into());
+            }
+            crate::host_files::commit_eligible(eligible)
+        })
     }
     fn consume(
         &self,
@@ -681,6 +695,8 @@ pub(crate) struct FileRequest {
     url: String,
     max_bytes: usize,
     timeout_ms: Option<u64>,
+    /// Asks for a managed source this agent alone may read.
+    recipient: Option<crate::host_files::sources::RecipientInput>,
 }
 
 /// A saved file with its response's type hint, or any other response's
@@ -723,12 +739,37 @@ pub(crate) async fn plugin_host_retrieve_file<R: tauri::Runtime>(
     let max_bytes = request.max_bytes;
     let url = file_url(request.url)?;
     let page = calls.context(webview.label())?.page;
+    let app = webview.app_handle().clone();
+    // Captured on entry, before admission: see `host_files::sources::Sources`.
+    let requested = match request.recipient {
+        Some(recipient) => {
+            let files = app.state::<crate::host_files::ManagedFiles>();
+            Some(crate::host_files::sources::requested(
+                &files.1, page, recipient,
+            )?)
+        }
+        None => None,
+    };
     let deadline = entered + Duration::from_millis(timeout);
     let end = tokio::time::Instant::from_std(deadline);
     let manager = manager.0.clone()?;
-    let app = webview.app_handle().clone();
     let operation = async {
         let place = crate::host_files::byte_admission(end).await?;
+        let (place, issue) = match requested {
+            Some(requested) => {
+                let (place, issue) = crate::host_files::sources::observe(
+                    &app,
+                    place,
+                    requested,
+                    manager.clone(),
+                    id.clone(),
+                    revision.clone(),
+                )
+                .await?;
+                (place, Some(issue))
+            }
+            None => (place, None),
+        };
         let (mut place, grants) = admitted_grants(place, &manager, &id, &revision).await?;
         let reach = file_reach(&grants, &url).ok_or("Host request origin is not declared")?;
         calls.current(page)?;
@@ -763,7 +804,13 @@ pub(crate) async fn plugin_host_retrieve_file<R: tauri::Runtime>(
             bytes,
             deadline,
             move |grants| file_reach(grants, &url) == Some(reach),
-            move || fence.state::<HostCalls>().commit(page, deadline, &flag),
+            move |created| {
+                let calls = fence.state::<HostCalls>();
+                match &issue {
+                    Some(issue) => issue.finish(created, &calls, deadline, &flag).map(Some),
+                    None => calls.commit(page, deadline, &flag).map(|()| None),
+                }
+            },
         )?
         .await
         .map_err(|e| e.to_string())??;
