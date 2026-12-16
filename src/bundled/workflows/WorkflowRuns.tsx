@@ -1,4 +1,5 @@
 import {
+  type RefObject,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -87,20 +88,19 @@ function RunList({
     return () => onInProgressChange?.(false);
   }, [inProgress, onInProgressChange]);
   const [refreshing, setRefreshing] = useState(false);
-  // A control that leaves while it has focus hands it to the end of the list
-  // when that is marked, and to the list otherwise: never to the document.
+  // A control that leaves while it has focus hands it on, never to the
+  // document. Refresh runs sits above the rows and hands it to the list. Load
+  // older runs sits below them and hands it to the line that marks the end of
+  // the list when its last page arrived, and to the list otherwise.
   const oldest = useRef<HTMLParagraphElement>(null);
-  const left = useRef(false);
-  const handsFocus = useCallback((node: HTMLButtonElement | null) => {
-    if (!node) return;
-    return () => {
-      if (document.activeElement === node) left.current = true;
-    };
-  }, []);
+  const left = useRef<LeavingControl | null>(null);
+  const refreshLeaves = useLeavingFocus(left, "refresh");
+  const olderLeaves = useLeavingFocus(left, "older");
   useLayoutEffect(() => {
-    if (!left.current) return;
-    left.current = false;
-    (oldest.current ?? list.region)?.focus();
+    const control = left.current;
+    if (!control) return;
+    left.current = null;
+    ((control === "older" && oldest.current) || list.region)?.focus();
   });
   // A view replaced for the same workflow keeps the runs it had read.
   if (!snapshot && !list.loaded && !list.refused)
@@ -123,7 +123,7 @@ function RunList({
           {/* The list rereads itself; only these states wait for a person. */}
           {needsRefresh && (
             <Button
-              ref={handsFocus}
+              ref={refreshLeaves}
               loading={refreshing}
               onClick={() => {
                 setRefreshing(true);
@@ -231,7 +231,7 @@ function RunList({
               ) : undefined
             }
           >
-            <Button ref={handsFocus} onClick={() => void list.loadOlder()}>
+            <Button ref={olderLeaves} onClick={() => void list.loadOlder()}>
               Load older runs
             </Button>
           </LoadingRegion>
@@ -248,6 +248,24 @@ function RunList({
         )
       )}
     </section>
+  );
+}
+
+type LeavingControl = "refresh" | "older";
+/** A ref for a control that names itself in `left` when it unmounts with
+ * focus. The ref is stable: one that changed would run this on every render. */
+function useLeavingFocus(
+  left: RefObject<LeavingControl | null>,
+  control: LeavingControl,
+) {
+  return useCallback(
+    (node: HTMLButtonElement | null) => {
+      if (!node) return;
+      return () => {
+        if (document.activeElement === node) left.current = control;
+      };
+    },
+    [left, control],
   );
 }
 

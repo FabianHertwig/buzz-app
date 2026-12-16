@@ -584,6 +584,31 @@ it("keeps the error line and Refresh runs in place, focus and all, while a faili
   expect(region()).toHaveFocus();
 });
 
+it("hands the focus of Refresh runs to the list, not to the end of it, when every page is loaded", async () => {
+  const relay = relayOf([run("c"), run("b"), run("a")]);
+  show(relay);
+  await advance(0);
+  olderButton().focus();
+  fireEvent.click(olderButton());
+  await advance(0);
+  const oldest = screen.getByText("No older runs.");
+  expect(oldest).toHaveFocus();
+
+  relay.fails = () => true;
+  await advance(RUNS_SETTLED_POLL_MS);
+  const refresh = screen.getByRole("button", { name: "Refresh runs" });
+  refresh.focus();
+  relay.fails = () => false;
+  fireEvent.click(refresh);
+  await advance(0);
+  // The control was at the top of the list. The line that marks its end is
+  // still there, three rows further down.
+  expect(refresh).not.toBeInTheDocument();
+  expect(rows()).toHaveLength(3);
+  expect(oldest).toBeVisible();
+  expect(region()).toHaveFocus();
+});
+
 it("slows its rereads of an active run that stays the same, until a change or the person's own run", async () => {
   const relay = relayOf([run("b", "waiting_approval"), run("a")]);
   show(relay);
@@ -740,9 +765,13 @@ it("drops the runs the session cleared and waits for a refresh", async () => {
   await advance(10 * RUNS_SETTLED_POLL_MS);
   expect(relay.reads).toEqual([NEWEST]);
 
-  fireEvent.click(screen.getByRole("button", { name: "Refresh runs" }));
+  const refresh = screen.getByRole("button", { name: "Refresh runs" });
+  refresh.focus();
+  fireEvent.click(refresh);
   await advance(0);
   expect(rows()).toEqual(["Running b", "Completed a"]);
+  expect(refresh).not.toBeInTheDocument();
+  expect(region()).toHaveFocus();
   await advance(RUNS_ACTIVE_POLL_MS);
   expect(relay.reads).toEqual([NEWEST, NEWEST, NEWEST]);
 });

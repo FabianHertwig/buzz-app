@@ -167,11 +167,15 @@ it.each(REFUSALS)(
     expect(relay.reads).toHaveLength(3);
 
     relay.status = () => 200;
-    fireEvent.click(screen.getByRole("button", { name: "Refresh runs" }));
+    const refresh = screen.getByRole("button", { name: "Refresh runs" });
+    refresh.focus();
+    fireEvent.click(refresh);
     await advance(0);
     expect(rows()).toEqual(["Completed b", "Completed a"]);
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Refresh runs" })).toBeNull();
+    expect(refresh).not.toBeInTheDocument();
+    // The control's focus goes to the list rather than to the document.
+    expect(screen.getByRole("region", { name: "Workflow runs" })).toHaveFocus();
     // Polling is back.
     const read = relay.reads.length;
     await advance(RUNS_SETTLED_POLL_MS);
