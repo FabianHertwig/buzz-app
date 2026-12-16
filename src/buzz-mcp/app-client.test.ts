@@ -111,6 +111,51 @@ it("withholds file bytes when the protected handle retires during a read", async
   }
 });
 
+it("reads a managed source only through the handle, checking around it like a read", async () => {
+  const started = gate<void>();
+  const bytes = gate<Uint8Array>();
+  let live = true;
+  const assertAvailable = vi.fn(() => {
+    if (!live) throw new Error("retired");
+  });
+  const readManagedSource = vi.fn(async () => {
+    started.resolve(undefined);
+    return bytes.promise;
+  });
+  const read = vi.fn();
+  const client = appClient(
+    {
+      pubkey: "agent",
+      relay: "wss://relay.example.test",
+      protection: { assertAvailable },
+      readManagedSource,
+    } as unknown as AgentHandle,
+    { read, memories: async () => ({ entries: [], partial: false }) },
+  );
+  expect(client.managedRecipient).toEqual({
+    pubkey: "agent",
+    relay: "wss://relay.example.test",
+  });
+  const result = client.readManagedSource?.("source");
+  try {
+    await started.promise;
+    expect(readManagedSource).toHaveBeenCalledExactlyOnceWith("source");
+    live = false;
+    bytes.resolve(new TextEncoder().encode("must not escape"));
+    await expect(result).rejects.toThrow("retired");
+  } finally {
+    bytes.resolve(new Uint8Array());
+    await result?.catch(() => undefined);
+  }
+  expect(read).not.toHaveBeenCalled();
+  const plain = appClient({ pubkey: "agent" } as AgentHandle, {
+    read,
+    memories: async () => ({ entries: [], partial: false }),
+  });
+  expect(plain).not.toHaveProperty("readManagedSource");
+  expect(plain).not.toHaveProperty("managedRecipient");
+});
+
 it.each(["call", "route"])(
   "exposes %s cancellation to added tools",
   (scope) => {

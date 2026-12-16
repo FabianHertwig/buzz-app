@@ -669,6 +669,9 @@ export type AgentHandle = Readonly<{
   /** Repository `repo` of `owner` in its community: its URL, and the Git
    * header that authorizes it there as the agent for a minute. */
   gitAuth(owner: string, repo: string): Promise<GitAuth>;
+  /** A managed source's bytes, issued for this agent; only where native
+   * custody can resolve sources. */
+  readManagedSource?(source: string): Promise<Uint8Array>;
   /** Writes memory entry `slug`, newer than the entry it replaces (`after`,
    * that entry's `createdAt`, or 0); a `null` body deletes it. The owner
    * reads it back. */

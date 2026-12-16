@@ -33,7 +33,7 @@ test("generated author package exposes shared messages, captured-read Undo, host
       join(dir, "consumer.ts"),
       `
 import { createElement } from "react";
-import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, HostRetrieveFileRequest, HostRetrievedFile, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRowMenuGroup, SidebarRowMenuItem, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
+import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, HostManagedRecipient, HostManagedSource, HostRetrieveFileRequest, HostRetrievedFile, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRowMenuGroup, SidebarRowMenuItem, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
 import type { NavigationToolbar } from "@buzz/author";
 export const manifest: PluginManifest = {
   id: "example.plugin", name: "Example", apiVersion: 1,
@@ -266,6 +266,26 @@ export function apply(ctx: Context) {
   });
   // @ts-expect-error File retrieval has no caller headers.
   host.retrieveFile?.({ ...retrieval, headers: {} });
+  const managed: true | undefined = host.managedSources;
+  const exportTool: AddedTool = {
+    name: "report_export",
+    description: "Export a report for the calling agent to send.",
+    inputSchema: { type: "object" },
+    call: async (client: BuzzClient) => {
+      const recipient: HostManagedRecipient | undefined = client.managedRecipient;
+      if (!managed || !recipient) return "Exported reports can't be attached here.";
+      const saved = await host.saveBytes?.(new Uint8Array([1]), { sha256: "0".repeat(64), recipient });
+      const source: HostManagedSource | undefined = saved?.source;
+      if (!source) throw new Error("Expected a managed source");
+      return JSON.stringify({ files: [{ ...source, name: "report.pdf", type: "application/pdf" }] });
+    },
+  };
+  void exportTool;
+  void host.retrieveFile?.({ ...retrieval, recipient: { pubkey: "0".repeat(64), relay: "wss://relay.example" } }).then((result: HostRetrievedFile) => {
+    void result.file?.source?.managedSource;
+  });
+  // @ts-expect-error A source recipient names only the agent's key and community.
+  host.saveBytes?.(new Uint8Array([1]), { sha256: "0".repeat(64), recipient: { pubkey: "0".repeat(64), relay: "wss://relay.example", owner: "caller" } });
   void host.webhookGateway?.putIntegration("https://example.com", "id", { provider: "x" }).catch((error: WebhookGatewayError) => {
     void [error.status, error.code];
   });

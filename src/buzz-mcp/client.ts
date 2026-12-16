@@ -253,6 +253,13 @@ export interface BuzzClient {
   gitAuth?(owner: string, repo: string): Promise<GitAuth>;
   /** A local file's bytes, for tools that take a `path`. */
   read(path: string): Promise<Uint8Array>;
+  /** This agent as a plugin names it to issue a managed source for it
+   * (`Host.saveBytes`/`retrieveFile` `recipient`); only where
+   * `readManagedSource` is offered. Naming grants nothing: the host checks. */
+  readonly managedRecipient?: Readonly<{ pubkey: string; relay: string }>;
+  /** A managed source's bytes, read by the app for this agent only, never
+   * through `read`. Only where the app can resolve sources natively. */
+  readManagedSource?(source: string): Promise<Uint8Array>;
   /** The agent's memory entries, decrypted; only entry `slug` when given.
    * `strong` reads from the writer, for a check before or after a write. */
   memories(slug?: string, strong?: boolean): Promise<Memories>;

@@ -16,6 +16,8 @@ export type {
   HostBytePostRequest,
   HostBytePostResponse,
   HostSavedBytes,
+  HostManagedRecipient,
+  HostManagedSource,
   HostRetrieveFileRequest,
   HostRetrievedFile,
   HostMcpServer,

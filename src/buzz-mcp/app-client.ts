@@ -109,6 +109,7 @@ export function appClient(
   const { settings, workspaces } = agent;
   const signal = options.callSignal ?? options.signal;
   const readArtifactSummaries = agent.artifactSummaries;
+  const readManagedSource = agent.readManagedSource;
   const client: BuzzClient = {
     ...(signal ? { signal } : {}),
     ...(options.contextTokens ? { contextTokens: options.contextTokens } : {}),
@@ -410,6 +411,17 @@ export function appClient(
       agent.protection?.assertAvailable();
       return bytes;
     },
+    ...(readManagedSource && {
+      managedRecipient: { pubkey: agent.pubkey, relay: agent.relay },
+      readManagedSource: async (source: string) => {
+        check();
+        agent.protection?.assertAvailable();
+        const bytes = await readManagedSource(source);
+        check();
+        agent.protection?.assertAvailable();
+        return bytes;
+      },
+    }),
     memories: async (slug, strong) => {
       check();
       const result = await options.memories(slug, strong);

@@ -61,6 +61,7 @@ import {
   verifiedProfileSubject,
 } from "../features/relay/verified-profile";
 import { imageType } from "../features/relay/attachment-limits";
+import { MANAGED_SOURCE } from "../features/host/managed-sources";
 import { LIVE_CANVAS_BYTES } from "../features/channel-templates/model";
 import { threadReference } from "../features/relay/thread-reference";
 import {
@@ -123,8 +124,23 @@ const path = {
 } as const;
 const files = {
   type: "array",
-  items: str,
-  description: "Local files to attach.",
+  items: {
+    anyOf: [
+      str,
+      {
+        type: "object",
+        properties: {
+          managedSource: str,
+          name: str,
+          type: str,
+        },
+        required: ["managedSource"],
+        additionalProperties: false,
+      },
+    ],
+  },
+  description:
+    "Local files to attach, or a plugin's {managedSource} for you, with an optional name and type.",
 } as const;
 const request = {
   type: "string",
@@ -195,7 +211,7 @@ export async function captureToolBody(
     name !== "canvas_set"
   )
     return;
-  if (message && list(args.files).length)
+  if (message && attachments(args.files).length)
     throw new Error(
       "Protected attachment uploads are not supported; send reviewable text instead.",
     );
@@ -2401,16 +2417,21 @@ async function post(
   extra: readonly string[][],
   root: string | undefined,
 ) {
-  const paths = list(args.files);
-  const body = (await tools.body(args, !paths.length)) ?? "";
+  const entries = attachments(args.files);
+  // The whole list, before any body, path or source is read.
+  if (entries.some(isSource) && !tools.client.readManagedSource)
+    throw new Error(
+      "Managed source attachments are unavailable here. Nothing was posted.",
+    );
+  const body = (await tools.body(args, !entries.length)) ?? "";
   // Refuse an overlong message or invalid code block before uploading its files.
   checkLength(args.audience as "everyone" | "details" | "agents", body);
   await checkCodeBlocks(body);
   // The claim, checked as the timeline would fold the message it sends.
   const claim = threadTitleOf(args) ? [["thread-title", "1"]] : [];
   if (claim.length) {
-    const placeholders = paths.map((path, index) => {
-      const name = attachmentName(path.split(/[\\/]/).pop() ?? "");
+    const placeholders = entries.map((entry, index) => {
+      const name = shownName(entry);
       const url = `https://placeholder.invalid/${index}`;
       return {
         tag: ["imeta", `url ${url}`, `filename ${name}`],
@@ -2473,7 +2494,7 @@ async function post(
     "Nothing was posted.",
     deadline,
   );
-  const files = await tools.attach(paths);
+  const files = await tools.attach(entries);
   const content = messageWithAttachmentLinks(body, files.links);
   const template: Template = {
     kind: 9,
@@ -3775,13 +3796,29 @@ class Tools {
 
   /** Uploads each file and returns its `imeta` tags and the links to append.
    * Any file the community accepts attaches; it decides the type. */
-  async attach(paths: readonly string[]) {
+  async attach(entries: readonly Attachment[]) {
     const tags: string[][] = [];
     const links: string[] = [];
     // Bound bookkeeping, not ordinary attachment count. On overflow omit all hints.
     const candidates = new Map<string, ManagedAttachment | null>();
     let overflow = false;
-    for (const path of paths) {
+    for (const entry of entries) {
+      if (isSource(entry)) {
+        // The app reads it for this agent; it is never a cleanup candidate.
+        const read = this.client.readManagedSource;
+        if (!read)
+          throw new Error("Managed source attachments are unavailable here.");
+        const data = await read(entry.managedSource);
+        const upload = await this.client.upload(
+          data,
+          sniff(data) ?? entry.type ?? "application/octet-stream",
+        );
+        const name = shownName(entry);
+        tags.push([...imeta(upload), `filename ${name}`]);
+        links.push(attachmentMarkdown(name, upload));
+        continue;
+      }
+      const { path } = entry;
       const data = await this.client.read(path);
       const size = data.byteLength;
       // Hints are optional: hash support/failure must not break an ordinary send.
@@ -3823,7 +3860,7 @@ class Tools {
           );
         }
       }
-      const name = attachmentName(path.split(/[\\/]/).pop() ?? "");
+      const name = shownName(entry);
       tags.push([...imeta(upload), `filename ${name}`]);
       links.push(attachmentMarkdown(name, upload));
     }
@@ -4679,6 +4716,51 @@ const list = (value: unknown) =>
   Array.isArray(value)
     ? value.filter((item): item is string => typeof item === "string")
     : [];
+type Source = Readonly<{ managedSource: string; name?: string; type?: string }>;
+type Attachment = Readonly<{ path: string }> | Source;
+const isSource = (entry: Attachment): entry is Source =>
+  "managedSource" in entry;
+/** A message's `files`: paths as before, and managed sources, each checked
+ * whole so a malformed one refuses the send before anything is read. */
+function attachments(value: unknown): Attachment[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item): Attachment[] => {
+    if (typeof item === "string") return [{ path: item }];
+    if (!item || typeof item !== "object" || !("managedSource" in item))
+      return [];
+    const { managedSource, name, type, ...rest } = item as Record<
+      string,
+      unknown
+    >;
+    if (
+      Object.keys(rest).length ||
+      typeof managedSource !== "string" ||
+      !MANAGED_SOURCE.test(managedSource) ||
+      (name !== undefined &&
+        (typeof name !== "string" || !name || name.length > 1024)) ||
+      (type !== undefined &&
+        (typeof type !== "string" || !MEDIA_TYPE.test(type)))
+    )
+      throw new Error(
+        "A managed source attachment is a plugin's managedSource token with an optional name and media type, and nothing else. Nothing was posted.",
+      );
+    return [
+      {
+        managedSource,
+        ...(name !== undefined && { name: name as string }),
+        ...(type !== undefined && { type: type as string }),
+      },
+    ];
+  });
+}
+const MEDIA_TYPE = /^[A-Za-z0-9][\w.+-]{0,126}\/[A-Za-z0-9][\w.+-]{0,126}$/;
+/** The attachment's shown name: never a source's app path. */
+const shownName = (entry: Attachment) =>
+  attachmentName(
+    isSource(entry)
+      ? (entry.name ?? "file")
+      : (entry.path.split(/[\\/]/).pop() ?? ""),
+  );
 function localWorkspaces(client: BuzzClient) {
   if (!client.workspaces)
     throw new Error("Workspaces are unavailable on this host");

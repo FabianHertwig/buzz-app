@@ -17,6 +17,7 @@ import { PluginSecretEntryButton } from "./CredentialEntryButton";
 import { communityDestination } from "../communities/destination";
 import type { CommunityReader } from "../communities/service";
 import { isBundledOwner } from "../../plugins/provenance";
+import { MANAGED_SOURCE, managedSourcePlatform } from "./managed-sources";
 
 export type HostListedFile = Readonly<{ path: string; mtimeMs: number }>;
 export type HostFileStat = Readonly<{
@@ -181,6 +182,11 @@ export type HostPage = Readonly<{
   location?: string;
   preview?: HostPagePreview;
 }>;
+/** The app agent, by its key and community, that a new managed file is for. */
+export type HostManagedRecipient = Readonly<{ pubkey: string; relay: string }>;
+/** An opaque token only that recipient can attach to an ordinary send, until
+ * the plugin is disabled, the page reloads, the agent changes or the app quits. */
+export type HostManagedSource = Readonly<{ managedSource: string }>;
 export type HostSavedBytes = Readonly<{
   path: string;
   size: number;
@@ -189,6 +195,8 @@ export type HostSavedBytes = Readonly<{
   expiresAt: number;
   /** Native recorded process-local, same-human-owner consent; not a deletion receipt. */
   releaseAfterSend?: true;
+  /** Present exactly when the save asked for a `recipient`. */
+  source?: HostManagedSource;
 }>;
 export type HostRetrieveFileRequest = Readonly<{
   /** An exact `networkOrigins` origin, or with `host.publicFiles` any public
@@ -199,6 +207,8 @@ export type HostRetrieveFileRequest = Readonly<{
   /** 1–120000 milliseconds from the call, queueing and saving included;
    * defaults to 120000. */
   timeoutMs?: number;
+  /** Asks for a saved 200's `file.source`; requires `managedSources`. */
+  recipient?: HostManagedRecipient;
 }>;
 /** A 200's whole body saved as a managed file with its declared `type`, or
  * any other status alone, with a redirect's `location` to check. */
@@ -506,8 +516,18 @@ export interface Host {
    * Owner deletion, expiry sweeping, erasure and disk loss remain independent. */
   saveBytes?: (
     bytes: Uint8Array,
-    input: Readonly<{ sha256: string; releaseAfterSend?: boolean }>,
+    input: Readonly<{
+      sha256: string;
+      releaseAfterSend?: boolean;
+      /** Asks for the receipt's `source`; requires `managedSources` and
+       * refuses `releaseAfterSend`. */
+      recipient?: HostManagedRecipient;
+    }>,
   ) => Promise<HostSavedBytes>;
+  /** True where `saveBytes` and `retrieveFile` can issue a source for an
+   * eligible app agent of the same owner; absent elsewhere, including Windows.
+   * Issuing never sends: the agent decides whether to attach it. */
+  readonly managedSources?: true | undefined;
   /** One GET saved as a managed file, for a plugin whose manifest declares
    * `host.managedFiles`. No cookies, caller headers, redirects followed or
    * retries. A timeout, Stop or lost reply leaves the outcome unknown: the
@@ -658,6 +678,12 @@ export class HostService extends Service implements Host, HostFileWrites {
     return writeClipboardText(text);
   }
 
+  get managedSources(): true | undefined {
+    return this.ctx.pluginOwner && isTauri() && managedSourcePlatform()
+      ? true
+      : undefined;
+  }
+
   get retrieveFile():
     | ((input: HostRetrieveFileRequest) => Promise<HostRetrievedFile>)
     | undefined {
@@ -666,6 +692,8 @@ export class HostService extends Service implements Host, HostFileWrites {
     if (!owner || !isTauri()) return undefined;
     return async (input) => {
       if (!validFileRequest(input)) throw new Error("Invalid file request");
+      if (input.recipient && !this.managedSources)
+        throw new Error("Managed sources are unsupported on this host");
       const lifetime = byteLifetime(ctx);
       try {
         const reply = await invoke<unknown>("plugin_host_retrieve_file", {
@@ -674,7 +702,7 @@ export class HostService extends Service implements Host, HostFileWrites {
           request: input,
         }).catch(rethrow);
         lifetime.active();
-        return retrievedFile(reply, input.maxBytes);
+        return retrievedFile(reply, input.maxBytes, !!input.recipient);
       } finally {
         lifetime.release();
       }
@@ -1473,7 +1501,12 @@ export class HostService extends Service implements Host, HostFileWrites {
     {
       sha256,
       releaseAfterSend,
-    }: Readonly<{ sha256: string; releaseAfterSend?: boolean }>,
+      recipient,
+    }: Readonly<{
+      sha256: string;
+      releaseAfterSend?: boolean;
+      recipient?: HostManagedRecipient;
+    }>,
   ): Promise<HostSavedBytes> {
     const ctx = this.ctx;
     const owner = ctx.pluginOwner;
@@ -1487,6 +1520,14 @@ export class HostService extends Service implements Host, HostFileWrites {
       (releaseAfterSend !== undefined && typeof releaseAfterSend !== "boolean")
     )
       throw new Error("Invalid managed save bytes or SHA256");
+    if (recipient !== undefined) {
+      if (!validRecipient(recipient))
+        throw new Error("Invalid managed file recipient");
+      if (releaseAfterSend === true)
+        throw new Error("A managed source cannot also release after send");
+      if (!this.managedSources)
+        throw new Error("Managed sources are unsupported on this host");
+    }
     const size = bytes.byteLength;
     const lifetime = byteLifetime(ctx);
     try {
@@ -1501,6 +1542,10 @@ export class HostService extends Service implements Host, HostFileWrites {
             ...(releaseAfterSend === true && {
               "x-buzz-release-after-send": "1",
             }),
+            ...(recipient && {
+              "x-buzz-recipient-pubkey": recipient.pubkey,
+              "x-buzz-recipient-relay": recipient.relay,
+            }),
           },
         },
       ).catch(rethrow);
@@ -1513,7 +1558,8 @@ export class HostService extends Service implements Host, HostFileWrites {
         saved.size !== size ||
         saved.sha256 !== sha256 ||
         !Number.isSafeInteger(saved.expiresAt) ||
-        saved.expiresAt <= 0
+        saved.expiresAt <= 0 ||
+        !validIssued(saved.source, recipient !== undefined)
       )
         throw new Error("Invalid managed save result; outcome unknown");
       if (releaseAfterSend === true && saved.releaseAfterSend !== true)
@@ -1642,9 +1688,10 @@ const FILE_LIMIT = 50 * 1024 * 1024;
 
 function validFileRequest(input: HostRetrieveFileRequest): boolean {
   if (!input || typeof input !== "object") return false;
-  const { url, maxBytes, timeoutMs, ...rest } = input;
+  const { url, maxBytes, timeoutMs, recipient, ...rest } = input;
   return (
     Object.keys(rest).length === 0 &&
+    (recipient === undefined || validRecipient(recipient)) &&
     typeof url === "string" &&
     Number.isInteger(maxBytes) &&
     maxBytes >= 1 &&
@@ -1655,7 +1702,36 @@ function validFileRequest(input: HostRetrieveFileRequest): boolean {
 }
 
 /** A native reply in exactly one of its two shapes, or outcome unknown. */
-function retrievedFile(reply: unknown, maxBytes: number): HostRetrievedFile {
+function validRecipient(value: unknown): value is HostManagedRecipient {
+  if (!value || typeof value !== "object") return false;
+  const { pubkey, relay, ...rest } = value as Record<string, unknown>;
+  return (
+    Object.keys(rest).length === 0 &&
+    typeof pubkey === "string" &&
+    /^[0-9a-f]{64}$/.test(pubkey) &&
+    typeof relay === "string" &&
+    relay.length >= 1 &&
+    relay.length <= 512
+  );
+}
+
+/** A receipt's source: exactly one canonical token when requested, else none. */
+function validIssued(source: unknown, requested: boolean): boolean {
+  if (!requested) return source === undefined;
+  if (!source || typeof source !== "object") return false;
+  const { managedSource, ...rest } = source as Record<string, unknown>;
+  return (
+    Object.keys(rest).length === 0 &&
+    typeof managedSource === "string" &&
+    MANAGED_SOURCE.test(managedSource)
+  );
+}
+
+function retrievedFile(
+  reply: unknown,
+  maxBytes: number,
+  requested: boolean,
+): HostRetrievedFile {
   const invalid = () =>
     new Error("Invalid file retrieval result; outcome unknown");
   if (!reply || typeof reply !== "object") throw invalid();
@@ -1692,7 +1768,8 @@ function retrievedFile(reply: unknown, maxBytes: number): HostRetrievedFile {
     !/^[0-9a-f]{64}$/.test(saved.sha256) ||
     !Number.isSafeInteger(saved.expiresAt) ||
     (saved.expiresAt as number) <= 0 ||
-    saved.releaseAfterSend !== undefined
+    saved.releaseAfterSend !== undefined ||
+    !validIssued(saved.source, requested)
   )
     throw invalid();
   const result = {
@@ -1700,6 +1777,9 @@ function retrievedFile(reply: unknown, maxBytes: number): HostRetrievedFile {
     size: saved.size as number,
     sha256: saved.sha256,
     expiresAt: saved.expiresAt as number,
+    ...(saved.source && {
+      source: { managedSource: saved.source.managedSource },
+    }),
   };
   return type === undefined
     ? { status, file: result }

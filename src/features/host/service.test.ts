@@ -1319,6 +1319,128 @@ it("validates byte limits before IPC and uses only raw top-level save bytes with
   }
 });
 
+const recipient = { pubkey: "b".repeat(64), relay: "wss://relay.example.test" };
+const source = { managedSource: "12345678-1234-4234-8234-123456789abc" };
+
+it("issues a managed source only on request, with its recipient, and requires exactly one back", async () => {
+  const { fiber, host } = await oncePlugin();
+  const bytes = new Uint8Array([1, 2, 3]);
+  try {
+    expect(host.managedSources).toBe(true);
+    for (const bad of [
+      { ...recipient, pubkey: "B".repeat(64) },
+      { ...recipient, relay: "" },
+      { ...recipient, owner: "caller supplied" },
+    ])
+      await expect(
+        host.saveBytes?.(bytes, { sha256: byteHash, recipient: bad }),
+      ).rejects.toThrow("Invalid managed file recipient");
+    await expect(
+      host.saveBytes?.(bytes, {
+        sha256: byteHash,
+        recipient,
+        releaseAfterSend: true,
+      }),
+    ).rejects.toThrow("cannot also release after send");
+    expect(invoke).not.toHaveBeenCalled();
+    vi.mocked(invoke).mockResolvedValueOnce({ ...byteSaved, source });
+    await expect(
+      host.saveBytes?.(bytes, { sha256: byteHash, recipient }),
+    ).resolves.toEqual({ ...byteSaved, source });
+    expect(invoke).toHaveBeenCalledExactlyOnceWith(
+      "plugin_host_save_bytes",
+      bytes,
+      {
+        headers: {
+          "x-buzz-plugin-id": "example.plugin",
+          "x-buzz-plugin-revision": "abc",
+          "x-buzz-sha256": byteHash,
+          "x-buzz-recipient-pubkey": recipient.pubkey,
+          "x-buzz-recipient-relay": recipient.relay,
+        },
+      },
+    );
+    // A requested source must come back, canonical and alone; an unrequested
+    // one must not.
+    for (const [result, requested] of [
+      [byteSaved, true],
+      [{ ...byteSaved, source: { managedSource: "not-a-token" } }, true],
+      [{ ...byteSaved, source: { ...source, path: byteSaved.path } }, true],
+      [{ ...byteSaved, source }, false],
+    ] as const) {
+      vi.mocked(invoke).mockResolvedValueOnce(result);
+      await expect(
+        host.saveBytes?.(bytes, {
+          sha256: byteHash,
+          ...(requested && { recipient }),
+        }),
+      ).rejects.toThrow("outcome unknown");
+    }
+    const retrieve = host.retrieveFile;
+    if (!retrieve) throw new Error("Expected file retrieval on desktop");
+    const input = { url: "https://example.test/report.pdf", maxBytes: 3 };
+    await expect(
+      retrieve({
+        ...input,
+        recipient: { ...recipient, extra: 1 } as typeof recipient,
+      }),
+    ).rejects.toThrow("Invalid file request");
+    vi.mocked(invoke)
+      .mockClear()
+      .mockResolvedValueOnce({ status: 200, file: { ...byteSaved, source } })
+      .mockResolvedValueOnce({ status: 404 })
+      .mockResolvedValueOnce({ status: 200, file: byteSaved })
+      .mockResolvedValueOnce({ status: 200, file: { ...byteSaved, source } });
+    await expect(retrieve({ ...input, recipient })).resolves.toEqual({
+      status: 200,
+      file: { ...byteSaved, source },
+    });
+    expect(invoke).toHaveBeenCalledWith("plugin_host_retrieve_file", {
+      id: "example.plugin",
+      revision: "abc",
+      request: { ...input, recipient },
+    });
+    await expect(retrieve({ ...input, recipient })).resolves.toEqual({
+      status: 404,
+    });
+    await expect(retrieve({ ...input, recipient })).rejects.toThrow(
+      "outcome unknown",
+    );
+    await expect(retrieve(input)).rejects.toThrow("outcome unknown");
+  } finally {
+    await fiber.dispose();
+  }
+});
+
+it("has no managed sources on Windows and refuses a recipient there before IPC", async () => {
+  vi.stubGlobal("navigator", { ...navigator, platform: "Win32" });
+  const { fiber, host } = await oncePlugin();
+  try {
+    expect(host.managedSources).toBeUndefined();
+    await expect(
+      host.saveBytes?.(new Uint8Array([1]), { sha256: byteHash, recipient }),
+    ).rejects.toThrow("unsupported");
+    await expect(
+      host.retrieveFile?.({
+        url: "https://example.test/report.pdf",
+        maxBytes: 3,
+        recipient,
+      }),
+    ).rejects.toThrow("unsupported");
+    expect(invoke).not.toHaveBeenCalled();
+    // Plain saves are unchanged.
+    vi.mocked(invoke).mockResolvedValueOnce(byteSaved);
+    await expect(
+      host.saveBytes?.(new Uint8Array(3), { sha256: byteHash }),
+    ).resolves.toEqual(byteSaved);
+  } finally {
+    await fiber.dispose();
+  }
+  vi.unstubAllGlobals();
+  vi.mocked(isTauri).mockReturnValue(false);
+  expect((await oncePlugin()).host.managedSources).toBeUndefined();
+});
+
 it("rejects malformed save results and never retries unknown saves", async () => {
   const { fiber, host } = await oncePlugin();
   try {

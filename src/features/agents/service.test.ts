@@ -90,7 +90,7 @@ import { createRelayReader } from "../relay/reader";
 import type { LiveBatch } from "../relay/incoming";
 import type { RelaySession } from "../relay/session";
 import { huddleDescription } from "../huddle/lifecycle";
-import type { AgentIdentity } from "./native";
+import { type AgentIdentity, nativeAgents } from "./native";
 import {
   type Agent,
   type AgentAvatarSource,
@@ -205,6 +205,29 @@ const deploy = (id: string, patch: Partial<RelayEvent> = {}) =>
 
 // Cleanup's channel step has its own coverage (relay-removal); here only its
 // place in the order matters.
+/** Raw Tauri IPC for the production native adapter, only where a test sets
+ * it; everything else sees the real module. */
+const tauri = vi.hoisted(() => ({
+  desktop: false,
+  invoke: undefined as
+    | ((command: string, args?: unknown) => Promise<unknown>)
+    | undefined,
+}));
+vi.mock("@tauri-apps/api/core", async (original) => {
+  const actual = await original<typeof import("@tauri-apps/api/core")>();
+  return {
+    ...actual,
+    isTauri: () => tauri.desktop || actual.isTauri(),
+    invoke: ((command: string, args?: unknown, options?: unknown) =>
+      tauri.invoke
+        ? tauri.invoke(command, args)
+        : actual.invoke(
+            command,
+            args as Parameters<typeof actual.invoke>[1],
+            options as Parameters<typeof actual.invoke>[2],
+          )) as typeof actual.invoke,
+  };
+});
 /** Owner messages a test treats as the relay's verified records. */
 const proven = vi.hoisted(() => new WeakSet<object>());
 vi.mock("../relay/events", async (original) => {
@@ -29684,7 +29707,7 @@ describe("full external agent access", () => {
     ],
     options: Pick<
       NonNullable<Parameters<typeof setup>[0]>,
-      "readFile" | "revision"
+      "readFile" | "revision" | "extend"
     > = {},
   ) {
     vi.stubEnv(
@@ -29765,6 +29788,156 @@ describe("full external agent access", () => {
       },
     };
   }
+
+  it.each(["without an ordinary reader", "beside a worker reader"])(
+    "sends a managed source the app reads for the agent through the production native adapter, %s",
+    async (reader) => {
+      const worker = new TextEncoder().encode("worker sentinel");
+      const app = new TextEncoder().encode("app-held sentinel");
+      const readFile = vi.fn(async () => worker);
+      const raw = vi.fn(async (command: string) => {
+        if (command !== "app_agent_read_managed_source")
+          throw new Error(`Unexpected native command: ${command}`);
+        return app.slice().buffer;
+      });
+      const f = await fixture(["agent"], {
+        ...(reader === "beside a worker reader" && { readFile }),
+        // The adapter's own resolver, so only raw invoke is substituted.
+        extend: ({ native }) => {
+          tauri.desktop = true;
+          const production = nativeAgents();
+          tauri.desktop = false;
+          Object.assign(native, {
+            readManagedSource: production?.readManagedSource,
+          });
+        },
+      });
+      tauri.invoke = raw;
+      try {
+        const tasks = f.ctx.extend({
+          pluginOwner: Object.freeze({ id: "buzz.tasks", revision: "one" }),
+        });
+        await tasks.plugin({
+          inject: ["agents"],
+          apply: (plugin: Context) =>
+            plugin.agents.addTool({
+              name: "report_export",
+              description: "Export a report for the calling agent.",
+              inputSchema: { type: "object" },
+              call: async (client) => JSON.stringify(client.managedRecipient),
+            }),
+        });
+        const exported = await f.call("report_export", {});
+        const recipient = { pubkey: bot, relay: "wss://relay.example.test" };
+        expect(JSON.parse(exported.result.content[0]?.text ?? "")).toEqual(
+          recipient,
+        );
+        const source = "12345678-1234-4234-8234-123456789abc";
+        const appHash = createHash("sha256").update(app).digest("hex");
+        f.native.upload.mockResolvedValue({
+          url: "https://files.example.test/report",
+          sha256: appHash,
+          size: app.length,
+          type: "application/pdf",
+        });
+        const sent = await f.call("send", {
+          channel,
+          text: "Report",
+          audience: "everyone",
+          files: [{ managedSource: source, name: "report.pdf" }],
+        });
+        expect(sent.result.isError).toBeUndefined();
+        expect(raw).toHaveBeenCalledExactlyOnceWith(
+          "app_agent_read_managed_source",
+          { source, ...recipient },
+        );
+        expect(readFile).not.toHaveBeenCalled();
+        expect(f.native.upload).toHaveBeenCalledExactlyOnceWith(
+          member(bot),
+          Buffer.from(app).toString("base64"),
+          "application/octet-stream",
+        );
+        const posted = f.native.publish.mock.calls.filter(
+          ([, template]) => template.kind === 9,
+        );
+        expect(posted).toHaveLength(1);
+        expect(posted[0]?.[1].tags).toContainEqual(
+          expect.arrayContaining(["imeta", "filename report.pdf"]),
+        );
+        expect(posted[0]?.[1].content).toContain(
+          "https://files.example.test/report",
+        );
+        // A source send carries no cleanup hint.
+        expect((posted[0] as unknown[] | undefined)?.[2]).toBeUndefined();
+        // An ordinary path still uses only the configured reader: the
+        // worker's bytes, or nothing without one.
+        f.native.upload.mockClear();
+        const path = await f.call("send", {
+          channel,
+          text: "Path",
+          audience: "everyone",
+          files: ["/worker/report.pdf"],
+        });
+        expect(raw).toHaveBeenCalledOnce();
+        if (reader === "beside a worker reader") {
+          expect(path.result.isError).toBeUndefined();
+          expect(f.native.upload).toHaveBeenCalledExactlyOnceWith(
+            member(bot),
+            Buffer.from(worker).toString("base64"),
+            "application/octet-stream",
+          );
+        } else {
+          expect(path.result.isError).toBe(true);
+          expect(f.native.upload).not.toHaveBeenCalled();
+        }
+        // Bytes read while the connection ends never upload.
+        f.native.upload.mockClear();
+        const entered = runnerGate(),
+          release = runnerGate();
+        raw.mockImplementationOnce(async () => {
+          entered.resolve();
+          await release.promise;
+          return app.slice().buffer;
+        });
+        const late = f.call("send", {
+          channel,
+          text: "Late",
+          audience: "everyone",
+          files: [{ managedSource: source }],
+        });
+        await entered.promise;
+        f.select("https://other.example.test");
+        release.resolve();
+        await expect(late).rejects.toThrow();
+        expect(f.native.upload).not.toHaveBeenCalled();
+      } finally {
+        tauri.invoke = undefined;
+        await f.cleanup();
+      }
+    },
+  );
+
+  it("refuses a managed source before any read where native can't resolve one", async () => {
+    const readFile = vi.fn(async () => new Uint8Array([1]));
+    const f = await fixture(["agent"], { readFile });
+    try {
+      const sent = await f.call("send", {
+        channel,
+        text: "Report",
+        audience: "everyone",
+        files: [
+          "/worker/a.pdf",
+          { managedSource: "12345678-1234-4234-8234-123456789abc" },
+        ],
+      });
+      expect(sent.result.isError).toBe(true);
+      expect(sent.result.content[0]?.text).toContain("unavailable here");
+      expect(readFile).not.toHaveBeenCalled();
+      expect(f.native.upload).not.toHaveBeenCalled();
+    } finally {
+      await f.cleanup();
+    }
+  });
 
   it("withholds local-run workspace filing from external connections", async () => {
     const f = await fixture();

@@ -296,3 +296,29 @@ it("keeps managed attachment hints out of the signed event and preserves absent-
     event: template,
   });
 });
+
+it("reads a managed source as raw native bytes for the member, only off Windows", async () => {
+  const read = native.readManagedSource;
+  if (!read) throw new Error("expected managed sources off Windows");
+  const source = "12345678-1234-4234-8234-123456789abc";
+  const bytes = new Uint8Array([0, 159, 255]);
+  vi.mocked(invoke)
+    .mockResolvedValueOnce(bytes.buffer)
+    .mockResolvedValueOnce([0, 159, 255]);
+  await expect(read(member, source)).resolves.toEqual(bytes);
+  expect(invoke).toHaveBeenCalledWith("app_agent_read_managed_source", {
+    source,
+    pubkey: member.pubkey,
+    relay: member.relay,
+  });
+  // Bytes come back raw, never as JSON numbers or base64.
+  await expect(read(member, source)).rejects.toThrow(
+    "Invalid managed source bytes",
+  );
+  vi.stubGlobal("navigator", { ...navigator, platform: "Win32" });
+  try {
+    expect(nativeAgents()).not.toHaveProperty("readManagedSource");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

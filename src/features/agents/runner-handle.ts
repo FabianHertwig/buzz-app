@@ -171,6 +171,7 @@ export type RunnerHandleHost = {
         | "upload"
         | "media"
         | "gitAuth"
+        | "readManagedSource"
         | "remember"
       >
     | undefined;
@@ -547,6 +548,16 @@ export function createRunnerHandle(
         lifetime.throwIfAborted();
         return requireCustody(host).gitAuth(agent, owner, repo);
       },
+      ...(host.custody?.readManagedSource && {
+        readManagedSource: async (source: string) => {
+          lifetime.throwIfAborted();
+          const read = requireCustody(host).readManagedSource;
+          if (!read) throw new Error("Managed sources are unavailable.");
+          const bytes = await read(agent, source);
+          lifetime.throwIfAborted();
+          return bytes;
+        },
+      }),
       remember: async (slug: string, body: string | null, after: number) => {
         lifetime.throwIfAborted();
         const event = await requireCustody(host).remember(

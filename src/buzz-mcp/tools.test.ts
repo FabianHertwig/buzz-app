@@ -7732,6 +7732,180 @@ it.each(["send", "reply_in_subthread"])(
   },
 );
 
+const SOURCE = "12345678-1234-4234-8234-123456789abc";
+
+it.each(["send", "reply_in_subthread"])(
+  "%s attaches a managed source the app reads for the agent, beside a path, with no cleanup hint for it",
+  async (name) => {
+    const { client, published } = fake(community);
+    const app = new TextEncoder().encode("app-held report");
+    client.readManagedSource = vi.fn(async () => app);
+    const hash = createHash("sha256").update(PNG).digest("hex");
+    vi.mocked(client.upload)
+      .mockResolvedValueOnce({
+        url: "https://relay/media/x.png",
+        sha256: hash,
+        size: PNG.length,
+        type: "image/png",
+      })
+      .mockResolvedValueOnce({
+        url: "https://relay/media/report",
+        sha256: createHash("sha256").update(app).digest("hex"),
+        size: app.length,
+        type: "application/pdf",
+      })
+      .mockResolvedValueOnce({
+        url: "https://relay/media/plain",
+        sha256: "cd",
+        size: app.length,
+        type: "application/octet-stream",
+      });
+    await callTool(client, { channel: "chan", root }, name, {
+      text: "attachment",
+      audience: "everyone",
+      ...(name === "send" ? { reply: nested } : { parent: nested }),
+      files: [
+        "shot.png",
+        {
+          managedSource: SOURCE,
+          name: "Q3/report.pdf",
+          type: "application/pdf",
+        },
+        { managedSource: SOURCE },
+      ],
+    });
+    expect(client.readManagedSource).toHaveBeenCalledTimes(2);
+    expect(client.readManagedSource).toHaveBeenCalledWith(SOURCE);
+    expect(client.read).toHaveBeenCalledExactlyOnceWith("shot.png");
+    expect(client.upload).toHaveBeenNthCalledWith(2, app, "application/pdf");
+    expect(client.upload).toHaveBeenNthCalledWith(
+      3,
+      app,
+      "application/octet-stream",
+    );
+    // Only the path is a cleanup candidate.
+    expect(client.publish).toHaveBeenLastCalledWith(
+      expect.objectContaining({ kind: 9 }),
+      {
+        managedAttachments: [
+          {
+            path: "shot.png",
+            sha256: hash,
+            size: PNG.length,
+            url: "https://relay/media/x.png",
+          },
+        ],
+      },
+    );
+    const tags = published[0]?.tags ?? [];
+    expect(tags).toContainEqual(
+      expect.arrayContaining(["filename Q3 report.pdf"]),
+    );
+    expect(tags).toContainEqual(expect.arrayContaining(["filename file"]));
+    expect(published[0]?.content).toContain("https://relay/media/report");
+  },
+);
+
+it("sends a managed source alone with no cleanup hint at all", async () => {
+  const { client } = fake(community);
+  client.readManagedSource = vi.fn(async () => PNG);
+  vi.mocked(client.upload).mockResolvedValue({
+    url: "https://relay/media/x.png",
+    sha256: createHash("sha256").update(PNG).digest("hex"),
+    size: PNG.length,
+    type: "image/png",
+  });
+  await callTool(client, { channel: "chan" }, "send", {
+    text: "chart",
+    audience: "everyone",
+    files: [{ managedSource: SOURCE, type: "text/plain" }],
+  });
+  // The bytes' own type wins over the hint.
+  expect(client.upload).toHaveBeenCalledExactlyOnceWith(PNG, "image/png");
+  expect(vi.mocked(client.publish).mock.lastCall).toHaveLength(1);
+  expect(client.read).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["no resolver", { managedSource: SOURCE }, "unavailable here"],
+  [
+    "a path beside it",
+    { managedSource: SOURCE, path: "a.png" },
+    "nothing else",
+  ],
+  ["an owner", { managedSource: SOURCE, owner: me }, "nothing else"],
+  [
+    "a non-canonical token",
+    { managedSource: SOURCE.toUpperCase() },
+    "nothing else",
+  ],
+  ["an empty name", { managedSource: SOURCE, name: "" }, "nothing else"],
+  ["a bad type", { managedSource: SOURCE, type: "pdf" }, "nothing else"],
+])(
+  "refuses a managed source with %s before any body, path or source read",
+  async (label, entry, message) => {
+    const { client } = fake(community);
+    if (label !== "no resolver")
+      client.readManagedSource = vi.fn(async () => PNG);
+    await expect(
+      callTool(client, { channel: "chan" }, "send", {
+        path: "body.md",
+        audience: "everyone",
+        files: ["shot.png", entry],
+      }),
+    ).rejects.toThrow(message);
+    expect(client.read).not.toHaveBeenCalled();
+    expect(client.readManagedSource ?? vi.fn()).not.toHaveBeenCalled();
+    expect(client.upload).not.toHaveBeenCalled();
+    expect(client.publish).not.toHaveBeenCalled();
+  },
+);
+
+it("refuses a protected managed source like any protected attachment", async () => {
+  const { client, published } = fake(community);
+  client.protect = vi.fn(async () => {});
+  client.readManagedSource = vi.fn(async () => PNG);
+  await expect(
+    callSessionTool(client, { channel: "chan" }, "send", {
+      audience: "everyone",
+      text: "hello",
+      files: [{ managedSource: SOURCE }],
+    }),
+  ).rejects.toThrow("Protected attachment uploads are not supported");
+  expect(client.readManagedSource).not.toHaveBeenCalled();
+  expect(client.upload).not.toHaveBeenCalled();
+  expect(published).toEqual([]);
+});
+
+it("does not upload a managed source the host can't resolve, and never falls back to a path", async () => {
+  const { client } = fake(community);
+  client.readManagedSource = vi.fn(async () => {
+    throw new Error("Managed source is unavailable");
+  });
+  await expect(
+    callTool(client, { channel: "chan" }, "send", {
+      text: "gone",
+      audience: "everyone",
+      files: [{ managedSource: SOURCE, name: "shot.png" }],
+    }),
+  ).rejects.toThrow("Managed source is unavailable");
+  expect(client.read).not.toHaveBeenCalled();
+  expect(client.upload).not.toHaveBeenCalled();
+  expect(client.publish).not.toHaveBeenCalled();
+});
+
+it("names a managed source neutrally in a thread title's placeholder check", async () => {
+  const { client, published } = fake(community);
+  client.readManagedSource = vi.fn(async () => PNG);
+  await callTool(client, { channel: "chan" }, "send", {
+    audience: "everyone",
+    title: true,
+    channel: "chan",
+    files: [{ managedSource: SOURCE }],
+  });
+  expect(published[0]?.tags).toContainEqual(["thread-title", "1"]);
+});
+
 it.each(["send", "reply_in_subthread"])(
   "%s refuses an attachment-bearing self-mention without publishing release hints",
   async (name) => {

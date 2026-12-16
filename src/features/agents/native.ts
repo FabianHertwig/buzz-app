@@ -20,6 +20,7 @@ import { effectiveEditDto, effectiveEditFilter } from "../relay/effective-edit";
 import { verifyNativeSignatures } from "../relay/native";
 import { parseEvents } from "../relay/transport";
 import { importedEmojiPicture } from "./import-picture";
+import { managedSourcePlatform } from "../host/managed-sources";
 
 /** A plugin agent's identity in one community as native custody reports it;
  * never the key. The saved identities are the agent list: one for each
@@ -254,6 +255,9 @@ export type AgentsNative = {
   /** A repository's URL in the agent's community and the Git header that
    * authorizes it there as the agent for a minute. */
   gitAuth(member: Membership, owner: string, repo: string): Promise<GitAuth>;
+  /** The bytes of a managed source issued for this agent, as native reads
+   * them; absent where native can't resolve sources. */
+  readManagedSource?(member: Membership, source: string): Promise<Uint8Array>;
   /** Writes memory entry `slug`, encrypted to the owner, newer than `after`;
    * a `null` body deletes it. */
   remember(
@@ -425,6 +429,18 @@ export const nativeAgents = (): AgentsNative | undefined =>
           invoke("app_agent_media", { pubkey, relay, url }),
         gitAuth: ({ pubkey, relay }, owner, repo) =>
           invoke("app_agent_git_auth", { pubkey, relay, owner, repo }),
+        ...(managedSourcePlatform() && {
+          readManagedSource: async ({ pubkey, relay }, source) => {
+            const data = await invoke("app_agent_read_managed_source", {
+              source,
+              pubkey,
+              relay,
+            });
+            if (!(data instanceof ArrayBuffer))
+              throw new Error("Invalid managed source bytes");
+            return new Uint8Array(data);
+          },
+        }),
         remember: ({ pubkey, relay }, slug, body, after) =>
           invoke("app_agent_remember", { pubkey, relay, slug, body, after }),
         publishProfile: ({ pubkey, relay }, force) =>

@@ -1113,6 +1113,23 @@ Other grants (`mcp`, `managedFiles`, `publicFiles`, `publicImages`, `publicPages
 
 With `host.managedFiles`, `await ctx.host.retrieveFile?.({ url, maxBytes, timeoutMs })` makes one GET to one of your `networkOrigins` and saves a complete `200` body of up to 50 MiB as a managed file. `host.publicFiles` (which needs `managedFiles`) also allows any public HTTPS address on port 443. It returns `{ status: 200, file, type }`, where `file` is `{ path, size, sha256, expiresAt }` and `type` is the response's media type, if any. Any other status comes back alone, with a redirect's `location` to check before asking again; nothing is followed or retried, and no cookies or headers of yours are sent. `timeoutMs` (up to 120000) counts from the call, waiting and saving included. A timeout, Stop or lost reply leaves the outcome unknown: a file may have been saved, and it stays until it expires. Hand `file.path` to an agent to send as an ordinary attachment. The method is missing in older Buzz versions and where the host can't download, such as in a browser, so check for it; older versions also refuse a manifest that declares `publicFiles`.
 
+### Handing a new file to the calling agent
+
+A file path only works for an agent whose worker can read this computer's disk. For an agent that may run elsewhere, such as a remote worker or an external app connected through Buzz, ask for a managed source instead. Where `ctx.host.managedSources` is `true`, pass `recipient: client.managedRecipient` (your tool's `client`) to `saveBytes` or `retrieveFile`. The receipt's `source` (`file.source` from a retrieval) is then `{ managedSource }`, an opaque token. Return it in your tool's result, and the agent can attach it to an ordinary send as `files: [{ managedSource, name, type }]`, where `name` and `type` are optional hints. Buzz reads the file for that agent alone; your plugin never uploads or posts it.
+
+```ts
+call: async (client) => {
+  const recipient = client.managedRecipient;
+  if (!ctx.host.managedSources || !recipient || !ctx.host.saveBytes)
+    return "Reports can't be attached from here.";
+  const saved = await ctx.host.saveBytes(bytes, { sha256, recipient });
+  if (!saved.source) throw new Error("Expected a managed source");
+  return JSON.stringify({ files: [{ ...saved.source, name: "report.pdf" }] });
+},
+```
+
+The marker and `managedRecipient` are missing in older Buzz versions, in a browser, and on Windows, so check for them. A request with a `recipient` is refused rather than saved without a source, and it can't be combined with `releaseAfterSend`. Only the agent you named can use the token. It stops working when your plugin is disabled or updated, the page reloads, the agent changes or Buzz quits, and the file's expiry ends it too. Save again in the same job if it has stopped working. Sending it creates no cleanup hint, so the file stays until it expires.
+
 ## Inline embeds on desktop
 
 macOS builds allow plugins to frame the Buzz Pages relay at `https://block.github.io/buzz/embed/` ([source](https://github.com/block/buzz/blob/pages/embed/index.html)). The default development window loads from `http://localhost:1430`, which is outside the relay's accepted parent origins, so the relay replies `refused` there. Windows and Linux keep their existing frame policy (no `frame-src` allowlist, so `default-src 'self'` applies): WebView2 adds the app's initialization scripts to subframes on Windows, and the `webkit2gtk` bindings do not expose the target frame to distinguish subframes from page navigations on Linux. Keep the original destination available as a link on every platform.
