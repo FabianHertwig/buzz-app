@@ -424,7 +424,7 @@ it("keeps saved receipts through a first move, so after New a restart refuses th
   ).toEqual(route);
 });
 
-it("routes an owner's quiet request under itself without a plugin, including after restart", async () => {
+it("routes an owner's quiet request under itself with a prepare-only router, including after restart", async () => {
   const owner = keypair();
   const event = eventDto(
     message(owner, source.channelId, "Check this", 1700000001, [
@@ -440,6 +440,7 @@ it("routes an owner's quiet request under itself without a plugin, including aft
   ).resolves.toBeUndefined();
   const route = { root: source.root, parent: event.id };
   await expect(first.admissions.route(input)).resolves.toEqual(route);
+  await first.admissions.prepare(input);
   const next = await setup({}, first.storage);
   await expect(
     next.admissions.route({ ...input, resumed: true }),
