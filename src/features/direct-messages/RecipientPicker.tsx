@@ -30,6 +30,7 @@ import { Button } from "../../shared/design-system/ui/Button";
 import { NavigationItem } from "../../shared/design-system/ui/NavigationItem";
 import { XIcon } from "../../shared/design-system/icons/index";
 import { usePeople, type Recipient } from "./usePeople";
+import { RecipientChip } from "./RecipientChip";
 import {
   useVerifiedNames,
   verifiedName,
@@ -485,15 +486,6 @@ export function RecipientPicker({
     onChange(selection.current);
     focus();
   }
-  const avatar = (person: Recipient, small = false) => (
-    <Avatar
-      alt=""
-      fallback={person.name}
-      src={avatarMedia(person.picture, session.media)}
-      size={small ? "small" : "default"}
-      shape={person.isAgent ? "squircle" : "circle"}
-    />
-  );
   const renderOption = (person: VerifiedPerson<Recipient>, index: number) => (
     <RecipientOption
       key={person.pubkey}
@@ -558,61 +550,63 @@ export function RecipientPicker({
         >
           <label htmlFor={id}>To:</label>
           {selectedChannel && (
-            <span className={styles.chip}>
-              <Button
-                size="inline"
-                disabled={disabled}
-                aria-label={`Remove ${selectedChannel.name}`}
-                onClick={() => {
-                  onChannelChange?.(undefined);
-                  focus();
-                }}
-              >
-                <XIcon size={12} aria-hidden="true" />
-              </Button>
-              <span className={styles.chipName}>
+            <Button
+              size="sm"
+              variant="subtle"
+              disabled={disabled}
+              aria-label={`Remove ${selectedChannel.name}`}
+              onClick={() => {
+                onChannelChange?.(undefined);
+                focus();
+              }}
+            >
+              <XIcon size={12} aria-hidden="true" />
+              <span className={styles.recipientName}>
                 {destinationLabel(selectedChannel)}
               </span>
-            </span>
+            </Button>
           )}
           {labels.map((person) => (
-            <span className={styles.chip} key={person.pubkey}>
-              <button
-                type="button"
-                className={styles.remove}
-                aria-label={`Remove ${label(person)}`}
-                disabled={disabled}
-                ref={(element) => {
-                  if (element) controls.current.set(person.pubkey, element);
-                  else controls.current.delete(person.pubkey);
-                }}
-                onPointerDown={(event) => {
-                  if (event.button === 0) event.preventDefault();
-                }}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  remove(
-                    person.pubkey,
-                    event.detail > 0
-                      ? { x: event.clientX, y: event.clientY }
-                      : undefined,
-                  );
-                }}
-              >
-                {avatar(person, true)}
-                <span className={styles.removeIcon}>
-                  <XIcon size={12} aria-hidden="true" />
-                </span>
-              </button>
-              <span className={styles.chipName}>{person.name}</span>
-              {discriminator(person) && (
-                <span className={styles.agent}>{discriminator(person)}</span>
-              )}
-              {person.isAgent && <span className={styles.agent}>Agent</span>}
-              {agentUnavailable(session, person.pubkey) && (
-                <span className={styles.agent}>Unavailable</span>
-              )}
-            </span>
+            <RecipientChip
+              key={person.pubkey}
+              name={person.name}
+              picture={avatarMedia(person.picture, session.media)}
+              agent={person.isAgent}
+              action="remove"
+              label={`Remove ${label(person)}`}
+              disabled={disabled}
+              detail={
+                (discriminator(person) ||
+                  agentUnavailable(session, person.pubkey)) && (
+                  <span className={styles.agent}>
+                    {[
+                      discriminator(person),
+                      agentUnavailable(session, person.pubkey)
+                        ? "Unavailable"
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ")}
+                  </span>
+                )
+              }
+              buttonRef={(element) => {
+                if (element) controls.current.set(person.pubkey, element);
+                else controls.current.delete(person.pubkey);
+              }}
+              onPointerDown={(event) => {
+                if (event.button === 0) event.preventDefault();
+              }}
+              onClick={(event) => {
+                event.stopPropagation();
+                remove(
+                  person.pubkey,
+                  event.detail > 0
+                    ? { x: event.clientX, y: event.clientY }
+                    : undefined,
+                );
+              }}
+            />
           ))}
           <input
             id={id}

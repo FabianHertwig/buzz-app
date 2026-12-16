@@ -16,8 +16,7 @@ import { DraftSlot } from "../solo/draft-slot";
 import { CHAT_LABEL } from "./labels";
 import { ScrollRow } from "../../shared/design-system/ui/ScrollRow";
 import { useRecentContacts } from "./recent-contacts";
-import { Button } from "../../shared/design-system/ui/Button";
-import { Avatar } from "../../shared/design-system/ui/Avatar";
+import { RecipientChip } from "../direct-messages/RecipientChip";
 import { avatarMedia } from "../../shared/avatar-source";
 import type { MentionPicks } from "../relay/messages";
 import { WorkspaceControl } from "../solo/WorkspaceControl";
@@ -445,24 +444,16 @@ function NewChatEditor({
               >
                 {suggestions.map((person) => (
                   <li key={person.pubkey}>
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline-subtle"
-                      aria-label={`Add ${person.name}${person.isAgent ? ", Agent" : ""}`}
+                    <RecipientChip
+                      name={person.name}
+                      picture={avatarMedia(person.picture, session.media)}
+                      agent={person.isAgent}
+                      action="add"
+                      label={`Add ${person.name}${person.isAgent ? ", Agent" : ""}`}
                       onClick={() =>
                         changeTo([...people, recipientView(person)])
                       }
-                    >
-                      <Avatar
-                        alt=""
-                        size="small"
-                        fallback={person.name}
-                        src={avatarMedia(person.picture, session.media)}
-                        shape={person.isAgent ? "squircle" : "circle"}
-                      />
-                      {person.name}
-                    </Button>
+                    />
                   </li>
                 ))}
               </ScrollRow>

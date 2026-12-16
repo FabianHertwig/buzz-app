@@ -62,59 +62,11 @@
 [data-appearance="field"] :is(.toField > label, .toInput) {
   @apply text-body;
 }
-.chip {
-  @apply text-body-sm;
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  padding: var(--space-chip-inset) var(--space-2) var(--space-chip-inset)
-    var(--space-chip-inset);
-  max-width: 15rem;
-  border-radius: var(--radius-pill);
-  background: var(--surface-inset);
-}
-.chipName {
+.recipientName {
+  max-width: 12rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.remove {
-  position: relative;
-  display: grid;
-  place-items: center;
-  width: 1.375rem;
-  height: 1.375rem;
-  border: 0;
-  padding: 0;
-  border-radius: var(--radius-pill);
-  flex-shrink: 0;
-  cursor: pointer;
-  background: transparent;
-}
-.remove:focus-visible {
-  outline: 2px solid var(--border-focus);
-  outline-offset: 2px;
-}
-.remove:disabled {
-  cursor: default;
-}
-.removeIcon {
-  position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  border-radius: inherit;
-  background: var(--surface-inverse);
-  color: var(--text-inverse);
-  opacity: 0;
-}
-.remove:focus-visible .removeIcon {
-  opacity: 1;
-}
-@media (hover: hover) and (pointer: fine) {
-  .remove:hover:not(:disabled) .removeIcon {
-    opacity: 1;
-  }
 }
 .agent {
   @apply text-caption;
