@@ -1456,10 +1456,13 @@ function ThreadMessages({
   // Each opening marks the first top-level reply with unread in its branch,
   // decided once so reading it does not move the line. An ordinary opening
   // starts there; one at a message only shows it. Undefined while deciding.
+  // A retained tab's next reveal is a new opening too.
   const opening =
-    (!returning ? navigation?.signal : undefined) ?? unreadRequest;
+    (!returning ? navigation?.signal : undefined) ??
+    unreadRequest ??
+    (revealSelected ? revealRequest : undefined);
   const [boundary, setBoundary] = useState<{
-    opening?: object | undefined;
+    opening?: object | number | undefined;
     id?: string | null;
     failed?: true;
     shown?: string | null | undefined;

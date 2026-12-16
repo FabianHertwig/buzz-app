@@ -2045,6 +2045,34 @@ it("Mentions orders and classifies matching senders and reads only through match
   ).toMatchObject({ messageId: progress.id, unreadCount: 1 });
 });
 
+it("opens a thread's only unread mention from Mentions under its line, judged before the row's read", async () => {
+  const h = fixture();
+  render(h.view);
+  await screen.findByText("Please review this");
+  const root = message(h.alice, "room", "Quiet root", 30);
+  const mention = message(h.alice, "room", "Only unread mention", 31, [
+    ["e", root.id, "", "reply"],
+    ["p", h.viewer.pubkey],
+  ]);
+  h.addEvent(root);
+  h.addEvent(mention);
+  act(() => h.emit([root, mention]));
+  await chooseFilter("Mentions");
+  const row = rows().find((item) =>
+    item.textContent?.includes("Only unread mention"),
+  );
+  if (!row) throw new Error("Missing mention row");
+  fireEvent.click(within(row).getByRole("button", { name: /^Open / }));
+  const opened = await findReader();
+  // The row's own read lands before the thread's history does.
+  expect(
+    await within(opened).findByRole("separator", { name: "New messages" }),
+  ).toBeInTheDocument();
+  expect(
+    opened.querySelector(`[data-message-id="${mention.id}"]`),
+  ).toBeInTheDocument();
+});
+
 it("lets a joined Guest read an Inbox item and change its personal unread state", async () => {
   const h = fixture({ guest: true });
   render(h.view);

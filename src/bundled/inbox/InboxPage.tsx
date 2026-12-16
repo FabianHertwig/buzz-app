@@ -423,19 +423,23 @@ function InboxList({
     unread = false,
   ) => {
     const target = tabTarget(item, channel);
-    // An unread channel thread opens at its first unread reply, found from
-    // the thread's read time before the row's own read.
+    // A channel thread's unread is judged from its read time before the row's
+    // own read: an unread thread opens at its first unread reply, and one
+    // opened at a reply still shows its line.
+    const threadId =
+      item.rootId && item.target.kind === "thread"
+        ? target.threadId
+        : undefined;
     const tab =
-      unread && target.threadId && item.rootId && item.target.kind === "thread"
-        ? {
-            channelId: target.channelId,
-            threadId: target.threadId,
+      threadId === undefined
+        ? target
+        : {
+            ...(unread ? { channelId: target.channelId, threadId } : target),
             unreadSince: session.unread.threadReadThrough(
               target.channelId,
-              target.threadId,
+              threadId,
             ),
-          }
-        : target;
+          };
     const shown = openTab(tab);
     setOpened(shown ? tab : undefined);
     return shown;

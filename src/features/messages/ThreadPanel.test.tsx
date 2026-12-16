@@ -1744,6 +1744,37 @@ it("starts a retained reader at a requested read time's line after it revealed a
   await screen.findByRole("separator", { name: "New messages" });
   await waitFor(() => expect(h.element.scrollTop).toBe(300));
 });
+it("decides a retained reader's line again for each reveal", async () => {
+  const h = messagesHarness();
+  const { reply, unread } = unreadReplies(h);
+  const top = reply("top", 2);
+  const later = reply("later", 5);
+  unread.add(later.id);
+  const props = h.props as ThreadPanelProps;
+  Object.assign(props, {
+    messageId: later.id,
+    retainThread: true,
+    revealSelected: true,
+    revealRequest: 1,
+  });
+  h.snapshot.direction = "older";
+  h.snapshot.replies = [top, later];
+  h.snapshot.target = later;
+  h.snapshot.targetStatus = "ready";
+  h.render();
+  await screen.findByRole("separator", { name: "New messages" });
+
+  // Another reply in the same tab, revealed once the thread was read.
+  unread.clear();
+  Object.assign(props, { messageId: top.id, revealRequest: 2 });
+  h.snapshot.target = top;
+  h.rerenderProps();
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("separator", { name: "New messages" }),
+    ).toBeNull(),
+  );
+});
 it("places a requested read time's line above the first branch unread as of that time, after the opener's read, and again for each request", () => {
   // Page tabs open without navigation.
   const h = messagesHarness();

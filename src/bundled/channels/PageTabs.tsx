@@ -343,7 +343,7 @@ export function PageTabs({
           messageId ?? threadId,
           (existing?.kind === "thread" && existing.rootId) || threadId,
           messageId ? "reveal" : "focus",
-          messageId ? undefined : unreadSince,
+          unreadSince,
         );
       else {
         const tab = `conversation:${channelId}`;
