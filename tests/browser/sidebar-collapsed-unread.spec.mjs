@@ -192,3 +192,37 @@ test.describe("thread activity", () => {
     ).toHaveCount(0);
   });
 });
+
+test.describe("rows past the card's window", () => {
+  const filler = Array.from(
+    { length: 10 },
+    (_, i) => `filler-${String(i).padStart(2, "0")}`,
+  );
+  test.use({
+    savedSidebar: false,
+    channelIds: ["alpha", ...filler, "zulu"],
+    historyCounts: { alpha: 1, zulu: 2 },
+    initialSidebarSort: { channels: "alpha" },
+  });
+
+  // Rows past the window render as stubs; the collapsed heading still has to
+  // count their unread.
+  test("an unread row past the window still reaches the collapsed heading", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    const section = page.locator('[data-sidebar-section="channels"]');
+    const zulu = section.locator(
+      '[data-card-stub] button[data-channel-id="zulu"]',
+    );
+    await expect(zulu).toHaveCount(1);
+    const unread = section.locator(
+      "[data-channel-unread]:not([data-channel-muted])",
+    );
+    await expect(unread).toHaveCount(1);
+    await section.locator("summary").click();
+    await expect(section.locator("details")).not.toHaveAttribute("open", "");
+    await expect(unread).toHaveCount(1);
+  });
+});
