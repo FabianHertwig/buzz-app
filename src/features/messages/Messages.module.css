@@ -2538,9 +2538,19 @@ html[data-keyboard-navigation] .membership .membershipName:focus-visible {
 .replyBranchSummary {
   margin-inline-start: calc(var(--size-message-avatar) + var(--space-2));
 }
+/* A comment's summary is inside the comment's box: placed by its row, or
+   after a line that draws itself. A comment that ends with its summary keeps
+   its end padding, so a selected comment's outline clears the summary, and
+   gives up its end margin, so the next comment is no further away. */
 .mediaReviewThread .replyBranchSummary {
-  margin-top: calc(-1 * var(--space-1));
-  margin-bottom: var(--space-2);
+  margin-top: var(--space-3);
+}
+.mediaReviewViewer
+  .mediaReviewComment:has(
+    > .replyBranchSummary:last-child,
+    > [data-message-id] > .replyBranchSummary:last-child
+  ) {
+  margin-bottom: 0;
 }
 /* Summary metadata can reflow as whole avatar/count groups at narrow widths. */
 .replyBranchSummary > button {
@@ -2864,10 +2874,13 @@ html[data-keyboard-navigation] .replyBranchCollapse:focus-visible {
   pointer-events: none;
 }
 /* A branch started by the viewer sits on the right, so its spine, hooks
-   and summary mirror to stay beside the avatar that started it. */
+   and summary mirror to stay beside the avatar that started it. The summary
+   follows the whole message, or sits inside a row that places it. */
+[data-message-id] > [data-viewer-message] ~ .replyBranchSummary,
 .replyBranch:has(
-  > .replyBranchMessage > [data-message-id] > [data-viewer-message]
-) > .replyBranchSummary {
+    > .replyBranchMessage > [data-message-id] > [data-viewer-message]
+  )
+  > .replyBranchSummary {
   display: flex;
   justify-content: flex-end;
   /* Clears the avatar of the message that started the branch. */

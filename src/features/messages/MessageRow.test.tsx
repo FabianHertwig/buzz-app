@@ -3,7 +3,15 @@ import {
   createLocalAgentActivity,
   REPLY_CORRELATION_MS,
 } from "../agents/local-activity";
-import { Profiler, StrictMode, useEffect, useState } from "react";
+import {
+  Activity,
+  Profiler,
+  StrictMode,
+  useEffect,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { ExpandedActivityGroupContext } from "./ActivityDisclosure";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesToHex } from "nostr-tools/utils";
@@ -2747,9 +2755,8 @@ it("opens a selected message's thread before its action bar renders", () => {
     vi.unstubAllGlobals();
   }
 });
-function messageRow(
-  patch: Partial<import("./MessageRow").MessageRowProps> = {},
-) {
+// The row's host takes more than a plugin's `MessageRowProps`.
+function messageRow(patch: Partial<ComponentProps<typeof MessageRow>> = {}) {
   return (
     <MessageRow
       row={row}
@@ -3215,7 +3222,7 @@ it("forwards replied agents and the stopped request to response accessories", ()
   }
 });
 
-it("stacks onto its author's work shown under it, and is whole again when that work leaves or moves", () => {
+it("stacks onto its author's work shown under it, and is whole again when that work leaves or moves", async () => {
   const subscribe = () => () => {};
   const channels = { channels: [], status: "ready" };
   const noTyping: never[] = [];
@@ -3245,12 +3252,18 @@ it("stacks onto its author's work shown under it, and is whole again when that w
     useEffect(() => {
       show = (...shown) => setWork(shown);
     }, []);
+    // As a row of its own, the work's portrait and name open its agent.
+    const agent = {
+      name: "Mic",
+      pubkey: authorId,
+      canOpenProfile: () => true,
+      openProfile: open,
+    };
     return (
       <>
         {earlier && (
           <AgentResponsePreview
-            name="Mic"
-            pubkey={authorId}
+            {...agent}
             continues={earlier}
             // The group ends with the last work that still shows.
             stackNext={work === "live"}
@@ -3259,7 +3272,7 @@ it("stacks onto its author's work shown under it, and is whole again when that w
           </AgentResponsePreview>
         )}
         {work && (
-          <AgentResponsePreview name="Mic" pubkey={authorId} continues={work}>
+          <AgentResponsePreview {...agent} continues={work}>
             Working
           </AgentResponsePreview>
         )}
@@ -3393,6 +3406,73 @@ it("stacks onto its author's work shown under it, and is whole again when that w
     act(() => show(undefined));
     expect(avatar(message())).toBeInTheDocument();
     expect(avatar(message())).not.toHaveFocus();
+    // A branch summary under the message ends its group: the work is a row
+    // of its own, with its name, and the message no longer stacks onto it.
+    act(() => show("live"));
+    const summarised = messageRow({
+      ...props,
+      branchSummary: <button type="button">View 1 reply</button>,
+    });
+    view.rerender(summarised);
+    expect(message()).not.toHaveAttribute("data-stack-next");
+    expect(work()).not.toHaveAttribute("data-stack-previous");
+    expect(within(work()).getByText("Mic")).toBeVisible();
+    // Without the summary the work joins the message again, and gives up
+    // what named it. Focus on either moves to the group's avatar.
+    for (const named of [
+      () => avatar(work()),
+      () => within(work()).getByRole("button", { name: "Mic" }),
+    ]) {
+      view.rerender(summarised);
+      act(() => named()?.focus());
+      expect(named()).toHaveFocus();
+      view.rerender(messageRow(props));
+      expect(message()).toHaveAttribute("data-stack-next");
+      expect(avatars()).toEqual([avatar(message())]);
+      expect(avatar(message())).toHaveFocus();
+    }
+    // A row that continues its sender's previous one draws no avatar: the
+    // focus goes to its menu.
+    for (const named of [
+      () => avatar(work()),
+      () => within(work()).getByRole("button", { name: "Mic" }),
+    ]) {
+      view.rerender(
+        messageRow({
+          ...props,
+          stackPrevious: true,
+          branchSummary: <button type="button">View 1 reply</button>,
+        }),
+      );
+      act(() => named()?.focus());
+      expect(named()).toHaveFocus();
+      view.rerender(messageRow({ ...props, stackPrevious: true }));
+      expect(avatars()).toEqual([]);
+      expect(
+        within(message()).getByRole("button", {
+          name: "More message actions",
+          hidden: true,
+        }),
+      ).toHaveFocus();
+    }
+    // A hidden page keeps its rows, and work that joins there joins when the
+    // page shows. The focus that was on its name as the page hid went with
+    // the page, so the avatar takes none.
+    const page = (mode: "visible" | "hidden", shown: ReactNode) => (
+      <Activity mode={mode}>{shown}</Activity>
+    );
+    view.rerender(page("visible", summarised));
+    act(() => show("live"));
+    const name = within(work()).getByRole("button", { name: "Mic" });
+    act(() => name.focus());
+    view.rerender(page("hidden", summarised));
+    // A browser takes the focus from a control that is no longer displayed.
+    await act(async () => name.blur());
+    view.rerender(page("hidden", messageRow(props)));
+    view.rerender(page("visible", messageRow(props)));
+    expect(message()).toHaveAttribute("data-stack-next");
+    expect(avatars()).toEqual([avatar(message())]);
+    expect(document.body).toHaveFocus();
   } finally {
     view.unmount();
     if (showPopover) HTMLElement.prototype.showPopover = showPopover;
@@ -5515,6 +5595,25 @@ it("identifies the author on each activity summary in a message group", () => {
     expect(screen.getByTitle("Activity author")).toBeVisible();
     rerender(<MessageRow {...props} stackPrevious />);
     expect(screen.getByTitle("Activity author")).toBeVisible();
+  } finally {
+    cleanup();
+  }
+});
+
+it("shows a branch summary with a quiet line", () => {
+  try {
+    renderDom(
+      <MessageRow
+        row={{ ...row, audience: "agents" }}
+        profile={{ name: "Activity author" }}
+        media={() => undefined}
+        onOpenLink={() => false}
+        day={false}
+        retry={undefined}
+        branchSummary={<button type="button">View 1 reply</button>}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "View 1 reply" })).toBeVisible();
   } finally {
     cleanup();
   }

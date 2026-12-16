@@ -38,6 +38,7 @@ it("binds collection ownership to the calling plugin and fences scope changes", 
   });
   const refreshError = vi.fn(async () => null);
   const pageMatching = vi.fn(async () => ({ entries: [] }));
+  const hasEntries = vi.fn(async () => [true, false]);
   const stop = vi.fn();
   const stopChanges = vi.fn();
   const subscribe = vi.fn((_listener: () => void) => stop);
@@ -51,6 +52,7 @@ it("binds collection ownership to the calling plugin and fences scope changes", 
     close,
     refreshError,
     pageMatching,
+    hasEntries,
     subscribe,
     subscribeChanges,
     scope: scopeDescriptor,
@@ -103,13 +105,18 @@ it("binds collection ownership to the calling plugin and fences scope changes", 
     membership: { index: "search", value: "term" },
   };
   expect(await handle.pageMatching?.(query)).toEqual({ entries: [] });
+  const values = ["term", "missing"];
+  expect(await handle.hasEntries?.("search", values)).toEqual([true, false]);
+  expect(hasEntries).toHaveBeenCalledWith("search", values);
   const inFlight = handle.pageMatching?.(query);
   const batchInFlight = handle.getMany?.(["task"]);
+  const probeInFlight = handle.hasEntries?.("search", values);
   const release = listener.mock.calls[0]?.[0].retain();
   close.mockClear();
   scope = { viewer: "other", selected: "https://relay.test" };
   await expect(inFlight).rejects.toThrow("scope changed");
   await expect(batchInFlight).rejects.toThrow("scope changed");
+  await expect(probeInFlight).rejects.toThrow("scope changed");
   expect(() => handle.subscribeChanges?.(changed)).toThrow("scope changed");
   for (const listener of subscribers) listener();
   expect(listener.mock.calls[0]?.[0].signal.aborted).toBe(true);
@@ -124,6 +131,7 @@ it("binds collection ownership to the calling plugin and fences scope changes", 
   expect(stopChanges).toHaveBeenCalledOnce();
   expect(() => handle.get("task")).toThrow("scope changed");
   expect(() => handle.getMany?.(["task"])).toThrow("scope changed");
+  expect(() => handle.hasEntries?.("search", values)).toThrow("scope changed");
   release();
   expect(close).toHaveBeenCalledOnce();
   await root.fiber.dispose();

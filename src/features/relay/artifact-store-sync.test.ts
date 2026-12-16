@@ -624,6 +624,55 @@ it("spreads retries across owners after simultaneous capture refusals", async ()
     elapsed = deadline;
   }
 });
+it("charges repeated cursor refusals to the collection retry budget", async () => {
+  const actual = await vi.importActual<typeof import("./artifact-reconcile")>(
+    "./artifact-reconcile",
+  );
+  vi.mocked(reconcileArtifactDelta).mockImplementation(
+    actual.reconcileArtifactDelta,
+  );
+  const request = vi.fn(async (filter: ArtifactIncrementalRequest) =>
+    "cursor" in filter
+      ? Response.json({ code: "incremental_unavailable" }, { status: 503 })
+      : Response.json({
+          version: 1,
+          startedAt: "2026-10-21T22:00:01Z",
+          overlapSeconds: 120,
+          changes: [],
+          nextCursor: "page-two",
+          checkpoint: null,
+        }),
+  );
+  const h = setup(createArtifactIncrementalReader(request));
+  const report = vi.fn(async () => {});
+  const complete = vi.fn(async () => {});
+  h.add(1, {
+    checkpoint: async () =>
+      JSON.stringify({ protocol: "incremental-v1", checkpoint: "saved" }),
+    beginRefresh: async (source: string) => ({ source, generation: "test" }),
+    setRefreshError: report,
+    completeRefresh: complete,
+  });
+  const positions = () =>
+    request.mock.calls.map(([filter]) =>
+      "cursor" in filter
+        ? filter.cursor
+        : "checkpoint" in filter && filter.checkpoint,
+    );
+  await vi.advanceTimersByTimeAsync(3_000);
+  expect(positions()).toEqual(["saved", "page-two", "page-two", "page-two"]);
+  expect(report).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(positions().slice(4)).toEqual(["saved", "page-two"]);
+  expect(report).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(59_999);
+  expect(positions()).toHaveLength(6);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(positions().slice(6)).toEqual(["saved", "page-two"]);
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(positions()).toHaveLength(8);
+  expect(complete).not.toHaveBeenCalled();
+});
 it("keeps a current handle when an older in-flight version fails", async () => {
   const h = setup();
   let fail = () => {};

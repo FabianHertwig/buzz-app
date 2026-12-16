@@ -1838,6 +1838,8 @@ export function subscribeRelayTraffic(
       data: unknown[];
       bytes: number;
       receivedAt: number;
+      queuedAt?: number;
+      queueWindowId?: number;
       done: () => void;
     }[] = [];
     // Frames before `head` are delivered; the queue is `incoming.slice(head)`.
@@ -1873,6 +1875,30 @@ export function subscribeRelayTraffic(
           runtimePerformance.tally("relay.intake", "frames", batch.length);
           const preparing = runtimePerformance.begin("relay.prepare");
           try {
+            if (preparing) {
+              let samples = 0;
+              let staleSamples = 0;
+              let totalMs = 0;
+              let maxMs = 0;
+              for (const { queuedAt, queueWindowId } of batch) {
+                if (queuedAt === undefined) continue;
+                if (queueWindowId !== preparing.windowId) {
+                  staleSamples++;
+                  continue;
+                }
+                const waitMs = preparing.start - queuedAt;
+                samples++;
+                totalMs += waitMs;
+                maxMs = Math.max(maxMs, waitMs);
+              }
+              runtimePerformance.tallyRelayQueueWait(
+                preparing,
+                samples,
+                totalMs,
+                maxMs,
+                staleSamples,
+              );
+            }
             for (const { data } of batch) {
               if (data[0] !== "EVENT" || !active(data)) continue;
               try {
@@ -2126,7 +2152,20 @@ export function subscribeRelayTraffic(
         let queued: Promise<void>;
         try {
           queued = new Promise<void>((done) => {
-            incoming.push({ data, bytes, receivedAt: heardAt, done });
+            const entry: (typeof incoming)[number] = {
+              data,
+              bytes,
+              receivedAt: heardAt,
+              done,
+            };
+            if (frame) {
+              const queuedAt = runtimePerformance.timestampInWindow(frame);
+              if (queuedAt !== undefined) {
+                entry.queuedAt = queuedAt;
+                entry.queueWindowId = frame.windowId;
+              }
+            }
+            incoming.push(entry);
             incomingBytes += bytes;
             pendingSince ??= heardAt;
             runtimePerformance.tally("relay.intake", "queued");

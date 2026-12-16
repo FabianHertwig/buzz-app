@@ -125,6 +125,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          # On pull requests the merge commit's first parent is the base branch tip.
+          fetch-depth: 2
+      # The native step compiles src-tauri for about 7 minutes, so pull requests
+      # run it only when they change Rust, its pins, CI, or JSON/SQL under src/
+      # that the native crates may embed. Main pushes always run it and save
+      # the cache; the Linux native job still runs these tests on every change.
+      - name: Native changes
+        id: native-changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          native=true
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            changed=$(git diff --no-renames --name-only HEAD^1 HEAD)
+            grep -qE '^(src-tauri|crates|vendor|\.cargo|\.github/actions|src/bundled/mesh-compute/compute)/|^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.github/workflows/ci\.yml)$|^src/.*\.(json|sql)$' <<< "$changed" || native=false
+          fi
+          echo "native=$native" >> "$GITHUB_OUTPUT"
       - uses: $/.github/actions/setup
       # The install takes about 8 s. npm waits 5 minutes on an idle registry
       # connection before it fails, so bound each try and retry it.
@@ -145,10 +162,12 @@ jobs:
           CLAUDE_PROTECTION_BIN: ${{ github.workspace }}/target/protected-claude-test/claude
         run: ./bin/node scripts/ci-test-report.mjs kind=vitest report=test-results/protection/native-vitest.json evidence=test-results/protection/native-timing.json title="Native security hooks" -- ./bin/pnpm exec vitest run src/bundled/claude-code/protection.live.test.ts --reporter=default --reporter=json --outputFile=test-results/protection/native-vitest.json
       - uses: $/.github/actions/rust-cache
+        if: steps.native-changes.outputs.native == 'true'
         with:
           key: agent-protection
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Native approval-state, window-state, Writing Tools and device-bound tests
+        if: steps.native-changes.outputs.native == 'true'
         run: |
           mkdir -p test-results/protection
           set -o pipefail
@@ -373,7 +392,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Match package.json's Playwright version and pin immutable browser/OS layers.
     container:
-      image: mcr.microsoft.com/playwright:v1.63.0-noble@sha256:eff16c30e6f3f4af0a03fa4b706120d5e9b0891c344a27d64559aff5900a4a27
+      image: mcr.microsoft.com/playwright:v1.66.0-noble@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe
       options: --init --ipc=host
     defaults:
       run:
@@ -482,7 +501,7 @@ jobs:
     runs-on: *linux_8core_or_standard
     # Match package.json's Playwright version and pin immutable browser/OS layers.
     container:
-      image: mcr.microsoft.com/playwright:v1.63.0-noble@sha256:eff16c30e6f3f4af0a03fa4b706120d5e9b0891c344a27d64559aff5900a4a27
+      image: mcr.microsoft.com/playwright:v1.66.0-noble@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe
       options: --init --ipc=host
     defaults:
       run:
@@ -651,7 +670,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Match package.json's Playwright version and pin immutable browser/OS layers.
     container:
-      image: mcr.microsoft.com/playwright:v1.63.0-noble@sha256:eff16c30e6f3f4af0a03fa4b706120d5e9b0891c344a27d64559aff5900a4a27
+      image: mcr.microsoft.com/playwright:v1.66.0-noble@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe
       options: --init --ipc=host
     defaults:
       run:

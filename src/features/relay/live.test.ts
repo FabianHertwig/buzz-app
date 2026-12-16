@@ -258,9 +258,8 @@ describe("native live verification", () => {
         "view.thread": { count: 1 },
         "view.listeners": { count: 1 },
       });
-      expect(after.missing).toEqual(
-        expect.arrayContaining(["relay.queueWait", "relay.transport"]),
-      );
+      expect(after.missing).toContain("relay.transport");
+      expect(after.missing).not.toContain("relay.queueWait");
       expect(after.missing).not.toContain("relay.apply");
       expect(after.tallies["view.observed"]).toMatchObject({
         events: 1,
@@ -319,6 +318,121 @@ describe("native live verification", () => {
       lifetime.abort();
       host.release();
       owner.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("counts frames from an expired hold separately and skips the clock when recording is off", async () => {
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "performance",
+      ],
+    });
+    vi.stubGlobal(
+      "document",
+      Object.assign(new EventTarget(), { hidden: false }),
+    );
+    const lifetime = new AbortController();
+    const h = setup(["a"]);
+    const fakeNow = performance.now.bind(performance);
+    const clock = vi.spyOn(performance, "now");
+    try {
+      await h.first.auth();
+      const route = channelRequest(h.first);
+      const eose = ["EOSE", route[1]];
+      await h.first.receive(eose);
+
+      clock.mockClear();
+      await h.first.receive(eose);
+      expect(clock).not.toHaveBeenCalled();
+
+      const capture = (
+        options?: Parameters<typeof runtimePerformance.capture>[3],
+      ) => {
+        const report = runtimePerformance.capture(
+          1000,
+          () => () => {},
+          [lifetime.signal],
+          options,
+        );
+        void report.catch(() => {});
+        return report;
+      };
+      const initial = capture({
+        hold: { ms: 1000, lifetime: lifetime.signal },
+      });
+      vi.advanceTimersByTime(1000);
+      const { nextHold } = await initial;
+      assert.exists(nextHold);
+
+      const stale = h.first.receive(eose);
+      const encoded = JSON.stringify(eose);
+      assert.exists(h.first.onmessage);
+      const late = h.first.onmessage({
+        get data() {
+          // Parsing can cross the deadline before the hold timer can run.
+          clock.mockImplementation(() => fakeNow() + 1000);
+          return encoded;
+        },
+      });
+      clock.mockImplementation(fakeNow);
+      // Expire the hold before MessageChannel lets the queue drain.
+      vi.advanceTimersByTime(1000);
+      const previous = await capture({ holdId: nextHold.id });
+      expect(previous.hold?.expired).toBe(true);
+      expect(previous.tallies["relay.queueWait"]).toBeUndefined();
+
+      const unstamped = h.first.receive(eose);
+      const current = capture();
+      const first = h.first.receive(eose);
+      vi.advanceTimersByTime(10);
+      const second = h.first.receive(eose);
+      vi.advanceTimersByTime(20);
+      await Promise.all([unstamped, stale, late, first, second]);
+      vi.advanceTimersByTime(970);
+
+      const report = await current;
+      expect(report.tallies["relay.intake"]).toEqual({
+        queued: 2,
+        batches: 1,
+        frames: 5,
+      });
+      expect(report.tallies["relay.queueWait"]).toEqual({
+        samples: 2,
+        totalMs: 50,
+        maxMs: 30,
+        staleSamples: 1,
+      });
+
+      const next = capture({ hold: { ms: 1000, lifetime: lifetime.signal } });
+      vi.advanceTimersByTime(1000);
+      const { nextHold: drainHold } = await next;
+      assert.exists(drainHold);
+      const pending = h.first.receive(eose);
+      vi.advanceTimersByTime(995);
+      let now = fakeNow();
+      // Time can advance between clock reads within the same drain.
+      clock.mockImplementation(() => now++);
+      await pending;
+      clock.mockImplementation(fakeNow);
+      vi.advanceTimersByTime(5);
+
+      const finished = await capture({ holdId: drainHold.id });
+      const wait = finished.tallies["relay.queueWait"];
+      expect(wait).toEqual({
+        samples: 1,
+        totalMs: expect.any(Number),
+        maxMs: wait?.totalMs,
+      });
+      expect(wait?.totalMs).toBeGreaterThan(0);
+    } finally {
+      clock.mockRestore();
+      lifetime.abort();
+      h.owner.dispose();
       vi.unstubAllGlobals();
     }
   });

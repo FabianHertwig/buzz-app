@@ -981,7 +981,20 @@
     @apply floating-surface;
     box-shadow: var(--shadow-popover);
     padding: var(--space-4);
+    /* Keep the scrollbar inside the rounded corners. Variants with smaller
+       padding restore the 1px border. */
+    --scroll-inset: calc(var(--space-4) - var(--space-1));
+    --scroll-edge: calc(var(--space-4) + 1px);
+    @apply scroll-inset;
     pointer-events: none;
+
+    @media (forced-colors: active) {
+      /* Redraw the contour the Canvas bands hide; a focus ring replaces it. */
+      &:not(:focus-visible) {
+        outline: 1px solid CanvasText;
+        outline-offset: -1px;
+      }
+    }
     transform-origin: var(--transform-origin);
     transition:
       opacity var(--duration-state) var(--easing-state),
@@ -3356,6 +3369,27 @@
   }
   .buzz-popover-popup[data-padding="list"] .navigation-item {
     border-radius: var(--floating-inner-radius);
+  }
+  /* A fit list sizes from its rows, so its rows can't size from it: a
+     percentage width there is circular, and WebKit keeps a wider earlier
+     width. The list stretches its rows as a column instead, which also
+     stretches buttons that would otherwise shrink to their label. It hugs
+     its content from the compact width up to a menu's widest, 32rem, so
+     full addresses fit; longer text wraps or truncates. */
+  .buzz-popover-popup[data-size="fit"][data-padding="list"] {
+    display: flex;
+    flex-direction: column;
+    min-width: min(14rem, var(--available-width));
+    max-width: min(32rem, var(--available-width), calc(100vw - var(--space-4)));
+  }
+  .buzz-popover-popup[data-size="fit"][data-padding="list"] .navigation-item {
+    flex: 1 1 auto;
+    width: auto;
+  }
+  /* The column scrolls past its max height rather than squeezing rows. */
+  .buzz-popover-popup[data-size="fit"][data-padding="list"] > *,
+  .buzz-popover-popup[data-size="fit"][data-padding="list"] > .navigation-item {
+    flex: none;
   }
   .buzz-popover-popup[data-padding="none"] {
     --floating-inset: 0px;
