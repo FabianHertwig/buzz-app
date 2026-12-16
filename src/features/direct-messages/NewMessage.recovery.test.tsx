@@ -757,6 +757,55 @@ it("shows a refused send's text once its outbox loads after the page", async () 
   );
 });
 
+it("finishes an hour-old send whose lookup an earlier visit left running", async () => {
+  const t = setup();
+  await stuck(t);
+  let answer = () => {};
+  t.publish.mockImplementation(
+    () =>
+      new Promise<void>((resolve) => {
+        answer = resolve;
+      }),
+  );
+  const owner = t.create();
+  const first = t.mount(owner);
+  await waitFor(() => expect(t.publish).toHaveBeenCalledTimes(2));
+  first.unmount();
+  t.mount(owner);
+  await act(async () => answer());
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  await waitFor(() => expect(screen.getByRole("combobox")).toBeEnabled());
+  expect(
+    screen.queryByRole("button", { name: "Retry send" }),
+  ).not.toBeInTheDocument();
+});
+
+it.each([true, false])(
+  "keeps a newer edit when Retry settles an hour-old send (on the relay: %s)",
+  async (stored) => {
+    const t = setup();
+    await stuck(t);
+    const own = `direct-message:draft:${other.pubkey}`;
+    writeView(scope, own, { text: "Newer edit", recipients: [] });
+    // The lookup on opening goes unanswered.
+    t.publish.mockRejectedValueOnce(new Error("Connection lost"));
+    t.mount(t.create());
+    const retry = await screen.findByRole("button", { name: "Retry send" });
+    if (stored) t.publish.mockResolvedValue();
+    await t.user.click(retry);
+    await waitFor(() =>
+      expect(t.records().some((item) => item.recovery)).toBe(false),
+    );
+    expect(mentionDraft(readView(scope, own, null)).text).toBe("Newer edit");
+    if (!stored)
+      await waitFor(() =>
+        expect(screen.getByRole("textbox")).toHaveTextContent(/^Newer edit$/),
+      );
+  },
+);
+
 it("undoes the draft it kept when the refused send cannot be removed", async () => {
   const t = setup();
   await stuck(t);
@@ -2133,6 +2182,38 @@ it("keeps a photo added since an hour-old send that reads back as delivered", as
   expect(mentionDraft(readView(scope, own, null)).text).toBe(
     "Durable first message",
   );
+});
+
+it("keeps a photo that replaced the one a refused send carried", async () => {
+  const t = setup();
+  t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
+  const f = attachable(t);
+  await t.user.click(await screen.findByRole("option", { name: "Avery" }));
+  await t.user.type(screen.getByRole("textbox"), "See attached");
+  await f.attach();
+  await waitFor(() => expect(f.files.snapshot()[0]?.status).toBe("ready"));
+  await t.user.click(send());
+  await waitFor(() =>
+    expect(t.records().find((item) => item.recovery)?.delivery).toBe("unknown"),
+  );
+  f.view.unmount();
+  f.owner.dispose();
+  // The caption stays; another photo replaced the one sent.
+  const own = `direct-message:draft:${other.pubkey}`;
+  const replacement = {
+    ...photo,
+    url: `https://relay.example/media/${"e".repeat(64)}.png`,
+    sha256: "e".repeat(64),
+  };
+  writeView(scope, `${own}:files`, [replacement]);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 60 * 60_000);
+  t.publish.mockRejectedValue(new PublishRejected(OLD_EVENT_NOT_FOUND));
+  attachable(t);
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  expect(readView(scope, `${own}:files`, [])).toEqual([replacement]);
 });
 
 it("keeps only the caption of a refused photo send where files cannot be attached", async () => {

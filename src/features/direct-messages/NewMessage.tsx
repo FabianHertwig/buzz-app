@@ -356,10 +356,11 @@ export function NewMessage({
         item,
         saved,
       ).then(
-        ({ removed, kept }) => {
-          if (removed) setReleased(true);
-          // The composer reads its draft once, so show the one kept here.
-          if (kept && draftKeyFor(saved.people) === shownKey.current) {
+        (removed) => {
+          if (!removed) return;
+          setReleased(true);
+          // The composer read the held send once; show the draft that won.
+          if (draftKeyFor(saved.people) === shownKey.current) {
             setRestoredDraft(undefined);
             setDraftRevision((revision) => revision + 1);
           }
@@ -396,10 +397,11 @@ export function NewMessage({
   // acknowledged, and a second pass would clear the draft that returned.
   const retired = useRef<string | undefined>(undefined);
   const retire = useCallback(
-    (id: string) => {
+    (id: string, keepFiles = false) => {
       if (retired.current === id) return;
       retired.current = id;
-      clearAttachmentDraft(session, `${scope}:${shownKey.current}`);
+      if (!keepFiles)
+        clearAttachmentDraft(session, `${scope}:${shownKey.current}`);
       retiring.current = undefined;
       draftEdited(undefined);
       setRecipients([]);
@@ -453,10 +455,13 @@ export function NewMessage({
         // one fresh attempt settles whether it was delivered; a refusal saved
         // earlier is never taken on trust.
         const item = held();
+        // A lookup an earlier visit started may still be running, or have
+        // finished: it is joined rather than left to hold the page.
         if (
           saved &&
           outbox &&
-          item?.delivery === "unknown" &&
+          item &&
+          item.delivery !== "failed" &&
           pastRelayAgeLimit(item.event)
         ) {
           const sent = saved;
@@ -741,12 +746,19 @@ export function NewMessage({
         controller.signal,
       );
       controller.signal.throwIfAborted();
-      await finish(session, scope, current, draftKey);
+      // A Retry that only confirms the held send keeps edits made since.
+      const edited = await finish(
+        session,
+        scope,
+        current,
+        draftKey,
+        current.id === pending?.id,
+      );
       if (controller.signal.aborted) return;
       setLegacy(undefined);
       // The page can stay mounted (Settings open), so never leave the sent
       // message as an editable draft that could be published again.
-      retire(current.id);
+      retire(current.id, edited);
       onStarted(current.channelId, current.id);
     } catch (reason) {
       if (!controller.signal.aborted && preparingFiles) setUploadFailed(true);
@@ -1039,6 +1051,7 @@ async function finish(
     NEW_MESSAGE_DRAFT_FOR,
   );
   await session.outbox?.acknowledge(current.id);
+  return edited;
 }
 /** Whether two drafts say the same, chat links included. */
 const sameDraft = (a: MentionDraft, b: MentionDraft) =>
@@ -1048,8 +1061,8 @@ const sameDraft = (a: MentionDraft, b: MentionDraft) =>
  * is verified as still this refused send, keeps it as the draft to its
  * recipients and removes it as its owner. Removal never unsends it: the
  * relay has no copy to undo. When removal fails, a draft it wrote is undone
- * unless it has changed since. `removed` is false when another window
- * already removed the entry; `kept` says it wrote the draft's text. */
+ * unless it has changed since. False when another window already removed
+ * the entry. */
 async function release(
   keeping: Keeping,
   outbox: Outbox,
@@ -1078,7 +1091,7 @@ async function release(
     }
     throw reason;
   }
-  return { removed, kept: kept !== undefined };
+  return removed;
 }
 /** Makes `saved` the draft at `own` with its files, unless a newer draft is
  * there, and returns its text as stored when it wrote it. Files this session
@@ -1098,28 +1111,21 @@ function keepDraft(
   const uploads = imetaAttachments(saved.attachments);
   try {
     if (session.attachments && uploads.length <= MAX_ATTACHMENT_FILES) {
-      const files = keptFiles(keeping, own);
-      for (const upload of uploads) files.addUploaded(upload);
-      // A failed save keeps files only in memory, and adding them again
-      // saves nothing, so the missing ones are written here. The draft holds
-      // each address once.
+      // Files saved for these people are their choice, the send's own or
+      // ones that replaced them; only when none are saved are the send's
+      // written, each address once. A failed save keeps files only in
+      // memory, and adding them again saves nothing, so they are written
+      // here.
       const stored = readView<unknown>(scope, `${own}:files`, []);
-      const kept = Array.isArray(stored) ? stored : [];
-      const addresses = new Set(
-        kept.map((file: { url?: unknown } | null) => file?.url),
-      );
-      const missing = [
-        ...new Map(
-          uploads
-            .filter((upload) => !addresses.has(upload.url))
-            .map((upload) => [upload.url, upload]),
-        ).values(),
-      ];
-      if (
-        missing.length &&
-        !writeView(scope, `${own}:files`, [...kept, ...missing])
-      )
-        throw new Error("The draft's files could not be kept.");
+      if (!Array.isArray(stored) || !stored.length) {
+        const files = keptFiles(keeping, own);
+        for (const upload of uploads) files.addUploaded(upload);
+        const unique = [
+          ...new Map(uploads.map((upload) => [upload.url, upload])).values(),
+        ];
+        if (unique.length && !writeView(scope, `${own}:files`, unique))
+          throw new Error("The draft's files could not be kept.");
+      }
     }
     if (writing && !writeView(scope, own, saved.draft))
       throw new Error("The draft could not be kept.");
