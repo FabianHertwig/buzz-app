@@ -15,7 +15,7 @@ import {
 } from "../../shared/design-system/ui/Menu";
 import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
-import { useAgentDraft } from "../../features/agents/AgentSaveButton";
+import { useAgentSettingsDraft } from "../../features/agents/AgentSaveButton";
 import { SettingsSectionLink } from "../../features/navigation/SettingsSectionLink";
 import {
   awaitingRestart,
@@ -82,7 +82,7 @@ export function AgentEnvironment({ agent, restartAgent, openSettings }: Props) {
   // Nothing changes the list while a save or a restart runs: a save during
   // a restart could miss the process the restart starts.
   const locked = pending || restarting;
-  const [draft, setDraft] = useAgentDraft<Draft>(locked);
+  const [draft, setDraft] = useAgentSettingsDraft<Draft>(locked);
   const fetch = useCallback(() => {
     setError(undefined);
     // Hosts without the native list (test fixtures) answer nothing.

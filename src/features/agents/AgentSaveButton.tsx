@@ -124,7 +124,7 @@ function fieldsChanged<T extends Record<string, unknown>>(
 
 /** The first draft opens a row. Clear it on cancel or successful save.
  * Supply a comparison for nested fields or values hidden by the editor. */
-export function useAgentDraft<T extends Record<string, unknown>>(
+export function useAgentSettingsDraft<T extends Record<string, unknown>>(
   saving: boolean,
   changed: (draft: T, initial: T) => boolean = fieldsChanged,
 ) {

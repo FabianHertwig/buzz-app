@@ -23,7 +23,7 @@ import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
 import { Switch } from "../../shared/design-system/ui/Switch";
 import { Textarea } from "../../shared/design-system/ui/Textarea";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
-import { useAgentDraft } from "../../features/agents/AgentSaveButton";
+import { useAgentSettingsDraft } from "../../features/agents/AgentSaveButton";
 import {
   EMPTY_LIST,
   envName,
@@ -127,7 +127,7 @@ export function AgentMcpServers({
   const restart = useRef<HTMLButtonElement>(null);
   const notify = useToastNotification();
   const locked = pending || restarting;
-  const [draft, setDraft] = useAgentDraft<Draft>(locked, draftChanged);
+  const [draft, setDraft] = useAgentSettingsDraft<Draft>(locked, draftChanged);
   // Each read's results count only while it is the latest of its kind.
   const reads = useRef(0);
   const names = useRef(0);
