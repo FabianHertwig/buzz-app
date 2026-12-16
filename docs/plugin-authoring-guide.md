@@ -71,6 +71,20 @@ On older hosts, keep the existing page reads. If you only need presence, use
 `collection.page({ index, value, limit: 1 })` for each value and check whether
 the page has any entries.
 
+## Artifact preferences with declared inputs
+
+Feature-detect `collection.preferences.updateWithArtifacts`. Pass a target ID,
+up to 16 input IDs from the same collection, and a synchronous callback. The host
+reads the target and inputs inside the preference write transaction. The callback
+gets the current target entry, including its preference, and the input entries in
+the order declared. Missing entries are `undefined`. Entries follow the same
+viewer, relay, collection and saved availability rules as `collection.get()`.
+
+Check the saved availability and fields your write depends on in the callback.
+Return a JSON value to save it as the target preference, or `undefined` to skip
+the write. Throw to abort the transaction. On older hosts, defer writes that need
+this guarantee until the method is available.
+
 ## Local agent action evidence
 
 `session.agentActivity.snapshot(channelId).local` may include
@@ -100,7 +114,7 @@ Each line is the main call. Read the types for every field.
 | `settingsCards` | A Settings destination | `ctx.settingsCards.register({ id, title, component })`. The host supplies navigation and the column, not a heading. |
 | `accountActions` | An account menu entry | `ctx.accountActions.register({ id, title, component })` |
 | `sidebarSections` (optional) | A sidebar card, below | `registerCard({ id, title, component, icon?, actions?, header?, padding? })`, or `register({ version: 1, id, title, icon, rows, select })` for a card of rows |
-| `conversation` | Composer and message UI | `registerAccessory` (`placement: "summary"` puts it on a message's reply summary line; see [Summary accessories](#summary-accessories)), `registerTool` (a composer toolbar control; `placement: "send"` puts it just before Send, see [Tools beside Send](#tools-beside-send)), `registerMessage` (with `ownsSurface: true`, a renderer that draws the whole message gets no bubble padding or fill; the host keeps the row's author, time and actions, and puts the bubble back when the renderer fails. Default false; older hosts ignore it; separately, a message carries `messageData`, the JSON string of its current event's one `message-data` tag, for structured cards; like the text, it is whatever the author signed, so parse it defensively. An edit signed by a different key than the original, such as an agent owner's, carries no `messageData`, so the message's `signerId ?? authorId` is always the key that signed it), `registerMessageAction` (optional `group`: `primary`, `share` or the default `more`, and `order`, place it in the message menu; optional `pressed(message, session)` makes it a toggle such as Save: while it answers true the toolbar button shows pressed and the menu entry checked, `icon` gets `{ pressed }` to draw that state, and `subscribe` tells rows to read it again; older hosts ignore `pressed` and show a plain action; `placement: "toolbar"` adds a hover-toolbar button, and `placement: "open"` makes the action what a tap on a one-line thread title row does instead of opening the thread, while Reply and the reply count still open it. On other rows, such as the title in full in its thread or a reply, an `open` action shows only at its `openFallback`: `toolbar` or `menuItem`. Check `conversation.messageOpenActions === true` first; older hosts list an `open` action in the menu), `registerLink` (props `{ url, written, messageId?, interactive, dismiss? }`; `written` is `"bare"`, `"angle"` or `"labeled"`, and `"angle"` means no preview), `registerLinkPreview` (props include `dismiss?`, present only when the viewer may edit the message; it rewrites that link to `<url>`, or a labeled one to `[label](<url>)`, which gets no card either, and `report?(content)`, where a card says it is `"loading"`, `"found"` or `"empty"`; the host hides empty cards beside one that found something and keeps only the first when all are empty, and a card that never reports counts as found. A message previews only the first five links a renderer claims, and the rest stay plain links. With `drafts: true` the card also previews a link in the composer before it's sent, where `messageId` is absent and `dismiss` rewrites the draft; without it the card waits for the sent message, and the draft shows no card for that link. A link-preview renderer that needs setup first adds `status()`, `subscribe(listener)` and `settings`, its Settings card id; while `status()` is `"needs-setup"` the host draws a card that opens that Settings card; `rail: true` puts its cards in the host's fixed slot, and with it `sizes(url)` says whether a link's card can draw large, see [Message cards](#message-cards)), `registerSendGate`, `registerDetailsPolicy` (see [Open details messages](#open-details-messages)), `registerComposerDefault` (see [Default composer recipient](#default-composer-recipient)), and host components under `ctx.conversation.ui` (Markdown, MessageBody for a message's body without its row, with an optional `lines` clamp, SmallCard, DocumentEditor, ImageViewer, MembersDialog, Workspace) |
+| `conversation` | Composer and message UI | `registerAccessory` (`placement: "summary"` puts it on a message's reply summary line; see [Summary accessories](#summary-accessories)), `registerTool` (a composer toolbar control; `placement: "send"` puts it just before Send, see [Tools beside Send](#tools-beside-send)), `registerMessage` (with `ownsSurface: true`, a renderer that draws the whole message gets no bubble padding or fill; the host keeps the row's author, time and actions, and puts the bubble back when the renderer fails. Default false; older hosts ignore it; separately, a message carries `messageData`, the JSON string of its current event's one `message-data` tag, for structured cards; like the text, it is whatever the author signed, so parse it defensively. An edit signed by a different key than the original, such as an agent owner's, carries no `messageData`, so the message's `signerId ?? authorId` is always the key that signed it), `registerMessageAction` (optional `group`: `primary`, `share` or the default `more`, and `order`, place it in the message menu; optional `pressed(message, session)` makes it a toggle such as Save: while it answers true the toolbar button shows pressed and the menu entry checked, `icon` gets `{ pressed }` to draw that state, and `subscribe` tells rows to read it again; older hosts ignore `pressed` and show a plain action; `placement: "toolbar"` adds a hover-toolbar button, and `placement: "open"` makes the action what a tap on a one-line thread title row does instead of opening the thread, while Reply and the reply count still open it. On other rows, such as the title in full in its thread or a reply, an `open` action shows only at its `openFallback`: `toolbar` or `menuItem`. Check `conversation.messageOpenActions === true` first; older hosts list an `open` action in the menu), `registerLink` (props `{ url, written, messageId?, interactive, dismiss? }`; `written` is `"bare"`, `"angle"` or `"labeled"`, and `"angle"` means no preview), `registerLinkPreview` (props include `dismiss?`, present only when the viewer may edit the message; it rewrites that link to `<url>`, or a labeled one to `[label](<url>)`, which gets no card either, and `report?(content)`, where a card says it is `"loading"`, `"found"` or `"empty"`; the host hides empty cards beside one that found something and keeps only the first when all are empty, and a card that never reports counts as found. A message previews only the first five links a renderer claims, and the rest stay plain links. With `drafts: true` the card also previews a link in the composer before it's sent, where `messageId` is absent and `dismiss` rewrites the draft; without it the card waits for the sent message, and the draft shows no card for that link. A link-preview renderer that needs setup first adds `status()`, `subscribe(listener)` and `settings`, its Settings card id; while `status()` is `"needs-setup"` the host draws a card that opens that Settings card; the host draws its cards in a fixed slot, and `sizes(url)` says whether a link's card can draw large, see [Message cards](#message-cards)), `registerSendGate`, `registerDetailsPolicy` (see [Open details messages](#open-details-messages)), `registerComposerDefault` (see [Default composer recipient](#default-composer-recipient)), and host components under `ctx.conversation.ui` (Markdown, MessageBody for a message's body without its row, with an optional `lines` clamp, SmallCard, DocumentEditor, ImageViewer, MembersDialog, Workspace) |
 | `agents` | Agent tools and instructions | `ctx.agents.addTool({ name, description, inputSchema, call })`; `addInstructions({ id, text })`; `wake`; `registerAvatarSource({ id, title, icon, image, component })` adds an avatar picker tab: the component calls `choose(seed)` and the host draws that seed once with `image(seed)` for the preview and Save (see `AgentAvatarSource`); hooks need `host.agentHooks` |
 | `shortcuts` | Key bindings and keymap scopes | `ctx.shortcuts.register({ id, title, binding, run })`, `ctx.shortcuts.pushScope(handler)` |
 | `shortcuts` | Observe ordinary Reload Buzz from any screen | `ctx.shortcuts.onReload?.(listener)` in `apply`, below. Older hosts lack it. |
@@ -1143,15 +1157,16 @@ container, independently of this prop.
 
 ## Message cards
 
-A link preview renderer that sets `rail: true` opts its cards into the
-message's preview rail, the way strict mode works. The host then draws every
-card in the same small slot, 58px tall at the default text size and growing
-with it, 24rem wide or narrower when the column is, clips anything past it,
-and passes `size: "small"`. In a sent message, a `ui.SmallCard` alone in its
-row widens to fit its text, up to 40rem, so its width can change as the text
+The host draws every link card in the message's preview rail, in the same
+small slot: 58px tall at the default text size and growing with it, 24rem wide
+or narrower when the column is. It clips anything that draws past the slot and
+passes `size: "small"`. In a sent message, a `ui.SmallCard` alone in its row
+widens to fit its text, up to 40rem, so its width can change as the text
 loads; its height doesn't. A small card that draws itself keeps the slot's
-width, and drafts in the composer keep it too. Hosts that predate it ignore
-`rail` and pass no `size`. Renderers without `rail` keep the size they draw for now. Once a renderer opts in:
+width, and drafts in the composer keep it too. `rail: true` is deprecated and
+does nothing, though hosts that predate this change still draw only the cards
+that set it in the rail, so keep it while you support them. A component that
+renders nothing still leaves the link without a card, and takes no space. Design for the slot:
 
 1. **Fill the slot.** Use `width: 100%` and `height: 100%`; don't set your
    own width or maximum width.
@@ -1172,10 +1187,12 @@ width, and drafts in the composer keep it too. Hosts that predate it ignore
    28 × 28 corner holds the remove control.
 
 A message's files and audio clips sit in the same rail, ahead of its link
-cards. An attachment renderer for them can set `rail: true` too: the host
-gives its card the slot and passes `size: "small"` there, and the rules above
-apply. Photos and videos stay out of the rail, above it. Like `SmallCard`,
-this needs Buzz 1.0.16, so set `"minBuzzVersion": "1.0.16"`.
+cards. An attachment renderer for them gets the slot and `size: "small"` the
+same way, and the rules above apply. Like `SmallCard`, this needs Buzz 1.0.16,
+so set `"minBuzzVersion": "1.0.16"`. Photos and videos stay out of the rail,
+above it. From Buzz 1.0.21, an image some attachment renderer claims, such as
+a card sent as a PNG, goes in the rail too; set `"minBuzzVersion": "1.0.21"`
+if you rely on that.
 
 A renderer that draws the host's `FileCard` and passes `onPreview` can add one
 button before Download with `action`, such as Copy for a text file or Show
@@ -1193,8 +1210,8 @@ Check `FileCard.supportsAction` first; a host without it ignores `action`, so
 leave whatever it would replace in your panel.
 
 `ctx.conversation.ui.SmallCard` follows all of these, so drawing it is the
-simplest way to opt in. Pass it `url`, `open` and `dismiss` from your props,
-then `title`, and optionally `caption`, `image` or `icon` for the tile,
+simplest way to follow them. Pass it `url`, `open` and `dismiss` from your
+props, then `title`, and optionally `caption`, `image` or `icon` for the tile,
 `status` with `statusTone`, and `action`. Its look may change; its props
 won't. Buzz 1.0.16 is the first release with it, so set
 `"minBuzzVersion": "1.0.16"` in your manifest and draw only the rail card. An
@@ -1207,7 +1224,6 @@ ctx.conversation.registerLinkPreview({
   id: "issues",
   title: "Issues",
   matches: (url) => url.startsWith("https://tracker.example.com/issues/"),
-  rail: true,
   component: ({ url, open, dismiss }) => (
     <SmallCard
       url={url}
@@ -1234,7 +1250,7 @@ draws them neutral.
 
 ### Card sizes
 
-A rail renderer can also draw a link's card large, such as a video, a design
+A renderer can also draw a link's card large, such as a video, a design
 frame or a chart, by adding `sizes(url)`. It returns what the card can draw:
 `small: true` for the small slot, `large: { aspect }` for a large slot 15rem
 tall and as wide as `aspect`, its width over its height held between 0.6 and
@@ -1257,8 +1273,8 @@ other attachments. The host passes
 later size or hint won't change what your renderer gets. A card that can only
 be large, on a surface that can't fit large, gets the host's own small link
 card instead. A large card draws its own remove control, like `SmallCard`,
-so rule 8 applies to it too. Like the rail, `sizes` needs Buzz 1.0.16, so set
-`"minBuzzVersion": "1.0.16"`.
+so rule 8 applies to it too. Like `SmallCard`, `sizes` needs Buzz 1.0.16, so
+set `"minBuzzVersion": "1.0.16"`.
 
 Prefer small unless the card is the thing itself, such as a video. The card
 below keeps the small slot today, but `prefer` is only a hint, so it draws
@@ -1270,7 +1286,6 @@ ctx.conversation.registerLinkPreview({
   id: "frames",
   title: "Frames",
   matches: (url) => url.startsWith("https://frames.example.com/"),
-  rail: true,
   sizes: () => ({ small: true, large: { aspect: 16 / 9 }, prefer: "small" }),
   component: ({ url, open, dismiss, size }) =>
     size === "large" ? (
@@ -1287,9 +1302,8 @@ ctx.conversation.registerLinkPreview({
 });
 ```
 
-An attachment renderer with `rail: true` can add `sizes(attachment)` by the
-same rules, for a file whose card is the thing itself, such as a document
-worth reading in place. It has only what the message says about the file,
+An attachment renderer can add `sizes(attachment)` by the same rules, for a
+file whose card is the thing itself, such as a document worth reading in place. It has only what the message says about the file,
 its URL, name, type and size, since its content hasn't loaded. A large file
 card goes in the message's large rail, ahead of its large link cards. The
 composer's row has no large slot: a draft's card that can be small draws

@@ -1206,7 +1206,9 @@ function MessageRowContent({
     attachmentCards({
       ...attachmentList,
       renderers: attachmentRenderers,
-      attachments: copiedGroups(copied).filter(inRail).flat(),
+      attachments: copiedGroups(copied)
+        .filter((group) => inRail(group, attachmentRenderers))
+        .flat(),
       onLent: trackLent,
     });
   const railProps = {
@@ -1219,10 +1221,14 @@ function MessageRowContent({
   const copiedCards = railCards(true);
   const cards = railCards();
   const attachmentContent = (copied = false) =>
-    copiedGroups(copied).some((group) => !inRail(group)) && (
+    copiedGroups(copied).some(
+      (group) => !inRail(group, attachmentRenderers),
+    ) && (
       <MessageAttachments
         {...attachmentList}
-        groups={copiedGroups(copied).filter((group) => !inRail(group))}
+        groups={copiedGroups(copied).filter(
+          (group) => !inRail(group, attachmentRenderers),
+        )}
         forwarded={copied}
         // A forward keeps its list.
         masonry={!copied}

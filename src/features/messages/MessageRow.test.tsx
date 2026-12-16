@@ -2250,7 +2250,7 @@ it("renders proxy audio attachments with an inline player", () => {
   expect(html).not.toContain("Download file");
 });
 
-it("lets a plugin draw an image it claims, apart from the gallery", () => {
+it("lets a plugin draw an image it claims in the rail, apart from the gallery", () => {
   const card = {
     id: "card",
     title: "Card",
@@ -2293,7 +2293,7 @@ it("lets a plugin draw an image it claims, apart from the gallery", () => {
   expect(html).toContain(
     "card from /api/relay/media?url=https%3A%2F%2Fimage.test%2Fada.png",
   );
-  // The images around it stay pictures, each in its own group.
+  // The images around it stay pictures, above the rail.
   const container = document.createElement("div");
   container.innerHTML = html;
   expect(
@@ -2304,8 +2304,8 @@ it("lets a plugin draw an image it claims, apart from the gallery", () => {
     ),
   ).toEqual([
     "1 image",
-    "card from /api/relay/media?url=https%3A%2F%2Fimage.test%2Fada.png",
     "1 image",
+    "card from /api/relay/media?url=https%3A%2F%2Fimage.test%2Fada.png",
   ]);
 });
 
@@ -4162,7 +4162,6 @@ it("puts photos first, then files, and link cards last", () => {
     pluginId: "frames",
     revision: "1",
     matches: (url: string) => url.startsWith("https://frames.example/"),
-    rail: true,
     component: () => <span>Frame card</span>,
   };
   const html = renderToStaticMarkup(
@@ -4217,7 +4216,6 @@ it("draws a plugin's large file card in the large rail, ahead of large link card
     pluginId: id,
     revision: "1",
     matches,
-    rail: true,
     sizes,
     component: ({ size }: { size?: string }) => (
       <span>
@@ -4276,6 +4274,78 @@ it("draws a plugin's large file card in the large rail, ahead of large link card
   ).toBe("skim small");
 });
 
+it("draws an image a renderer claims as a rail card, whether or not it sets rail, and any other image in the attachment list", () => {
+  const renderer = (
+    id: string,
+    matches: (attachment: Attachment) => boolean,
+    rail: boolean,
+  ) => ({
+    id,
+    title: id,
+    key: id,
+    pluginId: id,
+    revision: "1",
+    matches,
+    ...(rail ? { rail: true, sizes: () => ({ large: { aspect: 1.6 } }) } : {}),
+    component: ({ size }: { size?: string }) => (
+      <span>
+        {id} {size}
+      </span>
+    ),
+  });
+  const entries = [
+    renderer("card", ({ name }) => !!name?.endsWith(".agent.png"), true),
+    renderer("plain", ({ name }) => !!name?.endsWith(".wide.png"), false),
+  ];
+  const html = renderToStaticMarkup(
+    <MessageRow
+      row={{
+        ...row,
+        content: "Here",
+        attachments: [
+          {
+            kind: "image",
+            url: "https://image.test/a.png",
+            name: "a.agent.png",
+          },
+          {
+            kind: "image",
+            url: "https://image.test/b.png",
+            name: "b.wide.png",
+          },
+          { kind: "image", url: "https://image.test/c.png", name: "c.png" },
+        ],
+      }}
+      extensions={
+        {
+          linkPreviews: { snapshot: () => [], subscribe: () => () => {} },
+          attachments: { snapshot: () => entries, subscribe: () => () => {} },
+          inline: { snapshot: () => [], subscribe: () => () => {} },
+          links: { snapshot: () => [], subscribe: () => () => {} },
+        } as never
+      }
+      profile={undefined}
+      media={(url) => url}
+      onOpenLink={() => false}
+      onOpenMediaReview={() => {}}
+      day={false}
+      retry={undefined}
+    />,
+  );
+  const document = new DOMParser().parseFromString(html, "text/html");
+  expect(
+    document.querySelector('[aria-label="Large attachments"]')?.textContent,
+  ).toBe("card large");
+  expect(
+    document.querySelector('[aria-label="Attachments"]')?.textContent,
+  ).toBe("plain small");
+  const list = document.querySelector(
+    'div[data-message-attachments="true"]:not([role])',
+  );
+  expect(list?.textContent).not.toContain("plain");
+  expect(list?.querySelectorAll("img")).toHaveLength(1);
+});
+
 it("reveals message actions over a captionless message's only card when it draws large, and names the empty small rail for it", async () => {
   vi.stubGlobal(
     "ResizeObserver",
@@ -4299,7 +4369,6 @@ it("reveals message actions over a captionless message's only card when it draws
     pluginId: "reader",
     revision: "1",
     matches: () => true,
-    rail: true,
     sizes: () => ({ large: { aspect: 1 } }),
     component: ({ size }: { size?: string }) => <span>reader {size}</span>,
   };

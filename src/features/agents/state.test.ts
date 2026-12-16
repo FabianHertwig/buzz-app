@@ -187,28 +187,69 @@ it("uses localStorage when agent storage cannot be read", async () => {
   error.mockRestore();
 });
 
-it("uses localStorage when agent storage does not answer, and leaves it as it was", async () => {
+it("loads native agent state after 15 seconds with the default timeout", async () => {
   vi.useFakeTimers();
-  const local = memoryStorage();
-  local.setItem("buzz.agents.v1", "records");
-  const native = files();
-  let answer = () => {};
+  const native = files({ [MOVED_KEY]: "1", "buzz.agents.v1": "records" });
   native.load.mockImplementationOnce(
-    () => new Promise((resolve) => (answer = () => resolve({}))),
+    () =>
+      new Promise((resolve) => {
+        setTimeout(() => resolve(Object.fromEntries(native.saved)), 16_000);
+      }),
   );
-  const error = vi.spyOn(console, "error").mockImplementation(() => {});
-  const started = loadAgentStorage(local, native, 1_000);
-  await vi.advanceTimersByTimeAsync(1_000);
-  const storage = await started;
-  expect(storage.get("buzz.agents.v1")).toBe("records");
-  // A late answer moves nothing: the app is using localStorage.
-  answer();
-  await vi.runAllTimersAsync();
-  error.mockRestore();
-  vi.useRealTimers();
-  expect(local.getItem("buzz.agents.v1")).toBe("records");
-  expect(native.saved.has(MOVED_KEY)).toBe(false);
+  try {
+    const started = loadAgentStorage(memoryStorage(), native);
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect((await started).get("buzz.agents.v1")).toBe("records");
+  } finally {
+    vi.useRealTimers();
+  }
 });
+
+it.each([
+  { timeoutMs: undefined, deadline: 60_000 },
+  { timeoutMs: 1_000, deadline: 1_000 },
+])(
+  "waits $deadline ms, then falls back with native execution blocked",
+  async ({ timeoutMs, deadline }) => {
+    vi.useFakeTimers();
+    vi.stubGlobal("isTauri", true);
+    const local = memoryStorage();
+    local.setItem("buzz.agents.v1", "records");
+    const native = files();
+    let answer = () => {};
+    native.load.mockImplementationOnce(
+      () => new Promise((resolve) => (answer = () => resolve({}))),
+    );
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let settled = false;
+      const started = loadAgentStorage(local, native, timeoutMs).then(
+        (store) => {
+          settled = true;
+          return store;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(deadline - 1);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(true);
+      const fallback = await started;
+      expect(fallback.get("buzz.agents.v1")).toBe("records");
+
+      answer();
+      await vi.runAllTimersAsync();
+      expect(local.getItem("buzz.agents.v1")).toBe("records");
+      expect(native.saved.has(MOVED_KEY)).toBe(false);
+      await expect(
+        executionStorage(fallback).add("buzz.agent.execution.v1:aa", '"local"'),
+      ).rejects.toThrow("Native agent storage is unavailable");
+    } finally {
+      error.mockRestore();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  },
+);
 
 it("saves each write in order, and a failed write does not stop later ones", async () => {
   const native = files();

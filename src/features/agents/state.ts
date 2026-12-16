@@ -136,7 +136,7 @@ export const MOVED_KEY = "buzz.agents.state-moved.v1";
 export async function loadAgentStorage(
   local: Storage = globalThis.localStorage,
   files: Native | undefined = isTauri() ? native : undefined,
-  timeoutMs = 15_000,
+  timeoutMs = 60_000,
 ): Promise<AgentStore> {
   loaded = undefined;
   recovered = undefined;

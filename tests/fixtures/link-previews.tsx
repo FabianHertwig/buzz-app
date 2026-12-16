@@ -151,7 +151,6 @@ const webPreviews: PluginModule = {
       matches: wantsCard,
       order: 100,
       drafts: true,
-      rail: true,
       // Stands in for the host, which offers removal only on messages the
       // viewer may edit and refuses one it can't publish.
       component: (props) => (
@@ -198,25 +197,21 @@ const siteOverride: PluginModule = {
     });
   },
 };
-// Two cards that draw taller than the small slot, one opted into the rail.
+// A card that draws taller than the small slot.
 const tallCards: PluginModule = {
   inject: ["conversation"],
   apply(ctx) {
-    for (const rail of [true, false]) {
-      const id = rail ? "rail" : "free";
-      ctx.conversation.registerLinkPreview({
-        id,
-        title: `Tall ${id} card`,
-        matches: (url) => url.startsWith(`https://${id}.example.org/`),
-        order: 0,
-        ...(rail ? { rail: true } : {}),
-        component: ({ url }) => (
-          <div data-tall-card={id} style={{ height: 120, width: 200 }}>
-            {url}
-          </div>
-        ),
-      });
-    }
+    ctx.conversation.registerLinkPreview({
+      id: "tall",
+      title: "Tall card",
+      matches: (url) => url.startsWith("https://tall.example.org/"),
+      order: 0,
+      component: ({ url }) => (
+        <div data-tall-card style={{ height: 120, width: 200 }}>
+          {url}
+        </div>
+      ),
+    });
   },
 };
 const modules: Record<string, PluginModule> = {
@@ -297,10 +292,7 @@ const rows = [
     "late",
     "Drawn out of order: https://late.example.org/ https://f.example.org/ https://g.example.org/ https://h.example.org/",
   ),
-  message(
-    "tall",
-    "Tall cards: https://rail.example.org/card https://free.example.org/card",
-  ),
+  message("tall", "Tall card: https://tall.example.org/card"),
   {
     ...message("attached", "Notes: https://notes.example.org/"),
     attachments: [

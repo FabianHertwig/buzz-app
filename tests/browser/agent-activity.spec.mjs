@@ -570,6 +570,9 @@ test.describe("thread activity", () => {
     ).toContainText("Thread work finished");
     await expect(marker).toHaveCount(0);
     await expect(threadTrigger).toHaveCount(0);
+    // The completed channel-wide turns lit the marker; wait for them to clear
+    // so the pulses below, not stale turns, must light it.
+    await expect(marker).toHaveCount(0);
     // A thread reply also quiets the agent's channel-level typing for two
     // seconds, so channel work shows from its first pulse after that.
     await expect(async () => {

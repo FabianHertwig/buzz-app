@@ -293,8 +293,10 @@ if that desktop app is up and running.
   page, so the site sees your IP. A message previews its first five such
   links; the rest stay plain links. A message's images and videos come first,
   in one or two rows at a fixed height, with a "+N" on the last one for any
-  that don't fit; a video there plays where it is. Its files and voice notes
-  follow in one row, and its link cards come last in that row.
+  that don't fit; a video there plays where it is. Its files, voice notes and
+  plugin cards, including a shared agent's card, follow in one row, and its
+  link cards come last in that row. Each card has a fixed size, and a plugin
+  card that draws taller is cut off at the card's edge.
   A page with no description or image, such as a sign-in wall, gets a card
   only when no other link in the message has a fuller one.
   Turn it off in **Settings → Plugins**. A preview plugin can offer a × that

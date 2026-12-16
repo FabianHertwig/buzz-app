@@ -198,8 +198,8 @@ export type Conversation = {
     MessageBody: (props: MessageBodyProps) => ReactNode;
     /** The host's card for a preview rail's small slot: an optional tile, a
      * title, a caption, an optional status pill with `statusTone` and one
-     * action. A link preview renderer
-     * that sets `rail` can draw it to look like the host's own cards.
+     * action. A link preview renderer can draw it to look like the host's own
+     * cards.
      * Buzz 1.0.16 and later; set `minBuzzVersion` rather than checking. */
     SmallCard: (props: SmallCardProps) => ReactNode;
     /** Controlled native reply grouping for caller-owned retained readers. */
