@@ -1,5 +1,6 @@
 import { ARTIFACT_KIND } from "../agents/agent-config-artifacts";
 import { getLogger, setLogLevel } from "../developer/logging";
+import { runtimePerformance } from "../developer/runtime-performance";
 import {
   verifyEvent,
   type EventTemplate,
@@ -176,6 +177,151 @@ describe("native live verification", () => {
     assert.exists(route);
     return route;
   };
+
+  it("reports page intake and view work in separate windows across native verification", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    vi.stubGlobal(
+      "document",
+      Object.assign(new EventTarget(), { hidden: false }),
+    );
+    const lifetime = new AbortController();
+    const capture = () =>
+      runtimePerformance.capture(1000, () => () => {}, [lifetime.signal]);
+    const host = gate();
+    const h = setup([], undefined, undefined, undefined, host.check);
+    const relay = keypair();
+    const wire = scriptedTransport(h.key.pubkey, relay.pubkey);
+    const owner = createRelaySession({
+      ...wire.transport,
+      subscribe(callbacks) {
+        h.callbacks.receive.mockImplementation(callbacks.receive);
+        h.callbacks.state.mockImplementation(callbacks.state);
+        return h.owner;
+      },
+    });
+    try {
+      h.callbacks.receive([roster(relay, "a", [h.key.pubkey])]);
+      await h.first.auth();
+      const route = channelRequest(h.first);
+      const view = owner.session.observe(
+        [{ kinds: [9], "#h": ["a"], limit: 10 }],
+        {
+          passive: true,
+        },
+      );
+      const listener = vi.fn();
+      view.subscribe(listener);
+      const first = message(h.key, "a", "example body", 1700000000);
+      owner.session.thread("a", first.id);
+
+      const intake = capture();
+      void intake.catch(() => {});
+      const pending = h.first.receive(["EVENT", route[1], first]);
+      await vi.waitFor(() => expect(host.check).toHaveBeenCalledOnce());
+      await vi.advanceTimersByTimeAsync(1000);
+      const before = await intake;
+      expect(before.timeLedger.valid).toBe(true);
+      expect(before.timeLedger.groups).toMatchObject({
+        "relay.frame": { count: 1 },
+        "relay.prepare": { count: 1 },
+      });
+      expect(before.timeLedger.groups["relay.deliver"]).toBeUndefined();
+      expect(before.tallies["relay.intake"]).toEqual({
+        batches: 1,
+        frames: 1,
+        queued: 1,
+      });
+      expect(view.snapshot().events).toEqual([]);
+
+      const apply = capture();
+      void apply.catch(() => {});
+      host.release();
+      await pending;
+      expect(view.snapshot().events).toMatchObject([{ id: first.id }]);
+      expect(listener).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1000);
+      const after = await apply;
+      expect(after.timeLedger.valid).toBe(true);
+      expect(after.timeLedger.groups).toMatchObject({
+        "relay.deliver": { count: 1 },
+        "relay.apply": { count: 1 },
+        "events.reconcile.acceptors.recent": { count: 1 },
+        "events.reconcile.views": { count: 1 },
+        "access.local": { count: expect.any(Number) },
+        "view.observed": { count: 1 },
+        "view.observed.match": { count: 1 },
+        "view.observed.merge": { count: 1 },
+        "view.observed.retain": { count: 1 },
+        "view.refilter": { count: 1 },
+        "view.thread": { count: 1 },
+        "view.listeners": { count: 1 },
+      });
+      expect(after.missing).toEqual(
+        expect.arrayContaining(["relay.queueWait", "relay.transport"]),
+      );
+      expect(after.missing).not.toContain("relay.apply");
+      expect(after.tallies["view.observed"]).toMatchObject({
+        events: 1,
+        matched: 1,
+      });
+      expect(JSON.stringify(after)).not.toContain(first.content);
+      expect(JSON.stringify(after)).not.toContain(first.id);
+
+      // The relay already reads clocks and updates maps. Count only calls
+      // made by the recorder during this recording-off delivery.
+      const clock = vi.spyOn(performance, "now");
+      const mapSet = vi.spyOn(Map.prototype, "set");
+      let clockReads = 0;
+      let mapWrites = 0;
+      const measure =
+        <Args extends unknown[], Result>(method: (...args: Args) => Result) =>
+        (...args: Args) => {
+          const reads = clock.mock.calls.length;
+          const writes = mapSet.mock.calls.length;
+          const result = method(...args);
+          clockReads += clock.mock.calls.length - reads;
+          mapWrites += mapSet.mock.calls.length - writes;
+          return result;
+        };
+      const begin = measure(runtimePerformance.begin);
+      vi.spyOn(runtimePerformance, "begin").mockImplementation(begin);
+      const end = measure(runtimePerformance.end);
+      vi.spyOn(runtimePerformance, "end").mockImplementation(end);
+      const tally = measure(runtimePerformance.tally);
+      vi.spyOn(runtimePerformance, "tally").mockImplementation(tally);
+      const tallyMax = measure(runtimePerformance.tallyMax);
+      vi.spyOn(runtimePerformance, "tallyMax").mockImplementation(tallyMax);
+      try {
+        const second = message(h.key, "a", "second example body", 1700000001);
+        await h.first.receive(["EVENT", route[1], second]);
+        expect(view.snapshot().events).toMatchObject([
+          { id: second.id },
+          { id: first.id },
+        ]);
+        expect(clockReads).toBe(0);
+        expect(mapWrites).toBe(0);
+        expect(
+          vi
+            .mocked(runtimePerformance.begin)
+            .mock.results.every((result) => result.value === undefined),
+        ).toBe(true);
+      } finally {
+        vi.mocked(runtimePerformance.tallyMax).mockRestore();
+        vi.mocked(runtimePerformance.tally).mockRestore();
+        vi.mocked(runtimePerformance.end).mockRestore();
+        vi.mocked(runtimePerformance.begin).mockRestore();
+        mapSet.mockRestore();
+        clock.mockRestore();
+      }
+    } finally {
+      lifetime.abort();
+      host.release();
+      owner.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
 
   it("batches a burst without JS signatures and delivers valid events before EOSE and CLOSED", async () => {
     const host = gate();

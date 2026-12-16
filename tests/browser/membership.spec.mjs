@@ -45,7 +45,7 @@ async function openMessages(page, app) {
 test("Channels renders grouped history and live membership without turning activity into messages", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await openMessages(page, app);
   await page.getByRole("button", { name: "Alpha", exact: true }).click();
   const feed = page.getByRole("region", { name: "Channel message history" });
@@ -108,13 +108,6 @@ test("Channels renders grouped history and live membership without turning activ
         filter["#h"]?.includes("alpha"),
     ),
   ).toBe(true);
-  await groups
-    .first()
-    .screenshot({ path: testInfo.outputPath("grouped-members.png") });
-  await testInfo.attach("grouped-members", {
-    path: testInfo.outputPath("grouped-members.png"),
-    contentType: "image/png",
-  });
   // The real stream subscriber/filter/session must deliver additions and departures.
   await expect.poll(() => app.relay.hasRoute("primary", "alpha")).toBe(true);
   app.membership("member_joined", 0, 0);
@@ -133,9 +126,6 @@ test("Channels renders grouped history and live membership without turning activ
     "title",
     /Pinky was removed by you/,
   );
-  await groups.last().screenshot({
-    path: testInfo.outputPath("latest-membership-change.png"),
-  });
   app.membership("member_joined", 0, -1, true);
   // Place a genuine message after the forgery: seeing it proves the batch was processed.
   const after = app.append("primary", "alpha", "After membership activity");
@@ -412,7 +402,7 @@ test("a revisit without saved geometry paints measured rows while late notices l
 const burstTest = test.extend({ membershipBurst: 600 });
 burstTest(
   "a join burst longer than a page shows the newest messages first, then its joins",
-  async ({ page, app }, testInfo) => {
+  async ({ page, app }) => {
     await openMessages(page, app);
     await page.getByRole("button", { name: "Alpha", exact: true }).click();
     const feed = page.getByRole("region", { name: "Channel message history" });
@@ -457,9 +447,6 @@ burstTest(
     await expect(people.getByRole("listitem").first()).toHaveText("Pinky");
     await expect(people.getByRole("listitem").nth(1)).toHaveText("Brain");
     await people.hover();
-    await page.screenshot({
-      path: testInfo.outputPath("membership-people.png"),
-    });
     await page.mouse.wheel(0, 100000);
     await expect(people.getByRole("listitem").last()).toBeInViewport();
     await page.keyboard.press("Escape");
@@ -497,16 +484,7 @@ burstTest(
         }),
       )
       .toBe(true);
-    await page.screenshot({
-      path: testInfo.outputPath("membership-people-narrow-dark.png"),
-    });
     await page.keyboard.press("Escape");
     await expect(popup).toHaveCount(0);
-
-    await page.screenshot({ path: testInfo.outputPath("join-burst.png") });
-    await testInfo.attach("join-burst", {
-      path: testInfo.outputPath("join-burst.png"),
-      contentType: "image/png",
-    });
   },
 );

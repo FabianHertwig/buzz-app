@@ -903,9 +903,6 @@ test("message actions reveal, copy, restore focus and reply across responsive la
     await expect(menu).toHaveCount(0);
     await expect(trigger).toBeFocused();
   }
-  await page.screenshot({
-    path: test.info().outputPath("message-actions-narrow.png"),
-  });
 });
 
 // Browser-only: jsdom has neither CSS animations nor native popovers. An arrow

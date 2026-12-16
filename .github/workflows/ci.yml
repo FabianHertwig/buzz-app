@@ -557,7 +557,7 @@ jobs:
       - name: Functional journeys
         env:
           # Keep two workers on the standard runners used by main, bots and forks.
-          BUZZ_BROWSER_WORKERS: ${{ matrix.runner_class == 'large' && '3' || '2' }}
+          BUZZ_BROWSER_WORKERS: ${{ matrix.runner_class == 'large' && '4' || '2' }}
           PLAYWRIGHT_JSON_OUTPUT_FILE: test-results/browser/ci-report.json
         run: ./bin/node scripts/ci-test-report.mjs kind=playwright report=test-results/browser/ci-report.json evidence=test-results/browser/ci-timing.json title="Browser journeys (${{ matrix.engine }}, ${{ matrix.shard }}/${{ matrix.shards }})" -- ./bin/pnpm test:browser:ci --project ${{ matrix.engine }} --no-deps --shard=${{ matrix.shard }}/${{ matrix.shards }} --reporter=list,json
       - name: Browser evidence

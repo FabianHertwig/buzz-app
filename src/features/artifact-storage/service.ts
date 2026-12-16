@@ -19,6 +19,8 @@ export type OpenArtifactCollection = Readonly<{
   definition: ArtifactCollectionDefinition;
   collection: HostArtifactCollection;
   signal: AbortSignal;
+  /** Keeps host work alive after the plugin closes its handle. */
+  retain(): () => void;
 }>;
 declare module "@deepseek-ai/cordis" {
   interface Context {
@@ -66,12 +68,22 @@ export class ArtifactStorageService extends Service implements ArtifactStorage {
     const controller = new AbortController();
     let unsubscribe: (() => void) | undefined;
     let removeEffect: (() => void) | undefined;
+    const subscriptions = new Set<() => void>();
+    let holds = 0;
     const close = () => {
       if (controller.signal.aborted) return;
       controller.abort();
       unsubscribe?.();
-      collection.close();
+      for (const stop of subscriptions) stop();
+      subscriptions.clear();
+      if (!holds) collection.close();
       removeEffect?.();
+    };
+    const retain = () => {
+      holds++;
+      return () => {
+        if (--holds === 0 && controller.signal.aborted) collection.close();
+      };
     };
     const valid = () => {
       const now = capture();
@@ -90,6 +102,12 @@ export class ArtifactStorageService extends Service implements ArtifactStorage {
       const result = await operation;
       valid();
       return result;
+    };
+    const ownSubscription = (stop: () => void) => {
+      subscriptions.add(stop);
+      return () => {
+        if (subscriptions.delete(stop)) stop();
+      };
     };
     const facade: ArtifactCollection = {
       scope: collection.scope,
@@ -115,11 +133,19 @@ export class ArtifactStorageService extends Service implements ArtifactStorage {
       },
       subscribe(listener) {
         valid();
-        return collection.subscribe(listener);
+        return ownSubscription(
+          collection.subscribe(() => {
+            if (!controller.signal.aborted) listener();
+          }),
+        );
       },
       subscribeChanges(listener) {
         valid();
-        return collection.subscribeChanges(listener);
+        return ownSubscription(
+          collection.subscribeChanges((change) => {
+            if (!controller.signal.aborted) listener(change);
+          }),
+        );
       },
       preferences: {
         get(id) {
@@ -150,6 +176,7 @@ export class ArtifactStorageService extends Service implements ArtifactStorage {
         definition,
         collection,
         signal: controller.signal,
+        retain,
       });
     return facade;
   }

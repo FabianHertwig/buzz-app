@@ -43,6 +43,7 @@ import {
 } from "../../features/relay/channel-details-protocol";
 import { Switch } from "../../shared/design-system/ui/Switch";
 import { DEFAULT_TEMPORARY_CHANNEL_TTL_SECONDS } from "../../features/relay/channel-writes";
+import { newChannelsPrivatePreference } from "../../features/channels/new-channel-privacy-preference";
 import styles from "./CreateChannelDialog.module.css";
 
 export type CreateChannelInput = ChannelCreationInput;
@@ -114,7 +115,10 @@ function OpenCreateChannelDialog({
   const [temporaryTtl, setTemporaryTtl] = useState(
     DEFAULT_TEMPORARY_CHANNEL_TTL_SECONDS,
   );
-  const [privateDefault, setPrivateDefault] = useState(privateOnly);
+  // Read once per opening: changing the setting mid-edit never flips a draft.
+  const [privateDefault, setPrivateDefault] = useState(
+    () => privateOnly || newChannelsPrivatePreference(),
+  );
   const [privatePreference, setPrivateChannel] = useState<boolean>();
   const privateChannel = privateOnly || (privatePreference ?? privateDefault);
   useEffect(() => {

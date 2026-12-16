@@ -67,6 +67,7 @@ import {
 import { useChannelIdentityNames } from "../identity-names/react";
 import { Button } from "../../shared/design-system/ui/Button";
 import { ReplySummary } from "./ReplySummary";
+import type { Presence } from "../presence/presence";
 import { usePresenceStatus } from "../presence/react";
 import { UserStatusDisplay } from "../user-status/StatusDisplay";
 import {
@@ -75,7 +76,10 @@ import {
   useMessageDensity,
 } from "../../shared/theme/message-density";
 import { useLocalDay } from "../../shared/use-local-day";
-import { IconButton } from "../../shared/design-system/ui/IconButton";
+import {
+  IconButton,
+  type IconButtonProps,
+} from "../../shared/design-system/ui/IconButton";
 import {
   memo,
   useMemo,
@@ -87,6 +91,7 @@ import {
   useCallback,
   useSyncExternalStore,
   useContext,
+  type ComponentProps,
   type ReactNode,
   type ReactElement,
   type RefObject,
@@ -367,6 +372,89 @@ const FullMessageRow = memo(function MessageRow(props: MessageContentProps) {
     <MessageRowContent {...props} />
   );
 });
+type AvatarLook = {
+  picture: string | undefined;
+  name: string;
+  shape: "circle" | "squircle";
+};
+
+/** Owns the presence subscription, so a status change re-renders the avatar
+ * rather than the whole row. */
+function PresenceAvatar({
+  presence,
+  pubkey,
+  picture,
+  name,
+  size,
+  shape,
+}: AvatarLook & {
+  presence: Presence | undefined;
+  pubkey: string;
+  size: NonNullable<ComponentProps<typeof Avatar>["size"]>;
+}) {
+  const status = usePresenceStatus(presence, pubkey);
+  return (
+    <Avatar
+      src={picture}
+      alt={
+        status === "unknown"
+          ? ""
+          : shape === "squircle"
+            ? "Agent"
+            : `${name} avatar`
+      }
+      fallback={name}
+      size={size}
+      shape={shape}
+      statusBadge={status === "unknown" ? undefined : status}
+    />
+  );
+}
+
+/** The profile avatar button, subscribed to presence like {@link PresenceAvatar}. */
+function PresenceAvatarButton({
+  presence,
+  pubkey,
+  picture,
+  name,
+  avatarSize,
+  avatarShape,
+  ...button
+}: Omit<IconButtonProps, "icon" | "emoji" | "aria-describedby"> & {
+  presence: Presence | undefined;
+  pubkey: string;
+  picture: string | undefined;
+  name: string;
+  avatarSize: NonNullable<ComponentProps<typeof Avatar>["size"]>;
+  avatarShape: AvatarLook["shape"];
+}) {
+  const status = usePresenceStatus(presence, pubkey);
+  const presenceId = useId();
+  return (
+    <IconButton
+      {...button}
+      aria-describedby={status !== "unknown" ? presenceId : undefined}
+      icon={
+        <>
+          <Avatar
+            src={picture}
+            alt=""
+            fallback={name}
+            size={avatarSize}
+            shape={avatarShape}
+            statusBadge={status === "unknown" ? undefined : status}
+          />
+          {status !== "unknown" && (
+            <span className="sr-only select-none" id={presenceId}>
+              Presence: {status}
+            </span>
+          )}
+        </>
+      }
+    />
+  );
+}
+
 function MessageRowContent({
   row,
   broadcastRoot,
@@ -697,13 +785,8 @@ function MessageRowContent({
     row.agentEnvelope || agentPubkeys?.has(row.authorId) || profile?.isAgent
       ? "squircle"
       : "circle";
-  const presence = usePresenceStatus(
-    !row.workflowOwnerId && avatarShape === "squircle"
-      ? session?.presence
-      : undefined,
-    row.authorId,
-  );
   const agentAuthor = !row.workflowOwnerId && avatarShape === "squircle";
+  const presenceSource = agentAuthor ? session?.presence : undefined;
   const latestDetails = latest && row.audience === "details";
   const owner = useProfileOwner(
     session,
@@ -720,7 +803,6 @@ function MessageRowContent({
     !owner.profile.nameIsFallback
       ? `${resolveName(owner.id, owner.profile.name)}’s agent`
       : undefined;
-  const presenceId = useId();
   const shown = shownRow ?? row;
   const timeReply =
     shown.diff || bodyContent != null
@@ -1285,7 +1367,9 @@ function MessageRowContent({
         if (!focused) setAvatarFocused(false);
       }}
       trigger={
-        <IconButton
+        <PresenceAvatarButton
+          presence={presenceSource}
+          pubkey={row.authorId}
           size={
             avatarSize === "xlarge"
               ? "lg"
@@ -1295,42 +1379,22 @@ function MessageRowContent({
           }
           shape="round"
           aria-label={`View ${name} profile`}
-          aria-describedby={presence !== "unknown" ? presenceId : undefined}
-          icon={
-            <>
-              <Avatar
-                src={picture}
-                alt=""
-                fallback={name}
-                size={avatarSize}
-                shape={avatarShape}
-                statusBadge={presence === "unknown" ? undefined : presence}
-              />
-              {presence !== "unknown" && (
-                <span className="sr-only select-none" id={presenceId}>
-                  Presence: {presence}
-                </span>
-              )}
-            </>
-          }
+          picture={picture}
+          name={name}
+          avatarSize={avatarSize}
+          avatarShape={avatarShape}
         />
       }
     />
   ) : (
     <span className={styles.nestedAvatar}>
-      <Avatar
-        src={picture}
-        alt={
-          presence === "unknown"
-            ? ""
-            : avatarShape === "squircle"
-              ? "Agent"
-              : `${name} avatar`
-        }
-        fallback={name}
+      <PresenceAvatar
+        presence={presenceSource}
+        pubkey={row.authorId}
+        picture={picture}
+        name={name}
         size={avatarSize}
         shape={avatarShape}
-        statusBadge={presence === "unknown" ? undefined : presence}
       />
     </span>
   );

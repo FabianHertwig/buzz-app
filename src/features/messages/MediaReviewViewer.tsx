@@ -15,6 +15,8 @@ import { Checkbox } from "../../shared/design-system/ui/Checkbox";
 import { Button } from "../../shared/design-system/ui/Button";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import {
+  memo,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -355,15 +357,20 @@ function ReviewShell({
   const videoCount = mediaAttachments.filter(
     (item) => item.kind === "video",
   ).length;
-  const timecodeApplies = (row: ChannelMessage) => {
-    if (row.mediaTargetUrl) return row.mediaTargetUrl === attachment.url;
-    if (videoCount === 1) return true;
-    // Older timed replies were always rooted at the thread, so their exact
-    // gallery target cannot be recovered. Preserve their previous broad
-    // visibility instead of hiding them from reply-owned videos.
-    if (row.replyParentId === rootId) return true;
-    return row.replyParentId === attachmentOwner?.id;
-  };
+  const ownerId = attachmentOwner?.id;
+  // Stable across playback ticks, so the comment list below can skip them.
+  const timecodeApplies = useCallback(
+    (row: ChannelMessage) => {
+      if (row.mediaTargetUrl) return row.mediaTargetUrl === attachment.url;
+      if (videoCount === 1) return true;
+      // Older timed replies were always rooted at the thread, so their exact
+      // gallery target cannot be recovered. Preserve their previous broad
+      // visibility instead of hiding them from reply-owned videos.
+      if (row.replyParentId === rootId) return true;
+      return row.replyParentId === ownerId;
+    },
+    [attachment.url, videoCount, rootId, ownerId],
+  );
   const markers = timecodesSeekable
     ? replies.flatMap((row) => {
         const parsed = parseMediaTimeReply(row.forward?.note ?? row.content);
@@ -442,7 +449,8 @@ function ReviewShell({
     else element.addEventListener("loadedmetadata", apply, { once: true });
     return () => element.removeEventListener("loadedmetadata", apply);
   }, [attachment.url, attachment.kind, initialTime, selectionRequest]);
-  const seek = (seconds: number) => {
+  // Stable: only refs and a state setter, so playback ticks don't reach the list.
+  const seek = useCallback((seconds: number) => {
     if (!video.current) return;
     const duration = video.current.duration;
     video.current.currentTime = Math.max(
@@ -452,7 +460,7 @@ function ReviewShell({
     setCurrentTime(video.current.currentTime);
     video.current.dispatchEvent(new Event("timeupdate"));
     void video.current.play().catch(() => {});
-  };
+  }, []);
   return (
     <MediaReviewFrame
       title={mediaTitle}
@@ -703,7 +711,7 @@ function ReviewShell({
   );
 }
 
-function ReviewComments({
+const ReviewComments = memo(function ReviewComments({
   channelId,
   threadRootId,
   attachmentOwnerId,
@@ -1162,4 +1170,4 @@ function ReviewComments({
       </section>
     </LinkThreadTabContext>
   );
-}
+});

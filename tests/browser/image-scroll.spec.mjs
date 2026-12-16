@@ -262,7 +262,6 @@ test("blurhash visibility, decode swap, failure and retired source lifetimes", a
           ),
         ),
     ).toBe(true);
-    await page.screenshot({ path: testInfo.outputPath("held-blurhash.png") });
     await releaseDecode(page, "first");
     await shown(page);
     // The decoded original owns its frame; transparency never exposes old colors.
@@ -280,9 +279,6 @@ test("blurhash visibility, decode swap, failure and retired source lifetimes", a
       "background-color",
       "rgba(0, 0, 0, 0)",
     );
-    await page.screenshot({
-      path: testInfo.outputPath("transparent-original.png"),
-    });
     await page.getByRole("button", { name: "Retarget", exact: true }).click();
     await waiting(page, "next");
     await expect(frame(page).locator("img")).toHaveCSS("visibility", "hidden");

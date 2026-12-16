@@ -99,6 +99,7 @@ const api = {
       definition,
       collection,
       signal: controller.signal,
+      retain: () => () => {},
     });
   },
   checkpoint(name: string) {

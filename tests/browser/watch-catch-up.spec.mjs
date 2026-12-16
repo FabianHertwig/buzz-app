@@ -20,7 +20,7 @@ test.use({
 test("watch catch-up survives one rejected history read and shows recovery in Attention", async ({
   page,
   app,
-}, info) => {
+}) => {
   await page.clock.install();
   await page.goto(app.origin);
   await openPage(page, "Agents");
@@ -160,9 +160,6 @@ test("watch catch-up survives one rejected history read and shows recovery in At
     });
     await expect(activity).toContainText("Healthy history marker");
     await expect(activity).not.toContainText("Blocked history marker");
-    await page.screenshot({
-      path: info.outputPath("healthy-during-history-error.png"),
-    });
     failing = false;
     await page.clock.setFixedTime((stamp + 103) * 1000);
     await expect
@@ -179,7 +176,6 @@ test("watch catch-up survives one rejected history read and shows recovery in At
       )
       .toEqual([]);
     await expect(activity.getByRole("listitem")).toHaveCount(2);
-    await page.screenshot({ path: info.outputPath("history-recovered.png") });
   } finally {
     await page.unroute("**/api/relay/**/query", rejectHistory);
     await page.evaluate(() => window.stopHistoryStatus?.());

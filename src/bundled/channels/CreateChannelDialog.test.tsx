@@ -23,6 +23,7 @@ import {
   workspaceCanvas,
 } from "../../features/solo/workspace";
 import type { KitEntry } from "../../features/channel-templates/model";
+import { setNewChannelsPrivatePreference } from "../../features/channels/new-channel-privacy-preference";
 import { CreateChannelDialog } from "./CreateChannelDialog";
 
 let store = createRelaySession(null);
@@ -110,32 +111,36 @@ it.each([false, true])(
   },
 );
 
-it("creates a private channel when shared creation is restricted", async () => {
-  const user = userEvent.setup();
-  const onCreate = vi.fn(async () => {});
-  render(
-    <CreateChannelDialog
-      {...setupProps()}
-      open
-      sharedCreation={{
-        allowed: false,
-        reason: "Shared creation is restricted.",
-      }}
-      onOpenChange={() => {}}
-      onCreate={onCreate}
-    />,
-  );
-  const privacy = screen.getByRole("switch", { name: "Private" });
-  expect(privacy).toBeChecked();
-  expect(privacy).toHaveAttribute("aria-disabled", "true");
-  await user.click(privacy);
-  await user.type(screen.getByRole("textbox", { name: "Name" }), "Notes");
-  await user.click(screen.getByRole("button", { name: "Create channel" }));
-  expect(onCreate).toHaveBeenCalledExactlyOnceWith({
-    name: "Notes",
-    visibility: "private",
-  });
-});
+it.each([false, true])(
+  "creates a private channel when shared creation is restricted (private preference %s)",
+  async (preference) => {
+    setNewChannelsPrivatePreference(preference);
+    const user = userEvent.setup();
+    const onCreate = vi.fn(async () => {});
+    render(
+      <CreateChannelDialog
+        {...setupProps()}
+        open
+        sharedCreation={{
+          allowed: false,
+          reason: "Shared creation is restricted.",
+        }}
+        onOpenChange={() => {}}
+        onCreate={onCreate}
+      />,
+    );
+    const privacy = screen.getByRole("switch", { name: "Private" });
+    expect(privacy).toBeChecked();
+    expect(privacy).toHaveAttribute("aria-disabled", "true");
+    await user.click(privacy);
+    await user.type(screen.getByRole("textbox", { name: "Name" }), "Notes");
+    await user.click(screen.getByRole("button", { name: "Create channel" }));
+    expect(onCreate).toHaveBeenCalledExactlyOnceWith({
+      name: "Notes",
+      visibility: "private",
+    });
+  },
+);
 
 it("keeps a private draft private when shared creation becomes allowed", async () => {
   const user = userEvent.setup();
@@ -159,6 +164,72 @@ it("keeps a private draft private when shared creation becomes allowed", async (
     name: "Notes",
     visibility: "private",
   });
+});
+
+it("returns a public override to private when shared creation is lost and keeps it until a fresh choice", async () => {
+  setNewChannelsPrivatePreference(true);
+  const user = userEvent.setup();
+  const onCreate = vi.fn(async () => {});
+  const props = {
+    ...setupProps(),
+    open: true,
+    onOpenChange: () => {},
+    onCreate,
+  };
+  const { rerender } = render(
+    <CreateChannelDialog {...props} sharedCreation={{ allowed: true }} />,
+  );
+  await user.click(screen.getByRole("switch", { name: "Private" }));
+  await user.click(screen.getByRole("button", { name: "Continue" }));
+  expect(screen.getByRole("switch", { name: "Private" })).not.toBeChecked();
+  await user.click(screen.getByRole("switch", { name: "Private" }));
+  expect(screen.getByRole("dialog")).toHaveAccessibleName(
+    "Make channel private?",
+  );
+  rerender(
+    <CreateChannelDialog {...props} sharedCreation={{ allowed: false }} />,
+  );
+  expect(screen.getByRole("dialog")).toHaveAccessibleName("Create a channel");
+  const locked = screen.getByRole("switch", { name: "Private" });
+  expect(locked).toBeChecked();
+  expect(locked).toHaveAttribute("aria-disabled", "true");
+  rerender(
+    <CreateChannelDialog {...props} sharedCreation={{ allowed: true }} />,
+  );
+  const privacy = screen.getByRole("switch", { name: "Private" });
+  expect(privacy).toBeChecked();
+  expect(privacy).not.toHaveAttribute("aria-disabled");
+  await user.click(privacy);
+  expect(screen.getByRole("dialog")).toHaveAccessibleName(
+    "Make channel public?",
+  );
+  await user.click(screen.getByRole("button", { name: "Continue" }));
+  await user.type(screen.getByRole("textbox", { name: "Name" }), "Notes");
+  await user.click(screen.getByRole("button", { name: "Create channel" }));
+  expect(onCreate).toHaveBeenCalledExactlyOnceWith({
+    name: "Notes",
+    visibility: "open",
+  });
+});
+
+it("reads the private preference afresh on each opening", async () => {
+  const user = userEvent.setup();
+  const props = {
+    ...setupProps(),
+    open: true,
+    onOpenChange: vi.fn(),
+    onCreate: vi.fn(async () => {}),
+  };
+  const view = render(<CreateChannelDialog {...props} />);
+  expect(screen.getByRole("switch", { name: "Private" })).not.toBeChecked();
+  act(() => setNewChannelsPrivatePreference(true));
+  await user.type(screen.getByRole("textbox", { name: "Name" }), "Notes");
+  expect(screen.getByRole("switch", { name: "Private" })).not.toBeChecked();
+  view.rerender(<CreateChannelDialog {...props} open={false} />);
+  view.rerender(<CreateChannelDialog {...props} />);
+  expect(screen.getByRole("switch", { name: "Private" })).toBeChecked();
+  await user.keyboard("{Escape}");
+  expect(props.onOpenChange).toHaveBeenCalledWith(false);
 });
 
 it("shows description immediately with Name focused and creates an ongoing open channel", async () => {
@@ -245,6 +316,66 @@ it("creates a private temporary channel and reports a rejected request", async (
   expect(onOpenChange).not.toHaveBeenCalled();
   expect(screen.getByRole("radio", { name: /Temporary/ })).toBeChecked();
   expect(screen.getByRole("switch", { name: "Private" })).toBeChecked();
+});
+
+it("starts private when new channels default to private", async () => {
+  setNewChannelsPrivatePreference(true);
+  const user = userEvent.setup();
+  const onCreate = vi.fn(async () => {});
+  const onOpenChange = vi.fn();
+  render(
+    <CreateChannelDialog
+      {...setupProps()}
+      open
+      onOpenChange={onOpenChange}
+      onCreate={onCreate}
+    />,
+  );
+  expect(screen.getByRole("switch", { name: "Private" })).toBeChecked();
+  // An untouched private default is not a draft to discard.
+  await user.keyboard("{Escape}");
+  expect(onOpenChange).toHaveBeenCalledWith(false);
+  await user.type(screen.getByRole("textbox", { name: "Name" }), "legal");
+  await user.click(screen.getByRole("button", { name: "Create channel" }));
+  await waitFor(() =>
+    expect(onCreate).toHaveBeenCalledWith({
+      name: "legal",
+      visibility: "private",
+    }),
+  );
+});
+
+it("keeps a private draft until the creator confirms a public override", async () => {
+  setNewChannelsPrivatePreference(true);
+  const user = userEvent.setup();
+  const onCreate = vi.fn(async () => {});
+  render(
+    <CreateChannelDialog
+      {...setupProps()}
+      open
+      onOpenChange={() => {}}
+      onCreate={onCreate}
+    />,
+  );
+  act(() => setNewChannelsPrivatePreference(false));
+  const privacy = screen.getByRole("switch", { name: "Private" });
+  expect(privacy).toBeChecked();
+  await user.click(privacy);
+  expect(
+    screen.getByRole("dialog", { name: "Make channel public?" }),
+  ).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Continue" }));
+  await user.keyboard("{Escape}");
+  await user.click(screen.getByRole("button", { name: "Keep editing" }));
+  await user.type(
+    screen.getByRole("textbox", { name: "Name" }),
+    "public-notes",
+  );
+  await user.click(screen.getByRole("button", { name: "Create channel" }));
+  expect(onCreate).toHaveBeenCalledExactlyOnceWith({
+    name: "public-notes",
+    visibility: "open",
+  });
 });
 
 it("keeps an editable draft after a failed creation, retries it, and forgets it on close", async () => {

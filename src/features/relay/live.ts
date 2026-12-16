@@ -10,6 +10,7 @@ import {
   type VerifiedProfileSink,
 } from "./verified-profile.ts";
 import { getLogger } from "../developer/logging.ts";
+import { runtimePerformance } from "../developer/runtime-performance.ts";
 import { CHANNEL_KINDS } from "./channel-kinds.ts";
 import {
   communityDestination,
@@ -1868,77 +1869,89 @@ export function subscribeRelayTraffic(
           if (!valid()) return;
           const batch = incoming.slice(head, head + VERIFY_BATCH_SIZE);
           const prepared = new Map<unknown[], PreparedEvent>();
-          for (const { data } of batch) {
-            if (data[0] !== "EVENT" || !active(data)) continue;
-            try {
-              prepared.set(data, verify.prepare(data[2]));
-            } catch {
-              // Delivery retains each stream's existing invalid-event policy.
+          runtimePerformance.tally("relay.intake", "batches");
+          runtimePerformance.tally("relay.intake", "frames", batch.length);
+          const preparing = runtimePerformance.begin("relay.prepare");
+          try {
+            for (const { data } of batch) {
+              if (data[0] !== "EVENT" || !active(data)) continue;
+              try {
+                prepared.set(data, verify.prepare(data[2]));
+              } catch {
+                // Delivery retains each stream's existing invalid-event policy.
+              }
             }
+          } finally {
+            runtimePerformance.end(preparing);
           }
           const checked = await verify.settle([...prepared.values()]);
           if (!valid()) return;
-          const events = new Map(
-            [...prepared.keys()].map((data, index) => [data, checked[index]]),
-          );
-          let eventsToDeliver: VerifiedEvent[] = [];
-          let provenance: LiveProvenance | undefined;
-          let previousWire: unknown;
-          let previousChannel: string | undefined;
-          let previousTyping = false;
-          const collect: typeof deliver = (event, source) => {
-            provenance ??= source;
-            eventsToDeliver.push(event);
-          };
-          const flush = () => {
-            if (eventsToDeliver.length)
-              callbacks.receive(eventsToDeliver, provenance);
-            eventsToDeliver = [];
-            provenance = undefined;
-          };
-          // Keep the slice queued through delivery so a callback that closes
-          // the connection cannot move the resume cursor past pending frames.
-          for (const frame of batch) {
-            const { data } = frame;
-            const checked = events.get(data);
-            const wire = data[1] as string;
-            // Chat and typing need no target evidence from the same batch.
-            // Keep their order relative to each other, and flush before any
-            // other frame can change routing or call into the session.
-            const typing = checked?.kind === 20002;
-            const homes =
-              checked &&
-              (typing || [9, 40002, 40008].includes(checked.kind)) &&
-              !syncWires.has(wire)
-                ? checked.tags.filter(([name]) => name === "h")
-                : [];
-            const channel = homes.length === 1 ? homes[0]?.[1] : undefined;
-            if (
-              !channel ||
-              wire !== previousWire ||
-              channel !== previousChannel ||
-              typing !== previousTyping
-            )
-              flush();
+          const delivering = runtimePerformance.begin("relay.deliver");
+          try {
+            const events = new Map(
+              [...prepared.keys()].map((data, index) => [data, checked[index]]),
+            );
+            let eventsToDeliver: VerifiedEvent[] = [];
+            let provenance: LiveProvenance | undefined;
+            let previousWire: unknown;
+            let previousChannel: string | undefined;
+            let previousTyping = false;
+            const collect: typeof deliver = (event, source) => {
+              provenance ??= source;
+              eventsToDeliver.push(event);
+            };
+            const flush = () => {
+              if (eventsToDeliver.length)
+                callbacks.receive(eventsToDeliver, provenance);
+              eventsToDeliver = [];
+              provenance = undefined;
+            };
+            // Keep the slice queued through delivery so a callback that closes
+            // the connection cannot move the resume cursor past pending frames.
+            for (const frame of batch) {
+              const { data } = frame;
+              const checked = events.get(data);
+              const wire = data[1] as string;
+              // Chat and typing need no target evidence from the same batch.
+              // Keep their order relative to each other, and flush before any
+              // other frame can change routing or call into the session.
+              const typing = checked?.kind === 20002;
+              const homes =
+                checked &&
+                (typing || [9, 40002, 40008].includes(checked.kind)) &&
+                !syncWires.has(wire)
+                  ? checked.tags.filter(([name]) => name === "h")
+                  : [];
+              const channel = homes.length === 1 ? homes[0]?.[1] : undefined;
+              if (
+                !channel ||
+                wire !== previousWire ||
+                channel !== previousChannel ||
+                typing !== previousTyping
+              )
+                flush();
+              if (!valid()) return;
+              previousWire = wire;
+              previousChannel = channel;
+              previousTyping = typing;
+              receive(data, checked, channel ? collect : deliver);
+            }
             if (!valid()) return;
-            previousWire = wire;
-            previousChannel = channel;
-            previousTyping = typing;
-            receive(data, checked, channel ? collect : deliver);
-          }
-          if (!valid()) return;
-          flush();
-          if (!valid()) return;
-          for (const frame of batch) {
-            // A callback may have cleared the queue; there is then nothing to drop.
-            if (head < incoming.length) incoming[head++] = spent;
-            incomingBytes -= frame.bytes;
-            pendingSince = incoming[head]?.receivedAt;
-            frame.done();
-          }
-          if (head > 1024 && head * 2 > incoming.length) {
-            incoming.splice(0, head);
-            head = 0;
+            flush();
+            if (!valid()) return;
+            for (const frame of batch) {
+              // A callback may have cleared the queue; there is then nothing to drop.
+              if (head < incoming.length) incoming[head++] = spent;
+              incomingBytes -= frame.bytes;
+              pendingSince = incoming[head]?.receivedAt;
+              frame.done();
+            }
+            if (head > 1024 && head * 2 > incoming.length) {
+              incoming.splice(0, head);
+              head = 0;
+            }
+          } finally {
+            runtimePerformance.end(delivering);
           }
         }
       } catch {
@@ -1948,157 +1961,185 @@ export function subscribeRelayTraffic(
       }
     };
     ws.onmessage = async (event) => {
-      if (!valid()) return;
-      if (authenticated) {
-        // Any frame proves the socket still reaches the relay, as of the tick
-        // before the latest.
-        heard = true;
-        heardAt = provenAt;
-        clearTimeout(deadline);
-      }
-      if (typeof event.data !== "string" || event.data.length > 1024 * 1024) {
-        logSocketFrame(peer, "←", event.data);
-        return;
-      }
-      let data: unknown;
+      // Measure the synchronous page callback up to its first await.
+      let frame = runtimePerformance.begin("relay.frame");
       try {
-        data = JSON.parse(event.data);
-      } catch {
-        logSocketFrame(peer, "←", event.data);
-        return;
-      }
-      logSocketFrame(peer, "←", event.data, data);
-      if (!Array.isArray(data)) return;
-      if (
-        probe &&
-        data[1] === probe &&
-        (data[0] === "EOSE" || data[0] === "CLOSED")
-      ) {
-        if (data[0] === "EOSE") send(["CLOSE", probe]);
-        else if (
-          typeof data[2] === "string" &&
-          data[2].startsWith("rate-limited:")
-        ) {
-          const hint = /retry in (\d+)s$/.exec(data[2]);
-          admission.pause(hint ? Math.min(Number(hint[1]), 86400) : 5);
+        if (!valid()) return;
+        if (authenticated) {
+          // Any frame proves the socket still reaches the relay, as of the tick
+          // before the latest.
+          heard = true;
+          heardAt = provenAt;
+          clearTimeout(deadline);
         }
-        probe = undefined;
-        // An answer past its check's deadline may have been buffered through
-        // a sleep: it proves nothing, so the check asks again.
-        if (checkDeadline && Date.now() - probedAt >= LIVE_CHECK_TIMEOUT_MS) {
-          clearTimeout(checkDeadline);
-          checkDeadline = undefined;
-          live.check?.(true);
+        if (typeof event.data !== "string" || event.data.length > 1024 * 1024) {
+          logSocketFrame(peer, "←", event.data);
           return;
         }
-        answeredAt = probedAt;
-        if (checkDeadline) {
-          clearTimeout(checkDeadline);
-          checkDeadline = undefined;
-          notify();
-        }
-        return;
-      }
-      if (
-        data[0] === "AUTH" &&
-        typeof data[1] === "string" &&
-        !authenticating
-      ) {
-        authenticating = true;
+        let data: unknown;
         try {
-          const auth = await sign({
-            kind: 22242,
-            content: "",
-            created_at: Math.floor(Date.now() / 1000),
-            tags: [
-              ["relay", url],
-              ["challenge", data[1]],
-            ],
-          });
-          if (!valid()) return;
-          if (auth.pubkey !== viewer) {
-            terminal("Live signer does not match viewer", false);
-            return;
-          }
-          authId = auth.id;
-          authSentAt = Date.now();
-          send(["AUTH", auth]);
+          data = JSON.parse(event.data);
         } catch {
-          terminal("Live authentication signing failed");
-        }
-        return;
-      }
-      if (data[0] === "OK" && authId && data[1] === authId && !authenticated) {
-        if (data[2] !== true) {
-          terminal("Relay rejected live authentication");
+          logSocketFrame(peer, "←", event.data);
           return;
         }
-        clearTimeout(deadline);
-        authenticated = true;
-        federated = ws.federated === true;
-        heardAt = provenAt = tickedAt = Date.now();
-        authFailures = 0;
-        policyRecovery = true;
-        renewing = false;
-        connection = "connected";
-        recoveryTimer = setTimeout(recover, LIVE_RECOVERY_INTERVAL);
-        pump();
-        // An AUTH OK buffered across a sleep proves nothing about the network.
-        if (checkOnAuth || Date.now() - authSentAt >= LIVE_AUTH_TIMEOUT_MS) {
-          checkOnAuth = false;
-          live.check?.(true);
-        } else notify();
-        return;
-      }
-      if (data[0] === "OK" && presenceReceipt?.id === data[1]) {
+        logSocketFrame(peer, "←", event.data, data);
+        if (!Array.isArray(data)) return;
         if (
-          data[2] === false &&
-          typeof data[3] === "string" &&
-          data[3].startsWith("rate-limited:")
+          probe &&
+          data[1] === probe &&
+          (data[0] === "EOSE" || data[0] === "CLOSED")
         ) {
-          const hint = /^rate-limited: quota exceeded; retry in (\d+)s$/.exec(
-            data[3],
-          );
-          const seconds = hint ? Number(hint[1]) : 86400;
-          admission.pause(
-            Number.isSafeInteger(seconds) && seconds <= 86400 ? seconds : 86400,
-          );
-        }
-        presenceReceipt?.finish(data[2] === true);
-        return;
-      }
-      if (authenticated && requests.receive(data)) {
-        if (data[2] === false) {
-          const reason = data[3];
-          if (
-            typeof reason === "string" &&
-            reason.startsWith("rate-limited:")
+          if (data[0] === "EOSE") send(["CLOSE", probe]);
+          else if (
+            typeof data[2] === "string" &&
+            data[2].startsWith("rate-limited:")
           ) {
-            const hint = /retry in (\d+)s$/.exec(reason);
+            const hint = /retry in (\d+)s$/.exec(data[2]);
             admission.pause(hint ? Math.min(Number(hint[1]), 86400) : 5);
           }
+          probe = undefined;
+          // An answer past its check's deadline may have been buffered through
+          // a sleep: it proves nothing, so the check asks again.
+          if (checkDeadline && Date.now() - probedAt >= LIVE_CHECK_TIMEOUT_MS) {
+            clearTimeout(checkDeadline);
+            checkDeadline = undefined;
+            live.check?.(true);
+            return;
+          }
+          answeredAt = probedAt;
+          if (checkDeadline) {
+            clearTimeout(checkDeadline);
+            checkDeadline = undefined;
+            notify();
+          }
+          return;
         }
-        return;
+        if (
+          data[0] === "AUTH" &&
+          typeof data[1] === "string" &&
+          !authenticating
+        ) {
+          authenticating = true;
+          try {
+            let signing: ReturnType<typeof sign>;
+            try {
+              signing = sign({
+                kind: 22242,
+                content: "",
+                created_at: Math.floor(Date.now() / 1000),
+                tags: [
+                  ["relay", url],
+                  ["challenge", data[1]],
+                ],
+              });
+            } finally {
+              runtimePerformance.end(frame);
+              frame = undefined;
+            }
+            const auth = await signing;
+            if (!valid()) return;
+            if (auth.pubkey !== viewer) {
+              terminal("Live signer does not match viewer", false);
+              return;
+            }
+            authId = auth.id;
+            authSentAt = Date.now();
+            send(["AUTH", auth]);
+          } catch {
+            terminal("Live authentication signing failed");
+          }
+          return;
+        }
+        if (
+          data[0] === "OK" &&
+          authId &&
+          data[1] === authId &&
+          !authenticated
+        ) {
+          if (data[2] !== true) {
+            terminal("Relay rejected live authentication");
+            return;
+          }
+          clearTimeout(deadline);
+          authenticated = true;
+          federated = ws.federated === true;
+          heardAt = provenAt = tickedAt = Date.now();
+          authFailures = 0;
+          policyRecovery = true;
+          renewing = false;
+          connection = "connected";
+          recoveryTimer = setTimeout(recover, LIVE_RECOVERY_INTERVAL);
+          pump();
+          // An AUTH OK buffered across a sleep proves nothing about the network.
+          if (checkOnAuth || Date.now() - authSentAt >= LIVE_AUTH_TIMEOUT_MS) {
+            checkOnAuth = false;
+            live.check?.(true);
+          } else notify();
+          return;
+        }
+        if (data[0] === "OK" && presenceReceipt?.id === data[1]) {
+          if (
+            data[2] === false &&
+            typeof data[3] === "string" &&
+            data[3].startsWith("rate-limited:")
+          ) {
+            const hint = /^rate-limited: quota exceeded; retry in (\d+)s$/.exec(
+              data[3],
+            );
+            const seconds = hint ? Number(hint[1]) : 86400;
+            admission.pause(
+              Number.isSafeInteger(seconds) && seconds <= 86400
+                ? seconds
+                : 86400,
+            );
+          }
+          presenceReceipt?.finish(data[2] === true);
+          return;
+        }
+        if (authenticated && requests.receive(data)) {
+          if (data[2] === false) {
+            const reason = data[3];
+            if (
+              typeof reason === "string" &&
+              reason.startsWith("rate-limited:")
+            ) {
+              const hint = /retry in (\d+)s$/.exec(reason);
+              admission.pause(hint ? Math.min(Number(hint[1]), 86400) : 5);
+            }
+          }
+          return;
+        }
+        if (
+          !active(data) ||
+          !["EVENT", "EOSE", "CLOSED"].includes(data[0] as string)
+        )
+          return;
+        const bytes = event.data.length * 2;
+        if (
+          incoming.length - head >= VERIFY_QUEUE_FRAMES ||
+          incomingBytes + bytes > VERIFY_QUEUE_BYTES
+        ) {
+          reconnect("Live event verification backlog exceeded");
+          return;
+        }
+        let queued: Promise<void>;
+        try {
+          queued = new Promise<void>((done) => {
+            incoming.push({ data, bytes, receivedAt: heardAt, done });
+            incomingBytes += bytes;
+            pendingSince ??= heardAt;
+            runtimePerformance.tally("relay.intake", "queued");
+            if (!draining) void drain();
+          });
+        } finally {
+          runtimePerformance.end(frame);
+          frame = undefined;
+        }
+        await queued;
+      } finally {
+        runtimePerformance.end(frame);
       }
-      if (
-        !active(data) ||
-        !["EVENT", "EOSE", "CLOSED"].includes(data[0] as string)
-      )
-        return;
-      const bytes = event.data.length * 2;
-      if (
-        incoming.length - head >= VERIFY_QUEUE_FRAMES ||
-        incomingBytes + bytes > VERIFY_QUEUE_BYTES
-      ) {
-        reconnect("Live event verification backlog exceeded");
-        return;
-      }
-      await new Promise<void>((done) => {
-        incoming.push({ data, bytes, receivedAt: heardAt, done });
-        incomingBytes += bytes;
-        pendingSince ??= heardAt;
-        if (!draining) void drain();
-      });
     };
     function receive(
       data: unknown[],
