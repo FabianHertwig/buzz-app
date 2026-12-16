@@ -651,6 +651,7 @@ export async function connectNativeTransport(
                 artifactIncrementalFailure,
                 "read",
               ),
+            verifyNativeSignatures,
           ),
         }
       : {}),

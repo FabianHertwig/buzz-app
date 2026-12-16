@@ -529,7 +529,7 @@ test("a Profile opened after closing a thread and its Profile stays open with a 
 
 test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecycle and recovery", async ({
   page,
-}, testInfo) => {
+}) => {
   const errors = watchPageErrors(page);
   await page.goto("/tests/fixtures/profiles.html");
   const panel = page.getByRole("complementary", {
@@ -842,9 +842,6 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
       expect(layout.padding).toBeGreaterThanOrEqual(16);
       expect(layout.overflow).toBe(false);
       expect(layout.keyOverflow).toBe(false);
-      await panel.screenshot({
-        path: testInfo.outputPath(`profile-${mode}-${width}.png`),
-      });
     }
   }
   const visit = await page.evaluate(() => {

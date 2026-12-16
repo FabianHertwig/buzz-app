@@ -1008,6 +1008,7 @@ function ChannelWorkspace({
     currentId,
     "messages",
     navigator,
+    cached,
   );
   useConversationFocus(
     focus,
@@ -4007,7 +4008,7 @@ function ChannelWorkspace({
                     signal: navigation?.signal,
                   }));
               }}
-              onFailed={(channelId, message, retry) => {
+              onFailed={(channelId, message, retry, abandon) => {
                 notify(
                   message,
                   "error",
@@ -4016,6 +4017,7 @@ function ChannelWorkspace({
                         label: "Retry restoring message",
                         onClick: () => void retry(),
                         timeout: Infinity,
+                        onDismiss: abandon,
                       }
                     : undefined,
                 );

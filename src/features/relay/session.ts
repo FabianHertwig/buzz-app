@@ -181,6 +181,8 @@ import { retryRead } from "./read-retry";
 import { foldMessages, messageAuthor } from "./fold";
 import { createThreadView, resumeAfter, type ThreadResume } from "./threads";
 import { ByteLru } from "./budget";
+import { runtimePerformance } from "../developer/runtime-performance";
+import { noteObservedBatch, noteRefilter } from "./view-counts";
 import { createRelayProfiler } from "./profiling";
 import { liveRecoveryStatus } from "./live-recovery";
 import {
@@ -404,9 +406,7 @@ export function createRelaySession(
    * they are told at once even while a background batch folds. */
   const notifyNow = (listener: () => void) =>
     quiet.immediately(() => notify(listener));
-  // Bumps whenever evidence that local() reads may have changed. local() keeps
-  // its last answer only while this, the outbox snapshot and the channel
-  // access it consulted all stay the same.
+  // Bumps whenever session-owned evidence that find() reads may have changed.
   let localEpoch = 0;
   const dropBatchLocal = () => {
     batchLocal = undefined;
@@ -637,25 +637,25 @@ export function createRelaySession(
       };
     return localIndex.byId;
   }
-  function visibility(
-    events: readonly EventData[] = [],
-    remote = false,
-    access?: (channelId: string) => boolean,
-  ) {
+  /** A referenced event that this session retains, outside any batch. */
+  function findEvidence(id: string, local = localEvidence()) {
+    return (
+      local.get(id) ??
+      recent.peek(id)?.event ??
+      retainedEvent(id) ??
+      unread.event(id)
+    );
+  }
+  function visibility(events: readonly EventData[] = [], remote = false) {
     const local = localEvidence();
     const batch = new Map(events.map((event) => [event.id, event]));
     return eventVisibility(
       // Remote visibility filters one accept() batch and is never retained.
       // Remote access builds the channel's discovery summary: read it once.
-      access ?? (remote ? accessOnce(canReadRemote) : canAccess),
+      remote ? accessOnce(canReadRemote) : canAccess,
       // Retained view targets survive shared-cache eviction. They are evidence,
       // not an access grant: eventVisibility still checks every referenced target.
-      (id) =>
-        batch.get(id) ??
-        local.get(id) ??
-        recent.peek(id)?.event ??
-        retainedEvent(id) ??
-        unread.event(id),
+      (id) => batch.get(id) ?? findEvidence(id, local),
     );
   }
   // Workflow deletions name an address, not a message. They can describe local
@@ -678,50 +678,72 @@ export function createRelaySession(
   /** The local writes views may show. An unchanged result keeps its identity,
    * so a view can tell that nothing it projects from them changed. */
   let shownLocal = EMPTY_LOCAL_WRITES;
-  // Every outbox change notifies several views, and each reads local(). The
-  // answer is reused while nothing it was computed from can have changed:
-  // the outbox snapshot, retained evidence (evidenceRevision) and each
-  // channel's access as it was consulted. Anything doubtful recomputes.
+  // Every relay batch and every notice reads local() at least once, and the
+  // outbox keeps up to its confirmed and pending caps. The answer is reused
+  // while every input it read is unchanged: the outbox snapshot, each
+  // channel's access and each referenced event, as consulted. Visibility
+  // reads nothing else. An unchanged evidenceRevision proves the referenced
+  // events unchanged without looking each one up again, which can scan open
+  // threads; a changed one only means they must be compared.
   let localMemo:
     | {
         raw: readonly OutgoingEvent[];
         evidence: string;
         access: ReadonlyMap<string, boolean>;
+        found: ReadonlyMap<string, EventData | undefined>;
       }
     | undefined;
   const local = () => {
-    const raw = rawLocal();
-    if (!raw.length) {
-      shownLocal = EMPTY_LOCAL_WRITES;
-      localMemo = undefined;
+    const frame = runtimePerformance.begin("access.local");
+    try {
+      const raw = rawLocal();
+      if (!raw.length) {
+        shownLocal = EMPTY_LOCAL_WRITES;
+        localMemo = undefined;
+        return shownLocal;
+      }
+      const own = localEvidence();
+      const evidence = evidenceRevision();
+      if (
+        localMemo?.raw === raw &&
+        [...localMemo.access].every(
+          ([id, allowed]) => canAccess(id) === allowed,
+        ) &&
+        (localMemo.evidence === evidence ||
+          [...localMemo.found].every(
+            ([id, event]) => findEvidence(id, own) === event,
+          ))
+      ) {
+        localMemo.evidence = evidence;
+        return shownLocal;
+      }
+      const access = new Map<string, boolean>();
+      const tracked = (id: string) => {
+        const allowed = canAccess(id);
+        access.set(id, allowed);
+        return allowed;
+      };
+      const found = new Map<string, EventData | undefined>();
+      const visible = eventVisibility(tracked, (id) => {
+        const event = findEvidence(id, own);
+        found.set(id, event);
+        return event;
+      });
+      const next = raw.filter(
+        ({ event }) =>
+          event.kind !== PRODUCT_FEEDBACK_KIND &&
+          (visible(event) || ownWorkflowDeletion(event, tracked)),
+      );
+      if (
+        next.length !== shownLocal.length ||
+        next.some((item, index) => item !== shownLocal[index])
+      )
+        shownLocal = freezeArray(next);
+      localMemo = { raw, evidence, access, found };
       return shownLocal;
+    } finally {
+      runtimePerformance.end(frame);
     }
-    const evidence = evidenceRevision();
-    if (
-      localMemo?.raw === raw &&
-      localMemo.evidence === evidence &&
-      [...localMemo.access].every(([id, allowed]) => canAccess(id) === allowed)
-    )
-      return shownLocal;
-    const access = new Map<string, boolean>();
-    const tracked = (id: string) => {
-      const allowed = canAccess(id);
-      access.set(id, allowed);
-      return allowed;
-    };
-    const visible = visibility([], false, tracked);
-    const next = raw.filter(
-      ({ event }) =>
-        event.kind !== PRODUCT_FEEDBACK_KIND &&
-        (visible(event) || ownWorkflowDeletion(event, tracked)),
-    );
-    if (
-      next.length !== shownLocal.length ||
-      next.some((item, index) => item !== shownLocal[index])
-    )
-      shownLocal = freezeArray(next);
-    localMemo = { raw, evidence, access };
-    return shownLocal;
   };
   const localViews = writes
     ? { snapshot: local, subscribe: writes.local.subscribe }
@@ -1185,6 +1207,26 @@ export function createRelaySession(
   }
   function accept(
     events: readonly RelayEvent[],
+    channelTraffic?: boolean,
+    beforeInbox?: Parameters<typeof applyEvents>[2],
+    signal?: AbortSignal,
+    provenance?: LiveProvenance,
+  ): readonly RelayEvent[] {
+    const frame = runtimePerformance.begin("relay.apply");
+    try {
+      return applyEvents(
+        events,
+        channelTraffic,
+        beforeInbox,
+        signal,
+        provenance,
+      );
+    } finally {
+      runtimePerformance.end(frame);
+    }
+  }
+  function applyEvents(
+    events: readonly RelayEvent[],
     channelTraffic = true,
     beforeInbox?: (
       events: readonly RelayEvent[],
@@ -1227,59 +1269,173 @@ export function createRelaySession(
       "events.reconcile",
       events[0]?.id ?? "empty",
       () => {
-        for (const event of visible) {
-          ownerMentionStore?.confirm(event, canConfirmOwnerMentions);
-          const previous = recent.peek(event.id);
-          // Replay can precede a fresh live copy. Keep alert receipt separate from content receipt.
-          const incoming = [9, 40002, 40008].includes(event.kind)
-            ? incomingPhase === "live" || previous?.incoming === "live"
-              ? "live"
-              : previous?.incoming === "replay" ||
-                  (incomingPhase === "replay" &&
-                    !previous &&
-                    !unread.event(event.id))
-                ? "replay"
-                : undefined
-            : undefined;
-          recent.set(event.id, {
-            event,
-            revision: ++revision,
-            ...(incoming ? { incoming } : {}),
-          });
-        }
-        localEpoch++;
-        if (!typingOnly) {
-          activity.messagesChanged(visible);
-          if (closed || epoch !== accessEpoch) return;
-          reads.accept(visible);
-          threadFollows.accept(visible);
-          unread.accept(visible);
+        runtimePerformance.tally("events.reconcile.acceptors", "batches");
+        runtimePerformance.tally(
+          "events.reconcile.acceptors",
+          "events",
+          visible.length,
+        );
+        runtimePerformance.tallyMax(
+          "events.reconcile.acceptors",
+          "maxEvents",
+          visible.length,
+        );
+        const acceptors = runtimePerformance.begin(
+          "events.reconcile.acceptors",
+        );
+        try {
+          const recentFrame = runtimePerformance.begin(
+            "events.reconcile.acceptors.recent",
+          );
+          try {
+            for (const event of visible) {
+              ownerMentionStore?.confirm(event, canConfirmOwnerMentions);
+              const previous = recent.peek(event.id);
+              // Replay can precede a fresh live copy. Keep alert receipt separate from content receipt.
+              const incoming = [9, 40002, 40008].includes(event.kind)
+                ? incomingPhase === "live" || previous?.incoming === "live"
+                  ? "live"
+                  : previous?.incoming === "replay" ||
+                      (incomingPhase === "replay" &&
+                        !previous &&
+                        !unread.event(event.id))
+                    ? "replay"
+                    : undefined
+                : undefined;
+              recent.set(event.id, {
+                event,
+                revision: ++revision,
+                ...(incoming ? { incoming } : {}),
+              });
+            }
+          } finally {
+            runtimePerformance.end(recentFrame);
+          }
           localEpoch++;
-          // The outbox matches exact local IDs. An own workflow-deletion echo
-          // can acknowledge delivery without entering retained views or watches.
-          writes?.observe([
-            ...visible,
-            ...events.filter((event) => ownWorkflowDeletion(event)),
-          ]);
+          if (!typingOnly) {
+            const activityFrame = runtimePerformance.begin(
+              "events.reconcile.acceptors.activity",
+            );
+            try {
+              activity.messagesChanged(visible);
+            } finally {
+              runtimePerformance.end(activityFrame);
+            }
+            if (closed || epoch !== accessEpoch) return;
+            const readsFrame = runtimePerformance.begin(
+              "events.reconcile.acceptors.reads",
+            );
+            try {
+              reads.accept(visible);
+            } finally {
+              runtimePerformance.end(readsFrame);
+            }
+            const threadFollowsFrame = runtimePerformance.begin(
+              "events.reconcile.acceptors.threadFollows",
+            );
+            try {
+              threadFollows.accept(visible);
+            } finally {
+              runtimePerformance.end(threadFollowsFrame);
+            }
+            const unreadFrame = runtimePerformance.begin(
+              "events.reconcile.acceptors.unread",
+            );
+            try {
+              unread.accept(visible);
+            } finally {
+              runtimePerformance.end(unreadFrame);
+            }
+            localEpoch++;
+            const writesFrame = runtimePerformance.begin(
+              "events.reconcile.acceptors.writes",
+            );
+            try {
+              // The outbox matches exact local IDs. An own workflow-deletion echo
+              // can acknowledge delivery without entering retained views or watches.
+              writes?.observe([
+                ...visible,
+                ...events.filter((event) => ownWorkflowDeletion(event)),
+              ]);
+            } finally {
+              runtimePerformance.end(writesFrame);
+            }
+            if (epoch !== accessEpoch) return;
+            const profilesFrame = runtimePerformance.begin(
+              "events.reconcile.acceptors.profiles",
+            );
+            try {
+              // A profile read's signal lets the directory publish its pages once.
+              profiles.accept(visible, signal);
+            } finally {
+              runtimePerformance.end(profilesFrame);
+            }
+            if (epoch !== accessEpoch) return;
+            const emojiFrame = runtimePerformance.begin(
+              "events.reconcile.acceptors.emoji",
+            );
+            try {
+              emoji.accept(visible);
+            } finally {
+              runtimePerformance.end(emojiFrame);
+            }
+            if (epoch !== accessEpoch) return;
+          }
+          const statusesFrame = runtimePerformance.begin(
+            "events.reconcile.acceptors.statuses",
+          );
+          try {
+            // Expiry and retained evidence can change independently of this batch.
+            statuses.accept(visible);
+          } finally {
+            runtimePerformance.end(statusesFrame);
+          }
           if (epoch !== accessEpoch) return;
-          // A profile read's signal lets the directory publish its pages once.
-          profiles.accept(visible, signal);
-          if (epoch !== accessEpoch) return;
-          emoji.accept(visible);
-          if (epoch !== accessEpoch) return;
+          const channelsFrame = runtimePerformance.begin(
+            "events.reconcile.acceptors.channels",
+          );
+          try {
+            if (channelTraffic)
+              channels.accept(visible, provenance?.phase === "live");
+          } finally {
+            runtimePerformance.end(channelsFrame);
+          }
+          const dropLocalFrame = runtimePerformance.begin(
+            "events.reconcile.acceptors.dropLocal",
+          );
+          try {
+            dropBatchLocal();
+          } finally {
+            runtimePerformance.end(dropLocalFrame);
+          }
+        } finally {
+          runtimePerformance.end(acceptors);
         }
-        // Expiry and retained evidence can change independently of this batch.
-        statuses.accept(visible);
-        if (epoch !== accessEpoch) return;
-        if (channelTraffic)
-          channels.accept(visible, provenance?.phase === "live");
-        dropBatchLocal();
+        runtimePerformance.tally("events.reconcile.views", "batches");
+        runtimePerformance.tally(
+          "events.reconcile.views",
+          "listeners",
+          observations.size,
+        );
+        runtimePerformance.tally(
+          "events.reconcile.views",
+          "events",
+          visible.length,
+        );
+        runtimePerformance.tallyMax(
+          "events.reconcile.views",
+          "maxEvents",
+          visible.length,
+        );
+        const viewsFrame = runtimePerformance.begin("events.reconcile.views");
         try {
           for (const listener of observations) {
             if (closed || epoch !== accessEpoch) return;
+            runtimePerformance.tally("events.reconcile.views", "delivered");
             listener(visible);
           }
         } finally {
+          runtimePerformance.end(viewsFrame);
           dropBatchLocal();
         }
       },
@@ -2322,22 +2478,17 @@ export function createRelaySession(
     const epoch = accessEpoch;
     const generation = liveGeneration;
     const cleared = cacheClearEpoch;
-    const events = await requests.reader
-      .read(
-        [
-          {
-            kinds: [39002],
-            consistency: "strong",
-            authors: [transport.relayAuthor],
-            "#d": [channelId],
-            limit: 1,
-          },
-        ],
+    const events = await requests
+      .readMentionRoster(
         {
-          ...(signal ? { signal } : {}),
-          priority: waits ? "background" : "foreground",
-          fresh: true,
+          kinds: [39002],
+          consistency: "strong",
+          authors: [transport.relayAuthor],
+          "#d": [channelId],
+          limit: 1,
         },
+        waits ? "background" : "foreground",
+        signal,
       )
       .catch((error: unknown) => {
         if (!waits || closed || signal?.aborted || !isTransientFailure(error))
@@ -4164,7 +4315,12 @@ export function createRelaySession(
       // returns would outlive its refresh.
       if (seed || !resume) thread.receive(retained);
       const receive = (events: readonly RelayEvent[]) => {
-        thread.receive(events);
+        const frame = runtimePerformance.begin("view.thread");
+        try {
+          thread.receive(events);
+        } finally {
+          runtimePerformance.end(frame);
+        }
         // Retained thread evidence can change without a snapshot notification.
         dropBatchLocal();
       };
@@ -4485,45 +4641,85 @@ export function createRelaySession(
         nextLocal = local(),
       ) => {
         if (disposed) return;
-        remote = remote.filter(visibility(remote));
-        remoteUsesTargets = remote.some(({ kind }) =>
-          usesTargetVisibility(kind),
-        );
-        projected = nextLocal;
-        const events = projectEvents(
-          remote,
-          projected,
-          filters,
-          snapshot.events,
-        );
-        const next = { ...snapshot, ...patch, events };
+        noteRefilter(remote.length, nextLocal.length);
+        const refilter = runtimePerformance.begin("view.refilter");
+        let next: EventViewSnapshot;
+        try {
+          remote = remote.filter(visibility(remote));
+          remoteUsesTargets = remote.some(({ kind }) =>
+            usesTargetVisibility(kind),
+          );
+          projected = nextLocal;
+          const events = projectEvents(
+            remote,
+            projected,
+            filters,
+            snapshot.events,
+          );
+          next = { ...snapshot, ...patch, events };
+        } finally {
+          runtimePerformance.end(refilter);
+        }
         if (
           next.events === snapshot.events &&
           next.status === snapshot.status &&
           next.error === snapshot.error
-        )
-          return;
-        snapshot = Object.freeze(next);
-        for (const listener of listeners) notifyNow(listener);
-      };
-      const receive = (incoming: readonly RelayEvent[]) => {
-        const matching = incoming.filter((event) =>
-          filters.some((filter) => matchesEvent(event, filter)),
-        );
-        batchLocal ??= local();
-        const nextLocal = batchLocal;
-        if (!matching.length) {
-          // An unmatched batch can change local eligibility or evict a target
-          // that a retained reaction or edit needs. Revocation purges all views.
-          if (remoteUsesTargets || nextLocal !== projected)
-            update({}, nextLocal);
+        ) {
+          runtimePerformance.tally("view.refilter", "unchanged");
           return;
         }
-        const merged = new Map(remote.map((event) => [event.id, event]));
-        for (const event of matching) merged.set(event.id, event);
-        // Each owned view retains its own bounded evidence, independently of shared-cache eviction.
-        remote = retainEvents([...merged.values()]);
-        update({}, nextLocal);
+        snapshot = Object.freeze(next);
+        runtimePerformance.tally("view.refilter", "notified");
+        runtimePerformance.tally("view.refilter", "listeners", listeners.size);
+        const delivery = runtimePerformance.begin("view.listeners");
+        try {
+          for (const listener of listeners) notifyNow(listener);
+        } finally {
+          runtimePerformance.end(delivery);
+        }
+      };
+      const receive = (incoming: readonly RelayEvent[]) => {
+        const observed = runtimePerformance.begin("view.observed");
+        try {
+          const match = runtimePerformance.begin("view.observed.match");
+          let matching: RelayEvent[];
+          try {
+            matching = incoming.filter((event) =>
+              filters.some((filter) => matchesEvent(event, filter)),
+            );
+          } finally {
+            runtimePerformance.end(match);
+          }
+          batchLocal ??= local();
+          const nextLocal = batchLocal;
+          if (!matching.length) {
+            // An unmatched batch can change local eligibility or evict a target
+            // that a retained reaction or edit needs. Revocation purges all views.
+            const refilter = remoteUsesTargets || nextLocal !== projected;
+            noteObservedBatch(incoming.length, 0, refilter);
+            if (refilter) update({}, nextLocal);
+            return;
+          }
+          noteObservedBatch(incoming.length, matching.length, true);
+          let merged: Map<string, RelayEvent>;
+          const merge = runtimePerformance.begin("view.observed.merge");
+          try {
+            merged = new Map(remote.map((event) => [event.id, event]));
+            for (const event of matching) merged.set(event.id, event);
+          } finally {
+            runtimePerformance.end(merge);
+          }
+          const retain = runtimePerformance.begin("view.observed.retain");
+          try {
+            // Each owned view retains its own bounded evidence, independently of shared-cache eviction.
+            remote = retainEvents([...merged.values()]);
+          } finally {
+            runtimePerformance.end(retain);
+          }
+          update({}, nextLocal);
+        } finally {
+          runtimePerformance.end(observed);
+        }
       };
       observations.add(receive);
       observedRechecks.add(update);

@@ -21,7 +21,7 @@ test.use({
 test("Solo queues follow-ups, keeps typing intact, and offers Send now", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   const { editor, first } = await startWorkingAgent(page, app);
   await editor.press("End");
   await editor.pressSequentially("Queued follow-up");
@@ -94,9 +94,6 @@ test("Solo queues follow-ups, keeps typing intact, and offers Send now", async (
     expect(
       Math.abs(rowBox.x + rowBox.width - queueBox.x - queueBox.width),
     ).toBeLessThan(1);
-    await page.screenshot({
-      path: testInfo.outputPath(`queue-${width}.png`),
-    });
   }
   await page.setViewportSize({ width: 390, height: 950 });
   await page.evaluate(() => {
@@ -105,7 +102,6 @@ test("Solo queues follow-ups, keeps typing intact, and offers Send now", async (
   await expect(
     queue.getByRole("button", { name: "Send", exact: true }),
   ).toBeInViewport();
-  await page.screenshot({ path: testInfo.outputPath("queue-enlarged.png") });
   await page.evaluate(() => {
     document.documentElement.style.fontSize = "";
   });
@@ -199,7 +195,7 @@ async function startWorkingAgent(page, app) {
 test("queued message actions edit text without changing the current draft", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   const { editor } = await startWorkingAgent(page, app);
   await page.keyboard.insertText("Original queued text");
   await editor.press("Enter");
@@ -207,7 +203,6 @@ test("queued message actions edit text without changing the current draft", asyn
   await expect(queue).toContainText("Original queued text");
   await editor.fill("Keep my current draft");
   await queue.getByRole("button", { name: "Edit queued message" }).click();
-  await page.screenshot({ path: testInfo.outputPath("queue-actions.png") });
   const edit = page.getByRole("textbox", {
     name: "Edit message",
     exact: true,
@@ -221,7 +216,6 @@ test("queued message actions edit text without changing the current draft", asyn
   await page.getByRole("button", { name: "Save changes", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("Enter a message");
   await edit.fill("Updated queued text");
-  await page.screenshot({ path: testInfo.outputPath("queue-editor.png") });
   await page.getByRole("button", { name: "Save changes", exact: true }).click();
   await expect(edit).toHaveCount(0);
   await expect(queue).toContainText("Updated queued text");
@@ -298,7 +292,7 @@ test("queue focus survives preview release and pointer removal", async ({
 test("Solo queued rows survive reload and Send or Remove stays durable", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   const { editor } = await startWorkingAgent(page, app);
   for (const text of ["Keep across restart", "Remove after restart"]) {
     await editor.press("End");
@@ -345,9 +339,6 @@ test("Solo queued rows survive reload and Send or Remove stays durable", async (
     await expect(
       queue.getByRole("button", { name: "Send", exact: true }).first(),
     ).toBeInViewport();
-    await page.screenshot({
-      path: testInfo.outputPath(`restored-queue-${width}.png`),
-    });
   }
   await page.setViewportSize({ width: 390, height: 950 });
   await page.evaluate(() => {
@@ -356,9 +347,6 @@ test("Solo queued rows survive reload and Send or Remove stays durable", async (
   await expect(
     queue.getByRole("button", { name: "Send", exact: true }).first(),
   ).toBeInViewport();
-  await page.screenshot({
-    path: testInfo.outputPath("restored-queue-enlarged.png"),
-  });
   await page.evaluate(() => {
     document.documentElement.style.fontSize = "";
   });
@@ -831,11 +819,10 @@ test("an interrupted Outbox write is recovered on its row, edited, and sent once
   page,
   context,
   app,
-}, testInfo) => {
+}) => {
   const { reopened, composer, queue, row, recover, sent, hash, uploads } =
     await interruptedRow(page, context, app);
   expect(uploads()).toBe(1);
-  await reopened.screenshot({ path: testInfo.outputPath("interrupted.png") });
   await composer.click();
   await reopened.keyboard.insertText("Keep my draft");
   await expect
@@ -871,7 +858,6 @@ test("an interrupted Outbox write is recovered on its row, edited, and sent once
   ]);
   await expect(composer).toHaveText("Keep my draft");
   expect(await savedDrafts(reopened)).toEqual(drafts);
-  await reopened.screenshot({ path: testInfo.outputPath("recovered.png") });
   expect(sent()).toHaveLength(0);
 
   // Both windows keep it queued, held for Send, across reload and Edit.
@@ -914,7 +900,6 @@ test("an interrupted Outbox write is recovered on its row, edited, and sent once
   // The upload is reused, not sent again.
   expect(uploads()).toBe(1);
   await expect(composer).toHaveText("Keep my draft");
-  await reopened.screenshot({ path: testInfo.outputPath("sent.png") });
   await expect.poll(() => sent().length).toBe(1);
 });
 

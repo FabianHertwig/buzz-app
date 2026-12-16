@@ -1,7 +1,4 @@
-import { test, expect } from "./playwright-test.mjs";
-import { createServer } from "./vite-server.mjs";
-import react from "@vitejs/plugin-react";
-import { fileURLToPath } from "node:url";
+import { test, expect } from "./source-fixture.mjs";
 import { watchPageErrors } from "./page-errors.mjs";
 import { scrollDownTo, settle, walkRows } from "./timeline.mjs";
 
@@ -46,19 +43,8 @@ async function opened(page, history) {
 test("reconnect repair failure keeps retry reachable at the newest replies", async ({
   page,
 }) => {
-  const server = await createServer({
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    configFile: false,
-    envFile: false,
-    plugins: [react()],
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
-  });
-  await server.listen();
   try {
-    await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/messages.html?threadWindow=1`,
-    );
+    await page.goto(`/tests/fixtures/messages.html?threadWindow=1`);
     const history = page.getByRole("region", { name: "Thread messages" });
     await opened(page, history);
     await expect
@@ -129,26 +115,14 @@ test("reconnect repair failure keeps retry reachable at the newest replies", asy
     await page
       .evaluate(() => window.messagesFixture.releaseReconnectRepair())
       .catch(() => {});
-    await server.close();
   }
 });
 
 test("stream-drop cancellation shows only a reconnecting indicator and recovers on reconnect without user action", async ({
   page,
 }) => {
-  const server = await createServer({
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    configFile: false,
-    envFile: false,
-    plugins: [react()],
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
-  });
-  await server.listen();
   try {
-    await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/messages.html?threadWindow=1`,
-    );
+    await page.goto(`/tests/fixtures/messages.html?threadWindow=1`);
     const history = page.getByRole("region", { name: "Thread messages" });
     const replies = history.locator("ol [data-message-id]");
     await expect(replies).toHaveCount(10);
@@ -181,26 +155,14 @@ test("stream-drop cancellation shows only a reconnecting indicator and recovers 
     await page
       .evaluate(() => window.messagesFixture.releaseReconnectRepair())
       .catch(() => {});
-    await server.close();
   }
 });
 
 test("older-page retry repeats the failed continuation at the scrollback cue", async ({
   page,
 }) => {
-  const server = await createServer({
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    configFile: false,
-    envFile: false,
-    plugins: [react()],
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
-  });
-  await server.listen();
   try {
-    await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/messages.html?threadWindow=1`,
-    );
+    await page.goto(`/tests/fixtures/messages.html?threadWindow=1`);
     const history = page.getByRole("region", { name: "Thread messages" });
     await opened(page, history);
     await history.hover();
@@ -266,7 +228,6 @@ test("older-page retry repeats the failed continuation at the scrollback cue", a
     await page
       .evaluate(() => window.messagesFixture.releaseOlderPage())
       .catch(() => {});
-    await server.close();
   }
 });
 
@@ -275,17 +236,8 @@ test("older-page retry repeats the failed continuation at the scrollback cue", a
 test("older-page loading adds no row or layout shift while the request is held, and a page that leaves its reader at the latest reply keeps them following", async ({
   page,
 }) => {
-  const server = await createServer({
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    configFile: false,
-    envFile: false,
-    plugins: [react()],
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
-  });
-  await server.listen();
   try {
-    const url = `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/messages.html?threadWindow=1`;
+    const url = `/tests/fixtures/messages.html?threadWindow=1`;
     const viewport = page.viewportSize();
     await page.goto(url);
     const history = page.getByRole("region", { name: "Thread messages" });
@@ -400,27 +352,15 @@ test("older-page loading adds no row or layout shift while the request is held, 
     await page
       .evaluate(() => window.messagesFixture.releaseOlderPage())
       .catch(() => {});
-    await server.close();
   }
 });
 
 test("newest window positions immediately; scrollback holds the visible reply in place and live following", async ({
   page,
 }) => {
-  const server = await createServer({
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    configFile: false,
-    envFile: false,
-    plugins: [react()],
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
-  });
-  await server.listen();
   const errors = watchPageErrors(page);
   try {
-    await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/messages.html?threadWindow=1`,
-    );
+    await page.goto(`/tests/fixtures/messages.html?threadWindow=1`);
     const panel = page.getByRole("complementary", {
       name: "Thread",
       exact: true,
@@ -543,25 +483,15 @@ test("newest window positions immediately; scrollback holds the visible reply in
     await page
       .evaluate(() => window.messagesFixture.releaseOlderPage())
       .catch(() => {});
-    await server.close();
   }
 });
 
 test("older-page retry reparents a visible reply under its late parent", async ({
   page,
 }) => {
-  const server = await createServer({
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    configFile: false,
-    envFile: false,
-    plugins: [react()],
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
-  });
-  await server.listen();
   try {
     await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/messages.html?threadWindow=1&nestedWindow=1&failOlderPages=2`,
+      `/tests/fixtures/messages.html?threadWindow=1&nestedWindow=1&failOlderPages=2`,
     );
     const history = page.getByRole("region", { name: "Thread messages" });
     const child = history.getByText("Nested window child", { exact: true });
@@ -607,7 +537,6 @@ test("older-page retry reparents a visible reply under its late parent", async (
     await page
       .evaluate(() => window.messagesFixture.releaseOlderPage())
       .catch(() => {});
-    await server.close();
   }
 });
 
@@ -615,21 +544,12 @@ for (const reading of [false, true, "exact"])
   test(`a thread shows its first page while it reads the page that holds a loaded reply's parent, then nests the reply ${reading === "exact" ? "where a link to it opened it" : reading ? "where it is read" : "behind the newest reply"}`, async ({
     page,
   }) => {
-    const server = await createServer({
-      root: fileURLToPath(new URL("../../", import.meta.url)),
-      configFile: false,
-      envFile: false,
-      plugins: [react()],
-      logLevel: "error",
-      server: { host: "127.0.0.1", port: 0, strictPort: false },
-    });
-    await server.listen();
     try {
       // Short enough that the opened reply is not also the latest reading.
       if (reading === "exact")
         await page.setViewportSize({ width: 1280, height: 560 });
       await page.goto(
-        `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/messages.html?threadWindow=1&nestedWindow=1&holdOlderPage=1${reading === "exact" ? "&exactChild=1" : ""}`,
+        `/tests/fixtures/messages.html?threadWindow=1&nestedWindow=1&holdOlderPage=1${reading === "exact" ? "&exactChild=1" : ""}`,
       );
       const history = page.getByRole("region", { name: "Thread messages" });
       const child = history.getByText("Nested window child", { exact: true });
@@ -647,7 +567,9 @@ for (const reading of [false, true, "exact"])
         )
         .toBe(2);
       await expect(history).not.toHaveAttribute("data-positioning");
-      await expect(held).toBeInViewport({ ratio: 1 });
+      await expect(reading === "exact" ? child : newest).toBeInViewport({
+        ratio: 1,
+      });
       await expect(child).toBeVisible();
       await expect(
         history.getByText("Earlier reply unavailable in loaded history."),
@@ -655,7 +577,7 @@ for (const reading of [false, true, "exact"])
       if (reading === true) {
         // The reader leaves the newest reply for the child.
         await history.evaluate((el) => {
-          el.scrollTop -= 120;
+          el.scrollTop -= 240;
         });
       }
       if (reading) {
@@ -684,6 +606,5 @@ for (const reading of [false, true, "exact"])
       await page
         .evaluate(() => window.messagesFixture.releaseOlderPage())
         .catch(() => {});
-      await server.close();
     }
   });

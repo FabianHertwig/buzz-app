@@ -1,5 +1,4 @@
 import {
-  DndContext,
   DragOverlay,
   PointerSensor,
   pointerWithin,
@@ -8,6 +7,7 @@ import {
   useSensor,
   useSensors,
 } from "@dnd-kit/core";
+import { DndContext } from "../../shared/DndContext";
 import {
   useCallback,
   useLayoutEffect,

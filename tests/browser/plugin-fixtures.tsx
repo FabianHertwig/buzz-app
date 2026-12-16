@@ -27,8 +27,66 @@ import type { RelayData } from "../../src/features/relay/service";
 import { ModelPicker } from "../../src/features/agents/ModelPicker";
 import { PanelSubview } from "../../src/features/panels/PanelSubview";
 import { FolderOpenIcon } from "../../src/shared/design-system/icons";
+import { Dialog } from "../../src/shared/design-system/ui/Dialog";
+import { Button } from "../../src/shared/design-system/ui/Button";
+import type { SidebarCardBodyProps } from "../../src/features/channel-navigation/sidebar-sections-service";
 import type { PanelProps } from "../../src/features/panels/service";
 import type { NotificationInput } from "../../src/features/notifications/service";
+
+const fixtureBuilds = [
+  { id: "main", label: "main", status: "Passing" },
+  { id: "release", label: "release/1.2", status: "Failing" },
+  { id: "docs", label: "docs-refresh", status: "Passing" },
+];
+
+/** A card body that offers "Edit filter…" from its header's menu. */
+function MenuCardFixture({ Row, setMenuActions }: SidebarCardBodyProps) {
+  const [failingOnly, setFailingOnly] = useState(false);
+  const [editing, setEditing] = useState(false);
+  useEffect(() => {
+    setMenuActions?.([
+      { id: "edit", label: "Edit filter…", onSelect: () => setEditing(true) },
+    ]);
+    return () => setMenuActions?.([]);
+  }, [setMenuActions]);
+  return (
+    <>
+      <p>Showing: {failingOnly ? "Failing only" : "All builds"}</p>
+      {fixtureBuilds
+        .filter((build) => !failingOnly || build.status === "Failing")
+        .map((build) => (
+          <Row
+            key={build.id}
+            label={build.label}
+            trailing={build.status}
+            destination={{
+              version: 1,
+              kind: "page",
+              pluginId: "buzz.channels",
+              pageId: "channels",
+            }}
+          />
+        ))}
+      <Dialog
+        open={editing}
+        onOpenChange={setEditing}
+        title="Edit filter"
+        actions={
+          <Button
+            onClick={() => {
+              setFailingOnly(true);
+              setEditing(false);
+            }}
+          >
+            Failing only
+          </Button>
+        }
+      >
+        <p>Choose which builds this card shows.</p>
+      </Dialog>
+    </>
+  );
+}
 
 function DrillInFixture({ target, context }: PanelProps) {
   const [log, setLog] = useState(false);
@@ -102,6 +160,8 @@ declare global {
     fixtureHeaderlessCard?: boolean;
     /** Adds headerless and titled sidebar cards registered with `padding: false`. */
     fixtureUnpaddedCards?: boolean;
+    /** Adds a sidebar card whose body puts an item in its header's menu. */
+    fixtureMenuCard?: boolean;
     delayFixture?: { started: boolean; release?: () => void };
     stopFixtureDependency?: () => Promise<void>;
     startFixtureDependency?: () => void;
@@ -532,6 +592,12 @@ export const fixturePlugins: readonly BundledPlugin[] = [
             title: "Agenda",
             header: false,
             component: AgendaCardFixture,
+          });
+        if (window.fixtureMenuCard)
+          ctx.reflect.get("sidebarSections")?.registerCard?.({
+            id: "builds",
+            title: "Builds",
+            component: MenuCardFixture,
           });
         if (window.fixtureUnpaddedCards) {
           ctx.reflect.get("sidebarSections")?.registerCard?.({

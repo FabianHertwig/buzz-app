@@ -97,6 +97,7 @@ import {
   type Agents,
   type AgentHandle,
   type AgentSession,
+  agentRestartControls,
   AgentsService,
   type AgentType,
   type AgentVoiceSeat,
@@ -125,6 +126,8 @@ import {
 } from "./catch-up";
 import { CHANNEL_KINDS } from "../relay/live";
 import { fileStore, loadAgentStorage, type AgentStore } from "./state";
+import * as agentState from "./state";
+import { MentionListeners } from "./mention-listeners";
 import {
   INTERRUPTED_PREFIX,
   readInterrupted,
@@ -133,7 +136,7 @@ import {
 import { AUTO_RESUME_KEY, AUTO_RESUMED_PREFIX } from "./auto-resume";
 import { saveOwnerSections } from "./prompt-sections";
 import { startingFolder } from "./conversation-folders";
-import { memoryStorage } from "./test-fakes";
+import { memoryStorage, sharedFiles } from "./test-fakes";
 import type { MessageDeliveryRow } from "./message-delivery";
 import * as messageStorage from "./message-delivery-storage";
 import { relayPartition } from "../relay/partition";
@@ -3457,6 +3460,55 @@ describe("guarded plugin wakes", () => {
     return { ...f, delivery, post };
   }
 
+  it("keeps durable wakes recoverable at restart admission", async () => {
+    const operationId = "release-ready";
+    const f = await confirmedWake(operationId);
+    const controls = agentRestartControls(f.service);
+    const journal = messageStorage.messageJournal();
+    const originalChange = journal.change;
+    const change = vi.spyOn(journal, "change");
+    const deliver = () =>
+      f.delivery.wake(bot, operationId, bot, wake, { current: () => true });
+
+    const release = await controls.holdForRestart();
+    assert.exists(release);
+    try {
+      await expect(deliver()).resolves.toEqual({ status: "pending" });
+      expect(change).not.toHaveBeenCalled();
+      await expect(f.delivery.status(bot, operationId)).resolves.toMatchObject({
+        wakeStatus: "pending",
+      });
+    } finally {
+      await release();
+    }
+
+    const claimed = runnerGate();
+    const finishClaim = runnerGate();
+    change.mockImplementationOnce(async (...args) => {
+      const row = await originalChange(...args);
+      claimed.resolve();
+      await finishClaim.promise;
+      return row;
+    });
+    f.run.mockImplementationOnce((turn) => turn.accepted?.());
+    const delivery = expect(deliver()).resolves.toEqual({
+      status: "delivered",
+    });
+    try {
+      await claimed.promise;
+      await expect(f.delivery.status(bot, operationId)).resolves.toMatchObject({
+        wakeStatus: "unknown",
+      });
+      expect(controls.hasPendingWork()).toBe(true);
+      await expect(controls.holdForRestart()).resolves.toBeNull();
+    } finally {
+      finishClaim.resolve();
+    }
+    await delivery;
+    await expect(deliver()).resolves.toEqual({ status: "delivered" });
+    expect(f.run).toHaveBeenCalledOnce();
+  });
+
   it.each(["plugin proof", "host proof", "same-session reconnect"] as const)(
     "retries a confirmed message wake deferred by %s while queued",
     async (change) => {
@@ -6386,10 +6438,13 @@ it("aborts the in-flight run, and drops what is queued, when the agent is remove
     ],
   });
   await vi.waitFor(() => expect(held).toBeDefined());
+  // Updates without review wait while the type's plugin runs this turn.
+  expect(service.workingPlugins()).toEqual(["example"]);
   await service.remove(bot);
   expect(held?.signal.aborted).toBe(true);
   await settle();
   expect(run).toHaveBeenCalledTimes(1);
+  expect(service.workingPlugins()).toEqual([]);
 });
 
 it("drops its events while another copy of the app holds the agent, and runs once it holds it", async () => {
@@ -10087,7 +10142,7 @@ it("runs a weekly Hobart timer once after sleep, then at its next local time", a
     Date.UTC(2027, month - 1, day, hour);
   // Saturday 27 March 2027, 12:00 AEDT.
   vi.useFakeTimers({ now: utc(3, 27, 1) });
-  const { service, run } = await setup();
+  const { service, run, live } = await setup();
   await service.create({ type: "example/echo", name: "Echo" });
   await service.save(bot, { attentionEnabled: true });
   await service.save(bot, {
@@ -10110,7 +10165,9 @@ it("runs a weekly Hobart timer once after sleep, then at its next local time", a
   });
   // Asleep through Sundays 28 March (AEDT), 4 and 11 April (AEST).
   vi.setSystemTime(utc(4, 14, 0));
-  await vi.advanceTimersByTimeAsync(60_000);
+  await vi.advanceTimersByTimeAsync(5_000);
+  live({ checking: false });
+  await vi.advanceTimersByTimeAsync(55_000);
   expect(run).toHaveBeenCalledTimes(1);
   // Next: Sunday 18 April, 09:00 AEST.
   const next = utc(4, 17, 23);
@@ -10119,7 +10176,9 @@ it("runs a weekly Hobart timer once after sleep, then at its next local time", a
     used: 1,
   });
   vi.setSystemTime(next - 60_000);
-  await vi.advanceTimersByTimeAsync(30_000);
+  await vi.advanceTimersByTimeAsync(5_000);
+  live({ checking: false });
+  await vi.advanceTimersByTimeAsync(25_000);
   expect(run).toHaveBeenCalledTimes(1);
   await vi.advanceTimersByTimeAsync(60_000);
   expect(run).toHaveBeenCalledTimes(2);
@@ -11460,7 +11519,7 @@ it("keeps at most one occurrence of a timer waiting, and never runs one removed 
 
 it("runs an hourly timer once after the computer sleeps through several hours, then an hour later", async () => {
   vi.useFakeTimers({ now: 1_000_000_000 });
-  const { service, run } = await setup();
+  const { service, run, live } = await setup();
   await service.create({ type: "example/echo", name: "Echo" });
   await service.save(bot, { attentionEnabled: true });
   await service.save(bot, {
@@ -11482,6 +11541,8 @@ it("runs an hourly timer once after the computer sleeps through several hours, t
   // Asleep for five hours: the clock jumps, and no tick ran meanwhile.
   vi.setSystemTime(Date.now() + 5 * 3_600_000);
   await vi.advanceTimersByTimeAsync(5_000);
+  live({ checking: false });
+  await vi.advanceTimersByTimeAsync(0);
   expect(run).toHaveBeenCalledTimes(2);
   await vi.advanceTimersByTimeAsync(3_590_000);
   expect(run).toHaveBeenCalledTimes(2);
@@ -13385,6 +13446,255 @@ describe("a turn closing or reloading the app stopped", () => {
     third.service.resumeInterrupted();
     await settle();
     expect(third.run).not.toHaveBeenCalled();
+  });
+
+  describe("when its harness was signed out", () => {
+    /** A type whose sign-in the test renews by calling `renew`. */
+    const renewable = () => {
+      const listeners = new Set<() => void>();
+      return {
+        credentialsRenewed: (listener: () => void) => {
+          listeners.add(listener);
+          return () => void listeners.delete(listener);
+        },
+        renew: () => {
+          for (const listener of listeners) listener();
+        },
+      };
+    };
+    const failSignedOut = ({ workingUntil }: Delivery<Config>) =>
+      workingUntil(
+        Promise.resolve({ ok: false, error: "Not logged in", signedOut: true }),
+      );
+
+    it("keeps the turn saved as interrupted, offers it once the harness signs in again, and after a restart as any interrupted turn", async () => {
+      const asked = mention();
+      const harness = renewable();
+      const first = await setup({
+        identities: [echo],
+        resumes: true,
+        credentialsRenewed: harness.credentialsRenewed,
+        history: [asked],
+      });
+      first.run.mockImplementationOnce(failSignedOut);
+      first.emit({ events: [asked], channelId: channel });
+      await vi.waitFor(() => expect(first.run).toHaveBeenCalledOnce());
+      await settle();
+      // Saved as a turn closing the app stopped, but not offered yet.
+      expect(first.service.snapshot().interrupted).toEqual([]);
+      expect(readInterrupted(first.storage)).toEqual({
+        [bot]: { [asked.id]: expect.anything() },
+      });
+
+      harness.renew();
+      await vi.waitFor(() =>
+        expect(names(first.service.snapshot().interrupted)).toEqual(["Echo"]),
+      );
+      const [agent] = first.service.snapshot().interrupted;
+      expect(agent && first.service.interruptedBySignIn(agent)).toBe(true);
+      expect(first.run).toHaveBeenCalledOnce();
+
+      // Restarted before resuming, it is offered as any interrupted turn.
+      first.connect(false);
+      const second = await setup({
+        storage: reopen(first.storage),
+        identities: [echo],
+        resumes: true,
+        history: [asked],
+      });
+      await vi.waitFor(() =>
+        expect(names(second.service.snapshot().interrupted)).toEqual(["Echo"]),
+      );
+      second.service.resumeInterrupted();
+      await vi.waitFor(() => expect(second.run).toHaveBeenCalledOnce());
+      expect(resumedOf(second.run)).toEqual(["Echo, go on (resumed)"]);
+    });
+
+    it("offers the turn once a later turn of the same agent works, not one that began before", async () => {
+      const asked = mention();
+      const app = await setup({
+        identities: [echo],
+        resumes: true,
+        history: [asked],
+      });
+      // A turn already working, on the old sign-in, ends well afterwards.
+      let earlier = (_: { ok: true }) => {};
+      app.run.mockImplementationOnce(({ workingUntil }) =>
+        workingUntil(new Promise((resolve) => (earlier = resolve))),
+      );
+      app.emit({
+        events: [
+          ownerMessage(channel, "Echo, first", nowSeconds() - 1, [["p", bot]]),
+        ],
+        channelId: channel,
+      });
+      await vi.waitFor(() => expect(app.run).toHaveBeenCalledOnce());
+      app.run.mockImplementationOnce(failSignedOut);
+      app.emit({ events: [asked], channelId: channel });
+      await vi.waitFor(() => expect(app.run).toHaveBeenCalledTimes(2));
+      await settle();
+      earlier({ ok: true });
+      await settle();
+      expect(app.service.snapshot().interrupted).toEqual([]);
+
+      app.run.mockImplementationOnce(({ workingUntil }) =>
+        workingUntil(Promise.resolve({ ok: true })),
+      );
+      app.emit({
+        events: [ownerMessage(channel, "Echo, hi", nowSeconds(), [["p", bot]])],
+        channelId: channel,
+      });
+      await vi.waitFor(() =>
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]),
+      );
+    });
+
+    it("stops listening for sign-ins once the service stops, leaving the turn saved", async () => {
+      const asked = mention();
+      const off = vi.fn();
+      const app = await setup({
+        identities: [echo],
+        resumes: true,
+        credentialsRenewed: () => off,
+        history: [asked],
+      });
+      app.run.mockImplementationOnce(failSignedOut);
+      app.emit({ events: [asked], channelId: channel });
+      await vi.waitFor(() => expect(app.run).toHaveBeenCalledOnce());
+      await settle();
+      expect(off).not.toHaveBeenCalled();
+      await app.ctx.fiber.dispose();
+      expect(off).toHaveBeenCalledOnce();
+      expect(readInterrupted(app.storage)).toEqual({
+        [bot]: { [asked.id]: expect.anything() },
+      });
+    });
+
+    it("offers a kept turn as stopped by a change of harness, even one that passed through none", async () => {
+      const asked = mention();
+      const harness = renewable();
+      const identities: AgentIdentity[] = [echo];
+      const app = await setup({
+        identities,
+        resumes: true,
+        credentialsRenewed: harness.credentialsRenewed,
+        history: [asked],
+      });
+      app.run.mockImplementationOnce(failSignedOut);
+      app.emit({ events: [asked], channelId: channel });
+      await vi.waitFor(() => expect(app.run).toHaveBeenCalledOnce());
+      await settle();
+      // Moved to a harness not here yet, which comes later.
+      identities[0] = { ...echo, type: "other/relay" };
+      await app.service.refresh();
+      await settle();
+      expect(app.service.snapshot().interrupted).toEqual([]);
+      app.ctx
+        .extend({
+          pluginOwner: Object.freeze({ id: "other", revision: "one" }),
+        })
+        .agents.register<{ prompt: string }>({
+          id: "relay",
+          title: "Relay",
+          defaults: () => ({ config: { prompt: "" } }),
+          run: async () => {},
+        });
+      await vi.waitFor(() =>
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]),
+      );
+      const [agent] = app.service.snapshot().interrupted;
+      expect(agent && app.service.interruptedBySwitch(agent)).toBe(true);
+      expect(agent && app.service.interruptedBySignIn(agent)).toBe(false);
+    });
+
+    it("never resumes without asking a kept turn another copy dismissed while it held the agent", async () => {
+      const asked = mention();
+      const storage = memoryStorage();
+      storage.setItem(AUTO_RESUME_KEY, "on");
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          history: [asked],
+        });
+        app.run.mockImplementationOnce(failSignedOut);
+        app.emit({ events: [asked], channelId: channel });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(app.run).toHaveBeenCalledOnce();
+        app.native.claim.mockResolvedValue(false);
+        await vi.advanceTimersByTimeAsync(60_000);
+        // The other copy dismissed it.
+        await writeInterrupted(app.storage, bot, {});
+        app.native.claim.mockResolvedValue(true);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(app.run).toHaveBeenCalledOnce();
+        // A later request works, which shows Claude can sign in again.
+        app.run.mockImplementationOnce(({ workingUntil }) =>
+          workingUntil(Promise.resolve({ ok: true })),
+        );
+        app.emit({
+          events: [
+            ownerMessage(channel, "Echo, hi", nowSeconds(), [["p", bot]]),
+          ],
+          channelId: channel,
+        });
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(app.run).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(app.run).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("resumes without asking once signed in again, when the owner chose that", async () => {
+      // It already resumed a turn without asking on this page.
+      const earlier = mention();
+      const storage = await stopped(earlier);
+      storage.setItem(AUTO_RESUME_KEY, "on");
+      const harness = renewable();
+      const asked = ownerMessage(channel, "Echo, again", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const app = await setup({
+        storage,
+        identities: [echo],
+        resumes: true,
+        credentialsRenewed: harness.credentialsRenewed,
+        history: [earlier],
+        answer: ({ workingUntil }) =>
+          workingUntil(Promise.resolve({ ok: false, error: "Busy" })),
+      });
+      await vi.waitFor(() => expect(app.run).toHaveBeenCalledOnce());
+      await settle();
+      // Sent only now, so no startup read of missed mentions delivers it.
+      app.history.push(asked);
+      app.run.mockImplementationOnce(failSignedOut);
+      app.emit({ events: [asked], channelId: channel });
+      await vi.waitFor(() => expect(app.run).toHaveBeenCalledTimes(2));
+      await settle();
+
+      app.run.mockImplementationOnce(failSignedOut);
+      harness.renew();
+      await vi.waitFor(() => expect(app.run).toHaveBeenCalledTimes(3));
+      expect(resumedOf(app.run)).toEqual([
+        "Echo, go on (resumed)",
+        "Echo, again",
+        "Echo, again (resumed)",
+      ]);
+      await settle();
+      expect(app.service.snapshot().interrupted).toEqual([]);
+
+      // Signed out again as it resumed: the next sign-in asks, not loops.
+      harness.renew();
+      await vi.waitFor(() =>
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]),
+      );
+      await settle();
+      expect(app.run).toHaveBeenCalledTimes(3);
+    });
   });
 
   describe("when the owner chose to resume without asking", () => {
@@ -16170,6 +16480,74 @@ it("catches a watch up once on someone else's missed mention, as on their untagg
   }
 });
 
+it("does not repeat a recovered mention when a lagging watch reads it first", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const origin = "https://relay.example.test";
+  const start = nowSeconds();
+  const storage = memoryStorage() as AgentStore;
+  let release!: () => void;
+  const mentionRead = new Promise<void>((done) => {
+    release = done;
+  });
+  const recovered = vi
+    .spyOn(agentState, "agentPageRecovered")
+    .mockReturnValue(false);
+  try {
+    const first = await setup({ storage, identities: [echo] });
+    await first.service.save(bot, {
+      attentionEnabled: true,
+      attention: { ...chat, "watch/channel": null },
+    });
+    await settle();
+    new MentionListeners(storage, false).remember(origin, {
+      viewer,
+      scope: `${origin}:${viewer}`,
+      start,
+    });
+    const completed = ownerMessage(channel, "completed", start + 10, [
+      ["p", bot],
+    ]);
+    const missed = ownerMessage(channel, "missed", start + 11, [["p", bot]]);
+    const key = streamKey(bot, MENTIONS);
+    const prior = readCheckpoints(storage);
+    await writeCheckpoints(
+      storage,
+      { ...prior, [key]: { through: completed.created_at } },
+      prior,
+    );
+    first.connect(false);
+    recovered.mockReturnValue(true);
+    vi.setSystemTime((start + 60) * 1000);
+    const app = await setup({
+      storage,
+      identities: [echo],
+      history: [completed, missed, posted("watched", start + 12)],
+      extend: ({ session }) => {
+        const read = vi.mocked(session.readRemote);
+        const original = read.getMockImplementation();
+        read.mockImplementation(async (...args) => {
+          if (args[0][0]?.["#p"]?.includes(bot)) await mentionRead;
+          return (await original?.(...args)) ?? [];
+        });
+      },
+    });
+    await vi.waitFor(() =>
+      expect(heard(app.run)).toEqual(["missed", "watched"]),
+    );
+    expect(readCheckpoints(storage)[key]?.heard).toContainEqual({
+      id: missed.id,
+      created_at: missed.created_at,
+    });
+    release();
+    await settle();
+    expect(heard(app.run)).toEqual(["missed", "watched"]);
+  } finally {
+    release();
+    recovered.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
 it("does not catch up after a restart on a message it already heard live", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   try {
@@ -16201,6 +16579,178 @@ it("does not catch up after a restart on a message it already heard live", async
     expect(heard(second.run)).toEqual(["unheard"]);
   } finally {
     vi.useRealTimers();
+  }
+});
+
+it("does not give again after a relaunch a live message dated before the last tick", async () => {
+  vi.useFakeTimers({ now: 1_700_000_000_000 });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  const { open } = sharedFiles();
+  const first = await setup({ storage: open(), identities: [echo] });
+  let disposed = false;
+  onTestFinished(async () => {
+    if (!disposed) await first.ctx.fiber.dispose();
+  });
+  await first.service.save(bot, {
+    attentionEnabled: true,
+    attention: { ...chat, "watch/channel": null },
+  });
+  // Live covers the watch, so ticks move its progress, saved within a minute.
+  await vi.advanceTimersByTimeAsync(50_000);
+  const watch = streamKey(bot, "watch/chat", channel);
+  // Delivered after a tick that moved the progress past it.
+  const late = posted("late", nowSeconds() - 6);
+  expect(readCheckpoints(open())[watch]?.through).toBeLessThan(late.created_at);
+  first.emit({ channelId: channel, events: [late] });
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(heard(first.run)).toEqual(["late"]);
+  // A quit saves nothing more.
+  await first.ctx.fiber.dispose();
+  disposed = true;
+  const next = await setup({
+    storage: open(),
+    identities: [echo],
+    history: [late],
+  });
+  onTestFinished(() => next.ctx.fiber.dispose());
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(heard(next.run)).toEqual([]);
+});
+
+it.each(["relaunch", "cancel"])(
+  "refuses service wakes and preserves live relay delivery during a held restart (%s)",
+  async (outcome) => {
+    vi.useFakeTimers({ now: 1_700_000_000_000 });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const { open } = sharedFiles();
+    const first = await setup({
+      storage: open(),
+      identities: [echo],
+      supportsGuardedWake: true,
+    });
+    let disposed = false;
+    onTestFinished(async () => {
+      if (!disposed) await first.ctx.fiber.dispose();
+    });
+    await first.service.save(bot, {
+      attentionEnabled: true,
+      attention: { ...chat, "watch/channel": null },
+    });
+    // Let the named watch's live route cover a tick before admission.
+    await vi.advanceTimersByTimeAsync(30_000);
+    const sentAt = nowSeconds();
+    const prior = posted("already heard", sentAt);
+    first.emit({ channelId: channel, events: [prior] });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(heard(first.run)).toEqual(["already heard"]);
+    const watch = streamKey(bot, "watch/chat", channel);
+    expect(readCheckpoints(open())[watch]).toEqual({ through: nowSeconds() });
+
+    const release = await agentRestartControls(first.service).holdForRestart();
+    assert.exists(release);
+    const saved = readCheckpoints(open());
+    expect(saved[watch]?.through).toBeLessThan(sentAt);
+    expect(saved[watch]?.heard).toContainEqual({
+      id: prior.id,
+      created_at: sentAt,
+    });
+    const wake = { channel, topLevel: true, text: "plugin request" } as const;
+    expect(() => first.plugin.agents.wake(bot, wake)).toThrow(/busy/);
+    await expect(
+      first.plugin.agents.wake(bot, wake, { current: () => true }),
+    ).resolves.toMatchObject({ status: "dropped" });
+    const tagged = ownerMessage(channel, "late mention", sentAt, [["p", bot]]);
+    const watched = posted("late watch", sentAt);
+    // The relay can store a frame that never made it onto the live route.
+    first.history.push(prior, tagged, watched, posted("relay only", sentAt));
+    first.emit({ channelId: channel, events: [tagged, watched] });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(heard(first.run)).toEqual(["already heard"]);
+    expect(readCheckpoints(open())).toEqual(saved);
+
+    if (outcome === "cancel") {
+      await release();
+      first.plugin.agents.wake(bot, wake);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(heard(first.run).sort()).toEqual([
+        "already heard",
+        "late mention",
+        "late watch",
+        "plugin request",
+        "relay only",
+      ]);
+    } else {
+      await first.ctx.fiber.dispose();
+      disposed = true;
+      const next = await setup({
+        storage: open(),
+        identities: [echo],
+        history: first.history,
+        typeId: "other",
+        starting: true,
+      });
+      onTestFinished(() => next.ctx.fiber.dispose());
+      // Attention is already shown, but this agent's harness is still loading.
+      await vi.advanceTimersByTimeAsync(2_000);
+      const duringStartup = posted("watch before harness", nowSeconds());
+      const aheadDuringStartup = posted(
+        "watch with clock skew",
+        nowSeconds() + 4,
+      );
+      next.history.push(duringStartup, aheadDuringStartup);
+      next.emit({
+        channelId: channel,
+        events: [duringStartup, aheadDuringStartup],
+      });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(heard(next.run)).toEqual([]);
+      const mentions = streamKey(bot, MENTIONS);
+      expect(readCheckpoints(open())[mentions]).toEqual(saved[mentions]);
+      expect(readCheckpoints(open())[watch]).toEqual(saved[watch]);
+      next.plugin.agents.register({ ...next.type, id: "echo" });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(heard(next.run).sort()).toEqual([
+        "late mention",
+        "late watch",
+        "relay only",
+        "watch before harness",
+        "watch with clock skew",
+      ]);
+    }
+  },
+);
+
+it("refuses restart when an outstanding checkpoint save fails", async () => {
+  const entered = runnerGate();
+  const finish = runnerGate();
+  let firstCheckpoint = true;
+  const storage = fileStore(new Map(), async (key) => {
+    if (!key.startsWith(CATCH_UP_PREFIX) || !firstCheckpoint) return;
+    firstCheckpoint = false;
+    entered.resolve();
+    await finish.promise;
+  });
+  onTestFinished(() => finish.resolve());
+  const first = await setup({ storage, identities: [echo] });
+  onTestFinished(() => first.ctx.fiber.dispose());
+  await entered.promise;
+
+  const controls = agentRestartControls(first.service);
+  const admission = controls.holdForRestart();
+  const refusal = expect(admission).rejects.toThrow("Checkpoint unavailable");
+  finish.reject(new Error("Checkpoint unavailable"));
+  await refusal;
+
+  const retry = await controls.holdForRestart();
+  assert.exists(retry);
+  try {
+    expect(readCheckpoints(storage)[streamKey(bot, MENTIONS)]).toBeDefined();
+  } finally {
+    await retry();
   }
 });
 
@@ -17359,6 +17909,43 @@ it("passes over replayed mentions older than an hour", async () => {
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("advances mention progress for an unavailable harness once WebKit recovery settles", async () => {
+  vi.useFakeTimers({ now: 1_000_000_000 });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  const recovered = vi
+    .spyOn(agentState, "agentPageRecovered")
+    .mockReturnValue(true);
+  onTestFinished(() => recovered.mockRestore());
+  const storage = memoryStorage() as AgentStore;
+  const checkpoint = streamKey(bot, MENTIONS);
+  const through = nowSeconds() - 30;
+  await writeCheckpoints(storage, { [checkpoint]: { through } }, {});
+  const { emit, plugin, run, settleStartup, type } = await setup({
+    storage,
+    identities: [{ ...echo, type: "example/late" }],
+    starting: true,
+  });
+
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(readCheckpoints(storage)[checkpoint]?.through).toBe(through);
+  settleStartup();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(readCheckpoints(storage)[checkpoint]?.through).toBe(nowSeconds());
+
+  plugin.agents.register({ ...type, id: "late" });
+  await vi.advanceTimersByTimeAsync(1_000);
+  emit({
+    channelId: channel,
+    events: [
+      ownerMessage(channel, "after enabling", nowSeconds(), [["p", bot]]),
+    ],
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(heard(run)).toEqual(["after enabling"]);
 });
 
 it("finds mentions the live subscription lost while it stayed connected", async () => {
@@ -25142,6 +25729,452 @@ describe("a timer turn that fails before it starts", () => {
       ["h", channel],
       ["p", viewer],
     ]);
+  });
+
+  // The most likely read to fail when a timer fires in the seconds a sleeping
+  // Mac wakes, before its network is back.
+  describe("when the network cuts off its thread root read", () => {
+    const root = "e".repeat(64);
+    const cut = new Error("Agent read failed: connection reset");
+    async function failOnce(...after: Error[]) {
+      const fake = await setup();
+      const { service, native } = fake;
+      await service.create({ type: "example/echo", name: "Echo" });
+      native.query.mockRejectedValueOnce(cut);
+      for (const error of after) native.query.mockRejectedValueOnce(error);
+      native.query.mockResolvedValue([event(root, { tags: [["h", channel]] })]);
+      await service.save(bot, {
+        attentionEnabled: true,
+        attention: { "watch/weekly": timer(1, root) },
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      // The first read failed, and the wake waits for the socket to answer.
+      await vi.waitFor(() => expect(native.query).toHaveBeenCalledTimes(1));
+      return fake;
+    }
+
+    it("runs once after the socket answers a fresh probe", async () => {
+      const { run, native, live } = await failOnce();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(run).not.toHaveBeenCalled();
+      live({ checking: false });
+      await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(await published(native, 9)).toHaveLength(0);
+    });
+
+    it("is reported once when the read fails again", async () => {
+      const { run, native, live } = await failOnce(
+        new Error("Agent read failed: timed out"),
+      );
+      live({ checking: false });
+      await vi.waitFor(async () =>
+        expect(await published(native, 9)).toHaveLength(1),
+      );
+      const [notice] = await published(native, 9);
+      expect(notice.content).toContain("Agent read failed: timed out");
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it("follows an in-place reload to its replacement session", async () => {
+      const { run, live, reload, connect } = await failOnce();
+      reload();
+      // The reloading session's answer proves nothing about its replacement.
+      live({ checking: false });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(run).not.toHaveBeenCalled();
+      // The replacement is asked to prove itself before the retry.
+      connect(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(run).not.toHaveBeenCalled();
+      live({ checking: false });
+      await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    });
+
+    it("reports the cut-off read at once when the socket ends in an error", async () => {
+      const { run, native, live } = await failOnce();
+      live({ status: "error" });
+      await vi.advanceTimersByTimeAsync(1_000);
+      const notices = await published(native, 9);
+      expect(notices).toHaveLength(1);
+      expect(notices[0]?.content).toContain(cut.message);
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it("asks for no probe when removed during the first read", async () => {
+      const { service, run, native, session } = await setup();
+      await service.create({ type: "example/echo", name: "Echo" });
+      let fail = (_: Error) => {};
+      native.query.mockImplementationOnce(
+        () => new Promise((_, reject) => (fail = reject)),
+      );
+      await service.save(bot, {
+        attentionEnabled: true,
+        attention: { "watch/weekly": timer(1, root) },
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(() => expect(native.query).toHaveBeenCalledTimes(1));
+      await service.save(bot, { attention: { "watch/weekly": null } });
+      fail(cut);
+      await vi.advanceTimersByTimeAsync(1_000);
+      // The dropped wake leaves the socket unchecked, so nothing waits on it.
+      expect(session.live.snapshot().checking).toBeUndefined();
+      expect(run).not.toHaveBeenCalled();
+      expect(await published(native, 9)).toHaveLength(0);
+    });
+
+    it("follows a reload that starts during the first read", async () => {
+      const { service, run, native, reload, connect, live } = await setup();
+      await service.create({ type: "example/echo", name: "Echo" });
+      let fail = (_: Error) => {};
+      native.query.mockImplementationOnce(
+        () => new Promise((_, reject) => (fail = reject)),
+      );
+      native.query.mockResolvedValue([event(root, { tags: [["h", channel]] })]);
+      await service.save(bot, {
+        attentionEnabled: true,
+        attention: { "watch/weekly": timer(1, root) },
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(() => expect(native.query).toHaveBeenCalledTimes(1));
+      reload();
+      fail(cut);
+      await vi.advanceTimersByTimeAsync(1_000);
+      connect(true);
+      await vi.advanceTimersByTimeAsync(0);
+      live({ checking: false });
+      await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(run).toHaveBeenCalledTimes(1);
+    });
+
+    it("waits for a reload's roster before it reads again", async () => {
+      const { service, run, native, reload, connect, live, cache, confirm } =
+        await setup();
+      await service.create({ type: "example/echo", name: "Echo" });
+      let fail = (_: Error) => {};
+      native.query.mockImplementationOnce(
+        () => new Promise((_, reject) => (fail = reject)),
+      );
+      native.query.mockResolvedValue([event(root, { tags: [["h", channel]] })]);
+      await service.save(bot, {
+        attentionEnabled: true,
+        attention: { "watch/weekly": timer(1, root) },
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(() => expect(native.query).toHaveBeenCalledTimes(1));
+      reload();
+      fail(cut);
+      await vi.advanceTimersByTimeAsync(1_000);
+      // The replacement proves its socket before it has read its roster.
+      cache(channel);
+      connect(true);
+      await vi.advanceTimersByTimeAsync(0);
+      live({ checking: false });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(run).not.toHaveBeenCalled();
+      expect(native.query).toHaveBeenCalledTimes(1);
+      confirm(channel, [viewer, bot]);
+      await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+      expect(await published(native, 9)).toHaveLength(0);
+    });
+
+    it("waits for a reload's channel list to reach the channel", async () => {
+      const f = await setup();
+      const { service, run, native, reload, connect, live } = f;
+      await service.create({ type: "example/echo", name: "Echo" });
+      let fail = (_: Error) => {};
+      native.query.mockImplementationOnce(
+        () => new Promise((_, reject) => (fail = reject)),
+      );
+      native.query.mockResolvedValue([event(root, { tags: [["h", channel]] })]);
+      await service.save(bot, {
+        attentionEnabled: true,
+        attention: { "watch/weekly": timer(1, root) },
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(() => expect(native.query).toHaveBeenCalledTimes(1));
+      reload();
+      fail(cut);
+      await vi.advanceTimersByTimeAsync(1_000);
+      // The replacement proves its socket before discovery lists the channel.
+      f.listing("loading");
+      f.forget(channel);
+      connect(true);
+      await vi.advanceTimersByTimeAsync(0);
+      live({ checking: false });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(run).not.toHaveBeenCalled();
+      expect(native.query).toHaveBeenCalledTimes(1);
+      f.confirm(channel, [viewer, bot]);
+      f.listing("ready");
+      await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    });
+
+    it("probes again when the machine sleeps before the roster arrives", async () => {
+      const f = await setup();
+      const { service, run, native, reload, connect, live } = f;
+      await service.create({ type: "example/echo", name: "Echo" });
+      let fail = (_: Error) => {};
+      native.query.mockImplementationOnce(
+        () => new Promise((_, reject) => (fail = reject)),
+      );
+      native.query.mockResolvedValue([event(root, { tags: [["h", channel]] })]);
+      await service.save(bot, {
+        attentionEnabled: true,
+        attention: { "watch/weekly": timer(1, root) },
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(() => expect(native.query).toHaveBeenCalledTimes(1));
+      reload();
+      fail(cut);
+      await vi.advanceTimersByTimeAsync(1_000);
+      // The replacement proves its socket before discovery lists the channel.
+      f.listing("loading");
+      f.forget(channel);
+      connect(true);
+      await vi.advanceTimersByTimeAsync(0);
+      live({ checking: false });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(run).not.toHaveBeenCalled();
+      expect(native.query).toHaveBeenCalledTimes(1);
+      // The machine sleeps again, and the roster lands before a wake tick.
+      vi.setSystemTime(Date.now() + 60_000);
+      f.confirm(channel, [viewer, bot]);
+      f.listing("ready");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(native.query).toHaveBeenCalledTimes(1);
+      live({ checking: false });
+      await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    });
+
+    it("follows an agent's own connection replaced while it waits", async () => {
+      const { service, run, native } = await setup();
+      await service.create({ type: "example/echo", name: "Echo" });
+      const own = () => {
+        const fake = fakeRelay("https://relay.example.test");
+        fake.signIn(bot);
+        const { session, scope } = fake.relay.snapshot();
+        const live = {
+          session,
+          scope: scope ?? "",
+          relay: fake.relay,
+          origin: "https://relay.example.test",
+        };
+        connectAgent(service, { key: bot, owner: viewer, pubkey: bot }, live);
+        return fake;
+      };
+      own();
+      let fail = (_: Error) => {};
+      native.query.mockImplementationOnce(
+        () => new Promise((_, reject) => (fail = reject)),
+      );
+      native.query.mockResolvedValue([event(root, { tags: [["h", channel]] })]);
+      await service.save(bot, {
+        attentionEnabled: true,
+        attention: { "watch/weekly": timer(1, root) },
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(() => expect(native.query).toHaveBeenCalledTimes(1));
+      fail(cut);
+      await vi.advanceTimersByTimeAsync(0);
+      // The old socket goes silent; only the swap says a new one is here.
+      const next = own();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(run).not.toHaveBeenCalled();
+      expect(native.query).toHaveBeenCalledTimes(1);
+      next.live({ checking: false });
+      await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+      // One retried root read, then the prompt's own read of the root.
+      expect(native.query).toHaveBeenCalledTimes(3);
+    });
+
+    it("waits for discovery when the read fails after a reload is ready", async () => {
+      const f = await setup();
+      const { service, run, native, reload, connect, live } = f;
+      await service.create({ type: "example/echo", name: "Echo" });
+      let fail = (_: Error) => {};
+      native.query.mockImplementationOnce(
+        () => new Promise((_, reject) => (fail = reject)),
+      );
+      native.query.mockResolvedValue([event(root, { tags: [["h", channel]] })]);
+      await service.save(bot, {
+        attentionEnabled: true,
+        attention: { "watch/weekly": timer(1, root) },
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(() => expect(native.query).toHaveBeenCalledTimes(1));
+      reload();
+      await vi.advanceTimersByTimeAsync(1_000);
+      // The replacement is ready before discovery lists the channel.
+      f.listing("loading");
+      f.forget(channel);
+      connect(true);
+      await vi.advanceTimersByTimeAsync(0);
+      fail(cut);
+      await vi.advanceTimersByTimeAsync(0);
+      live({ checking: false });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(run).not.toHaveBeenCalled();
+      expect(native.query).toHaveBeenCalledTimes(1);
+      f.confirm(channel, [viewer, bot]);
+      f.listing("ready");
+      await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    });
+
+    it("does not run when the timer is removed while it waits", async () => {
+      const { service, run, native, live } = await failOnce();
+      await service.save(bot, { attention: { "watch/weekly": null } });
+      live({ checking: false });
+      await vi.advanceTimersByTimeAsync(180_000);
+      // The removed wake reads nothing more after the socket proves itself.
+      expect(native.query).toHaveBeenCalledTimes(1);
+      expect(run).not.toHaveBeenCalled();
+      expect(await published(native, 9)).toHaveLength(0);
+    });
+  });
+
+  it("reports a refused root read without retrying it", async () => {
+    const { service, run, native } = await setup();
+    await service.create({ type: "example/echo", name: "Echo" });
+    native.query.mockRejectedValue(
+      new Error("The community refused the agent read: restricted"),
+    );
+    await service.save(bot, {
+      attentionEnabled: true,
+      attention: { "watch/weekly": timer(1, "e".repeat(64)) },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(async () =>
+      expect(await published(native, 9)).toHaveLength(1),
+    );
+    // Refused, so it is not read again.
+    expect(native.query).toHaveBeenCalledTimes(1);
+    expect(run).not.toHaveBeenCalled();
+  });
+});
+
+describe("a due timer after the machine sleeps", () => {
+  const weekly = {
+    type: "timer" as const,
+    interest_id: "default",
+    prompt: "Draft the digest",
+    enabled: true,
+    interval_secs: 60,
+    armed_at: 1_000,
+    max_occurrences: 1,
+    expires_at: null,
+    channel,
+  };
+  beforeEach(() => vi.useFakeTimers({ now: 1_000_000 }));
+
+  async function asleep() {
+    const fake = await setup();
+    await fake.service.create({ type: "example/echo", name: "Echo" });
+    await fake.service.save(bot, {
+      attentionEnabled: true,
+      attention: { "watch/weekly": weekly },
+    });
+    // Intervals stop while asleep; the clock does not. The agents tick is the
+    // first to see the gap, before the relay's own wake tick.
+    vi.setSystemTime(Date.now() + 120_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(fake.run).not.toHaveBeenCalled();
+    expect(fake.service.find(bot)?.timers["watch/weekly"]?.used ?? 0).toBe(0);
+    return fake;
+  }
+
+  it("waits for the socket to answer its probe", async () => {
+    const { run, live } = await asleep();
+    live({ checking: false });
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+  });
+
+  it("is not held by a live socket that ended in a final error", async () => {
+    const { service, run, live, native } = await setup();
+    await service.create({ type: "example/echo", name: "Echo" });
+    live({ status: "error" });
+    await service.save(bot, {
+      attentionEnabled: true,
+      attention: { "watch/weekly": weekly },
+    });
+    const settled = async () =>
+      run.mock.calls.length + (await published(native, 9)).length;
+    await vi.advanceTimersByTimeAsync(120_000);
+    await vi.waitFor(async () => expect(await settled()).toBe(1));
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(await settled()).toBe(1);
+  });
+
+  it.each([
+    ["its owner's socket retrying does not hold it", false],
+    ["its own socket checking holds it", true],
+  ])("gates an agent on its own connection: %s", async (_, own) => {
+    const { service, run, live } = await setup();
+    await service.create({ type: "example/echo", name: "Echo" });
+    const fake = fakeRelay("https://relay.example.test");
+    fake.signIn(bot);
+    const { session, scope } = fake.relay.snapshot();
+    connectAgent(
+      service,
+      { key: bot, owner: viewer, pubkey: bot },
+      {
+        session,
+        scope: scope ?? "",
+        relay: fake.relay,
+        origin: "https://relay.example.test",
+      },
+    );
+    if (own) fake.live({ checking: true });
+    else live({ status: "retrying", checking: false });
+    await service.save(bot, {
+      attentionEnabled: true,
+      attention: { "watch/weekly": weekly },
+    });
+    await vi.advanceTimersByTimeAsync(120_000);
+    if (own) {
+      expect(run).not.toHaveBeenCalled();
+      fake.live({ checking: false });
+    }
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+  });
+
+  it("waits for the probe when a save drains it before any tick", async () => {
+    const { service, run, live } = await setup();
+    await service.create({ type: "example/echo", name: "Echo" });
+    await service.save(bot, {
+      attentionEnabled: true,
+      attention: { "watch/weekly": weekly },
+    });
+    vi.setSystemTime(Date.now() + 120_000);
+    await service.save(bot, { attentionEnabled: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(run).not.toHaveBeenCalled();
+    expect(service.find(bot)?.timers["watch/weekly"]?.used ?? 0).toBe(0);
+    live({ checking: false });
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+  });
+
+  it("waits while the socket is connecting until it is connected", async () => {
+    const { service, run, live } = await asleep();
+    live({ status: "connecting", checking: false });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(run).not.toHaveBeenCalled();
+    expect(service.find(bot)?.timers["watch/weekly"]?.used ?? 0).toBe(0);
+    live({ status: "connected" });
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+  });
+
+  it("waits through a check that timed out until the socket reconnects", async () => {
+    const { service, run, live } = await asleep();
+    live({ status: "retrying", checking: false });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(run).not.toHaveBeenCalled();
+    expect(service.find(bot)?.timers["watch/weekly"]?.used ?? 0).toBe(0);
+    live({ status: "connected" });
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
   });
 });
 
@@ -32938,7 +33971,7 @@ it("gives channel templates saved teams on a host without native agents", async 
   expect(service.local()).toMatchObject({ status: "unavailable", teams: [] });
 });
 
-it("moves the progress of every stream of an agent with many watches on a tick without delay", async () => {
+it("moves the progress of every stream of an agent with many watches on a tick without delay, and saves it within a minute", async () => {
   // The clock that times the tick stays real.
   vi.useFakeTimers({
     now: 1_700_000_000_000,
@@ -33000,12 +34033,15 @@ it("moves the progress of every stream of an agent with many watches on a tick w
     const started = performance.now();
     await vi.advanceTimersByTimeAsync(5_000);
     const elapsed = performance.now() - started;
-    // Each stream moved on, and the tick took a small part of a second: it
-    // took about a second when each stream copied every other's progress.
+    // The tick took a small part of a second: it took about a second when
+    // each stream copied every other's progress. Progress that only moved up
+    // to now is saved within a minute, not on every tick.
+    expect(elapsed).toBeLessThan(500);
+    expect(through()).toEqual(first);
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(through().every((value, index) => value > (first[index] ?? 0))).toBe(
       true,
     );
-    expect(elapsed).toBeLessThan(500);
   } finally {
     vi.useRealTimers();
   }

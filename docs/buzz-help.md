@@ -58,6 +58,13 @@ mention comes back: with **Resume interrupted agents automatically** on it
 resumes by itself, otherwise it waits for you. Work an agent started for a
 watch, timer or plugin is lost.
 
+Launching Buzz with `BUZZ_AUTOMATIC_APP_UPDATES=beta` installs each Beta update
+as soon as it has downloaded, then restarts. Other channels keep the click. It
+waits while a local agent has work, a call is connected, unsent drafts would be
+lost, or a terminal session is open, and never stops an agent. Work that
+queues during the install delays the restart until it finishes. See
+[releases](releases.md#automatic-installs).
+
 ## What Buzz is
 
 Buzz is an open-source workspace for collaborating with humans and agents. People
@@ -397,9 +404,12 @@ if that desktop app is up and running.
   GitHub and collapses the file. If a push changes the file, it opens for
   review again.
 - **Channels** are open (anyone can find and join them) or private (invite
-  only). The member avatars in the header manage members, access and roles.
+  only). To have **New channel** start with Private on, turn on **Start new
+  channels as private** in **Settings → Appearance**. The member avatars in the header manage members, access and roles.
   Archived channels are read-only, and owners and admins can unarchive them.
-- **Workspaces.** Drag conversations in, or use **Move to…**. A workspace can
+- **Workspaces.** Drag conversations in, or use **Move to**: it lists
+  Favorites, then your workspaces in sidebar order, with the current place
+  filled, and **Remove from** sends a conversation back. A workspace can
   set the folders and default agents for new chats started in it. Your own
   agents running on this computer can create, rename and remove workspaces,
   move conversations into them and reorder the sidebar's sections for you.
@@ -610,6 +620,13 @@ if that desktop app is up and running.
   a day, one from someone who can no longer direct the agent, and one it
   already resumed this way that was interrupted again. Turning it on does not
   answer a question Buzz is already asking.
+- When a Claude Code agent's request fails because Claude is signed out,
+  Buzz keeps it and asks whether to resume it, the same way, once Claude
+  works again: you sign in again in Buzz or the Claude CLI, save an API key,
+  or the agent's next request works. With that setting on it resumes it by
+  itself. If you quit Buzz first, it is treated like any request the app
+  stopped when you open Buzz again, so with that setting on Buzz tries it
+  once, even if you are still signed out.
 - **Settings → Agent setup → Base instructions** shows the instructions Buzz
   gives agents on this device. Open a section to read it. For editable
   sections, use **Save** or **Cancel**. **Options** lets you disable or enable
@@ -713,7 +730,9 @@ workflow being enabled, so turning it on again is a separate choice.
 
 **Settings → Plugins → Manage plugins** shows which plugins are on, turns them
 on and off, adds them from a Git repository or a local folder, and updates
-them. When a repository or folder contains multiple plugins, you can select
+them. Below Core, plugins are grouped by task. Search Settings by category
+name, such as **Documents**, to find plugins in that group.
+When a repository or folder contains multiple plugins, you can select
 several (or choose **Select all**) to review and install them together. Don't assume an
 optional plugin is on. Agents can ask to install or enable one, which you
 approve or decline.
@@ -734,7 +753,7 @@ For a Git-installed plugin, an agent's update request or a pinned install link
 can switch the tracked branch even when the code is unchanged. Review and
 confirm the update to save the new source; no reinstall is needed.
 
-Manage plugins shows **Update** as soon as the background check finds a newer version, and the top bar shows an **Update** button for it (one menu when several plugins have updates). Hover the button and choose its **×** to hide it until Buzz restarts or a newer version arrives; it stays in Manage plugins. Buzz checks plugins that support updates, whether installed from a folder or Git, at startup and hourly while the app is visible; turn this off per plugin with **Check for updates automatically** in its menu. Saved folders are checked offline too. Opening Settings or returning to the window does not start a separate check. Automatic checks require update support; Git sources also need a network connection. To check a saved folder or Git source yourself, open the plugin’s details and choose **Check for updates**. Choosing **Update** opens a review before installing anything. A new plugin update appears in the top bar at most once per interval: every 2 hours by default, or the choice in **Manage plugins → Update notices**. Manage plugins and the profile menu’s **Plugins** list show every available update at any time.
+Manage plugins shows **Update** as soon as the background check finds a newer version, and the top bar shows an **Update** button for it (one menu when several plugins have updates). Hover the button and choose its **×** to hide it until Buzz restarts or a newer version arrives; it stays in Manage plugins. Buzz checks plugins that support updates, whether installed from a folder or Git, at startup and hourly while the app is visible; turn this off per plugin with **Check for updates automatically** in its menu. Saved folders are checked offline too. Opening Settings or returning to the window does not start a separate check. Automatic checks require update support; Git sources also need a network connection. To check a saved folder or Git source yourself, open the plugin’s details and choose **Check for updates**. Choosing **Update** opens a review before installing anything. A new plugin update appears in the top bar at most once per interval: every 2 hours by default, or the choice in **Manage plugins → Update notices**. Manage plugins and the profile menu’s **Plugins** list show every available update at any time. Launching Buzz with `BUZZ_AUTOMATIC_PLUGIN_UPDATES` set to plugin ids lets those Git plugins update with no review when the update is the tip of the named branch they were installed from, keeps their host access and publisher, and passes the usual checks; see [plugins](plugins.md#updates-without-review).
 
 If your desktop plugin catalog offers **Select updates…**, Buzz opens one review
 for supported package updates. Check the ones you want. **Select all** checks
@@ -757,6 +776,18 @@ whether an agent's mention of you there still counts. While such mentions stay
 quiet, your own agents can't mention you there, and they are told to ask
 another way. A message that went quiet stays quiet if its conversation leaves
 the list, until Buzz restarts. **Mark unread** still works on it.
+
+A plugin can offer a button such as **Connect** to open a private credential
+window when you click it or activate it with the keyboard. You can also choose
+**Set** or **Replace** under **Credentials** in the plugin’s details. Check
+the plugin ID and destinations before saving. Expand **Request details** for
+methods, paths and headers. A credential is 16 to 512 characters with no
+spaces. Buzz adds it only to matching
+requests from that plugin. Replacing it won’t change a request already sent.
+The window opens only in a packaged build of Buzz, not the development
+server. If a credential can't be read, **Reset saved credentials** deletes this
+identity's saved plugin credentials across its profiles in this plugin home,
+data folder and build.
 
 ## Docs
 
@@ -953,6 +984,21 @@ computer running Buzz, then select **Retry upload**.
 
 - **Buzz couldn't open** or **Buzz stopped working**: **Reload** or **Restart
   Buzz**. Messages and settings are safe.
+- **Signed out, but some saved plugin credentials couldn't be removed**: the
+  sign-out finished. Those credentials stay unavailable, even if you sign in
+  again, and Buzz tries to remove them each time it opens. Allow access to
+  the OS credential store and reopen Buzz.
+- **Signed out, but some saved plugin credentials may not have been removed**:
+  the sign-out finished, but some plugin credentials couldn't be removed, and
+  Buzz won't try again. Saved plugin credentials stay unavailable until Buzz
+  opens again; after that, restored storage or a later sign-in could make
+  them usable.
+- **Sign out of Buzz didn't finish**. Buzz stops before opening the account.
+  Close other copies, allow access to the OS credential store and open Buzz
+  again to retry.
+- If **another sign-out interrupted your erase**, Buzz left data in place
+  to protect a newer sign-in. Reopen Buzz and choose **Sign out and erase**
+  again if you still want to remove the local data.
 - **Buzz needs a newer version of macOS**: the Mac's web engine is older than
   Safari 17.4. Install every update in Software Update, including Safari on
   macOS 12 or 13, then reopen Buzz.
@@ -1019,7 +1065,9 @@ Keyring.
 
 For the selected community, the Dock badge counts unread conversations in
 Activity: mentions, direct messages and replies in threads you follow. It
-hides the number while Buzz is offline. When Activity has none, other unread messages show a dot; turn that off with
+hides the number while Buzz is offline. Muted conversations count only explicit
+mentions of you. When the count is zero, unread messages in unmuted
+conversations show a dot; turn that off with
 **Settings → Notifications → Show a dot for other unread messages**. An enabled
 plugin can replace the badge with its own number, and its description explains
 what the number counts. Buzz still owns badge permission.

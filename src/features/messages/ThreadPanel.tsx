@@ -77,6 +77,7 @@ import { TargetOpenerProvider } from "../conversation/opener";
 import { MessageContextMenus } from "./MessageActionBar";
 import {
   continuesMessageGroup,
+  liveAgentsStackWithPrevious,
   publicMessageNeighbor,
   ownsSurface,
 } from "./message-grouping";
@@ -1867,6 +1868,13 @@ function ThreadMessages({
     [loadedRows, agentPubkeys, displayedRows],
   );
   useWorkPlaces(session, channelId, rootId, workPlaces.places);
+  // Work moves only to a place named above, and only an agent posting after
+  // its request has one, so every row can share one list of the agents that
+  // may move: an agent's new reply then leaves each earlier row alone.
+  const anchoredAgents = useMemo(
+    () => [...new Set([...workPlaces.after.values()].flat())].sort(),
+    [workPlaces.after],
+  );
   const liveAgents = useLiveConversationAgents(session, channelId, rootId);
   const lastMessage = publicMessageNeighbor(rows, rows.length, -1);
   // With no reply yet, the root is the thread's latest message.
@@ -1877,7 +1885,7 @@ function ThreadMessages({
     !!lastMessage &&
     !lastMessage.membership &&
     lastMessage.audience !== "agents" &&
-    lastMessage.authorId === liveAgents[0];
+    liveAgentsStackWithPrevious(liveAgents, lastMessage.authorId);
   const hasMediaComments =
     (snapshot.root?.replyCount ?? 0) > 0 ||
     snapshot.replies.length > 0 ||
@@ -2576,11 +2584,16 @@ function ThreadMessages({
       const unreadLabel = unreadCount
         ? `${unreadCount} new in available replies`
         : undefined;
-      const renderMessage = (row: ChannelMessage, inside = false) => {
+      const renderMessage = (
+        row: ChannelMessage,
+        inside = false,
+        branchSummary?: ReactNode,
+      ) => {
         const recordedActivity = presentation.byRow.get(row.id);
         const requestId = presentation.replyRequests.get(row.id);
         return (
           <MessageRow
+            branchSummary={branchSummary}
             representedAgents={stableActivity.agents(
               row.id,
               presentation.representedAgents.get(row.id),
@@ -2589,10 +2602,7 @@ function ThreadMessages({
               `replied:${row.id}`,
               presentation.repliedAgents.get(row.id),
             )}
-            anchoredAgents={stableActivity.agents(
-              `anchored:${row.id}`,
-              workPlaces.after.get(row.id),
-            )}
+            anchoredAgents={stableActivity.agents("anchored", anchoredAgents)}
             anchorsWork={workPlaces.rows.has(row.id)}
             stoppedRequest={requestId ? requestRows.get(requestId) : undefined}
             recordedActivity={stableActivity.activity(
@@ -2660,13 +2670,47 @@ function ThreadMessages({
           return next;
         });
       };
-      const message = (
-        <ActivityExpansion
-          open={!hidden.has(row.id) && !groupedIds.has(row.id)}
-          enabled={row.audience === "agents" || !!row.relayedFrom?.verified}
-        >
-          {renderMessage(row)}
-        </ActivityExpansion>
+      const rowActivity = presentation.byRow.get(row.id);
+      const effectiveContainer = groupedIds.has(row.id)
+        ? "history"
+        : rowActivity?.container;
+      const isExecutionFailure =
+        row.notice === "execution-failure" &&
+        !row.edited &&
+        !row.attachments.length;
+      // Stacked continuations share the previous reply's avatar so nested
+      // branch hooks and spines skip them while non-bubble rows keep theirs.
+      const replyContinuation =
+        !group &&
+        (isExecutionFailure
+          ? effectiveContainer === "history" &&
+            !rowActivity?.showAuthor &&
+            continuation
+          : row.relayedFrom?.verified
+            ? false
+            : row.audience === "agents"
+              ? effectiveContainer === "bubble"
+              : continuation);
+      // A line that can fold into a group has no work under it, and its
+      // expansion clips what it holds, a focus ring at its edge included. Its
+      // branch's summary follows the expansion.
+      const folds = row.audience === "agents" || !!row.relayedFrom?.verified;
+      // Any other row places the summary, above the work it started. A row
+      // with replies is always shown here: `groups` holds no row that has
+      // replies, so such a row is neither hidden nor grouped. Grouping one
+      // would hide it: a row that places its summary would take the summary
+      // with it, and a line that folds would leave its summary on screen under
+      // no message.
+      const message = (summary: ReactNode) => (
+        <>
+          <ActivityExpansion
+            open={!hidden.has(row.id) && !groupedIds.has(row.id)}
+            enabled={folds}
+          >
+            {renderMessage(row, false, folds ? undefined : summary)}
+          </ActivityExpansion>
+          {folds && summary}
+        </>
       );
       return (
         <li
@@ -2678,6 +2722,7 @@ function ThreadMessages({
           }
           className={styles.replyItem}
           data-layout={continuation ? "continuation" : "thread"}
+          data-reply-continuation={replyContinuation || undefined}
         >
           {!parent && row.id === lineRow && (
             <div
@@ -3174,8 +3219,8 @@ function ThreadMessages({
                       rootReplies.repliedAgents.get(snapshot.root.id),
                     )}
                     anchoredAgents={stableActivity.agents(
-                      `anchored:${snapshot.root.id}`,
-                      workPlaces.after.get(snapshot.root.id),
+                      "anchored",
+                      anchoredAgents,
                     )}
                     recordedActivity={stableActivity.activity(
                       snapshot.root.id,

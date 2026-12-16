@@ -50,7 +50,9 @@ mod host_forward;
 mod host_mcp;
 mod host_process;
 mod host_request;
+mod host_secrets;
 mod managed;
+mod managed_lease;
 mod mesh_compute;
 mod private_folder;
 use mesh_compute::MeshHost;
@@ -108,6 +110,8 @@ use local_skills::local_skills_list;
 use os_idle::get_os_idle_seconds;
 use repositories_folder::{repositories_folder_list, repositories_folder_validate};
 mod ffmpeg_install;
+#[cfg(target_os = "macos")]
+mod page_recovery;
 mod relaunch;
 mod relay;
 mod relay_admin;
@@ -168,6 +172,11 @@ use host_process::{
 use host_request::{
     plugin_host_call_context, plugin_host_post_bytes, plugin_host_read_page, plugin_host_request,
     plugin_host_request_bytes, plugin_host_upload, plugin_host_upload_bytes_once, HostCalls,
+};
+use host_secrets::{
+    plugin_host_secret_cancel, plugin_host_secret_clear, plugin_host_secret_entry_context,
+    plugin_host_secret_open_entry, plugin_host_secret_request_entry, plugin_host_secret_reset,
+    plugin_host_secret_status, plugin_host_secret_submit, HostSecrets,
 };
 use notifications::{notification_show, Notifications};
 #[cfg(target_os = "macos")]
@@ -658,6 +667,16 @@ fn ready(manager: &Manager, catalog: Catalog) -> InstallationResult {
             }
         });
     }
+    // Each listed plugin's source is read at most hourly; the catalog's next read shows
+    // an update it applied.
+    if manager.same_source_updates_due(&catalog) {
+        let manager = manager.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Err(error) = manager.apply_same_source_updates() {
+                eprintln!("Could not apply automatic plugin updates: {error}");
+            }
+        });
+    }
     InstallationResult::Ready {
         managed,
         catalog,
@@ -696,11 +715,33 @@ async fn with_manager<T: Send + 'static>(
         .await
         .map_err(|e| e.to_string())?
 }
+/// The catalog, or `{"status":"unchanged"}` when its key is still `known`.
+/// A read without `known` always gets the whole catalog, with its `key`.
 #[tauri::command]
 async fn plugin_catalog(
     manager: tauri::State<'_, PluginManager>,
+    in_use: Option<Vec<String>>,
+    known: Option<String>,
+) -> Result<serde_json::Value, String> {
+    use sha2::{Digest, Sha256};
+    let mut value =
+        serde_json::to_value(read_catalog(manager, in_use).await?).map_err(|e| e.to_string())?;
+    let key = hex::encode(Sha256::digest(value.to_string()));
+    if known.as_deref() == Some(key.as_str()) {
+        return Ok(serde_json::json!({ "status": "unchanged" }));
+    }
+    value["key"] = key.into();
+    Ok(value)
+}
+async fn read_catalog(
+    manager: tauri::State<'_, PluginManager>,
+    in_use: Option<Vec<String>>,
 ) -> Result<InstallationResult, String> {
     with_manager(manager, |m| {
+        // The app reads the catalog every second, so the plugins it names stay current.
+        if let Some(in_use) = in_use {
+            m.hold_same_source_updates(in_use.into_iter().collect());
+        }
         Ok(match m.catalog() {
             Ok(catalog) => ready(&m, catalog),
             Err(reason) => InstallationResult::Recovery {
@@ -719,7 +760,7 @@ async fn plugin_managed_refresh(
     if let Ok(m) = &manager.0 {
         packaged_plugins::refresh(m).await;
     }
-    plugin_catalog(manager).await
+    read_catalog(manager, None).await
 }
 #[tauri::command]
 async fn plugin_change(
@@ -774,6 +815,16 @@ async fn plugin_recover(
 async fn update_restart<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<(), String> {
     relaunch::request(&app);
     Ok(())
+}
+/// An unattended install restarts only while no terminal session is open, and none can
+/// start until it restarts or calls this off with [`update_release_restart`].
+#[tauri::command]
+fn update_reserve_restart(terminals: tauri::State<'_, Terminals>) -> bool {
+    terminals.reserve_update_restart()
+}
+#[tauri::command]
+fn update_release_restart(terminals: tauri::State<'_, Terminals>) {
+    terminals.release_update_restart();
 }
 fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
@@ -914,6 +965,14 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         plugin_reload,
         plugin_module,
         plugin_recover,
+        plugin_host_secret_status,
+        plugin_host_secret_open_entry,
+        plugin_host_secret_request_entry,
+        plugin_host_secret_clear,
+        plugin_host_secret_reset,
+        plugin_host_secret_entry_context,
+        plugin_host_secret_submit,
+        plugin_host_secret_cancel,
         plugin_host_run_command,
         plugin_host_call_context,
         plugin_host_request,
@@ -1018,6 +1077,7 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         jev::jev_classifier_clear_key,
         jev::jev_classifier_adopt,
         agent_state::app_agent_state_load,
+        agent_state::app_agent_take_page_recovery,
         agent_state::app_agent_state_set,
         decisions::decide,
         speech::speech_connect,
@@ -1042,6 +1102,8 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         terminal_close,
         terminal_close_owner,
         update_restart,
+        update_reserve_restart,
+        update_release_restart,
         update_channels::update_channels,
         update_channels::update_channel_check,
         sign_out::sign_out,
@@ -1084,7 +1146,8 @@ pub fn run() {
         std::process::exit(1);
     });
     // A pending Sign out finishes before any window, webview storage, service or
-    // identity read; if it can't, Buzz explains and exits without opening.
+    // identity read; if it can't, Buzz explains and exits without opening. If
+    // only saved plugin credentials couldn't all be removed, it opens and says so.
     let instance = sign_out::Paths::resolve(&context.config().identifier).map(|paths| {
         sign_out::boot(
             &paths,
@@ -1095,23 +1158,38 @@ pub fn run() {
                     &agent_env::os_store,
                 )
             },
-            || {
-                host_mcp::pairing::revoke(&paths.app_data)?;
-                federated_identity::store::remove_all(federated_identity::store::root()?)?;
+            // The storage signed out of, as its sign-out recorded it.
+            |signed_out| {
+                host_mcp::pairing::revoke_recorded(&signed_out.app_data, &signed_out.pairing)?;
+                federated_identity::store::remove_all(signed_out.federated.clone())?;
                 identity::remove_saved_key()
             },
         )
         .and_then(|instance| {
             sign_out::forget_signed_out_key(&instance, &paths, identity::remove_current_key)
+                .map_err(|error| sign_out::with_warning(error, instance.warning()))
                 .map(|()| instance)
         })
         .unwrap_or_else(|message| sign_out::exit_with(&message))
     });
+    let left = instance.as_ref().and_then(sign_out::Instance::warning);
     let federated_identity = federated_identity::FederatedIdentity::new()
-        .unwrap_or_else(|message| sign_out::exit_with(&message));
+        .unwrap_or_else(|message| sign_out::exit_with(&sign_out::with_warning(message, left)));
     let identity = IdentityHost::default();
-    let identifier = context.config().identifier.clone();
     let buzz_version = context.package_info().version.to_string();
+    // Plugin storage lives in this identifier's app data, so development
+    // builds keep theirs apart from the installed app.
+    let mut plugins =
+        Manager::from_env(dirs::data_dir().map(|dir| dir.join(&context.config().identifier)))
+            // Dev and debug builds report tauri.conf.json's version, not the
+            // release they become, so they check no plugin's minBuzzVersion.
+            .map(|manager| {
+                if tauri::is_dev() || cfg!(debug_assertions) {
+                    manager
+                } else {
+                    manager.with_buzz_version(&buzz_version)
+                }
+            });
     let builder = tauri::Builder::default();
     let builder = if !tauri::is_dev() {
         // Single instance comes first, as its documentation requires. Its deep-link
@@ -1125,8 +1203,32 @@ pub fn run() {
     } else {
         builder
     };
+    let entry = if tauri::is_dev() {
+        host_secrets::Mode::DevServer
+    } else if native_mcp.is_some() {
+        host_secrets::Mode::Automated
+    } else {
+        host_secrets::Mode::Packaged
+    };
+    // Before any manager clone escapes, so every management action retires forms.
+    let baseline = instance.as_ref().and_then(sign_out::Instance::credentials);
+    let secrets = HostSecrets::new(HostSecrets::custody(&plugins, baseline), entry);
+    if let Ok(manager) = &mut plugins {
+        let (secrets, pruning) = (secrets.clone(), secrets.clone());
+        manager.on_retire(move |what| secrets.retire(what));
+        manager.on_forget(move || pruning.prune());
+    }
     let builder = if let Some(plugin) = native_mcp {
         builder.plugin(plugin)
+    } else {
+        builder
+    };
+    #[cfg(target_os = "macos")]
+    let builder = if relaunch::is_recovery_launch() {
+        // Tao can activate Buzz even when LaunchServices opens it in the background.
+        builder
+            .activate_ignoring_other_apps(false)
+            .plugin(page_recovery::init())
     } else {
         builder
     };
@@ -1144,6 +1246,9 @@ pub fn run() {
         .manage(federated_identity::access::Registrations::default())
         .manage(federated_identity::socket::Sockets::default())
         .setup(move |app| {
+            if let Some(message) = left {
+                sign_out::warn(message);
+            }
             #[cfg(target_os = "linux")]
             {
                 use gtk::prelude::GtkSettingsExt;
@@ -1178,6 +1283,12 @@ pub fn run() {
                 #[cfg(target_os = "macos")]
                 if let Err(error) = window_state::opaque_background(&window) {
                     eprintln!("Could not set the Buzz window background: {error}");
+                }
+                #[cfg(target_os = "macos")]
+                if relaunch::is_recovery_launch() {
+                    if let Err(error) = page_recovery::keep_hidden(&window) {
+                        eprintln!("Could not keep the recovered Buzz window hidden: {error}");
+                    }
                 }
             }
             #[cfg(target_os = "macos")]
@@ -1330,6 +1441,14 @@ pub fn run() {
                 !tauri::is_dev() && app.config().identifier == sign_out::legacy_identifier::CURRENT,
                 tokens,
             );
+            let invalidations = app.handle().clone();
+            app.state::<HostSecrets>().on_invalidate(move |slot| {
+                use tauri::Emitter;
+                // Only a hint to read status again; a lost one changes no saved state.
+                if let Err(error) = invalidations.emit_to("main", host_secrets::INVALIDATED, slot) {
+                    eprintln!("buzz: credential status notice: {error}");
+                }
+            });
             let notices = app.handle().clone();
             let credentials = credential_service::CredentialService::new(
                 agents.clone(),
@@ -1376,7 +1495,9 @@ pub fn run() {
     let builder = builder
         .manage(TitleBarFillFrames::default())
         .menu(close_menu::menu)
-        .on_menu_event(close_menu::handle);
+        .on_menu_event(close_menu::handle)
+        // Replaces Tauri's own handler, which only reloads.
+        .on_web_content_process_terminate(page_recovery::terminated);
     // Register the updater only in configured release builds; omit it locally.
     #[cfg(buzz_updater_enabled)]
     let builder = if tauri::is_dev() {
@@ -1388,7 +1509,7 @@ pub fn run() {
         Some(instance) => builder.manage(instance),
         None => builder,
     };
-    builder
+    let app = builder
         .manage(clipboard::Clipboard::default())
         .manage(update_channels::compiled_config())
         .manage(mesh_compute::identity(identity.clone()))
@@ -1419,20 +1540,8 @@ pub fn run() {
         .manage(NsecBackupHost::default().with_federated_identity(federated_identity))
         .manage(Notifications::default())
         .manage(DeepLinks::default())
-        // Plugin storage lives in this identifier's app data, so development
-        // builds keep theirs apart from the installed app.
-        .manage(PluginManager(
-            Manager::from_env(dirs::data_dir().map(|dir| dir.join(&identifier)))
-                // Dev and debug builds report tauri.conf.json's version, not the
-                // release they become, so they check no plugin's minBuzzVersion.
-                .map(|manager| {
-                    if tauri::is_dev() || cfg!(debug_assertions) {
-                        manager
-                    } else {
-                        manager.with_buzz_version(&buzz_version)
-                    }
-                }),
-        ))
+        .manage(secrets)
+        .manage(PluginManager(plugins))
         .invoke_handler({
             let application_commands = commands::<tauri::Wry>();
             let browser_commands: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
@@ -1464,7 +1573,13 @@ pub fn run() {
             {
                 eprintln!("OAuth callback cleanup failed: {error}");
             }
+            if host_secrets::is_entry(webview.label()) && matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                webview.state::<HostSecrets>().entry_load(webview.label());
+            }
             if webview.label() == "main" && matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                #[cfg(target_os = "macos")]
+                page_recovery::started();
+                webview.state::<HostSecrets>().page_load();
                 webview.state::<HostCalls>().page_load();
                 webview.state::<pairing::Pairing>().cancel_all();
                 webview.state::<NsecBackupHost>().document_load();
@@ -1477,6 +1592,7 @@ pub fn run() {
                 webview.state::<federated_identity::socket::Sockets>().clear();
                 webview.state::<federated_identity::FederatedIdentity>().clear_discoveries();
                 webview.state::<HostProcesses>().stop_all();
+                webview.state::<Terminals>().page_load();
                 webview.state::<managed::ManagedLocks>().page_load();
                 webview.state::<agent_env::AgentEnvs>().page_load();
                 webview.state::<HostMcpServers>().stop_all();
@@ -1489,6 +1605,9 @@ pub fn run() {
             browser::page_load(webview, payload);
         })
         .on_window_event(|window, event| {
+            if host_secrets::is_entry(window.label()) && matches!(event, tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. }) { window.state::<HostSecrets>().entry_closed(&window.state::<IdentityHost>(), window.label()); }
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::CloseRequested { .. }) { window.state::<HostSecrets>().retire(buzzodz_plugins::Retire::All); }
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) { window.state::<HostSecrets>().stop(); }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. }) { window.state::<pairing::Pairing>().cancel_all(); }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) { window.state::<relay::Spools>().cancel_all(&window.state::<relay::Uploads>()); relay::cancel_reads(); }
             // The plugin updates its cached geometry here, for its next file save.
@@ -1509,28 +1628,55 @@ pub fn run() {
             browser::window_event(window, event);
         })
         .build(context)
-        .expect("failed to build Buzz Foundation")
-        .run(|app, event| {
+        .expect("failed to build Buzz Foundation");
+    #[cfg(target_os = "macos")]
+    let mut restore_activation_policy = relaunch::is_recovery_launch();
+    #[cfg(target_os = "macos")]
+    let app = {
+        let mut app = app;
+        if restore_activation_policy {
+            // Apply the policy before AppKit can activate the replacement.
+            // Tao applies its configured policy when AppKit finishes launching.
+            let marker = objc2::MainThreadMarker::new()
+                .expect("the macOS event loop runs on the main thread");
+            let native = objc2_app_kit::NSApplication::sharedApplication(marker);
+            if !native.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Prohibited)
+            {
+                eprintln!("Could not prevent Buzz from activating during recovery startup");
+            }
+            app.set_activation_policy(tauri::ActivationPolicy::Prohibited);
+        }
+        app
+    };
+    app.run(move |app, event| {
+        #[cfg(target_os = "macos")]
+        if restore_activation_policy && matches!(event, tauri::RunEvent::MainEventsCleared) {
+            // Let AppKit finish the hidden launch before restoring the Dock tile.
+            restore_activation_policy = false;
+            if let Err(error) = app.set_activation_policy(tauri::ActivationPolicy::Regular) {
+                eprintln!("Could not restore the Buzz activation policy: {error}");
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(event, tauri::RunEvent::Reopen { .. }) {
+            deep_links::focus_main(app);
+        }
+        if matches!(event, tauri::RunEvent::Exit) {
+            // The window-state plugin has just saved; record the scale it measured at.
+            window_state::save_scale(app);
+            shut_down(app);
             #[cfg(target_os = "macos")]
-            if matches!(event, tauri::RunEvent::Reopen { .. }) {
-                deep_links::focus_main(app);
+            relaunch::on_exit(app);
+            // AppKit exits through libc exit(), whose C++ static destructors can
+            // abort in the embedded ggml/Metal runtime (block/buzz desktop
+            // `hard_exit_after_mesh_shutdown`). Only once Mesh has run.
+            #[cfg(target_os = "macos")]
+            if app.state::<MeshHost>().runtime_started() {
+                // SAFETY: Buzz and Mesh shutdown have run; skip only global destructors.
+                unsafe { libc::_exit(0) }
             }
-            if matches!(event, tauri::RunEvent::Exit) {
-                // The window-state plugin has just saved; record the scale it measured at.
-                window_state::save_scale(app);
-                shut_down(app);
-                #[cfg(target_os = "macos")]
-                relaunch::on_exit(app);
-                // AppKit exits through libc exit(), whose C++ static destructors can
-                // abort in the embedded ggml/Metal runtime (block/buzz desktop
-                // `hard_exit_after_mesh_shutdown`). Only once Mesh has run.
-                #[cfg(target_os = "macos")]
-                if app.state::<MeshHost>().runtime_started() {
-                    // SAFETY: Buzz and Mesh shutdown have run; skip only global destructors.
-                    unsafe { libc::_exit(0) }
-                }
-            }
-        });
+        }
+    });
 }
 
 /// Tells the page about a pairing request, its end, or a change to the list.
@@ -1554,6 +1700,9 @@ fn credential_notice<R: tauri::Runtime>(
 
 /// Best-effort native teardown when Buzz exits, from Quit or a fenced sign-out.
 pub(crate) fn shut_down<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if let Some(secrets) = app.try_state::<HostSecrets>() {
+        secrets.stop();
+    }
     app.state::<MeshHost>().shutdown();
     app.state::<NsecBackupHost>().close();
     if let Some(credentials) = app.try_state::<credential_service::CredentialService>() {
@@ -1633,6 +1782,7 @@ mod tests {
             include_str!("../capabilities/default.json"),
             include_str!("../capabilities/desktop-window.json"),
             include_str!("../capabilities/huddle.json"),
+            include_str!("../capabilities/secret-entry.json"),
         ]
         .concat();
         let commands = handlers["generate_handler![".len()..]
