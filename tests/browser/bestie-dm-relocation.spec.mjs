@@ -132,3 +132,26 @@ test("the former pinned DM opens in Direct messages with its draft, history and 
     app.report.publications.filter(({ event }) => event.kind === 9),
   ).toHaveLength(0);
 });
+
+test("first creation through Agents welcomes the owner in the DM", async ({
+  page,
+  app,
+}) => {
+  await page.addInitScript(() =>
+    sessionStorage.setItem("skip-agent-seed", "1"),
+  );
+  await page.goto(app.origin);
+  await page.getByRole("button", { name: "Agents", exact: true }).click();
+  await page.getByRole("button", { name: "Create your first agent" }).click();
+  const dialog = page.getByRole("dialog", { name: "Create agent" });
+  await dialog.getByLabel("Name", { exact: true }).fill("Nova");
+  await dialog.getByRole("button", { name: "Create agent" }).click();
+  await expect(dialog).toBeHidden();
+  await page
+    .locator(`[data-sidebar-section="dms"] [data-channel-id="${dm}"]`)
+    .click();
+  await expect(page.getByRole("textbox", { name: /^Message / })).toBeVisible();
+  await expect(
+    page.getByRole("article", { name: "Welcome to Buzz" }),
+  ).toBeVisible();
+});

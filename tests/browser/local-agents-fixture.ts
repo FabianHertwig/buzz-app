@@ -190,6 +190,7 @@ export const localAgentPlugin: BundledPlugin = {
       let creating = false;
       const ensure = () => {
         if (
+          sessionStorage.getItem("skip-agent-seed") ||
           creating ||
           ctx.relay.snapshot().status !== "ready" ||
           ctx.agents.snapshot().status !== "ready" ||

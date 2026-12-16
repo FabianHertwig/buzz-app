@@ -7795,3 +7795,57 @@ it("shows Automatic as a read-only detail on a recommended agent card", async ()
     vi.unstubAllEnvs();
   }
 });
+
+it.each([true, false])(
+  "records first creation only with no prior identity (archived predecessor: %s)",
+  async (archived) => {
+    const user = userEvent.setup();
+    const view = setup([], { found: [] });
+    const previous = agent("Ada", 1);
+    const choices = {
+      status: "ready",
+      complete: true,
+      pending: false,
+      identities: archived
+        ? [{ pubkey: previous.pubkey, name: previous.name, managed: true }]
+        : [],
+      selectable: [],
+      archives: {
+        status: "ready",
+        archived: archived ? [previous.pubkey] : [],
+      },
+    };
+    const connection = {
+      status: "ready",
+      scope: `creation-archived-${archived}`,
+      session: {
+        directMessages: { available: false },
+        agentChoices: {
+          snapshot: () => choices,
+          subscribe: () => () => {},
+          retain: () => () => {},
+        },
+      },
+    };
+    const relay = {
+      snapshot: () => connection,
+      subscribe: () => () => {},
+    } as unknown as RelayData;
+    view.rerender(<AgentsPage agents={view.agents} relay={relay} />);
+    await user.click(
+      await screen.findByRole("button", { name: "Create your first agent" }),
+    );
+    const dialog = within(screen.getByRole("dialog", { name: "Create agent" }));
+    await user.type(dialog.getByLabelText("Reply"), "Hi there");
+    await user.type(dialog.getByLabelText("Name"), "Nova");
+    await user.click(dialog.getByRole("button", { name: "Create agent" }));
+    expect(await screen.findByRole("heading", { name: "Nova" })).toBeVisible();
+    expect(
+      readView(
+        connection.scope,
+        `bestie-first-agent.v1:${agent("Nova", 3).pubkey}`,
+        null,
+      ),
+    ).toEqual(archived ? null : { channel: null });
+  },
+);

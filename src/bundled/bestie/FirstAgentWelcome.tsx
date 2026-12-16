@@ -145,8 +145,8 @@ export function FirstAgentWelcome({
             <div className={messageStyles.text}>
               <h3>Welcome to Buzz!</h3>
               <p>
-                Since I’m your first agent, you can find our conversation in
-                Direct messages.
+                I’ll help show you around. You can find this thread in your DMs,
+                or tag me in a channel to chat there.
               </p>
               <p>
                 In addition to any instructions you’ve given me during setup, I
