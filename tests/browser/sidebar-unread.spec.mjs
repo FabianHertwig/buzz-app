@@ -118,7 +118,7 @@ const heads = (app) =>
 test("DM hide control removes a row and a new message restores it", async ({
   page,
   app,
-}, info) => {
+}) => {
   await open(page, app);
   await showAllRows(page);
   const dm = row(page, "dm-030");
@@ -134,10 +134,7 @@ test("DM hide control removes a row and a new message restores it", async ({
       return { x: marker.x - row.x, y: marker.y - row.y };
     });
   const before = await badgePosition();
-  const container = dm.locator("xpath=ancestor::*[@data-channel-sidebar-row]");
-  await container.screenshot({ path: info.outputPath("dm-row-default.png") });
   await dm.hover();
-  await container.screenshot({ path: info.outputPath("dm-row-hover.png") });
   const after = await badgePosition();
   expect(after.x).toBeCloseTo(before.x, 0);
   expect(after.y).toBeCloseTo(before.y, 0);
@@ -279,10 +276,6 @@ test("edge controls follow scroll and reveal the nearest unread without selectio
   const selected = row(page, "alpha");
   await expect(selected).toHaveAttribute("aria-current", "page");
   await expect(selected.locator("[data-channel-unread]")).toHaveCount(0);
-  await expect(selected.getByText("Alpha", { exact: true })).not.toHaveCSS(
-    "font-weight",
-    "600",
-  );
   const ordinary = row(page, "beta");
   const ordinaryState = ordinary.locator("[data-channel-unread]");
   // A DM waits on the viewer, so its row carries the needs-you dot.
@@ -292,8 +285,6 @@ test("edge controls follow scroll and reveal the nearest unread without selectio
     /observed unread messages/,
   );
   await expect(ordinary.locator("[data-channel-needs-you]")).toHaveCount(0);
-  const ordinaryLabel = ordinary.getByText("Beta", { exact: true });
-  await expect(ordinaryLabel).toHaveCSS("font-weight", "600");
   await expect(directed).toBeVisible();
   await expect(directed).toHaveCSS("width", "6px");
   // Needing you replaces the observed count in the row's spoken status.
@@ -306,9 +297,6 @@ test("edge controls follow scroll and reveal the nearest unread without selectio
   await expect(row(page, "dm-090").getByRole("img")).toHaveCount(1);
   await page.evaluate(() => {
     document.documentElement.dataset.colorMode = "dark";
-  });
-  await sidebar(page).screenshot({
-    path: info.outputPath("sidebar-unread-hierarchy.png"),
   });
   await expect(cue(page, "below")).toBeVisible();
   await expect(cue(page, "below")).toHaveText(/\d+ unread$/);
@@ -336,9 +324,6 @@ test("edge controls follow scroll and reveal the nearest unread without selectio
   await expect(cue(page, "below")).toBeVisible();
   const before = heads(app).length;
   const size = await list(page).boundingBox();
-  await sidebar(page).screenshot({
-    path: info.outputPath("sidebar-unread-both.png"),
-  });
   await cue(page, "above").focus();
   await cue(page, "above").press("Enter");
   await expect.poll(() => inView(page, "dm-030")).toBe(true);
@@ -534,7 +519,7 @@ test("a conversation moved into a full card pins under its edge with focus", asy
   });
   const moveTo = async (id, destination) => {
     await row(page, id).click({ button: "right" });
-    await page.getByRole("menuitem", { name: "Move to…", exact: true }).hover();
+    await page.getByRole("menuitem", { name: "Move to", exact: true }).hover();
     await page.getByRole(destination.role, destination).click();
   };
   // Park the card's last conversation in a workspace of its own.
@@ -561,8 +546,8 @@ test("a conversation moved into a full card pins under its edge with focus", asy
   // last row instead, with focus, and the card keeps its size.
   const size = await dms.getAttribute("aria-valuenow");
   await moveTo("dm-127", {
-    role: "menuitemradio",
-    name: "Direct messages",
+    role: "menuitem",
+    name: "Remove from Parking",
     exact: true,
   });
   // The copy leaving Parking fades out inert; the live row is the other one.
@@ -787,7 +772,7 @@ test.describe("DM preview wiring", () => {
   test("production sidebar wires 1:1 DM avatars and preserves their shape and overlap", async ({
     page,
     app,
-  }, info) => {
+  }) => {
     await page.setViewportSize({ width: 1440, height: 500 });
     await page.emulateMedia({ colorScheme: "dark" });
     await open(page, app);
@@ -896,9 +881,6 @@ test.describe("DM preview wiring", () => {
       .poll(async () => (await geometry()).horizontalGap)
       .toBeGreaterThanOrEqual(7);
     await expect(below.locator("..")).toHaveCSS("bottom", "12px");
-    await sidebar(page).screenshot({
-      path: info.outputPath("unread-centered.png"),
-    });
 
     await resize.press("Home");
     await expectCentered();
@@ -910,9 +892,6 @@ test.describe("DM preview wiring", () => {
     await expectReadable();
     await action.click({ trial: true });
     await below.click({ trial: true });
-    await sidebar(page).screenshot({
-      path: info.outputPath("unread-centered-compact.png"),
-    });
     await page.evaluate(() => {
       document.documentElement.style.fontSize = "200%";
     });

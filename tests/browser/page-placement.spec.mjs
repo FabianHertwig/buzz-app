@@ -317,9 +317,6 @@ test("a page sidebar uses the shell slot, generic toggle, theme, and narrow draw
     name: "Resize sidebar",
   });
   await expect(resizeHandle).toHaveAttribute("aria-valuenow", "260");
-  await page.screenshot({
-    path: test.info().outputPath("page-sidebar-before-resize.png"),
-  });
   const handleBounds = await resizeHandle.boundingBox();
   if (!handleBounds) throw new Error("Page sidebar resize handle has no box");
   const handleX = handleBounds.x + handleBounds.width / 2;
@@ -342,9 +339,6 @@ test("a page sidebar uses the shell slot, generic toggle, theme, and narrow draw
     )
     .toBe(340);
   await expect(resizeHandle).toHaveAttribute("aria-valuenow", "340");
-  await page.screenshot({
-    path: test.info().outputPath("page-sidebar-after-resize.png"),
-  });
 
   await page.evaluate(() => {
     document.documentElement.style.fontSize = "200%";
@@ -358,9 +352,6 @@ test("a page sidebar uses the shell slot, generic toggle, theme, and narrow draw
     await page.emulateMedia({ colorScheme: mode });
     await expect(page.locator("html")).toHaveAttribute("data-color-mode", mode);
     await expect(drafts).toBeVisible();
-    await page.screenshot({
-      path: test.info().outputPath(`drafts-sidebar-${mode}.png`),
-    });
     const geometryAndColors = await sidebar.evaluate((element) => {
       const slot = element.parentElement.getBoundingClientRect();
       const action = element.querySelector("button").getBoundingClientRect();

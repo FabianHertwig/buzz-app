@@ -1,30 +1,11 @@
-import { fileURLToPath } from "node:url";
-import { test as base, expect } from "./playwright-test.mjs";
-import { createServer } from "./vite-server.mjs";
+import { test as base, expect } from "./source-fixture.mjs";
 
 const test = base.extend({
-  syncUrl: [
-    async ({ browserName }, use) => {
-      if (!["chromium", "webkit"].includes(browserName))
-        throw new Error("Unsupported sync test engine");
-      const server = await createServer({
-        root: fileURLToPath(new URL("../../", import.meta.url)),
-        configFile: false,
-        envDir: false,
-        logLevel: "error",
-        server: { host: "127.0.0.1", port: 0 },
-      });
-      await server.listen();
-      try {
-        await use(
-          `${server.resolvedUrls.local[0]}tests/fixtures/artifact-sync.html`,
-        );
-      } finally {
-        await server.close();
-      }
-    },
-    { scope: "worker" },
-  ],
+  syncUrl: async ({ browserName, sourceOrigin }, use) => {
+    if (!["chromium", "webkit"].includes(browserName))
+      throw new Error("Unsupported test engine");
+    await use(`${sourceOrigin}/tests/fixtures/artifact-sync.html`);
+  },
 });
 async function open(page, url) {
   await page.goto(url);

@@ -276,7 +276,7 @@ const fiBuild = test.extend({ federatedIdentity: true });
 const confirmedPresence = fiBuild.extend({ productionBroker: true });
 confirmedPresence(
   "avatar Settings access dismisses cleanly and exposes Profile and Plugins",
-  async ({ page, app, browserName }, testInfo) => {
+  async ({ page, app, browserName }) => {
     // macOS WebKit follows the system's text-fields-only Tab preference. Option+Tab
     // includes native buttons; exercise real key traversal, not programmatic focus.
     const tab = (backwards = false) =>
@@ -535,9 +535,6 @@ confirmedPresence(
           await page.evaluate(() => document.documentElement.scrollWidth),
         ).toBe(width);
       }
-      await page.screenshot({
-        path: testInfo.outputPath(`settings-${width}.png`),
-      });
       await profile.focus();
       await expect(profile).toBeFocused();
       await page.keyboard.press("Enter");
@@ -849,7 +846,7 @@ test("discarding community setup leaves the published profile unchanged", async 
 test("narrow plugin details moves focus, skips covered rows, and restores the trigger on Escape", async ({
   page,
   app,
-}, info) => {
+}) => {
   await page.setViewportSize({ width: 480, height: 650 });
   await page.goto(app.origin);
   await openSettings(page);
@@ -882,9 +879,6 @@ test("narrow plugin details moves focus, skips covered rows, and restores the tr
           .map((animation) => animation.finished),
       ),
     );
-    await pane.screenshot({
-      path: info.outputPath(`plugin-details-${mode}.png`),
-    });
     const preview = pane.getByRole("button", { name: /Enlarge screenshot/ });
     const first = await preview.getAttribute("aria-label");
     await button(page, "Next screenshot").click();

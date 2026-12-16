@@ -45,7 +45,8 @@ function setup(reader?: ArtifactIncrementalReader) {
   });
   const listeners = new Set<() => void>();
   const liveListeners = new Set<() => void>();
-  let receive: (value: { events: readonly RelayEvent[] }) => void = () => {};
+  type LiveListener = (value: { events: readonly RelayEvent[] }) => void;
+  const receivers = new Set<LiveListener>();
   let accepted: (event: EventData) => void = () => {};
   let opened: (entry: OpenArtifactCollection) => void = () => {};
   let online = true;
@@ -61,11 +62,9 @@ function setup(reader?: ArtifactIncrementalReader) {
         };
       },
     },
-    subscribeLive: (listener: typeof receive) => {
-      receive = listener;
-      return () => {
-        receive = () => {};
-      };
+    subscribeLive: (listener: LiveListener) => {
+      receivers.add(listener);
+      return () => receivers.delete(listener);
     },
     outbox: {
       observeSend: (
@@ -108,16 +107,22 @@ function setup(reader?: ArtifactIncrementalReader) {
       },
     } as unknown as ArtifactStorageService,
   );
-  const add = (version = 1, storage?: object) => {
+  const add = (
+    version = 1,
+    storage?: object,
+    name = "tasks",
+    type = "test.task",
+  ) => {
     const controller = new AbortController();
     const collection = { ...storage, applyBatch: vi.fn(async () => {}) };
     opened({
       viewer: "viewer",
       relay: "https://relay.test",
       owner: "test.plugin",
-      definition: { name: "tasks", type: "test.task", version },
+      definition: { name, type, version },
       collection,
       signal: controller.signal,
+      retain: () => () => {},
     } as unknown as OpenArtifactCollection);
     return { controller, collection };
   };
@@ -127,7 +132,9 @@ function setup(reader?: ArtifactIncrementalReader) {
       scoped = value;
       for (const listener of listeners) listener();
     },
-    confirmed: (event: RelayEvent) => receive({ events: [event] }),
+    confirmed: (event: RelayEvent) => {
+      for (const receive of receivers) receive({ events: [event] });
+    },
     accepted: (event: EventData) => accepted(event),
     connection: (value: boolean) => {
       online = value;
@@ -146,6 +153,227 @@ it("coalesces collection repair and retires closed collections", async () => {
   entry.controller.abort();
   await vi.advanceTimersByTimeAsync(60_000);
   expect(reconcileArtifactDelta).toHaveBeenCalledTimes(2);
+});
+
+it.each(["delta", "current"] as const)(
+  "cancels an ordinary %s read when the last handle closes",
+  async (read) => {
+    const actual = await vi.importActual<typeof import("./artifact-reconcile")>(
+      "./artifact-reconcile",
+    );
+    vi.mocked(reconcileArtifactDelta).mockImplementation(
+      actual.reconcileArtifactDelta,
+    );
+    vi.mocked(reconcileArtifactCurrent).mockImplementation(
+      actual.reconcileArtifactCurrent,
+    );
+    const page = { startedAt: "2026-10-21T12:00:00Z", changes: [] };
+    let receivedSignal: AbortSignal | undefined;
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const delta: ArtifactIncrementalReader["delta"] = async (
+      _query,
+      position,
+      signal,
+    ) => {
+      if (read === "delta" && !position.cursor) {
+        receivedSignal = signal;
+        await held;
+        return {
+          ...page,
+          overlapSeconds: 120,
+          nextCursor: "more",
+          checkpoint: null,
+        };
+      }
+      return {
+        ...page,
+        overlapSeconds: 120,
+        nextCursor: null,
+        checkpoint: "new",
+      };
+    };
+    const reader: ArtifactIncrementalReader = {
+      delta: vi.fn(delta),
+      async current(_query, _ids, signal) {
+        receivedSignal = signal;
+        await held;
+        return {
+          ...page,
+          changes: [{ type: "remove", artifactId: "task" }],
+        };
+      },
+    };
+    const h = setup(reader);
+    const completeRefresh = vi.fn(async () => {});
+    const { controller, collection } = h.add(1, {
+      checkpoint: async () =>
+        JSON.stringify({ protocol: "incremental-v1", checkpoint: "old" }),
+      beginRefresh: async (source: string) => ({ source, generation: "test" }),
+      get: async () => ({ record: { current: null } }),
+      completeRefresh,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    if (read === "current") {
+      h.confirmed(
+        eventDto(
+          signed(keypair(), {
+            kind: 45010,
+            content: "{}",
+            tags: [
+              ["type", "test.task"],
+              ["d", "task"],
+            ],
+          }),
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(completeRefresh).toHaveBeenCalledOnce();
+      completeRefresh.mockClear();
+    }
+    expect(receivedSignal?.aborted).toBe(false);
+    controller.abort();
+    expect(receivedSignal?.aborted).toBe(true);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reader.delta).toHaveBeenCalledOnce();
+    expect(completeRefresh).not.toHaveBeenCalled();
+    expect(collection.applyBatch).not.toHaveBeenCalled();
+  },
+);
+
+it("hands off reset recovery in order and keeps an active capture through reopen", async () => {
+  const actual = await vi.importActual<typeof import("./artifact-reconcile")>(
+    "./artifact-reconcile",
+  );
+  vi.mocked(reconcileArtifactDelta).mockImplementation(
+    actual.reconcileArtifactDelta,
+  );
+  vi.mocked(reconcileArtifactCurrent).mockImplementation(
+    actual.reconcileArtifactCurrent,
+  );
+  let releaseFirstCapture = () => {};
+  const firstCapture = new Promise<void>((resolve) => {
+    releaseFirstCapture = resolve;
+  });
+  const requests: string[] = [];
+  let policy = 0;
+  const reader: ArtifactIncrementalReader = {
+    async delta(query, position, signal) {
+      const name = query["#type"][0];
+      requests.push(`${name}:${position.checkpoint ?? "full"}`);
+      if (
+        position.checkpoint === "old" ||
+        position.checkpoint === `policy-${policy - 1}`
+      )
+        throw new ArtifactIncrementalError(
+          "incremental_reset",
+          "Checkpoint rejected",
+          "policy_changed",
+          409,
+        );
+      if (name === "first" && policy === 0) await firstCapture;
+      signal?.throwIfAborted();
+      return {
+        startedAt: "2026-10-21T12:00:00Z",
+        changes: [],
+        overlapSeconds: 120,
+        nextCursor: null,
+        checkpoint: `policy-${policy}`,
+      };
+    },
+    async current(query, ids) {
+      requests.push(`${query["#type"][0]}:current:${ids.join(",")}`);
+      return { startedAt: "2026-10-21T12:00:00Z", changes: [] };
+    },
+  };
+  const h = setup(reader);
+  const rawCheckpoint = (checkpoint: string) =>
+    JSON.stringify({ protocol: "incremental-v1", checkpoint });
+  const saved = new Map<string, string>();
+  const open = (name: string) =>
+    h.add(
+      1,
+      {
+        checkpoint: async () => saved.get(name) ?? rawCheckpoint("old"),
+        beginRefresh: async (source: string) => ({
+          source,
+          generation: "test",
+        }),
+        knownIds: async () => ({ ids: [] }),
+        completeRefresh: async (
+          _refresh: unknown,
+          { expected, next }: { expected: string; next: string },
+        ) => {
+          expect(expected).toBe(saved.get(name) ?? rawCheckpoint("old"));
+          saved.set(name, next);
+        },
+      },
+      name,
+      name,
+    ).controller;
+  const first = open("first");
+  const closed = open("closed");
+  open("next");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(requests).toEqual([
+    "first:old",
+    "closed:old",
+    "next:old",
+    "first:full",
+  ]);
+
+  const event = eventDto(
+    signed(keypair(), {
+      kind: 45010,
+      content: "{}",
+      tags: [
+        ["type", "next"],
+        ["d", "task"],
+      ],
+    }),
+  );
+  h.confirmed(event);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(requests.slice(4)).toEqual(["next:current:task"]);
+
+  closed.abort();
+  first.abort();
+  const reopened = open("first");
+  releaseFirstCapture();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(requests.slice(5)).toEqual(["next:full"]);
+  expect(saved.get("first")).toBe(rawCheckpoint("policy-0"));
+  expect(saved.get("next")).toBe(rawCheckpoint("policy-0"));
+  expect(saved.has("closed")).toBe(false);
+
+  open("closed");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(requests.slice(6)).toEqual(["closed:full"]);
+  expect(saved.get("closed")).toBe(rawCheckpoint("policy-0"));
+
+  policy++;
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(requests.slice(7).sort()).toEqual([
+    "closed:policy-0",
+    "first:policy-0",
+    "next:policy-0",
+  ]);
+  reopened.abort();
+  open("first");
+  h.confirmed(event);
+  await vi.advanceTimersByTimeAsync(539_999);
+  expect(requests.slice(10)).toEqual(["next:current:task"]);
+  expect(saved.get("first")).toBe(rawCheckpoint("policy-0"));
+  await vi.advanceTimersByTimeAsync(1);
+  expect(requests.slice(11).sort()).toEqual([
+    "closed:full",
+    "first:full",
+    "next:full",
+  ]);
+  expect(saved.get("first")).toBe(rawCheckpoint("policy-1"));
 });
 it("aborts reconciliation on disconnect and starts a new capture on reconnect", async () => {
   const h = setup();
@@ -590,7 +818,7 @@ it("keeps a failed delta retry round ahead of queued live reads", async () => {
   h.confirmed(event);
   await vi.advanceTimersByTimeAsync(7000);
   expect(reconcileArtifactDelta).toHaveBeenCalledTimes(4);
-  expect(vi.mocked(reconcileArtifactDelta).mock.calls[3]?.[4]).toEqual({
+  expect(vi.mocked(reconcileArtifactDelta).mock.calls[3]?.[4]).toMatchObject({
     reportFailure: true,
   });
   expect(reconcileArtifactCurrent).not.toHaveBeenCalled();
