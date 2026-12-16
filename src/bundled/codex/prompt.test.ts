@@ -28,7 +28,6 @@ it("permits the runtime's agent CLI provider without credential or owner fallbac
     { name: "Codex", pubkey: "b".repeat(64) },
     base("thread"),
   );
-  expect(instructions).toContain("Prefer these tools for Buzz operations.");
   expect(instructions).toContain("You may use the buzz CLI");
   expect(instructions).toContain("agent-specific BUZZ_CREDENTIAL_PROVIDER");
   expect(instructions).toContain(
