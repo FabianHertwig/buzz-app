@@ -67,12 +67,14 @@ export type RunnerHandleHost = {
   /** The agent's community's verified-profile authority now. */
   verifiedProfileAuthority?(agent: Agent): VerifiedProfileAuthority | undefined;
   /** Another community the agent is a member of, read as itself there, for
-   * `context` (`BuzzClient.elsewhere`), until `signal` aborts. */
+   * `context` (`BuzzClient.elsewhere`) in a run `request` started, until
+   * `signal` aborts. */
   readElsewhere?(
     agent: Agent,
     origin: string,
     context: Context,
     signal: AbortSignal,
+    request: RelayEvent | undefined,
   ): Promise<CommunityReader>;
   /** A running agent, in any community. */
   agent(key: AgentKey): Agent | undefined;
@@ -436,6 +438,8 @@ export function createRunnerHandle(
   work?: ReturnType<LocalAgentActivity["begin"]>,
   // Taken now, as a type change replaces the controller.
   lifetime = runner.controller.signal,
+  /** The message that started this run, when one did. */
+  request?: RelayEvent,
 ): AgentHandle {
   const protection = host.protection?.(agent);
   const settings = run ? host.settings?.() : undefined;
@@ -581,7 +585,7 @@ export function createRunnerHandle(
       ...(readElsewhere && {
         readElsewhere: (origin: string, context: Context) => {
           lifetime.throwIfAborted();
-          return readElsewhere(agent, origin, context, lifetime);
+          return readElsewhere(agent, origin, context, lifetime, request);
         },
       }),
       agentTypes: () => host.agentTypes(),

@@ -5,17 +5,50 @@ import type { RelayEvent } from "../relay/events";
 /** One community's reads as the agent there. */
 export type MemberReads = (filters: readonly object[]) => Promise<RelayEvent[]>;
 
-const people = (event: RelayEvent | undefined) =>
-  event?.tags.filter(([name]) => name === "p").map(([, key]) => key) ?? [];
+const CHAT_KINDS = [9, 40002];
+
+const tagged = (event: RelayEvent | undefined, name: string) =>
+  event?.tags.filter(([key]) => key === name) ?? [];
 const isDm = (event: RelayEvent) =>
-  event.tags.some(([key, value]) => key === "t" && value === "dm");
+  tagged(event, "t").some(([, value]) => value === "dm");
+/** The people a roster gives read rights: a write-only `writer` reads nothing. */
+const readers = (roster: RelayEvent | undefined) =>
+  tagged(roster, "p")
+    .filter(([, , , role]) => role !== "writer")
+    .map(([, key]) => key);
+
+/** What the message says itself, apart from the lines it quotes. */
+const ownText = (event: RelayEvent) =>
+  event.content
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith(">"))
+    .join("\n")
+    .trim();
+
+/** Whether the run started with the owner asking, in their own words and as
+ * themselves, in this conversation: not a wake, a workflow, another agent's
+ * relayed or delegated message, or a quote alone. */
+function ownerAsked(
+  request: RelayEvent | undefined,
+  owner: string,
+  context: Context,
+) {
+  return (
+    !!request &&
+    request.pubkey === owner &&
+    CHAT_KINDS.includes(request.kind) &&
+    tagged(request, "h").some(([, channel]) => channel === context.channel) &&
+    !tagged(request, "relayed-from").length &&
+    !!ownText(request)
+  );
+}
 
 /**
  * Reads `origin` as the agent there for a conversation in its source
- * community. Only the agent's DM with its owner may take what it reads, and
- * only from channels the owner may read there too; the agent's own access is
- * the destination relay's to enforce. `current` is false once either
- * membership or its connection changed, which ends every read.
+ * community. Only a run its owner started by asking in the agent's DM with
+ * them may take what it reads, and only from channels both the agent and the
+ * owner may read there. `current` is false once either membership or its
+ * connection changed, which ends every read.
  */
 export async function communityReader(
   input: Readonly<{
@@ -24,6 +57,7 @@ export async function communityReader(
     owner: string;
     origin: string;
     context: Context;
+    request: RelayEvent | undefined;
     source: MemberReads;
     destination: MemberReads;
     current(): boolean;
@@ -39,13 +73,17 @@ export async function communityReader(
     signal.throwIfAborted();
   };
   check();
+  if (!ownerAsked(input.request, owner, context))
+    throw new Error(
+      `Withheld: ${name} reads ${origin} only when its owner asks for it directly in their DM.`,
+    );
   const [dm] = context.channel
     ? await input.source([
         { kinds: [39000], "#d": [context.channel], limit: 1 },
       ])
     : [];
   check();
-  const audience = new Set(people(dm));
+  const audience = new Set(tagged(dm, "p").map(([, key]) => key));
   if (
     !dm ||
     !isDm(dm) ||
@@ -77,14 +115,21 @@ export async function communityReader(
           throw new Error(
             `Withheld: ${name} can't see channel ${channel} in ${origin}.`,
           );
+        if (openMetadata(metadata)) continue;
         // A DM names its people in its metadata; other channels in their roster.
-        const members = [
-          ...people(roster),
-          ...(isDm(metadata) ? people(metadata) : []),
-        ];
-        if (!openMetadata(metadata) && !members.includes(owner))
+        const members = new Set([
+          ...readers(roster),
+          ...(isDm(metadata)
+            ? tagged(metadata, "p").map(([, key]) => key)
+            : []),
+        ]);
+        if (!members.has(pubkey))
           throw new Error(
-            `Withheld: its owner isn't a member of channel ${channel} in ${origin}, so it isn't shared in their DM.`,
+            `Withheld: ${name} has no read access to channel ${channel} in ${origin}.`,
+          );
+        if (!members.has(owner))
+          throw new Error(
+            `Withheld: its owner can't read channel ${channel} in ${origin}, so it isn't shared in their DM.`,
           );
       }
       check();

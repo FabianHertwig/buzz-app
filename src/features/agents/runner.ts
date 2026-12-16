@@ -4391,7 +4391,14 @@ export class AgentRunners {
     ]);
     const anchor = conversationWake(job.trigger, "");
     this.showWork(runner, job, anchor);
-    const handle = this.handleFor(runner, agent, true, job.work, lifetime);
+    const handle = this.handleFor(
+      runner,
+      agent,
+      true,
+      job.work,
+      lifetime,
+      job.trigger.type === "mention" ? job.trigger.event : undefined,
+    );
     const destination = !addressed(job.trigger) ? anchor : undefined;
     const working = this.working(
       runner,
@@ -4928,6 +4935,7 @@ export class AgentRunners {
     run = false,
     work?: ReturnType<LocalAgentActivity["begin"]>,
     lifetime?: AbortSignal,
+    request?: RelayEvent,
   ): AgentHandle {
     return createRunnerHandle(
       this.host,
@@ -4940,6 +4948,7 @@ export class AgentRunners {
       run,
       work,
       lifetime,
+      request,
     );
   }
 

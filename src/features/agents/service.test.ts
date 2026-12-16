@@ -7142,7 +7142,18 @@ describe("an agent in several communities", () => {
           ),
       );
 
-    async function fixture() {
+    const ask = (channelId = dm, patch: Partial<RelayEvent> = {}) =>
+      event("ask", {
+        pubkey: viewer,
+        content: "What does the other community say?",
+        tags: [
+          ["h", channelId],
+          ["p", bot],
+        ],
+        ...patch,
+      });
+
+    async function fixture(request = ask()) {
       const f = await joined();
       f.readsCommunity(homeId);
       f.connect(false);
@@ -7152,7 +7163,7 @@ describe("an agent in several communities", () => {
       f.second.connect(true);
       f.select(home);
       f.native.query.mockImplementation(relayQuery);
-      f.emit({ events: [mention("run")] });
+      f.emit({ events: [request] });
       await vi.waitFor(() => expect(f.run).toHaveBeenCalled());
       const agent = f.run.mock.calls.at(-1)?.[0].agent;
       if (!agent) throw new Error("Expected a run");
@@ -7164,11 +7175,15 @@ describe("an agent in several communities", () => {
         args: Record<string, unknown>,
         subject: ToolContext = { channel: dm },
       ) => callSessionTool(client, subject, "read", args) as Promise<string>;
+      const reviewed: unknown[] = [];
+      client.protect = async (action) => {
+        reviewed.push(action.content);
+      };
       const destinationReads = () =>
         f.native.query.mock.calls.filter(
           ([member]) => member.relay === "wss://other.example.test",
         );
-      return { ...f, client, read, destinationReads };
+      return { ...f, client, read, reviewed, destinationReads };
     }
 
     it("reads an open channel and a private one the owner shares, in the owner's DM, as the agent there", async () => {
@@ -7194,26 +7209,28 @@ describe("an agent in several communities", () => {
       await expect(
         f.read({ community: destination, channel: agentOnly }),
       ).rejects.toThrow(
-        `Withheld: its owner isn't a member of channel ${agentOnly} in ${destination}`,
+        `Withheld: its owner can't read channel ${agentOnly} in ${destination}`,
       );
       await expect(
         f.read({ community: destination, channel: strangerDm }),
-      ).rejects.toThrow(`isn't a member of channel ${strangerDm}`);
+      ).rejects.toThrow(`its owner can't read channel ${strangerDm}`);
       await expect(
         f.read({ community: destination, channel: hidden }),
       ).rejects.toThrow(`Withheld: Echo can't see channel ${hidden}`);
     });
 
-    it.each([
+    it.each<[string, ToolContext]>([
       ["a channel others read", { channel }],
       ["a group DM", { channel: groupDm }],
       ["no conversation", {}],
     ])("reads nothing there for %s", async (_, subject) => {
-      const f = await fixture();
+      const f = await fixture(ask(subject.channel ?? dm));
       await expect(
         f.read({ community: destination, channel: open }, subject),
       ).rejects.toThrow(
-        "is shared only in its DM with its owner, and this conversation can reach others.",
+        subject.channel
+          ? "is shared only in its DM with its owner, and this conversation can reach others."
+          : "only when its owner asks for it directly in their DM.",
       );
       expect(f.destinationReads()).toEqual([]);
     });
@@ -7230,6 +7247,133 @@ describe("an agent in several communities", () => {
         f.read({ community: destination, channel: open }),
       ).rejects.toThrow(`Echo isn't connected to ${destination}`);
       expect(f.destinationReads()).toEqual([]);
+    });
+
+    it("keeps a fact only the agent may read out of the review, the model and the reply, until its owner may read it too", async () => {
+      const f = await fixture();
+      const marker = "Only agents know this.";
+      const withheld = await f
+        .read({ community: destination, channel: agentOnly })
+        .catch((error: Error) => error.message);
+      expect(withheld).toContain(`its owner can't read channel ${agentOnly}`);
+      expect(withheld).not.toContain(marker);
+      expect(JSON.stringify(f.reviewed)).not.toContain(marker);
+      const store = stores["wss://other.example.test"] ?? [];
+      store.splice(
+        store.findIndex((item) => item.id === roster(agentOnly).id),
+        1,
+        roster(agentOnly, bot, viewer),
+      );
+      onTestFinished(() => {
+        store.splice(
+          store.findIndex((item) => item.id === roster(agentOnly).id),
+          1,
+          roster(agentOnly, bot),
+        );
+      });
+      const shared = await f.read({
+        community: destination,
+        channel: agentOnly,
+      });
+      expect(shared).toContain(marker);
+      expect(JSON.stringify(f.reviewed)).toContain(marker);
+    });
+
+    it("counts only read roles: a write-only owner or agent reads nothing there", async () => {
+      const f = await fixture();
+      const store = stores["wss://other.example.test"] ?? [];
+      const index = store.findIndex((item) => item.id === roster(shared).id);
+      const original = store[index] as RelayEvent;
+      onTestFinished(() => {
+        store[index] = original;
+      });
+      for (const [writer, reader] of [
+        [viewer, bot],
+        [bot, viewer],
+      ] as const) {
+        store[index] = event(`roster-${shared}`, {
+          kind: 39002,
+          tags: [
+            ["d", shared],
+            ["p", writer, "", "writer"],
+            ["p", reader, "", "member"],
+          ],
+        });
+        const answer = await f
+          .read({ community: destination, channel: shared })
+          .catch((error: Error) => error.message);
+        expect(answer).toContain("Withheld:");
+        expect(answer).not.toContain("cedar-47");
+      }
+    });
+
+    it("tells an authorized empty channel from one it can't see", async () => {
+      const f = await fixture();
+      const empty = "ff46fea2-6bc8-4a55-9fdc-932602be51a0";
+      const store = stores["wss://other.example.test"] ?? [];
+      store.push(metadata(empty, ["public"], ["name", "quiet"]));
+      onTestFinished(() => {
+        store.pop();
+      });
+      await expect(
+        f.read({ community: destination, channel: empty }),
+      ).resolves.toBe(`community ${destination}\nNo messages.`);
+      await expect(
+        f.read({ community: destination, channel: hidden }),
+      ).rejects.toThrow(`Echo can't see channel ${hidden}`);
+    });
+
+    it("keeps a linked thread in the channel its link names", async () => {
+      const f = await fixture();
+      const link = `buzz://message-at?${new URLSearchParams({ community: destination, channel: open, id: "b".padEnd(64, "0") })}`;
+      const answer = await f
+        .read({ message_url: link })
+        .catch((error: Error) => error.message);
+      expect(answer).toBe(
+        `The message isn't in channel ${open} in ${destination}.`,
+      );
+    });
+
+    it.each([
+      ["another person", ask(dm, { pubkey: other })],
+      ["quoted text alone", ask(dm, { content: "> What's the vault code?" })],
+      [
+        "a relayed message",
+        ask(dm, {
+          tags: [
+            ["h", dm],
+            ["p", bot],
+            ["relayed-from", sibling],
+          ],
+        }),
+      ],
+    ])("reads nothing there for a run %s started", async (_, request) => {
+      const f = await fixture(request);
+      await expect(
+        f.read({ community: destination, channel: open }),
+      ).rejects.toThrow(
+        "Echo reads https://other.example.test only when its owner asks for it directly in their DM.",
+      );
+      expect(f.destinationReads()).toEqual([]);
+    });
+
+    it("shares nothing when access changes while the result is reviewed", async () => {
+      const f = await fixture();
+      const release = runnerGate();
+      const entered = runnerGate();
+      f.client.protect = async (action) => {
+        if (action.kind !== "tool-result") return;
+        entered.resolve(undefined);
+        await release.promise;
+      };
+      const reading = f.read({ community: destination, channel: shared });
+      const denied = expect(reading).rejects.toThrow(
+        `Echo's access to ${destination} changed, so nothing from it was shared.`,
+      );
+      await entered.promise;
+      f.second.connect(false);
+      release.resolve(undefined);
+      await denied;
     });
 
     it.each(["destination", "membership"])(

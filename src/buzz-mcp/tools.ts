@@ -684,6 +684,8 @@ export function callTool(
   context: Context,
   name: string,
   args: Args,
+  /** Checks to run again once the tool's result has been reviewed. */
+  reviewed?: (() => Promise<void>)[],
 ) {
   const handler = HANDLERS[name];
   if (!handler) throw new Error(`No tool ${name}`);
@@ -704,7 +706,7 @@ export function callTool(
         new Error(`${extra.join(", ")} cannot be used with ${name}.`),
       );
   }
-  return handler(new Tools(client, context), args);
+  return handler(new Tools(client, context, reviewed), args);
 }
 
 /** A community's HTTPS origin, from the relay URL `value` gives. */
@@ -1218,7 +1220,14 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
         "read",
         { ...args, community: reader.communityOrigin },
       );
+      const named = text(args.channel);
+      const outside = [...channels].filter((channel) => channel !== named);
+      if (named && outside.length)
+        throw new Error(
+          `The message isn't in channel ${named} in ${reader.communityOrigin}.`,
+        );
       await reader.admit([...channels]);
+      tools.reviewed?.push(() => reader.admit([...channels]));
       return `community ${reader.communityOrigin}\n${output}`;
     }
     const kept = away === undefined ? {} : { community: away };
@@ -2604,6 +2613,7 @@ class Tools {
   constructor(
     readonly client: BuzzClient,
     readonly context: Context,
+    readonly reviewed?: (() => Promise<void>)[],
   ) {}
 
   private once<T>(key: string, load: () => Promise<T>) {

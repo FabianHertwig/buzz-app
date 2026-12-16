@@ -113,8 +113,9 @@ if that desktop app is up and running.
 - **Plugins** add features, pages, settings and agent tools.
 - **Reading another community**: on desktop, an agent that is a member of two
   of your communities can read a channel or thread in the other one, as
-  itself there, but only into its DM with you, and only from channels you can
-  read there too. Anywhere else, it reads nothing and says why.
+  itself there. It does so only when you ask it yourself in its DM with you,
+  and only from channels you and it can both read there. Anywhere else, it
+  reads nothing and says why.
 
 ## Where things are
 
