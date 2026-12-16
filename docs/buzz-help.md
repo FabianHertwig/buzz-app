@@ -402,8 +402,12 @@ if that desktop app is up and running.
   has its own download button, which saves another copy each time.
   A message with several images has **Download all images** in its **More
   message actions (⋯)** menu, which saves each one to Downloads.
-- **Chats** are **Ongoing** or **Temporary**, which archive after a while
-  without messages. The model picker beside Send changes the model for that
+- **Chats** can be **Ongoing** or **Temporary**. Temporary chats archive
+  after 1 day, 7 days or 2 weeks without activity. History stays available.
+  Choose **Lifetime** in **New group chat** or open **Chat settings** before
+  sending the first message in Solo. After creation, use **Channel actions →
+  View channel details → Duration** in new chats.
+  The model picker beside Send changes the model for that
   chat. Sharing a chat with a channel shares its whole history.
   Select **Share** in the header or right-click a sidebar row and choose **Share**.
   In a private chat, Enter selects a search result. Check the name before you

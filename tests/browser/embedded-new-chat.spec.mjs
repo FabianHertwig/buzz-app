@@ -153,6 +153,12 @@ for (const visibility of ["private", "open"]) {
       name: /^Create (public )?chat$/,
     });
     await expect(create).toBeDisabled();
+    const ongoing = dialog.getByRole("radio", { name: "Ongoing" });
+    await expect(ongoing).toBeChecked();
+    if (visibility === "private") {
+      await ongoing.press("ArrowDown");
+      await dialog.getByRole("button", { name: "Decrease duration" }).click();
+    }
     const picker = dialog.getByRole("combobox", { name: "Message recipients" });
     await picker.fill("Avery");
     await page.getByRole("option", { name: /Avery Chen/ }).click();
@@ -180,7 +186,7 @@ for (const visibility of ["private", "open"]) {
     const row = page
       .getByRole("navigation", { name: "Subscribed channels" })
       .locator(`[data-sidebar-section="channels"]`)
-      .getByRole("button", { name: "Launch team", exact: true });
+      .getByRole("button", { name: /^Launch team/ });
     await expect(row).toHaveAttribute("aria-current", "page");
     const creates = app.report.publications.filter(
       ({ event }) => event.kind === 9007,
@@ -194,7 +200,10 @@ for (const visibility of ["private", "open"]) {
         ["channel_type", "stream"],
       ]),
     );
-    expect(tags.some(([tag]) => tag === "t" || tag === "ttl")).toBe(false);
+    expect(tags.some(([tag]) => tag === "t")).toBe(false);
+    expect(tags.filter(([tag]) => tag === "ttl")).toEqual(
+      visibility === "private" ? [["ttl", "86400"]] : [],
+    );
     expect(tags.filter(([tag]) => tag === "p")).toEqual([
       ["p", person.pubkey],
       ["p", app.soloAgents[0].pubkey],
@@ -206,6 +215,10 @@ for (const visibility of ["private", "open"]) {
     await page.reload();
     await openPage(page, "Messages");
     await expect(row).toBeVisible();
+    if (visibility === "private")
+      await expect(
+        row.getByRole("img", { name: /Temporary.*1 day/ }),
+      ).toBeVisible();
   });
 }
 

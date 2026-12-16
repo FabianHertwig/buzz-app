@@ -4,6 +4,7 @@ import {
   useSyncExternalStore,
   type ComponentProps,
 } from "react";
+import { ChannelDurationField } from "../../bundled/channels/ChannelDurationField";
 import { privacyConsequence } from "../../bundled/channels/ChannelPrivacyConfirmation";
 import { ChannelTextField } from "../../bundled/channels/ChannelTextField";
 import { Button } from "../../shared/design-system/ui/Button";
@@ -20,7 +21,10 @@ import {
   withVerifiedNames,
 } from "../profiles/useVerifiedNames";
 import { canonicalDetailsName } from "../relay/channel-details-protocol";
-import { ChatNotStarted } from "../relay/channel-writes";
+import {
+  ChatNotStarted,
+  DEFAULT_TEMPORARY_CHANNEL_TTL_SECONDS,
+} from "../relay/channel-writes";
 import type { RelaySession } from "../relay/session";
 import { rememberPrivateHistory } from "./private-history";
 import styles from "./WorkspaceSettings.module.css";
@@ -48,6 +52,10 @@ export function NewGroupChat({
   const [open, setOpen] = useState(true);
   const [name, setName] = useState("");
   const [isPublic, setPublic] = useState(false);
+  const [ttl, setTtl] = useState<number>();
+  const [temporaryTtl, setTemporaryTtl] = useState(
+    DEFAULT_TEMPORARY_CHANNEL_TTL_SECONDS,
+  );
   const [people, setPeople] = useState<Recipient[]>([]);
   const [typed, setTyped] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -100,7 +108,7 @@ export function NewGroupChat({
         id,
         title,
         keys,
-        undefined,
+        ttl,
         true,
         undefined,
         { channelType: "stream", visibility: isPublic ? "public" : "private" },
@@ -180,7 +188,8 @@ export function NewGroupChat({
         </>
       }
     >
-      <div className={styles.fields}>
+      {/* Keep the recipient field below the sticky actions when the dialog scrolls. */}
+      <div className={`${styles.fields} isolate`}>
         <ChannelTextField
           field="name"
           creation
@@ -194,6 +203,16 @@ export function NewGroupChat({
           checked={isPublic}
           disabled={busy}
           onCheckedChange={setPublic}
+        />
+        <ChannelDurationField
+          label="Lifetime"
+          temporary={ttl !== undefined}
+          ttlSeconds={temporaryTtl}
+          disabled={busy}
+          onChange={(next) => {
+            setTtl(next);
+            if (next !== undefined) setTemporaryTtl(next);
+          }}
         />
         <RecipientPicker
           session={session}

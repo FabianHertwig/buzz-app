@@ -2517,7 +2517,9 @@ export const test = base.extend({
                           ["d", id],
                           ["name", name],
                           ["t", "stream"],
-                          ...event.tags.filter(([key]) => key === "t"),
+                          ...event.tags.filter(
+                            ([key]) => key === "t" || key === "ttl",
+                          ),
                           [
                             event.tags.some(
                               ([key, value]) =>
