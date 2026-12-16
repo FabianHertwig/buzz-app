@@ -2409,8 +2409,9 @@ function ThreadMessages({
     return () => cancelAnimationFrame(frame);
   }, [replyHeld, followEnd]);
   // Main's retained presentation can be usable before the initial history walk
-  // finishes. That is not yet automatic reading intent. Exact revealed targets
-  // remain individually readable; later background refreshes keep earned readiness.
+  // finishes. That is not yet automatic reading intent, and nothing reads before
+  // the opening's unread line is decided; later background refreshes keep
+  // earned readiness.
   // biome-ignore lint/correctness/useExhaustiveDependencies: active can complete an exact background visit, and a decided unread line can position one, in the preceding layout effect without changing the snapshot.
   useLayoutEffect(() => {
     if (

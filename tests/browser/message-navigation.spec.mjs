@@ -953,18 +953,21 @@ readTest(
       await expect(
         thread(page).locator(`[data-message-id="${app.exact.target.id}"]`),
       ).toBeFocused();
-      // Dwell then marks the target, the only row shown while its context is
-      // held, read locally before the publish debounce even starts; the
-      // debounced, signed publication itself is covered by unread.spec.mjs.
-      await page.clock.runFor(300);
-      await expect.poll(frontiers).toEqual({
-        [`msg:${app.exact.target.id}`]: app.exact.target.created_at,
-      });
+      // Nor does dwell while its context is held: the unread line is not yet
+      // decided, and a read now would move it.
+      await page.clock.runFor(1000);
+      expect(await frontiers()).toEqual({});
     } finally {
       release();
     }
     await page.clock.resume();
     await expectThreadWindowLoaded(thread(page));
+    // Dwell then reads the thread through the target locally before the
+    // publish debounce even starts; the debounced, signed publication itself
+    // is covered by unread.spec.mjs.
+    await expect.poll(frontiers).toEqual({
+      [`thread:${app.exact.root.id}`]: app.exact.target.created_at,
+    });
     await expect(
       thread(page).locator(`[data-message-id="${app.exact.target.id}"]`),
     ).toBeFocused();
