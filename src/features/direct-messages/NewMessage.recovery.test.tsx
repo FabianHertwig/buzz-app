@@ -34,6 +34,7 @@ import {
   bounds,
 } from "../relay/testing";
 import {
+  OLD_EVENT_NOT_FOUND,
   PublishRejected,
   type OutboxStorage,
   type OutgoingEvent,
@@ -52,6 +53,7 @@ import { attachmentDraft } from "../messages/attachment-draft";
 import { UPLOAD_FAILURES, UploadError } from "../relay/attachments";
 import { NewMessage } from "./NewMessage";
 import type { PageNavigation } from "../navigation/service";
+import type { MessageIntent } from "../channel-navigation/routes";
 import { OutboxStatus } from "../../bundled/channels/OutboxStatus";
 import { useHiddenDms } from "../../bundled/channels/useHiddenDms";
 import { createRelayProfiler } from "../relay/profiling";
@@ -115,6 +117,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   for (const owner of owners.splice(0)) owner.dispose();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -232,10 +235,12 @@ function setup(
     owner,
     extensions,
     visit,
+    intent,
   }: {
     owner: ReturnType<typeof create>;
     extensions?: ConversationExtensions | undefined;
     visit?: PageNavigation | undefined;
+    intent?: MessageIntent | undefined;
   }) {
     const { channels } = useChannelList(owner.session.channels);
     return (
@@ -264,6 +269,7 @@ function setup(
         onStarted={onStarted}
         extensions={extensions}
         visit={visit}
+        intent={intent}
       />
     );
   }
@@ -271,7 +277,16 @@ function setup(
     owner: ReturnType<typeof create>,
     extensions?: ConversationExtensions,
     visit?: PageNavigation,
-  ) => render(<Draft owner={owner} extensions={extensions} visit={visit} />);
+    intent?: MessageIntent,
+  ) =>
+    render(
+      <Draft
+        owner={owner}
+        extensions={extensions}
+        visit={visit}
+        intent={intent}
+      />,
+    );
   const user = userEvent.setup();
   const compose = async () => {
     await user.click(await screen.findByRole("option", { name: "Avery" }));
@@ -439,6 +454,101 @@ it("recovers an uncertain first send after localStorage failure and session rest
     screen.queryByRole("button", { name: "Remove Avery" }),
   ).not.toBeInTheDocument();
   expect(send()).toBeDisabled();
+});
+
+it("lets a DM with an agent go once its unconfirmed first send is too old to retry", async () => {
+  const t = setup();
+  const at = t.events.findIndex(
+    (event) => event.kind === 0 && event.pubkey === another.pubkey,
+  );
+  t.events[at] = signed(another, {
+    kind: 0,
+    content: JSON.stringify({ name: "Zoe", is_agent: true }),
+    tags: [],
+  });
+  t.agents.push({ pubkey: another.pubkey, name: "Zoe" });
+  t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
+  t.mount(t.create());
+  await t.user.click(await screen.findByRole("option", { name: "Avery" }));
+  await addRecipient(t, "Zoe, Agent");
+  await t.user.type(screen.getByRole("textbox"), "test");
+  await t.user.click(send());
+  await waitFor(() =>
+    expect(t.records().find((item) => item.recovery)?.delivery).toBe("unknown"),
+  );
+  expect(screen.getByRole("button", { name: "Remove Avery" })).toBeDisabled();
+  // Past the relay's age limit the desktop host reads the event back, and
+  // refuses the resend when the relay does not have it.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 16 * 60_000);
+  t.publish.mockRejectedValue(new PublishRejected(OLD_EVENT_NOT_FOUND));
+  await t.user.click(screen.getByRole("button", { name: "Retry send" }));
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  expect(screen.getByRole("button", { name: "Remove Avery" })).toBeEnabled();
+  expect(screen.getByRole("textbox")).toHaveTextContent("test");
+  expect(
+    screen.queryByRole("button", { name: "Retry send" }),
+  ).not.toBeInTheDocument();
+  t.publish.mockResolvedValue();
+  await t.user.click(send());
+  await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
+  expect(t.publish.mock.calls[2]?.[0].id).not.toBe(
+    t.publish.mock.calls[0]?.[0].id,
+  );
+});
+
+it("frees New message on upgrade from a first send stuck too old to retry, keeping its text as a draft", async () => {
+  const t = setup();
+  t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
+  const first = t.create();
+  const page = t.mount(first);
+  await t.compose();
+  await t.user.click(send());
+  await waitFor(() =>
+    expect(t.records().find((item) => item.recovery)?.delivery).toBe("unknown"),
+  );
+  page.unmount();
+  first.dispose();
+  // What an install stuck before this fix keeps: an hour-old send whose every
+  // retry was refused as too old, and no saved draft beside it.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 60 * 60_000);
+  await t.storage.save(
+    t
+      .records()
+      .map((item) =>
+        item.recovery
+          ? { ...item, error: `Retry blocked: ${OLD_EVENT_NOT_FOUND}` }
+          : item,
+      ),
+  );
+  writeView(scope, `direct-message:draft:${other.pubkey}`, null);
+  const owner = t.create();
+  const fresh = t.mount(owner, undefined, undefined, { to: [], at: 1 });
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  await waitFor(() => expect(screen.getByRole("combobox")).toBeEnabled());
+  expect(
+    screen.queryByRole("button", { name: "Remove Avery" }),
+  ).not.toBeInTheDocument();
+  expect(screen.getByRole("textbox")).toHaveProperty("value", "");
+  expect(t.publish).toHaveBeenCalledOnce();
+  fresh.unmount();
+  t.mount(owner, undefined, undefined, { to: [other.pubkey], at: 2 });
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent(
+      "Durable first message",
+    ),
+  );
+  expect(screen.getByRole("button", { name: "Remove Avery" })).toBeEnabled();
+  await t.user.click(send());
+  await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
+  expect(t.publish.mock.calls[1]?.[0].id).not.toBe(
+    t.publish.mock.calls[0]?.[0].id,
+  );
 });
 
 it("removing a failed operation in Diagnostics unlocks the preserved draft on reopening", async () => {
@@ -800,7 +910,12 @@ it("retries an unchanged failed DM saved with legacy chat attachments", async ()
   const t = setup();
   const link = "[Session: Fix](buzz://channel/session-id)";
   const text = "Please review these fixes";
-  const event = message(viewer, channel, `${link}\n\n${text}`, 1_700_000_001);
+  const event = message(
+    viewer,
+    channel,
+    `${link}\n\n${text}`,
+    Math.floor(Date.now() / 1000),
+  );
   await t.storage.save([
     {
       event,

@@ -138,7 +138,7 @@ function setup({ archived = [] as string[] } = {}) {
               pubkey: "f".repeat(64),
               kind: 9,
               content,
-              created_at: 1,
+              created_at: Math.floor(Date.now() / 1000),
               tags: [["h", channelId]],
             },
             delivery: "failed",
@@ -1380,7 +1380,7 @@ it("keeps a held message's recipients when opened from another person", async ()
   ).not.toBeInTheDocument();
 });
 
-it("keeps a failed message's recipients when opened from another person", async () => {
+it("opens a new message to another person over a failed one, which keeps its draft", async () => {
   const t = setup();
   t.directMessages.delivered.mockRejectedValueOnce(new Error("Send failed"));
   const view = t.mount();
@@ -1389,13 +1389,22 @@ it("keeps a failed message's recipients when opened from another person", async 
   await t.user.click(send());
   await screen.findByRole("alert");
   view.unmount();
-  t.mount(undefined, people[2]?.pubkey);
+  const third = people[2];
+  if (!third) throw new Error("No people");
+  t.profiles.set(third.pubkey, { name: third.name });
+  t.mount(undefined, third.pubkey);
   expect(
-    await screen.findByRole("button", { name: "Remove Person 1" }),
-  ).toBeVisible();
+    await screen.findByRole("button", { name: "Remove Person 3" }),
+  ).toBeEnabled();
   expect(
-    screen.queryByRole("button", { name: "Remove Person 3" }),
+    screen.queryByRole("button", { name: "Remove Person 1" }),
   ).not.toBeInTheDocument();
+  expect(screen.getByRole("textbox")).not.toHaveTextContent("Failed");
+  expect(
+    mentionDraft(
+      readView(scope, `direct-message:draft:${people[0]?.pubkey}`, null),
+    ).text,
+  ).toBe("Failed");
 });
 
 it("holds a choice made during a send until the send settles, keeping the send's recipients", async () => {

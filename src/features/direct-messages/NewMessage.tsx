@@ -22,8 +22,8 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { attachmentMessage } from "../relay/attachments";
-import type { OutgoingEvent } from "../relay/outbox";
+import { attachmentMessage, imetaAttachments } from "../relay/attachments";
+import type { Outbox, OutgoingEvent } from "../relay/outbox";
 import type { RelaySession } from "../relay/session";
 import type { ConversationExtensions } from "../conversation/contracts";
 import { DraftMentionRoster } from "../messages/draft-mention-roster";
@@ -36,6 +36,7 @@ import {
   type AttachmentDraft,
 } from "../messages/attachment-draft";
 import { MessageComposer } from "../messages/MessageComposer";
+import { TOO_OLD_TO_RETRY } from "../messages/delivery";
 import {
   hasDraftContent,
   mentionDraft,
@@ -63,6 +64,19 @@ import type { PageNavigation } from "../navigation/service";
 import styles from "./NewMessage.module.css";
 
 const recoveryKey = "direct-message:new";
+/** The relay refuses an event older than this many seconds. */
+const RELAY_AGE_LIMIT = 15 * 60;
+/** Milliseconds until a held send that is not under way can no longer be
+ * confirmed or sent with its id, zero once past; undefined while under way or
+ * delivered. */
+function unresolvable(item: OutgoingEvent | undefined) {
+  if (item?.delivery !== "failed" && item?.delivery !== "unknown")
+    return undefined;
+  return Math.max(
+    0,
+    (item.event.created_at + RELAY_AGE_LIMIT) * 1000 - Date.now(),
+  );
+}
 /** Where the draft to `people` is kept, shown or not. A draft to nobody yet,
  * which only earlier builds saved, keeps the page's former single key. */
 const draftKeyFor = ([first, ...rest]: readonly Recipient[]) =>
@@ -298,6 +312,8 @@ export function NewMessage({
   const retiring = useRef<string | undefined>(undefined);
   const [busy, setBusy] = useState<"uploading" | "sending" | undefined>();
   const [error, setError] = useState("");
+  // A held send released while shown, now the draft it came from.
+  const [released, setReleased] = useState(false);
   const [uploadFailed, setUploadFailed] = useState(false);
   const [draftChannel] = useState(() => crypto.randomUUID());
   // Mentions follow the DM this message starts, from its first render.
@@ -329,6 +345,37 @@ export function NewMessage({
     pending && session.directMessages.delivery(pending.id) === "failed";
   const locked = !ready || !!busy || (!!pending && !failed);
   const keeping = { session, scope, channel: draftChannel };
+  const heldSend = pending
+    ? operations.find((item) => item.event.id === pending?.id)
+    : undefined;
+  // A send shown here that outlives the relay's age limit is released then.
+  useEffect(() => {
+    const wait = unresolvable(heldSend);
+    if (!ready || busy || !outbox || !heldSend || wait === undefined) return;
+    const timer = setTimeout(() => {
+      try {
+        const saved = recovered([heldSend], session.viewer);
+        if (!saved) return;
+        void release(
+          { session, scope, channel: draftChannel },
+          outbox,
+          heldSend,
+          saved,
+        ).then(
+          () => {
+            // Only an unconfirmed send held the page; a failed one was editable.
+            if (heldSend.delivery !== "unknown") return;
+            setError("");
+            setReleased(true);
+          },
+          () => {},
+        );
+      } catch {
+        /* Readiness presents invalid recovery. */
+      }
+    }, wait);
+    return () => clearTimeout(timer);
+  }, [ready, busy, outbox, heldSend, session, scope, draftChannel]);
   // Attaching saves no text, so files alone get a record of their own, or
   // Drafts & sent would not list the draft.
   const addressed = draftFor.length > 0;
@@ -399,9 +446,27 @@ export function NewMessage({
           } catch {
             /* It stays, still listed in Drafts & sent for them. */
           }
-        const saved =
+        let saved =
           recovered(outbox?.snapshot() ?? [], session.viewer) ??
           initialLegacy.current;
+        const item = outbox
+          ?.snapshot()
+          .find((item) => item.event.id === saved?.id);
+        // A send that can no longer be confirmed or resent never holds the
+        // page: it becomes the draft to its recipients.
+        if (saved && outbox && item && unresolvable(item) === 0)
+          try {
+            await release(
+              { session, scope, channel: draftChannel },
+              outbox,
+              item,
+              saved,
+            );
+            if (!active) return;
+            saved = recovered(outbox.snapshot(), session.viewer);
+          } catch {
+            /* It stays held, with Retry. */
+          }
         if (saved) {
           const editable =
             session.directMessages.delivery(saved.id) === "failed";
@@ -492,15 +557,17 @@ export function NewMessage({
     writeView(scope, "direct-message:recipients", people.map(recipientView));
     writeView(scope, NEW_MESSAGE_DRAFT_FOR, next.map(recipientView));
     setError("");
+    setReleased(false);
     setUploadFailed(false);
   }
   // Opened from a person, or a draft in Drafts & sent, the page shows the
   // draft to those people, as if they were chosen in To. Only a choice newer than the last one taken addresses
   // it, so returning to a visit (Back, reload, closing Settings) keeps the
   // recipients chosen since, and choosing someone again addresses it anew. A
-  // message held for delivery, even a failed one, keeps its recipients, so a
-  // retry never reaches someone new. A choice made while a send is under way
-  // waits for it, so the send keeps its recipients and the choice is not lost.
+  // message held for delivery keeps its recipients, so a retry never reaches
+  // someone new; a failed one, which Send replaces, does not. A choice made
+  // while a send is under way waits for it, so the send keeps its recipients
+  // and the choice is not lost.
   // With To already filled, the caret starts in the message.
   // biome-ignore lint/correctness/useExhaustiveDependencies: Each choice addresses the draft once, after its restore and any send under way.
   useEffect(() => {
@@ -508,7 +575,7 @@ export function NewMessage({
     writeView(scope, "direct-message:addressed-at", intent.at);
     const to = intent.to.filter((key) => key !== session.viewer);
     // A new message is a choice of nobody yet; only yourself is no choice.
-    if (pending || (intent.to.length && !to.length)) return;
+    if ((pending && !failed) || (intent.to.length && !to.length)) return;
     const profiles = session.profiles.snapshot();
     void session.profiles.ensure(to).catch(() => {});
     change(
@@ -546,6 +613,7 @@ export function NewMessage({
         : "sending",
     );
     setError("");
+    setReleased(false);
     setUploadFailed(false);
     const key = keyFor(recipients);
     let current: Pending | undefined = pending;
@@ -786,6 +854,7 @@ export function NewMessage({
             earlier messages.
           </p>
         )}
+        {released && !busy && !error && <p role="status">{TOO_OLD_TO_RETRY}</p>}
         {busy && (
           <p role="status">
             {busy === "uploading" ? "Uploading files…" : "Sending message…"}
@@ -907,6 +976,25 @@ function moveDraft(keeping: Keeping, from: string, to: string) {
     throw reason;
   }
   clearView(scope, from);
+}
+/** Keeps a held send that can no longer be confirmed or resent as the draft
+ * to its recipients, unless one is saved there, then removes it from the
+ * outbox. Removal never unsends it: if it arrived, its DM still has it. */
+async function release(
+  keeping: Keeping,
+  outbox: Outbox,
+  item: OutgoingEvent,
+  saved: Pick<Pending, "draft" | "attachments"> & { people: Recipient[] },
+) {
+  const own = draftKeyFor(saved.people);
+  if (!written(keeping, own)) {
+    if (!writeView(keeping.scope, own, saved.draft))
+      throw new Error("The draft could not be kept.");
+    const files = keptFiles(keeping, own);
+    for (const upload of imetaAttachments(saved.attachments))
+      files.addUploaded(upload);
+  }
+  if (item.recovery) await outbox.dismiss(item.event.id, item.recovery);
 }
 const empty: readonly never[] = [];
 const emptySnapshot = () => empty;
