@@ -14,6 +14,9 @@
   /* Blank space a resize holds at the list's end, so shrinking a card never
      clamps the scroll position (see SidebarCardResize). */
   --sidebar-hold-end: 0px;
+  /* Room for the floating unread cue (an xs control, space-3 off the bottom),
+     so the last heading or row scrolls clear of it. */
+  --sidebar-unread-clearance: calc(var(--space-6) + var(--space-3));
   --channel-row-radius: var(--radius-control);
   --sidenav-emoji-size: 0.8125rem;
   padding-inline: var(--sidebar-padding-inline) var(--sidebar-padding-end);
@@ -104,6 +107,7 @@
     var(--channel-row-fill-end)
   );
   margin-inline: var(--channel-row-fill-start) var(--channel-row-fill-end);
+  font-weight: var(--type-weight-medium);
   padding-inline: calc(
       var(--space-2) +
       var(--space-half) -
@@ -165,7 +169,10 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-half);
-  padding-block-end: var(--sidebar-padding);
+  padding-block-end: calc(
+    var(--sidebar-padding) +
+    var(--sidebar-unread-clearance)
+  );
 }
 /* A second page of the list (SidebarListPage) lies over the main list in the
    same frame and takes the list's own scrollport geometry, so its spacing
@@ -231,38 +238,18 @@
   ) {
   --text-standard: var(--text-row-selected);
 }
-/* The New button and list share a leading edge. Reserve its size and a gap. */
-.sidebar[data-has-floating-action] {
-  --sidebar-scroll-tail: calc(
-    var(--sidebar-floating-action-clearance) +
-    var(--space-3)
+/* The rail's footer holds the New button below the list, so the list ends
+   above it and nothing scrolls under it. In cards mode it also clears the
+   sheet's bottom gap the cards reach into. */
+.sidebarFooter {
+  --sidebar-footer-end: calc(
+    var(--space-2) +
+    var(--sidebar-bottom-overhang, 0px)
   );
-  --sidebar-floating-action-clearance: calc(
-    var(--size-control) +
-    var(--space-2)
-  );
-}
-/* Let the pinned header scroll when it would squeeze the floating row. */
-.sidebar[data-has-floating-action] .sidebarFilter {
+  flex: none;
   display: flex;
-  flex-direction: column;
-  flex-shrink: 1;
-  min-block-size: 0;
-}
-.sidebar[data-has-floating-action] .sidebarBody {
-  min-block-size: var(--sidebar-floating-action-clearance);
-}
-.sidebar[data-stacked-cues] .sidebarBody {
-  --sidebar-stacked-cue-height: max(24px, var(--space-5));
-  min-block-size: calc(2 * var(--sidebar-stacked-cue-height) + var(--space-2));
-}
-.sidebar[data-has-floating-action] .channelListFrame {
-  min-height: 0;
-}
-/* Put the clearance on the rows so the scrollport can shrink in a short drawer. */
-.sidebar[data-has-floating-action]
-.channelListContent:not(.channelListPageContent) {
-  padding-block-end: var(--sidebar-scroll-tail);
+  padding-block-start: var(--space-2);
+  padding-block-end: var(--sidebar-footer-end);
 }
 /* Cards: the sidebar has no surface of its own. Its sections are Panels (see
    `.panel` in components.css) on the window's tint, and the controls around
@@ -275,9 +262,8 @@
   );
   min-height: 0;
   --affordance-panel-hover: var(--affordance-backdrop-hover);
-  /* Every card, Favorites included, sits this gap from the next, tighter than
-     the panel gap at the app's edge. */
-  --sidebar-card-gap: var(--space-1);
+  /* Every card, Favorites included, sits this gap from the next. */
+  --sidebar-card-gap: var(--space-2);
 }
 /* Cards line up with the conversation: their tops meet, and they sit a panel
    gap from the window's edge and from the conversation. */
@@ -288,8 +274,7 @@
 }
 /* Inside a sheet, the sheet pulls the cards up into its top gap and sets
    `--sidebar-scroll-overhang` to that gap, so a scrolled list fades out at
-   the sheet's own edge. The first card keeps its place at rest. An empty
-   header still lays out when a floating action makes it flex, so only a
+   the sheet's own edge. The first card keeps its place at rest. Only a
    header with something in it takes the overhang. */
 .cards .sidebar .sidebarFilter:not(:empty) {
   padding-block-start: var(--sidebar-scroll-overhang);

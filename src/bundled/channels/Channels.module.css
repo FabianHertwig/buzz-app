@@ -122,9 +122,9 @@
 }
 .sidebarIcon {
   display: inline-grid;
-  width: 1.125rem;
-  height: 1.125rem;
-  flex: 0 0 1.125rem;
+  width: var(--space-4);
+  height: var(--space-4);
+  flex: 0 0 var(--space-4);
   place-items: center;
 }
 .contributionCardBody {
@@ -153,8 +153,11 @@
 /* Keep the prominent unread cue while matching the timeline reveal motion.
    The cue floats over the list, so its quiet fill uses the floating control
    recipe; the panel's subtle fill nearly matches the sidebar in both themes. */
+/* The cue is a quiet floating control: the floating surface's fill, edge and
+   elevation, with a ghost button inside for hover and press. */
 .unreadEdge {
-  @apply interaction-floating;
+  @apply floating-surface;
+  --floating-radius: var(--radius-capsule);
   --unread-edge-inline-start: var(--space-1);
   --unread-edge-inline-end: calc(var(--space-1) + var(--sidebar-padding-end));
   position: absolute;
@@ -170,9 +173,6 @@
     var(--unread-edge-inline-start) -
     var(--unread-edge-inline-end)
   );
-  /* Button owns the fill; a second backing makes its soft edge muddy. */
-  box-shadow: var(--shadow-sm);
-  border-radius: var(--radius-capsule);
   visibility: hidden;
   pointer-events: none;
   opacity: 0;
@@ -228,8 +228,9 @@
   width: var(--space-4);
   height: var(--space-4);
   border-radius: var(--radius-pill);
-  background: var(--affordance-prominent-mark);
-  box-shadow: 0 0 0 2px var(--affordance-prominent-mark);
+  /* The separator ring takes the cue's floating surface. */
+  background: var(--surface-popover);
+  box-shadow: 0 0 0 2px var(--surface-popover);
 }
 .unreadDmAvatar + .unreadDmAvatar {
   margin-inline-start: calc(-1 * var(--space-1h));
@@ -240,9 +241,6 @@
 .unreadEdge[data-edge="below"] {
   bottom: var(--space-3);
 }
-.unreadEdge[data-edge="below"][data-lifted] {
-  bottom: calc(var(--space-3) + var(--sidebar-floating-action-clearance));
-}
 .unreadEdge[data-preview-limit="0"] .unreadDmPreviews,
 .unreadEdge[data-preview-limit="1"] .unreadDmAvatar:nth-child(n + 2),
 .unreadEdge[data-preview-limit="2"] .unreadDmAvatar:nth-child(n + 3) {
@@ -250,52 +248,6 @@
 }
 .unreadEdge[data-edge="below"] [class~="buzz-button-label"] {
   flex-wrap: wrap;
-}
-.unreadEdge[data-edge][data-beside-action] {
-  --unread-edge-inline-start: var(--sidebar-floating-action-clearance);
-  top: auto;
-  bottom: calc(var(--space-2) + (var(--size-control) - var(--space-6)) / 2);
-}
-.unreadEdge[data-share-action-row="split"] {
-  --unread-row-split: calc(
-    (
-      100% +
-      var(--sidebar-floating-action-clearance) -
-      var(--sidebar-padding-end) -
-      var(--space-1)
-    ) /
-    2
-  );
-}
-.unreadEdge[data-edge="above"][data-share-action-row="split"] {
-  --unread-edge-inline-start: calc(var(--unread-row-split) + var(--space-1));
-}
-.unreadEdge[data-edge="below"][data-share-action-row="split"] {
-  --unread-edge-inline-end: calc(
-    100% -
-    var(--unread-row-split) +
-    var(--space-1)
-  );
-}
-.unreadEdge[data-beside-action] > [class~="buzz-button"] {
-  padding-inline: var(--space-1);
-}
-.unreadEdge[data-edge="above"][data-share-action-row="stacked"] {
-  top: var(--space-half);
-  bottom: auto;
-}
-.unreadEdge[data-edge="below"][data-share-action-row="stacked"] {
-  bottom: var(--space-half);
-}
-.unreadEdge[data-share-action-row="stacked"] > [class~="buzz-button"] {
-  min-block-size: var(--sidebar-stacked-cue-height);
-  padding-block: var(--space-half);
-}
-.unreadEdge[data-beside-action] [class~="buzz-button-label"] {
-  flex-wrap: nowrap;
-}
-.unreadEdge[data-beside-action] :is(.unreadDmPreviews, .unreadEdgeSuffix) {
-  display: none;
 }
 /* Sections carry no outside margin: the sidebar's list spaces its cards
    (SidebarFrame's --sidebar-card-gap), however each card is wrapped. */
@@ -312,8 +264,8 @@
 [data-sidebar-cards] .channelSection[data-sidebar-card] {
   height: auto;
   overflow: visible;
-  /* Titles and rows start 16px in, clear of the card's round corners. */
-  padding: var(--space-1) var(--space-2);
+  /* Titles and rows sit one even inset in from the card's edges. */
+  padding: var(--space-2);
   --affordance-panel-hover: var(--affordance-sidebar-hover);
 }
 /* An unpadded card lets its body sit flush against the card's rounded edges.
@@ -511,9 +463,16 @@
   > .contributionFeedback {
   padding-block-start: var(--space-2);
 }
+/* A heading's own emoji or icon sits on its caption line. */
 .sectionLabel [data-sidebar-group-icon] {
-  width: var(--space-5);
+  --sidenav-emoji-size: var(--text-caption);
+  width: var(--space-3);
+  height: var(--space-3);
   margin-inline-end: var(--space-1);
+}
+.sectionLabel :where([data-sidebar-group-icon] > svg) {
+  width: 100%;
+  height: 100%;
 }
 .sectionChevron {
   display: inline-grid;
@@ -1100,11 +1059,13 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
 }
 
 /* Match the adjacent small avatars without creating image/profile demand. */
+/* The smallest avatar step that still carries presence, sized with the
+   rows' 16px icons. */
 .dmAvatar {
   display: inline-grid;
-  width: 1.375rem;
-  height: 1.375rem;
-  flex: 0 0 1.375rem;
+  width: var(--space-4);
+  height: var(--space-4);
+  flex: 0 0 var(--space-4);
   place-items: center;
 }
 
@@ -1114,11 +1075,11 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
   font-weight: var(--type-weight-normal);
 }
 
+/* The same tiny step as the DM avatars beside it; more digits widen it. */
 .dmCount {
   display: grid;
-  width: 1.375rem;
-  min-width: 1.375rem;
-  height: 1.375rem;
+  min-width: var(--space-4);
+  height: var(--space-4);
   padding-inline: var(--space-half);
   flex-shrink: 0;
   place-items: center;

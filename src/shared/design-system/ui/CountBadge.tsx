@@ -4,8 +4,8 @@ import type { ComponentProps } from "react";
 const MAX_VISIBLE = 99;
 
 /**
- * A quiet count bubble for navigation rows: a circle for one digit that
- * stretches into a pill for more. The visible number caps at 99+, while the
+ * A quiet count chip for navigation rows: soft row corners, widening for
+ * more digits. The visible number caps at 99+, while the
  * accessible label always carries the exact count and what it counts.
  */
 export function CountBadge({

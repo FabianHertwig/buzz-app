@@ -480,6 +480,7 @@
        the gap, that line's padding and one line of its text. */
     scroll-margin-top: var(--space-8);
     background: var(--affordance-message-highlight);
+    color: var(--text-strong);
   }
   .search-peek-text {
     display: -webkit-box;

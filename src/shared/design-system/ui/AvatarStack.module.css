@@ -22,9 +22,10 @@
   height: 1.3125rem;
   margin-inline-end: calc(-1 * var(--space-1));
   overflow: hidden;
-  /* Preserve the existing thread-summary artwork separator. */
+  /* Preserve the existing thread-summary artwork separator. A host with its
+     own fill sets the ring to match it. */
   padding: 0;
-  background: var(--surface-panel);
+  background: var(--avatar-stack-ring, var(--surface-panel));
 }
 .count {
   position: relative;

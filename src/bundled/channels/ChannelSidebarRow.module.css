@@ -177,6 +177,11 @@
   height: var(--space-6);
   flex: 0 0 1.25rem;
 }
+/* Leading glyphs are 16px, centred in the icon column. */
+.iconSpace > svg {
+  width: var(--space-4);
+  height: var(--space-4);
+}
 .iconSpace[data-dm-cue] {
   margin-inline-end: var(--space-half);
 }

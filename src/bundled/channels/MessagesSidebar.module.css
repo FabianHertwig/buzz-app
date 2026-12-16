@@ -17,10 +17,8 @@
    SidebarFrame pads the list so its last rows can scroll clear of it. */
 .sidebarCreation {
   @apply interaction-floating;
-  position: absolute;
-  inset-block-end: var(--space-2);
-  inset-inline-start: var(--sidebar-padding-inline);
-  z-index: 2;
+  position: relative;
+  isolation: isolate;
   display: flex;
 }
 /* Paint the menu surface inside the button's existing footprint. */
