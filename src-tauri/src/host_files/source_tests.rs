@@ -12,6 +12,7 @@ pub(crate) struct Agents {
     _dir: tempfile::TempDir,
     pub(crate) host: crate::app_agents::AppAgentHost,
     pub(crate) agent: AppAgent,
+    key: Secret,
     pub(crate) path: PathBuf,
 }
 
@@ -36,6 +37,7 @@ pub(crate) fn agents() -> Agents {
         _dir: dir,
         host,
         agent,
+        key,
         path,
     }
 }
@@ -305,8 +307,8 @@ fn a_read_queued_behind_a_retirement_refuses() {
             Default::default(),
         );
         entered(ready).await;
-        // A retirement that can't take the map leaves the record in place:
-        // the epoch alone must end it.
+        // Retirement keeps every record, even one it could take: the epoch
+        // alone must end it.
         let files = f.app.state::<ManagedFiles>();
         let records = files.1.records.lock().unwrap();
         files.1.retire();
@@ -507,55 +509,398 @@ fn replace_registry(f: &Fixture) {
     std::fs::rename(&next, &registry).unwrap();
 }
 
+/// The app's note that a send shares `source`, uploaded as `bytes` at `url`.
+pub(crate) fn shared(source: &str, url: &str, bytes: &[u8]) -> serde_json::Value {
+    serde_json::json!({
+        "managedSource":source,"url":url,"sha256":digest(bytes),"size":bytes.len()
+    })
+}
+
+/// The one `imeta` tag of a post attaching `bytes` uploaded at `url`.
+pub(crate) fn imeta(url: &str, bytes: &[u8]) -> Vec<String> {
+    vec![
+        "imeta".into(),
+        format!("url {url}"),
+        format!("x {}", digest(bytes)),
+        format!("size {}", bytes.len()),
+    ]
+}
+
+/// Posts a kind 9 event with `tags` as the fixture agent, through a local
+/// community that reads exactly one request and answers it as `outcome`
+/// says: `accepted`, `refused`, or `lost` for no reply at all. `notes` are
+/// the sources the app noted the send shares.
+pub(crate) fn send(
+    f: &Fixture,
+    agents: &Agents,
+    tags: Vec<Vec<String>>,
+    notes: serde_json::Value,
+    outcome: &'static str,
+) -> Result<serde_json::Value, String> {
+    let registry = f.app.state::<ManagedFiles>().inner().clone();
+    let root = f.root();
+    runtime().block_on(async {
+        let tokens = crate::federated_identity::agent::AgentTokens::unconfigured();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut agent = agents.agent.clone();
+        let stamp = tokens.stamp(&agent.pubkey, &agent.relay).unwrap();
+        let evidence = tokens.authorize(&agent, &agents.key, stamp).await.unwrap();
+        agent.relay = format!("http://{}", listener.local_addr().unwrap());
+        let signed = agent.sign(&agents.key, 9, "shared".into(), tags).unwrap();
+        let server = tokio::spawn(community(listener, outcome));
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            crate::app_agents::confirmed_post(
+                &agent,
+                &agents.key,
+                evidence,
+                signed,
+                registry,
+                Some(root),
+                crate::app_agents::SentFiles {
+                    community: agents.agent.relay.clone(),
+                    attachments: None,
+                    sources: Some(notes),
+                },
+            ),
+        )
+        .await
+        .expect("send watchdog");
+        server.await.unwrap();
+        sent
+    })
+}
+
+async fn community(listener: tokio::net::TcpListener, outcome: &'static str) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (mut socket, _) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+            .await
+            .expect("community accept watchdog")
+            .unwrap();
+    let mut head = vec![];
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        socket.read_exact(&mut byte).await.unwrap();
+        head.push(byte[0]);
+    }
+    let size: usize = String::from_utf8(head)
+        .unwrap()
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("content-length: ")
+                .map(str::to_owned)
+        })
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut body = vec![0; size];
+    socket.read_exact(&mut body).await.unwrap();
+    let received: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    if outcome == "lost" {
+        return;
+    }
+    let receipt =
+        serde_json::json!({"accepted":outcome == "accepted","event_id":received["id"]}).to_string();
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{receipt}",
+                receipt.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+}
+
+/// Confirms a post sharing `saved`'s source, uploaded unchanged.
+pub(crate) fn share(f: &Fixture, agents: &Agents, saved: &serde_json::Value, bytes: &[u8]) {
+    let url = format!("https://media.example/{}", digest(bytes));
+    send(
+        f,
+        agents,
+        vec![imeta(&url, bytes)],
+        serde_json::json!([shared(&token(saved), &url, bytes)]),
+        "accepted",
+    )
+    .unwrap();
+}
+
+fn exists(saved: &serde_json::Value) -> bool {
+    PathBuf::from(saved["path"].as_str().unwrap()).exists()
+}
+
 #[cfg(unix)]
 #[test]
-fn sources_of_a_replaced_registry_file_free_their_slots_but_live_sources_never_do() {
+fn a_send_confirmed_after_retirement_and_an_intervening_save_reclaims_exactly_its_file() {
     let _serial = commands();
     let agents = agents();
     let f = fixture(&agents);
-    let key = Secret::generate().unwrap();
-    let other = row(&key, &agents.agent.owner);
-    agents.host.also_holding_for_test(
-        agents.path.clone(),
-        &[&agents.agent, &other],
-        Secret::parse(&key.hex(), key.pubkey()).unwrap(),
+    let sent = issue(&f, b"shared", &agents.agent).unwrap();
+    let unsent = issue(&f, b"unsent", &agents.agent).unwrap();
+    // The worker exports the bytes, then the plugin's management retires
+    // every source and a registry writer replaces the file.
+    assert_eq!(read(&f, &token(&sent), &agents.agent).unwrap(), b"shared");
+    f.manager.change("disable", "example.bytes").unwrap();
+    f.manager.change("enable", "example.bytes").unwrap();
+    replace_registry(&f);
+    assert!(read(&f, &token(&sent), &agents.agent).is_err());
+    let between = f.save(b"between", &digest(b"between")).unwrap();
+    assert_eq!(sources(&f), 2, "retirement ends reading, not the evidence");
+    assert_eq!(files(&f), 3);
+
+    // The send returns as soon as it is confirmed, before any cleanup could
+    // take the byte permit.
+    let held = runtime().block_on(BYTE_WORK.acquire()).unwrap();
+    share(&f, &agents, &sent, b"shared");
+    assert!(exists(&sent), "no cleanup ran while the permit was held");
+    drop(held);
+    assert!(read(&f, &token(&sent), &agents.agent).is_err());
+
+    // No detached cleanup: the next save reclaims the original, only it.
+    let next = f.save(b"next", &digest(b"next")).unwrap();
+    assert!(!exists(&sent));
+    assert!(exists(&unsent) && exists(&between) && exists(&next));
+    assert_eq!(sources(&f), 1);
+    assert_eq!(files(&f), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_sources_free_their_slots_and_storage_far_past_sixteen_and_64_mib() {
+    let _serial = commands();
+    let agents = agents();
+    let f = fixture(&agents);
+    let kept = issue(&f, b"kept unsent", &agents.agent).unwrap();
+    for n in 0..20u8 {
+        let bytes = vec![n; 4 * 1024 * 1024];
+        let saved = issue(&f, &bytes, &agents.agent).unwrap();
+        assert_eq!(files(&f), 2, "round {n}: only the kept and the new file");
+        assert_eq!(sources(&f), 2, "round {n}");
+        assert_eq!(read(&f, &token(&saved), &agents.agent).unwrap(), bytes);
+        share(&f, &agents, &saved, &bytes);
+    }
+    // 20 completions and 80 MiB of sequential output later, the unsent file
+    // is still there and still reads.
+    assert_eq!(
+        read(&f, &token(&kept), &agents.agent).unwrap(),
+        b"kept unsent"
     );
-    agents.host.claim_for_test(&other.pubkey);
-    let full = |f: &Fixture| {
-        let error = issue(f, b"more", &agents.agent).unwrap_err();
-        assert!(error.contains("Too many managed sources"), "{error}");
-    };
-    let first = issue(&f, b"other", &other).unwrap();
-    let old: Vec<_> = (1..16u8)
+}
+
+#[cfg(unix)]
+#[test]
+fn occupied_unsent_sources_refuse_more_output_without_evicting_any() {
+    let _serial = commands();
+    let agents = agents();
+    let f = fixture(&agents);
+    let saved: Vec<_> = (0..16u8)
         .map(|n| issue(&f, &[n], &agents.agent).unwrap())
         .collect();
-    full(&f);
-    // Room on disk frees no slot while every source can still be read.
-    delete(&f, &old[0]);
-    full(&f);
-    assert_eq!(read(&f, &token(&old[1]), &agents.agent).unwrap(), [2]);
+    let error = issue(&f, b"more", &agents.agent).unwrap_err();
+    assert!(error.contains("full"), "{error}");
+    assert!(f.save(b"plain", &digest(b"plain")).is_err());
+    for (n, saved) in saved.iter().enumerate() {
+        assert_eq!(read(&f, &token(saved), &agents.agent).unwrap(), [n as u8]);
+    }
+    // Explicit deletion frees exactly its own slot.
+    delete(&f, &saved[0]);
+    assert_eq!(sources(&f), 15);
+    assert!(issue(&f, b"more", &agents.agent).is_ok());
 
-    // The same bytes in a new file are a new registry: no old source reads,
-    // and a refused read drops nothing.
+    // Storage fills by size as well: four 16 MiB sources fill 64 MiB.
+    let f = fixture(&agents);
+    let large: Vec<_> = (0..4u8)
+        .map(|n| {
+            let bytes = vec![n; 16 * 1024 * 1024];
+            (issue(&f, &bytes, &agents.agent).unwrap(), bytes)
+        })
+        .collect();
+    let error = issue(&f, b"x", &agents.agent).unwrap_err();
+    assert!(error.contains("full"), "{error}");
+    for (saved, bytes) in &large {
+        assert_eq!(&read(&f, &token(saved), &agents.agent).unwrap(), bytes);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_confirmed_coherent_send_by_its_recipient_ends_a_source() {
+    let _serial = commands();
+    let agents = agents();
+    let f = fixture(&agents);
+    let saved = issue(&f, b"retry me", &agents.agent).unwrap();
+    let source = token(&saved);
+    let url = "https://media.example/retry";
+    let note = shared(&source, url, b"retry me");
+    let readable = |why: &str| {
+        let _ = f.save(why.as_bytes(), &digest(why.as_bytes())).unwrap();
+        assert_eq!(
+            read(&f, &source, &agents.agent).unwrap(),
+            b"retry me",
+            "{why}"
+        );
+        assert!(exists(&saved), "{why}");
+    };
+    // Unknown and refused outcomes leave it current for a retry.
+    assert!(send(
+        &f,
+        &agents,
+        vec![imeta(url, b"retry me")],
+        serde_json::json!([note]),
+        "lost"
+    )
+    .is_err());
+    readable("lost reply");
+    assert!(send(
+        &f,
+        &agents,
+        vec![imeta(url, b"retry me")],
+        serde_json::json!([note]),
+        "refused"
+    )
+    .is_err());
+    readable("refused");
+
+    // Confirmed, but the notes don't hold together with one attachment.
+    let split = vec![
+        vec!["imeta".into(), format!("url {url}")],
+        vec![
+            "imeta".into(),
+            format!("x {}", digest(b"retry me")),
+            "size 8".into(),
+        ],
+    ];
+    let other = shared(&source, "https://media.example/other", b"retry me");
+    let mut unknown = note.clone();
+    unknown["path"] = "/elsewhere".into();
+    let cases = [
+        ("split receipt", split, serde_json::json!([note])),
+        (
+            "conflicting notes",
+            vec![
+                imeta(url, b"retry me"),
+                imeta("https://media.example/other", b"retry me"),
+            ],
+            serde_json::json!([note, other]),
+        ),
+        (
+            "too many notes",
+            vec![imeta(url, b"retry me")],
+            serde_json::Value::Array(vec![note.clone(); 17]),
+        ),
+        (
+            "unknown field",
+            vec![imeta(url, b"retry me")],
+            serde_json::json!([unknown]),
+        ),
+    ];
+    for (why, tags, notes) in cases {
+        send(&f, &agents, tags, notes, "accepted").unwrap();
+        readable(why);
+    }
+
+    // Another agent's send never ends it.
+    let key = Secret::generate().unwrap();
+    let posted = row(&key, &agents.agent.owner);
+    agents.host.also_holding_for_test(
+        agents.path.clone(),
+        &[&agents.agent, &posted],
+        Secret::parse(&key.hex(), key.pubkey()).unwrap(),
+    );
+    let stranger = Agents {
+        _dir: tempfile::tempdir().unwrap(),
+        host: agents.host.clone(),
+        agent: posted,
+        key,
+        path: agents.path.clone(),
+    };
+    send(
+        &f,
+        &stranger,
+        vec![imeta(url, b"retry me")],
+        serde_json::json!([note]),
+        "accepted",
+    )
+    .unwrap();
+    readable("another agent's send");
+
+    // The same note twice is one, and it ends the pickup.
+    send(
+        &f,
+        &agents,
+        vec![imeta(url, b"retry me")],
+        serde_json::json!([note, note]),
+        "accepted",
+    )
+    .unwrap();
+    assert!(read(&f, &source, &agents.agent).is_err());
+    f.save(b"after", &digest(b"after")).unwrap();
+    assert!(!exists(&saved));
+    assert_eq!(sources(&f), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn reclamation_waits_for_file_reads_and_removes_only_the_original_object() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _serial = commands();
+    let agents = agents();
+    let f = fixture(&agents);
+    let saved = issue(&f, b"original", &agents.agent).unwrap();
+    share(&f, &agents, &saved, b"original");
+
+    // A file read in progress defers it, still counted, to a later save.
+    let lease = crate::host_files::FileReadLease::new().unwrap();
+    f.save(b"during", &digest(b"during")).unwrap();
+    assert!(exists(&saved));
+    assert_eq!(sources(&f), 1);
+    drop(lease);
+    f.save(b"later", &digest(b"later")).unwrap();
+    assert!(!exists(&saved));
+    assert_eq!(sources(&f), 0);
+
+    // A same-named replacement with the same bytes is another file: it stays,
+    // counted as ordinary storage, and the gone original's record drops.
+    let saved = issue(&f, b"original", &agents.agent).unwrap();
+    share(&f, &agents, &saved, b"original");
+    let path = PathBuf::from(saved["path"].as_str().unwrap());
+    let copy = f.root().join("copy");
+    std::fs::write(&copy, b"original").unwrap();
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(&copy, &path).unwrap();
+    f.save(b"again", &digest(b"again")).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    assert_eq!(sources(&f), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_registry_ends_reading_but_occupied_files_keep_their_slots() {
+    let _serial = commands();
+    let agents = agents();
+    let f = fixture(&agents);
+    let saved: Vec<_> = (0..16u8)
+        .map(|n| issue(&f, &[n], &agents.agent).unwrap())
+        .collect();
     replace_registry(&f);
-    assert!(read(&f, &token(&old[1]), &agents.agent)
+    assert!(read(&f, &token(&saved[1]), &agents.agent)
         .unwrap_err()
         .contains("unavailable"));
+    // Unreadable is not gone: every file still occupies storage.
     assert_eq!(sources(&f), 16);
+    assert!(issue(&f, b"more", &agents.agent)
+        .unwrap_err()
+        .contains("full"));
 
-    // One slot freed the ordinary way takes a source under the new registry.
-    agents.host.forget_row_for_test(&other.pubkey, &other.relay);
-    assert!(read(&f, &token(&first), &other).is_err());
-    let live = issue(&f, b"live", &agents.agent).unwrap();
-    assert_eq!(sources(&f), 16);
-    delete(&f, &old[1]);
-
-    // Full again: only the replaced registry's sources give way.
+    // A removal by another copy of Buzz is seen by the next save's inventory.
+    std::fs::remove_file(saved[0]["path"].as_str().unwrap()).unwrap();
+    std::fs::remove_file(saved[1]["path"].as_str().unwrap()).unwrap();
     let fresh = issue(&f, b"fresh", &agents.agent).unwrap();
-    assert_eq!(sources(&f), 2);
-    assert_eq!(read(&f, &token(&live), &agents.agent).unwrap(), b"live");
+    assert_eq!(sources(&f), 15);
     assert_eq!(read(&f, &token(&fresh), &agents.agent).unwrap(), b"fresh");
-    assert!(read(&f, &token(&old[2]), &agents.agent).is_err());
 }
 
 #[cfg(unix)]

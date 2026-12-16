@@ -109,19 +109,6 @@ pub struct HostGrantsSeen {
     registry: Incarnation,
 }
 
-impl HostGrantsSeen {
-    /// Whether `current`, a look that is still current, was read from another
-    /// registry file than this one. Every look keeps its file open, so a
-    /// replaced registry file can never be the registry again: once that
-    /// holds, this look can never stand. A same-file rewrite isn't counted.
-    pub fn replaced_by(&self, current: &HostGrantsSeen) -> bool {
-        match (&self.registry.0, &current.registry.0) {
-            (Some(old), Some(now)) => (old.dev, old.ino) != (now.dev, now.ino),
-            _ => false,
-        }
-    }
-}
-
 /// The registry lock, held: no management in any copy of Buzz using this
 /// profile commits until it drops.
 pub struct RegistryHold(#[allow(dead_code)] File);

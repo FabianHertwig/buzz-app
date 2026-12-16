@@ -95,6 +95,7 @@ impl HostCalls {
         Ok(())
     }
     /// The page now, without failing: `None` once unavailable or exhausted.
+    #[cfg(test)]
     pub(crate) fn page(&self) -> Option<u64> {
         self.claims.lock().ok().and_then(|state| state.page)
     }

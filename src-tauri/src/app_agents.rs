@@ -1214,6 +1214,7 @@ pub(crate) async fn app_agent_publish<R: tauri::Runtime>(
     relay: String,
     event: AppAgentEvent,
     managed_attachments: Option<Value>,
+    managed_sources: Option<Value>,
 ) -> Result<Value, String> {
     use tauri::Manager as _;
     let (agent, key, evidence) = state.signer(pubkey, relay).await?;
@@ -1232,7 +1233,11 @@ pub(crate) async fn app_agent_publish<R: tauri::Runtime>(
             .inner()
             .clone(),
         root,
-        managed_attachments,
+        SentFiles {
+            community: agent.relay.clone(),
+            attachments: managed_attachments,
+            sources: managed_sources,
+        },
     )
     .await
 }
@@ -1416,17 +1421,36 @@ async fn queued_post(
         .unwrap_or("unknown")
 }
 
-async fn confirmed_post(
+/// The app's own notes on what a send shares: ordinary managed attachments
+/// to release, and managed sources whose pickup the send completes for the
+/// agent's row in `community`.
+pub(crate) struct SentFiles {
+    pub(crate) community: String,
+    pub(crate) attachments: Option<Value>,
+    pub(crate) sources: Option<Value>,
+}
+
+pub(crate) async fn confirmed_post(
     agent: &AppAgent,
     key: &Secret,
     evidence: Admission,
     signed: Value,
     registry: crate::host_files::ManagedFiles,
     root: Option<PathBuf>,
-    managed_attachments: Option<Value>,
+    sent: SentFiles,
 ) -> Result<Value, String> {
     let confirmed = post_signed(agent, key, evidence, signed).await?;
-    if let (Some(root), Some(hints)) = (root, managed_attachments) {
+    // Confirmation itself ends the shared sources' pickup, before this send
+    // returns; their files wait for the next save to reclaim them.
+    crate::host_files::sources::complete(
+        &registry.1,
+        &confirmed,
+        sent.sources,
+        &agent.pubkey,
+        &sent.community,
+        &agent.owner,
+    );
+    if let (Some(root), Some(hints)) = (root, sent.attachments) {
         // App-runtime-owned, not runner-owned: confirmation never waits for byte
         // admission or cleanup. The future captures its deadline before spawning.
         // App exit need not drain it; undispatched work may leave the source behind.
@@ -3624,7 +3648,7 @@ mod managed_publish_tests {
                 };
                 let publish = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
-                    confirmed_post(&agent, &key, evidence, signed, registry, Some(root), Some(hints)),
+                    confirmed_post(&agent, &key, evidence, signed, registry, Some(root), SentFiles { community: "wss://relay.example".into(), attachments: Some(hints), sources: None }),
                 ).await;
                 let received = server.await.unwrap(); // Exactly one connection/request; no repost path.
                 if held.is_some() {

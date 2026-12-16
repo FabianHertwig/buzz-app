@@ -1123,11 +1123,12 @@ fn delete_managed(
     }
     let _lock = managed_lock(root)?;
     let _reads = FileReadExclusion::new()?;
-    private_metadata(path, false)?;
+    let metadata = private_metadata(path, false)?;
     managed_granted(manager, id, revision)?;
     std::fs::remove_file(path).map_err(|e| e.to_string())?;
     if let Some(registry) = registry {
         registry.removed(path);
+        registry.1.removed(root, file_identity(&metadata));
     }
     Ok(())
 }
@@ -1168,9 +1169,16 @@ async fn delete_with_admission(
         .map_err(|e| e.to_string())?
 }
 
-fn managed_capacity(root: &Path, now: u64, incoming: usize) -> Result<(), String> {
+/// How many files a root holds and their bytes.
+type Occupied = (usize, u64);
+/// Every file's identity, when the platform gives one for each.
+type Present = Option<std::collections::HashSet<sources::FileId>>;
+
+/// The root's files after sweeping expired host-named ones.
+fn managed_inventory(root: &Path, now: u64) -> Result<(Occupied, Present), String> {
     let mut seen = 0;
     let (mut count, mut bytes) = (0, 0u64);
+    let mut present = Some(std::collections::HashSet::new());
     for entry in std::fs::read_dir(root).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         if entry.file_name() == LOCK_NAME {
@@ -1193,11 +1201,20 @@ fn managed_capacity(root: &Path, now: u64, incoming: usize) -> Result<(), String
         {
             continue;
         }
+
         count += 1;
         bytes = bytes
             .checked_add(metadata.len())
             .ok_or("Managed storage accounting overflow")?;
+        present = present.and_then(|mut present| {
+            present.insert(file_identity(&metadata)?);
+            Some(present)
+        });
     }
+    Ok(((count, bytes), present))
+}
+
+fn managed_room((count, bytes): Occupied, incoming: usize) -> Result<(), String> {
     if count >= ROOT_FILES
         || bytes
             .checked_add(incoming as u64)
@@ -1205,6 +1222,7 @@ fn managed_capacity(root: &Path, now: u64, incoming: usize) -> Result<(), String
     {
         return Err("Managed storage is full".into());
     }
+
     Ok(())
 }
 
@@ -1268,11 +1286,19 @@ fn save_managed_with_io(
         .checked_add(RETENTION_MS)
         .filter(|n| *n <= 9_007_199_254_740_991)
         .ok_or("Invalid managed file expiry")?;
-    let capacity = managed_capacity(root, now, bytes.len());
+    // One pass before every capacity decision: completed sources' files go,
+    // then the inventory accounts for what remains.
+    let occupied = match registry {
+        Some(registry) => registry.1.reconcile(root, || managed_inventory(root, now)),
+        None => managed_inventory(root, now).map(|(occupied, _)| occupied),
+    };
     if let Some(registry) = registry {
         registry.prune(root)?;
     }
-    capacity?;
+    managed_room(occupied?, bytes.len())?;
+    if let (Some(registry), Some(_)) = (registry, finish) {
+        registry.1.room()?;
+    }
     let child = format!("{expiry}-{}-{}", uuid::Uuid::new_v4(), managed_owner(id));
     let path = root.join(&child);
     let path_text = path

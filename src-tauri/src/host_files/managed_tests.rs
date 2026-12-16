@@ -6,6 +6,11 @@ use tauri::{
     Manager as _,
 };
 
+/// The saver's disk decision for `incoming` more bytes, without its sources.
+fn managed_capacity(root: &Path, now: u64, incoming: usize) -> Result<(), String> {
+    managed_inventory(root, now).and_then(|(occupied, _)| managed_room(occupied, incoming))
+}
+
 // Capture the actual command future on a test-owned runtime for abort/paused-time
 // coverage, without changing the production command or inventing a cancel IPC.
 type CommandControl = (

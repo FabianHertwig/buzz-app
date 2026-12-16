@@ -629,6 +629,44 @@ fn a_retrieved_file_issued_as_a_source_reads_back_exactly_for_its_recipient() {
     assert!(sources::read(&f, &source, &agents.agent).is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn retrieved_sources_shared_one_after_another_never_fill_storage() {
+    use crate::host_files::sources::tests as sources;
+    let _serial = commands();
+    let body: Vec<u8> = (0..17 * 1024 * 1024).map(|i| (i % 241) as u8).collect();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}",
+        body.len()
+    );
+    let (origin, server) = tls_server(vec![http(&head, &body); 5]);
+    let agents = sources::agents();
+    let f = Fixture::with_agents(
+        serde_json::json!({"managedFiles":true,"networkOrigins":[origin]}),
+        agents.host.clone(),
+    );
+    // Five 17 MiB retrievals, 85 MiB in all, each shared before the next.
+    for round in 0..5 {
+        let reply = retrieve(
+            &f,
+            serde_json::json!({
+                "url":format!("{origin}/report.pdf"),
+                "maxBytes":crate::host_files::MAX_RETRIEVED_BYTES,
+                "recipient":{"pubkey":agents.agent.pubkey,"relay":agents.agent.relay},
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            saved_files(&f),
+            1,
+            "round {round}: the shared ones are gone"
+        );
+        assert!(sources::read(&f, &sources::token(&reply["file"]), &agents.agent).unwrap() == body);
+        sources::share(&f, &agents, &reply["file"], &body);
+    }
+    assert_eq!(server.join().unwrap().len(), 5);
+}
+
 #[test]
 fn retrieved_responses_other_than_a_whole_plain_200_save_nothing() {
     let _serial = commands();
