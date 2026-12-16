@@ -155,7 +155,7 @@ function EmbeddedNewChatVisit({
             () => {},
           );
         }}
-        onFailed={(_id, message, retry) => {
+        onFailed={(_id, message, retry, abandon) => {
           notify(
             message,
             "error",
@@ -164,6 +164,7 @@ function EmbeddedNewChatVisit({
                   label: "Retry restoring message",
                   onClick: () => void retry(),
                   timeout: Infinity,
+                  onDismiss: abandon,
                 }
               : undefined,
           );

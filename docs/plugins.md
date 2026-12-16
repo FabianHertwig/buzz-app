@@ -55,7 +55,8 @@ Some parts change less often than others:
   Home and Settings.
 - **In between:** decisions, and renderers for links and code blocks.
 - **Expect breakage:** the relay session read model, conversation contributions,
-  sidebar sections and rows, the conversation in view (`conversationFocus`),
+  sidebar sections and rows, the navigation toolbar (`navigationToolbar`),
+  the conversation in view (`conversationFocus`),
   the Solo region and backdrops, agent hooks and the
   harness kit, artifact storage, the plugin installer, federated identity, the
   browser view, and where pages and panels are placed.

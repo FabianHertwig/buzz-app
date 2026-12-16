@@ -258,7 +258,8 @@ export function ActivityGroupPreview({
               {activityOutcomeReason(entry.state, entry.reason)}
             </p>
           ))}
-        {renderHistory &&
+        {expanded &&
+          renderHistory &&
           history.map((entry) => (
             <div key={entry.id}>
               <ExpandedActivityGroupContext.Provider

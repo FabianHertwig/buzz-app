@@ -721,20 +721,48 @@ test("reads each page's preferences in one bounded request", async ({
         .filter((_, n) => n % 2 === 0)
         .map((id) => ({ id, value: { pinned: true } })),
     });
-    // Two selected entries span 255 preferences. The read must stay cheap
-    // on the first page and when the same page is read again.
-    const spread = window.artifactTest.open("viewer", "relay", "test", {
+    // A repeated ID and an ID with no preference sit between the first and
+    // last selected entries. The full range batch primes direct reads.
+    const definition = {
       name: "spread",
-      project: ({ record }) =>
-        record.id === name(0) || record.id === name(254)
-          ? [{ index: "spread", value: "", order: record.id }]
-          : [],
-    });
+      project: ({ record }) => {
+        const orders = record.local?.orders ?? [];
+        return orders.length
+          ? [
+              ...orders.map((order) => ({ index: "spread", value: "", order })),
+              { index: "member", value: "yes", order: record.id },
+            ]
+          : [];
+      },
+    };
+    const spread = window.artifactTest.open(
+      "viewer",
+      "relay",
+      "test",
+      definition,
+    );
     const many = Array.from({ length: 255 }, (_, n) => name(n));
     await spread.importBatch({
-      records: many.map((id) => ({ id, local: {} })),
-      preferences: many.map((id) => ({ id, value: { seen: id } })),
+      records: many.map((id, n) => ({
+        id,
+        local: {
+          orders: { 0: ["b", "d"], 250: ["c"], 254: ["a"] }[n] ?? [],
+        },
+      })),
+      preferences: many
+        .filter((id) => id !== name(250))
+        .map((id) => ({ id, value: { seen: id } })),
     });
+    const other = window.artifactTest.open(
+      "other",
+      "relay",
+      "test",
+      definition,
+    );
+    await other.importBatch({
+      preferences: [{ id: name(250), value: { seen: "other viewer" } }],
+    });
+    other.close();
     const counts = { requests: 0, transactions: 0, batchedPreferences: 0 };
     const methods = ["get", "getAll", "getAllKeys", "openCursor", "count"];
     const originals = methods.map((method) => IDBObjectStore.prototype[method]);
@@ -761,6 +789,11 @@ test("reads each page's preferences in one bounded request", async ({
       const page = await read();
       return {
         ...counts,
+        copies: new Set(
+          page.entries
+            .filter(({ record }) => record.id === name(0))
+            .map(({ preference }) => preference),
+        ).size,
         rows: page.entries.map(({ record, preference }) => [
           record.id,
           preference ?? null,
@@ -768,7 +801,7 @@ test("reads each page's preferences in one bounded request", async ({
       };
     };
     const query = { index: "archive", value: "false", limit: 20 };
-    const spreadQuery = { index: "spread", value: "", limit: 2 };
+    const spreadQuery = { index: "spread", value: "", limit: 4 };
     try {
       return {
         page: await measure(() => c.page(query)),
@@ -781,6 +814,12 @@ test("reads each page's preferences in one bounded request", async ({
         ),
         spread: await measure(() => spread.page(spreadQuery)),
         spreadRepeated: await measure(() => spread.page(spreadQuery)),
+        spreadMatching: await measure(() =>
+          spread.pageMatching({
+            ...spreadQuery,
+            membership: { index: "member", value: "yes" },
+          }),
+        ),
       };
     } finally {
       for (const [n, method] of methods.entries())
@@ -798,6 +837,7 @@ test("reads each page's preferences in one bounded request", async ({
     transactions: 1,
     requests: 2 + 20 + 1,
     batchedPreferences: 10,
+    copies: 1,
     rows: rows(range(20)),
   });
   expect(result.repeated).toEqual(result.page);
@@ -806,19 +846,30 @@ test("reads each page's preferences in one bounded request", async ({
     transactions: 1,
     requests: 3 + 20 + 1,
     batchedPreferences: 20,
+    copies: 1,
     rows: rows(range(20, 2)),
   });
-  // The batch ends at task-002. The last entry reads its own preference.
+  // The range batch ends at task-003. Read both later IDs directly.
   expect(result.spread).toEqual({
     transactions: 1,
-    requests: 2 + 2 + 1 + 1,
-    batchedPreferences: 3,
-    rows: [name(0), name(254)].map((id) => [id, { seen: id }]),
+    requests: 2 + 4 + 1 + 2,
+    batchedPreferences: 4,
+    copies: 2,
+    rows: [
+      [name(254), { seen: name(254) }],
+      [name(0), { seen: name(0) }],
+      [name(250), null],
+      [name(0), { seen: name(0) }],
+    ],
   });
   // After a full batch, each entry reads its own preference.
   expect(result.spreadRepeated).toEqual({
     ...result.spread,
     batchedPreferences: 0,
+  });
+  expect(result.spreadMatching).toEqual({
+    ...result.spreadRepeated,
+    requests: result.spreadRepeated.requests + 1,
   });
 });
 
@@ -1097,8 +1148,16 @@ test("reuses unchanged stored state and indexes after repeat delivery", async ({
       if (this.name === "entries") writes.push(this.name);
       return remove.apply(this, args);
     };
+    let preferenceReads = 0;
+    const get = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function (...args) {
+      if (this.name === "preferences") preferenceReads++;
+      return get.apply(this, args);
+    };
     try {
       await c.applyBatch(structuredClone(batch));
+      // Unchanged records return before they read a preference.
+      const batchPreferenceReads = preferenceReads;
       await c.preferences.update("task", () => ({ rank: 0, pinned: false }));
       await c.importBatch({
         records: [{ id: "task", local: { title: "discarded retry" } }],
@@ -1108,6 +1167,7 @@ test("reuses unchanged stored state and indexes after repeat delivery", async ({
       return {
         writes,
         projections,
+        batchPreferenceReads,
         before,
         after: await c.get("task"),
         indexed: await c.page({
@@ -1123,10 +1183,12 @@ test("reuses unchanged stored state and indexes after repeat delivery", async ({
     } finally {
       IDBObjectStore.prototype.put = put;
       IDBObjectStore.prototype.delete = remove;
+      IDBObjectStore.prototype.get = get;
     }
   });
   expect(result.writes).toEqual([]);
   expect(result.projections).toBe(0);
+  expect(result.batchPreferenceReads).toBe(0);
   expect(result.after).toEqual(result.before);
   expect(result.indexed.entries).toEqual([result.before]);
   expect(result.imported).toBe(true);

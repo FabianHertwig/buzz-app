@@ -1,3 +1,4 @@
+import { holdRead } from "./message-link-read.mjs";
 import { pauseClock } from "./clock.mjs";
 import { test, expect } from "./fixture.mjs";
 import { hoverMessage } from "./message-actions.mjs";
@@ -7,7 +8,7 @@ import {
   selectSettingsSection,
 } from "./navigation.mjs";
 import { setPluginEnabled } from "./plugin-settings.mjs";
-import { activate, open } from "./timeline.mjs";
+import { activate, hoverRow, open, virtuaIdle } from "./timeline.mjs";
 
 // One community: a link without one is always this community's, as
 // message-link-community.spec.mjs covers otherwise.
@@ -28,25 +29,6 @@ const offers = (page) => page.evaluate(() => window.fixtureMessageLinks.seen);
 const destination = (page) =>
   page.getByText("Contributed message destination", { exact: true });
 const row = (page, id) => page.locator(`[data-message-id="${id}"]`);
-
-async function holdRead(page, matches) {
-  let intercepted;
-  const started = new Promise((resolve) => {
-    intercepted = resolve;
-  });
-  let release;
-  const held = new Promise((resolve) => {
-    release = resolve;
-  });
-  await page.route("**/api/relay/primary/query", async (route) => {
-    if (route.request().postDataJSON().some(matches)) {
-      intercepted();
-      await held;
-    }
-    await route.continue().catch(() => {});
-  });
-  return { started, release };
-}
 
 async function links(page, app) {
   await open(page, app);
@@ -82,6 +64,44 @@ async function links(page, app) {
   };
   return { root, reply, plain, activate };
 }
+
+test("a slow hover opens only the destination and Escape returns focus to its link", async ({
+  page,
+  app,
+}) => {
+  await open(page, app);
+  const target = app.append("primary", "beta", "Design update", false);
+  const read = await holdRead(page, (filter) =>
+    filter.ids?.includes(target.id),
+  );
+  const source = app.append(
+    "primary",
+    "alpha",
+    `See [the proposal](buzz://message?channel=beta&id=${target.id}).`,
+  );
+  const link = row(page, source.id).getByRole("link", { name: "the proposal" });
+  const card = page.getByLabel("Message preview", { exact: true });
+  await expect(link).toBeInViewport();
+  await virtuaIdle(page);
+  await hoverRow(page, link);
+  try {
+    await expect(link).toHaveAttribute("data-preview-loading", "");
+    await expect(
+      row(page, source.id).getByRole("paragraph").getByRole("status"),
+    ).toContainText(/loading/i);
+    await expect(card).toHaveCount(0);
+  } finally {
+    read.release();
+  }
+  await expect(card).toContainText("Design update");
+  await expect(link).not.toHaveAttribute("data-preview-loading", "");
+  await link.focus();
+  await link.press("Tab");
+  await expect(card).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(link).toBeFocused();
+  await expect(card).toHaveCount(0);
+});
 
 test("a verified link resolves in place and rechecks the message on reclick and Forward", async ({
   page,

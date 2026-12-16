@@ -422,6 +422,7 @@ export function createRelaySession(
     }
   };
   let canAccess: (id: string) => boolean = () => true;
+  let accessVersion: () => number | undefined = () => undefined;
   const typing = createTyping(
     transport?.viewer ?? "",
     (id) =>
@@ -659,17 +660,14 @@ export function createRelaySession(
   }
   // Workflow deletions name an address, not a message. They can describe local
   // delivery without supplying source-channel evidence for the live/watch stream.
-  function ownWorkflowDeletion(
-    event: EventData,
-    access: (channelId: string) => boolean = canAccess,
-  ) {
+  function ownWorkflowDeletion(event: EventData) {
     if (event.kind !== 5 || !isWorkflowOperation(event)) return false;
     try {
       const { channelId } = validateWorkflowEvent(
         event,
         transport?.viewer ?? "",
       );
-      return access(channelId);
+      return canAccess(channelId);
     } catch {
       return false;
     }
@@ -679,8 +677,8 @@ export function createRelaySession(
   let shownLocal = EMPTY_LOCAL_WRITES;
   // Every relay batch and every notice reads local() at least once, and the
   // outbox keeps up to its confirmed and pending caps. The answer is reused
-  // while every input it read is unchanged: the outbox snapshot, each
-  // channel's access and each referenced event, as consulted. Visibility
+  // while every input it read is unchanged: the outbox snapshot, the channel
+  // store's access version and each referenced event, as consulted. Visibility
   // reads nothing else. An unchanged evidenceRevision proves the referenced
   // events unchanged without looking each one up again, which can scan open
   // threads; a changed one only means they must be compared.
@@ -688,7 +686,7 @@ export function createRelaySession(
     | {
         raw: readonly OutgoingEvent[];
         evidence: string;
-        access: ReadonlyMap<string, boolean>;
+        accessVersion: number | undefined;
         found: ReadonlyMap<string, EventData | undefined>;
       }
     | undefined;
@@ -703,11 +701,10 @@ export function createRelaySession(
       }
       const own = localEvidence();
       const evidence = evidenceRevision();
+      const version = accessVersion();
       if (
         localMemo?.raw === raw &&
-        [...localMemo.access].every(
-          ([id, allowed]) => canAccess(id) === allowed,
-        ) &&
+        localMemo.accessVersion === version &&
         (localMemo.evidence === evidence ||
           [...localMemo.found].every(
             ([id, event]) => findEvidence(id, own) === event,
@@ -716,14 +713,8 @@ export function createRelaySession(
         localMemo.evidence = evidence;
         return shownLocal;
       }
-      const access = new Map<string, boolean>();
-      const tracked = (id: string) => {
-        const allowed = canAccess(id);
-        access.set(id, allowed);
-        return allowed;
-      };
       const found = new Map<string, EventData | undefined>();
-      const visible = eventVisibility(tracked, (id) => {
+      const visible = eventVisibility(canAccess, (id) => {
         const event = findEvidence(id, own);
         found.set(id, event);
         return event;
@@ -731,14 +722,14 @@ export function createRelaySession(
       const next = raw.filter(
         ({ event }) =>
           event.kind !== PRODUCT_FEEDBACK_KIND &&
-          (visible(event) || ownWorkflowDeletion(event, tracked)),
+          (visible(event) || ownWorkflowDeletion(event)),
       );
       if (
         next.length !== shownLocal.length ||
         next.some((item, index) => item !== shownLocal[index])
       )
         shownLocal = freezeArray(next);
-      localMemo = { raw, evidence, access, found };
+      localMemo = { raw, evidence, accessVersion: version, found };
       return shownLocal;
     } finally {
       runtimePerformance.end(frame);
@@ -1739,6 +1730,7 @@ export function createRelaySession(
     },
   );
   canAccess = channels.canAccess;
+  accessVersion = channels.accessVersion;
   // Kept for the session: a channel's type never changes, though leaving it
   // or losing access drops it from the list. Only a type the metadata names
   // settles it: a read that omits the channel leaves it unknown.
@@ -4618,6 +4610,7 @@ export function createRelaySession(
       );
       /** The local writes the snapshot was projected from. */
       let projected = local();
+      let projectedRemote = remote;
       let snapshot: EventViewSnapshot = Object.freeze({
         status: "idle",
         events: projectEvents(remote, projected, filters),
@@ -4634,17 +4627,21 @@ export function createRelaySession(
         const refilter = runtimePerformance.begin("view.refilter");
         let next: EventViewSnapshot;
         try {
-          remote = remote.filter(visibility(remote));
-          remoteUsesTargets = remote.some(({ kind }) =>
-            usesTargetVisibility(kind),
-          );
+          const kept = remote.filter(visibility(remote));
+          // Visibility only removes rows. Keep the input when every event passed.
+          if (kept.length !== remote.length) remote = kept;
+          const remoteChanged = remote !== projectedRemote;
+          const events =
+            remoteChanged || nextLocal !== projected
+              ? projectEvents(remote, nextLocal, filters, snapshot.events)
+              : snapshot.events;
+          if (remoteChanged) {
+            remoteUsesTargets = remote.some(({ kind }) =>
+              usesTargetVisibility(kind),
+            );
+            projectedRemote = remote;
+          }
           projected = nextLocal;
-          const events = projectEvents(
-            remote,
-            projected,
-            filters,
-            snapshot.events,
-          );
           next = { ...snapshot, ...patch, events };
         } finally {
           runtimePerformance.end(refilter);

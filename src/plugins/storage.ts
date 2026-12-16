@@ -4,6 +4,7 @@ import legacyDefaults from "./legacy-defaults.json";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
   Catalog,
+  CatalogRead,
   StorageResult,
   ManagementAction,
   PluginImports,
@@ -88,9 +89,16 @@ export function createPluginStorage(bundledCatalog: () => Catalog["plugins"]) {
       if (plugin.manifest.id === "buzz.channels") plugin.enabled = true;
     return { status: "ready", catalog, externalPluginsPaused: false };
   }
-  /** `inUse`: plugins running agent work, which an update with no review must not stop. */
-  async function getCatalog(inUse?: readonly string[]): Promise<StorageResult> {
-    return desktop ? invoke("plugin_catalog", { inUse }) : webCatalog();
+  /** `inUse`: plugins running agent work, which an update with no review must not stop.
+   * `known`: the key of the last read, answered with `unchanged` while it holds. */
+  async function getCatalog(
+    inUse?: readonly string[],
+    known?: string,
+  ): Promise<CatalogRead> {
+    if (desktop) return invoke("plugin_catalog", { inUse, known });
+    const result = webCatalog();
+    const key = JSON.stringify(result);
+    return key === known ? { status: "unchanged" } : { ...result, key };
   }
   async function refreshManaged(): Promise<StorageResult> {
     return desktop ? invoke("plugin_managed_refresh") : webCatalog();

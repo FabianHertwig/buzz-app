@@ -53,7 +53,7 @@ export function apply(ctx) {
 - **Plugin id:** lowercase letters, digits, `.` and `-`, starting with a letter, at most 80 bytes, no empty segments, no underscores. Bundled plugins’ IDs are reserved. Use `buzz.*` for new Buzz-owned bundled plugins and a publisher-specific namespace for external plugins. Before bundling an existing plugin under its published ID, verify an upgrade from an installed copy. Updates match on `id`.
 - **Contribution ids** (pages, panels, shortcuts and so on) match `/^[a-z0-9][a-z0-9._-]*$/` and are unique within the plugin.
 - **No work at module top level.** Do everything in `apply`. Enabled plugins activate even when their page is never opened.
-- **Declare every service in `inject`.** `apply` runs only once all are available, so a missing one means it never runs; check `plugin_status` after installing. Optional services (`sidebarSections`, `sidebarRows`, `subjectLift`, `notices`, `pluginInstaller`, `seen`, `tours`, `ui`, `communityJoin`, `unread`) aren't listed in `inject`: read them with `ctx.reflect.get("name")`, which returns `undefined` on hosts without them.
+- **Declare every service in `inject`.** `apply` runs only once all are available, so a missing one means it never runs; check `plugin_status` after installing. Optional services (`sidebarSections`, `sidebarRows`, `navigationToolbar`, `subjectLift`, `notices`, `pluginInstaller`, `seen`, `tours`, `ui`, `communityJoin`, `unread`) aren't listed in `inject`: read them with `ctx.reflect.get("name")`, which returns `undefined` on hosts without them.
 - **Own everything you start** with `ctx.effect(() => { start(); return () => stop(); })`. Everything you register through `ctx` is removed when the plugin is disabled or replaced.
 - **State:** React state resets on reload. The module is evaluated once per revision per app session. Use the `seen` service to remember a one-time experience. A tour or other introduction that opens on its own is declared to the `tours` service in `apply`, then asks it for a turn before opening.
 - **Errors:** an invalid `register` call fails activation, and the error shows in Settings and `plugin_status`. Pages and panels render in error boundaries, but loops and global side effects aren't contained.
@@ -100,19 +100,20 @@ Each line is the main call. Read the types for every field.
 | `settingsCards` | A Settings destination | `ctx.settingsCards.register({ id, title, component })`. The host supplies navigation and the column, not a heading. |
 | `accountActions` | An account menu entry | `ctx.accountActions.register({ id, title, component })` |
 | `sidebarSections` (optional) | A sidebar card, below | `registerCard({ id, title, component, icon?, actions?, header?, padding? })`, or `register({ version: 1, id, title, icon, rows, select })` for a card of rows |
-| `conversation` | Composer and message UI | `registerAccessory` (`placement: "summary"` puts it on a message's reply summary line; see [Summary accessories](#summary-accessories)), `registerMessage` (with `ownsSurface: true`, a renderer that draws the whole message gets no bubble padding or fill; the host keeps the row's author, time and actions, and puts the bubble back when the renderer fails. Default false; older hosts ignore it; separately, a message carries `messageData`, the JSON string of its current event's one `message-data` tag, for structured cards; like the text, it is whatever the author signed, so parse it defensively. An edit signed by a different key than the original, such as an agent owner's, carries no `messageData`, so the message's `signerId ?? authorId` is always the key that signed it), `registerMessageAction` (optional `group`: `primary`, `share` or the default `more`, and `order`, place it in the message menu; optional `pressed(message, session)` makes it a toggle such as Save: while it answers true the toolbar button shows pressed and the menu entry checked, `icon` gets `{ pressed }` to draw that state, and `subscribe` tells rows to read it again; older hosts ignore `pressed` and show a plain action; `placement: "toolbar"` adds a hover-toolbar button, and `placement: "open"` makes the action what a tap on a one-line thread title row does instead of opening the thread, while Reply and the reply count still open it. On other rows, such as the title in full in its thread or a reply, an `open` action shows only at its `openFallback`: `toolbar` or `menuItem`. Check `conversation.messageOpenActions === true` first; older hosts list an `open` action in the menu), `registerLink` (props `{ url, written, messageId?, interactive, dismiss? }`; `written` is `"bare"`, `"angle"` or `"labeled"`, and `"angle"` means no preview), `registerLinkPreview` (props include `dismiss?`, present only when the viewer may edit the message; it rewrites that link to `<url>`, or a labeled one to `[label](<url>)`, which gets no card either, and `report?(content)`, where a card says it is `"loading"`, `"found"` or `"empty"`; the host hides empty cards beside one that found something and keeps only the first when all are empty, and a card that never reports counts as found. A message previews only the first five links a renderer claims, and the rest stay plain links. With `drafts: true` the card also previews a link in the composer before it's sent, where `messageId` is absent and `dismiss` rewrites the draft; without it the card waits for the sent message, and the draft shows no card for that link. A link-preview renderer that needs setup first adds `status()`, `subscribe(listener)` and `settings`, its Settings card id; while `status()` is `"needs-setup"` the host draws a card that opens that Settings card; `rail: true` puts its cards in the host's fixed slot, and with it `sizes(url)` says whether a link's card can draw large, see [Message cards](#message-cards)), `registerSendGate`, `registerDetailsPolicy` (see [Open details messages](#open-details-messages)), `registerComposerDefault` (see [Default composer recipient](#default-composer-recipient)), and host components under `ctx.conversation.ui` (Markdown, MessageBody for a message's body without its row, with an optional `lines` clamp, SmallCard, DocumentEditor, ImageViewer, MembersDialog, Workspace) |
+| `conversation` | Composer and message UI | `registerAccessory` (`placement: "summary"` puts it on a message's reply summary line; see [Summary accessories](#summary-accessories)), `registerTool` (a composer toolbar control; `placement: "send"` puts it just before Send, see [Tools beside Send](#tools-beside-send)), `registerMessage` (with `ownsSurface: true`, a renderer that draws the whole message gets no bubble padding or fill; the host keeps the row's author, time and actions, and puts the bubble back when the renderer fails. Default false; older hosts ignore it; separately, a message carries `messageData`, the JSON string of its current event's one `message-data` tag, for structured cards; like the text, it is whatever the author signed, so parse it defensively. An edit signed by a different key than the original, such as an agent owner's, carries no `messageData`, so the message's `signerId ?? authorId` is always the key that signed it), `registerMessageAction` (optional `group`: `primary`, `share` or the default `more`, and `order`, place it in the message menu; optional `pressed(message, session)` makes it a toggle such as Save: while it answers true the toolbar button shows pressed and the menu entry checked, `icon` gets `{ pressed }` to draw that state, and `subscribe` tells rows to read it again; older hosts ignore `pressed` and show a plain action; `placement: "toolbar"` adds a hover-toolbar button, and `placement: "open"` makes the action what a tap on a one-line thread title row does instead of opening the thread, while Reply and the reply count still open it. On other rows, such as the title in full in its thread or a reply, an `open` action shows only at its `openFallback`: `toolbar` or `menuItem`. Check `conversation.messageOpenActions === true` first; older hosts list an `open` action in the menu), `registerLink` (props `{ url, written, messageId?, interactive, dismiss? }`; `written` is `"bare"`, `"angle"` or `"labeled"`, and `"angle"` means no preview), `registerLinkPreview` (props include `dismiss?`, present only when the viewer may edit the message; it rewrites that link to `<url>`, or a labeled one to `[label](<url>)`, which gets no card either, and `report?(content)`, where a card says it is `"loading"`, `"found"` or `"empty"`; the host hides empty cards beside one that found something and keeps only the first when all are empty, and a card that never reports counts as found. A message previews only the first five links a renderer claims, and the rest stay plain links. With `drafts: true` the card also previews a link in the composer before it's sent, where `messageId` is absent and `dismiss` rewrites the draft; without it the card waits for the sent message, and the draft shows no card for that link. A link-preview renderer that needs setup first adds `status()`, `subscribe(listener)` and `settings`, its Settings card id; while `status()` is `"needs-setup"` the host draws a card that opens that Settings card; `rail: true` puts its cards in the host's fixed slot, and with it `sizes(url)` says whether a link's card can draw large, see [Message cards](#message-cards)), `registerSendGate`, `registerDetailsPolicy` (see [Open details messages](#open-details-messages)), `registerComposerDefault` (see [Default composer recipient](#default-composer-recipient)), and host components under `ctx.conversation.ui` (Markdown, MessageBody for a message's body without its row, with an optional `lines` clamp, SmallCard, DocumentEditor, ImageViewer, MembersDialog, Workspace) |
 | `agents` | Agent tools and instructions | `ctx.agents.addTool({ name, description, inputSchema, call })`; `addInstructions({ id, text })`; `wake`; `registerAvatarSource({ id, title, icon, image, component })` adds an avatar picker tab: the component calls `choose(seed)` and the host draws that seed once with `image(seed)` for the preview and Save (see `AgentAvatarSource`); hooks need `host.agentHooks` |
 | `shortcuts` | Key bindings and keymap scopes | `ctx.shortcuts.register({ id, title, binding, run })`, `ctx.shortcuts.pushScope(handler)` |
 | `shortcuts` | Observe ordinary Reload Buzz from any screen | `ctx.shortcuts.onReload?.(listener)` in `apply`, below. Older hosts lack it. |
 | `commands` | Public host commands | `ctx.commands.run(id)`, `ctx.commands.canRun(id)`, `ctx.commands.ids()` |
 | `uiContext` | Read-only UI state (`modalOpen`, `menuOpen`, `suggestionOpen`, `activePane`) | `ctx.uiContext.snapshot()`, `ctx.uiContext.subscribe(fn)` |
+| `navigationToolbar` (optional) | An icon button beside Back and Forward | `ctx.reflect.get("navigationToolbar")?.register({ id, title, icon, content })`. Buzz uses the title as the accessible name and tooltip, orders controls by plugin and contribution ID (the order may change), fits visible controls before moving the rest into one overflow menu, and mounts `content({ close })` only while its popover is open. Supply a decorative React icon element. Import the `NavigationToolbar` and `NavigationToolbarControl` types from `@buzz/author`. The registration ends with the plugin, or call the returned function to remove it sooner. |
 | `navigation` | Open a destination | `await ctx.navigation.open({ version: 1, kind: "plugin", pluginId, pageId? })` |
 | `notifications` | OS notifications or a macOS Dock count | `ctx.notifications.register({ id, label }).submit({ sourceKey, target, title?, body? })`; `ctx.notifications.dockBadge({ id, count, subscribe, order? })` lets one plugin owner contribute a positive count; competing external owners leave the host dot in place. |
 | `unread` (optional) | Conversations where agents' messages are quiet, below | `ctx.reflect.get("unread")?.quietAgentConversations({ id, conversations(scope), mentionsOfMe?, mentionRefusalHint?, subscribe })` returns a remover. |
 | `decisions` | Typed judgments about text | `await ctx.decisions.decide({ state, questions, community })`. It never rejects. Always name the `community` (its relay URL): it picks the provider, and the bundled ones refuse a request without one. `status(community)` says whether that community's provider can answer; `status()` without one says whether any joined community's can. |
 | `speech` | Speech to text | `ctx.speech.listen({ community, delay?, onText, onPause?, onEnd, onError? })` returns `{ stop, cancel }`; failures arrive on `onError`. `delay` (`minimal`, `low`, `medium`, `high` or `xhigh`) lets the model wait longer for more speech before it writes a word, for more accurate dictation. To be a provider, `ctx.speech.registerProvider(...)`, below. |
 | `browser` | An embedded website (macOS) | `ctx.browser.View` inside a panel |
-| `pluginInstaller` (optional) | Inspect an installed package digest or [request review of several updates](#request-one-review-for-several-package-updates) | `ctx.reflect.get("pluginInstaller")?.getInstallationArtifactHash?.(id)`, `ctx.reflect.get("pluginInstaller")?.requestUpdateBatch?.(offers)` |
+| `pluginInstaller` (optional) | Inspect an installed package digest or [request review of several updates](#request-one-review-for-several-package-updates) | `ctx.reflect.get("pluginInstaller")?.getInstallationArtifactHash?.(id)`, `ctx.reflect.get("pluginInstaller")?.requestUpdateBatchWithResults?.(offers)` |
 | `conversationFocus` (optional, preview) | The conversation the owner has in view, including a chat or thread in a Channels side tab, and opening a chat beside it | `ctx.reflect.get("conversationFocus")?.snapshot()` gives `{ scope, channelId, threadId?, pane: "main" \| "side" }`, or `undefined` while no conversation is on screen; `subscribe(listener)` tells you when it changes. The side tab counts while the owner works in the side pane. A page's tab from `ctx.conversation.ui.Tabs`, such as a chat or thread opened in Activity, counts as a side tab while it is selected and visible, if the page passes its `navigation` to `Tabs`; `threadId` is the thread's root. `openInSide({ scope, channelId })` opens or selects that chat's side tab and returns `false` when Channels isn't showing a conversation in that community. Fall back to `navigation`'s entry when the service is missing. |
 | `notices` (optional) | A notice on any page, with up to three buttons | `await ctx.reflect.get("notices")?.show({ title, description?, actions? }, { signal? })` resolves with the picked action's `id`, or `undefined` if dismissed or aborted. Proceed only on an allow `id`. Pass a tool call's `client.signal` to ask the owner before it runs. |
 | `deviceSettings` (optional) | Buzz's own preferences on this device: appearance, clock, names, conversations | `const settings: DeviceSettings \| undefined = ctx.reflect.get("deviceSettings")`, with `DeviceSettings` from `@buzz/author`; `settings?.list()` gives each `{ key, description, schema, value, saved }`; `settings.get(key)`; `settings.set(key, value)` needs `host.deviceSettingWrites: true` in the manifest, takes exactly a schema value, and throws otherwise; reading and subscribing need no grant; `ctx.effect(() => settings.subscribe(listener))` calls `listener()` on any change, including from Settings and other windows, and the effect stops it with the plugin. These are the settings agents change with `settings_set`; change them only when the person asks. Omit `deviceSettingWrites` rather than set it to `false`: a host that doesn't know the key refuses the manifest. The grant tells the owner at install and gates `set`; it is a disclosure and review gate, not a sandbox, since plugins run in the app's JavaScript. It guards against other plugins only as far as they can't reach a granted plugin's scope. A plugin that provides an agent type can also change these settings through its agents' `settings_set`, without the grant. |
@@ -322,6 +323,24 @@ then. Use compact icon buttons with an `aria-label` and `title`, and set
 workspace with `registerWorkspace(component, { slots })` names the optional
 props its component renders.
 
+When `ctx.conversation.workspaceSlots?.body === true`, the page that owns a
+`ui.Workspace` may supply `body(recent)` in place of its main history.
+It receives up to eight loaded messages in display order (replies only for a thread).
+Treat the rows as a snapshot, including updates and backfill. An explicit
+`target.messageId` shows the transcript instead. Return a flex child and keep
+the same workspace ID and target when removing the prop to restore chat.
+The composer stays mounted. A project board or document outline can use this
+while people discuss what they see.
+
+The workspace ref's `openPanel(target)` uses the viewer's placement preference.
+On false (including Main), open the full page. A panel can set `embedded`
+on its own workspace to get just the confirmed reader and its own composer.
+Choosing **Reply** on a message or opening a thread in an embedded reader
+opens the full conversation page. Sending from the panel’s composer keeps
+the reader in the panel.
+Embedded readers omit the tab strip, workspace controls, `body` and workspace
+ref. On hosts without the marker keep the original conversation view.
+
 Check `ctx.conversation.workspaceSlots?.trailing === true` in the same way
 before passing `trailing` to `ui.Workspace`. The Channels workspace shows that
 content as a card over the bottom of the main tab's history, in its own scroll
@@ -483,10 +502,11 @@ Equal recorded digests mean the catalogued revisions have the same package diges
 ### Request one review for several package updates
 
 An active plugin on a supported desktop host can ask Buzz to review up to 32
-updates for distinct, already-installed, pinned HTTPS packages. Use
-`ctx.reflect.get("pluginInstaller")?.requestUpdateBatch` to detect the optional
-method. If it is absent, keep the individual update action; don't emulate the
-batch by opening several reviews.
+updates for distinct, already-installed, pinned HTTPS packages. Look up
+`ctx.reflect.get("pluginInstaller")`. Use `requestUpdateBatchWithResults` if
+present, or `requestUpdateBatch` on an older host. Call only one method. If
+neither is present, keep the individual update action; don't emulate the batch
+by opening several reviews.
 
 `UrlPluginUpdateOffer` and `PluginUpdateBatchOutcome` are exported from
 `@buzz/author`. Each offer has `id`, `url`, `sha256` (the target package's
@@ -503,10 +523,20 @@ Call the method from an explicit user action. Buzz checks the package and shows
 the requester and any access changes in one host-owned review. The plugin cannot
 preselect, confirm, or install through this method. Buzz applies only the
 updates the person confirms and rechecks the exact installed source and digest
-at the write. A completed review can include unsuccessful updates. Read the
-installed digests again rather than treating `"completed"` as success for every
-offer. `"cancelled"` means the review closed before confirmation;
-`"unavailable"` means Buzz couldn't run the review. Don't automatically retry.
+at the write.
+
+`requestUpdateBatchWithResults` returns a `PluginUpdateBatchResult` (exported
+from `@buzz/author`) when the review settles. For `outcome: "completed"`,
+`updatedIds` contains only the IDs whose package updates Buzz confirmed in
+this request. It can be empty, and an updated package may still fail to start.
+A plugin directory can clear just the confirmed updates from its list; a
+workstation setup plugin can mark those package updates done in its checklist.
+`outcome: "cancelled"` means the review closed before confirmation;
+`outcome: "unavailable"` means Buzz couldn't run the review. Neither reports IDs.
+
+The legacy `requestUpdateBatch` returns only the outcome string. You can refresh
+installation state on either host, but neither inventory nor `"completed"` alone
+tells you which packages this review updated. Don't automatically retry a review.
 
 ### Summary accessories
 
@@ -538,6 +568,68 @@ if (ctx.conversation.summaryAccessories)
 - For a chip, use `ui.Button` with `size="xs"`, `variant="outline-subtle"`
   and `shape="capsule"`. Hosts with summary accessories also have these props
   and `ui.toast`.
+
+### Tools beside Send
+
+Register a composer tool with `placement: "send"` to put a compact control just
+before the Send button instead of in the tool row, such as a draft's word count
+or a running total the person checks as they write. Check
+`ctx.conversation.sendTools === true` first; older hosts ignore the placement
+and show the tool in the tool row.
+
+```tsx
+if (ctx.conversation.sendTools)
+  ctx.conversation.registerTool({
+    id: "word-count",
+    title: "Word count",
+    placement: "send",
+    component: WordCount,
+  });
+```
+
+- The host shows these tools in every composer, a thread's too, while a new
+  message is written, and hides them while a sent message is being edited.
+- Every one renders, ordered by `order`, then contribution key, after the
+  composer's own controls and before Send. Render only the control, with no
+  margins or positioning of your own; keep it to one toolbar-height row.
+- Props are those of other composer tools.
+
+### Read an agent's instruction blocks
+
+With `host.agentInstructionReads: true` in the manifest,
+`ctx.agents.instructionBlocks?.(pubkey, { channelId, root? })` resolves the
+instruction blocks the owner's local agent carries into its next turn there:
+the same text its harness builds the prompt from. Check
+`ctx.agents.instructionReads === true` first.
+
+```ts
+const read = await ctx.agents.instructionBlocks?.(agent, { channelId, root });
+if (read?.place === "here")
+  for (const block of read.blocks) show(block.kind, block.text);
+```
+
+- It resolves `undefined` for an agent that isn't the owner's or isn't ready
+  on this device, and `{ place: "elsewhere" }` for one that builds its turns
+  where it runs.
+- Otherwise it gives `blocks` in prompt order (`AgentInstructionBlock` from
+  `@buzz/author`): `canvas` (a Solo chat's Canvas, with its `writer`),
+  `agent`, `team` (with the `teams`), `memory` (its `core` memory), `plugin`
+  and `conversation` (each with `plugin: { id, name }`). Each has the `text`
+  and the `section` the turn carries. `memory` is `null` when it has none.
+  `base` lists the base sections the owner changed or turned off, the ones the
+  conversation's managing plugin replaced, and the full base `text`.
+- Each call reads the Canvas and memory again. `subscribeInstructions(listener)`
+  calls `listener` when agent settings, teams or active plugins change, until
+  your plugin stops; a Canvas, memory or base instructions edit may not, so
+  read again when your view opens.
+- To open where a block is edited, use `ctx.navigation.open`: the Agents page
+  (`kind: "page"`, `pluginId: "buzz.agents"`, `pageId: "agents"`) with route
+  params `{ agent }` for agent settings, `{ agent, tab: "memory" }` for its
+  Memory tab, `{ team }` for a team, or `{ tab: "teams" }` for Your teams; or
+  Settings (`kind: "settings"`) with `section: "plugins", pluginId` for a
+  plugin, or `section: "agents"` for the base instructions. An older host
+  answers the `memory` and `teams` routes with `{ status: "failed" }`; fall
+  back to `{ agent }` or the page.
 
 ### Make a message a thread title
 
@@ -852,6 +944,7 @@ Declare in `manifest.json` the commands, processes, network origins and files yo
 - `ctx.host.spawn?.(id, { args?, onStdout? })` starts a declared process (desktop only).
 - `files: true` enables `ctx.host.readFile` and `ctx.host.resolveDirectory`.
 - `webhookGateway: true` enables `ctx.host.webhookGateway` (desktop only). `relay` is one of the user's communities, by its `wss://` or `https://` origin; `ctx.host` refuses any other before a request, but the native command doesn't, so an unsandboxed plugin can reach the gateway another relay names. The host discovers the community’s gateway with `discover(relay)` and signs calls as the user. `createIntegration(relay, body)` returns the gateway-assigned ID and delivery URL. `putIntegration(relay, integrationId, body)` updates an existing webhook's settings. `putIntegrationSecret(relay, integrationId, body)` sets or rotates its provider signing secret, with the gateway's `operation_id`, next `revision` and `secret`. `listIntegrations(relay, after?)` lists the user’s webhooks. `deleteIntegration(relay, integrationId)` deletes one. Each call rejects on a non-2xx answer, a 2xx that isn't a JSON object, a redirect, a sign-in or proxy page, or a local failure. A rejection carries `status`, the gateway's error `code` and, for a `stale_revision` conflict, the gateway's `current` revision. A write was refused only when `status` is a 4xx and `code` is set. Any other rejection, with or without a `status`, may have been applied, so retry it with the same `operation_id` and revision. A delete has no `operation_id` and a repeat delete returns 404, so after an uncertain delete, a 404 or the webhook's absence from `listIntegrations` means it's gone. The grant names a well-behaved plugin, not proof: an unsandboxed plugin can call the host command with another plugin's id.
+- `agentInstructionReads: true` enables `ctx.agents.instructionBlocks` and `subscribeInstructions` (see [Read an agent's instruction blocks](#read-an-agents-instruction-blocks)). The blocks hold the agent's `core` memory, the owner's Canvas and other plugins' instructions, so the install review lists the grant. Without it both refuse.
 
 `host.secrets` declares credential slots, each with an `id`, a `label` and the request policy it's for. Your plugin asks the user to enter a value in Buzz's own form, and users can also save one in your plugin's details in Settings; your plugin never receives or sets one. Buzz adds a saved value to the requests that name its slot:
 
@@ -1178,6 +1271,37 @@ Buzz's own sidebar row (`label`, `icon?`, `trailing?`, `destination`). Use
 dragged files like every other row. Draw anything else your own way with host
 tokens. A card is as tall as its body up to a limit, and a taller body
 scrolls inside the card.
+
+When `sidebarSections.cardMenuActions === true`, the body also gets
+`setMenuActions(actions)`. Each action describes an item (`id`, `label`,
+`onSelect`), and Buzz draws it as one of its own items in the card header's
+More actions menu, in list order, after Move up and Move down; the menu shows
+even on a card that can't move. Ids start with a lowercase letter or digit,
+then use lowercase letters, digits, `.`, `_` and `-`, and must be unique. An
+open menu shows each new list at once. Call it from an effect, and clear the
+items with `[]` in that effect's cleanup so they leave with the component
+that set them:
+
+```tsx
+useEffect(() => {
+  setMenuActions?.([
+    { id: "edit-filter", label: "Edit filter…", onSelect: () => setEditing(true) },
+  ]);
+  return () => setMenuActions?.([]);
+}, [setMenuActions]);
+```
+
+`setMenuActions` keeps its identity for the body's lifetime, and setting
+items doesn't render the body again, so an effect that passes fresh callbacks
+on every render doesn't loop. While the body is suspended to Buzz's own
+boundary its items are hidden. A body that wraps its loading parts in its own
+`Suspense` should clear the items there, so a command never acts on content
+that is no longer shown. Invalid items throw and fail the card into its
+Retry frame, wherever the call comes from. Buzz closes the menu before
+`onSelect` runs and reports a failure in the card's header. Use it for
+card-level commands such as editing a filter or refreshing, and keep header
+`actions` for the one or two you want a click away. A card without a header
+gets no `setMenuActions`.
 
 `header: false` draws no title row, so the body is the whole card. Such a
 card can't be collapsed and takes no `actions`; its `title` still names it to

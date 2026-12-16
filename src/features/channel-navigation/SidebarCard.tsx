@@ -12,6 +12,7 @@ import {
 } from "react";
 import { Button } from "../../shared/design-system/ui/Button";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
+import { MenuItem, MenuSeparator } from "../../shared/design-system/ui/Menu";
 import { SpringLoadedNavigationItem } from "./SpringLoadedNavigationItem";
 import { OwnedContribution } from "../../plugins/OwnedContribution";
 import styles from "../../bundled/channels/Channels.module.css";
@@ -19,10 +20,12 @@ import { SidebarCardFrame } from "../../bundled/channels/SidebarCardFrame";
 import type { Navigation } from "../navigation/controller";
 import { targetKey, type OpenTarget } from "../navigation/targets";
 import { relayPartition } from "../relay/partition";
-import type {
-  RegisteredSidebarCard,
-  SidebarCardRowProps,
-  SidebarSections,
+import {
+  checkCardMenuActions,
+  type RegisteredSidebarCard,
+  type SidebarCardMenuAction,
+  type SidebarCardRowProps,
+  type SidebarSections,
 } from "./sidebar-sections-service";
 import {
   DroppableSidebarSection,
@@ -107,7 +110,8 @@ export function SidebarCard({
     accepts: [],
     open,
     onToggle,
-    move,
+    // Move up and Move down show only on a card that can move.
+    move: reorderable ? move : undefined,
     hideMoreActions: !reorderable,
   };
   return (
@@ -187,6 +191,33 @@ function CardContents({
     return targetKey(sidebarTarget(open)) === targetKey(target) ? open : target;
   });
   const [actionError, setActionError] = useState(false);
+  // While a body that already rendered suspends again, React hides it but
+  // keeps its effects, so its items still name what it showed before.
+  const [suspended, setSuspended] = useState(false);
+  const [menuItems, setMenuItems] = useState<readonly SidebarCardMenuAction[]>(
+    [],
+  );
+  // Bad items fail the card wherever the body passes them, even from an
+  // event handler, where a throw alone would never reach the card's boundary.
+  const [menuError, setMenuError] = useState<{ error: unknown }>();
+  if (menuError) throw menuError.error;
+  // Stable for the body's lifetime, so its effect doesn't rerun whenever the
+  // sidebar renders.
+  const isActive = useRef(active);
+  isActive.current = active;
+  const setMenuActions = useCallback(
+    (actions: readonly SidebarCardMenuAction[]) => {
+      try {
+        checkCardMenuActions(actions);
+      } catch (error) {
+        setMenuError({ error });
+        throw error;
+      }
+      if (!isActive.current()) return;
+      setMenuItems([...actions]);
+    },
+    [],
+  );
   const run = useCallback(
     (action: () => unknown) => {
       if (!active()) return;
@@ -239,24 +270,42 @@ function CardContents({
     </p>
   );
   const Body = entry.component;
-  if (!Body) return null;
-  const body = (
-    <Card value={state}>
-      {/* A tall body scrolls inside its card instead of pushing the cards
+  // Publishing menu items rerenders the card but not its body: the same
+  // element bails out, so a body that publishes on every render doesn't loop.
+  const body = useMemo(
+    () =>
+      Body && (
+        <Card value={state}>
+          {/* A tall body scrolls inside its card instead of pushing the cards
           below it away. */}
-      <div className={styles.contributionCardBody} data-contribution-body="">
-        {/* A body that suspends waits in its own card, not the sidebar's. */}
-        <Suspense fallback={null}>
-          <Body
-            target={current}
-            open={openDestination}
-            active={active}
-            Row={SidebarCardRow}
-          />
-        </Suspense>
-      </div>
-    </Card>
+          <div
+            className={styles.contributionCardBody}
+            data-contribution-body=""
+          >
+            {/* A body that suspends waits in its own card, not the sidebar's. */}
+            <Suspense fallback={<SuspendedBody onShown={setSuspended} />}>
+              <Body
+                target={current}
+                open={openDestination}
+                active={active}
+                Row={SidebarCardRow}
+                {...(entry.header === false ? {} : { setMenuActions })}
+              />
+            </Suspense>
+          </div>
+        </Card>
+      ),
+    [
+      Body,
+      state,
+      current,
+      openDestination,
+      active,
+      entry.header,
+      setMenuActions,
+    ],
   );
+  if (!body) return null;
   const unpadded = entry.padding === false;
   if (entry.header === false)
     return (
@@ -274,9 +323,31 @@ function CardContents({
       onClick={() => run(() => action.onSelect())}
     />
   ));
+  // The body's items follow Buzz's own Move up and Move down.
+  const menuActions =
+    menuItems.length && !suspended
+      ? (dismiss: () => void) => (
+          <>
+            {titled.move && <MenuSeparator />}
+            {menuItems.map((action) => (
+              <MenuItem
+                key={action.id}
+                onClick={() => {
+                  dismiss();
+                  run(() => action.onSelect());
+                }}
+              >
+                {action.label}
+              </MenuItem>
+            ))}
+          </>
+        )
+      : undefined;
   return (
     <DroppableSidebarSection
       {...titled}
+      hideMoreActions={!!titled.hideMoreActions && !menuActions}
+      menuActions={menuActions}
       unpadded={unpadded}
       icon={entry.icon}
       headerActions={actions}
@@ -285,6 +356,15 @@ function CardContents({
       {body}
     </DroppableSidebarSection>
   );
+}
+
+/** A suspended body's fallback: draws nothing, and says while it shows. */
+function SuspendedBody({ onShown }: { onShown: (shown: boolean) => void }) {
+  useLayoutEffect(() => {
+    onShown(true);
+    return () => onShown(false);
+  }, [onShown]);
+  return null;
 }
 
 type CardPlace = {

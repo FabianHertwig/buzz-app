@@ -144,6 +144,16 @@ pub(crate) fn fixture_for(mode: Mode, deadline: Duration, host: serde_json::Valu
         .revision
         .clone();
     manager.change("enable", PLUGIN).unwrap();
+    // Install and enable each start a prune worker; a test's own worker
+    // counts and key holds start once they return.
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while secrets.running() > 0 {
+        assert!(
+            std::time::Instant::now() < until,
+            "a prune worker never returned"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let identity = IdentityHost::fixture();
     let viewer = identity.current_viewer().unwrap().unwrap();
     let slot = manager
