@@ -1,6 +1,4 @@
 import { createAgentWorkspaces } from "./agent-workspaces";
-import { communityReader } from "./elsewhere";
-import type { Context as ToolContext } from "../../buzz-mcp/client";
 import { connectExternalAgent } from "./external-bridge";
 import { MODEL_FIELDS, resolveModelRoute, routable } from "./model-routing";
 import { hasMember } from "../relay/membership";
@@ -1829,8 +1827,8 @@ export class AgentsService extends Service implements Agents {
       handoff: (agent, { from, ...wake }) =>
         this.wakeIn(agent.key, wake, { from }),
       threadsApart: (agent, channelId) => this.threadsApart(agent, channelId),
-      readElsewhere: (agent, origin, context, signal, requests) =>
-        this.readElsewhere(agent, origin, context, signal, requests),
+      readElsewhere: async (agent, origin, signal) =>
+        this.readElsewhere(agent, origin, signal),
       verifiedProfileAuthority: (agent) => {
         const snapshot = this.relay(agent.key)?.snapshot();
         // Not knowing the authority is not having none: a session still
@@ -3806,15 +3804,10 @@ export class AgentsService extends Service implements Agents {
     }
     return inbox;
   }
-  /** The same agent's membership in another community this owner's app is
-   * connected to, read as itself there for a conversation in its own. */
-  private readElsewhere(
-    agent: Agent,
-    origin: string,
-    context: ToolContext,
-    signal: AbortSignal,
-    requests: () => readonly (EventData | undefined)[],
-  ) {
+  /** The same agent's current membership in another community its owner's
+   * app is connected to, read as itself there with only the access it has
+   * there, until either membership or its connection changes. */
+  private readElsewhere(agent: Agent, origin: string, signal: AbortSignal) {
     const native = this.native;
     const destination = originOf(origin);
     const source = this.liveMember(agent.key);
@@ -3845,32 +3838,32 @@ export class AgentsService extends Service implements Agents {
         `${agent.name} isn't connected to ${destination ?? origin} as itself on this device, so nothing there was read.`,
       );
     const epoch = binding.connection.epoch;
-    return communityReader({
-      name: agent.name,
-      pubkey: agent.pubkey,
-      owner: agent.owner,
-      origin: destination,
-      context,
-      requests,
-      sourceAuthor: sourceBinding.session.relayAuthor,
-      destinationAuthor: binding.session.relayAuthor,
-      source: (filters) => native.query(source, filters),
-      destination: (filters) => native.query(member, filters),
-      owners: (filters) => binding.session.read(filters, { signal }),
-      current: () =>
-        this.communities.snapshot().viewer === binding.viewer &&
-        this.liveMember(source.key) === source &&
-        this.bindingOf(source) === sourceBinding &&
-        this.liveMember(member.key) === member &&
-        this.bindingOf(member) === binding &&
-        binding.connection.epoch === epoch &&
-        binding.connection.since !== undefined,
-      signal: AbortSignal.any([
-        signal,
-        sourceBinding.controller.signal,
-        binding.controller.signal,
-      ]),
-    });
+    const check = () => {
+      signal.throwIfAborted();
+      if (
+        sourceBinding.controller.signal.aborted ||
+        binding.controller.signal.aborted ||
+        this.communities.snapshot().viewer !== binding.viewer ||
+        this.liveMember(source.key) !== source ||
+        this.bindingOf(source) !== sourceBinding ||
+        this.liveMember(member.key) !== member ||
+        this.bindingOf(member) !== binding ||
+        binding.connection.epoch !== epoch ||
+        binding.connection.since === undefined
+      )
+        throw new Error(
+          `${agent.name}'s access to ${destination} changed, so nothing from it was read.`,
+        );
+    };
+    return {
+      communityOrigin: destination,
+      query: async (filters: readonly object[]) => {
+        check();
+        const events = await native.query(member, filters);
+        check();
+        return events;
+      },
+    };
   }
   conversationReads = (key: AgentKey): AgentReads | undefined =>
     this.inbox(key)?.reads ?? this.readsOf(key);

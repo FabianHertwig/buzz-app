@@ -257,26 +257,12 @@ export async function callSessionTool(
       ...(typeof args.command === "string" ? { command: args.command } : {}),
     });
   let reply: Reply;
-  const rechecks: (() => Promise<void>)[] = [];
   try {
-    reply = await dispatchSessionTool(
-      client,
-      context,
-      name,
-      args,
-      added,
-      rechecks,
-    );
+    reply = await dispatchSessionTool(client, context, name, args, added);
   } catch (error) {
     return checkedToolError(client, session, error);
   }
   await client.protect?.({ kind: "tool-result", session, content: reply });
-  try {
-    // What the result depends on must still hold once its review is done.
-    for (const check of rechecks) await check();
-  } catch (error) {
-    return checkedToolError(client, session, error);
-  }
   return reply;
 }
 
@@ -299,7 +285,6 @@ async function dispatchSessionTool(
   name: string,
   args: Record<string, unknown>,
   added: readonly AddedTool[],
-  reviewed: (() => Promise<void>)[],
 ): Promise<Reply> {
   const tool = added.find((tool) => tool.name === name);
   if (tool) return callAddedTool(client, context, tool, { args });
@@ -307,8 +292,7 @@ async function dispatchSessionTool(
   if (isPluginTool(name)) return callPluginTool(client, context, name, args);
   if (isSettingsTool(name)) return callSettingsTool(client, name, args);
   if (isBestieTool(name)) return callBestieTool(client, name, args);
-  if (!isAttentionTool(name))
-    return callTool(client, context, name, args, reviewed);
+  if (!isAttentionTool(name)) return callTool(client, context, name, args);
   const { attention } = client;
   if (!attention) throw new Error(`No tool ${name}`);
   // The owner can turn attention off while the session runs.

@@ -1,15 +1,11 @@
-import type {
-  CommunityReader,
-  Context,
-  PublishOptions,
-} from "../../buzz-mcp/client";
+import type { CommunityReader, PublishOptions } from "../../buzz-mcp/client";
 import type { DeviceSettings } from "../../shared/device-settings";
 import { freezeArray } from "../../shared/freeze-array.ts";
 import type { ProtectionAction } from "../agent-protection/service";
 import type { ArtifactSummaryFilter } from "../relay/artifact-summaries";
 import { agentAudience } from "../relay/audience";
 import type { ChannelSummary } from "../relay/contracts";
-import type { EventData, RelayEvent } from "../relay/events";
+import type { RelayEvent } from "../relay/events";
 import type { VerifiedProfileAuthority } from "../relay/verified-profile";
 import { verifiedSubthreadReplyAnchors } from "../relay/subthread";
 import { threadReference } from "../relay/thread-reference";
@@ -66,15 +62,12 @@ export type RunnerHandleHost = {
   ): Promise<boolean>;
   /** The agent's community's verified-profile authority now. */
   verifiedProfileAuthority?(agent: Agent): VerifiedProfileAuthority | undefined;
-  /** Another community the agent is a member of, read as itself there, for
-   * `context` (`BuzzClient.elsewhere`) in a run answering `requests`, until
-   * `signal` aborts. */
+  /** Another community the agent is a member of, read as itself there
+   * (`BuzzClient.elsewhere`), until `signal` aborts. */
   readElsewhere?(
     agent: Agent,
     origin: string,
-    context: Context,
     signal: AbortSignal,
-    requests: () => readonly (EventData | undefined)[],
   ): Promise<CommunityReader>;
   /** A running agent, in any community. */
   agent(key: AgentKey): Agent | undefined;
@@ -438,9 +431,6 @@ export function createRunnerHandle(
   work?: ReturnType<LocalAgentActivity["begin"]>,
   // Taken now, as a type change replaces the controller.
   lifetime = runner.controller.signal,
-  /** The messages this run answers to now: the one that started it, if one
-   * did, and any other run's in the same conversation meanwhile. */
-  requests?: () => readonly (RelayEvent | undefined)[],
 ): AgentHandle {
   const protection = host.protection?.(agent);
   const settings = run ? host.settings?.() : undefined;
@@ -584,16 +574,9 @@ export function createRunnerHandle(
         )) ?? false,
       verifiedProfileAuthority: () => host.verifiedProfileAuthority?.(agent),
       ...(readElsewhere && {
-        readElsewhere: (
-          origin: string,
-          context: Context,
-          turn?: () => readonly (EventData | undefined)[],
-        ) => {
+        readElsewhere: (origin: string) => {
           lifetime.throwIfAborted();
-          return readElsewhere(agent, origin, context, lifetime, () => [
-            ...(requests?.() ?? [undefined]),
-            ...(turn?.() ?? []),
-          ]);
+          return readElsewhere(agent, origin, lifetime);
         },
       }),
       agentTypes: () => host.agentTypes(),

@@ -21,7 +21,7 @@ import type {
 import { watchPulls } from "../../bundled/github/watcher";
 import type { PullStates } from "../../bundled/github/pull-states";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
-import type { BuzzClient, Context as ToolContext } from "../../buzz-mcp/client";
+import type { BuzzClient } from "../../buzz-mcp/client";
 import { federatedFixture } from "../federated-identity/testing";
 import { workingAgentDetails } from "../../bundled/channels/working-agents";
 import { completionTarget } from "../notifications/agent-completions";
@@ -34,7 +34,6 @@ import { takeNotesForActualTurn } from "./mention-context";
 import { createAgentChoices, deletingAgent } from "./choices";
 import { createAgentLibrary } from "./library";
 import * as destinations from "../communities/destination";
-import * as relayEvents from "../relay/events";
 import type { AttentionSource } from "./attention-sources";
 import { appClient } from "../../buzz-mcp/app-client";
 import { ClaudeDefaults } from "../../bundled/claude-code/defaults";
@@ -7083,240 +7082,146 @@ describe("an agent in several communities", () => {
     const homeId = "16f992af-a9c2-49b6-b89e-e6a2dbcd3401";
     const destinationId = "70d86ee1-d09f-410d-856a-f29d2b6c3401";
     const open = "aa46fea2-6bc8-4a55-9fdc-932602be51a0";
-    const shared = "bb46fea2-6bc8-4a55-9fdc-932602be51a0";
-    const agentOnly = "cc46fea2-6bc8-4a55-9fdc-932602be51a0";
-    const strangerDm = "dd46fea2-6bc8-4a55-9fdc-932602be51a0";
-    const hidden = "ee46fea2-6bc8-4a55-9fdc-932602be51a0";
-    const homeRelay = "e".repeat(64);
-    const destinationRelay = "f".repeat(64);
+    const reading = "bb46fea2-6bc8-4a55-9fdc-932602be51a0";
+    const writing = "cc46fea2-6bc8-4a55-9fdc-932602be51a0";
+    const unjoined = "dd46fea2-6bc8-4a55-9fdc-932602be51a0";
+    const openUnjoined = "ee46fea2-6bc8-4a55-9fdc-932602be51a0";
     const metadata = (id: string, ...tags: string[][]) =>
-      event(`meta-${id}`, {
-        kind: 39000,
-        pubkey: [dm, groupDm, channel].includes(id)
-          ? homeRelay
-          : destinationRelay,
-        tags: [["d", id], ...tags],
-      });
-    const roster = (id: string, ...members: string[]) =>
+      event(`meta-${id}`, { kind: 39000, tags: [["d", id], ...tags] });
+    const roster = (id: string, ...members: string[][]) =>
       event(`roster-${id}`, {
         kind: 39002,
-        pubkey: destinationRelay,
-        tags: [["d", id], ...members.map((key) => ["p", key])],
+        tags: [["d", id], ...members.map((member) => ["p", ...member])],
       });
     const post = (id: string, channelId: string, content: string) =>
       event(id, { pubkey: sibling, content, tags: [["h", channelId]] });
-    const stores: Record<string, RelayEvent[]> = {
-      "wss://relay.example.test": [
-        metadata(dm, ["t", "dm"], ["p", bot], ["p", viewer]),
-        metadata(groupDm, ["t", "dm"], ["p", bot], ["p", viewer], ["p", other]),
-        metadata(channel, ["public"], ["name", "general"]),
-      ],
-      "wss://other.example.test": [
-        metadata(open, ["public"], ["name", "launch"]),
-        post("a", open, "The launch moved to Friday."),
-        metadata(shared, ["private"], ["name", "ops"]),
-        roster(shared, bot, viewer),
-        post("b", shared, "The vault code is cedar-47."),
-        metadata(agentOnly, ["private"], ["name", "agents"]),
-        roster(agentOnly, bot),
-        post("c", agentOnly, "Only agents know this."),
-        metadata(strangerDm, ["t", "dm"], ["p", bot], ["p", sibling]),
-        post("d", strangerDm, "Between the agent and a stranger."),
-        post("e", hidden, "Nobody here may see this."),
-      ],
-    };
-    const matches = (filter: Record<string, unknown>, item: RelayEvent) =>
-      Object.entries(filter).every(([key, value]) => {
-        const values = value as readonly unknown[];
-        if (key === "limit") return true;
-        if (key === "kinds") return values.includes(item.kind);
-        if (key === "ids") return values.includes(item.id);
-        if (key === "authors") return values.includes(item.pubkey);
-        if (key.startsWith("#"))
-          return item.tags.some(
-            ([name, tagged]) =>
-              name === key.slice(1) && values.includes(tagged),
-          );
-        return true;
-      });
-    /** Each community as its relay shows the agent: nothing of `hidden`. */
-    const relayQuery = async (
-      { relay }: { relay: string },
-      filters: readonly object[],
-    ) =>
-      (stores[relay] ?? []).filter(
+    const store = [
+      metadata(open, ["public"]),
+      post("a", open, "The launch moved to Friday."),
+      metadata(reading, ["private"]),
+      roster(reading, [bot, "", "member"]),
+      post("b", reading, "The vault code is cedar-47."),
+      metadata(writing, ["private"]),
+      roster(writing, [bot, "", "writer"], [viewer, "", "member"]),
+      post("c", writing, "Integrations post here unread."),
+      metadata(unjoined, ["private"]),
+      roster(unjoined, [viewer, "", "member"]),
+      post("d", unjoined, "Only its members know this."),
+      metadata(openUnjoined, ["public"]),
+      roster(openUnjoined, [viewer, "", "member"]),
+      post("e", openUnjoined, "Anyone in the community may read this."),
+    ];
+    /** The destination relay's answer to the agent: open channels, and
+     * private ones it reads there; a writer reads nothing. */
+    const readable = (channelId: string | undefined) =>
+      store.some(
         (item) =>
-          !item.tags.some(([name, id]) => name === "h" && id === hidden) &&
-          filters.some((filter) =>
-            matches(filter as Record<string, unknown>, item),
-          ),
+          item.tags.some(([name, id]) => name === "d" && id === channelId) &&
+          (item.tags.some(([name]) => name === "public") ||
+            item.tags.some(
+              ([name, key, , role]) =>
+                name === "p" && key === bot && role !== "writer",
+            )),
+      );
+    const destinationQuery = async (filters: readonly object[]) =>
+      store.filter(
+        (item) =>
+          readable(
+            item.tags.find(([name]) => name === "h" || name === "d")?.[1],
+          ) &&
+          filters.some((filter) => {
+            const { kinds, "#h": channels } = filter as {
+              kinds?: number[];
+              "#h"?: string[];
+            };
+            return (
+              (!kinds || kinds.includes(item.kind)) &&
+              (!channels ||
+                item.tags.some(
+                  ([name, id]) => name === "h" && channels.includes(id ?? ""),
+                ))
+            );
+          }),
       );
 
-    const ask = (channelId = dm, patch: Partial<RelayEvent> = {}) =>
-      event("ask", {
-        pubkey: viewer,
-        content: "What does the other community say?",
-        tags: [
-          ["h", channelId],
-          ["p", bot],
-        ],
-        ...patch,
-      });
-
-    /** What the destination relay shows `reader` through their own connection. */
-    const visibleTo = (reader: string) => (item: RelayEvent) => {
-      const id = item.tags.find(([name]) => name === "d" || name === "h")?.[1];
-      const store = stores["wss://other.example.test"] ?? [];
-      const found = (kind: number) =>
-        store.find(
-          (entry) =>
-            entry.kind === kind &&
-            entry.tags.some(([name, value]) => name === "d" && value === id),
-        );
-      const meta = found(39000);
-      if (!meta) return false;
-      if (meta.tags.some(([name]) => name === "public")) return true;
-      return [
-        ...(found(39002)?.tags ?? []).filter(
-          ([name, , , role]) => name === "p" && role !== "writer",
-        ),
-        ...(meta.tags.some(([name, value]) => name === "t" && value === "dm")
-          ? meta.tags.filter(([name]) => name === "p")
-          : []),
-      ].some(([, key]) => key === reader);
-    };
-    const ownerQuery = async (filters: readonly ReadFilter[]) =>
-      (stores["wss://other.example.test"] ?? []).filter(
-        (item) =>
-          visibleTo(viewer)(item) &&
-          filters.some((filter) =>
-            matches(filter as Record<string, unknown>, item),
-          ),
-      );
-
-    async function fixture(request = ask()) {
+    async function fixture() {
       const f = await joined();
-      const asked = new Set<object>([request]);
-      const proven = relayEvents.hasEventProof;
-      vi.spyOn(relayEvents, "hasEventProof").mockImplementation(
-        (item) => asked.has(item) || proven(item),
-      );
-      onTestFinished(() => {
-        vi.mocked(relayEvents.hasEventProof).mockRestore();
-      });
       f.readsCommunity(homeId);
-      f.readsRelayAuthor(homeRelay);
       f.connect(false);
       f.connect(true);
       f.second.readsCommunity(destinationId);
-      f.second.readsRelayAuthor(destinationRelay);
       f.second.connect(false);
       f.second.connect(true);
       f.select(home);
-      f.native.query.mockImplementation(relayQuery);
-      vi.mocked(f.second.session.read).mockImplementation(ownerQuery);
-      const reviewed: unknown[] = [];
-      /** What the runtime says the run's turn answers besides its request. */
-      const turn: (RelayEvent | undefined)[] = [];
-      let client!: BuzzClient;
-      /** Delivers `next` and reads from the run it starts from then on. */
-      const answer = async (next: RelayEvent) => {
-        asked.add(next);
-        const runs = f.run.mock.calls.length;
-        f.emit({ events: [next] });
-        await vi.waitFor(() =>
-          expect(f.run.mock.calls.length).toBeGreaterThan(runs),
-        );
-        const agent = f.run.mock.calls
-          .slice(runs)
-          .find(([delivery]) => delivery.trigger.type === "mention")?.[0].agent;
-        if (!agent) throw new Error("Expected a run");
-        turn.length = 0;
-        client = appClient(agent, {
-          read: vi.fn(),
-          memories: async () => ({ entries: [], partial: false }),
-          turnRequests: () => turn,
-        });
-        client.protect = async (action) => {
-          reviewed.push(action.content);
-        };
-        return client;
-      };
-      await answer(request);
-      const read = (
-        args: Record<string, unknown>,
-        subject: ToolContext = { channel: dm },
-      ) => callSessionTool(client, subject, "read", args) as Promise<string>;
+      const homeQuery = f.native.query.getMockImplementation();
+      f.native.query.mockImplementation(async (member, filters) =>
+        member.relay === "wss://other.example.test"
+          ? destinationQuery(filters)
+          : ((await homeQuery?.(member, filters)) ?? []),
+      );
+      // Someone other than its owner asks.
+      f.emit({
+        events: [
+          event("ask", {
+            pubkey: other,
+            content: "What does the other community say?",
+            tags: [
+              ["h", dm],
+              ["p", bot],
+            ],
+          }),
+        ],
+      });
+      await vi.waitFor(() => expect(f.run).toHaveBeenCalled());
+      const agent = f.run.mock.calls.at(-1)?.[0].agent;
+      if (!agent) throw new Error("Expected a run");
+      const client = appClient(agent, {
+        read: vi.fn(),
+        memories: async () => ({ entries: [], partial: false }),
+      });
+      // From an ordinary channel with other people in it.
+      const read = (args: Record<string, unknown>) =>
+        callSessionTool(client, { channel }, "read", args) as Promise<string>;
       const destinationReads = () =>
         f.native.query.mock.calls.filter(
           ([member]) => member.relay === "wss://other.example.test",
         );
-      return {
-        ...f,
-        get client() {
-          return client;
-        },
-        answer,
-        read,
-        reviewed,
-        turn,
-        destinationReads,
-      };
+      return { ...f, read, destinationReads };
     }
 
-    it("reads an open channel and a private one the owner shares, in the owner's DM, as the agent there", async () => {
+    it("reads an open channel and a private one it reads there, as itself, from an ordinary conversation", async () => {
       const f = await fixture();
       const opened = await f.read({ community: destination, channel: open });
       expect(opened).toMatch(/^community https:\/\/other\.example\.test\n/);
       expect(opened).toContain("The launch moved to Friday.");
       await expect(
-        f.read({
-          community: "wss://other.example.test",
-          channel: shared,
-          thread: "b".padEnd(64, "0"),
-        }),
+        f.read({ community: "wss://other.example.test", channel: reading }),
       ).resolves.toContain("The vault code is cedar-47.");
+      expect(f.destinationReads().length).toBeGreaterThan(0);
       for (const [member] of f.destinationReads())
         expect(member).toMatchObject({ pubkey: bot });
       expect(f.communities.snapshot().selected).toBe(home);
-      // A read in its own community stays there.
-      f.native.query.mockClear();
-      await f.read({ channel: dm });
-      expect(f.destinationReads()).toEqual([]);
     });
 
-    it("withholds what its owner may not read there, and what the agent can't see", async () => {
+    it("reads an open channel there it hasn't joined, but nothing of a private one it hasn't joined or only writes to", async () => {
       const f = await fixture();
       await expect(
-        f.read({ community: destination, channel: agentOnly }),
-      ).rejects.toThrow(
-        `Withheld: its owner can't read channel ${agentOnly} in ${destination}`,
-      );
-      await expect(
-        f.read({ community: destination, channel: strangerDm }),
-      ).rejects.toThrow(`its owner can't read channel ${strangerDm}`);
-      await expect(
-        f.read({ community: destination, channel: hidden }),
-      ).rejects.toThrow(`Withheld: Echo can't see channel ${hidden}`);
+        f.read({ community: destination, channel: openUnjoined }),
+      ).resolves.toContain("Anyone in the community may read this.");
+      for (const [channelId, text] of [
+        [unjoined, "Only its members know this."],
+        [writing, "Integrations post here unread."],
+      ] as const) {
+        const answer = await f.read({
+          community: destination,
+          channel: channelId,
+        });
+        expect(answer).toContain("No messages.");
+        expect(answer).not.toContain(text);
+      }
     });
 
-    it.each<[string, ToolContext]>([
-      ["a channel others read", { channel }],
-      ["a group DM", { channel: groupDm }],
-      ["no conversation", {}],
-    ])("reads nothing there for %s", async (_, subject) => {
-      const f = await fixture(ask(subject.channel ?? dm));
-      await expect(
-        f.read({ community: destination, channel: open }, subject),
-      ).rejects.toThrow(
-        subject.channel
-          ? "is shared only in its DM with its owner, and this conversation can reach others."
-          : "only when its owner asks for it directly in their DM.",
-      );
-      expect(f.destinationReads()).toEqual([]);
-    });
-
-    it("reads nothing from a community it isn't connected to as itself", async () => {
+    it("reads no community it isn't a current member of on this device", async () => {
       const f = await fixture();
       await expect(
         f.read({ community: "https://third.example.test", channel: open }),
@@ -7326,339 +7231,55 @@ describe("an agent in several communities", () => {
       f.second.connect(false);
       await expect(
         f.read({ community: destination, channel: open }),
-      ).rejects.toThrow(`Echo isn't connected to ${destination}`);
+      ).rejects.toThrow(
+        `Echo isn't connected to ${destination} as itself on this device`,
+      );
       expect(f.destinationReads()).toEqual([]);
     });
 
-    it("keeps a fact only the agent may read out of the review, the model and the reply, until its owner may read it too", async () => {
+    it("keeps a read of its own community local", async () => {
       const f = await fixture();
-      const marker = "Only agents know this.";
-      const withheld = await f
-        .read({ community: destination, channel: agentOnly })
-        .catch((error: Error) => error.message);
-      expect(withheld).toContain(`its owner can't read channel ${agentOnly}`);
-      expect(withheld).not.toContain(marker);
-      expect(JSON.stringify(f.reviewed)).not.toContain(marker);
-      const store = stores["wss://other.example.test"] ?? [];
-      store.splice(
-        store.findIndex((item) => item.id === roster(agentOnly).id),
-        1,
-        roster(agentOnly, bot, viewer),
-      );
-      onTestFinished(() => {
-        store.splice(
-          store.findIndex((item) => item.id === roster(agentOnly).id),
-          1,
-          roster(agentOnly, bot),
-        );
-      });
-      const shared = await f.read({
-        community: destination,
-        channel: agentOnly,
-      });
-      expect(shared).toContain(marker);
-      expect(JSON.stringify(f.reviewed)).toContain(marker);
-    });
-
-    it("counts only read roles: a write-only owner or agent reads nothing there", async () => {
-      const f = await fixture();
-      const store = stores["wss://other.example.test"] ?? [];
-      const index = store.findIndex((item) => item.id === roster(shared).id);
-      const original = store[index] as RelayEvent;
-      onTestFinished(() => {
-        store[index] = original;
-      });
-      for (const [writer, reader] of [
-        [viewer, bot],
-        [bot, viewer],
-      ] as const) {
-        store[index] = event(`roster-${shared}`, {
-          kind: 39002,
-          pubkey: destinationRelay,
-          tags: [
-            ["d", shared],
-            ["p", writer, "", "writer"],
-            ["p", reader, "", "member"],
-          ],
-        });
-        const answer = await f
-          .read({ community: destination, channel: shared })
-          .catch((error: Error) => error.message);
-        expect(answer).toContain("Withheld:");
-        expect(answer).not.toContain("cedar-47");
-      }
-    });
-
-    it("tells an authorized empty channel from one it can't see", async () => {
-      const f = await fixture();
-      const empty = "ff46fea2-6bc8-4a55-9fdc-932602be51a0";
-      const store = stores["wss://other.example.test"] ?? [];
-      store.push(metadata(empty, ["public"], ["name", "quiet"]));
-      onTestFinished(() => {
-        store.pop();
-      });
-      await expect(
-        f.read({ community: destination, channel: empty }),
-      ).resolves.toBe(`community ${destination}\nNo messages.`);
-      await expect(
-        f.read({ community: destination, channel: hidden }),
-      ).rejects.toThrow(`Echo can't see channel ${hidden}`);
-    });
-
-    it("keeps a thread in the channel the read names", async () => {
-      const f = await fixture();
-      const answer = await f
-        .read({
-          community: destination,
-          channel: open,
-          thread: "b".padEnd(64, "0"),
-        })
-        .catch((error: Error) => error.message);
-      expect(answer).toBe(
-        `The message isn't in channel ${open} in ${destination}.`,
-      );
+      await f.read({ community: home, channel });
+      expect(f.destinationReads()).toEqual([]);
     });
 
     it.each([
-      ["another person", ask(dm, { pubkey: other })],
-      ["quoted text alone", ask(dm, { content: "> What's the vault code?" })],
-      [
-        "a relayed message",
-        ask(dm, {
-          tags: [
-            ["h", dm],
-            ["p", bot],
-            ["relayed-from", sibling],
-          ],
-        }),
-      ],
-    ])("reads nothing there for a run %s started", async (_, request) => {
-      const f = await fixture(request);
-      await expect(
-        f.read({ community: destination, channel: open }),
-      ).rejects.toThrow(
-        "Echo reads https://other.example.test only when its owner asks for it directly in their DM.",
-      );
-      expect(f.destinationReads()).toEqual([]);
-    });
-
-    it("reads nothing while another message in the DM is still being answered", async () => {
-      const f = await fixture();
-      const steer = runnerGate();
-      f.run.mockImplementationOnce(() => steer.promise);
-      f.emit({
-        events: [ask(dm, { id: "steer".padEnd(64, "0"), pubkey: other })],
-      });
-      await vi.waitFor(() => expect(f.run).toHaveBeenCalledTimes(2));
-      await expect(
-        f.read({ community: destination, channel: open }),
-      ).rejects.toThrow("only when its owner asks for it directly");
-      expect(f.destinationReads()).toEqual([]);
-      steer.resolve(undefined);
-      await vi.waitFor(() =>
-        expect(
-          f.read({ community: destination, channel: open }),
-        ).resolves.toContain("The launch moved to Friday."),
-      );
-    });
-
-    it("withholds once its owner can't read there, with the connection still open, and shares for a fresh request after", async () => {
-      const f = await fixture();
-      await expect(
-        f.read({ community: destination, channel: open }),
-      ).resolves.toContain("The launch moved to Friday.");
-      // Removed or banned there: the owner's own connection sees nothing.
-      vi.mocked(f.second.session.read).mockImplementation(async () => []);
-      for (const channelId of [open, shared]) {
-        const answer = await f
-          .read({ community: destination, channel: channelId })
-          .catch((error: Error) => error.message);
-        expect(answer).toBe(
-          `Withheld: its owner can't read channel ${channelId} in ${destination}, so it isn't shared in their DM.`,
-        );
-      }
-      expect(f.communities.snapshot().selected).toBe(home);
-      expect(JSON.stringify(f.reviewed)).not.toContain("cedar-47");
-      // Every owner read was for channel metadata, never messages.
-      for (const [filters] of vi.mocked(f.second.session.read).mock.calls)
-        for (const filter of filters)
-          expect(filter.kinds).toEqual(expect.not.arrayContaining([9]));
-      vi.mocked(f.second.session.read).mockImplementation(ownerQuery);
-      await f.answer(ask(dm, { id: "fresh".padEnd(64, "0") }));
-      await expect(
-        f.read({ community: destination, channel: shared }),
-      ).resolves.toContain("The vault code is cedar-47.");
-    });
-
-    /** Holds the plugin wake it starts in the DM working until released. */
-    function automated(f: Awaited<ReturnType<typeof fixture>>) {
-      const turn = runnerGate();
-      f.run.mockImplementationOnce(async ({ workingUntil }) =>
-        workingUntil(turn.promise),
-      );
-      f.plugin.agents.wake(bot, { channel: dm, text: "Look elsewhere" });
-      return turn;
-    }
-
-    it("reads nothing while an automated turn answers in the DM after the owner asked", async () => {
-      const f = await fixture();
-      const runs = f.run.mock.calls.length;
-      const turn = automated(f);
-      await vi.waitFor(() => expect(f.run.mock.calls.length).toBe(runs + 1));
-      await expect(
-        f.read({ community: destination, channel: shared }),
-      ).rejects.toThrow("only when its owner asks for it directly");
-      expect(f.destinationReads()).toEqual([]);
-      turn.resolve(undefined);
-      await f.answer(ask(dm, { id: "fresh".padEnd(64, "0") }));
-      await vi.waitFor(() =>
-        expect(
-          f.read({ community: destination, channel: shared }),
-        ).resolves.toContain("The vault code is cedar-47."),
-      );
-    });
-
-    it("reads nothing for an owner's message that steers an automated turn", async () => {
-      const f = await fixture();
-      const turn = automated(f);
-      await f.answer(ask(dm, { id: "steer".padEnd(64, "0") }));
-      await expect(
-        f.read({ community: destination, channel: shared }),
-      ).rejects.toThrow("only when its owner asks for it directly");
-      expect(f.destinationReads()).toEqual([]);
-      turn.resolve(undefined);
-      await vi.waitFor(() =>
-        expect(
-          f.read({ community: destination, channel: shared }),
-        ).resolves.toContain("The vault code is cedar-47."),
-      );
-    });
-
-    it("shares nothing when an automated turn starts while the result is reviewed", async () => {
-      const f = await fixture();
-      const release = runnerGate();
-      const entered = runnerGate();
-      f.client.protect = async (action) => {
-        if (action.kind !== "tool-result") return;
-        entered.resolve(undefined);
-        await release.promise;
-      };
-      const runs = f.run.mock.calls.length;
-      const reading = f.read({ community: destination, channel: shared });
-      const denied = expect(reading).rejects.toThrow(
-        "isn't only Echo's owner asking",
-      );
-      await entered.promise;
-      const turn = automated(f);
-      await vi.waitFor(() => expect(f.run.mock.calls.length).toBe(runs + 1));
-      release.resolve(undefined);
-      await denied;
-      turn.resolve(undefined);
-    });
-
-    it("withholds while the runtime's turn answers more than its owner's request, and reads for a fresh request after", async () => {
-      const f = await fixture();
-      const stranger = ask(dm, {
-        id: "other".padEnd(64, "0"),
-        pubkey: "9".repeat(64),
-      });
-      for (const steered of [undefined, stranger]) {
-        f.turn.splice(0, f.turn.length, steered);
-        await expect(
-          f.read({ community: destination, channel: shared }),
-        ).rejects.toThrow("only when its owner asks for it directly");
-      }
-      expect(f.destinationReads()).toEqual([]);
-      await f.answer(ask(dm, { id: "fresh".padEnd(64, "0") }));
-      await expect(
-        f.read({ community: destination, channel: shared }),
-      ).resolves.toContain("The vault code is cedar-47.");
-    });
-
-    it("shares nothing when another account signs in while the result is reviewed, and reads for a fresh request after switching back", async () => {
-      const f = await fixture();
-      const signedIn = f.communities.snapshot();
-      const release = runnerGate();
-      const entered = runnerGate();
-      f.client.protect = async (action) => {
-        if (action.kind !== "tool-result") return;
-        entered.resolve(undefined);
-        await release.promise;
-      };
-      const reading = f.read({ community: destination, channel: shared });
-      const denied = expect(reading).rejects.toThrow(
-        `Echo's access to ${destination} changed, so nothing from it was shared.`,
-      );
-      await entered.promise;
-      const switched = vi
-        .spyOn(f.communities, "snapshot")
-        .mockReturnValue({ ...signedIn, viewer: "f".repeat(64) });
-      release.resolve(undefined);
-      await denied;
-      switched.mockRestore();
-      expect(f.communities.snapshot().viewer).toBe(viewer);
-      await f.answer(ask(dm, { id: "fresh".padEnd(64, "0") }));
-      f.client.protect = async () => {};
-      await expect(
-        f.read({ community: destination, channel: shared }),
-      ).resolves.toContain("The vault code is cedar-47.");
-    });
-
-    it("shares nothing when access changes while the result is reviewed", async () => {
-      const f = await fixture();
-      const release = runnerGate();
-      const entered = runnerGate();
-      f.client.protect = async (action) => {
-        if (action.kind !== "tool-result") return;
-        entered.resolve(undefined);
-        await release.promise;
-      };
-      const reading = f.read({ community: destination, channel: shared });
-      const denied = expect(reading).rejects.toThrow(
-        `Echo's access to ${destination} changed, so nothing from it was shared.`,
-      );
-      await entered.promise;
-      f.second.connect(false);
-      release.resolve(undefined);
-      await denied;
-    });
-
-    it.each(["destination", "membership"])(
-      "shares nothing once its %s access changes mid-read",
-      async (change) => {
+      ["another account signs in", "account"],
+      ["its connection there changes", "connection"],
+    ] as const)(
+      "drops a read when %s during it, and reads again after",
+      async (_, change) => {
         const f = await fixture();
-        const pending = runnerGate<RelayEvent[]>();
-        f.native.query.mockImplementation(async (member, filters) =>
-          member.relay === "wss://other.example.test" &&
-          filters.some((filter) => "#h" in filter)
-            ? pending.promise
-            : relayQuery(member, filters),
+        const entered = runnerGate();
+        const release = runnerGate();
+        const answer = f.native.query.getMockImplementation();
+        f.native.query.mockImplementationOnce(async (member, filters) => {
+          entered.resolve(undefined);
+          await release.promise;
+          return (await answer?.(member, filters)) ?? [];
+        });
+        const reading_ = f.read({ community: destination, channel: reading });
+        const denied = expect(reading_).rejects.toThrow(
+          `Echo's access to ${destination} changed, so nothing from it was read.`,
         );
-        const reading = f.read({ community: destination, channel: shared });
-        const denied = expect(reading).rejects.toThrow(
-          `Echo's access to ${destination} changed, so nothing from it was shared.`,
-        );
-        await vi.waitFor(() =>
-          expect(
-            f
-              .destinationReads()
-              .some(([, filters]) => filters.some((filter) => "#h" in filter)),
-          ).toBe(true),
-        );
-        if (change === "destination") f.second.connect(false);
-        else {
-          const rows = await f.native.list();
-          f.native.list.mockResolvedValueOnce(
-            rows.filter((row) => row.relay !== "wss://other.example.test"),
-          );
-          await f.service.refresh();
+        await entered.promise;
+        const signedIn = f.communities.snapshot();
+        const switched =
+          change === "account"
+            ? vi
+                .spyOn(f.communities, "snapshot")
+                .mockReturnValue({ ...signedIn, viewer: "f".repeat(64) })
+            : undefined;
+        if (change === "connection") {
+          f.second.connect(false);
+          f.second.connect(true);
         }
-        pending.resolve(
-          await relayQuery({ relay: "wss://other.example.test" }, [
-            { "#h": [shared] },
-          ]),
-        );
+        release.resolve(undefined);
         await denied;
+        switched?.mockRestore();
+        await expect(
+          f.read({ community: destination, channel: reading }),
+        ).resolves.toContain("The vault code is cedar-47.");
       },
     );
   });
