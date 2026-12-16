@@ -45,6 +45,15 @@ function subscribeReducedMotion(change: () => void) {
 const prefersReducedMotion = () =>
   !!window.matchMedia?.(reducedMotionQuery).matches;
 
+// A hidden page runs no animation frames, so a slide or fade started there
+// stays pending at its first frame until the window shows again. Reorder
+// hidden rows instantly instead.
+function subscribeVisibility(change: () => void) {
+  document.addEventListener("visibilitychange", change);
+  return () => document.removeEventListener("visibilitychange", change);
+}
+const pageVisible = () => document.visibilityState !== "hidden";
+
 function clearSlide(node: HTMLElement) {
   if (node.style.transform && node.style.transform !== "none")
     node.style.transform = "none";
@@ -158,7 +167,8 @@ export const ChannelSidebarRows = memo(function ChannelSidebarRows({
     subscribeReducedMotion,
     prefersReducedMotion,
   );
-  const animated = open && !active && !reducedMotion;
+  const visible = useSyncExternalStore(subscribeVisibility, pageVisible);
+  const animated = open && !active && !reducedMotion && visible;
   const desired = JSON.stringify(children.map((child) => String(child.key)));
   const [order, setOrder] = useState(desired);
   const container = useRef<HTMLDivElement>(null);

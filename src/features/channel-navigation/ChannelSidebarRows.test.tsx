@@ -283,6 +283,35 @@ it("follows reduced-motion changes while mounted and removes its subscription", 
   expect(remove).toHaveBeenCalledWith("change", expect.any(Function));
 });
 
+it("reorders at once while the page is hidden", async () => {
+  vi.useFakeTimers();
+  let state: DocumentVisibilityState = "visible";
+  vi.spyOn(document, "visibilityState", "get").mockImplementation(() => state);
+  const visibility = (next: DocumentVisibilityState) =>
+    act(() => {
+      state = next;
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+  const view = render(rows(["alpha", "beta", "gamma"]));
+  const order = () =>
+    screen.getAllByRole("button").map((node) => node.textContent);
+
+  visibility("hidden");
+  view.rerender(rows(["beta", "alpha", "gamma"]));
+  expect(order()).toEqual(["beta", "alpha", "gamma"]);
+  for (const row of view.container.querySelectorAll("[data-card-row]")) {
+    expect(row).not.toHaveAttribute("data-moving");
+    expect((row as HTMLElement).style.transform || "none").toBe("none");
+  }
+
+  visibility("visible");
+  view.rerender(rows(["alpha", "beta", "gamma"]));
+  await act(() => vi.advanceTimersByTimeAsync(199));
+  expect(order()).toEqual(["beta", "alpha", "gamma"]);
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(order()).toEqual(["alpha", "beta", "gamma"]);
+});
+
 it("completes exit removal when a row is removed during a distant-reorder hide fade", async () => {
   vi.useFakeTimers();
   const initial = ["a", "b", "c", "d", "e", "f"];
