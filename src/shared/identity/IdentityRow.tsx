@@ -1,5 +1,11 @@
 import { npubEncode } from "nostr-tools/nip19";
-import { type ComponentProps, useId, useRef, useState } from "react";
+import {
+  type ComponentProps,
+  type ReactNode,
+  useId,
+  useRef,
+  useState,
+} from "react";
 import { CheckIcon, CopyIcon } from "../design-system/icons";
 import { IconButton } from "../design-system/ui/IconButton";
 import { useToastNotification } from "../design-system/ui/Toast";
@@ -19,6 +25,7 @@ export function IdentityRow({
   isAgent = false,
   keyLabel = formatPublicKey(pubkey),
   detail,
+  extra,
 }: {
   pubkey: string;
   name: string;
@@ -26,6 +33,8 @@ export function IdentityRow({
   isAgent?: boolean | undefined;
   keyLabel?: string | undefined;
   detail?: string | undefined;
+  /** More of the profile, shown in the preview above the npub. */
+  extra?: ReactNode;
 }) {
   const previewId = useId();
   const descriptionId = useId();
@@ -104,6 +113,7 @@ export function IdentityRow({
             </div>
           </div>
         </div>
+        {extra}
         <div className="mt-2 flex min-w-0 items-start gap-1">
           <span className="min-w-0 flex-1 text-mono-sm break-all select-text">
             {npub}

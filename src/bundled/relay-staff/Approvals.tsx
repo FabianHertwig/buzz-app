@@ -6,6 +6,7 @@ import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
 import {
   commandLabel,
   commandSummary,
+  intentPeople,
   startReceipt,
   unsupported,
   type CommandDto,
@@ -74,11 +75,10 @@ export function Approvals() {
   });
   const keys =
     list.state === "ok"
-      ? list.value.commands.flatMap((c) =>
-          typeof c.intent?.pubkey === "string"
-            ? [c.proposed_by, c.intent.pubkey]
-            : [c.proposed_by],
-        )
+      ? list.value.commands.flatMap((c) => [
+          c.proposed_by,
+          ...intentPeople(c.intent).map(([, pubkey]) => pubkey),
+        ])
       : [];
   const names = usePeople(keys);
   const decide = (route: Decision["route"], id: string) => {
@@ -230,7 +230,14 @@ function Pending({
             </code>
           </p>
         )}
-        <div className="py-2 text-body-sm">
+        <div className="flex flex-wrap gap-4 py-2 text-body-sm">
+          {intentPeople(command.intent).map(([field, pubkey]) => (
+            <Person
+              key={field}
+              pubkey={pubkey}
+              detail={field === "pubkey" ? "target" : field.replace(/_/g, " ")}
+            />
+          ))}
           <Person
             pubkey={command.proposed_by}
             detail={mine ? "you, proposer" : "proposer"}

@@ -9,6 +9,7 @@ import {
 import type { Profile } from "../../features/relay/contracts";
 import type { ProfileQueries } from "../../features/relay/profile-directory";
 import { selectProfiles } from "../../features/relay/profile-selection";
+import { ProfileLocalTime } from "../../features/profiles/ProfileLocalTime";
 import { IdentityRow } from "../../shared/identity/IdentityRow";
 import {
   canonicalPublicKey,
@@ -140,7 +141,10 @@ export function PersonName({
   );
 }
 
-/** A person with avatar, short key and a preview that copies the full npub. */
+/**
+ * A person with avatar and short key. Hovering or focusing previews their
+ * profile on the administered relay, with the full npub to copy.
+ */
 export function Person({
   pubkey,
   detail,
@@ -161,7 +165,26 @@ export function Person({
       isAgent={!!found?.isAgent}
       keyLabel={label}
       detail={detail}
+      extra={found && <ProfileDetails profile={found} />}
     />
+  );
+}
+
+/** The profile fields the app's other previews show, from this relay. */
+function ProfileDetails({ profile }: { profile: Profile }) {
+  const { username, nip05, about, tz } = profile;
+  if (!username && !nip05 && !about && !tz) return null;
+  return (
+    <div className="mt-2 flex min-w-0 flex-col gap-1 text-caption text-secondary">
+      {username && <div className="wrap-anywhere">@{username}</div>}
+      {nip05 && <div className="wrap-anywhere">{nip05}</div>}
+      {about && (
+        <p className="line-clamp-4 text-body-sm wrap-anywhere text-primary">
+          {about}
+        </p>
+      )}
+      <ProfileLocalTime timeZone={tz} className="text-caption text-secondary" />
+    </div>
   );
 }
 

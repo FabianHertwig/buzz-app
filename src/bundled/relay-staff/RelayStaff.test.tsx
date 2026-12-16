@@ -11,6 +11,8 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { npubEncode } from "nostr-tools/nip19";
+import userEvent from "@testing-library/user-event";
+import type { Profile } from "../../features/relay/contracts";
 import type {
   ProbeDto,
   RelayStaffBackend,
@@ -2398,7 +2400,7 @@ const longA = twinLabels.get(bobA) as string;
 const longB = twinLabels.get(bobB) as string;
 
 function mountWithProfiles(
-  known: ReadonlyMap<string, { name: string }>,
+  known: ReadonlyMap<string, Profile>,
   ensured: string[][] = [],
 ) {
   const profiles: ProfileQueries = {
@@ -4380,4 +4382,60 @@ it("a start that ran but failed shows the relay's diagnostic, direct or by comma
   );
   expect(sent("controlBackfill")).toHaveLength(0);
   expect(screen.queryByText(/done/)).toBeNull();
+});
+
+it("approval people show names when profiles exist and short keys when they don't", async () => {
+  const owner = "d".repeat(64);
+  const transfer = pendingCommand({
+    id: "3b7d0a4f-5e3c-4e9a-9c65-4d8f2f3a1c33",
+    kind: "community_transfer",
+    intent: { community_host: "c.example", new_owner: owner },
+    proposed_by: "c".repeat(64),
+  });
+  routes.probe = () => probe({ role: "operator", canStaff: true });
+  routes.listCommands = () =>
+    ok({ signers: 2, commands: [pendingCommand(), transfer] });
+  mountWithProfiles(new Map([[member, { name: "Alice" }]]));
+  fireEvent.click(await screen.findByRole("tab", { name: "Approvals" }));
+  await screen.findByRole("button", { name: "Preview Alice identity" });
+  expect(
+    screen.getByText(`Make Alice (${formatPublicKey(member)}) moderator`),
+  ).toBeInTheDocument();
+  // No profile: the short key stands in, and no raw key is echoed.
+  const ownerLabel = formatPublicKey(owner) as string;
+  expect(
+    screen.getByRole("button", { name: `Preview ${ownerLabel} identity` }),
+  ).toHaveTextContent("new owner");
+  expect(document.body.textContent).not.toContain(owner.slice(0, 10));
+  expect(document.body.textContent).not.toContain(member.slice(0, 10));
+});
+
+it("hovering an approval person previews their profile and full npub", async () => {
+  const user = userEvent.setup();
+  routes.probe = () => probe({ role: "operator", canStaff: true });
+  routes.listCommands = () => ok({ signers: 2, commands: [pendingCommand()] });
+  mountWithProfiles(
+    new Map([
+      [member, { name: "Alice", nip05: "alice@x.example", about: "Hi" }],
+    ]),
+  );
+  fireEvent.click(await screen.findByRole("tab", { name: "Approvals" }));
+  await user.hover(
+    await screen.findByRole("button", { name: "Preview Alice identity" }),
+  );
+  // The portaled preview is outside the accessible tree role queries see here.
+  const card = await waitFor(
+    () => {
+      const found = document.querySelector<HTMLElement>(
+        '[role="dialog"][aria-label="Alice identity"]',
+      );
+      expect(found).not.toBeNull();
+      return found as HTMLElement;
+    },
+    { timeout: 3000 },
+  );
+  expect(card).toHaveTextContent("alice@x.example");
+  expect(card).toHaveTextContent("Hi");
+  expect(card).toHaveTextContent(npubEncode(member));
+  expect(card.querySelector('[aria-label="Copy npub"]')).not.toBeNull();
 });

@@ -316,7 +316,8 @@ const str = (value: unknown) => (typeof value === "string" ? value : null);
 
 /**
  * One line naming what a command will do. `name` renders a pubkey (a display
- * name or short npub). Kinds without a known intent fall back to its JSON.
+ * name or short npub). Kinds without a known intent fall back to its JSON,
+ * with each pubkey in it rendered by `name`.
  */
 export function commandSummary(
   command: Pick<CommandDto, "kind" | "intent">,
@@ -350,7 +351,19 @@ export function commandSummary(
         return `Rename "${String(intent.expected_name)}" to "${String(intent.new_name)}" on ${String(intent.community_host)}`;
       break;
   }
-  return JSON.stringify(intent);
+  return JSON.stringify(intent, (_, value) =>
+    isPubkey(value) ? name(value) : value,
+  );
+}
+
+const isPubkey = (value: unknown): value is string =>
+  typeof value === "string" && /^[0-9a-f]{64}$/i.test(value);
+
+/** Every person a command's intent names, with the field that names them. */
+export function intentPeople(intent: Record<string, unknown> | null) {
+  return Object.entries(intent ?? {}).filter(
+    (entry): entry is [string, string] => isPubkey(entry[1]),
+  );
 }
 
 /**
