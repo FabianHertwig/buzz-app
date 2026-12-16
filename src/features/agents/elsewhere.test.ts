@@ -54,12 +54,14 @@ const ownerDm = (author = homeRelay) =>
     ["p", owner],
   ]);
 
+type Reads = (filters: readonly object[]) => Promise<RelayEvent[]>;
 function reader(
   requests: () => readonly (RelayEvent | undefined)[],
   {
     dmMetadata = ownerDm(),
-    destination = vi.fn(async (): Promise<RelayEvent[]> => []),
-  } = {},
+    destination = vi.fn<Reads>(async () => []),
+    owners = destination,
+  }: { dmMetadata?: RelayEvent; destination?: Reads; owners?: Reads } = {},
 ) {
   const source = vi.fn(async () => [dmMetadata]);
   const reading = communityReader({
@@ -73,6 +75,7 @@ function reader(
     destinationAuthor: destinationRelay,
     source,
     destination,
+    owners,
     current: () => true,
     signal: new AbortController().signal,
   });
@@ -180,5 +183,23 @@ it("withholds a channel whose metadata or roster its relay didn't sign, and a re
   );
   await expect(opened.admit([])).rejects.toThrow(
     "nothing Echo read in https://other.example.test names a channel to check",
+  );
+});
+
+it("asks the owner's own connection whether the owner may read a channel, open or private", async () => {
+  const request = ask();
+  const open = relayEvent(destinationRelay, 39000, [["d", "chan"], ["public"]]);
+  const owners = vi.fn<Reads>(async () => []);
+  const opened = await reader(() => [request], {
+    destination: vi.fn<Reads>(async () => [open]),
+    owners,
+  }).reading;
+  await expect(opened.admit(["chan"])).rejects.toThrow(
+    "its owner can't read channel chan",
+  );
+  owners.mockResolvedValue([open]);
+  await expect(opened.admit(["chan"])).resolves.toBeUndefined();
+  expect(owners.mock.calls.flat(2)).toEqual(
+    expect.not.arrayContaining([expect.objectContaining({ kinds: [9] })]),
   );
 });

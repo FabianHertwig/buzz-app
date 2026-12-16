@@ -7163,11 +7163,43 @@ describe("an agent in several communities", () => {
         ...patch,
       });
 
+    /** What the destination relay shows `reader` through their own connection. */
+    const visibleTo = (reader: string) => (item: RelayEvent) => {
+      const id = item.tags.find(([name]) => name === "d" || name === "h")?.[1];
+      const store = stores["wss://other.example.test"] ?? [];
+      const found = (kind: number) =>
+        store.find(
+          (entry) =>
+            entry.kind === kind &&
+            entry.tags.some(([name, value]) => name === "d" && value === id),
+        );
+      const meta = found(39000);
+      if (!meta) return false;
+      if (meta.tags.some(([name]) => name === "public")) return true;
+      return [
+        ...(found(39002)?.tags ?? []).filter(
+          ([name, , , role]) => name === "p" && role !== "writer",
+        ),
+        ...(meta.tags.some(([name, value]) => name === "t" && value === "dm")
+          ? meta.tags.filter(([name]) => name === "p")
+          : []),
+      ].some(([, key]) => key === reader);
+    };
+    const ownerQuery = async (filters: readonly ReadFilter[]) =>
+      (stores["wss://other.example.test"] ?? []).filter(
+        (item) =>
+          visibleTo(viewer)(item) &&
+          filters.some((filter) =>
+            matches(filter as Record<string, unknown>, item),
+          ),
+      );
+
     async function fixture(request = ask()) {
       const f = await joined();
+      const asked = new Set<object>([request]);
       const proven = relayEvents.hasEventProof;
       vi.spyOn(relayEvents, "hasEventProof").mockImplementation(
-        (item) => item === request || proven(item),
+        (item) => asked.has(item) || proven(item),
       );
       onTestFinished(() => {
         vi.mocked(relayEvents.hasEventProof).mockRestore();
@@ -7182,27 +7214,49 @@ describe("an agent in several communities", () => {
       f.second.connect(true);
       f.select(home);
       f.native.query.mockImplementation(relayQuery);
-      f.emit({ events: [request] });
-      await vi.waitFor(() => expect(f.run).toHaveBeenCalled());
-      const agent = f.run.mock.calls.at(-1)?.[0].agent;
-      if (!agent) throw new Error("Expected a run");
-      const client = appClient(agent, {
-        read: vi.fn(),
-        memories: async () => ({ entries: [], partial: false }),
-      });
+      vi.mocked(f.second.session.read).mockImplementation(ownerQuery);
+      const reviewed: unknown[] = [];
+      let client!: BuzzClient;
+      /** Delivers `next` and reads from the run it starts from then on. */
+      const answer = async (next: RelayEvent) => {
+        asked.add(next);
+        const runs = f.run.mock.calls.length;
+        f.emit({ events: [next] });
+        await vi.waitFor(() =>
+          expect(f.run.mock.calls.length).toBeGreaterThan(runs),
+        );
+        const agent = f.run.mock.calls
+          .slice(runs)
+          .find(([delivery]) => delivery.trigger.type === "mention")?.[0].agent;
+        if (!agent) throw new Error("Expected a run");
+        client = appClient(agent, {
+          read: vi.fn(),
+          memories: async () => ({ entries: [], partial: false }),
+        });
+        client.protect = async (action) => {
+          reviewed.push(action.content);
+        };
+        return client;
+      };
+      await answer(request);
       const read = (
         args: Record<string, unknown>,
         subject: ToolContext = { channel: dm },
       ) => callSessionTool(client, subject, "read", args) as Promise<string>;
-      const reviewed: unknown[] = [];
-      client.protect = async (action) => {
-        reviewed.push(action.content);
-      };
       const destinationReads = () =>
         f.native.query.mock.calls.filter(
           ([member]) => member.relay === "wss://other.example.test",
         );
-      return { ...f, client, read, reviewed, destinationReads };
+      return {
+        ...f,
+        get client() {
+          return client;
+        },
+        answer,
+        read,
+        reviewed,
+        destinationReads,
+      };
     }
 
     it("reads an open channel and a private one the owner shares, in the owner's DM, as the agent there", async () => {
@@ -7395,6 +7449,100 @@ describe("an agent in several communities", () => {
           f.read({ community: destination, channel: open }),
         ).resolves.toContain("The launch moved to Friday."),
       );
+    });
+
+    it("withholds once its owner can't read there, with the connection still open, and shares for a fresh request after", async () => {
+      const f = await fixture();
+      await expect(
+        f.read({ community: destination, channel: open }),
+      ).resolves.toContain("The launch moved to Friday.");
+      // Removed or banned there: the owner's own connection sees nothing.
+      vi.mocked(f.second.session.read).mockImplementation(async () => []);
+      for (const channelId of [open, shared]) {
+        const answer = await f
+          .read({ community: destination, channel: channelId })
+          .catch((error: Error) => error.message);
+        expect(answer).toBe(
+          `Withheld: its owner can't read channel ${channelId} in ${destination}, so it isn't shared in their DM.`,
+        );
+      }
+      expect(f.communities.snapshot().selected).toBe(home);
+      expect(JSON.stringify(f.reviewed)).not.toContain("cedar-47");
+      // Every owner read was for channel metadata, never messages.
+      for (const [filters] of vi.mocked(f.second.session.read).mock.calls)
+        for (const filter of filters)
+          expect(filter.kinds).toEqual(expect.not.arrayContaining([9]));
+      vi.mocked(f.second.session.read).mockImplementation(ownerQuery);
+      await f.answer(ask(dm, { id: "fresh".padEnd(64, "0") }));
+      await expect(
+        f.read({ community: destination, channel: shared }),
+      ).resolves.toContain("The vault code is cedar-47.");
+    });
+
+    /** Holds the plugin wake it starts in the DM working until released. */
+    function automated(f: Awaited<ReturnType<typeof fixture>>) {
+      const turn = runnerGate();
+      f.run.mockImplementationOnce(async ({ workingUntil }) =>
+        workingUntil(turn.promise),
+      );
+      f.plugin.agents.wake(bot, { channel: dm, text: "Look elsewhere" });
+      return turn;
+    }
+
+    it("reads nothing while an automated turn answers in the DM after the owner asked", async () => {
+      const f = await fixture();
+      const runs = f.run.mock.calls.length;
+      const turn = automated(f);
+      await vi.waitFor(() => expect(f.run.mock.calls.length).toBe(runs + 1));
+      await expect(
+        f.read({ community: destination, channel: shared }),
+      ).rejects.toThrow("only when its owner asks for it directly");
+      expect(f.destinationReads()).toEqual([]);
+      turn.resolve(undefined);
+      await f.answer(ask(dm, { id: "fresh".padEnd(64, "0") }));
+      await vi.waitFor(() =>
+        expect(
+          f.read({ community: destination, channel: shared }),
+        ).resolves.toContain("The vault code is cedar-47."),
+      );
+    });
+
+    it("reads nothing for an owner's message that steers an automated turn", async () => {
+      const f = await fixture();
+      const turn = automated(f);
+      await f.answer(ask(dm, { id: "steer".padEnd(64, "0") }));
+      await expect(
+        f.read({ community: destination, channel: shared }),
+      ).rejects.toThrow("only when its owner asks for it directly");
+      expect(f.destinationReads()).toEqual([]);
+      turn.resolve(undefined);
+      await vi.waitFor(() =>
+        expect(
+          f.read({ community: destination, channel: shared }),
+        ).resolves.toContain("The vault code is cedar-47."),
+      );
+    });
+
+    it("shares nothing when an automated turn starts while the result is reviewed", async () => {
+      const f = await fixture();
+      const release = runnerGate();
+      const entered = runnerGate();
+      f.client.protect = async (action) => {
+        if (action.kind !== "tool-result") return;
+        entered.resolve(undefined);
+        await release.promise;
+      };
+      const runs = f.run.mock.calls.length;
+      const reading = f.read({ community: destination, channel: shared });
+      const denied = expect(reading).rejects.toThrow(
+        "isn't only Echo's owner asking",
+      );
+      await entered.promise;
+      const turn = automated(f);
+      await vi.waitFor(() => expect(f.run.mock.calls.length).toBe(runs + 1));
+      release.resolve(undefined);
+      await denied;
+      turn.resolve(undefined);
     });
 
     it("shares nothing when access changes while the result is reviewed", async () => {

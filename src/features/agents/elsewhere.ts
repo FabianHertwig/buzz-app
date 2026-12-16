@@ -1,18 +1,27 @@
 import type { CommunityReader, Context } from "../../buzz-mcp/client";
 import { openMetadata } from "../relay/discovery";
-import { hasEventProof, type RelayEvent } from "../relay/events";
+import {
+  type EventData,
+  hasEventProof,
+  type ReadFilter,
+  type RelayEvent,
+} from "../relay/events";
 
 /** One community's reads as the agent there. */
 export type MemberReads = (filters: readonly object[]) => Promise<RelayEvent[]>;
+/** One community's reads through its owner's own connection there. */
+export type OwnerReads = (
+  filters: readonly ReadFilter[],
+) => Promise<readonly EventData[]>;
 
 const CHAT_KINDS = [9, 40002];
 
-const tagged = (event: RelayEvent | undefined, name: string) =>
+const tagged = (event: EventData | undefined, name: string) =>
   event?.tags.filter(([key]) => key === name) ?? [];
-const isDm = (event: RelayEvent) =>
+const isDm = (event: EventData) =>
   tagged(event, "t").some(([, value]) => value === "dm");
 /** The people a roster gives read rights: a write-only `writer` reads nothing. */
-const readers = (roster: RelayEvent | undefined) =>
+const readers = (roster: EventData | undefined) =>
   tagged(roster, "p")
     .filter(([, , , role]) => role !== "writer")
     .map(([, key]) => key);
@@ -67,6 +76,8 @@ export async function communityReader(
     destinationAuthor: string | undefined;
     source: MemberReads;
     destination: MemberReads;
+    /** Only ever reads channel metadata, never messages. */
+    owners: OwnerReads;
     current(): boolean;
     signal: AbortSignal;
   }>,
@@ -95,7 +106,7 @@ export async function communityReader(
       `Withheld: ${name} reads ${origin} only when its owner asks for it directly in their DM.`,
     );
   check();
-  const signed = (author: string | undefined, event: RelayEvent | undefined) =>
+  const signed = (author: string | undefined, event: EventData | undefined) =>
     !!author && event?.pubkey === author;
   const [dm] = context.channel
     ? await input.source([
@@ -129,35 +140,44 @@ export async function communityReader(
         throw new Error(
           `Withheld: nothing ${name} read in ${origin} names a channel to check.`,
         );
-      for (const channel of new Set(channels)) {
-        const found = await query([
-          { kinds: [39000], "#d": [channel], limit: 1 },
-          { kinds: [39002], "#d": [channel], limit: 1 },
-        ]);
-        const author = input.destinationAuthor;
+      const author = input.destinationAuthor;
+      /** Whether `reader` may read the channel, as `found` shows it to them;
+       * undefined when they can't see it at all. */
+      const reads = (found: readonly EventData[], reader: string) => {
         const metadata = found.find(
           (event) => event.kind === 39000 && signed(author, event),
         );
         const roster = found.find(
           (event) => event.kind === 39002 && signed(author, event),
         );
-        if (!metadata)
+        if (!metadata) return undefined;
+        // A DM names its people in its metadata; other channels in their roster.
+        return (
+          openMetadata(metadata) ||
+          readers(roster).includes(reader) ||
+          (isDm(metadata) &&
+            tagged(metadata, "p").some(([, key]) => key === reader))
+        );
+      };
+      for (const channel of new Set(channels)) {
+        const filters = [
+          { kinds: [39000], "#d": [channel], limit: 1 },
+          { kinds: [39002], "#d": [channel], limit: 1 },
+        ];
+        const agentCan = reads(await query(filters), pubkey);
+        if (agentCan === undefined)
           throw new Error(
             `Withheld: ${name} can't see channel ${channel} in ${origin}.`,
           );
-        if (openMetadata(metadata)) continue;
-        // A DM names its people in its metadata; other channels in their roster.
-        const members = new Set([
-          ...readers(roster),
-          ...(isDm(metadata)
-            ? tagged(metadata, "p").map(([, key]) => key)
-            : []),
-        ]);
-        if (!members.has(pubkey))
+        if (!agentCan)
           throw new Error(
             `Withheld: ${name} has no read access to channel ${channel} in ${origin}.`,
           );
-        if (!members.has(owner))
+        // The owner's own connection answers for the owner, now.
+        check();
+        const ownerCan = reads(await input.owners(filters), owner);
+        check();
+        if (!ownerCan)
           throw new Error(
             `Withheld: its owner can't read channel ${channel} in ${origin}, so it isn't shared in their DM.`,
           );

@@ -3856,7 +3856,9 @@ export class AgentsService extends Service implements Agents {
       destinationAuthor: binding.session.relayAuthor,
       source: (filters) => native.query(source, filters),
       destination: (filters) => native.query(member, filters),
+      owners: (filters) => binding.session.read(filters, { signal }),
       current: () =>
+        this.communities.snapshot().viewer === binding.viewer &&
         this.liveMember(source.key) === source &&
         this.bindingOf(source) === sourceBinding &&
         this.liveMember(member.key) === member &&
