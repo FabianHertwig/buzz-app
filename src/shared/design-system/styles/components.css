@@ -2733,7 +2733,9 @@
     background: transparent;
     border-color: transparent;
   }
-  /* A hovered task card is the sidebar's only shaded card until hover leaves. */
+  /* A hovered task card is the sidebar's only shaded card until hover leaves.
+     Unshaded cards are already transparent. Matching only the shaded ones
+     lets WebKit restyle those few cards on hover, not every card. */
   :where(
     .buzz-sidebar-navigation:has(
       .navigation-card
@@ -2742,6 +2744,17 @@
   )
   .navigation-card:is([data-tone="tonal"], [data-tone="inset"]):where(
     :not(:has(> :is(.navigation-card-row, .navigation-card-footer):hover))
+  ):where(
+    :has(> .navigation-card-row [aria-current="page"]),
+    :has(
+      > :is(.navigation-card-row, .navigation-card-footer)
+        :is(
+          :focus-visible,
+          [data-context-menu-present],
+          [aria-expanded="true"][aria-haspopup="menu"]
+        )
+    ),
+    [data-context-menu-present]
   ) {
     background: transparent;
     border-color: transparent;

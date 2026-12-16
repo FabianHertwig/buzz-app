@@ -96,6 +96,22 @@ import { createTyping } from "./typing";
 import { validTypingTemplate } from "./typing-protocol";
 import { workflowOwner } from "./workflow-attribution";
 import { createUnread } from "./unread";
+import { activityV1Mode, type ActivityV1Mode } from "./activity-flag";
+import { createActivityStore } from "./activity-store";
+import {
+  browserActivityStorage,
+  type ActivityStorage,
+} from "./activity-storage";
+import { createActivityUnread } from "./activity-unread";
+import { bindRelayActivity } from "./activity-binding";
+import {
+  createShadowComparer,
+  emptyShadowSummary,
+  type ShadowMember,
+  type ShadowBadgeGates,
+  type ShadowReportRegistry,
+} from "./activity-shadow";
+import { viewerMember } from "./membership";
 import type { SnapshotRead } from "../agents/agent-config-artifacts";
 
 import { createInboxFeed } from "./inbox-feed";
@@ -297,6 +313,10 @@ export function createRelaySession(
     outboxStorage?: OutboxStorage;
     ownerMentionStore?: ReturnType<typeof createOwnerMentionStore>;
     readStateStorage?: ReadStateStorage;
+    /** Where the relay's `/buzz/v1` activity list is kept across restarts. */
+    activityStorage?: ActivityStorage;
+    /** Test-only override for the `/buzz/v1` activity mode (real builds use `activityV1Mode()`). */
+    activityMode?: ActivityV1Mode;
     /** The device-local follow choices imported once into sync. */
     threadFollows?: ThreadFollowStorage;
     readPublisherLock?: ReadPublisherLock;
@@ -312,6 +332,10 @@ export function createRelaySession(
     /** Conversations plugins made quiet for agents, read for this session's
      * viewer and community. */
     quietAgents?: QuietAgentRegistry;
+    /** Host-side registry collecting this session's unread shadow report. */
+    shadowReports?: ShadowReportRegistry;
+    /** Notification gates (e.g. Focus) matching `observeCommunityUnread` badge filtering. */
+    badgeGates?: ShadowBadgeGates;
   } = {},
 ) {
   let closed = false;
@@ -1337,6 +1361,7 @@ export function createRelaySession(
               runtimePerformance.end(unreadFrame);
             }
             localEpoch++;
+            if (incomingPhase === "live") relayBinding?.live(visible);
             const writesFrame = runtimePerformance.begin(
               "events.reconcile.acceptors.writes",
             );
@@ -1987,6 +2012,39 @@ export function createRelaySession(
       ),
     );
   unreadRevision = unread.eventsRevision;
+  // The relay's read state, when this build enables it (`activityV1Mode`) and
+  // the relay serves `/buzz/v1`. Marks stay held until the NIP-RS carryover
+  // settles. Otherwise unchanged.
+  const activityMode = options.activityMode ?? activityV1Mode();
+  const relayActivity =
+    transport?.activityApi && activityMode !== "off"
+      ? createActivityStore({
+          host: transport.activityApi,
+          storage: options.activityStorage ?? browserActivityStorage(readScope),
+        })
+      : undefined;
+  if (relayActivity) {
+    const syncNipRsSettled = () => {
+      const sync = reads.snapshot();
+      if (sync.capability === "unsupported" || sync.completeness !== "unknown")
+        relayActivity.setNipRsSettled(true);
+    };
+    syncNipRsSettled();
+    const stopNipRsSettled = reads.subscribe(syncNipRsSettled);
+    lifetime.signal.addEventListener("abort", stopNipRsSettled, { once: true });
+  }
+  const unreadCapability = relayActivity
+    ? createActivityUnread({
+        base: unread.capability,
+        store: relayActivity,
+        viewer: transport?.viewer ?? "",
+        event: unread.event,
+        projection: unread.messageProjection,
+        display: activityMode === "on" ? "relay" : "local",
+      })
+    : unread.capability;
+  /** Set once sidebar preferences exist, below. */
+  let relayBinding: ReturnType<typeof bindRelayActivity> | undefined;
   const inboxFeed = createInboxFeed({
     reactionReader: {
       read: (filters, settings) =>
@@ -3780,7 +3838,16 @@ export function createRelaySession(
       profiles.queries,
       identityNames,
     ),
-    unread: unread.capability,
+    unread: unreadCapability,
+    /** The relay's `/buzz/v1` list and totals; absent on a relay without it. */
+    relayActivity:
+      relayActivity && activityMode !== "off"
+        ? {
+            mode: activityMode,
+            snapshot: relayActivity.snapshot,
+            subscribe: relayActivity.subscribe,
+          }
+        : undefined,
     /** Conversations plugins made quiet for agents, for this session's viewer
      * and community; absent without a connection or registry. */
     quietAgents,
@@ -5023,6 +5090,147 @@ export function createRelaySession(
     }
   };
   const stopWarmPreferences = sidebarPreferences.queries.subscribe(warmRoster);
+  relayBinding =
+    relayActivity &&
+    bindRelayActivity({
+      store: relayActivity,
+      viewer: transport?.viewer ?? "",
+      channels: () =>
+        channels.queries.list().channels.map((channel) => channel.id),
+      subscribeRoster: (listener) =>
+        channels.queries.subscribeList(listener, { traffic: false }),
+    });
+  const shadowComparer =
+    relayActivity && activityMode !== "off"
+      ? createShadowComparer({
+          base: {
+            snapshot: unread.capability.snapshot,
+            activity: unread.capability.activity,
+            shadowState: unread.shadowState,
+            subscribeShadowDirty: unread.subscribeShadowDirty,
+          },
+          store: relayActivity,
+          members: (): ShadowMember[] => {
+            const viewer = transport?.viewer ?? "";
+            const prefSnapshot = sidebarPreferences.queries.snapshot();
+            const muted = new Set(
+              prefSnapshot.cached ? [] : (prefSnapshot.data?.muted ?? []),
+            );
+            return channels.queries
+              .list()
+              .channels.filter(
+                (channel) =>
+                  !channel.huddle &&
+                  !channel.metadataPending &&
+                  !channel.archived &&
+                  (channel.channelType === "dm" || !channel.hidden) &&
+                  viewerMember(channel, viewer),
+              )
+              .map((channel) => ({
+                id: channel.id,
+                kind:
+                  channel.channelType === "dm"
+                    ? "dm"
+                    : channel.channelType === "solo"
+                      ? "solo"
+                      : "channel",
+                muted: muted.has(channel.id),
+              }));
+          },
+          subscribeMembers: (listener) =>
+            channels.queries.subscribeList(listener, { traffic: false }),
+          subscribePreferences: (listener) =>
+            sidebarPreferences.queries.subscribe(listener),
+          badgeReady: () => {
+            const list = channels.queries.list();
+            if (
+              list.status !== "ready" ||
+              list.coverage === "partial" ||
+              list.rosterAsOf === undefined
+            )
+              return false;
+            if (list.channels.some((channel) => channel.metadataPending))
+              return false;
+            const pref = sidebarPreferences.queries.snapshot();
+            return (
+              (pref.status === "ready" && !pref.cached) ||
+              pref.status === "unsupported"
+            );
+          },
+          ...(options.badgeGates && transport?.viewer && transport.scope
+            ? (() => {
+                const gates = options.badgeGates;
+                const scope = {
+                  viewer: transport.viewer,
+                  communityOrigin: transport.scope,
+                };
+                return {
+                  badgeAllows: (channelId: string) =>
+                    gates.allows({
+                      version: 1,
+                      kind: "conversation",
+                      scope,
+                      channelId,
+                    }),
+                  subscribeBadgeGates: gates.subscribe,
+                };
+              })()
+            : {}),
+        })
+      : undefined;
+  const stopShadowReport =
+    transport && activityMode !== "off" && options.shadowReports
+      ? options.shadowReports.register(
+          relayActivity && shadowComparer
+            ? {
+                snapshot: () => ({
+                  mode: activityMode,
+                  relay: relayActivity.relayStatus,
+                  carryover: relayActivity.isCarried ? "done" : "held",
+                  summary: shadowComparer.snapshot(),
+                }),
+                subscribe: (listener) => {
+                  let lastStatus = relayActivity.relayStatus;
+                  let lastCarried = relayActivity.isCarried;
+                  const stopStore = relayActivity.subscribe(() => {
+                    const nextStatus = relayActivity.relayStatus;
+                    const nextCarried = relayActivity.isCarried;
+                    if (
+                      nextStatus === lastStatus &&
+                      nextCarried === lastCarried
+                    )
+                      return;
+                    lastStatus = nextStatus;
+                    lastCarried = nextCarried;
+                    listener();
+                  });
+                  const stopComparer = shadowComparer.subscribe(listener);
+                  return () => {
+                    stopStore();
+                    stopComparer();
+                  };
+                },
+              }
+            : {
+                snapshot: () => ({
+                  mode: activityMode,
+                  relay: "unsupported",
+                  carryover: "held",
+                  summary: emptyShadowSummary(),
+                }),
+                subscribe: () => () => {},
+              },
+        )
+      : undefined;
+  lifetime.signal.addEventListener(
+    "abort",
+    () => {
+      stopShadowReport?.();
+      shadowComparer?.dispose();
+      relayBinding?.dispose();
+    },
+    { once: true },
+  );
   // Starred-first warming needs the account preferences without waiting for
   // the sidebar page to mount and observe them.
   if (options.warm) void sidebarPreferences.queries.ensure();
@@ -5116,6 +5324,9 @@ export function createRelaySession(
       sidebarPreferences.reconnect(continuous);
       scheduledSends?.reconnected();
       repairUnread(continuous);
+      // The relay's list reads `since` on every reconnect: a resumed
+      // stream's replay never reaches its rows.
+      relayBinding?.reconnect();
       // Only while this same connection is still up.
       if (generation === liveGeneration && memoryConnected)
         void (continuous ? reminders?.resume() : reminders?.recover());
@@ -5642,6 +5853,7 @@ export function createRelaySession(
         localEpoch++;
         resumes.clear();
         unread.clear();
+        relayActivity?.clear();
         inboxFeed.clear();
         requests.invalidate();
         retireBackoffs();
