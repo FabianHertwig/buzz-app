@@ -106,6 +106,33 @@ test("someone new to Buzz gets the welcome tour once, which outlines each part i
   await expect(card).toHaveCount(0);
 });
 
+test("a card whose part of the app turns up late moves to it and outlines it", async ({
+  page,
+  app,
+}) => {
+  await arriveNew(page, app);
+  const card = page.getByRole("region", { name: "Welcome to Buzz" });
+  const solo = page.locator('#shell-navigation [data-sidebar-section="solo"]');
+  await expect(card.getByRole("heading")).toHaveText("Welcome to Buzz");
+  // The Solo section is still loading when its card comes up.
+  await solo.evaluate((section) => {
+    window.__soloSection = {
+      section,
+      parent: section.parentElement,
+      next: section.nextSibling,
+    };
+    section.remove();
+  });
+  await card.getByRole("button", { name: "Next" }).click();
+  await expect(card.getByRole("heading")).toHaveText("Solo chats");
+  await expect(page.getByTestId("welcome-tour-spotlight")).toHaveCount(0);
+  await page.evaluate(() => {
+    const { section, parent, next } = window.__soloSection;
+    parent.insertBefore(section, next);
+  });
+  await ringAround(page, solo);
+});
+
 test("someone already using Buzz does not get the welcome tour", async ({
   page,
   app,

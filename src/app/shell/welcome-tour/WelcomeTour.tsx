@@ -207,6 +207,8 @@ export function WelcomeTour({
   const [rest, setRest] = useState<Element>();
   const [target, setTarget] = useState<Element>();
   const [box, setBox] = useState<{ rect: DOMRect; radius: string }>();
+  // Bumped when a missing or replaced part of the app turns up, to find it again.
+  const [found, setFound] = useState(0);
   // Each time it opens, it starts from the first card beside the sidebar.
   useLayoutEffect(() => {
     if (!open) return;
@@ -218,12 +220,22 @@ export function WelcomeTour({
     if (open && shown) setRest(navigation() ?? undefined);
   }, [open, shown]);
   // A moved card follows its part of the app as the window resizes or scrolls.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a part of the app that turned up or was redrawn is looked up again.
   useLayoutEffect(() => {
-    const element = open && shown ? rendered(step?.target?.()) : undefined;
+    const lookup = open && shown ? step?.target : undefined;
+    const element = rendered(lookup?.());
     setTarget(element);
+    // Its part of the app may turn up later, such as a section still loading,
+    // or be redrawn as a new one; either way, the card finds it again. Until
+    // then it rests by the sidebar.
+    const redrawn = new MutationObserver(() => {
+      if (rendered(lookup?.()) !== element) setFound((count) => count + 1);
+    });
+    if (lookup)
+      redrawn.observe(document.body, { childList: true, subtree: true });
     if (!element) {
       setBox(undefined);
-      return;
+      return () => redrawn.disconnect();
     }
     // A section below the fold scrolls into the sidebar's view first.
     element.scrollIntoView?.({ block: "nearest" });
@@ -249,13 +261,14 @@ export function WelcomeTour({
     document.addEventListener("transitionend", measure, true);
     document.addEventListener("animationend", measure, true);
     return () => {
+      redrawn.disconnect();
       resize.disconnect();
       window.removeEventListener("resize", measure);
       document.removeEventListener("scroll", measure, true);
       document.removeEventListener("transitionend", measure, true);
       document.removeEventListener("animationend", measure, true);
     };
-  }, [open, shown, step]);
+  }, [open, shown, step, found]);
   const anchor = target ?? (rest?.isConnected ? rest : undefined);
   if (!open || !shown || !step || !anchor) return null;
   const offerSetup = !bestie && !!mark?.placeholder && !!onSetUpAgent;
