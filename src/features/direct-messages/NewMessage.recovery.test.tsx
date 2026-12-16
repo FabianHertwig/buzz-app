@@ -2107,6 +2107,34 @@ it("releases a refused photo send on Retry once storage takes its files", async 
   expect(readView<unknown[]>(scope, `${own}:files`, [])).toHaveLength(1);
 });
 
+it("keeps a photo added since an hour-old send that reads back as delivered", async () => {
+  const t = setup();
+  t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
+  const first = t.create();
+  const page = t.mount(first);
+  await t.compose();
+  await t.user.click(send());
+  await waitFor(() =>
+    expect(t.records().find((item) => item.recovery)?.delivery).toBe("unknown"),
+  );
+  page.unmount();
+  first.dispose();
+  // The same text, with a photo the send did not carry.
+  const own = `direct-message:draft:${other.pubkey}`;
+  writeView(scope, `${own}:files`, [photo]);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 60 * 60_000);
+  t.publish.mockResolvedValue();
+  t.mount(t.create());
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  expect(readView<unknown[]>(scope, `${own}:files`, [])).toHaveLength(1);
+  expect(mentionDraft(readView(scope, own, null)).text).toBe(
+    "Durable first message",
+  );
+});
+
 it("keeps only the caption of a refused photo send where files cannot be attached", async () => {
   const t = setup();
   t.publish.mockRejectedValueOnce(new Error("Receipt lost"));

@@ -468,6 +468,9 @@ export function NewMessage({
               sent.channelId,
               confirming.signal,
             );
+            // finish keeps what was edited since, so the page's own
+            // retirement must not clear the shown files.
+            retired.current = sent.id;
             await finish(session, scope, sent, draftKeyFor(sent.people), true);
             saved = undefined;
             // The page opens on a new message, never on the one delivered.
@@ -1012,12 +1015,22 @@ async function finish(
       .setStar(current.channelId, true)
       .catch(() => {});
   }
+  // Edited: other text, or a file the send did not carry.
+  const sent = new Set(
+    imetaAttachments(current.attachments).map((file) => file.url),
+  );
+  const files = readView<unknown>(scope, `${draftKey}:files`, []);
   const edited =
     onlyAsSent &&
-    !sameDraft(
+    (!sameDraft(
       mentionDraft(readView<unknown>(scope, draftKey, null)),
       current.draft,
-    );
+    ) ||
+      (Array.isArray(files) &&
+        files.some(
+          (file: { url?: unknown } | null) =>
+            typeof file?.url !== "string" || !sent.has(file.url),
+        )));
   if (!edited) clearView(scope, draftKey, `${draftKey}:files`);
   clearView(
     scope,
