@@ -116,9 +116,12 @@ Buzz checks for updates when agents load and every six hours. The first download
 (about 130 MB) waits until a Codex agent is running or **Install integration** is clicked.
 Mentions wait for installation; a failed first download is retried on the next mention.
 
-After a switch, the shared server restarts at the start or end of a turn that
-finds it idle, so it stops loading helpers from an older release folder. When a mention's turn ends without any Buzz tool call, so no
-reply left Codex, Buzz posts Codex's last message with a notice.
+After a switch, the shared server restarts at the start or end of a turn,
+watch or timer that finds it idle, so it stops loading helpers from an older
+release folder. When a turn ends without any Buzz tool call, each typed mention
+it still owes a reply gets a notice. The notice shows Codex's final answer only
+when the turn's requests all share one conversation and the agent is not
+protected.
 
 ## Checks
 

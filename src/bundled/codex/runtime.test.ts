@@ -2065,45 +2065,249 @@ it("reopens the shared server after it exits", async () => {
   await f.runtime.run(f.delivery("again"));
   await vi.waitFor(() => expect(servers(f)).toHaveLength(2));
 });
-it("restarts the shared server between turns once Buzz has switched Codex releases", async () => {
-  const f = fixture();
-  await f.runtime.run(f.delivery("@Codex first"));
-  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
-  await f.complete(0, "FIRST");
-  await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(1));
-  f.launcher.runsOutdatedRelease.mockResolvedValue(true);
-  await f.runtime.run(f.delivery("@Codex second"));
-  await vi.waitFor(() => expect(servers(f)).toHaveLength(2));
-  f.runtime.dispose();
-});
-it("posts Codex's last message when a mention's turn never reached Buzz", async () => {
-  const f = fixture();
-  await f.runtime.run(f.delivery("@Codex hello"));
-  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
-  const params = f.starts()[0]?.params as { threadId: string };
-  const threadId = params.threadId;
+/** Ends turn `index` with Codex's `text` and no Buzz tool call. */
+const endWithoutSend = (
+  f: { emit: (wire: Wire) => void; starts: () => Wire[] },
+  index: number,
+  text: string,
+  phase = "final_answer",
+) => {
+  const params = f.starts()[index]?.params as { threadId: string };
+  const { threadId } = params;
   f.emit({
     method: "item/completed",
-    params: {
-      threadId,
-      item: {
-        type: "agentMessage",
-        text: "My tools could not start.",
-        phase: "final_answer",
-      },
-    },
+    params: { threadId, item: { type: "agentMessage", text, phase } },
   });
   f.emit({
     method: "turn/completed",
-    params: { threadId, turn: { id: "turn-1", status: "completed" } },
+    params: {
+      threadId,
+      turn: { id: `turn-${index + 1}`, status: "completed" },
+    },
   });
-  await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(1));
-  expect(f.publish.mock.calls[0]?.[0]).toMatchObject({
-    content: expect.stringContaining("My tools could not start."),
+};
+const UNSENT = "Codex ended this turn without sending a reply.";
+/** Spawns app-servers after the first one has ended as a process of their
+ * own, which records what it is sent and keeps running. */
+const replaceProcess = (f: ReturnType<typeof fixture>) => {
+  const spawn = f.spawn.getMockImplementation();
+  if (!spawn) throw new Error("Missing spawn fixture");
+  const replacement = { written: [] as string[], end: vi.fn(async () => {}) };
+  f.spawn.mockImplementation(async (id, options) => {
+    const spawned = await spawn(id, options);
+    if (id !== "app-server" || !f.process.end.mock.calls.length) return spawned;
+    return {
+      ...spawned,
+      write: async (data: string) => {
+        replacement.written.push(data);
+        await spawned.write(data);
+      },
+      end: replacement.end,
+      exited: new Promise<number | null>(() => {}),
+    };
   });
+  return replacement;
+};
+/** Wakes the agent for a watched message, as a standalone turn. */
+const watchWake = (f: ReturnType<typeof fixture>) => {
+  f.attention.on = true;
+  f.objects.set("interest/ops", { type: "interest", instructions: "Watch" });
+  const watch = {
+    type: "event",
+    enabled: true,
+    interest_id: "ops",
+    since: 0,
+    channels: "all",
+    kinds: [9],
+  } as const;
+  f.objects.set("watch/deploys", watch);
+  const base = f.delivery("someone else's message");
+  if (base.trigger.type !== "mention") throw new Error("Expected mention");
+  const event = { ...base.trigger.event, pubkey: "f".repeat(64) };
+  f.wake({
+    ...base,
+    trigger: { type: "watch", event, slug: "watch/deploys", watch },
+  });
+};
+it("restarts an outdated shared server once no turn runs on it, and serves the next mention from a new process", async () => {
+  const f = fixture();
+  const replacement = replaceProcess(f);
+  await f.runtime.run(f.delivery("@Codex first"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  f.launcher.runsOutdatedRelease.mockResolvedValue(true);
+  // Another conversation's turn starts while the first still runs on it.
+  await f.runtime.run({ ...f.delivery("@Codex second"), channelId: "other" });
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(2));
+  expect(servers(f)).toHaveLength(1);
+  await f.complete(0, "FIRST");
+  await f.complete(1, "SECOND");
+  // The last turn to end closes it, before any new turn starts.
+  await vi.waitFor(() => expect(f.process.end).toHaveBeenCalled());
+  expect(servers(f)).toHaveLength(1);
+  await expect(f.process.exited).resolves.toBe(0);
+
+  await f.runtime.run(f.delivery("@Codex third"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(3));
+  expect(servers(f)).toHaveLength(2);
+  expect(replacement.written.some((data) => data.includes("turn/start"))).toBe(
+    true,
+  );
+  await f.tool("send", { audience: "everyone", text: "THIRD", final: true });
+  expect(contents(f.publish)).toEqual(["FIRST", "SECOND", "THIRD"]);
+  expect(replacement.end).not.toHaveBeenCalled();
   f.runtime.dispose();
 });
-it("leaves a protected agent's unreviewed words out of its unreached-reply notice", async () => {
+it("restarts an idle outdated shared server before a watch turn starts on it", async () => {
+  const f = fixture();
+  const replacement = replaceProcess(f);
+  await f.runtime.run(f.delivery("@Codex first"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  await f.complete(0, "FIRST");
+  await vi.waitFor(() =>
+    expect(f.launcher.runsOutdatedRelease).toHaveBeenCalledTimes(1),
+  );
+  f.launcher.runsOutdatedRelease.mockResolvedValue(true);
+  watchWake(f);
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(2));
+  expect(f.process.end).toHaveBeenCalled();
+  expect(replacement.written.some((data) => data.includes("turn/start"))).toBe(
+    true,
+  );
+  await f.complete(1, "");
+  f.runtime.dispose();
+});
+it("keeps an outdated shared server while a watch turn runs on it, and restarts it when the watch ends last", async () => {
+  const f = fixture();
+  watchWake(f);
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  f.launcher.runsOutdatedRelease.mockResolvedValue(true);
+  await f.runtime.run(f.delivery("@Codex first"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(2));
+  expect(f.process.end).not.toHaveBeenCalled();
+  await f.complete(1, "FIRST");
+  await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(1));
+  await f.complete(0, "");
+  await vi.waitFor(() => expect(f.process.end).toHaveBeenCalled());
+  expect(servers(f)).toHaveLength(1);
+  f.runtime.dispose();
+});
+it.each(["retire", "dispose"] as const)(
+  "starts no server for a mention whose agent is stopped by %s during the release check",
+  async (stop) => {
+    const f = fixture();
+    await f.runtime.run(f.delivery("@Codex first"));
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+    await f.complete(0, "FIRST");
+    await vi.waitFor(() =>
+      expect(f.launcher.runsOutdatedRelease).toHaveBeenCalledTimes(1),
+    );
+    const check = deferred<boolean>();
+    f.launcher.runsOutdatedRelease.mockReturnValueOnce(check.promise);
+    await f.runtime.run(f.delivery("@Codex second"));
+    await vi.waitFor(() =>
+      expect(f.launcher.runsOutdatedRelease).toHaveBeenCalledTimes(2),
+    );
+    const stopped =
+      stop === "retire" ? f.runtime.retire(pubkey) : f.runtime.dispose();
+    check.resolve(true);
+    await stopped;
+    await vi.waitFor(() => expect(f.process.end).toHaveBeenCalled());
+    expect(servers(f)).toHaveLength(1);
+    expect(f.starts()).toHaveLength(1);
+    f.runtime.dispose();
+  },
+);
+it("keeps an outdated shared server while a voice seat opens on it", async () => {
+  vi.stubGlobal("RTCPeerConnection", class {});
+  const f = fixture();
+  f.huddleChannels.add("room");
+  const d = f.delivery("@Codex first");
+  const preparing = deferred<void>();
+  const memory = deferred<string | null | undefined>();
+  f.core.mockImplementationOnce(() => {
+    preparing.resolve();
+    return memory.promise;
+  });
+  const joining = join(f, d, { config: d.config });
+  await preparing.promise;
+  f.launcher.runsOutdatedRelease.mockResolvedValue(true);
+  await f.runtime.run(d);
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  memory.resolve(undefined);
+  const connection = await joining;
+  expect(f.process.end).not.toHaveBeenCalled();
+  await f.complete(0, "FIRST");
+  await connection.close();
+  f.runtime.dispose();
+});
+it("posts Codex's final answer as written when a mention's turn used no Buzz tool", async () => {
+  const f = fixture();
+  f.runtime.explain = () => "REWRITTEN";
+  await f.runtime.run(f.delivery("@Codex first"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  endWithoutSend(f, 0, "NARRATION", "commentary");
+  await f.runtime.run(f.delivery("@Codex second"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(2));
+  await f.tool("send", { audience: "everyone", text: "PROGRESS" }, 1);
+  endWithoutSend(f, 1, "FINAL AFTER SEND");
+  await f.runtime.run(f.delivery("@Codex third"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(3));
+  const answer = `Missing bearer or basic authentication ${"x".repeat(5_000)}`;
+  endWithoutSend(f, 2, answer);
+  await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(2));
+  const [progress, posted] = contents(f.publish);
+  expect(progress).toBe("PROGRESS");
+  expect(posted).toMatch(
+    new RegExp(
+      `^${UNSENT} Its last message:\\n\\nMissing bearer or basic authentication x+…$`,
+    ),
+  );
+  expect(posted?.length).toBeLessThan(4_100);
+  f.runtime.dispose();
+});
+it("posts a notice without Codex's words to each typed mention a turn across conversations still owes, and none to its wake", async () => {
+  const f = fixture();
+  const thread = f.delivery("Work in the channel");
+  const solo = f.delivery("Quick question in Solo", "e".repeat(64));
+  const { config } = scoped(thread);
+  f.soloChannels.add("channel");
+  await f.runtime.run({ ...thread, channelId: "other", config });
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  await f.runtime.run({ ...solo, config });
+  const wake = pluginWake(f, "9".repeat(64));
+  if (wake.trigger.type !== "plugin") throw new Error("Expected plugin wake");
+  await f.runtime.run({
+    ...wake,
+    channelId: "third",
+    trigger: { ...wake.trigger, channel: "third" },
+    config,
+  });
+  await vi.waitFor(() =>
+    expect(f.sent.filter((wire) => wire.method === "turn/steer")).toHaveLength(
+      2,
+    ),
+  );
+  endWithoutSend(f, 0, "THREAD DETAILS");
+  await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(2));
+  const posted = f.publish.mock.calls.map(([event]) => event as EventData);
+  expect(posted.map((event) => event.content)).toEqual([
+    `${UNSENT} Send another mention to retry.`,
+    `${UNSENT} Send another mention to retry.`,
+  ]);
+  expect(
+    posted.map((event) => event.tags.filter(([name]) => name !== "p")),
+  ).toEqual(
+    expect.arrayContaining([
+      [
+        ["h", "other"],
+        ["e", root, "", "reply"],
+      ],
+      [["h", "channel"]],
+    ]),
+  );
+  f.runtime.dispose();
+});
+it("leaves a protected agent's unreviewed words out of its unsent-reply notice", async () => {
   const f = protectedPreview();
   const handle = f.handle;
   if (!handle?.protection) throw new Error("Missing protected handle");
@@ -2114,27 +2318,11 @@ it("leaves a protected agent's unreviewed words out of its unreached-reply notic
       config: f.agent.config,
     });
     await vi.waitFor(() => expect(f.worker.starts()).toHaveLength(1));
-    const params = f.worker.starts()[0]?.params as { threadId: string };
-    const threadId = params.threadId;
-    f.worker.emit({
-      method: "item/completed",
-      params: {
-        threadId,
-        item: {
-          type: "agentMessage",
-          text: "UNREVIEWED",
-          phase: "final_answer",
-        },
-      },
-    });
-    f.worker.emit({
-      method: "turn/completed",
-      params: { threadId, turn: { id: "turn-1", status: "completed" } },
-    });
+    endWithoutSend(f.worker, 0, "UNREVIEWED");
     await vi.waitFor(() => expect(f.publish).toHaveBeenCalledOnce());
-    const posted = f.publish.mock.calls[0]?.[0] as { content: string };
-    expect(posted.content).toContain("never posted");
-    expect(posted.content).not.toContain("UNREVIEWED");
+    expect(contents(f.publish)).toEqual([
+      `${UNSENT} Send another mention to retry.`,
+    ]);
   } finally {
     f.runtime.dispose();
   }
@@ -8850,6 +9038,34 @@ describe("voice seats", () => {
       { threadId: "thread-1", turnId: "voice-1" },
     );
     expect(late?.result).toMatchObject({ success: false });
+  });
+  it("posts no unsent-reply notice for a spoken request Codex answered aloud", async () => {
+    const f = await seated();
+    f.emit({
+      method: "turn/started",
+      params: { threadId: "thread-1", turn: { id: "voice-1" } },
+    });
+    f.emit({
+      method: "item/completed",
+      params: {
+        threadId: "thread-1",
+        item: { type: "agentMessage", text: "SPOKEN", phase: "final_answer" },
+      },
+    });
+    f.emit({
+      method: "turn/completed",
+      params: {
+        threadId: "thread-1",
+        turn: { id: "voice-1", status: "completed" },
+      },
+    });
+    await vi.waitFor(() =>
+      expect(
+        f.runtime.sessions(pubkey).some((session) => session.status === "Idle"),
+      ).toBe(true),
+    );
+    expect(f.publish).not.toHaveBeenCalled();
+    await f.connection.close();
   });
   it("posts only nonempty final transcripts without notifying or replying", async () => {
     const f = await seated();
