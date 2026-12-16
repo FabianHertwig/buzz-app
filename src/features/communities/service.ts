@@ -24,6 +24,10 @@ import {
   fetchCommunityPresentation,
   forgetPublicRelayInfo,
 } from "./community-icon";
+import type {
+  ShadowBadgeGates,
+  ShadowReportRegistry,
+} from "../relay/activity-shadow";
 import type { QuietAgentRegistry } from "../relay/quiet-agents";
 import {
   emptySync,
@@ -109,6 +113,8 @@ export function createCommunities(
   verifyStored?: ReadTransport["verifyStored"],
   askAgain?: (relay: string) => Promise<void>,
   quietAgents?: QuietAgentRegistry,
+  shadowReports?: ShadowReportRegistry,
+  badgeGates?: ShadowBadgeGates,
 ) {
   const connect = live
     ? (id: string, signal: AbortSignal) =>
@@ -244,6 +250,8 @@ export function createCommunities(
         verifyStored,
         askAgain,
         quietAgents,
+        shadowReports,
+        badgeGates,
       );
       sessions.set(id, session);
       sessionScopes.set(id, scope);
@@ -565,6 +573,10 @@ export function createCommunities(
      * for whatever reason, oldest first. For following those sessions, each
      * read with `retained`: it never connects, promotes or keeps one. */
     held: (): readonly string[] => [...sessions.keys()],
+    /** The relay sessions held now, for checks that must cover every held
+     * community, such as work an app restart would lose. */
+    heldSessions: () =>
+      [...sessions.values()].map((session) => session.snapshot().session),
     /** Runs `fn` when a session starts or stops being held, and when a held
      * session's state changes. */
     subscribeHeld(fn: () => void) {

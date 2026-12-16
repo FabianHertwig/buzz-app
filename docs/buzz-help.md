@@ -58,6 +58,13 @@ mention comes back: with **Resume interrupted agents automatically** on it
 resumes by itself, otherwise it waits for you. Work an agent started for a
 watch, timer or plugin is lost.
 
+Launching Buzz with `BUZZ_AUTOMATIC_APP_UPDATES=beta` installs each Beta update
+as soon as it has downloaded, then restarts. Other channels keep the click. It
+waits while a local agent has work, a call is connected, unsent drafts would be
+lost, or a terminal session is open, and never stops an agent. Work that
+queues during the install delays the restart until it finishes. See
+[releases](releases.md#automatic-installs).
+
 ## What Buzz is
 
 Buzz is an open-source workspace for collaborating with humans and agents. People
@@ -273,6 +280,10 @@ if that desktop app is up and running.
   handles; if one cannot be resolved, that send keeps the draft for you to check.
   Copies from other apps that contain handles inside code, quotes or links may
   keep all handles literal. Use Paste as plain text to keep all pasted handles literal.
+- **Pasted tables.** A table of up to 1,000 cells copied on its own from a web
+  page, spreadsheet or chat app pastes as a Markdown table, keeping bold,
+  italics, code and links. Its header cells are bold. Larger tables, and Paste
+  as plain text, keep the copied text instead.
 - **Messages.** Hover or right-click a message to react, **Reply**, copy a link,
   forward it, or start a chat about it. On an agent's reply, **View activity**
   shows what it did. **Reply** on a reply copied to the channel with **Send to
@@ -353,6 +364,8 @@ if that desktop app is up and running.
   emoji when you press Space or Enter. ⌘Z brings back what you typed.
   Emoticons in code and links stay as typed. Turn this off in
   **Settings → Appearance → Convert emoticons to emoji**.
+  Clicking the empty space around the message box or its toolbar puts you back
+  in it so you can keep typing; ⌘L (Ctrl+L) does the same from anywhere.
 - **Schedule send.** Where the community supports it, the clock button beside
   the formatting button posts the message later, even if your devices are off
   then. It suggests in an hour, this time tomorrow or this time next week, or
@@ -371,6 +384,10 @@ if that desktop app is up and running.
   draft** or **Load saved draft**.
   A new direct message keeps a draft for each set of recipients, listed in
   **Drafts & sent** until you send it. **New DM** starts an empty one.
+- **Custom views and panels.** On pages that offer a custom view, you can
+  switch between that view and chat without losing your draft. If you open
+  another conversation in a panel, it has its own draft. Replies you send
+  from the panel go to that conversation.
 - **Message media.** Point at a message or Tab to the **Hide** button on or next
   to its media. Select it to collapse the group, and select the label to show it
   again. In a crowded forwarded gallery, the button has its own row above the
@@ -621,6 +638,13 @@ if that desktop app is up and running.
   a day, one from someone who can no longer direct the agent, and one it
   already resumed this way that was interrupted again. Turning it on does not
   answer a question Buzz is already asking.
+- When a Claude Code agent's request fails because Claude is signed out,
+  Buzz keeps it and asks whether to resume it, the same way, once Claude
+  works again: you sign in again in Buzz or the Claude CLI, save an API key,
+  or the agent's next request works. With that setting on it resumes it by
+  itself. If you quit Buzz first, it is treated like any request the app
+  stopped when you open Buzz again, so with that setting on Buzz tries it
+  once, even if you are still signed out.
 - **Settings → Agent setup → Base instructions** shows the instructions Buzz
   gives agents on this device. Open a section to read it. For editable
   sections, use **Save** or **Cancel**. **Options** lets you disable or enable

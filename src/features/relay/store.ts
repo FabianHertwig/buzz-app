@@ -5299,6 +5299,7 @@ export function createChannelStore(
     },
     restore,
     canAccess: authorized,
+    accessVersion: () => discovery?.revision ?? 0,
     canParticipate: (id: string) => discovery?.canParticipate(id) ?? false,
     canWrite: (id: string) => discovery?.canWrite(id) ?? false,
     /** Applied signed roster; callers still check the channel's access state. */

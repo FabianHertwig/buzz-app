@@ -103,6 +103,7 @@ import type { UnreadCapability } from "../relay/unread";
 import type { MediaPlayback } from "./MediaAttachment";
 import { parseMediaTimeReply } from "./media-timecode";
 import {
+  profileKey,
   profileTarget,
   profileActivityViewTarget,
   openProfileTranscript,
@@ -181,6 +182,9 @@ import { avatarMedia, identityPicture } from "../../shared/avatar-source";
 import { useSavedThreadDraft, useThreadDraft } from "./draft-places";
 import { useMissingThreadRoot } from "./missing-thread-roots";
 import type { MediaSize } from "../relay/transport";
+import { rowProfileIds } from "../relay/membership";
+import { holdersOf } from "./ReferenceText";
+import { checkedHandle } from "./profile-mentions";
 import {
   channelTyping,
   useChannelTypingSubscription,
@@ -1889,7 +1893,6 @@ function MessageRowContent({
             }
           >
             {/* A live append must not remove the reader's current focus target. */}
-            {/* Every group starts with its avatar beside the byline. */}
             {!renderMessage && (!stackPrevious || avatarFocused) && (
               // biome-ignore lint/a11y/noStaticElementInteractions: observes focus in the avatar and its preview; the avatar's button is the control.
               <div
@@ -2295,7 +2298,91 @@ export const MessageRow = memo(function AudienceMessageRow(
       )}
     </TargetOpenerProvider>
   );
-});
+}, sameRowProps);
+
+const explicitProfileLinks = /nostr:npub1[023456789acdefghjklmnpqrstuvwxyz]+/g;
+const rowStaticProfileIds = new WeakMap<ChannelMessage, readonly string[]>();
+
+/** Every profile key a message row can render from its own immutable payload:
+ * signed profile ids, forwarded mention labels, and explicit nostr:npub links. */
+function staticProfileIds(row: ChannelMessage): readonly string[] {
+  let ids = rowStaticProfileIds.get(row);
+  if (!ids) {
+    const unique = new Set<string>(rowProfileIds(row));
+    for (const label of row.forward?.snapshot.mentionLabels ?? []) {
+      unique.add(label.id);
+    }
+    for (const text of [row.content, row.forward?.snapshot.content]) {
+      if (!text?.includes("nostr:npub1")) continue;
+      for (const match of text.matchAll(explicitProfileLinks)) {
+        const key = profileKey(match[0]);
+        if (key) unique.add(key);
+      }
+    }
+    ids = [...unique];
+    rowStaticProfileIds.set(row, ids);
+  }
+  return ids;
+}
+
+/** Hosts pass every row the profiles and agent keys of the whole list, which
+ * change whenever anyone's profile loads. A row redraws only when the people
+ * it renders (or a one-to-one DM peer for View activity, or the uniqueness of
+ * a verified handle it shows) change, so one new author does not redraw every
+ * row. */
+function sameRowProps(
+  previous: InternalMessageRowProps,
+  next: InternalMessageRowProps,
+) {
+  const keys = Object.keys(next) as (keyof InternalMessageRowProps)[];
+  if (keys.length !== Object.keys(previous).length) return false;
+  let people: readonly string[] | undefined;
+  const named = () => {
+    if (people) return people;
+    const base = staticProfileIds(next.row);
+    const channel = (next.references ?? next.session)?.channels
+      ?.list()
+      .channels.find((item) => item.id === next.row.channelId);
+    if (channel?.channelType === "dm" && channel.members?.length === 2) {
+      const unique = new Set(base);
+      for (const member of channel.members) unique.add(member);
+      people = [...unique];
+    } else {
+      people = base;
+    }
+    return people;
+  };
+  return keys.every((key) => {
+    if (!Object.hasOwn(previous, key)) return false;
+    const before = previous[key];
+    const after = next[key];
+    if (Object.is(before, after)) return true;
+    if (key === "participantProfiles") {
+      const prevProfiles = previous.participantProfiles;
+      const nextProfiles = next.participantProfiles;
+      if (!prevProfiles || !nextProfiles) return false;
+      return named().every((id) => {
+        const prevProfile = prevProfiles.get(id);
+        if (prevProfile !== nextProfiles.get(id)) return false;
+        const handle = checkedHandle(prevProfile);
+        if (!handle) return true;
+        return (
+          (holdersOf(prevProfiles).get(handle) ?? 0) <= 1 ===
+          (holdersOf(nextProfiles).get(handle) ?? 0) <= 1
+        );
+      });
+    }
+    if (key === "agentPubkeys")
+      return (
+        !!before &&
+        !!after &&
+        named().every(
+          (id) => next.agentPubkeys?.has(id) === previous.agentPubkeys?.has(id),
+        )
+      );
+    return false;
+  });
+}
 
 // What can hold focus in an activity entry. Its line is the first.
 const focusStops =
@@ -2445,6 +2532,7 @@ function AgentsMessageRow(
               summary={<ActivityOutcome state="error" />}
               expandedSummary={<ActivityOutcome state="error" />}
               actions={
+                open &&
                 props.canOpenLink?.(
                   profileActivityViewTarget(author.pubkey) ?? "",
                 ) && (

@@ -576,6 +576,12 @@ export function createArtifactStore(viewer: string, relay: string) {
         },
       );
     }
+    const blankRow = (id: string): Row => ({
+      record: { id, availability: { state: "unknown" } },
+      scope,
+      collection,
+      id,
+    });
     function mutate(
       tx: IDBTransaction,
       then: Then,
@@ -594,15 +600,7 @@ export function createArtifactStore(viewer: string, relay: string) {
           (pref: StoredPreference | undefined) => {
             // A preference callback can edit its input before it returns.
             const previousPreference = structuredClone(pref?.value);
-            const result = change(
-              saved ?? {
-                record: { id, availability: { state: "unknown" } },
-                scope,
-                collection,
-                id,
-              },
-              pref?.value,
-            );
+            const result = change(saved ?? blankRow(id), pref?.value);
             const preference =
               result.preference !== undefined ? result.preference : pref?.value;
             const recordChanged =
@@ -624,6 +622,35 @@ export function createArtifactStore(viewer: string, relay: string) {
                 value: result.preference,
               });
             reindex(tx, then, result.row, preference, next);
+          },
+        );
+      });
+    }
+    /**
+     * `mutate` for a change that keeps the preference. An unchanged row
+     * returns before its preference read; a changed one reindexes with it.
+     */
+    function mutateRecord(
+      tx: IDBTransaction,
+      then: Then,
+      id: string,
+      change: (row: Row) => { row: Row },
+      next: () => void,
+      changes: ReturnType<typeof changeBuffer>,
+    ) {
+      if (!id) throw new Error("Artifact identity is empty");
+      then(tx.objectStore("records").get(key(id)), (saved: Row | undefined) => {
+        const { row } = change(saved ?? blankRow(id));
+        if (saved && sameStoredValue(saved.record, row.record)) {
+          next();
+          return;
+        }
+        then(
+          tx.objectStore("preferences").get(key(id)),
+          (pref: StoredPreference | undefined) => {
+            tx.objectStore("records").put(row);
+            changes.add({ ids: [id] });
+            reindex(tx, then, row, pref?.value, next);
           },
         );
       });
@@ -683,19 +710,20 @@ export function createArtifactStore(viewer: string, relay: string) {
         indexedDB.cmp(left, right),
       );
       const readEach = (rest: string[]) => {
-        if (!rest.length) {
-          finish();
-          return;
-        }
-        let remaining = rest.length;
-        for (const id of rest)
-          then(
-            preferences.get(key(id)),
-            (pref: StoredPreference | undefined) => {
+        thenAll(
+          then,
+          rest.map(
+            (id): IDBRequest<StoredPreference | undefined> =>
+              preferences.get(key(id)),
+          ),
+          (found) => {
+            for (const [position, id] of rest.entries()) {
+              const pref = found[position];
               if (pref) values.set(id, pref.value);
-              if (--remaining === 0) finish();
-            },
-          );
+            }
+            finish();
+          },
+        );
       };
       if (densePreferences) {
         readEach(ids);
@@ -893,7 +921,7 @@ export function createArtifactStore(viewer: string, relay: string) {
           const next = series(jobs);
           for (const record of batch.records ?? [])
             jobs.push(() =>
-              mutate(
+              mutateRecord(
                 tx,
                 then,
                 record.id,
@@ -1082,7 +1110,7 @@ export function createArtifactStore(viewer: string, relay: string) {
             jobs.push(() => checkRefresh(tx, then, batch.refresh, next));
             for (const incoming of batch.records ?? [])
               jobs.push(() =>
-                mutate(
+                mutateRecord(
                   tx,
                   then,
                   incoming.id,
@@ -1121,7 +1149,7 @@ export function createArtifactStore(viewer: string, relay: string) {
               );
             for (const availability of batch.availability ?? [])
               jobs.push(() =>
-                mutate(
+                mutateRecord(
                   tx,
                   then,
                   availability.id,

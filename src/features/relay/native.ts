@@ -17,6 +17,7 @@ import {
   verifiedProfileDiscovery,
 } from "./verified-profile";
 import { nativeSocket } from "./native-socket";
+import { RelayReadTooLarge } from "./errors";
 import { nativeIdentityEnabled } from "../identity/service";
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -197,6 +198,11 @@ export async function nativeRelayRequest(
     if (signed && (response.status === 401 || response.status === 403))
       await announceRefusal(community, response);
     return response;
+  } catch (error) {
+    bounded.throwIfAborted();
+    if (path === "/query" && error === "Relay response is too large")
+      throw new RelayReadTooLarge();
+    throw error;
   } finally {
     if (id) bounded.removeEventListener("abort", cancel);
   }

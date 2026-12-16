@@ -5,7 +5,9 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
 } from "@testing-library/react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import "@testing-library/jest-dom/vitest";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
@@ -13,6 +15,7 @@ import type { Navigation } from "../navigation/controller";
 import type { OpenTarget } from "../navigation/targets";
 import type {
   RegisteredSidebarCard,
+  SidebarCardBodyProps,
   SidebarSectionContribution,
   SidebarSectionRow,
   SidebarSections,
@@ -1000,4 +1003,338 @@ it("marks the drag preview unpadded only for unpadded headerless cards", async (
   fireEvent.pointerUp(document);
   // dnd-kit itself swallows clicks for 50 ms after a drag ends.
   await act(() => new Promise((resolve) => setTimeout(resolve, 60)));
+});
+
+it("shows a card body's menu actions in its header's More actions menu", async () => {
+  const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+  const edit = vi.fn();
+  let items: unknown = [{ id: "edit", label: "Edit filter…", onSelect: edit }];
+  let setItems: ((next: unknown) => void) | undefined;
+  const Body = ({ setMenuActions }: SidebarCardBodyProps) => {
+    const [current, setCurrent] = useState(items);
+    setItems = setCurrent;
+    useEffect(() => {
+      setMenuActions?.(current as never);
+    }, [current, setMenuActions]);
+    return <p>Filtered rows</p>;
+  };
+  const entry: RegisteredSidebarCard = {
+    id: "for-you",
+    title: "For You",
+    component: Body,
+    key: "fixture/for-you",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const card = (reorderable: boolean) => (
+    <ChannelSidebarDnd
+      writable={false}
+      onMove={() => {}}
+      onReorder={() => {}}
+      overlay={() => null}
+    >
+      <SidebarCard
+        entry={entry}
+        registry={{ snapshot: () => [entry] }}
+        navigator={navigatorAt(target)}
+        target={target}
+        open
+        onToggle={() => {}}
+        groupIndex={0}
+        reorderable={reorderable}
+        move={{ down: vi.fn() }}
+      />
+    </ChannelSidebarDnd>
+  );
+  const { rerender } = render(card(false));
+  const user = userEvent.setup();
+  const more = { name: "More actions for For You" };
+
+  // A card that cannot move still shows its body's items, without Move.
+  await user.click(await screen.findByRole("button", more));
+  const editItem = await screen.findByRole("menuitem", {
+    name: "Edit filter…",
+  });
+  expect(
+    screen.queryByRole("menuitem", { name: "Move down" }),
+  ).not.toBeInTheDocument();
+  await user.click(editItem);
+  await waitFor(() => expect(edit).toHaveBeenCalledOnce());
+
+  // A card that can move lists its body's items after Move up and Move down.
+  rerender(card(true));
+  await user.click(screen.getByRole("button", more));
+  await screen.findByRole("menuitem", { name: "Move down" });
+  const names = screen.getAllByRole("menuitem").map((item) => item.textContent);
+  expect(names.indexOf("Edit filter…")).toBeGreaterThan(
+    names.indexOf("Move down"),
+  );
+  await user.keyboard("{Escape}");
+
+  // Clearing the items removes the menu from a card that cannot move.
+  rerender(card(false));
+  act(() => setItems?.([]));
+  expect(screen.queryByRole("button", more)).not.toBeInTheDocument();
+
+  // Invalid items fail the card into its Retry frame.
+  act(() => setItems?.([{ id: "edit", label: "", onSelect: edit }]));
+  expect(screen.getByText(/For You is unavailable/)).toBeVisible();
+  items = [];
+  consoleError.mockRestore();
+});
+
+it("gives a card without a header no menu actions", () => {
+  const seen = vi.fn();
+  const entry: RegisteredSidebarCard = {
+    id: "agenda",
+    title: "Agenda",
+    header: false,
+    component: ({ setMenuActions }) => {
+      seen(setMenuActions);
+      return <p>Standup</p>;
+    },
+    key: "fixture/agenda",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  render(
+    <ChannelSidebarDnd
+      writable={false}
+      onMove={() => {}}
+      onReorder={() => {}}
+      overlay={() => null}
+    >
+      <SidebarCard
+        entry={entry}
+        registry={{ snapshot: () => [entry] }}
+        navigator={navigatorAt(target)}
+        target={target}
+        open
+        onToggle={() => {}}
+        groupIndex={0}
+        reorderable={false}
+        move={undefined}
+      />
+    </ChannelSidebarDnd>,
+  );
+  expect(seen).toHaveBeenCalledWith(undefined);
+});
+
+it("settles a body that sets fresh menu actions on every render", async () => {
+  const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+  const select = vi.fn();
+  const entry: RegisteredSidebarCard = {
+    id: "busy",
+    title: "Busy",
+    component: function Busy({ setMenuActions }) {
+      const [clicks, setClicks] = useState(0);
+      // A fresh list and callback on every render, with no dependencies.
+      useEffect(() => {
+        setMenuActions?.([
+          { id: "go", label: `Go ${clicks}`, onSelect: () => select(clicks) },
+        ]);
+      });
+      return (
+        <button type="button" onClick={() => setClicks((n) => n + 1)}>
+          Count
+        </button>
+      );
+    },
+    key: "fixture/busy",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  render(
+    <ChannelSidebarDnd
+      writable={false}
+      onMove={() => {}}
+      onReorder={() => {}}
+      overlay={() => null}
+    >
+      <SidebarCard
+        entry={entry}
+        registry={{ snapshot: () => [entry] }}
+        navigator={navigatorAt(target)}
+        target={target}
+        open
+        onToggle={() => {}}
+        groupIndex={0}
+        reorderable={false}
+        move={undefined}
+      />
+    </ChannelSidebarDnd>,
+  );
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Count" }));
+  await user.click(
+    await screen.findByRole("button", { name: "More actions for Busy" }),
+  );
+  // The menu shows the body's latest item, and it runs the latest callback.
+  await user.click(await screen.findByRole("menuitem", { name: "Go 1" }));
+  await waitFor(() => expect(select).toHaveBeenCalledWith(1));
+  // A publishing loop hangs or makes React log "Maximum update depth
+  // exceeded"; the card stays up and nothing is logged.
+  expect(screen.queryByText(/Busy is unavailable/)).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Count" })).toBeVisible();
+  expect(consoleError).not.toHaveBeenCalled();
+  consoleError.mockRestore();
+});
+
+it("drops a nested publisher's items when it unmounts, and fails the card on bad items from a handler", async () => {
+  const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+  let showEditor: ((shown: boolean) => void) | undefined;
+  function Editor({ set }: { set: SidebarCardBodyProps["setMenuActions"] }) {
+    useEffect(() => {
+      set?.([{ id: "edit", label: "Edit filter…", onSelect: () => {} }]);
+      return () => set?.([]);
+    }, [set]);
+    return (
+      <button
+        type="button"
+        onClick={() => {
+          try {
+            // A sparse list: its first slot is a hole.
+            const sparse = new Array(2);
+            sparse[1] = { id: "x", label: "X", onSelect: () => {} };
+            set?.(sparse);
+          } catch {
+            // The plugin swallows the error; the card still fails.
+          }
+        }}
+      >
+        Break menu
+      </button>
+    );
+  }
+  const entry: RegisteredSidebarCard = {
+    id: "docked",
+    title: "Docked",
+    component: function Docked({ setMenuActions }) {
+      const [shown, setShown] = useState(true);
+      showEditor = setShown;
+      return shown ? <Editor set={setMenuActions} /> : <p>Fallback</p>;
+    },
+    key: "fixture/docked",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  render(
+    <ChannelSidebarDnd
+      writable={false}
+      onMove={() => {}}
+      onReorder={() => {}}
+      overlay={() => null}
+    >
+      <SidebarCard
+        entry={entry}
+        registry={{ snapshot: () => [entry] }}
+        navigator={navigatorAt(target)}
+        target={target}
+        open
+        onToggle={() => {}}
+        groupIndex={0}
+        reorderable={false}
+        move={undefined}
+      />
+    </ChannelSidebarDnd>,
+  );
+  const more = { name: "More actions for Docked" };
+  expect(await screen.findByRole("button", more)).toBeInTheDocument();
+  act(() => showEditor?.(false));
+  expect(screen.getByText("Fallback")).toBeVisible();
+  expect(screen.queryByRole("button", more)).not.toBeInTheDocument();
+
+  act(() => showEditor?.(true));
+  await userEvent
+    .setup()
+    .click(screen.getByRole("button", { name: "Break menu" }));
+  expect(screen.getByText(/Docked is unavailable/)).toBeVisible();
+  consoleError.mockRestore();
+});
+
+it("offers no menu actions while the body is suspended", async () => {
+  const save = vi.fn();
+  let selected = "A";
+  const listeners = new Set<() => void>();
+  const select = (next: string) => {
+    selected = next;
+    for (const listener of listeners) listener();
+  };
+  let release: (() => void) | undefined;
+  let pending: Promise<void> | undefined;
+  const entry: RegisteredSidebarCard = {
+    id: "messages",
+    title: "Messages",
+    component: function Messages({ setMenuActions }) {
+      const message = useSyncExternalStore(
+        (listener) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        () => selected,
+      );
+      if (message === "B" && release) {
+        pending ??= new Promise<void>((resolve) => {
+          const done = release;
+          release = () => {
+            done?.();
+            resolve();
+          };
+        });
+        throw pending;
+      }
+      useEffect(() => {
+        setMenuActions?.([
+          { id: "save", label: "Save message", onSelect: () => save(message) },
+        ]);
+        return () => setMenuActions?.([]);
+      }, [message, setMenuActions]);
+      return <p>Message {message}</p>;
+    },
+    key: "fixture/messages",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  render(
+    <ChannelSidebarDnd
+      writable={false}
+      onMove={() => {}}
+      onReorder={() => {}}
+      overlay={() => null}
+    >
+      <SidebarCard
+        entry={entry}
+        registry={{ snapshot: () => [entry] }}
+        navigator={navigatorAt(target)}
+        target={target}
+        open
+        onToggle={() => {}}
+        groupIndex={0}
+        reorderable={false}
+        move={undefined}
+      />
+    </ChannelSidebarDnd>,
+  );
+  const more = { name: "More actions for Messages" };
+  expect(await screen.findByRole("button", more)).toBeInTheDocument();
+
+  // B is loading: A's command must not be offered.
+  release = () => {
+    release = undefined;
+  };
+  act(() => select("B"));
+  expect(screen.queryByRole("button", more)).not.toBeInTheDocument();
+
+  await act(async () => {
+    release?.();
+    await pending;
+  });
+  expect(await screen.findByText("Message B")).toBeVisible();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", more));
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Save message" }),
+  );
+  await waitFor(() => expect(save).toHaveBeenCalledWith("B"));
+  expect(save).not.toHaveBeenCalledWith("A");
 });

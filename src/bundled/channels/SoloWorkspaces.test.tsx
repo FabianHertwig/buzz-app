@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { DndContext } from "@dnd-kit/core";
 import {
   act,
   cleanup,
@@ -27,6 +26,7 @@ import {
   createRelaySession,
   type RelaySession,
 } from "../../features/relay/session";
+import { DndContext } from "../../shared/DndContext";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import {
   SOLO_CHAT_CAP,

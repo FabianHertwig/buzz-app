@@ -174,7 +174,6 @@ function DocumentFormattingToolbar({
         className={styles.editorToolbar}
         aria-label="Document formatting"
         aria-hidden={!present || undefined}
-        inert={!present}
         initial={hidden}
         animate={{ opacity: 1, y: "0rem" }}
         exit={hidden}
@@ -216,7 +215,6 @@ function FormattingToolbarAction({
       exit={{ opacity: 0, scale: instant ? 1 : 0.9 }}
       transition={{ duration: instant ? 0 : 0.22 }}
       aria-hidden={!present || undefined}
-      inert={!present}
     >
       {children}
     </motion.div>

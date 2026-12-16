@@ -321,6 +321,17 @@ it("lists drafts first and opens a thread draft from its preview at its root", a
   expect(screen.getByText("No drafts match “missing”.")).toBeInTheDocument();
   fireEvent.change(screen.getByRole("searchbox"), { target: { value: "" } });
   expect(screen.getByText("Finish launch reply")).toBeInTheDocument();
+  // A draft's full time follows the clock preference like the rest of the page.
+  const fullTime = () =>
+    screen
+      .getByRole("list", { name: "Drafts" })
+      .querySelector("time")
+      ?.getAttribute("title");
+  act(() => setClockPreference({ hourCycle: "h12" }));
+  expect(fullTime()).toMatch(/AM|PM/);
+  act(() => setClockPreference({ hourCycle: "h23" }));
+  expect(fullTime()).not.toMatch(/AM|PM/);
+  act(() => setClockPreference({ hourCycle: "system" }));
 });
 
 it("continues a new message's draft, which has no channel yet, on New message", async () => {
@@ -728,6 +739,36 @@ it("keeps each conversation's status tied to a complete read of it while views r
   expect(pill(second())).toBeNull();
   act(() => h.replies(replies));
   expect(within(second()).getByText("You’re last")).toBeInTheDocument();
+});
+
+it("keeps a row's status detail current as its latest reply ages", () => {
+  vi.useFakeTimers({
+    now: NOW,
+    toFake: ["Date", "setInterval", "clearInterval"],
+  });
+  const h = harness();
+  const t = NOW / 1000;
+  h.emit([
+    event({ content: "Thread reply", created_at: t - 300, tags: inThread }),
+  ]);
+  h.replies([
+    event({
+      id: "3".repeat(64),
+      pubkey: friend,
+      created_at: t - 100,
+      content: "Reply 1",
+      tags: inThread,
+    }),
+  ]);
+  render(<h.page.component />);
+  fireEvent.click(screen.getByRole("tab", { name: "Sent" }));
+  const row = () =>
+    screen.getByRole("button", { name: /View message in .*: Thread reply/ });
+  expect(row()).toHaveAccessibleName(/latest from Sam Okafor, 1 minute ago$/);
+  // Only the detail changes; the pill still reads "1 after you".
+  act(() => vi.advanceTimersByTime(120_000));
+  expect(within(row()).getByText("1 after you")).toBeInTheDocument();
+  expect(row()).toHaveAccessibleName(/latest from Sam Okafor, 3 minutes ago$/);
 });
 
 it("doesn't count a relay-signed reply in your name as someone else's", () => {

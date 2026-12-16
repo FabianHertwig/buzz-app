@@ -11,7 +11,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { StrictMode } from "react";
+import { Profiler, StrictMode } from "react";
 import { localAgentsFixture } from "../../features/agents/local-testing";
 import { AgentsContext } from "../../features/agents/react";
 import type { Agents } from "../../features/agents/service";
@@ -5763,6 +5763,7 @@ function rosterFixture(
       />,
     );
   return {
+    session,
     reads,
     directory,
     mount,
@@ -5963,6 +5964,82 @@ it("asks again for a member's name after the cache evicted it, but not for a kno
     expect(
       h.reads.filter((read) => read.authors.includes(ghost.pubkey)),
     ).toHaveLength(1);
+  } finally {
+    h.dispose();
+  }
+});
+
+it("keeps a closed mention picker still while profiles load, and names members once it opens", async () => {
+  const member = keypair();
+  const h = rosterFixture([member.pubkey]);
+  try {
+    let commits = 0;
+    render(
+      <Profiler id="picker" onRender={() => void commits++}>
+        <MentionPicker
+          session={h.session}
+          scope="test"
+          channelId="parent"
+          disabled={false}
+          select={() => true}
+        />
+      </Profiler>,
+    );
+    const settled = commits;
+    act(() => h.directory.accept(unsignedProfiles(3, "Other ")));
+    act(() => h.directory.accept([profile(member, { name: "Jo" })]));
+    expect(commits).toBe(settled);
+    await userEvent
+      .setup()
+      .click(screen.getByRole("button", { name: "Mention a member" }));
+    expect(await screen.findByRole("button", { name: /^Jo\b/ })).toBeVisible();
+    // Open, it follows profile changes again.
+    act(() =>
+      h.directory.accept([profile(member, { name: "Joanna" }, 1_700_000_001)]),
+    );
+    expect(
+      await screen.findByRole("button", { name: /^Joanna\b/ }),
+    ).toBeVisible();
+  } finally {
+    h.dispose();
+  }
+});
+
+it("redraws a closed agent menu only for its own recipients' profiles", async () => {
+  const agent = keypair();
+  const h = rosterFixture([]);
+  const media = vi.fn((url: string) => url);
+  try {
+    let commits = 0;
+    render(
+      <Profiler id="picker" onRender={() => void commits++}>
+        <MentionPicker
+          session={{ ...h.session, media } as RelaySession}
+          scope="test"
+          channelId="parent"
+          disabled={false}
+          inviteAgents
+          audience={{
+            recipients: [{ pubkey: agent.pubkey, name: "Sol" }],
+            named: false,
+            only: vi.fn(),
+            toggle: vi.fn(),
+          }}
+          select={() => true}
+        />
+      </Profiler>,
+    );
+    const settled = commits;
+    act(() => h.directory.accept(unsignedProfiles(3, "Other ")));
+    expect(commits).toBe(settled);
+    act(() =>
+      h.directory.accept([
+        profile(agent, { name: "Sol", picture: "https://example.org/sol.png" }),
+      ]),
+    );
+    expect(
+      screen.getByRole("button", { name: /Agent/i }).querySelector("img"),
+    ).toHaveAttribute("src", "https://example.org/sol.png");
   } finally {
     h.dispose();
   }

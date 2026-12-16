@@ -7,7 +7,14 @@ import {
   render,
   screen,
 } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  expect,
+  it,
+  type MockInstance,
+  vi,
+} from "vitest";
 import { useState } from "react";
 import {
   SidebarUnread,
@@ -26,8 +33,33 @@ import type { InboxItem } from "../../features/relay/inbox";
 // Real scrolling, clipping and collapsed-section geometry remain browser checks.
 let frameId = 0;
 let frames: Map<number, FrameRequestCallback>;
+function box(element: Element): DOMRect {
+  const html = element as HTMLElement;
+  const top = html.tagName === "NAV" ? 100 : Number(html.dataset.top ?? 0);
+  const height = html.tagName === "NAV" ? 200 : 20;
+  return {
+    top,
+    bottom: top + height,
+    left: 0,
+    right: 240,
+    width: 240,
+    height,
+    x: 0,
+    y: top,
+    toJSON() {},
+  };
+}
+// The engine's report after its own layout: the boxes it computes, which no
+// layout read here forces.
+const observers = new Set<{
+  root: Element;
+  targets: Set<Element>;
+  callback: IntersectionObserverCallback;
+}>();
+let layoutReads: MockInstance<HTMLElement["getBoundingClientRect"]>;
 beforeEach(() => {
   frames = new Map();
+  observers.clear();
   vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
     frames.set(++frameId, callback);
     return frameId;
@@ -40,24 +72,35 @@ beforeEach(() => {
       disconnect() {}
     },
   );
-  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(200);
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
-    function (this: HTMLElement) {
-      const top = this.tagName === "NAV" ? 100 : Number(this.dataset.top ?? 0);
-      const height = this.tagName === "NAV" ? 200 : 20;
-      return {
-        top,
-        bottom: top + height,
-        left: 0,
-        right: 240,
-        width: 240,
-        height,
-        x: 0,
-        y: top,
-        toJSON() {},
-      };
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      state;
+      constructor(
+        callback: IntersectionObserverCallback,
+        options: IntersectionObserverInit,
+      ) {
+        this.state = {
+          root: options.root as Element,
+          targets: new Set<Element>(),
+          callback,
+        };
+        observers.add(this.state);
+      }
+      observe(target: Element) {
+        this.state.targets.add(target);
+      }
+      disconnect() {
+        this.state.targets.clear();
+      }
     },
   );
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(200);
+  layoutReads = vi
+    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockImplementation(function (this: HTMLElement) {
+      return box(this);
+    });
 });
 afterEach(() => {
   cleanup();
@@ -69,6 +112,22 @@ async function measure() {
     const pending = [...frames.values()];
     frames.clear();
     for (const callback of pending) callback(0);
+    for (const observer of observers) {
+      const targets = [...observer.targets];
+      if (!targets.length) continue;
+      observer.targets.clear();
+      observer.callback(
+        targets.map(
+          (target) =>
+            ({
+              target,
+              boundingClientRect: box(target),
+              rootBounds: box(observer.root),
+            }) as IntersectionObserverEntry,
+        ),
+        observer as unknown as IntersectionObserver,
+      );
+    }
   });
 }
 const preview = (name: string): UnreadDmPreview => ({ name });
@@ -162,6 +221,36 @@ it("keeps the visible row in place at the next frame after a burst of row change
   expect(viewportOffset()).toBe(initialOffset + 20);
   await measure();
   expect(viewportOffset()).toBe(initialOffset);
+});
+
+it("follows agent activity in rows without reading layout", async () => {
+  render(
+    <SidebarUnread>
+      {row("busy", 340)}
+      {row("other", 150)}
+    </SidebarUnread>,
+  );
+  await measure();
+  const busy = screen.getByRole("button", { name: "busy" });
+  for (let turn = 0; turn < 5; turn++) {
+    await act(async () => {
+      busy.className = turn % 2 ? "working" : "";
+      busy.dataset.top = String(turn === 4 ? 150 : 340);
+    });
+    await measure();
+  }
+  expect(
+    screen.queryByRole("button", { name: /unread conversation/ }),
+  ).toBeNull();
+  await act(async () => {
+    busy.className = "working";
+    busy.dataset.top = "340";
+  });
+  await measure();
+  expect(
+    screen.getByRole("button", { name: "1 unread conversation below" }),
+  ).toBeVisible();
+  expect(layoutReads).not.toHaveBeenCalled();
 });
 
 it("reveals the heading for an unread chat in a closed Solo workspace", async () => {
