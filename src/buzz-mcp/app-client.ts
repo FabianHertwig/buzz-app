@@ -2,6 +2,7 @@
 // reads through its Agents handle, files are read as its plugin reads them, and
 // memory is read back through the owner's own session, to whom it is
 // encrypted.
+import { relayOrigin } from "../features/communities/destination";
 import type { BuzzClient, Memories, PublishOptions, Template } from "./client";
 import { nativeToolClient } from "../features/agents/tool-operation";
 import { prepareAttachment } from "../features/messages/prepare-attachment";
@@ -102,7 +103,8 @@ export function appClient(
   };
   const handoff = agent.handoff;
   const threadsApart = agent.threadsApart;
-  const isTaskThread = agent.isTaskThread;
+  const routedSubthread = agent.isRoutedSubthread ?? agent.isTaskThread;
+  const quietOwnerMentions = agent.quietOwnerMentions;
   const plugins = agent.plugins;
   const { settings, workspaces } = agent;
   const signal = options.callSignal ?? options.signal;
@@ -250,6 +252,13 @@ export function appClient(
     pubkey: agent.pubkey,
     key: agent.key,
     owner: agent.owner,
+    ...(() => {
+      try {
+        return { communityOrigin: relayOrigin(agent.relay) };
+      } catch {
+        return {};
+      }
+    })(),
     relayAuthor: options.relayAuthor,
     verifiedProfileAuthority:
       options.verifiedProfileAuthority ??
@@ -489,11 +498,20 @@ export function appClient(
           },
         }
       : {}),
-    ...(isTaskThread
-      ? {
-          isTaskThread: (channel: string, root: string) => {
+    ...(routedSubthread
+      ? (() => {
+          const isRoutedSubthread = (channel: string, root: string) => {
             check();
-            return isTaskThread(channel, root);
+            return routedSubthread(channel, root);
+          };
+          return { isRoutedSubthread, isTaskThread: isRoutedSubthread };
+        })()
+      : {}),
+    ...(quietOwnerMentions
+      ? {
+          quietOwnerMentions: (channel: string, root?: string) => {
+            check();
+            return quietOwnerMentions(channel, root);
           },
         }
       : {}),

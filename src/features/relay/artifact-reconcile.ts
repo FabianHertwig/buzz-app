@@ -257,14 +257,33 @@ export async function reconcileArtifactDelta(
   collection: HostArtifactCollection,
   type: string,
   signal: AbortSignal,
-  options: { reportFailure?: boolean } = {},
+  options: {
+    reportFailure?: boolean;
+    recovery?: {
+      state: { rejectedCheckpoint?: string | undefined };
+      admit: (rejected: boolean) => (() => void) | undefined;
+    };
+  } = {},
 ) {
+  // Binding the source can drop progress saved for another query.
+  const refresh = await collection.beginRefresh(sourceFor(type));
   const expected = await collection.checkpoint();
   signal.throwIfAborted();
-  const refresh = await collection.beginRefresh(sourceFor(type));
   let checkpoint = savedCheckpoint(expected);
+  const reset = options.recovery;
+  if (reset && reset.state.rejectedCheckpoint !== checkpoint)
+    reset.state.rejectedCheckpoint = undefined;
+  if (reset?.state.rejectedCheckpoint !== undefined) checkpoint = undefined;
   let recovery = checkpoint === undefined;
+  let release: (() => void) | undefined;
+  const admitFullCapture = () => {
+    if (!reset) return true;
+    signal.throwIfAborted();
+    release = reset.admit(reset.state.rejectedCheckpoint !== undefined);
+    return release !== undefined;
+  };
   try {
+    if (recovery && !admitFullCapture()) return "deferred";
     let next: string;
     while (true) {
       let cursor: string | undefined;
@@ -311,6 +330,11 @@ export async function reconcileArtifactDelta(
           recovery
         )
           throw error;
+        signal.throwIfAborted();
+        // Keep the saved checkpoint for the final compare-and-set. Remember
+        // its refusal before asking for a turn, which can be deferred.
+        if (reset) reset.state.rejectedCheckpoint = checkpoint;
+        if (!admitFullCapture()) return "deferred";
         checkpoint = undefined;
         recovery = true;
       }
@@ -326,6 +350,8 @@ export async function reconcileArtifactDelta(
       },
       signal,
     );
+    if (reset) reset.state.rejectedCheckpoint = undefined;
+    if (recovery) return "full";
   } catch (error) {
     await reportFailure(
       collection,
@@ -335,5 +361,7 @@ export async function reconcileArtifactDelta(
       options.reportFailure === true,
     );
     throw error;
+  } finally {
+    release?.();
   }
 }

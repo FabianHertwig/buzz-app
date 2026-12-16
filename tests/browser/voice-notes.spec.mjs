@@ -110,9 +110,6 @@ async function record(page, { stopWith = "keyboard" } = {}) {
     .poll(() => page.evaluate(() => window.voiceMic.context.currentTime))
     .toBeGreaterThan(0.6); // Real audio frames, not a timer-only fake.
   await expect(page.getByRole("textbox")).toBeVisible();
-  await page.screenshot({
-    path: test.info().outputPath("voice-recording.png"),
-  });
   await expect(
     page.getByRole("button", { name: "Stop recording", exact: true }),
   ).toBeFocused();
@@ -151,7 +148,6 @@ test("record, preview, send and play the chat card with speed and seeking", {
     "src",
     /^\/api\/relay\/media\?/,
   );
-  await page.screenshot({ path: test.info().outputPath("voice-cards.png") });
   await composer
     .getByRole("button", { name: "Play voice note", exact: true })
     .click();
@@ -330,9 +326,6 @@ test("install FFmpeg and retry the recorded note", {
   await record(page, { stopWith: "pointer" });
   const install = page.getByRole("button", { name: /^Install for / });
   await expect(install).toBeVisible();
-  await page.locator("[data-voice-draft]").screenshot({
-    path: test.info().outputPath("install-ffmpeg.png"),
-  });
   await install.click();
   await expect(page.getByText("Installation interrupted.")).toBeVisible();
   const retry = page.getByRole("button", { name: /^Try again for / });
@@ -523,6 +516,30 @@ test("rejects a full attachment draft before opening the microphone", async ({
   expect(uploaded.every((item) => !item.voice)).toBe(true);
 });
 
+test("a lone sent voice note keeps its waveform at a smaller interface size", async ({
+  page,
+}) => {
+  const card = page.locator("[data-sent] > [data-rail-slot]").filter({
+    has: page.getByRole("group", { name: "Voice note", exact: true }),
+  });
+  await expect(card).toHaveCount(1);
+  const bars = () =>
+    card.evaluate((slot) => slot.querySelectorAll("[class*=bar]").length);
+  const before = await bars();
+  // The player picks its bar count from its width; a slot sized to its bars
+  // would feed back and drop a bar per frame.
+  const zoomAndSettle = (zoom) =>
+    page.evaluate(async (value) => {
+      document.documentElement.style.zoom = value;
+      for (let frame = 0; frame < 10; frame++)
+        await new Promise(requestAnimationFrame);
+    }, zoom);
+  await zoomAndSettle("0.8");
+  expect(await bars()).toBe(before);
+  await zoomAndSettle("");
+  expect(await bars()).toBe(before);
+});
+
 test("a draft's link card leads its attachments, each in the small slot", async ({
   page,
 }) => {
@@ -561,7 +578,6 @@ test("a draft's link card leads its attachments, each in the small slot", async 
   expect(chipBox.y).toBe(cardBox.y);
   expect(chipBox.height).toBe(cardBox.height);
   expect(chipBox.width).toBe(cardBox.width);
-  await page.screenshot({ path: test.info().outputPath("draft-rail.png") });
 });
 
 test("link cards that draw after a draft's attachments leave the rail at its start", async ({

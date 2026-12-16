@@ -17,7 +17,7 @@ export class ApiPaused extends ReadError {
 export class ApiNotSent extends Error {}
 export class ApiCapacity extends ApiNotSent {
   constructor() {
-    super("Relay API queue capacity reached");
+    super("Too many relay requests in progress");
     this.name = "ApiCapacity";
   }
 }
@@ -129,8 +129,29 @@ function communityRefusal(
   return { error: refusal.error, denied: true, admission: refusal.admission };
 }
 const MAX_ERROR_BYTES = 4096;
+const MAX_PAUSE_MS = 86401000;
+const AUTHORIZATION_UNAVAILABLE = "authorization unavailable\n";
+const SHARED_ADMISSION_UNAVAILABLE =
+  "rate-limited: shared admission unavailable";
+
+function retryAfterMs(headers: Headers): number | undefined {
+  const value = headers.get("retry-after");
+  if (!value) return;
+  if (/^[0-9]+$/.test(value))
+    return Math.min(Number(value) * 1000, MAX_PAUSE_MS);
+  if (
+    !/^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(
+      value,
+    )
+  )
+    return;
+  const date = Date.parse(value);
+  if (Number.isFinite(date))
+    return Math.min(Math.max(0, date - Date.now()), MAX_PAUSE_MS);
+}
 export const LEGACY_ARTIFACT_VIEW_ERROR =
   'artifact must be "current", "history" or "head"';
+export const RELAY_FILTER_REFUSAL = "invalid filters";
 /** Only a correlated relay quota reason becomes a shared API cooldown. Local
  * broker concurrency 429 and arbitrary response text must not impersonate it. */
 export function apiFailure(status: number, value: unknown): ApiFailure {
@@ -141,6 +162,16 @@ export function apiFailure(status: number, value: unknown): ApiFailure {
   const reason = typeof body.error === "string" ? body.error : "";
   if (status === 400 && reason === LEGACY_ARTIFACT_VIEW_ERROR)
     return { error: reason };
+  // Keep a fixed reason through broker normalization. Relay details can echo
+  // filter values, so do not forward them to callers.
+  if (
+    status === 400 &&
+    (reason === RELAY_FILTER_REFUSAL ||
+      reason.startsWith("invalid filters: ") ||
+      reason === "too many explicit channels" ||
+      reason === "mixed search and non-search filters not supported")
+  )
+    return { error: RELAY_FILTER_REFUSAL };
   if (status === 429 && /^rate-limited: quota exceeded(?:;|$)/.test(reason)) {
     const hint = /^rate-limited: quota exceeded; retry in (\d+)s$/.exec(reason);
     const seconds = hint ? Number(hint[1]) : 60;
@@ -160,7 +191,7 @@ export function apiFailure(status: number, value: unknown): ApiFailure {
     typeof body.retryAfterMs === "number" &&
     Number.isFinite(body.retryAfterMs) &&
     body.retryAfterMs >= 0 &&
-    body.retryAfterMs <= 86401000
+    body.retryAfterMs <= MAX_PAUSE_MS
   )
     return {
       error: new ApiPaused(body.retryAfterMs).message,
@@ -170,11 +201,7 @@ export function apiFailure(status: number, value: unknown): ApiFailure {
     };
   // Never forward arbitrary upstream response text into the browser. These local
   // broker messages are useful; all other bodies get a bounded status summary.
-  const known = [
-    "Query concurrency limit",
-    "Live stream capacity reached",
-    "Relay unreachable",
-  ];
+  const known = ["Live stream capacity reached", "Relay unreachable"];
   // A community's own membership refusal, or one the broker already classified
   // and forwarded as JSON.
   const member = MEMBERSHIP_REFUSALS.get(reason);
@@ -213,12 +240,12 @@ export type FailureReason = (
       "error" | "code" | "requestId" | "denied" | "quota" | "retryAfterMs"
     >
   | undefined;
-/** Consumes one bounded error body; success payloads remain their owner's concern.
- * `reason` may keep an exact, caller-allowed upstream refusal from that body. */
+/** Consumes one bounded error body. `reason` may keep an exact upstream refusal.
+ * `sharedPauseMs` comes from raw relay evidence and stays with the host lane. */
 export async function readApiFailure(
   response: Response,
   reason?: FailureReason,
-): Promise<ApiFailure> {
+): Promise<ApiFailure & { sharedPauseMs?: number }> {
   if (!response.body) return apiFailure(response.status, undefined);
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -238,83 +265,62 @@ export async function readApiFailure(
     try {
       body = JSON.parse(text);
     } catch {
+      if (response.status === 503 && text === AUTHORIZATION_UNAVAILABLE) {
+        const sharedPauseMs = retryAfterMs(response.headers);
+        if (sharedPauseMs !== undefined)
+          return { ...apiFailure(response.status, undefined), sharedPauseMs };
+      }
       return (
         communityRefusal(response.status, text) ??
         apiFailure(response.status, undefined)
       );
     }
     const failure = apiFailure(response.status, body);
+    // Migration-budget refusals reuse this reason and carry `sent: false`.
+    // History shedding can return a generic database error on one query.
+    const sharedPauseMs =
+      response.status === 503 &&
+      failure.sent !== false &&
+      (body as { error?: unknown } | null)?.error ===
+        SHARED_ADMISSION_UNAVAILABLE
+        ? retryAfterMs(response.headers)
+        : undefined;
     const allowed = failure.quota
       ? undefined
       : reason?.(body, response.status, response.headers);
-    return allowed
-      ? {
-          ...failure,
-          ...(typeof allowed === "string" ? { error: allowed } : allowed),
-        }
-      : failure;
+    return {
+      ...failure,
+      ...(typeof allowed === "string" ? { error: allowed } : allowed),
+      ...(sharedPauseMs !== undefined ? { sharedPauseMs } : {}),
+    };
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }
 
-type Ticket = {
-  priority: "foreground" | "background" | "artifact";
-  signal?: AbortSignal | undefined;
-  start(): void;
-  reject(error: Error): void;
-  abort(): void;
-};
-/** Requests one API lane runs at once, like the browser broker's ceiling. */
-export const API_ACTIVE_LIMIT = 10;
-/** One host/principal API lane, bounded like the broker's ten-request ceiling.
- * Available capacity dispatches immediately; only server cooldowns pause starts.
- * Cooldowns reject queued work rather than spending a read's 10s deadline. */
+/** What a prepared request is. Reads are never refused here: the reader bounds
+ * its own jobs, and a refused read would only fail something a person waits on.
+ * Artifact publications may hold all but a few write slots, so a burst of task
+ * writes always leaves a message room. */
+export type ApiWork = "request" | "read" | "artifact";
+/** One host/principal API lane. It sends every request at once: the relay's
+ * own gates and quotas bound load, and the reader orders reads. The lane
+ * shares the relay's quota cooldowns and bounds outstanding signing work. */
 export function createApiAdmission() {
-  const activeLimit = API_ACTIVE_LIMIT;
-  const artifactActiveLimit = 4;
-  const queuedLimit = 128;
-  const artifactQueuedLimit = 120;
+  const preparingLimit = 128;
+  const artifactPreparingLimit = 120;
   let pausedUntil = 0,
     active = 0,
-    activeArtifacts = 0,
     preparing = 0,
+    preparingWrites = 0,
     preparingArtifacts = 0,
     presenceBusy = false,
     presenceNext = 0;
-  const queue: Ticket[] = [];
   const pauseError = () =>
     new ApiPaused(Math.max(0, pausedUntil - performance.now()));
-  const remove = (ticket: Ticket) => {
-    const index = queue.indexOf(ticket);
-    if (index >= 0) queue.splice(index, 1);
-    ticket.signal?.removeEventListener("abort", ticket.abort);
-  };
-  function pump() {
-    if (!queue.length) return;
-    if (performance.now() < pausedUntil) {
-      for (const ticket of [...queue]) {
-        remove(ticket);
-        ticket.reject(pauseError());
-      }
-      return;
-    }
-    while (active < activeLimit && queue.length) {
-      const ticket =
-        queue.find((entry) => entry.priority === "foreground") ??
-        queue.find(
-          (entry) =>
-            entry.priority !== "artifact" ||
-            activeArtifacts < artifactActiveLimit,
-        );
-      if (!ticket) return;
-      remove(ticket);
-      ticket.start();
-    }
-  }
   return {
-    /** Lossy snapshot lease; never consumes ordinary slots or start credit. */
+    /** Lossy snapshot lease, paced apart from ordinary requests. */
     tryPresence() {
       if (
         presenceBusy ||
@@ -328,89 +334,50 @@ export function createApiAdmission() {
       };
     },
     presenceIdle: () => !presenceBusy && performance.now() >= presenceNext,
-    /** Retain bounded ownership across asynchronous auth and its final dispatch.
-     * A cancelled unabortable signer keeps its slot until it settles: repeatedly
-     * cancelling must not admit an unbounded number of outstanding sign prompts. */
+    /** Retain ownership across asynchronous auth and its final dispatch. A
+     * cancelled unabortable write keeps its slot until it settles: repeatedly
+     * cancelling must not admit an unbounded number of outstanding writes. */
     async prepare<T>(
       work: () => Promise<T>,
-      priority: Ticket["priority"] = "foreground",
+      kind: ApiWork = "request",
     ): Promise<T> {
       if (performance.now() < pausedUntil) throw pauseError();
-      const artifact = priority === "artifact";
+      const write = kind !== "read";
+      const artifact = kind === "artifact";
       if (
-        preparing >= queuedLimit ||
-        (artifact && preparingArtifacts >= artifactQueuedLimit)
+        (write && preparingWrites >= preparingLimit) ||
+        (artifact && preparingArtifacts >= artifactPreparingLimit)
       )
         throw new ApiCapacity();
       preparing++;
+      if (write) preparingWrites++;
       if (artifact) preparingArtifacts++;
       try {
         return await work();
       } finally {
         preparing--;
+        if (write) preparingWrites--;
         if (artifact) preparingArtifacts--;
       }
     },
-    idle: () =>
-      !active &&
-      !preparing &&
-      !queue.length &&
-      performance.now() >= pausedUntil,
+    idle: () => !active && !preparing && performance.now() >= pausedUntil,
     pause(milliseconds: number) {
       if (!Number.isFinite(milliseconds) || milliseconds < 0)
         throw new Error("Invalid API pause");
       pausedUntil = Math.max(
         pausedUntil,
-        performance.now() + Math.min(milliseconds, 86401000),
+        performance.now() + Math.min(milliseconds, MAX_PAUSE_MS),
       );
-      pump();
     },
-    run<T>(
-      work: () => Promise<T>,
-      signal?: AbortSignal,
-      priority: Ticket["priority"] = "foreground",
-    ): Promise<T> {
-      if (signal?.aborted) return Promise.reject(signal.reason);
-      if (performance.now() < pausedUntil) return Promise.reject(pauseError());
-      const artifact = priority === "artifact";
-      if (
-        queue.length >= queuedLimit ||
-        (artifact && queue.length >= artifactQueuedLimit)
-      )
-        return Promise.reject(new ApiCapacity());
-      return new Promise((resolve, reject) => {
-        const ticket: Ticket = {
-          priority,
-          signal,
-          start() {
-            active++;
-            if (artifact) activeArtifacts++;
-            const finish = () => {
-              active--;
-              if (artifact) activeArtifacts--;
-              pump();
-            };
-            try {
-              signal?.throwIfAborted();
-              Promise.resolve(work()).then(resolve, reject).finally(finish);
-            } catch (error) {
-              finish();
-              reject(error);
-            }
-          },
-          reject,
-          abort() {
-            remove(ticket);
-            reject(
-              signal?.reason ?? new DOMException("Cancelled", "AbortError"),
-            );
-            pump();
-          },
-        };
-        signal?.addEventListener("abort", ticket.abort, { once: true });
-        queue.push(ticket);
-        pump();
-      });
+    async run<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+      signal?.throwIfAborted();
+      if (performance.now() < pausedUntil) throw pauseError();
+      active++;
+      try {
+        return await work();
+      } finally {
+        active--;
+      }
     },
   };
 }
@@ -421,37 +388,36 @@ export async function admittedApiRequest(
   lane: ReturnType<typeof createApiAdmission>,
   request: () => Promise<Response>,
   signal?: AbortSignal,
-  priority: Ticket["priority"] = "foreground",
   reason?: FailureReason,
   migrationWrite = false,
 ): Promise<Response> {
-  return lane.run(
-    async () => {
-      const response = await request();
-      if (response.ok) return response;
-      const failure = await readApiFailure(response, reason);
-      // The relay adds Retry-After to the migration budget's refusals. The
-      // shared API quota response has no such header, even for a tagged write.
-      if (
-        failure.quota === "api" &&
-        failure.retryAfterMs !== undefined &&
-        !(migrationWrite && response.headers.has("retry-after"))
-      )
-        lane.pause(failure.retryAfterMs);
-      const headers = new Headers(response.headers);
-      headers.delete("content-length");
-      headers.delete("content-encoding");
-      // A 401/403 page that is not the relay's own answer (an edge proxy
-      // while a VPN reconnects) is a gateway failure, not a denial.
-      const status =
-        (response.status === 401 || response.status === 403) && !failure.denied
-          ? 502
-          : response.status;
-      return Response.json(failure, { status, headers });
-    },
-    signal,
-    priority,
-  );
+  return lane.run(async () => {
+    const response = await request();
+    if (response.ok) return response;
+    const { sharedPauseMs, ...failure } = await readApiFailure(
+      response,
+      reason,
+    );
+    if (sharedPauseMs !== undefined) lane.pause(sharedPauseMs);
+    // The relay adds Retry-After to the migration budget's refusals. The
+    // shared API quota response has no such header, even for a tagged write.
+    if (
+      failure.quota === "api" &&
+      failure.retryAfterMs !== undefined &&
+      !(migrationWrite && response.headers.has("retry-after"))
+    )
+      lane.pause(failure.retryAfterMs);
+    const headers = new Headers(response.headers);
+    headers.delete("content-length");
+    headers.delete("content-encoding");
+    // A 401/403 page that is not the relay's own answer (an edge proxy
+    // while a VPN reconnects) is a gateway failure, not a denial.
+    const status =
+      (response.status === 401 || response.status === 403) && !failure.denied
+        ? 502
+        : response.status;
+    return Response.json(failure, { status, headers });
+  }, signal);
 }
 
 /** The optional lane accepts only this bounded presence shape, never a priority hint. */

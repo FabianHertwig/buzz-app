@@ -1,15 +1,20 @@
-import { type Message, parseMessageData } from "./message-data";
+import { type Message, parseMessageDataEnvelope } from "./message-data";
 
 export const CARD_LAYOUT_SCHEMA = "card-layout";
 export const CARD_ICONS = ["pagerduty", "datadog"] as const;
 export const ACCENTS = ["danger", "warning", "success", "neutral"] as const;
 
-const MAX_MESSAGE_DATA = 16 * 1024;
+export const MAX_MESSAGE_DATA = 16 * 1024;
 const MAX_BLOCKS = 20;
 const MAX_URL = 2048;
 
 export type CardIcon = (typeof CARD_ICONS)[number];
 export type Accent = (typeof ACCENTS)[number];
+
+export type UserAction = { id: string; payload: Record<string, unknown> };
+export type ActionItem =
+  | { label: string; url: string }
+  | { label: string; action: UserAction; target: string };
 
 export type CardBlock =
   | {
@@ -27,7 +32,7 @@ export type CardBlock =
     }
   | { type: "context"; items: string[] }
   | { type: "divider" }
-  | { type: "actions"; items: { label: string; url: string }[] };
+  | { type: "actions"; items: ActionItem[] };
 
 export type CardLayout = {
   label?: string | undefined;
@@ -108,7 +113,66 @@ function oneOf<T extends string>(value: unknown, options: readonly T[]) {
   return value as T;
 }
 
-function block(value: unknown): CardBlock | undefined {
+const INCIDENT_ACTIONS: Readonly<Record<string, string>> = {
+  "pagerduty.incident.acknowledge": "Acknowledge",
+  "pagerduty.incident.resolve": "Resolve",
+};
+
+// A button's text comes from the action itself, never from the card, and its
+// target must be the reference the card's only header shows, so a card can't
+// name one operation or incident and submit another.
+function describeAction(
+  action: UserAction,
+): { label: string; target: string } | undefined {
+  const verb = Object.hasOwn(INCIDENT_ACTIONS, action.id)
+    ? INCIDENT_ACTIONS[action.id]
+    : undefined;
+  const { incidentId, ...rest } = action.payload;
+  if (
+    verb &&
+    typeof incidentId === "string" &&
+    /^[A-Za-z0-9]{1,32}$/.test(incidentId) &&
+    Object.keys(rest).length === 0
+  )
+    return { label: verb, target: `#${incidentId}` };
+}
+
+function actionItem(
+  value: unknown,
+  allowUserActions: boolean,
+): ActionItem | undefined {
+  const item = object(
+    value,
+    ["label"],
+    allowUserActions ? ["url", "action", "type"] : ["url"],
+  );
+  const authored = text(item.label, 40);
+  const hasAction = Object.hasOwn(item, "action");
+  if (Object.hasOwn(item, "type") && (item.type !== "button" || !hasAction))
+    fail();
+  if (Object.hasOwn(item, "url") === hasAction) fail();
+  if (!hasAction) return { label: authored, url: link(item.url) };
+  const action = object(item.action, ["id", "payload"]);
+  if (
+    typeof action.id !== "string" ||
+    !/^[a-z][a-z0-9._-]{0,127}$/.test(action.id)
+  )
+    fail();
+  const payload = action.payload;
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload))
+    fail();
+  const described = {
+    id: action.id,
+    payload: payload as Record<string, unknown>,
+  };
+  const description = describeAction(described);
+  return description && { ...description, action: described };
+}
+
+function block(
+  value: unknown,
+  allowUserActions: boolean,
+): CardBlock | undefined {
   const type = (value as { type?: unknown } | null)?.type;
   switch (type) {
     case "header": {
@@ -155,10 +219,9 @@ function block(value: unknown): CardBlock | undefined {
       return { type };
     case "actions": {
       const b = object(value, ["type", "items"]);
-      const items = list(b.items, 5, (entry) => {
-        const action = object(entry, ["label", "url"]);
-        return { label: text(action.label, 40), url: link(action.url) };
-      });
+      const items = list(b.items, 5, (entry) =>
+        actionItem(entry, allowUserActions),
+      ).filter((entry) => entry !== undefined);
       return items.length ? { type, items } : undefined;
     }
     default:
@@ -166,13 +229,26 @@ function block(value: unknown): CardBlock | undefined {
   }
 }
 
-export function validateCardLayout(value: unknown): CardLayout | undefined {
+export function validateCardLayout(
+  value: unknown,
+  version = "1",
+): CardLayout | undefined {
   try {
     const layout = object(value, ["blocks"], ["label", "accent", "settled"]);
     if (!absent(layout.settled) && typeof layout.settled !== "boolean") fail();
-    const blocks = list(layout.blocks, MAX_BLOCKS, block).filter(
-      (entry) => entry !== undefined,
-    );
+    const blocks = list(layout.blocks, MAX_BLOCKS, (entry) =>
+      block(entry, version === "2"),
+    )
+      .filter((entry) => entry !== undefined)
+      .flatMap((entry, _, all): CardBlock[] => {
+        if (entry.type !== "actions") return [entry];
+        const headers = all.filter((b) => b.type === "header");
+        const shown = headers.length === 1 ? headers[0]?.reference : undefined;
+        const items = entry.items.filter(
+          (item) => !("target" in item) || item.target === shown,
+        );
+        return items.length ? [{ ...entry, items }] : [];
+      });
     if (!blocks.length) fail();
     return {
       label: optionalText(layout.label, 80),
@@ -188,6 +264,7 @@ export function validateCardLayout(value: unknown): CardLayout | undefined {
 
 export function parseCardLayout(message: Message): CardLayout | undefined {
   if ((message.messageData?.length ?? 0) > MAX_MESSAGE_DATA) return;
-  const payload = parseMessageData(message, CARD_LAYOUT_SCHEMA);
-  return payload && validateCardLayout(payload);
+  const data = parseMessageDataEnvelope(message, CARD_LAYOUT_SCHEMA);
+  if (data?.version !== "1" && data?.version !== "2") return;
+  return validateCardLayout(data.payload, data.version);
 }

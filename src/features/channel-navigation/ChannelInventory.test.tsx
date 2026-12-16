@@ -1482,7 +1482,7 @@ it("copies a channel link that opens the same channel", async () => {
   await copy();
   expect(await screen.findByText("Link copied.")).toBeInTheDocument();
   const [link] = writeText.mock.calls[0] ?? [];
-  expect(link).toBe("buzz://channel/beta");
+  expect(link).toBe("https://relay.test/open/channel/beta");
   expect(
     buzzLinkTarget(link, {
       viewer: "a".repeat(64),
@@ -1537,11 +1537,15 @@ it("offers DMs a Move conversation menu and relocates them into a saved group", 
     await screen.findByRole("button", { name: "Alice" });
     const row = screen.getByRole("button", { name: "Alice" });
     fireEvent.keyDown(row, { key: "ContextMenu" });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
+    // The home section has no row: nothing is filled and nothing to remove.
     expect(
-      await screen.findByRole("menuitemradio", { name: "Direct messages" }),
-    ).toBeChecked();
-    await screen.findByRole("menuitemradio", { name: "Work" });
+      await screen.findByRole("menuitemradio", { name: "Work" }),
+    ).not.toBeChecked();
+    expect(
+      screen.queryByRole("menuitemradio", { name: "Direct messages" }),
+    ).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /^Remove from/ })).toBeNull();
     fireEvent.click(screen.getByRole("menuitemradio", { name: "Work" }));
     await waitFor(() =>
       expect(write).toHaveBeenCalledWith(
@@ -1560,13 +1564,11 @@ it("offers DMs a Move conversation menu and relocates them into a saved group", 
     fireEvent.keyDown(screen.getByRole("button", { name: "Alice" }), {
       key: "ContextMenu",
     });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
     expect(
       await screen.findByRole("menuitemradio", { name: "Work" }),
     ).toBeChecked();
-    fireEvent.click(
-      screen.getByRole("menuitemradio", { name: "Direct messages" }),
-    );
+    fireEvent.click(screen.getByRole("menuitem", { name: "Remove from Work" }));
     await waitFor(() => {
       expect(
         document.querySelector('[data-sidebar-section="dms"]'),
@@ -1627,7 +1629,7 @@ it("lists forums under Channels and moves them into a saved group", async () => 
       document.querySelector('[data-sidebar-section="forums"]'),
     ).toBeNull();
     fireEvent.keyDown(row, { key: "ContextMenu" });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
     fireEvent.click(await screen.findByRole("menuitemradio", { name: "Work" }));
     await waitFor(() =>
       expect(write).toHaveBeenCalledWith(
@@ -1639,6 +1641,175 @@ it("lists forums under Channels and moves them into a saved group", async () => 
       expect(
         document.querySelector('[data-sidebar-section="group:work"]'),
       ).toContainElement(screen.getByRole("button", { name: "ideas" })),
+    );
+  } finally {
+    preferences.dispose();
+  }
+});
+
+it("files a chat from Move to in sidebar order, with Favorites as its own place", async () => {
+  let saved: SidebarPreferences = {
+    sections: [
+      { id: "alpha-ws", name: "Alpha", order: 0 },
+      { id: "zulu-ws", name: "Zulu", order: 1 },
+    ],
+    // The sidebar shows Zulu above Alpha, so the menu does too.
+    sectionOrder: ["starred", "group:zulu-ws", "group:alpha-ws"],
+    assignments: { beta: "zulu-ws" },
+    starred: [],
+    muted: [],
+  };
+  const write = vi.fn(
+    async (intent: { channelId?: string; sectionId?: string }) => {
+      const { [intent.channelId ?? ""]: _, ...rest } = saved.assignments;
+      saved = {
+        ...saved,
+        assignments: intent.sectionId
+          ? { ...rest, [intent.channelId ?? ""]: intent.sectionId }
+          : rest,
+      };
+      return { sections: saved.sections, assignments: saved.assignments };
+    },
+  );
+  const star = vi.fn(
+    async ({ channelId, starred }: { channelId: string; starred: boolean }) => {
+      const others = saved.starred.filter((id) => id !== channelId);
+      saved = { ...saved, starred: starred ? [...others, channelId] : others };
+      return saved.starred;
+    },
+  );
+  const preferences = createSidebarPreferencesStore({
+    read: async () => saved,
+    available: true,
+    write,
+    writeStar: star,
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries);
+  const user = userEvent.setup();
+  const openMoveTo = async () => {
+    fireEvent.keyDown(await screen.findByRole("button", { name: "beta" }), {
+      key: "ContextMenu",
+    });
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
+    return screen.findByRole("menu", { name: "Move beta to workspace" });
+  };
+  const choices = (menu: HTMLElement) =>
+    within(menu)
+      .getAllByRole("menuitemradio")
+      .map((item) => item.textContent);
+  try {
+    render(h.view("alpha"));
+    let menu = await openMoveTo();
+    expect(choices(menu)).toEqual(["Favorites", "Zulu", "Alpha"]);
+    expect(
+      within(menu).getByRole("menuitemradio", { name: "Zulu" }),
+    ).toBeChecked();
+    // Choosing where it already is changes nothing.
+    fireEvent.click(within(menu).getByRole("menuitemradio", { name: "Zulu" }));
+    expect(write).not.toHaveBeenCalled();
+    expect(star).not.toHaveBeenCalled();
+    await user.keyboard("{Escape}{Escape}");
+
+    menu = await openMoveTo();
+    fireEvent.click(
+      within(menu).getByRole("menuitemradio", { name: "Favorites" }),
+    );
+    await waitFor(() => expect(saved.starred).toEqual(["beta"]));
+
+    // A favorite shows only in Favorites: no workspace is filled, and the one
+    // way out is Remove from Favorites.
+    menu = await openMoveTo();
+    expect(
+      within(menu).getByRole("menuitemradio", { name: "Favorites" }),
+    ).toBeChecked();
+    expect(
+      within(menu).getByRole("menuitemradio", { name: "Zulu" }),
+    ).not.toBeChecked();
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .filter((item) => item.textContent?.startsWith("Remove from"))
+        .map((item) => item.textContent),
+    ).toEqual(["Remove from Favorites"]);
+
+    // Picking the workspace it was in underneath moves it back there.
+    fireEvent.click(within(menu).getByRole("menuitemradio", { name: "Zulu" }));
+    await waitFor(() => expect(saved.starred).toEqual([]));
+    expect(saved.assignments).toEqual({ beta: "zulu-ws" });
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-sidebar-section="group:zulu-ws"]'),
+      ).toContainElement(screen.getByRole("button", { name: "beta" })),
+    );
+
+    menu = await openMoveTo();
+    fireEvent.click(
+      within(menu).getByRole("menuitemradio", { name: "Favorites" }),
+    );
+    await waitFor(() => expect(saved.starred).toEqual(["beta"]));
+    menu = await openMoveTo();
+    fireEvent.click(
+      within(menu).getByRole("menuitem", { name: "Remove from Favorites" }),
+    );
+    await waitFor(() => expect(saved.starred).toEqual([]));
+    // Leaving Favorites returns the chat to the workspace it came from.
+    expect(saved.assignments).toEqual({ beta: "zulu-ws" });
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-sidebar-section="group:zulu-ws"]'),
+      ).toContainElement(screen.getByRole("button", { name: "beta" })),
+    );
+  } finally {
+    preferences.dispose();
+  }
+});
+
+it("sends a favorite home from Remove from Favorites when its workspace is gone", async () => {
+  let saved: SidebarPreferences = {
+    sections: [{ id: "work", name: "Work", order: 0 }],
+    assignments: { beta: "deleted" },
+    starred: ["beta"],
+    muted: [],
+  };
+  const write = vi.fn(async () => ({
+    sections: saved.sections,
+    assignments: {},
+  }));
+  const star = vi.fn(
+    async ({ channelId, starred }: { channelId: string; starred: boolean }) => {
+      const others = saved.starred.filter((id) => id !== channelId);
+      saved = { ...saved, starred: starred ? [...others, channelId] : others };
+      return saved.starred;
+    },
+  );
+  const preferences = createSidebarPreferencesStore({
+    read: async () => saved,
+    available: true,
+    write,
+    writeStar: star,
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries);
+  const user = userEvent.setup();
+  try {
+    render(h.view("alpha"));
+    fireEvent.keyDown(await screen.findByRole("button", { name: "beta" }), {
+      key: "ContextMenu",
+    });
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Remove from Favorites" }),
+    );
+    await waitFor(() => expect(saved.starred).toEqual([]));
+    expect(write).not.toHaveBeenCalledWith(
+      expect.objectContaining({ sectionId: expect.anything() }),
+      expect.anything(),
+    );
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-sidebar-section="starred"]'),
+      ).not.toContainElement(screen.queryByRole("button", { name: "beta" })),
     );
   } finally {
     preferences.dispose();
@@ -1857,6 +2028,35 @@ it.each([
   }
 });
 
+it("keeps the unsent draft cue on a focused New chat tile in an icon card", async () => {
+  const preferences = createSidebarPreferencesStore({
+    read: async () => ({
+      sections: [],
+      assignments: {},
+      starred: ["alpha"],
+      muted: [],
+    }),
+    available: true,
+    write: async () => ({ sections: [], assignments: {} }),
+    writeStar: async () => [],
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries);
+  const scope = h.snapshot.scope;
+  assert.exists(scope);
+  writeView(scope, "solo:starred:new-draft", "Unsent idea");
+  writeView(scope, "sidebar:card-display", { starred: "icons" });
+  try {
+    render(h.view("beta"));
+    const draft = await screen.findByRole("button", { name: "New chat" });
+    act(() => draft.focus());
+    await screen.findByRole("tooltip");
+    expect(draft).toHaveAccessibleDescription(/unsent draft/i);
+  } finally {
+    preferences.dispose();
+  }
+});
+
 it("keeps Huddle rooms out of the sidebar before and after metadata arrives", async () => {
   const h = fixture();
   const relay = keypair(),
@@ -2021,7 +2221,7 @@ it("rejects a deferred header Create section after its navigation origin retires
     ),
   );
   await user.click(screen.getByRole("button", { name: "Channel actions" }));
-  await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+  await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
   const create = await screen.findByRole("menuitem", { name: "Create new…" });
   // Hold only the deferred handoff after the menu is ready, not a timing delay.
   const frames: FrameRequestCallback[] = [];
@@ -2109,7 +2309,7 @@ it("offers only Copy link for a not-joined preview, keeping sidebar actions for 
   expect(
     screen.getByRole("menuitem", { name: "View channel details" }),
   ).toBeVisible();
-  expect(screen.queryByRole("menuitem", { name: "Move to…" })).toBeNull();
+  expect(screen.queryByRole("menuitem", { name: "Move to" })).toBeNull();
   expect(screen.queryByRole("menuitem", { name: "Mute" })).toBeNull();
   expect(screen.queryByRole("menuitem", { name: /^Mark as/ })).toBeNull();
   await user.keyboard("{Escape}");
@@ -2117,7 +2317,7 @@ it("offers only Copy link for a not-joined preview, keeping sidebar actions for 
   mounted.rerender(header({ ...preview, viewerRole: "guest" }));
   await user.click(screen.getByRole("button", { name: "Channel actions" }));
   expect(
-    await screen.findByRole("menuitem", { name: "Move to…" }),
+    await screen.findByRole("menuitem", { name: "Move to" }),
   ).toBeVisible();
   expect(screen.getByRole("menuitem", { name: "Mute" })).toBeVisible();
   expect(
@@ -2157,7 +2357,7 @@ it("gates all creation entry points while uncertain creation reconciles, preserv
     render(h.view("alpha"));
     const row = await screen.findByRole("button", { name: "beta" });
     fireEvent.keyDown(row, { key: "ContextMenu" });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
     expect(
       await screen.findByRole("menuitem", { name: "Create new…" }),
     ).toHaveAttribute("aria-disabled", "true");
@@ -4539,7 +4739,7 @@ it("restores saved scroll and completes focus recovery when the Team source thro
     const user = userEvent.setup();
     row.focus();
     fireEvent.keyDown(row, { key: "ContextMenu" });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "Create new…" }),
     );
@@ -4756,6 +4956,9 @@ it("keeps active Team drags out of the Solo row context", async () => {
   expect(screen.getByText("Solo: idle")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Solo probe row" })).toBeVisible();
   fireEvent.pointerUp(document);
+  // dnd-kit swallows clicks for 50 ms after a drag ends; let it clear before
+  // the next test clicks a channel row.
+  await act(() => new Promise((resolve) => setTimeout(resolve, 60)));
 });
 
 it("selects a channel row whose click drifts, and moves it only on a longer pull", async () => {
@@ -4832,7 +5035,7 @@ it("keeps create-and-move focus pending until the new group slot commits", async
     const row = await screen.findByRole("button", { name: "beta" });
     row.focus();
     fireEvent.keyDown(row, { key: "ContextMenu" });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "Create new…" }),
     );
@@ -5147,7 +5350,7 @@ it("adds a plugin's row menu items after Mute, with their icons, waiting while t
 });
 
 it.each(["row", "header"] as const)(
-  "omits a plugin menu item whose icon throws from the %s menu, keeping the sidebar and the other items",
+  "keeps Mute usable and restores focus in the %s menu when a grouped plugin icon throws",
   async (menu) => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const preferences = createSidebarPreferencesStore({
@@ -5158,7 +5361,7 @@ it.each(["row", "header"] as const)(
         muted: [],
       }),
       available: true,
-      writeMute: async () => [],
+      writeMute: async () => ["alpha"],
     });
     try {
       await preferences.queries.ensure();
@@ -5169,18 +5372,27 @@ it.each(["row", "header"] as const)(
         undefined,
         rowRegistry({
           version: 1,
-          id: "icons",
+          id: "snooze",
           menuItems: () => [
             {
               id: "broken",
               label: "Broken icon",
               icon: <BrokenRow />,
+              group: [{ id: "notifications", label: "Other title" }],
+              onSelect: () => {},
+            },
+            {
+              id: "hour",
+              label: "Snooze for an hour",
+              icon: <svg />,
+              group: [{ id: "notifications", label: "Snooze" }],
               onSelect: () => {},
             },
             {
               id: "healthy",
               label: "Healthy item",
               icon: <svg />,
+              group: [{ id: "notifications", label: " " }],
               onSelect: () => {},
             },
           ],
@@ -5199,20 +5411,32 @@ it.each(["row", "header"] as const)(
       );
       const user = userEvent.setup();
       const row = await screen.findByRole("button", { name: "alpha" });
-      if (menu === "row") fireEvent.keyDown(row, { key: "ContextMenu" });
-      else
-        await user.click(
-          screen.getByRole("button", { name: "Channel actions" }),
-        );
+      const header = screen.getByRole("button", { name: "Channel actions" });
+      const opener = { row, header }[menu];
+      if (menu === "row") fireEvent.keyDown(opener, { key: "ContextMenu" });
+      else await user.click(opener);
       expect(
         await screen.findByRole("menuitem", { name: "Healthy item" }),
       ).toBeVisible();
-      expect(screen.getByRole("menuitem", { name: "Mute" })).toBeVisible();
+      expect(screen.queryByRole("menuitem", { name: "Mute" })).toBeNull();
+      screen.getByRole("menuitem", { name: "Notifications" }).focus();
+      await user.keyboard("{ArrowRight}");
+      const notifications = await screen.findByRole("menu", {
+        name: "Notifications for alpha",
+      });
       expect(
-        screen.queryByRole("menuitem", { name: "Broken icon" }),
-      ).toBeNull();
-      await user.keyboard("{Escape}");
-      for (const name of ["alpha", "beta", "gamma"])
+        within(notifications)
+          .getAllByRole("menuitem")
+          .map((item) => item.textContent),
+      ).toEqual(["Mute", "Snooze for an hour"]);
+      within(notifications).getByRole("menuitem", { name: "Mute" }).focus();
+      await user.keyboard("{Enter}");
+      await waitFor(() =>
+        expect(preferences.queries.snapshot().data?.muted).toEqual(["alpha"]),
+      );
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      await waitFor(() => expect(opener).toHaveFocus());
+      for (const name of [/^alpha/, "beta", "gamma"])
         expect(screen.getByRole("button", { name })).toBeInTheDocument();
       expect(screen.queryByRole("alert")).toBeNull();
     } finally {
@@ -5221,6 +5445,198 @@ it.each(["row", "header"] as const)(
     }
   },
 );
+
+it("combines nested groups across plugins by parent path, flattens singletons and invalid paths, and restores focus", async () => {
+  const user = userEvent.setup();
+  const downloaded: string[] = [];
+  const registry = rowRegistry(
+    {
+      version: 1,
+      id: "files",
+      menuItems: () => [
+        {
+          id: "broken",
+          label: "Broken icon",
+          icon: <BrokenRow />,
+          group: [
+            { id: "export", label: "Export" },
+            { id: "formats", label: "Formats" },
+          ],
+          onSelect: () => {},
+        },
+        {
+          id: "text",
+          label: "Text file",
+          icon: <svg />,
+          group: [
+            { id: "export", label: "Export" },
+            { id: "formats", label: "Formats" },
+          ],
+          onSelect: () => {},
+        },
+        {
+          id: "summary",
+          label: "Summary",
+          icon: <svg />,
+          group: [
+            { id: "export", label: "Export" },
+            { id: "only-one", label: "Only one" },
+          ],
+          onSelect: () => {},
+        },
+        {
+          id: "pin",
+          label: "Pin channel",
+          icon: <svg />,
+          group: [{ id: "files.pin", label: "Pin" }],
+          onSelect: () => {},
+        },
+        {
+          id: "bad-nested",
+          label: "Invalid nested",
+          icon: <svg />,
+          group: [
+            { id: "export", label: "Export" },
+            { id: "bad", label: " " },
+          ],
+          onSelect: () => {},
+        },
+        ...["email", "link"].map((id) => ({
+          id,
+          label: id,
+          icon: <BrokenRow />,
+          group: [{ id: "share", label: "Share" }],
+          onSelect: () => {},
+        })),
+        {
+          id: "archive-csv",
+          label: "Archive CSV",
+          icon: <svg />,
+          group: [
+            { id: "archive", label: "Archive" },
+            { id: "formats", label: "Archive formats" },
+          ],
+          onSelect: () => {},
+        },
+        {
+          id: "archive-json",
+          label: "Archive JSON",
+          icon: <svg />,
+          group: [
+            { id: "archive", label: "Archive" },
+            { id: "formats", label: "Archive formats" },
+          ],
+          onSelect: () => {},
+        },
+      ],
+    },
+    {
+      version: 1,
+      id: "calendar",
+      menuItems: (row) => [
+        {
+          id: "events",
+          label: "Calendar events",
+          icon: <svg />,
+          group: [
+            { id: "export", label: "Download" },
+            { id: "formats", label: "File types" },
+          ],
+          onSelect: () => {
+            downloaded.push(row.id);
+          },
+        },
+      ],
+    },
+  );
+  const h = fixture(undefined, "ready", undefined, undefined, registry);
+  render(h.view("alpha"), {
+    onCaughtError(error) {
+      if (!(error instanceof Error && error.message === "broken child"))
+        throw error;
+    },
+  });
+  const row = await screen.findByRole("button", { name: "alpha" });
+  fireEvent.keyDown(row, { key: "ContextMenu" });
+  const exportTrigger = await screen.findByRole("menuitem", { name: "Export" });
+  expect(screen.queryByRole("menuitem", { name: "Share" })).toBeNull();
+  const items = screen.getAllByRole("menuitem");
+  expect(items[items.indexOf(exportTrigger) + 1]).toHaveAccessibleName(
+    "Pin channel",
+  );
+  expect(items[items.indexOf(exportTrigger) + 2]).toHaveAccessibleName(
+    "Invalid nested",
+  );
+  expect(items[items.indexOf(exportTrigger) + 3]).toHaveAccessibleName(
+    "Archive",
+  );
+
+  // Same child group id ("formats") under a second parent stays separate.
+  const archiveTrigger = screen.getByRole("menuitem", { name: "Archive" });
+  archiveTrigger.focus();
+  await user.keyboard("{ArrowRight}");
+  const archivePopup = await screen.findByRole("menu", {
+    name: "Archive for alpha",
+  });
+  expect(
+    within(archivePopup)
+      .getAllByRole("menuitem")
+      .map((item) => item.textContent),
+  ).toEqual(["Archive formats"]);
+  within(archivePopup)
+    .getByRole("menuitem", { name: "Archive formats" })
+    .focus();
+  await user.keyboard("{ArrowRight}");
+  const archiveFormats = await screen.findByRole("menu", {
+    name: "Archive formats for alpha",
+  });
+  expect(
+    within(archiveFormats)
+      .getAllByRole("menuitem")
+      .map((item) => item.textContent),
+  ).toEqual(["Archive CSV", "Archive JSON"]);
+  await user.keyboard("{ArrowLeft}");
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("menu", { name: "Archive formats for alpha" }),
+    ).toBeNull(),
+  );
+  await user.keyboard("{ArrowLeft}");
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("menu", { name: "Archive for alpha" }),
+    ).toBeNull(),
+  );
+
+  // First parent combines cross-plugin nested group and flattens singleton child.
+  exportTrigger.focus();
+  await user.keyboard("{ArrowRight}");
+  const exportPopup = await screen.findByRole("menu", {
+    name: "Export for alpha",
+  });
+  expect(
+    within(exportPopup)
+      .getAllByRole("menuitem")
+      .map((item) => item.textContent),
+  ).toEqual(["Formats", "Summary"]);
+  within(exportPopup).getByRole("menuitem", { name: "Formats" }).focus();
+  await user.keyboard("{ArrowRight}");
+  const formatsPopup = await screen.findByRole("menu", {
+    name: "Formats for alpha",
+  });
+  expect(
+    within(formatsPopup)
+      .getAllByRole("menuitem")
+      .map((item) => item.textContent),
+  ).toEqual(["Text file", "Calendar events"]);
+  within(formatsPopup)
+    .getByRole("menuitem", { name: "Calendar events" })
+    .focus();
+  await user.keyboard("{Enter}");
+  expect(downloaded).toEqual(["alpha"]);
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  await waitFor(() => expect(row).toHaveFocus());
+});
 
 it("gives a Solo row's plugin menu items the same section key as its render", async () => {
   const keys = vi.fn();
@@ -5463,7 +5879,7 @@ it("keeps a channel just moved into an Active card shown and focused until focus
     render(h.view("gamma"));
     const row = await screen.findByRole("button", { name: "alpha" });
     fireEvent.keyDown(row, { key: "ContextMenu" });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
     fireEvent.click(
       await screen.findByRole("menuitemradio", { name: "Laptop" }),
     );

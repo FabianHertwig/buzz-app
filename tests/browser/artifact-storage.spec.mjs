@@ -1,35 +1,146 @@
-import { fileURLToPath } from "node:url";
-import { test as base, expect } from "./playwright-test.mjs";
-import { createServer } from "./vite-server.mjs";
+import { test as base, expect } from "./source-fixture.mjs";
 
 const test = base.extend({
-  storageUrl: [
-    async ({ browserName }, use) => {
-      if (!["chromium", "webkit"].includes(browserName))
-        throw new Error("Unsupported storage test engine");
-      const server = await createServer({
-        root: fileURLToPath(new URL("../../", import.meta.url)),
-        configFile: false,
-        envDir: false,
-        logLevel: "error",
-        server: { host: "127.0.0.1", port: 0 },
-      });
-      await server.listen();
-      try {
-        await use(
-          `${server.resolvedUrls.local[0]}tests/fixtures/artifact-storage.html`,
-        );
-      } finally {
-        await server.close();
-      }
-    },
-    { scope: "worker" },
-  ],
+  storageUrl: async ({ browserName, sourceOrigin }, use) => {
+    if (!["chromium", "webkit"].includes(browserName))
+      throw new Error("Unsupported test engine");
+    await use(`${sourceOrigin}/tests/fixtures/artifact-storage.html`);
+  },
 });
 async function open(page, url) {
   await page.goto(url);
   await page.waitForFunction(() => !!window.artifactTest);
 }
+
+test("separates result access from storage callback work in snapshots", async ({
+  page,
+  storageUrl,
+}) => {
+  await open(page, storageUrl);
+  const evidence = await page.evaluate(async () => {
+    const { runtimePerformance } = await import(
+      "/src/features/developer/runtime-performance.ts"
+    );
+    const { purgeArtifactStorage } = await import(
+      "/src/features/artifact-storage/store.ts"
+    );
+    let clock = 0;
+    const writer = window.artifactTest.open("viewer", "relay", "test", {
+      project({ record }) {
+        clock += 5;
+        return [{ index: "all", value: "", order: record.id }];
+      },
+    });
+    await writer.importBatch({
+      records: [{ id: "task", local: { title: "saved" } }],
+    });
+    const reader = window.artifactTest.open();
+    await reader.get("task");
+    for (const viewer of ["purge-off-viewer", "purge-on-viewer"]) {
+      const disposable = window.artifactTest.open(viewer);
+      await disposable.importBatch({ records: [{ id: "old", local: {} }] });
+    }
+
+    const getters = [
+      [IDBRequest.prototype, "result"],
+      [IDBCursor.prototype, "primaryKey"],
+      [IDBCursorWithValue.prototype, "value"],
+    ].map(([prototype, key]) => ({
+      prototype,
+      key,
+      descriptor: Object.getOwnPropertyDescriptor(prototype, key),
+    }));
+    const now = performance.now;
+    let clockReads = 0;
+    let reads = { result: 0, primaryKey: 0, value: 0 };
+    performance.now = () => {
+      clockReads++;
+      return clock;
+    };
+    for (const { prototype, key, descriptor } of getters) {
+      Object.defineProperty(prototype, key, {
+        ...descriptor,
+        get() {
+          const value = descriptor.get.call(this);
+          // Database opens are outside artifact request timing.
+          if (!(this instanceof IDBOpenDBRequest)) {
+            reads[key]++;
+            clock++;
+          }
+          return value;
+        },
+      });
+    }
+    const lifetime = new AbortController();
+    try {
+      async function readAndNotify(pinned) {
+        const changed = new Promise((resolve) => {
+          const stop = reader.subscribeChanges((change) => {
+            clock += 3;
+            stop();
+            resolve(change);
+          });
+        });
+        await writer.preferences.update("task", () => ({ pinned }));
+        const stored = await reader.page({ index: "all", value: "" });
+        const known = await reader.knownIds({});
+        return { stored, known, change: await changed };
+      }
+
+      await readAndNotify(false);
+      await purgeArtifactStorage("purge-off-viewer", "relay");
+      const off = { clockReads, reads };
+      const subscribe = () => () => {};
+      const started = await runtimePerformance.capture(1000, subscribe, [], {
+        hold: { ms: 60000, lifetime: lifetime.signal },
+      });
+      reads = { result: 0, primaryKey: 0, value: 0 };
+      const { stored, known, change } = await readAndNotify(true);
+      await purgeArtifactStorage("purge-on-viewer", "relay");
+      const report = await runtimePerformance.capture(1000, subscribe, [], {
+        holdId: started.nextHold.id,
+      });
+      return { off, reads, stored, known, change, report };
+    } finally {
+      lifetime.abort();
+      performance.now = now;
+      for (const { prototype, key, descriptor } of getters)
+        Object.defineProperty(prototype, key, descriptor);
+    }
+  });
+  expect(evidence.off.reads.result).toBeGreaterThan(0);
+  expect(evidence.off.reads.primaryKey).toBeGreaterThan(0);
+  expect(evidence.off.reads.value).toBeGreaterThan(0);
+  expect(evidence.off.clockReads).toBe(0);
+  expect(evidence.stored.entries[0].preference).toEqual({ pinned: true });
+  expect(evidence.known.ids).toEqual(["task"]);
+  expect(evidence.change).toEqual({ ids: ["task"] });
+  expect(evidence.report.missing).not.toContain("storage.result");
+  expect(evidence.report.missing).not.toContain("storage.callback");
+  expect(evidence.report.missing).toEqual(
+    expect.arrayContaining([
+      "storage.relayCache",
+      "storage.artifactTransactionLifecycle",
+      "storage.artifactPublication",
+    ]),
+  );
+  expect(evidence.reads.primaryKey).toBeGreaterThan(0);
+  expect(evidence.reads.value).toBeGreaterThan(0);
+  const resultReads =
+    evidence.reads.result + evidence.reads.primaryKey + evidence.reads.value;
+  expect(evidence.report.timeLedger).toMatchObject({
+    valid: true,
+    groups: {
+      "idb.result": {
+        count: resultReads,
+        selfMs: resultReads,
+      },
+      "idb.next": { selfMs: 5 },
+      "idb.broadcast": { count: 1 },
+      "idb.notify": { selfMs: 3 },
+    },
+  });
+});
 
 // Real IndexedDB completion, restart and BroadcastChannel cannot be proved in a DOM emulator.
 test("commits across windows and survives offline restart with isolated scopes", async ({
@@ -1736,6 +1847,112 @@ test("upgrades across windows and rejects stale writes and refresh completion", 
       };
     }),
   ).toEqual({ preference: null, checkpoint: null });
+});
+
+test("continues relay sync after a projection upgrade and starts over for a new query", async ({
+  page,
+  storageUrl,
+}) => {
+  await open(page, storageUrl);
+  const result = await page.evaluate(async () => {
+    const reads = [];
+    const upsert = (id) => ({
+      type: "upsert",
+      artifactId: id,
+      event: {
+        id: `revision-${id}`,
+        pubkey: "a".repeat(64),
+        created_at: 1,
+        sig: "",
+        kind: 45010,
+        content: "{}",
+        tags: [
+          ["ar", "1"],
+          ["d", id],
+          ["h", "channel"],
+          ["type", "test.task"],
+          ["op", "create"],
+        ],
+      },
+    });
+    const reader = (changes, checkpoint) => ({
+      async delta(_query, position) {
+        reads.push({ delta: position });
+        return {
+          startedAt: "2026-12-01T00:00:00.000001Z",
+          overlapSeconds: 120,
+          changes,
+          nextCursor: null,
+          checkpoint,
+        };
+      },
+      async current(_query, artifactIds) {
+        reads.push({ current: artifactIds });
+        return { startedAt: "2026-12-01T00:00:00.000002Z", changes: [] };
+      },
+    });
+    const sync = (collection, checkpoint) =>
+      window.artifactTest
+        .reconcile(
+          reader([upsert("task")], checkpoint),
+          collection,
+          "test.task",
+          new AbortController().signal,
+        )
+        .then(
+          () => "synced",
+          (e) => e.message,
+        );
+    const byChannel = {
+      version: 2,
+      project: ({ record }) => [
+        { index: "channel", value: record.channelId ?? "", order: record.id },
+      ],
+    };
+    const open = (owner, overrides) =>
+      window.artifactTest.open("viewer", "relay", owner, overrides);
+
+    await sync(open("kept"), "first");
+    reads.length = 0;
+    const upgraded = open("kept", byChannel);
+    await sync(upgraded, "second");
+    const kept = reads.splice(0);
+    const page = await upgraded.page({ index: "channel", value: "channel" });
+
+    const moved = open("moved");
+    const old = await moved.beginRefresh("old query");
+    await moved.completeRefresh(old, {
+      expected: null,
+      next: JSON.stringify({ protocol: "incremental-v1", checkpoint: "old" }),
+    });
+    const strict = await sync(moved, "unused");
+    reads.length = 0;
+    const rebound = open("moved", byChannel);
+    await sync(rebound, "rebound");
+    return {
+      kept,
+      keptCheckpoint: await upgraded.checkpoint(),
+      page: page.entries.map((entry) => entry.record.id),
+      strict,
+      rebound: reads,
+      reboundCheckpoint: await rebound.checkpoint(),
+      confirmed: await rebound.beginRefresh("old query").then(
+        () => "unexpected",
+        (e) => e.message,
+      ),
+    };
+  });
+  const progress = (checkpoint) =>
+    JSON.stringify({ protocol: "incremental-v1", checkpoint });
+  expect(result).toEqual({
+    kept: [{ delta: { checkpoint: "first" } }],
+    keptCheckpoint: progress("second"),
+    page: ["task"],
+    strict: "Artifact collection query changed",
+    rebound: [{ delta: {} }, { current: ["task"] }],
+    reboundCheckpoint: progress("rebound"),
+    confirmed: "Artifact collection query changed",
+  });
 });
 
 test("purges one identity and relay across collections", async ({

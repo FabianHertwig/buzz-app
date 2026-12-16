@@ -73,9 +73,11 @@ import { createMediaSeek, type MediaSeek } from "./collapsed-media";
 import type { DetailsState } from "./DetailsMessage";
 import { MessageRow, type MessageLinkOrigin } from "./MessageRow";
 import { findMessageRenderer } from "../conversation/MessageBody";
+import { TargetOpenerProvider } from "../conversation/opener";
 import { MessageContextMenus } from "./MessageActionBar";
 import {
   continuesMessageGroup,
+  liveAgentsStackWithPrevious,
   publicMessageNeighbor,
   ownsSurface,
 } from "./message-grouping";
@@ -157,7 +159,8 @@ export type ThreadPanelProps = {
   headerActions?: ReactNode | undefined;
   /** Saved drafts may compose only against a verified matching root. */
   requireReadyRoot?: boolean | undefined;
-  onDraftSaved?: (() => void) | undefined;
+  /** The composer cleaned up a sent draft; see MessageComposer's. */
+  onDraftSaved?: ((sent: string | undefined) => void) | undefined;
   /** The hosting preview may track delivery of this exact outgoing message. */
   onSend?: ((id: string) => void) | undefined;
   active?: boolean | undefined;
@@ -726,6 +729,8 @@ function OwnedThreadPanel({
       unreadRequest={unreadRequest}
       requireReadyRoot={requireReadyRoot}
       subthreadId={subthreadId}
+      sourceThreadId={sourceThreadId}
+      threadRootId={threadRootId}
       onDraftSaved={onDraftSaved}
       onSend={onSend}
       onResolvedRoot={onResolvedRoot}
@@ -768,6 +773,8 @@ function ThreadMessages({
   unreadRequest,
   requireReadyRoot,
   subthreadId,
+  sourceThreadId,
+  threadRootId,
   onDraftSaved,
   onSend,
   selectionFailure,
@@ -777,6 +784,8 @@ function ThreadMessages({
   intro?: ReactNode;
   trailing?: ThreadPanelProps["trailing"];
   subthreadId?: string | undefined;
+  sourceThreadId?: ThreadPanelProps["sourceThreadId"];
+  threadRootId?: ThreadPanelProps["threadRootId"];
   onResolvedRoot?: ThreadPanelProps["onResolvedRoot"];
   /** A route to this reader is on its way: until it lands, a reader not yet
    * shown stays hidden and unread rather than showing a place the route
@@ -842,6 +851,13 @@ function ThreadMessages({
     session.channels,
     channelId,
     (listed) => (listed ?? session.channels?.get?.(channelId))?.joinRole,
+  );
+  const canBroadcast = useListedChannel(
+    session.channels,
+    channelId,
+    (channel) =>
+      !channel?.huddle &&
+      (channel?.channelType === "stream" || channel?.channelType === "forum"),
   );
   const [joinNoticeHeight, setJoinNoticeHeight] = useState(0);
   const [joining, setJoining] = useState(false);
@@ -972,8 +988,18 @@ function ThreadMessages({
     session.agentChoices.snapshot,
     session.agentChoices.snapshot,
   );
+  // Only this level seeds the reply box: the root and the replies directly
+  // under it. A branch's nested replies are its own level, as on mobile, even
+  // before their parent's page loads.
+  const levelRows = useMemo(() => {
+    const root = snapshot.root;
+    const level = snapshot.replies.filter(
+      (row) => !row.replyParentId || row.replyParentId === root?.id,
+    );
+    return root ? [root, ...level] : level;
+  }, [snapshot.root, snapshot.replies]);
   // Remembered agents follow the viewer's latest message here, not the root.
-  // Before the viewer writes, a thread that only one of their own agents has
+  // Before the viewer writes, a level that only one of their own agents has
   // written in is addressed to that agent; any other author ends that. Rows
   // resumed from a closed view, or missing older pages, may not be the whole
   // thread, so they never seed it. Keyed by the root, so the agent's next
@@ -981,7 +1007,9 @@ function ThreadMessages({
   // first page lands: the seeded root is not yet the thread.
   const threadSeed = useMemo(() => {
     if (snapshot.status !== "ready") return undefined;
-    const own = rows.filter((row) => row.authorId === session.viewer).at(-1);
+    const own = levelRows
+      .filter((row) => row.authorId === session.viewer)
+      .at(-1);
     const root = snapshot.root;
     if (
       own ||
@@ -991,7 +1019,7 @@ function ThreadMessages({
       snapshot.resumed
     )
       return own;
-    return rows.every((row) => row.authorId === root.authorId) &&
+    return levelRows.every((row) => row.authorId === root.authorId) &&
       agentChoices.identities.some(
         (choice) => choice.pubkey === root.authorId && !choice.deleting,
       )
@@ -1003,7 +1031,7 @@ function ThreadMessages({
     snapshot.canLoadMore,
     snapshot.limited,
     snapshot.resumed,
-    rows,
+    levelRows,
     session.viewer,
     agentChoices,
   ]);
@@ -1850,7 +1878,7 @@ function ThreadMessages({
     !!lastMessage &&
     !lastMessage.membership &&
     lastMessage.audience !== "agents" &&
-    lastMessage.authorId === liveAgents[0];
+    liveAgentsStackWithPrevious(liveAgents, lastMessage.authorId);
   const hasMediaComments =
     (snapshot.root?.replyCount ?? 0) > 0 ||
     snapshot.replies.length > 0 ||
@@ -1860,7 +1888,11 @@ function ThreadMessages({
   // open over this thread's view, as a row's do.
   const viewRoot = composerView?.rootId;
   const inView = !!composerView;
-  const threadRoot = snapshot.root?.id ?? messageId;
+  const knownRoot =
+    snapshot.root?.threadRootId ??
+    snapshot.root?.id ??
+    openedRoot(navigation, threadRootId ?? sourceThreadId);
+  const threadRoot = knownRoot ?? messageId;
   const openViewLink = useCallback(
     (url: string) =>
       onOpenLink(url, {
@@ -1868,6 +1900,23 @@ function ThreadMessages({
         ...(inView && { view: { rootId: viewRoot } }),
       }),
     [onOpenLink, threadRoot, inView, viewRoot],
+  );
+  // A trailing card can be clicked while a reply-targeted thread is still
+  // loading or after its lookup fails: bind panels to the known thread root,
+  // never to an unresolved reply ID.
+  const openTrailingLink = useCallback(
+    (url: string) =>
+      knownRoot
+        ? onOpenLink(url, {
+            rootId: knownRoot,
+            ...(inView && { view: { rootId: viewRoot } }),
+          })
+        : false,
+    [onOpenLink, knownRoot, inView, viewRoot],
+  );
+  const canOpenTrailingLink = useCallback(
+    (target: string) => !!knownRoot && (canOpenLink?.(target) ?? false),
+    [knownRoot, canOpenLink],
   );
   const openRootMedia = useCallback(
     (
@@ -2612,6 +2661,27 @@ function ThreadMessages({
           return next;
         });
       };
+      const rowActivity = presentation.byRow.get(row.id);
+      const effectiveContainer = groupedIds.has(row.id)
+        ? "history"
+        : rowActivity?.container;
+      const isExecutionFailure =
+        row.notice === "execution-failure" &&
+        !row.edited &&
+        !row.attachments.length;
+      // Stacked continuations share the previous reply's avatar so nested
+      // branch hooks and spines skip them while non-bubble rows keep theirs.
+      const replyContinuation =
+        !group &&
+        (isExecutionFailure
+          ? effectiveContainer === "history" &&
+            !rowActivity?.showAuthor &&
+            continuation
+          : row.relayedFrom?.verified
+            ? false
+            : row.audience === "agents"
+              ? effectiveContainer === "bubble"
+              : continuation);
       const message = (
         <ActivityExpansion
           open={!hidden.has(row.id) && !groupedIds.has(row.id)}
@@ -2630,6 +2700,7 @@ function ThreadMessages({
           }
           className={styles.replyItem}
           data-layout={continuation ? "continuation" : "thread"}
+          data-reply-continuation={replyContinuation || undefined}
         >
           {!parent && row.id === lineRow && (
             <div
@@ -3291,7 +3362,14 @@ function ThreadMessages({
         </section>
         {/* After the history, so keyboard order follows the card's place
             between the history and the composer. */}
-        {sheet}
+        {sheet && (
+          <TargetOpenerProvider
+            canOpen={canOpenTrailingLink}
+            open={openTrailingLink}
+          >
+            {sheet}
+          </TargetOpenerProvider>
+        )}
         <DialogBarMaterial className={styles.threadEdgeBottom} />
       </div>
       {/* After the scroller, so its ref is attached when this registers. */}
@@ -3333,6 +3411,12 @@ function ThreadMessages({
             channelName={channelName}
             placeholder={replyPlaceholder(composerRoot)}
             threadRootId={composerRoot.id}
+            allowChannelBroadcast={
+              canBroadcast &&
+              !subthreadId &&
+              !composerRoot.threadRootId &&
+              !composerRoot.audience
+            }
             sourceRootId={sourceRootId}
             shown={composerShown}
             threadSeed={threadSeed}

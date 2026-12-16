@@ -339,14 +339,14 @@ test("New options → New workspace keeps selected artwork centered at enlarged 
   await expect(section.locator("summary")).toHaveAccessibleName("From New");
 });
 
-test("Move to… → Create new saves the selected icon and assignment atomically", async ({
+test("Move to → Create new saves the selected icon and assignment atomically", async ({
   page,
   app,
 }) => {
   await page.goto(app.origin);
   await openPage(page, "Messages");
   await page.locator(starredAlpha).click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Move to…", exact: true }).hover();
+  await page.getByRole("menuitem", { name: "Move to", exact: true }).hover();
   await page
     .getByRole("menuitem", { name: "Create new…", exact: true })
     .click();

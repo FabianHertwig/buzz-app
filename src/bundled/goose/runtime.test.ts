@@ -126,6 +126,8 @@ function setup(
   options: Readonly<{
     /** Channels that are the owner's own Solo chats; the owner is the viewer. */
     solo?: Set<string>;
+    /** Who the community session is signed in as. */
+    viewer?: string;
     added?: readonly AddedTool[];
     /** Where each session's start is kept; none is saved without one. */
     agentStore?: AgentStore;
@@ -284,9 +286,9 @@ function setup(
       status: state.status,
       session:
         state.status === "ready" || state.retained ? connected : undefined,
-      viewer: alice,
+      viewer: options.viewer ?? alice,
       origin: "https://goose.example",
-      scope: `https://goose.example:${alice}`,
+      scope: `https://goose.example:${options.viewer ?? alice}`,
     }),
     subscribe: (listener: () => void) => {
       listeners.add(listener);
@@ -1235,6 +1237,12 @@ describe("GooseRuntime", () => {
         ["p", alice],
       ],
     ]);
+  });
+
+  it("runs a turn on a session signed in as the agent itself", async () => {
+    const { deliver, goose } = setup({ viewer: self });
+    await deliver(message("1", "@Gander hi"));
+    await vi.waitFor(() => expect(goose()?.turns).toHaveLength(1));
   });
 
   it("hands the host a stopper that cancels the mention's running turn", async () => {
@@ -3164,6 +3172,26 @@ it.each([
     await vi.waitFor(() =>
       expect(f.published.map((post) => post.content)).toEqual([content]),
     );
+  } finally {
+    f.runtime.dispose();
+  }
+});
+
+it("marks a turn its provider has no model for, so its owner can pick another", async () => {
+  const f = setup({
+    wrap: failing("session/prompt", {
+      code: -32603,
+      message: "Internal error",
+      data: "Request failed: Resource not found (404) at https://example.test/serving-endpoints: 'databricks-retired-model' does not exist.",
+    }),
+  });
+  try {
+    await f.deliver(message("1", "@Gander hi"));
+    await vi.waitFor(() => expect(f.published).toHaveLength(1));
+    expect(f.published[0]?.tags).toContainEqual([
+      "buzz:model-unavailable",
+      "databricks-retired-model",
+    ]);
   } finally {
     f.runtime.dispose();
   }

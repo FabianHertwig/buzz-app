@@ -1,14 +1,23 @@
-import { useId, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useId,
+  useState,
+  type ReactNode,
+} from "react";
 import { Badge } from "../../shared/design-system/ui/Badge";
+import { ActionButton } from "./ActionButton";
 import {
   type Accent,
   type CardBlock,
   type CardIcon,
   parseCardLayout,
+  type UserAction,
 } from "./card-layout";
 import { monitorStatusLabels, parseMonitorMessage } from "./datadog";
 import type { Message } from "./message-data";
 import { parseIncidentMessage, statusLabels } from "./pagerduty";
+import type { ActionFailure } from "./user-actions";
 import datadogDarkIcon from "./vendor/datadog-white.svg";
 import datadogIcon from "./vendor/datadog-purple.svg";
 import pagerDutyIcon from "./vendor/pagerduty.svg";
@@ -41,10 +50,13 @@ const cardIcons: Record<
   datadog: { light: datadogIcon, dark: datadogDarkIcon },
 };
 
+const PreviewMode = createContext(false);
+
 function LinkedText({ text, url }: { text: string; url?: string | undefined }) {
+  const preview = useContext(PreviewMode);
   return url ? (
     <a
-      href={url}
+      href={preview ? undefined : url}
       title={new URL(url).hostname}
       target="_blank"
       rel="noopener noreferrer"
@@ -257,13 +269,23 @@ export function DatadogMessage({ message }: { message: Message }) {
   );
 }
 
+export type RunUserAction = (
+  message: Message,
+  action: UserAction,
+) => Promise<ActionFailure | undefined> | false;
+
 function LayoutBlock({
   block,
   tone,
+  message,
+  run,
 }: {
   block: CardBlock;
   tone?: Tone | undefined;
+  message: Message;
+  run?: RunUserAction | undefined;
 }) {
+  const preview = useContext(PreviewMode);
   switch (block.type) {
     case "header":
       return (
@@ -288,39 +310,97 @@ function LayoutBlock({
     case "actions":
       return (
         <div className={styles.actions}>
-          {block.items.map((action, index) => (
-            <a
-              // biome-ignore lint/suspicious/noArrayIndexKey: Actions have no identity beyond position.
-              key={index}
-              className={styles.action}
-              href={action.url}
-              title={new URL(action.url).hostname}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              {action.label}
-            </a>
-          ))}
+          {block.items.map((item, index) =>
+            "url" in item ? (
+              <a
+                // biome-ignore lint/suspicious/noArrayIndexKey: Actions have no identity beyond position.
+                key={index}
+                className={styles.action}
+                href={preview ? undefined : item.url}
+                title={new URL(item.url).hostname}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                {item.label}
+              </a>
+            ) : (
+              <ActionButton
+                // biome-ignore lint/suspicious/noArrayIndexKey: Actions have no identity beyond position.
+                key={index + JSON.stringify(item.action)}
+                id={`${message.id}:${JSON.stringify(item.action)}`}
+                revision={message.editId ?? message.id}
+                preview={preview}
+                label={item.label}
+                name={`${item.label} ${item.target}`}
+                run={run && (() => run(message, item.action))}
+              />
+            ),
+          )}
         </div>
       );
   }
 }
 
-export function LayoutMessage({ message }: { message: Message }) {
-  const layout = parseCardLayout(message);
-  if (!layout) return null;
-  const header = layout.blocks.find((block) => block.type === "header");
-  const tone = layout.accent && accentTones[layout.accent];
+export function layoutMessage(run?: RunUserAction) {
+  return function LayoutMessage({ message }: { message: Message }) {
+    const layout = parseCardLayout(message);
+    if (!layout) return null;
+    const header = layout.blocks.find((block) => block.type === "header");
+    const tone = layout.accent && accentTones[layout.accent];
+    return (
+      <CardFrame
+        label={layout.label ?? header?.text ?? "Integration card"}
+        tone={tone}
+        settled={layout.settled}
+      >
+        {layout.blocks.map((block, index) => (
+          <LayoutBlock
+            // biome-ignore lint/suspicious/noArrayIndexKey: Blocks have no identity beyond position.
+            key={index}
+            block={block}
+            tone={tone}
+            message={message}
+            run={run}
+          />
+        ))}
+      </CardFrame>
+    );
+  };
+}
+
+const PreviewLayout = layoutMessage();
+
+export function CardPreview({ messageData }: { messageData: string }) {
+  const message: Message = {
+    id: "preview",
+    channelId: "",
+    authorId: "",
+    content: "",
+    createdAt: 0,
+    attachments: [],
+    mentions: [],
+    reactions: [],
+    replyCount: 0,
+    participants: [],
+    messageData,
+  };
+  const Card = parseCardLayout(message)
+    ? PreviewLayout
+    : parseIncidentMessage(message)
+      ? PagerDutyMessage
+      : parseMonitorMessage(message)
+        ? DatadogMessage
+        : undefined;
+  if (!Card)
+    return (
+      <p className={styles.help}>
+        This sample didn’t produce a supported card. Check the schema, version
+        and payload.
+      </p>
+    );
   return (
-    <CardFrame
-      label={layout.label ?? header?.text ?? "Integration card"}
-      tone={tone}
-      settled={layout.settled}
-    >
-      {layout.blocks.map((block, index) => (
-        // biome-ignore lint/suspicious/noArrayIndexKey: Blocks have no identity beyond position.
-        <LayoutBlock key={index} block={block} tone={tone} />
-      ))}
-    </CardFrame>
+    <PreviewMode value={true}>
+      <Card message={message} />
+    </PreviewMode>
   );
 }

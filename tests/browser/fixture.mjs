@@ -127,6 +127,8 @@ export const test = base.extend({
   sidebarUnread: [false, { option: true }],
   savedSidebar: [false, { option: true }],
   savedSidebarAssignments: [{}, { option: true }],
+  // Channels a saved sidebar stars besides Alpha.
+  savedSidebarStars: [[], { option: true }],
   ownSoloChannels: [[], { option: true }],
   soloAgentNames: [[], { option: true }],
   soloOutsideAgentNames: [[], { option: true }],
@@ -247,6 +249,7 @@ export const test = base.extend({
       sidebarUnread,
       savedSidebar,
       savedSidebarAssignments,
+      savedSidebarStars,
       ownSoloChannels,
       soloAgentNames,
       soloOutsideAgentNames,
@@ -612,7 +615,12 @@ export const test = base.extend({
             "channel-stars",
             {
               version: 1,
-              channels: { alpha: { starred: true, updatedAt: 1 } },
+              channels: Object.fromEntries(
+                ["alpha", ...savedSidebarStars].map((id) => [
+                  id,
+                  { starred: true, updatedAt: 1 },
+                ]),
+              ),
             },
           ],
           ["channel-sort", { version: 1, groups: initialSidebarSort }],
@@ -2042,6 +2050,13 @@ export const test = base.extend({
           ),
         ];
       }
+      // A thread's catch-up read: its replies since a time.
+      if (filter.since !== undefined && filter["#e"]?.length === 1)
+        return (
+          community === "primary"
+            ? (threadReplies.get(filter["#e"][0]) ?? [])
+            : []
+        ).filter((event) => event.created_at >= filter.since);
       // Unread conversation lookup: the viewer's replies to undecided parents.
       if (
         filter.kinds?.includes(9) &&
