@@ -2069,6 +2069,44 @@ it.each([
   expect(mentionDraft(readView(scope, own, null)).text).toBe("See attached");
 });
 
+it("releases a refused photo send on Retry once storage takes its files", async () => {
+  const t = setup();
+  t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
+  const f = attachable(t);
+  await t.user.click(await screen.findByRole("option", { name: "Avery" }));
+  await t.user.type(screen.getByRole("textbox"), "See attached");
+  await f.attach();
+  await waitFor(() => expect(f.files.snapshot()[0]?.status).toBe("ready"));
+  await t.user.click(send());
+  await waitFor(() =>
+    expect(t.records().find((item) => item.recovery)?.delivery).toBe("unknown"),
+  );
+  f.view.unmount();
+  f.owner.dispose();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 60 * 60_000);
+  t.publish.mockRejectedValue(new PublishRejected(OLD_EVENT_NOT_FOUND));
+  // Its caption is saved; storage refuses its files for now.
+  const own = `direct-message:draft:${other.pubkey}`;
+  writeView(scope, `${own}:files`, null);
+  const setItem = Storage.prototype.setItem;
+  const full = vi
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key.includes(":files")) throw new Error("Quota exceeded");
+      setItem.call(this, key, value);
+    });
+  attachable(t);
+  const retry = await screen.findByRole("button", { name: "Retry send" });
+  expect(t.records().some((item) => item.recovery)).toBe(true);
+  full.mockRestore();
+  await t.user.click(retry);
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  expect(readView<unknown[]>(scope, `${own}:files`, [])).toHaveLength(1);
+});
+
 it("keeps only the caption of a refused photo send where files cannot be attached", async () => {
   const t = setup();
   t.publish.mockRejectedValueOnce(new Error("Receipt lost"));

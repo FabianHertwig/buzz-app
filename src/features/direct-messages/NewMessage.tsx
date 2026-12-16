@@ -1087,15 +1087,25 @@ function keepDraft(
     if (session.attachments && uploads.length <= MAX_ATTACHMENT_FILES) {
       const files = keptFiles(keeping, own);
       for (const upload of uploads) files.addUploaded(upload);
-      // A failed save keeps files only in memory. The draft holds each
-      // address once, as it adds them.
+      // A failed save keeps files only in memory, and adding them again
+      // saves nothing, so the missing ones are written here. The draft holds
+      // each address once.
       const stored = readView<unknown>(scope, `${own}:files`, []);
+      const kept = Array.isArray(stored) ? stored : [];
       const addresses = new Set(
-        Array.isArray(stored)
-          ? stored.map((file: { url?: unknown } | null) => file?.url)
-          : [],
+        kept.map((file: { url?: unknown } | null) => file?.url),
       );
-      if (!uploads.every((upload) => addresses.has(upload.url)))
+      const missing = [
+        ...new Map(
+          uploads
+            .filter((upload) => !addresses.has(upload.url))
+            .map((upload) => [upload.url, upload]),
+        ).values(),
+      ];
+      if (
+        missing.length &&
+        !writeView(scope, `${own}:files`, [...kept, ...missing])
+      )
         throw new Error("The draft's files could not be kept.");
     }
     if (writing && !writeView(scope, own, saved.draft))
