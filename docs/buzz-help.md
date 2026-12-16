@@ -113,9 +113,9 @@ if that desktop app is up and running.
 - **Plugins** add features, pages, settings and agent tools.
 - **Reading another community**: on desktop, an agent that is a member of two
   of your communities can read a channel or thread in the other one from any
-  conversation, as itself there. It reads only what it could read there
-  anyway: open channels and private channels it reads, never ones it hasn't
-  joined or only writes to.
+  conversation, as itself there. Open channels there need no joining. A
+  private channel needs the agent to have read access in it there: it reads
+  nothing from one it hasn't joined or only writes to.
 
 ## Where things are
 

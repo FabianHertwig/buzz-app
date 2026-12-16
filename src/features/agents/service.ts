@@ -2,6 +2,7 @@ import { createAgentWorkspaces } from "./agent-workspaces";
 import { connectExternalAgent } from "./external-bridge";
 import { MODEL_FIELDS, resolveModelRoute, routable } from "./model-routing";
 import { hasMember } from "../relay/membership";
+import { unreadable } from "./elsewhere";
 import { wakeGap } from "../relay/wake-gap";
 import { followUpQueue } from "../messages/follow-up-queue";
 import type {
@@ -3855,13 +3856,34 @@ export class AgentsService extends Service implements Agents {
           `${agent.name}'s access to ${destination} changed, so nothing from it was read.`,
         );
     };
+    const query = async (filters: readonly object[]) => {
+      check();
+      const events = await native.query(member, filters);
+      check();
+      return events;
+    };
     return {
       communityOrigin: destination,
-      query: async (filters: readonly object[]) => {
-        check();
-        const events = await native.query(member, filters);
-        check();
-        return events;
+      query,
+      admit: async (channels: readonly string[]) => {
+        if (!channels.length)
+          throw new Error(
+            `Nothing ${agent.name} read in ${destination} names a channel to check.`,
+          );
+        for (const channel of new Set(channels)) {
+          const gap = unreadable(
+            await query([
+              { kinds: [39000], "#d": [channel], limit: 1 },
+              { kinds: [39002], "#d": [channel], limit: 1 },
+            ]),
+            binding.session.relayAuthor,
+            agent.pubkey,
+          );
+          if (gap)
+            throw new Error(
+              `${agent.name} ${gap} channel ${channel} in ${destination}, so nothing from it was read.`,
+            );
+        }
       },
     };
   }

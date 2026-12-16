@@ -7086,16 +7086,24 @@ describe("an agent in several communities", () => {
     const writing = "cc46fea2-6bc8-4a55-9fdc-932602be51a0";
     const unjoined = "dd46fea2-6bc8-4a55-9fdc-932602be51a0";
     const openUnjoined = "ee46fea2-6bc8-4a55-9fdc-932602be51a0";
+    const forged = "ff46fea2-6bc8-4a55-9fdc-932602be51a0";
+    const destinationRelay = "f".repeat(64);
     const metadata = (id: string, ...tags: string[][]) =>
-      event(`meta-${id}`, { kind: 39000, tags: [["d", id], ...tags] });
+      event(`meta-${id}`, {
+        kind: 39000,
+        pubkey: destinationRelay,
+        tags: [["d", id], ...tags],
+      });
     const roster = (id: string, ...members: string[][]) =>
       event(`roster-${id}`, {
         kind: 39002,
+        pubkey: destinationRelay,
         tags: [["d", id], ...members.map((member) => ["p", ...member])],
       });
     const post = (id: string, channelId: string, content: string) =>
       event(id, { pubkey: sibling, content, tags: [["h", channelId]] });
-    const store = [
+    let store: RelayEvent[] = [];
+    const seeded = () => [
       metadata(open, ["public"]),
       post("a", open, "The launch moved to Friday."),
       metadata(reading, ["private"]),
@@ -7110,36 +7118,51 @@ describe("an agent in several communities", () => {
       metadata(openUnjoined, ["public"]),
       roster(openUnjoined, [viewer, "", "member"]),
       post("e", openUnjoined, "Anyone in the community may read this."),
+      // Open by its own word, but not the relay's.
+      event(`meta-${forged}`, {
+        kind: 39000,
+        pubkey: sibling,
+        tags: [["d", forged], ["public"]],
+      }),
+      post("f", forged, "Says it is open."),
     ];
+    beforeEach(() => {
+      store = seeded();
+    });
     /** The destination relay's answer to the agent: open channels, and
-     * private ones it reads there; a writer reads nothing. */
-    const readable = (channelId: string | undefined) =>
+     * private ones it is in; a writer sees the channel but none of its
+     * messages. */
+    const readable = (channelId: string | undefined, messages: boolean) =>
       store.some(
         (item) =>
           item.tags.some(([name, id]) => name === "d" && id === channelId) &&
           (item.tags.some(([name]) => name === "public") ||
             item.tags.some(
               ([name, key, , role]) =>
-                name === "p" && key === bot && role !== "writer",
+                name === "p" && key === bot && (!messages || role !== "writer"),
             )),
       );
     const destinationQuery = async (filters: readonly object[]) =>
       store.filter(
         (item) =>
-          readable(
-            item.tags.find(([name]) => name === "h" || name === "d")?.[1],
-          ) &&
+          (item.kind === 39000 || item.kind === 39002
+            ? readable(item.tags.find(([name]) => name === "d")?.[1], false)
+            : readable(item.tags.find(([name]) => name === "h")?.[1], true)) &&
           filters.some((filter) => {
-            const { kinds, "#h": channels } = filter as {
+            const { kinds, ...rest } = filter as {
               kinds?: number[];
-              "#h"?: string[];
-            };
+            } & Record<string, unknown>;
             return (
               (!kinds || kinds.includes(item.kind)) &&
-              (!channels ||
-                item.tags.some(
-                  ([name, id]) => name === "h" && channels.includes(id ?? ""),
-                ))
+              Object.entries(rest).every(
+                ([key, values]) =>
+                  !key.startsWith("#") ||
+                  item.tags.some(
+                    ([name, id]) =>
+                      name === key.slice(1) &&
+                      (values as string[]).includes(id ?? ""),
+                  ),
+              )
             );
           }),
       );
@@ -7150,6 +7173,7 @@ describe("an agent in several communities", () => {
       f.connect(false);
       f.connect(true);
       f.second.readsCommunity(destinationId);
+      f.second.readsRelayAuthor(destinationRelay);
       f.second.connect(false);
       f.second.connect(true);
       f.select(home);
@@ -7186,7 +7210,7 @@ describe("an agent in several communities", () => {
         f.native.query.mock.calls.filter(
           ([member]) => member.relay === "wss://other.example.test",
         );
-      return { ...f, read, destinationReads };
+      return { ...f, client, read, destinationReads };
     }
 
     it("reads an open channel and a private one it reads there, as itself, from an ordinary conversation", async () => {
@@ -7208,17 +7232,45 @@ describe("an agent in several communities", () => {
       await expect(
         f.read({ community: destination, channel: openUnjoined }),
       ).resolves.toContain("Anyone in the community may read this.");
-      for (const [channelId, text] of [
-        [unjoined, "Only its members know this."],
-        [writing, "Integrations post here unread."],
-      ] as const) {
-        const answer = await f.read({
-          community: destination,
-          channel: channelId,
-        });
-        expect(answer).toContain("No messages.");
-        expect(answer).not.toContain(text);
-      }
+      for (const [channelId, gap] of [
+        [unjoined, "can't see"],
+        [forged, "can't see"],
+        [writing, "has no read access to"],
+      ] as const)
+        await expect(
+          f.read({ community: destination, channel: channelId }),
+        ).rejects.toThrow(
+          `Echo ${gap} channel ${channelId} in ${destination}, so nothing from it was read.`,
+        );
+    });
+
+    it("shares nothing when its read access there ends while the result is reviewed, and reads again once it's back", async () => {
+      const f = await fixture();
+      const entered = runnerGate();
+      const release = runnerGate();
+      f.client.protect = async (action) => {
+        if (action.kind !== "tool-result") return;
+        entered.resolve(undefined);
+        await release.promise;
+      };
+      const answer = f.read({ community: destination, channel: reading });
+      const denied = expect(answer).rejects.toThrow(
+        `Echo has no read access to channel ${reading} in ${destination}, so nothing from it was read.`,
+      );
+      await entered.promise;
+      // The relay still shows the channel, now with the agent only writing.
+      store = store.map((item) =>
+        item.id === roster(reading, [bot, "", "member"]).id
+          ? roster(reading, [bot, "", "writer"])
+          : item,
+      );
+      release.resolve(undefined);
+      await denied;
+      f.client.protect = async () => {};
+      store = seeded();
+      await expect(
+        f.read({ community: destination, channel: reading }),
+      ).resolves.toContain("The vault code is cedar-47.");
     });
 
     it("reads no community it isn't a current member of on this device", async () => {

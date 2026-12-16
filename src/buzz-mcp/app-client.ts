@@ -279,6 +279,11 @@ export function appClient(
             check();
             return events;
           },
+          admit: async (channels: readonly string[]) => {
+            check();
+            await reader.admit(channels);
+            check();
+          },
         };
       },
     }),

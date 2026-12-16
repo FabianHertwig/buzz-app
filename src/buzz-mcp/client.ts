@@ -312,6 +312,9 @@ export type CommunityReader = Readonly<{
   /** Its normalized HTTPS origin. */
   communityOrigin: string;
   query(filters: readonly Filter[]): Promise<readonly BuzzEvent[]>;
+  /** Rejects unless the agent still reads `channels` there, as that
+   * community's relay shows it now. */
+  admit(channels: readonly string[]): Promise<void>;
 }>;
 /** Where the agent is working, so tools can default to it. `topLevel` keeps
  * this channel's messages out of threads. With no `root`, or with

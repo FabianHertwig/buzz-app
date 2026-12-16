@@ -277,6 +277,7 @@ export function fakeRelay(origin = "https://relay.example.test") {
   };
   const connected_ = snapshot;
   let communityId: string | undefined;
+  let relayAuthor: string | undefined;
   return {
     relay: {
       snapshot: () => snapshot,
@@ -291,7 +292,10 @@ export function fakeRelay(origin = "https://relay.example.test") {
       snapshot = connected
         ? {
             ...connected_,
-            session: { ...session } as RelaySession,
+            session: {
+              ...session,
+              ...(relayAuthor ? { relayAuthor } : {}),
+            } as RelaySession,
             ...(communityId ? { communityId } : {}),
           }
         : { status: "disconnected", generation: 2, session };
@@ -335,6 +339,10 @@ export function fakeRelay(origin = "https://relay.example.test") {
     /** The NIP-11 community ID the next connected session's transport reads. */
     readsCommunity(id: string | undefined) {
       communityId = id;
+    },
+    /** The relay key the next connected session's transport reads. */
+    readsRelayAuthor(key: string | undefined) {
+      relayAuthor = key;
     },
     /** Sets the live socket's state, as a probe answer, a check that timed
      * out or a reconnect does. */

@@ -2588,9 +2588,11 @@ it("searches by name, channel and date, best match first, citing each hit", asyn
 it("reads a channel or thread of another community through the host, and its own here", async () => {
   const { client } = fake(community);
   const there = fake(community).client;
+  const admit = vi.fn(async () => {});
   const elsewhere = vi.fn(async (origin: string) => ({
     communityOrigin: origin,
     query: there.query,
+    admit,
   }));
   const bound = {
     ...client,
@@ -2620,12 +2622,32 @@ it("reads a channel or thread of another community through the host, and its own
   expect(elsewhere).toHaveBeenCalledExactlyOnceWith(
     "https://other.example.test",
   );
+  expect(admit).toHaveBeenCalledExactlyOnceWith(["chan"]);
   await expect(
     read(bound, { community: "https://other.example.test" }),
   ).rejects.toThrow("In another community, give channel or thread.");
   await expect(
     read(client, { community: "https://other.example.test", channel: "chan" }),
   ).rejects.toThrow("This host cannot read other communities.");
+});
+
+it("returns nothing from another community the agent may not read there", async () => {
+  const { client } = fake(community);
+  const gap = new Error("Echo has no read access to channel chan there.");
+  const bound = {
+    ...client,
+    communityOrigin: "https://destination.example.test",
+    elsewhere: async (origin: string) => ({
+      communityOrigin: origin,
+      query: fake(community).client.query,
+      admit: async () => {
+        throw gap;
+      },
+    }),
+  };
+  await expect(
+    read(bound, { community: "https://other.example.test", channel: "chan" }),
+  ).rejects.toBe(gap);
 });
 
 it("keeps the community in another community's continue line, and never writes there", async () => {
@@ -2643,6 +2665,7 @@ it("keeps the community in another community's continue line, and never writes t
     elsewhere: async (origin: string) => ({
       communityOrigin: origin,
       query: there.query,
+      admit: async () => {},
     }),
   };
   const answer = await read(bound, {
