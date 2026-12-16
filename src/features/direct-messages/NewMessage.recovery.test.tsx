@@ -2408,51 +2408,62 @@ it("sends the replacement photo saved in another window once a refused send is r
   expect(urls).toEqual([`url ${replacement.url}`]);
 });
 
-it("saves both photos of a refused send whose second photo storage first refused", async () => {
-  const t = setup();
-  t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
-  const second = {
-    ...photo,
-    name: "second.png",
-    url: `https://relay.example/media/${"d".repeat(64)}.png`,
-    sha256: "d".repeat(64),
-  };
-  const f = attachable(t);
-  f.uploadForNewChat.mockResolvedValueOnce(photo).mockResolvedValueOnce(second);
-  await t.user.click(await screen.findByRole("option", { name: "Avery" }));
-  await t.user.type(screen.getByRole("textbox"), "See attached");
-  const setItem = Storage.prototype.setItem;
-  const full = vi
-    .spyOn(Storage.prototype, "setItem")
-    .mockImplementation(function (this: Storage, key: string, value: string) {
-      if (key.includes(":files") && value.includes(second.url))
-        throw new Error("Quota exceeded");
-      setItem.call(this, key, value);
-    });
-  await f.attach();
-  await f.attach();
-  await waitFor(() =>
-    expect(
-      f.files.snapshot().filter((file) => file.status === "ready"),
-    ).toHaveLength(2),
-  );
-  await t.user.click(send());
-  await waitFor(() =>
-    expect(t.records().find((item) => item.recovery)?.delivery).toBe("unknown"),
-  );
-  f.view.unmount();
-  full.mockRestore();
-  const own = `direct-message:draft:${other.pubkey}`;
-  expect(readView<unknown[]>(scope, `${own}:files`, [])).toHaveLength(1);
-  vi.useFakeTimers({ toFake: ["Date"] });
-  vi.setSystemTime(Date.now() + 60 * 60_000);
-  t.publish.mockRejectedValue(new PublishRejected(OLD_EVENT_NOT_FOUND));
-  t.mount(f.owner);
-  await waitFor(() =>
-    expect(t.records().some((item) => item.recovery)).toBe(false),
-  );
-  expect(readView<unknown[]>(scope, `${own}:files`, [])).toHaveLength(2);
-});
+it.each([false, true])(
+  "saves both photos of a refused send whose second photo storage first refused (restarted: %s)",
+  async (restart) => {
+    const t = setup();
+    t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
+    const second = {
+      ...photo,
+      name: "second.png",
+      url: `https://relay.example/media/${"d".repeat(64)}.png`,
+      sha256: "d".repeat(64),
+    };
+    const f = attachable(t);
+    f.uploadForNewChat
+      .mockResolvedValueOnce(photo)
+      .mockResolvedValueOnce(second);
+    await t.user.click(await screen.findByRole("option", { name: "Avery" }));
+    await t.user.type(screen.getByRole("textbox"), "See attached");
+    const setItem = Storage.prototype.setItem;
+    const full = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(function (this: Storage, key: string, value: string) {
+        if (key.includes(":files") && value.includes(second.url))
+          throw new Error("Quota exceeded");
+        setItem.call(this, key, value);
+      });
+    await f.attach();
+    await f.attach();
+    await waitFor(() =>
+      expect(
+        f.files.snapshot().filter((file) => file.status === "ready"),
+      ).toHaveLength(2),
+    );
+    await t.user.click(send());
+    await waitFor(() =>
+      expect(t.records().find((item) => item.recovery)?.delivery).toBe(
+        "unknown",
+      ),
+    );
+    f.view.unmount();
+    full.mockRestore();
+    const own = `direct-message:draft:${other.pubkey}`;
+    expect(readView<unknown[]>(scope, `${own}:files`, [])).toHaveLength(1);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 60 * 60_000);
+    t.publish.mockRejectedValue(new PublishRejected(OLD_EVENT_NOT_FOUND));
+    // After a restart, only the photo that was saved comes back.
+    if (restart) {
+      f.owner.dispose();
+      attachable(t);
+    } else t.mount(f.owner);
+    await waitFor(() =>
+      expect(t.records().some((item) => item.recovery)).toBe(false),
+    );
+    expect(readView<unknown[]>(scope, `${own}:files`, [])).toHaveLength(2);
+  },
+);
 
 it("clears a delivered draft that carried the same photo twice", async () => {
   const t = setup();

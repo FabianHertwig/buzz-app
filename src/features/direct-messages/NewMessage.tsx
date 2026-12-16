@@ -1181,9 +1181,18 @@ function keepDraft(
   // replaced them.
   const before = readView<unknown>(scope, `${own}:files`, null);
   const replaced = savedChoice(before, uploads) === "other";
+  // Uploaded files that are some of the send's own are what a partly failed
+  // save restored, not a choice, so the rest are added back.
+  const partial =
+    live.length > 0 &&
+    live.every((file) => file.uploaded) &&
+    savedChoice(
+      live.map((file) => file.uploaded),
+      uploads,
+    ) !== "other";
   if (
     (hasDraftContent(text) && !sameDraft(text, saved.draft)) ||
-    (live.length > 0 && !sameFiles(live, uploads)) ||
+    (live.length > 0 && !partial) ||
     replaced
   ) {
     // This session's copy of the send loses to the selection saved since.
@@ -1192,7 +1201,7 @@ function keepDraft(
     return undefined;
   }
   const kept: Kept = {};
-  const added = !live.length;
+  const added = !sameFiles(live, uploads);
   try {
     if (
       session.attachments &&
