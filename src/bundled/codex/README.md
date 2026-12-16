@@ -138,7 +138,21 @@ loopback OpenAI revokes, and checks that setup offers **Sign in** for the error
 it reports. A personal-plan sign-in doesn't fail this way: Codex still lists its
 models. The opt-in live check uses the
 installed Codex account with a disposable workspace and simulated relay. It sends
-no Buzz messages. Set `BUZZ_CODEX_TEST_MODEL` to override its model.
+no Buzz messages. It uses the default reported by Codex. Set
+`BUZZ_CODEX_TEST_MODEL` to select a specific model.
+
+The focused tool-use eval runs one live turn through the same fixture. It
+checks shell execution, Buzz thread reads, memory write and readback, and sending
+a workspace file. After installing dependencies and signing into Codex, run:
+
+```sh
+bin/node scripts/agent-eval.mjs --list
+bin/node scripts/agent-eval.mjs codex-tools
+```
+
+The runner prints one JSON result on stdout with the case, model when known,
+pass or fail, elapsed time, and child exit status. Diagnostics go to stderr.
+The eval runs on demand and uses a simulated relay and temporary workspace.
 
 ## Limits and boundaries
 
