@@ -597,6 +597,34 @@ fn retrieved_responses_other_than_a_whole_plain_200_save_nothing() {
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked",
             b"3\r\nABC\r\n2\r\nDE\r\n0\r\n\r\n",
         ),
+        // Only the first of repeated Content-Encoding fields is identity.
+        http(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nContent-Encoding: gzip\r\nContent-Length: 3",
+            b"ABC",
+        ),
+        http(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: identity, gzip\r\nContent-Length: 3",
+            b"ABC",
+        ),
+        // Not valid header text, so not provably plain.
+        [
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gz\xffip\r\nContent-Length: 3".as_slice(),
+            b"\r\nConnection: close\r\n\r\nABC",
+        ]
+        .concat(),
+        // A coding applied before the chunked framing stays undecoded.
+        http(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked",
+            b"3\r\nABC\r\n0\r\n\r\n",
+        ),
+        http(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked",
+            b"3\r\nABC\r\n0\r\n\r\n",
+        ),
+        http(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nTransfer-Encoding: chunked",
+            b"3\r\nABC\r\n0\r\n\r\n",
+        ),
     ];
     let (origin, server) = tls_server(responses.to_vec());
     let f = Fixture::with_host(
@@ -618,9 +646,15 @@ fn retrieved_responses_other_than_a_whole_plain_200_save_nothing() {
     assert!(get().err().unwrap().contains("encoded"));
     assert!(get().err().unwrap().contains("too large"));
     assert!(get().err().unwrap().contains("too large"));
+    for _ in 0..5 {
+        assert!(get().err().unwrap().contains("encoded"));
+    }
+    assert_eq!(saved_files(&f), 0);
+    // Plain chunked framing with identity content is still a whole file.
+    assert_eq!(get().unwrap()["file"]["size"], 3);
     // One request each: nothing was followed or retried.
     assert_eq!(server.join().unwrap().len(), responses.len());
-    assert_eq!(saved_files(&f), 0);
+    assert_eq!(saved_files(&f), 1);
 }
 
 #[test]

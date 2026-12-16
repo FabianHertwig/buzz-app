@@ -848,6 +848,32 @@ enum Fetched {
 }
 
 /// A 200's whole body and type hint, or any other status with no body read.
+/// Whether a response body arrives exactly as the file bytes. The client
+/// decodes nothing, so every content coding must be `identity` and the only
+/// transfer coding allowed is HTTP/1 `chunked` framing, which Hyper removes.
+/// A value that isn't valid header text counts as an unknown coding, not as
+/// an absent one.
+fn plain_body(headers: &reqwest::header::HeaderMap) -> bool {
+    let codings = |name| {
+        headers.get_all(name).iter().flat_map(|value| {
+            value.to_str().map_or(vec![None], |text| {
+                text.split(',').map(|coding| Some(coding.trim())).collect()
+            })
+        })
+    };
+    let identity = codings(reqwest::header::CONTENT_ENCODING)
+        .all(|coding| coding.is_some_and(|coding| coding.eq_ignore_ascii_case("identity")));
+    let mut transfer = codings(reqwest::header::TRANSFER_ENCODING);
+    let framing = match transfer.next() {
+        None => true,
+        Some(first) => {
+            first.is_some_and(|coding| coding.eq_ignore_ascii_case("chunked"))
+                && transfer.next().is_none()
+        }
+    };
+    identity && framing
+}
+
 async fn read_file(mut response: reqwest::Response, max_bytes: usize) -> Result<Fetched, String> {
     let status = response.status().as_u16();
     let header = |name| {
@@ -870,9 +896,7 @@ async fn read_file(mut response: reqwest::Response, max_bytes: usize) -> Result<
             location,
         }));
     }
-    if header(reqwest::header::CONTENT_ENCODING)
-        .is_some_and(|encoding| !encoding.trim().eq_ignore_ascii_case("identity"))
-    {
+    if !plain_body(response.headers()) {
         return Err("Host file response is encoded".into());
     }
     let kind = header(reqwest::header::CONTENT_TYPE).and_then(|value| mime_essence(&value));
