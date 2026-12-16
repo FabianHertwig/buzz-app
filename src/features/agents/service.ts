@@ -805,9 +805,24 @@ export function connectAgent(
   return bindOwn(self, agent, live);
 }
 
+let prepareAgentRestart: (
+  service: AgentsService,
+) => Promise<(() => Promise<void>) | null>;
+/** Restart admission belongs to the host. Cordis exposes service methods
+ * to plugins, including methods omitted from the plugin's TypeScript type. */
+export function agentRestartControls(service: AgentsService) {
+  const runners = runnersOf(service);
+  return {
+    hasPendingWork: () => runners.hasPendingWork(),
+    holdStarts: () => runners.holdStarts(),
+    holdForRestart: () => prepareAgentRestart(service),
+  };
+}
+
 export class AgentsService extends Service implements Agents {
   static {
     bindOwn = (service, agent, live) => service.#connectAgent(agent, live);
+    prepareAgentRestart = (service) => service.#holdForRestart();
   }
   private readonly sessionAdmissions;
   readonly invocationSubthreads = true as const;
@@ -1110,7 +1125,7 @@ export class AgentsService extends Service implements Agents {
   private announcing = new Set<string>();
 
   private readonly protection: AgentProtectionService;
-  private readonly mentionListeners: MentionListeners | undefined;
+  private readonly mentionListeners: MentionListeners;
   constructor(
     ctx: Context,
     private readonly communities: AgentCommunities,
@@ -1134,8 +1149,7 @@ export class AgentsService extends Service implements Agents {
   ) {
     super(ctx, "agents");
     const recovered = agentPageRecovered();
-    if (recovered !== undefined)
-      this.mentionListeners = new MentionListeners(storage, recovered);
+    this.mentionListeners = new MentionListeners(storage, recovered);
     this.sessionAdmissions = createSessionAdmissions(
       ctx,
       executionStorage(storage),
@@ -1267,7 +1281,11 @@ export class AgentsService extends Service implements Agents {
             },
           },
         }),
-      recoveringPage: agentPageRecovered() === true,
+      startupRecovery: this.mentionListeners.restarting
+        ? "restart"
+        : recovered
+          ? "page"
+          : undefined,
       placeMention: (agent, channel, event, signal) =>
         this.mentionPlacements.place(agent.key, channel, event, signal),
       mentionContext: (agent, channel, event) =>
@@ -1518,15 +1536,17 @@ export class AgentsService extends Service implements Agents {
       checkpoints: {
         read: () => (savedProgress = readCheckpoints(this.storage)),
         write: (checkpoints) => {
-          void writeCheckpoints(this.storage, checkpoints, savedProgress).catch(
-            (error) => {
-              console.warn("Agent catch-up progress was not saved", error);
-              // The copy went back to what is saved: the next save compares
-              // with that.
-              savedProgress = readCheckpoints(this.storage);
-            },
+          const saving = writeCheckpoints(
+            this.storage,
+            checkpoints,
+            savedProgress,
           );
           savedProgress = checkpoints;
+          return saving.catch((error) => {
+            // Compare the next write with what survived in storage.
+            savedProgress = readCheckpoints(this.storage);
+            throw error;
+          });
         },
       },
       interrupted: {
@@ -3227,6 +3247,7 @@ export class AgentsService extends Service implements Agents {
   }
 
   private readonly messageOutbox = new AgentMessageOutbox({
+    holdWakeClaim: () => runnersOf(this).holdWakeClaim(),
     access: (operation, route, admission) => {
       const access = this.messageAccess(operation, route, admission);
       return access === "unavailable" ? "unknown" : access;
@@ -3520,6 +3541,21 @@ export class AgentsService extends Service implements Agents {
   /** Whether any local agent has a turn working now, of any kind: mentions,
    * watches, timers and plugin wakes. Quitting or restarting stops it. */
   isWorking = () => runnersOf(this).isWorking();
+  /** Reserves an idle restart and saves the relay replay boundary before Quit.
+   * Call the returned release if the restart is canceled or fails. */
+  async #holdForRestart() {
+    const release = await runnersOf(this).holdForRestart();
+    if (!release) return null;
+    try {
+      await this.mentionListeners.prepareRestart();
+    } catch (error) {
+      release();
+      throw error;
+    }
+    let canceled: Promise<void> | undefined;
+    return () =>
+      (canceled ??= this.mentionListeners.cancelRestart().finally(release));
+  }
   /** Whether a local agent is in a call, a Huddle or a phone DM voice call. */
   inVoiceCall = () => runnersOf(this).inVoiceCall();
   subscribeWorking = (listener: () => void) =>
@@ -9021,7 +9057,7 @@ export class AgentsService extends Service implements Agents {
     this.forgetReload(entry?.binding?.session);
     if (entry?.binding) this.stranded.delete(entry.binding.scope);
     this.bound.delete(origin);
-    this.mentionListeners?.forget(origin);
+    this.mentionListeners.forget(origin);
     this.listings.delete(origin);
     this.edits.delete(origin);
     entry?.stop();
@@ -9079,7 +9115,7 @@ export class AgentsService extends Service implements Agents {
       const mentionStart =
         resumed?.mentionStart ??
         (live &&
-          this.mentionListeners?.recover(
+          this.mentionListeners.recover(
             origin,
             live.viewer,
             live.scope,
@@ -9092,7 +9128,7 @@ export class AgentsService extends Service implements Agents {
           start,
           ...(mentionStart !== undefined && { mentionStart }),
         };
-        this.mentionListeners?.remember(origin, {
+        this.mentionListeners.remember(origin, {
           viewer: live.viewer,
           scope: live.scope,
           start: mentionStart ?? start,

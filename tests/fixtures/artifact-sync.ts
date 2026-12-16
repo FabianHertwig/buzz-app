@@ -5,8 +5,16 @@ import type {
 } from "../../src/features/artifact-storage/service";
 import { createArtifactStore } from "../../src/features/artifact-storage/store";
 import type { HostArtifactCollection } from "../../src/features/artifact-storage/types";
-import type { ArtifactIncrementalReader } from "../../src/features/relay/artifact-incremental-reader";
+import {
+  artifactIncrementalFailure,
+  createArtifactIncrementalReader,
+  type ArtifactIncrementalReader,
+} from "../../src/features/relay/artifact-incremental-reader";
 import { provideArtifactStoreSync } from "../../src/features/relay/artifact-store-sync";
+import {
+  admittedApiRequest,
+  createApiAdmission,
+} from "../../src/features/relay/http-admission";
 
 const viewer = "a".repeat(64);
 const captures: string[] = [];
@@ -20,7 +28,7 @@ let opened: (entry: OpenArtifactCollection) => void;
 let stop = () => {};
 const api = {
   captures,
-  open(scope: string) {
+  open(scope: string, useQuery = false) {
     relay = `https://${scope}.test`;
     store = createArtifactStore(viewer, relay);
     const reader: ArtifactIncrementalReader = {
@@ -44,8 +52,23 @@ const api = {
         };
       },
     };
+    const admission = createApiAdmission();
     const session = {
-      artifactIncremental: reader,
+      artifactIncremental: useQuery
+        ? createArtifactIncrementalReader((filter, signal) =>
+            admittedApiRequest(
+              admission,
+              () =>
+                fetch("/artifact-sync-query", {
+                  method: "POST",
+                  body: JSON.stringify([filter]),
+                  signal,
+                }),
+              signal,
+              artifactIncrementalFailure,
+            ),
+          )
+        : reader,
       live: {
         snapshot: () => ({ status: "connected" }),
         subscribe: () => () => {},
@@ -107,10 +130,18 @@ const api = {
     if (!entry) throw new Error("Collection is not open");
     return entry.collection.checkpoint();
   },
-  read(name: string) {
+  refreshError(name: string) {
     const entry = collections.get(name);
     if (!entry) throw new Error("Collection is not open");
-    return entry.collection.get("task");
+    return entry.collection.refreshError();
+  },
+  read(name: string, id = "task") {
+    const entry = collections.get(name);
+    if (!entry) throw new Error("Collection is not open");
+    return entry.collection.get(id);
+  },
+  stopSync() {
+    stop();
   },
   close() {
     stop();

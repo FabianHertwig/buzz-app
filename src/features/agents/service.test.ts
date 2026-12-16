@@ -98,6 +98,7 @@ import {
   type Agents,
   type AgentHandle,
   type AgentSession,
+  agentRestartControls,
   AgentsService,
   type AgentType,
   type AgentVoiceSeat,
@@ -136,7 +137,7 @@ import {
 import { AUTO_RESUME_KEY, AUTO_RESUMED_PREFIX } from "./auto-resume";
 import { saveOwnerSections } from "./prompt-sections";
 import { startingFolder } from "./conversation-folders";
-import { memoryStorage } from "./test-fakes";
+import { memoryStorage, sharedFiles } from "./test-fakes";
 import type { MessageDeliveryRow } from "./message-delivery";
 import * as messageStorage from "./message-delivery-storage";
 import { relayPartition } from "../relay/partition";
@@ -4771,6 +4772,55 @@ describe("guarded plugin wakes", () => {
       throw new Error("Expected wake delivery");
     return { ...f, delivery, post };
   }
+
+  it("keeps durable wakes recoverable at restart admission", async () => {
+    const operationId = "release-ready";
+    const f = await confirmedWake(operationId);
+    const controls = agentRestartControls(f.service);
+    const journal = messageStorage.messageJournal();
+    const originalChange = journal.change;
+    const change = vi.spyOn(journal, "change");
+    const deliver = () =>
+      f.delivery.wake(bot, operationId, bot, wake, { current: () => true });
+
+    const release = await controls.holdForRestart();
+    assert.exists(release);
+    try {
+      await expect(deliver()).resolves.toEqual({ status: "pending" });
+      expect(change).not.toHaveBeenCalled();
+      await expect(f.delivery.status(bot, operationId)).resolves.toMatchObject({
+        wakeStatus: "pending",
+      });
+    } finally {
+      await release();
+    }
+
+    const claimed = runnerGate();
+    const finishClaim = runnerGate();
+    change.mockImplementationOnce(async (...args) => {
+      const row = await originalChange(...args);
+      claimed.resolve();
+      await finishClaim.promise;
+      return row;
+    });
+    f.run.mockImplementationOnce((turn) => turn.accepted?.());
+    const delivery = expect(deliver()).resolves.toEqual({
+      status: "delivered",
+    });
+    try {
+      await claimed.promise;
+      await expect(f.delivery.status(bot, operationId)).resolves.toMatchObject({
+        wakeStatus: "unknown",
+      });
+      expect(controls.hasPendingWork()).toBe(true);
+      await expect(controls.holdForRestart()).resolves.toBeNull();
+    } finally {
+      finishClaim.resolve();
+    }
+    await delivery;
+    await expect(deliver()).resolves.toEqual({ status: "delivered" });
+    expect(f.run).toHaveBeenCalledOnce();
+  });
 
   it.each(["plugin proof", "host proof", "same-session reconnect"] as const)(
     "retries a confirmed message wake deferred by %s while queued",
@@ -17593,6 +17643,141 @@ it("does not catch up after a restart on a message it already heard live", async
     expect(heard(second.run)).toEqual(["unheard"]);
   } finally {
     vi.useRealTimers();
+  }
+});
+
+it.each(["relaunch", "cancel"])(
+  "refuses service wakes and preserves live relay delivery during a held restart (%s)",
+  async (outcome) => {
+    vi.useFakeTimers({ now: 1_700_000_000_000 });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const { open } = sharedFiles();
+    const first = await setup({
+      storage: open(),
+      identities: [echo],
+      supportsGuardedWake: true,
+    });
+    let disposed = false;
+    onTestFinished(async () => {
+      if (!disposed) await first.ctx.fiber.dispose();
+    });
+    await first.service.save(bot, {
+      attentionEnabled: true,
+      attention: { ...chat, "watch/channel": null },
+    });
+    // Let the named watch's live route cover a tick before admission.
+    await vi.advanceTimersByTimeAsync(30_000);
+    const sentAt = nowSeconds();
+    const prior = posted("already heard", sentAt);
+    first.emit({ channelId: channel, events: [prior] });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(heard(first.run)).toEqual(["already heard"]);
+    const watch = streamKey(bot, "watch/chat", channel);
+    expect(readCheckpoints(open())[watch]).toEqual({ through: nowSeconds() });
+
+    const release = await agentRestartControls(first.service).holdForRestart();
+    assert.exists(release);
+    const saved = readCheckpoints(open());
+    expect(saved[watch]?.through).toBeLessThan(sentAt);
+    expect(saved[watch]?.heard).toContainEqual({
+      id: prior.id,
+      created_at: sentAt,
+    });
+    const wake = { channel, topLevel: true, text: "plugin request" } as const;
+    expect(() => first.plugin.agents.wake(bot, wake)).toThrow(/busy/);
+    await expect(
+      first.plugin.agents.wake(bot, wake, { current: () => true }),
+    ).resolves.toMatchObject({ status: "dropped" });
+    const tagged = ownerMessage(channel, "late mention", sentAt, [["p", bot]]);
+    const watched = posted("late watch", sentAt);
+    // The relay can store a frame that never made it onto the live route.
+    first.history.push(prior, tagged, watched, posted("relay only", sentAt));
+    first.emit({ channelId: channel, events: [tagged, watched] });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(heard(first.run)).toEqual(["already heard"]);
+    expect(readCheckpoints(open())).toEqual(saved);
+
+    if (outcome === "cancel") {
+      await release();
+      first.plugin.agents.wake(bot, wake);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(heard(first.run).sort()).toEqual([
+        "already heard",
+        "late mention",
+        "late watch",
+        "plugin request",
+        "relay only",
+      ]);
+    } else {
+      await first.ctx.fiber.dispose();
+      disposed = true;
+      const next = await setup({
+        storage: open(),
+        identities: [echo],
+        history: first.history,
+        typeId: "other",
+        starting: true,
+      });
+      onTestFinished(() => next.ctx.fiber.dispose());
+      // Attention is already shown, but this agent's harness is still loading.
+      await vi.advanceTimersByTimeAsync(2_000);
+      const duringStartup = posted("watch before harness", nowSeconds());
+      const aheadDuringStartup = posted(
+        "watch with clock skew",
+        nowSeconds() + 4,
+      );
+      next.history.push(duringStartup, aheadDuringStartup);
+      next.emit({
+        channelId: channel,
+        events: [duringStartup, aheadDuringStartup],
+      });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(heard(next.run)).toEqual([]);
+      const mentions = streamKey(bot, MENTIONS);
+      expect(readCheckpoints(open())[mentions]).toEqual(saved[mentions]);
+      expect(readCheckpoints(open())[watch]).toEqual(saved[watch]);
+      next.plugin.agents.register({ ...next.type, id: "echo" });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(heard(next.run).sort()).toEqual([
+        "late mention",
+        "late watch",
+        "relay only",
+        "watch before harness",
+        "watch with clock skew",
+      ]);
+    }
+  },
+);
+
+it("refuses restart when an outstanding checkpoint save fails", async () => {
+  const entered = runnerGate();
+  const finish = runnerGate();
+  let firstCheckpoint = true;
+  const storage = fileStore(new Map(), async (key) => {
+    if (!key.startsWith(CATCH_UP_PREFIX) || !firstCheckpoint) return;
+    firstCheckpoint = false;
+    entered.resolve();
+    await finish.promise;
+  });
+  onTestFinished(() => finish.resolve());
+  const first = await setup({ storage, identities: [echo] });
+  onTestFinished(() => first.ctx.fiber.dispose());
+  await entered.promise;
+
+  const controls = agentRestartControls(first.service);
+  const admission = controls.holdForRestart();
+  const refusal = expect(admission).rejects.toThrow("Checkpoint unavailable");
+  finish.reject(new Error("Checkpoint unavailable"));
+  await refusal;
+
+  const retry = await controls.holdForRestart();
+  assert.exists(retry);
+  try {
+    expect(readCheckpoints(storage)[streamKey(bot, MENTIONS)]).toBeDefined();
+  } finally {
+    await retry();
   }
 });
 

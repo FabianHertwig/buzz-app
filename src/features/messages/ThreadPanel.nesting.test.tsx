@@ -11,6 +11,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createAgentLibrary } from "../agents/library";
 import type { ChannelMessage } from "../relay/contracts";
@@ -41,7 +42,8 @@ vi.mock("./MessageRow", () => ({
     repliedAgents,
     stoppedRequest,
     recordedActivity,
-  }: MessageRowProps) => (
+    branchSummary,
+  }: MessageRowProps & { branchSummary?: ReactNode }) => (
     <article
       data-message-id={row.id}
       data-request={recordedActivity?.requestId}
@@ -58,6 +60,7 @@ vi.mock("./MessageRow", () => ({
       <button type="button" onClick={() => onReply?.(row.id)}>
         Reply to {row.content}
       </button>
+      {branchSummary}
     </article>
   ),
 }));

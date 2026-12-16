@@ -349,6 +349,7 @@ it("lets every plugin read and subscribe, and only one that declares host.device
   const writerOwner = scopes.get("example.writer")?.pluginOwner;
   expect(writerOwner?.secretSlots).toEqual(["api"]);
   expect(Object.isFrozen(writerOwner?.secretSlots)).toBe(true);
+  expect(() => writer.set("channels.new_private", false)).toThrow();
   expect(reader.get("appearance.mode").value).toBe("dark");
   expect(reader.list()[0]).toMatchObject({ value: "dark" });
   expect(changed).toHaveBeenCalledTimes(1);

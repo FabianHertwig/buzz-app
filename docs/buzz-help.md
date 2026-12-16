@@ -397,7 +397,8 @@ if that desktop app is up and running.
   GitHub and collapses the file. If a push changes the file, it opens for
   review again.
 - **Channels** are open (anyone can find and join them) or private (invite
-  only). The member avatars in the header manage members, access and roles.
+  only). To have **New channel** start with Private on, turn on **Start new
+  channels as private** in **Settings → Appearance**. The member avatars in the header manage members, access and roles.
   Archived channels are read-only, and owners and admins can unarchive them.
 - **Workspaces.** Drag conversations in, or use **Move to**: it lists
   Favorites, then your workspaces in sidebar order, with the current place
