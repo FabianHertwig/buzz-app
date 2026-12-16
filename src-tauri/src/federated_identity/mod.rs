@@ -1135,6 +1135,15 @@ impl FederatedIdentity {
     pub(crate) fn closed(&self) -> bool {
         self.state().closed
     }
+    #[cfg(test)]
+    pub(crate) fn hold_state_for_test(&self) -> std::sync::MutexGuard<'_, impl Sized> {
+        self.state()
+    }
+    /// [`Self::closed`] and [`Self::retirements`] together, if known without
+    /// waiting: some changes hold the state across a small local write.
+    pub(crate) fn account_now(&self) -> Option<(bool, u64)> {
+        agent::lock_now(&self.0.state).map(|state| (state.closed, state.retirements))
+    }
     pub(crate) fn current(&self, revision: &str) -> bool {
         let state = self.state();
         !state.closed && state.snapshot.revision == revision

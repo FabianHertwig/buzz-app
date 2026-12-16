@@ -323,14 +323,19 @@ impl AppAgentHost {
         self.caller_live(&seen.pubkey, &seen.relay, seen.stamp, seen.retirements)
             && self.custodian(&seen.pubkey).is_ok()
     }
-    /// [`Self::recipient_live`] without waiting on custody, for checks under
-    /// short fences: custody holders do disk work, so `None` means it was busy
-    /// and is unknown, not that the agent stopped running here.
+    /// [`Self::recipient_live`] without waiting on any lock, for checks under
+    /// short fences: holders of the stamp, account and custody locks may do
+    /// disk work, so `None` means one was busy and liveness is unknown, not
+    /// that the agent was retired or stopped running here.
     pub(crate) fn recipient_live_now(&self, seen: &Recipient) -> Option<bool> {
-        if !self.caller_live(&seen.pubkey, &seen.relay, seen.stamp, seen.retirements) {
-            return Some(false);
+        let live = self
+            .tokens
+            .live_now(&seen.pubkey, &seen.relay, seen.stamp, seen.retirements);
+        match (live, self.hosting.holds_now(&seen.pubkey)) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
         }
-        self.hosting.holds_now(&seen.pubkey)
     }
     /// The agent and its key, for a local caller's operation that sends nothing.
     pub(crate) async fn caller_key(
@@ -590,6 +595,16 @@ impl AppAgentHost {
     pub(crate) fn hold_custody_for_test(&self) -> std::sync::MutexGuard<'_, HashMap<String, File>> {
         self.hosting.held()
     }
+    /// Holds the agent stamps until dropped, as an admission commit does
+    /// across a profile write.
+    pub(crate) fn hold_stamps_for_test(&self) -> std::sync::MutexGuard<'_, impl Sized> {
+        self.tokens.hold_incarnations_for_test()
+    }
+    /// Holds the account state until dropped, as a sign-out does across its
+    /// small local write.
+    pub(crate) fn hold_account_for_test(&self) -> std::sync::MutexGuard<'_, impl Sized> {
+        self.tokens.hold_account_for_test()
+    }
     /// Holds every key read until dropped, pausing work that needs a key.
     pub(crate) fn hold_keys_for_test(
         &self,
@@ -651,13 +666,7 @@ impl Hosting {
     /// Whether this copy holds the agent's custody, if that is known without
     /// waiting for the map.
     fn holds_now(&self, pubkey: &str) -> Option<bool> {
-        match self.held.try_lock() {
-            Ok(held) => Some(held.contains_key(pubkey)),
-            Err(std::sync::TryLockError::Poisoned(held)) => {
-                Some(held.into_inner().contains_key(pubkey))
-            }
-            Err(std::sync::TryLockError::WouldBlock) => None,
-        }
+        crate::federated_identity::agent::lock_now(&self.held).map(|held| held.contains_key(pubkey))
     }
     /// Whether this copy runs the agent. The packaged app always does, so a
     /// stuck dev build can never silence it. A dev build takes the agent if no

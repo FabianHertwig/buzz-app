@@ -491,18 +491,38 @@ impl AgentTokens {
     /// Whether work stamped `incarnation` for this agent row may still run:
     /// neither the agent nor its community row was deleted since.
     pub(crate) fn admits(&self, agent: &str, relay: &str, incarnation: Stamp) -> bool {
-        let Ok(row) = row_key(agent, relay) else {
-            return false;
-        };
-        let at = lock(&self.0.incarnations);
-        let (key, row) = (
-            at.get(agent).copied().unwrap_or_default(),
-            at.get(&row).copied().unwrap_or_default(),
-        );
-        !key.closed
-            && key.generation == incarnation.key
-            && !row.closed
-            && row.generation == incarnation.row
+        admitted(&lock(&self.0.incarnations), agent, relay, incarnation)
+    }
+    #[cfg(test)]
+    pub(crate) fn hold_incarnations_for_test(&self) -> std::sync::MutexGuard<'_, impl Sized> {
+        lock(&self.0.incarnations)
+    }
+    #[cfg(test)]
+    pub(crate) fn hold_account_for_test(&self) -> std::sync::MutexGuard<'_, impl Sized> {
+        self.0.identity.hold_state_for_test()
+    }
+    /// Whether work stamped `incarnation` at `retirements` may still run, as
+    /// [`Self::admits`] and the account checks find it, without waiting:
+    /// `None` while a holder of either lock, which may be writing to disk,
+    /// leaves that unknown. A definite end found by either is `Some(false)`.
+    pub(crate) fn live_now(
+        &self,
+        agent: &str,
+        relay: &str,
+        incarnation: Stamp,
+        retirements: u64,
+    ) -> Option<bool> {
+        let account = self.0.identity.account_now();
+        if account.is_some_and(|(closed, now)| closed || now != retirements) {
+            return Some(false);
+        }
+        let admits =
+            lock_now(&self.0.incarnations).map(|at| admitted(&at, agent, relay, incarnation));
+        match (account, admits) {
+            (_, Some(false)) => Some(false),
+            (Some(_), Some(true)) => Some(true),
+            _ => None,
+        }
     }
     /// The owner's retirements so far: sign-out, another account, or a
     /// retired grant each add one.
@@ -1432,6 +1452,34 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn admitted(
+    at: &HashMap<String, Incarnation>,
+    agent: &str,
+    relay: &str,
+    incarnation: Stamp,
+) -> bool {
+    let Ok(row) = row_key(agent, relay) else {
+        return false;
+    };
+    let (key, row) = (
+        at.get(agent).copied().unwrap_or_default(),
+        at.get(&row).copied().unwrap_or_default(),
+    );
+    !key.closed
+        && key.generation == incarnation.key
+        && !row.closed
+        && row.generation == incarnation.row
+}
+
+/// As [`lock`], but `None` rather than waiting while another holder has it.
+pub(crate) fn lock_now<T>(mutex: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 /// A NIP-98 `Nostr` header value for one signed HTTP auth event.

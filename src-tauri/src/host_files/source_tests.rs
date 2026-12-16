@@ -560,29 +560,54 @@ fn sources_of_a_replaced_registry_file_free_their_slots_but_live_sources_never_d
 
 #[cfg(unix)]
 #[test]
-fn busy_custody_refuses_a_final_issuance_check_without_holding_its_fences() {
+fn a_busy_final_liveness_lock_refuses_issuance_without_holding_its_fences() {
     let _serial = commands();
     let agents = agents();
     let f = fixture(&agents);
     let kept = token(&issue(&f, b"kept", &agents.agent).unwrap());
-    runtime().block_on(async {
-        let (gate, ready) = tokio::sync::oneshot::channel();
-        let (release, allowed) = std::sync::mpsc::channel();
-        f.app.state::<ManagedFiles>().2.lock().unwrap().source = Some((gate, allowed));
-        let reply = start_issue(&f, b"busy", &agents.agent);
-        entered(ready).await;
-        // Its blocking checks passed; custody now goes busy, as a runner
-        // claim or protection change holds it across disk work.
-        let custody = agents.host.hold_custody_for_test();
-        release.send(()).unwrap();
-        assert!(response(&reply).unwrap_err().contains("unavailable"));
-        assert_eq!(files(&f), 1, "the refused save was cleaned up");
-        assert_eq!(sources(&f), 1, "the map is free and keeps the live source");
-        let calls = f.app.state::<crate::host_request::HostCalls>();
-        let page = calls.page().unwrap();
-        calls.while_current(page, || Ok(())).unwrap();
-        drop(custody);
-    });
+    // Every lock the final liveness check reads, each held as its ordinary
+    // holders hold it across disk work: runner claims and protection changes
+    // custody, admission commits the agent stamps, sign-out the account.
+    type Hold = fn(&crate::app_agents::AppAgentHost, &mut dyn FnMut());
+    let holds: [(&str, Hold); 3] = [
+        ("custody", |host, busy| {
+            let _held = host.hold_custody_for_test();
+            busy()
+        }),
+        ("stamps", |host, busy| {
+            let _held = host.hold_stamps_for_test();
+            busy()
+        }),
+        ("account", |host, busy| {
+            let _held = host.hold_account_for_test();
+            busy()
+        }),
+    ];
+    for (lock, hold) in holds {
+        runtime().block_on(async {
+            let (gate, ready) = tokio::sync::oneshot::channel();
+            let (release, allowed) = std::sync::mpsc::channel();
+            f.app.state::<ManagedFiles>().2.lock().unwrap().source = Some((gate, allowed));
+            let reply = start_issue(&f, b"busy", &agents.agent);
+            // Its blocking checks passed; the lock goes busy before its fences.
+            entered(ready).await;
+            hold(&agents.host, &mut || {
+                release.send(()).unwrap();
+                let error = response(&reply).unwrap_err();
+                assert!(error.contains("unavailable"), "{lock}: {error}");
+                assert_eq!(files(&f), 1, "{lock}: the refused save was cleaned up");
+                assert_eq!(
+                    sources(&f),
+                    1,
+                    "{lock}: the map is free and keeps the live source"
+                );
+                let calls = f.app.state::<crate::host_request::HostCalls>();
+                calls
+                    .while_current(calls.page().unwrap(), || Ok(()))
+                    .unwrap();
+            });
+        });
+    }
     assert_eq!(read(&f, &kept, &agents.agent).unwrap(), b"kept");
     let saved = issue(&f, b"after", &agents.agent).unwrap();
     assert_eq!(read(&f, &token(&saved), &agents.agent).unwrap(), b"after");
