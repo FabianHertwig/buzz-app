@@ -350,7 +350,7 @@ async function open(page, app) {
 test("empty compose, keyboard selection, pagination, removal effects, retry, then confirmed normal timeline", async ({
   page,
   app,
-}, info) => {
+}) => {
   await page.emulateMedia({ reducedMotion: "no-preference" });
   app.holdPeople();
   app.holdBackground();
@@ -378,7 +378,6 @@ test("empty compose, keyboard selection, pagination, removal effects, retry, the
       ),
     )
     .toContain("peopleShimmer");
-  await page.screenshot({ path: info.outputPath("new-message-loading.png") });
   await page.emulateMedia({ reducedMotion: "reduce" });
   await expect
     .poll(() =>
@@ -455,7 +454,6 @@ test("empty compose, keyboard selection, pagination, removal effects, retry, the
     await expect(tool).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   }
   await expect(page.locator("[data-message-id]")).toHaveCount(0);
-  await page.screenshot({ path: info.outputPath("new-message-empty.png") });
   const loadedPeople = await page
     .getByRole("option")
     .evaluateAll((rows) =>
@@ -548,9 +546,6 @@ test("empty compose, keyboard selection, pagination, removal effects, retry, the
   await expect
     .poll(() => picker.evaluate((element) => element.scrollHeight))
     .toBe(336);
-  await page.screenshot({
-    path: info.outputPath("new-message-short-results.png"),
-  });
   await input.fill("Person");
   await expect(page.getByRole("option").first()).toHaveAttribute(
     "aria-setsize",
@@ -574,9 +569,6 @@ test("empty compose, keyboard selection, pagination, removal effects, retry, the
   await expect
     .poll(() => picker.evaluate((element) => element.clientHeight))
     .toBe(48);
-  await page.screenshot({
-    path: info.outputPath("new-message-one-result.png"),
-  });
   // The reopened picker searches the relay again behind the local match.
   await expect
     .poll(() => app.reads.filter((filter) => filter.search).length)
@@ -591,9 +583,6 @@ test("empty compose, keyboard selection, pagination, removal effects, retry, the
     page.getByRole("button", { name: "Remove Avery Chen" }),
   ).toBeVisible();
   await page.getByRole("option", { name: "Person 03", exact: true }).click();
-  await page.screenshot({
-    path: info.outputPath("new-message-recipients.png"),
-  });
   // Record the short-lived effect before input. The browser can complete its
   // entire animation while Playwright is waiting for the audio assertion.
   const removal = await page.evaluateHandle(() => {
@@ -738,7 +727,6 @@ test("empty compose, keyboard selection, pagination, removal effects, retry, the
   await expect(
     page.getByRole("textbox", { name: "Message #Avery Chen" }),
   ).toBeVisible();
-  await page.screenshot({ path: info.outputPath("new-message-delivered.png") });
   // Give this DM a real above-bottom reading position. A short timeline masks
   // a lost setSent -> select handoff when New message resolves the selected DM.
   const dmInput = page.getByRole("textbox", { name: "Message #Avery Chen" });

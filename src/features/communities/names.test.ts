@@ -5,6 +5,7 @@ import { createCommunities, type Communities } from "./service";
 import {
   communityActionLabel,
   communityName,
+  communitySwitcherLabels,
   localCommunityNameKey,
   publishedCommunityName,
 } from "./names";
@@ -227,4 +228,84 @@ it("ignores an old membership's metadata response after removal and rejoin at th
     .memberships.find((entry) => entry.id === origin);
   expect(rejoined?.publishedName).toBeUndefined();
   expect(rejoined?.name).toBe("Rejoined default");
+});
+
+it("labels switcher rows by name, else the address's first part, and spells out clashes", () => {
+  const labels = communitySwitcherLabels([
+    {
+      id: "https://honeycomb.communities.buzz.xyz",
+      name: "honeycomb.communities.buzz.xyz",
+    },
+    { id: "https://secondary.example", name: "Secondary" },
+    {
+      id: "https://garden.example",
+      name: "garden.example",
+      publishedName: "Garden Club",
+    },
+    {
+      id: "https://mobile.communities.buzz.xyz",
+      name: "mobile.communities.buzz.xyz",
+    },
+    { id: "https://mobile.public.example", name: "mobile.public.example" },
+    {
+      id: "https://east.example",
+      name: "east.example",
+      publishedName: "Studio",
+    },
+    {
+      id: "https://west.example",
+      name: "west.example",
+      publishedName: "Studio",
+    },
+    { id: "https://studio.example", name: "studio.example" },
+    {
+      id: "https://tea.example",
+      name: "tea.example",
+      publishedName: "TEA.example",
+    },
+  ]);
+  expect([...labels.values()]).toEqual([
+    "honeycomb",
+    "Secondary",
+    "Garden Club",
+    "mobile.communities.buzz.xyz",
+    "mobile.public.example",
+    "east.example",
+    "west.example",
+    "studio.example",
+    "tea",
+  ]);
+});
+
+it("keeps resolving switcher clashes until every label is distinct", () => {
+  const labels = communitySwitcherLabels([
+    { id: "https://one.example", name: "one.example", publishedName: "Team" },
+    { id: "https://team.two.example", name: "team.two.example" },
+    {
+      id: "https://other.example",
+      name: "other.example",
+      publishedName: "one.example",
+    },
+  ]);
+  expect([...labels.values()]).toEqual([
+    "one.example",
+    "team.two.example",
+    "other.example",
+  ]);
+});
+
+it("treats switcher names that differ only in spacing as a clash", () => {
+  const labels = communitySwitcherLabels([
+    {
+      id: "https://blue.example",
+      name: "blue.example",
+      publishedName: "Team Blue",
+    },
+    {
+      id: "https://navy.example",
+      name: "navy.example",
+      publishedName: "Team  Blue",
+    },
+  ]);
+  expect([...labels.values()]).toEqual(["blue.example", "navy.example"]);
 });

@@ -57,6 +57,7 @@ import {
   communityName,
   communityDefaultName,
   communityActionLabel,
+  communitySwitcherLabels,
 } from "./names";
 import { useCommunityRole } from "./useCommunityRole";
 import type {
@@ -266,6 +267,9 @@ export function CommunityPicker({
     unreads?.subscribe ?? noSubscription,
     () => unreads?.snapshot() ?? noUnreads,
   );
+  const labels = communitySwitcherLabels(client.memberships);
+  const label = (membership: Membership) =>
+    labels.get(membership.id) ?? communityName(membership);
   const elsewhere = client.memberships.some(
     (membership) =>
       membership.id !== client.selected && unread.get(membership.id)?.unread,
@@ -289,10 +293,10 @@ export function CommunityPicker({
                 size="md"
                 variant="avatar"
                 shape="round"
-                aria-label={`Community switcher: ${active ? communityName(active) : client.memberships.length === 0 ? "Communities" : "Personal space"}${elsewhere ? ", unread in other communities" : ""}`}
+                aria-label={`Community switcher: ${active ? label(active) : client.memberships.length === 0 ? "Communities" : "Personal space"}${elsewhere ? ", unread in other communities" : ""}`}
                 title={
                   active
-                    ? communityName(active)
+                    ? label(active)
                     : client.memberships.length === 0
                       ? "Communities"
                       : "Personal space"
@@ -304,7 +308,7 @@ export function CommunityPicker({
                         size="small"
                         shape="squircle"
                         alt=""
-                        fallback={communityName(active)}
+                        fallback={label(active)}
                         src={active.publishedIcon ?? active.icon}
                       />
                     ) : (
@@ -346,6 +350,7 @@ export function CommunityPicker({
             }}
             side="right"
             align="end"
+            size="fit"
             padding="list"
             finalFocus={() =>
               joining || leaving
@@ -383,6 +388,7 @@ export function CommunityPicker({
                   <CommunityPickerItem
                     key={membership.id}
                     membership={membership}
+                    label={label(membership)}
                     index={index}
                     move={
                       all.length > 1
@@ -451,10 +457,10 @@ export function CommunityPicker({
                         size="small"
                         shape="squircle"
                         alt=""
-                        fallback={communityName(dragging)}
+                        fallback={label(dragging)}
                         src={dragging.publishedIcon ?? dragging.icon}
                       />
-                      <span>{communityName(dragging)}</span>
+                      <span>{label(dragging)}</span>
                     </div>
                   )}
                 </DragOverlay>,

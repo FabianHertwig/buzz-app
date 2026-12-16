@@ -1,27 +1,10 @@
-import { test, expect } from "./playwright-test.mjs";
-import { createServer } from "./vite-server.mjs";
+import { test, expect } from "./source-fixture.mjs";
 import { anchor, expectAnchor, settle, wheel, edge } from "./timeline.mjs";
 
 // Real layout/virtualizer measurements are needed: history is inserted after
 // a retained opening row, and the identified reader must keep its viewport Y.
-let server;
-test.beforeAll(async () => {
-  server = await createServer({
-    configFile: false,
-    envFile: false,
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0 },
-  });
-  await server.listen();
-});
-test.afterAll(async () => {
-  await server?.close();
-});
-
 async function open(page) {
-  await page.goto(
-    `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/history-prefix.html`,
-  );
+  await page.goto(`/tests/fixtures/history-prefix.html`);
   await expect(page.locator("[data-message-id]").first()).toBeVisible();
   await settle(page);
 }

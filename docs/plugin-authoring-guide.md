@@ -53,7 +53,7 @@ export function apply(ctx) {
 - **Plugin id:** lowercase letters, digits, `.` and `-`, starting with a letter, at most 80 bytes, no empty segments, no underscores. Bundled plugins’ IDs are reserved. Use `buzz.*` for new Buzz-owned bundled plugins and a publisher-specific namespace for external plugins. Before bundling an existing plugin under its published ID, verify an upgrade from an installed copy. Updates match on `id`.
 - **Contribution ids** (pages, panels, shortcuts and so on) match `/^[a-z0-9][a-z0-9._-]*$/` and are unique within the plugin.
 - **No work at module top level.** Do everything in `apply`. Enabled plugins activate even when their page is never opened.
-- **Declare every service in `inject`.** `apply` runs only once all are available, so a missing one means it never runs; check `plugin_status` after installing. Optional services (`sidebarSections`, `sidebarRows`, `subjectLift`, `notices`, `pluginInstaller`, `seen`, `tours`, `ui`, `communityJoin`) aren't listed in `inject`: read them with `ctx.reflect.get("name")`, which returns `undefined` on hosts without them.
+- **Declare every service in `inject`.** `apply` runs only once all are available, so a missing one means it never runs; check `plugin_status` after installing. Optional services (`sidebarSections`, `sidebarRows`, `subjectLift`, `notices`, `pluginInstaller`, `seen`, `tours`, `ui`, `communityJoin`, `unread`) aren't listed in `inject`: read them with `ctx.reflect.get("name")`, which returns `undefined` on hosts without them.
 - **Own everything you start** with `ctx.effect(() => { start(); return () => stop(); })`. Everything you register through `ctx` is removed when the plugin is disabled or replaced.
 - **State:** React state resets on reload. The module is evaluated once per revision per app session. Use the `seen` service to remember a one-time experience. A tour or other introduction that opens on its own is declared to the `tours` service in `apply`, then asks it for a turn before opening.
 - **Errors:** an invalid `register` call fails activation, and the error shows in Settings and `plugin_status`. Pages and panels render in error boundaries, but loops and global side effects aren't contained.
@@ -89,11 +89,14 @@ Each line is the main call. Read the types for every field.
 | `sidebarSections` (optional) | A sidebar card, below | `registerCard({ id, title, component, icon?, actions?, header?, padding? })`, or `register({ version: 1, id, title, icon, rows, select })` for a card of rows |
 | `conversation` | Composer and message UI | `registerAccessory` (`placement: "summary"` puts it on a message's reply summary line; see [Summary accessories](#summary-accessories)), `registerMessage` (with `ownsSurface: true`, a renderer that draws the whole message gets no bubble padding or fill; the host keeps the row's author, time and actions, and puts the bubble back when the renderer fails. Default false; older hosts ignore it; separately, a message carries `messageData`, the JSON string of its current event's one `message-data` tag, for structured cards; like the text, it is whatever the author signed, so parse it defensively. An edit signed by a different key than the original, such as an agent owner's, carries no `messageData`, so the message's `signerId ?? authorId` is always the key that signed it), `registerMessageAction` (optional `group`: `primary`, `share` or the default `more`, and `order`, place it in the message menu; optional `pressed(message, session)` makes it a toggle such as Save: while it answers true the toolbar button shows pressed and the menu entry checked, `icon` gets `{ pressed }` to draw that state, and `subscribe` tells rows to read it again; older hosts ignore `pressed` and show a plain action; `placement: "toolbar"` adds a hover-toolbar button, and `placement: "open"` makes the action what a tap on a one-line thread title row does instead of opening the thread, while Reply and the reply count still open it. On other rows, such as the title in full in its thread or a reply, an `open` action shows only at its `openFallback`: `toolbar` or `menuItem`. Check `conversation.messageOpenActions === true` first; older hosts list an `open` action in the menu), `registerLink` (props `{ url, written, messageId?, interactive, dismiss? }`; `written` is `"bare"`, `"angle"` or `"labeled"`, and `"angle"` means no preview), `registerLinkPreview` (props include `dismiss?`, present only when the viewer may edit the message; it rewrites that link to `<url>`, or a labeled one to `[label](<url>)`, which gets no card either, and `report?(content)`, where a card says it is `"loading"`, `"found"` or `"empty"`; the host hides empty cards beside one that found something and keeps only the first when all are empty, and a card that never reports counts as found. A message previews only the first five links a renderer claims, and the rest stay plain links. With `drafts: true` the card also previews a link in the composer before it's sent, where `messageId` is absent and `dismiss` rewrites the draft; without it the card waits for the sent message, and the draft shows no card for that link. A link-preview renderer that needs setup first adds `status()`, `subscribe(listener)` and `settings`, its Settings card id; while `status()` is `"needs-setup"` the host draws a card that opens that Settings card; `rail: true` puts its cards in the host's fixed slot, and with it `sizes(url)` says whether a link's card can draw large, see [Message cards](#message-cards)), `registerSendGate`, `registerDetailsPolicy` (see [Open details messages](#open-details-messages)), `registerComposerDefault` (see [Default composer recipient](#default-composer-recipient)), and host components under `ctx.conversation.ui` (Markdown, MessageBody for a message's body without its row, with an optional `lines` clamp, SmallCard, DocumentEditor, ImageViewer, MembersDialog, Workspace) |
 | `agents` | Agent tools and instructions | `ctx.agents.addTool({ name, description, inputSchema, call })`; `addInstructions({ id, text })`; `wake`; `registerAvatarSource({ id, title, icon, image, component })` adds an avatar picker tab: the component calls `choose(seed)` and the host draws that seed once with `image(seed)` for the preview and Save (see `AgentAvatarSource`); hooks need `host.agentHooks` |
-| `shortcuts` | Key bindings | `ctx.shortcuts.register({ id, title, binding, run })` |
+| `shortcuts` | Key bindings and keymap scopes | `ctx.shortcuts.register({ id, title, binding, run })`, `ctx.shortcuts.pushScope(handler)` |
 | `shortcuts` | Observe ordinary Reload Buzz from any screen | `ctx.shortcuts.onReload?.(listener)` in `apply`, below. Older hosts lack it. |
+| `commands` | Public host commands | `ctx.commands.run(id)`, `ctx.commands.canRun(id)`, `ctx.commands.ids()` |
+| `uiContext` | Read-only UI state (`modalOpen`, `menuOpen`, `suggestionOpen`, `activePane`) | `ctx.uiContext.snapshot()`, `ctx.uiContext.subscribe(fn)` |
 | `navigation` | Open a destination | `await ctx.navigation.open({ version: 1, kind: "plugin", pluginId, pageId? })` |
 | `notifications` | OS notifications or a macOS Dock count | `ctx.notifications.register({ id, label }).submit({ sourceKey, target, title?, body? })`; `ctx.notifications.dockBadge({ id, count, subscribe, order? })` lets one plugin owner contribute a positive count; competing external owners leave the host dot in place. |
-| `decisions` | Typed judgments about text | `await ctx.decisions.decide({ state, questions, community })`. It never rejects. |
+| `unread` (optional) | Conversations where agents' messages are quiet, below | `ctx.reflect.get("unread")?.quietAgentConversations({ id, conversations(scope), mentionsOfMe?, mentionRefusalHint?, subscribe })` returns a remover. |
+| `decisions` | Typed judgments about text | `await ctx.decisions.decide({ state, questions, community })`. It never rejects. Always name the `community` (its relay URL): it picks the provider, and the bundled ones refuse a request without one. `status(community)` says whether that community's provider can answer; `status()` without one says whether any joined community's can. |
 | `speech` | Speech to text | `ctx.speech.listen({ community, delay?, onText, onPause?, onEnd, onError? })` returns `{ stop, cancel }`; failures arrive on `onError`. `delay` (`minimal`, `low`, `medium`, `high` or `xhigh`) lets the model wait longer for more speech before it writes a word, for more accurate dictation. To be a provider, `ctx.speech.registerProvider(...)`, below. |
 | `browser` | An embedded website (macOS) | `ctx.browser.View` inside a panel |
 | `pluginInstaller` (optional) | Inspect an installed package digest or [request review of several updates](#request-one-review-for-several-package-updates) | `ctx.reflect.get("pluginInstaller")?.getInstallationArtifactHash?.(id)`, `ctx.reflect.get("pluginInstaller")?.requestUpdateBatch?.(offers)` |
@@ -102,6 +105,15 @@ Each line is the main call. Read the types for every field.
 | `deviceSettings` (optional) | Buzz's own preferences on this device: appearance, clock, names, conversations | `const settings: DeviceSettings \| undefined = ctx.reflect.get("deviceSettings")`, with `DeviceSettings` from `@buzz/author`; `settings?.list()` gives each `{ key, description, schema, value, saved }`; `settings.get(key)`; `settings.set(key, value)` needs `host.deviceSettingWrites: true` in the manifest, takes exactly a schema value, and throws otherwise; reading and subscribing need no grant; `ctx.effect(() => settings.subscribe(listener))` calls `listener()` on any change, including from Settings and other windows, and the effect stops it with the plugin. These are the settings agents change with `settings_set`; change them only when the person asks. Omit `deviceSettingWrites` rather than set it to `false`: a host that doesn't know the key refuses the manifest. The grant tells the owner at install and gates `set`; it is a disclosure and review gate, not a sandbox, since plugins run in the app's JavaScript. It guards against other plugins only as far as they can't reach a granted plugin's scope. A plugin that provides an agent type can also change these settings through its agents' `settings_set`, without the grant. |
 | `ui` (optional) | The host's own controls | `Button`, `Input`, `Field`, `Switch`, `Dialog`; on newer hosts `Menu` (check `ui.Menu`), and with `ui.Select` also `Avatar`, `Badge`, `CountBadge`, `Tabs`, `Tooltip`, `PreviewCard`, `Checkbox`, `RadioGroup`, `SettingsGroup`, `SettingsGroupExpand`, `PreferenceRow`, `EmptyState` and `LoadingRegion`; with `ui.Accordion` also `AlertDialog`, `Popover`, `SearchField`, `AvatarStack`, `IconButton`, `SplitButton`, `ValueChip`, `KeyboardShortcut`, `PanelHeader` (for a page, not a panel) and `SwitchPreferenceRow`; with `ui.MessageListRow` also Buzz's composite views: `MessageListRow` (a message in a list, as Activity draws it), `NavigationItem`, `IdentityRow`, `UserStatus` (a person's status by `pubkey`, read from the current community) and `RelativeTime`. For in-page navigation use `Tabs variant="navigation"`, or `NavigationItem` rows with `selected` on the current one. `Menu` takes `items` (`label`, `onSelect`, `tone: "destructive"`, `disabled`), a `label` or `aria-label`, `icon` and `align`. An icon-only `Menu` or `Popover` trigger shows its name as the host's tooltip. Pass `tooltip` (a string or element, such as the name and what it does) to show that instead, rather than wrapping the control in your own `Tooltip`: the host hides the trigger's tooltip while the popup is open and gives it to screen readers. `tooltip: false` shows none. Older hosts show the name. When `ui.menuItemKinds === true`, items may also set `description` or a `kind`; see [Menu items](#menu-items). `SplitButton` takes the same `items`. Props are in `PluginUi` in the author types; values of the wrong type fall back to the default. Fall back to plain elements when a control is missing. On hosts with `ui.toast`, `Button` also takes `size: "xs"`, `variant: "outline-subtle"` and `shape` (`capsule` or `control`), and `IconButton` takes `size: "xs"`; older hosts draw the defaults. `ui.toast({ message, tone?, action?: { label, onClick }, duration? })` shows a host toast, such as one with Undo, and returns a function that closes it, or `undefined` when nothing showed. |
 | `host` | Commands, HTTPS, processes, files | Needs `manifest.host`, below |
+
+Keymap scopes see keys first, in capture phase, newest scope first; return
+`true` or call `preventDefault()` to keep a key. They never see keys while a
+modal is open, keys typed into a secret field such as a password, or Buzz's
+recovery chords (Settings, Reload, Restart, Close tab). `ctx.commands` refuses
+to run while a modal, popup menu or composer suggestion list is open. Scopes
+and commands start working once `apply` finishes; `uiContext` reads live state
+from `apply` on. Kept `commands`, `shortcuts` and `uiContext` handles go quiet
+once the plugin stops or reloads, and stay quiet if it comes back.
 
 One eligible plugin owner can replace the macOS Dock unread dot with a positive,
 bounded count. Host-shipped plugins take precedence. If none contribute,
@@ -130,7 +142,6 @@ if (typeof ctx.notifications?.dockBadge === "function") {
   ctx.notifications.dockBadge({ id: "pending", count, subscribe });
 }
 ```
-
 Agent tool names match `/^[a-z][a-z0-9_]{0,63}$/` and are unique across plugins; prefix them with your plugin. Changing a tool's name, description or schema restarts some agent sessions. `addInstructions` text is sent on every turn, so keep it short.
 
 Check `ctx.agents.supportsGuardedWake === true` before passing a third
@@ -140,6 +151,57 @@ prompt to the agent, and drops the wake when either says stop. The promise
 resolves `{ status: "delivered" }`, which means handed to the agent, not
 finished, or `{ status: "dropped", reason }`. Older hosts omit the marker and
 deliver the wake without the guard; never send a wake to probe for support.
+
+### Queued agent messages
+
+For a quiet stream or forum post from an added tool, check both
+`client.queueMessage` and `ctx.agents.messageDelivery`. Older hosts and
+unsupported callers omit the capability. For example, a release plugin can
+queue a status post under the agent that ran its tool, even while the relay
+is slow.
+
+Call `queueMessage({ operationId, channel, root?, replyTo?, text, wake? })`.
+The caller must have locally verified posting permission. Use `root` for a
+thread and `replyTo` for a nested reply within that thread. Text can be up to
+32 KiB in UTF-8. The host saves that route and the optional recipient's
+agent key. It limits pending messages per account and community. When
+the queue is full, admission fails and the tool can try again later.
+The host rechecks posting permission at dispatch, backs off after
+temporary failures, and reuses the same signed event on recovery.
+The host returns after the local journal commits. Reuse the same ID for a
+retry. It belongs to this plugin, community, account and calling agent.
+Changing any part of the intent under the same ID fails.
+
+In background work, use `messageDelivery.status(caller, operationId)` to get
+`queued`, `confirmed`, `refused` or `unknown`. A queued post can already
+have reached the relay. After an uncertain attempt, the host checks the
+exact event ID before replay. An unknown receipt with an event ID means
+replay stopped and delivery is unresolved. An unknown receipt with no event ID
+means no receipt was found. A saved wake is dropped when the post is
+refused or ends in terminal uncertainty. Keep the operation ID to recover
+the result.
+
+For a post with a saved wake recipient, store your wake policy context
+before admission so you can rebuild the guard after a restart. Call
+`messageDelivery.wake(caller, operationId, recipient, wake, { current, signal? })`
+in the background. The wake must match the saved recipient, channel and
+`replyTo ?? root`. Use `topLevel: true` for a channel post. The host checks the
+post's confirmation, commits a single wake claim and applies the guarded
+wake rules above. Read the separate `wakeStatus` from the receipt. A crash
+during wake handoff can leave it `unknown`. Further calls leave that claim
+in place.
+
+If `messageDelivery.supportsPendingGuard === true`, `current()` may return
+`"pending"` while the plugin refreshes the proof it needs for this route.
+When the guard stops the wake before handoff, the host restores the receipt's
+`wakeStatus` to `pending`. The plugin can then refresh the proof and request
+the wake with the same operation ID. The host can also retry when its route
+proof is pending, the same session reconnects with the same authority, or
+the recipient has no room for the wake. Return `false` if the saved route or
+recipient is no longer valid. A guard failure or an unknown handoff does not
+release the claim. Serialize wake attempts for the same operation across
+plugin instances so one attempt cannot read another's in-flight receipt as
+a final result.
 
 Three markers on `ctx.agents` describe session routing, where a router from
 `registerSessionRouter` decides which conversation session answers a mention
@@ -491,7 +553,7 @@ if (ctx.conversation.summaryAccessories)
 
 On hosts with `session.messages.setThreadTitle`, a plugin can show the viewer's
 own top-level message as one title line for everyone, as
-[NIP-TT](nips/NIP-TT.md#claims-in-edits) describes, and undo that:
+[NIP-TT](https://github.com/block/buzz/blob/main/docs/nips/NIP-TT.md#claims-in-edits) describes, and undo that:
 
 ```ts
 const { setThreadTitle, threadTitleAttachments } =
@@ -519,6 +581,79 @@ a Send to channel copy, a details post, structured `message-data`, or an empty
 wire body), for a withdrawal that would drop `message-data`, for a message that
 shows its agent owner's edit, and when the read fails. It resolves to the
 edit's event ID; delivery follows the outbox like any edit.
+
+### Send a message that waits for the relay
+
+`session.outbox.send` fails a message when the relay does not answer within
+the attempt's deadline, and a person then presses Retry. A send that no one is
+watching, such as a prompt a plugin queues for an agent from a background job,
+can use `session.outbox.sendWaiting` on hosts that have it:
+
+```ts
+const { outbox } = ctx.relay.snapshot().session;
+const id = outbox?.sendWaiting
+  ? outbox.sendWaiting(input, recovery, active)
+  : outbox?.send(input, recovery, active);
+```
+
+The arguments are those of `send`. The host saves the message on the device
+and returns its event ID without a relay call. Before publishing, it runs the
+same checks as `send`: for a message that addresses people, the channel must
+be writable here and everyone addressed must be a member, both in what this
+device knows and in a membership list read from the relay for this attempt.
+While the relay cannot answer, the message stays `sending`, the host asks
+again with backoff, and nothing is published. It becomes `failed` only on a
+definite answer, such as: someone addressed is not a member, this device
+cannot tell that the channel is writable, the relay denies the read or
+refuses the event, or `active()` returns false. `dismiss` removes a message
+that is still waiting, and it is never published after that; pass the
+message's `recovery` when it has one. Once the checks pass, the message is
+published once and follows the outbox like any send.
+
+The event keeps the time it was queued, and a relay refuses an event older
+than 15 minutes. A message that waits that long becomes `failed` without being
+published; queue a new one if it still matters. After a reload the entry is
+restored like any unconfirmed send and does not publish by itself; `retry`
+makes it wait again, inside the same 15 minutes. A restored entry that
+reaches the limit stays unconfirmed, because its earlier attempt may have
+arrived; after the limit, `retry` is an ordinary send. Older hosts omit
+`sendWaiting`.
+
+Check `outbox.turnFolderFallback === true` before passing a fourth argument
+to `sendWaiting` for a one-off owner message whose conversation may have lost
+its assigned folder:
+
+```ts
+const { outbox } = ctx.relay.snapshot().session;
+if (outbox?.turnFolderFallback === true && outbox.sendWaiting) {
+  const id = outbox.sendWaiting(input, recovery, active, {
+    missingFolderFallback: { agent, conversation: { channelId, root } },
+  });
+}
+```
+
+Pass the exact local agent membership key and the harness's conversation.
+Omit `root` for a session that works in the whole channel. The message must
+be from the agent's owner, name the agent in its recipients and have access
+to the channel. The host checks those rules on local admission and applies
+the ordinary publication and runner checks. The option follows the message
+ID through device-local outbox retry and turn resume. Use a new opted-in send
+for a new message ID. Other devices and older hosts use ordinary execution.
+
+With an existing assigned folder, Codex uses the usual conversation session.
+Only confirmed absence lets the opted-in message start a fresh Codex session
+in the agent's verified workspace. The original folder assignment and session
+stay available. An opted-in message starts its own turn, so the workspace
+choice cannot apply to a message that steers it. For example, an incident
+plugin can collect evidence after a checkout expires.
+
+Read `errorCode` on the message's local work row for path-free startup
+failures. `assigned-folder-unavailable` means the host could not verify the
+assigned folder. `fallback-workspace-unavailable` means it could not verify
+the agent workspace. `folder-fallback-target-changed` means admission selected
+a different session. `fallback-session-unavailable` means the opted-in turn
+could not start. When the marker is absent, leave actions that require this
+option pending or show the operator how to restore the assigned folder.
 
 ### Customize a thread-title gutter mark
 
@@ -587,6 +722,42 @@ visit stay the same. Back and Forward recheck
 access and resolve the link again. Settings resumes an ordinary Channels visit.
 If Settings covered a contributed page, Buzz rechecks the link and preserves the
 page's local state when the same page and route return.
+
+## Quiet agent conversations
+
+A plugin whose conversations are mostly agent output, such as a run channel
+or a review thread, can name them so agents' messages there ask for no
+attention. `ctx.reflect.get("unread")?.quietAgentConversations(contribution)` registers a
+list and returns a remover; disabling the plugin removes it too.
+
+- `conversations({ viewer, communityOrigin })` returns `{ channelId,
+  rootId? }` items: a whole channel, or one thread (its root, replies and
+  subthreads). The host asks once per relay session and again after
+  `subscribe(listener)` calls the listener. The host ignores DMs: agents'
+  messages in a DM always count, even when a list names it.
+- In those conversations, a message written by an agent doesn't count as
+  unread, doesn't show in Activity, doesn't move the channel up in Recent
+  and doesn't notify. People's messages there count and notify as usual,
+  and every row still draws normally.
+- The host decides who is an agent: a sender whose profile says so, or the
+  viewer relaying a message their verified agent wrote (a `relayed-from`
+  tag). An unknown sender counts as a person.
+- `mentionsOfMe()` returns `"quiet"` (default) or `"count"`. With `"count"`,
+  an agent's mention of the viewer still counts as a mention, and its alert
+  still passes **Messages from your agents**. When lists overlap, `"count"`
+  wins.
+- While mentions stay quiet, the viewer's own agents can't mention the viewer
+  there: `send` and `edit` refuse and post nothing. `mentionRefusalHint`
+  (plain text) is added to that refusal, for example to name the setting
+  that makes such mentions count.
+- A message classified as quiet stays quiet after its conversation leaves
+  the list, and a mention that counted keeps counting. **Mark unread** still
+  works on it. The host remembers this per relay session for the messages it
+  still holds: after a restart, or once it drops an old message, an unlisted
+  conversation's messages count like anyone's.
+
+Read `unread` with `ctx.reflect.get`, not `inject`. Older hosts don't provide
+it, and agents' messages there count like anyone's.
 
 ## Speech providers
 
@@ -692,7 +863,82 @@ Declare in `manifest.json` the commands, processes, network origins and files yo
 - `files: true` enables `ctx.host.readFile` and `ctx.host.resolveDirectory`.
 - `webhookGateway: true` enables `ctx.host.webhookGateway` (desktop only). `relay` is one of the user's communities, by its `wss://` or `https://` origin; `ctx.host` refuses any other before a request, but the native command doesn't, so an unsandboxed plugin can reach the gateway another relay names. The host discovers the community’s gateway with `discover(relay)` and signs calls as the user. `createIntegration(relay, body)` returns the gateway-assigned ID and delivery URL. `putIntegration(relay, integrationId, body)` updates an existing webhook's settings. `putIntegrationSecret(relay, integrationId, body)` sets or rotates its provider signing secret, with the gateway's `operation_id`, next `revision` and `secret`. `listIntegrations(relay, after?)` lists the user’s webhooks. `deleteIntegration(relay, integrationId)` deletes one. Each call rejects on a non-2xx answer, a 2xx that isn't a JSON object, a redirect, a sign-in or proxy page, or a local failure. A rejection carries `status`, the gateway's error `code` and, for a `stale_revision` conflict, the gateway's `current` revision. A write was refused only when `status` is a 4xx and `code` is set. Any other rejection, with or without a `status`, may have been applied, so retry it with the same `operation_id` and revision. A delete has no `operation_id` and a repeat delete returns 404, so after an uncertain delete, a 404 or the webhook's absence from `listIntegrations` means it's gone. The grant names a well-behaved plugin, not proof: an unsandboxed plugin can call the host command with another plugin's id.
 
+`host.secrets` declares credential slots, each with an `id`, a `label` and the request policy it's for. Your plugin asks the user to enter a value in Buzz's own form, and users can also save one in your plugin's details in Settings; your plugin never receives or sets one. Buzz adds a saved value to the requests that name its slot:
+
+```json
+"host": {
+  "networkOrigins": ["https://api.example.com"],
+  "secrets": [{
+    "id": "api", "label": "API key", "origins": ["https://api.example.com"],
+    "header": "Authorization", "scheme": "Bearer",
+    "methods": ["GET", "POST"], "pathPrefixes": ["/v1/"],
+    "requestHeaders": ["x-example-version"]
+  }]
+}
+```
+
+```ts
+const items = await ctx.host.request({ url: "https://api.example.com/v1/items", secretSlot: "api" });
+```
+
+- The request must match the slot exactly: origin, method and directory, written plainly. Dot segments, doubled slashes, encoded separators, semicolons in the path (plain or encoded), path bytes that aren't UTF-8, fullwidth and other look-alike punctuation, and fragments are refused. Buzz checks the URL as written; it can't know how a server rewrites paths.
+- It can set `Accept`, `Accept-Language`, `Content-Type`, `If-Match`, `If-None-Match`, `If-Modified-Since` and `If-Unmodified-Since`, plus the headers the slot lists in `requestHeaders`, in lowercase, up to 16. Any other header is refused. A slot can't list the credential headers, `Host`, `Cookie`, `Range`, `If-Range`, `Accept-Encoding`, connection headers, or headers a server or proxy may read as another method, path or client: `X-HTTP-Method-Override`, `X-Method-Override`, `X-Original-*`, `X-Rewrite-*`, `Forwarded`, `X-Forwarded-*`, `Via` and `X-Real-IP`. Changing the list is a policy change, so saved values are forgotten.
+- Buzz sends it once: no redirects, retries or request without the credential. `requestOnce` works the same way, with its usual POST and `callId`.
+- Only uncompressed UTF-8 text responses up to 16 MiB come back (`text/*`, JSON, XML or form data, declaring no charset, UTF-8 or US-ASCII). Buzz removes `Set-Cookie` and credential headers and replaces echoes of the value with `[REDACTED]`: the value itself, percent- or JSON-escaped or as HTML character references, and its base64, alone, inside a longer encoded text such as `user:<value>`, or line-wrapped. Inside a longer text, up to two of the value's bytes at each end stay encoded. It doesn't recognize double escaping, case changes or any other encoding. Other answers are discarded. This is a finite check for a server you trust, not a way to hide the value from it.
+- A value is 16 to 512 visible ASCII characters. The response shows where a value was replaced, so a server that echoes text back lets a plugin confirm a guess. Ask users for long random keys, never a short or guessable one.
+- A request already sent keeps the value it was sent with, and Buzz replaces that value's echoes, even if the saved value changes meanwhile. Any plugin change before its answer comes back discards the answer.
+- An error ending in "outcome unknown" means the request may have reached the server. Don't send it again unless repeating it is safe. For `requestOnce`, a refusal before dispatch leaves a fresh call ID usable. After dispatch that ID stays spent even if the credential is cleared.
+
+On desktop, `ctx.host.secrets` offers:
+
+- `await ctx.host.secrets.status(slot)` returns `"saved"`, `"missing"` or `"unreadable"` for one of your declared slots. `"saved"` means stored, not that it works. A failure rejects; it never reports `"missing"`.
+- `ctx.host.secrets.entryButton(slot, { label, disabled?, onResult })` returns a host button to render, such as **Connect**. Only the user's own click, Enter or Space on it opens Buzz's form for that slot, one at a time; a held key never opens another. Making or rendering it opens nothing. Once the form closes, `onResult` gets `{ outcome: "saved" }`, `{ outcome: "cancelled" }` or `{ outcome: "error", error }`, once, while your plugin and that button still stand for the slot. `"saved"` means stored, not that the provider accepts it. An error is never a cancellation and may follow a save, so check `status` rather than assume either. The callback only reports: it can't open another form, and Buzz doesn't wait for what you start from it. Check what you need before rendering it, not after a click.
+- `await ctx.host.secrets.clear(slot)` deletes that slot's saved value, for an explicit Disconnect. In this copy of Buzz it stops your plugin's pending credential requests. A request already sent finishes with "outcome unknown". It doesn't revoke anything at the provider.
+- `await ctx.host.secrets.openSettings(slot)` opens your plugin's details at that slot. The user chooses whether to set it. Offer it for recovery, such as an unreadable credential.
+
+Older Buzz versions lack `entryButton` and `clear`, so check for them, and offer Settings instead:
+
+```ts
+const secrets = ctx.host.secrets;
+const ui = ctx.reflect.get("ui");
+return typeof secrets?.entryButton === "function"
+  ? secrets.entryButton("api", {
+      label: "Connect",
+      disabled: connecting,
+      onResult(result) {
+        if (result.outcome === "saved") void connect().catch(showError);
+        else if (result.outcome === "error") showError(result.error);
+      },
+    })
+  : React.createElement(
+      ui?.Button ?? "button",
+      { onClick: () => void secrets?.openSettings("api").catch(showError) },
+      "Open Settings",
+    );
+```
+
+Settings never reports a result: the user may or may not set it there.
+
+All of them refuse an undeclared slot and work only while your plugin is running. Other plugins run in the same window, so this keeps honest plugins apart; it doesn't hide which slots exist. Buzz's native commands aren't limited this way: plugin code that calls them directly can check, open, clear or reset any plugin's credentials and make requests with them inside their slots' policies. Those commands never return or accept a value, but on Windows and Linux a plugin that starts a process can read saved values straight from the OS credential store, as any program running as the user can; on macOS the Keychain asks the user first.
+
 Other grants (`mcp`, `managedFiles`, `publicImages`, `publicPages`, `agentHooks`, `agentPromptSections`, `deviceSettingWrites`) are in the types. A host that doesn't know a `host` field refuses the whole manifest.
+
+## Inline embeds on desktop
+
+macOS builds allow plugins to frame the Buzz Pages relay at `https://block.github.io/buzz/embed/` ([source](https://github.com/block/buzz/blob/pages/embed/index.html)). The default development window loads from `http://localhost:1430`, which is outside the relay's accepted parent origins, so the relay replies `refused` there. Windows and Linux keep their existing frame policy (no `frame-src` allowlist, so `default-src 'self'` applies): WebView2 adds the app's initialization scripts to subframes on Windows, and the `webkit2gtk` bindings do not expose the target frame to distinguish subframes from page navigations on Linux. Keep the original destination available as a link on every platform.
+
+Set the outer `<iframe>`'s `sandbox` to `allow-scripts allow-same-origin allow-presentation allow-popups allow-popups-to-escape-sandbox`, its `allow` to `autoplay; encrypted-media; picture-in-picture; fullscreen`, and enable `allowfullscreen`. The relay applies the same `sandbox`, `allow`, and `allowfullscreen` attributes to the inner provider frame (no `allow-top-navigation` on either frame) and sets `referrerpolicy="strict-origin-when-cross-origin"`.
+
+1. Install a `message` listener on `window` before loading the relay. Accept messages only when `event.source === iframe.contentWindow` and `event.origin === "https://block.github.io"`.
+2. On `{ type: "buzz-embed:ready" }`, post `{ type: "buzz-embed:mount", src }` to `iframe.contentWindow` with target origin `"https://block.github.io"`. The relay accepts one mount per load from its direct parent at `tauri://localhost`, `http://tauri.localhost`, or `https://tauri.localhost`.
+3. Supply an absolute HTTPS `src` on a different origin from `https://block.github.io`. The relay frames only the origins in its allowlist (currently `https://www.youtube-nocookie.com`); adding a new provider origin requires a reviewed PR to `block/buzz` updating both the allowlist and `frame-src` in `embed/index.html`. It also rejects embedded credentials, `localhost` and `*.localhost` names, trailing-dot hosts, `127.x` addresses, `0.0.0.0`, and IPv6 literals, and inserts `<meta http-equiv="Content-Security-Policy" content="frame-src <origin>">` before adding the child frame so later navigations and redirects stay on that origin.
+4. The relay sends `{ type: "buzz-embed:mounted" }` after inserting the child frame, or `{ type: "buzz-embed:refused" }` if it rejects the mount.
+
+Handle failures as follows:
+
+- **CSP refusal or rejected mount:** remove the iframe and restore the preview. For `securitypolicyviolation`, require `disposition === "enforce"`, `effectiveDirective === "frame-src"`, and a blocked URI and policy identifying a block of the relay. Open the original link once for a pending attempt, and retire the attempt when it mounts or ends (including when the reader opens the link manually).
+- **Missing or unreachable relay page:** `buzz-embed:ready` never arrives and the handshake stays unanswered; keep a preview visible until `buzz-embed:mounted`.
+- **Failure after `mounted`:** the relay confirms insertion only and sends no further load status (a provider may show its own error, or a network failure or blocked cross-origin redirect can leave the frame empty), so keep the original link usable.
 
 ## UI
 
@@ -807,6 +1053,21 @@ gives its card the slot and passes `size: "small"` there, and the rules above
 apply. Photos and videos stay out of the rail, above it. Like `SmallCard`,
 this needs Buzz 1.0.16, so set `"minBuzzVersion": "1.0.16"`.
 
+A renderer that draws the host's `FileCard` and passes `onPreview` can add one
+button before Download with `action`, such as Copy for a text file or Show
+files for an archive. The host draws it like Download, and both show on hover
+or keyboard focus. `label` is the button's name and tooltip. For a copy, pass
+`copy` returning the text, and the host writes it and confirms it as every
+copy button does. Otherwise pass `onClick`:
+
+```tsx
+<FileCard {...props} action={{ label: "Copy text", icon: <CopyIcon />, copy: () => text }} />
+<FileCard {...props} action={{ label: "Show files", icon: <FolderIcon />, onClick: showFiles }} />
+```
+
+Check `FileCard.supportsAction` first; a host without it ignores `action`, so
+leave whatever it would replace in your panel.
+
 `ctx.conversation.ui.SmallCard` follows all of these, so drawing it is the
 simplest way to opt in. Pass it `url`, `open` and `dismiss` from your props,
 then `title`, and optionally `caption`, `image` or `icon` for the tile,
@@ -902,6 +1163,17 @@ ctx.conversation.registerLinkPreview({
 });
 ```
 
+An attachment renderer with `rail: true` can add `sizes(attachment)` by the
+same rules, for a file whose card is the thing itself, such as a document
+worth reading in place. It has only what the message says about the file,
+its URL, name, type and size, since its content hasn't loaded. A large file
+card goes in the message's large rail, ahead of its large link cards. The
+composer's row has no large slot: a draft's card that can be small draws
+small there, and one that can only be large is replaced by the host's
+fallback. A host that honours `sizes` sets `conversation.attachmentSizes`.
+An older one ignores it and passes `size: "small"`, so return `small: true`
+as well, or register only on hosts with the marker.
+
 ## Sidebar cards
 
 A card appears in a community's sidebar. Buzz draws its frame: title, icon,
@@ -989,6 +1261,31 @@ composes the workspace with its chats. Older hosts lack the flag and call the
 content "tasks", and so does this host when `contentLabel` is missing; that
 fallback is deprecated.
 
+## Sidebar row menu items
+
+Use `sidebarRows.register({ version: 1, id, menuItems })` to add actions to
+the sidebar row and channel header `⋯` menus. Buzz calls `menuItems(row)` on
+each render. Return actions with `id`, `label`, `icon` and `onSelect`.
+
+Give related actions a `group` path (outermost first), such as
+`[{ id: "example.export", label: "Export" }]` or
+`[{ id: "example.export", label: "Export" }, { id: "formats", label: "Formats" }]`
+for nested submenus of arbitrary depth. At each level, two or more actions
+sharing a group (directly or in nested groups) form a submenu at the first
+member’s position and use its label. Buzz uses the first descendant icon that
+renders and omits the trigger if all icons fail. Buzz lists Mute first when
+available, then contributions by key, preserving each array's order. Mute uses
+`[{ id: "notifications", label: "Notifications" }]`.
+
+Groups are keyed by parent path and shared across plugins at each level, so
+the same ID under two different parents creates two separate submenus. Prefix
+top-level IDs with your plugin ID unless you want to join another group. Use
+the same ID format as actions and a nonblank label. A group with a single
+action flattens into its enclosing menu, and items with an invalid group path
+stay flat at the top level. Hosts with this feature set
+`sidebarRows.menuGroups === true`. Older hosts ignore `group` and show every
+action flat.
+
 ## Solo drafts
 
 Check `draftContext === true` on the region handle before passing
@@ -1059,6 +1356,37 @@ change.
 - Buzz asks defaults in contribution-key order and uses the first answer it
   can tag. Any other answer, or a throw, passes to the next.
 - Older hosts lack the method, so call it as `registerComposerDefault?.()`.
+
+## Attention of hosted agents
+
+A hosted agent type (one with `remote`) can offer its agents' Interests and
+watches by adding `remote.attention`. Other plugins read them with
+`ctx.agents.hostedAttention(agentKey)`; showing them is up to the plugin that
+reads them.
+
+- `read({ pubkey, community, signal })` answers `{ shown: false }` when the
+  provider shows this owner nothing, such as when it denies the read. Otherwise
+  it answers `{ shown: true, attention, skipped?, timers }`, keyed by slug as
+  an agent here holds them. Buzz stops `signal` with the agent's community
+  connection.
+- `session()` names the current sign-in, or answers `undefined` while there is
+  none; then Buzz offers no attention. Answer a new value after each sign-in,
+  even as the same account. Leave it out if the provider has no sign-in. Call
+  the `subscribe` listener whenever `session()` may answer differently.
+- `hostedAttention(agentKey)` answers `undefined` unless the agent is hosted
+  here, set up, and its provider offers attention. It returns `{ key, read }`.
+  `key` stays the same while the session, the agent's type and its membership
+  in the community stay the same. Cache what `read` answers by `key`, and drop
+  anything cached under another key.
+- Ask `hostedAttention` again for each read instead of keeping a handle. Once
+  the handle is no longer current (the key would differ, the connection
+  reconnected, or the provider registered again), `read` of an old handle
+  rejects with an `AbortError` and calls the provider no more. Treat that as a
+  dropped read, not a failure.
+- A provider's `session()` that throws counts as no session.
+- Older hosts ignore `remote.attention` and lack `hostedAttention`. Call it as
+  `ctx.agents.hostedAttention?.(agentKey)` and treat a missing method as no
+  attention.
 
 ## Embedded New chat
 

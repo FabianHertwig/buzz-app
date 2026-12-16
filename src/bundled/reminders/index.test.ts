@@ -677,6 +677,11 @@ async function launch(options: Launch) {
       memberships: [{ id: origin, name: "Restart" }],
     }),
     subscribe: () => () => {},
+    // The access check reads the session held for the target's own community.
+    retained: (to: { viewer: string; communityOrigin: string }) =>
+      to.viewer === key.pubkey && to.communityOrigin === origin
+        ? connection.snapshot()
+        : undefined,
   };
   const show = vi.fn<NotificationPlatform["show"]>(async () => {});
   // A click opens its target; navigation itself is frozen, so wrap a copy.

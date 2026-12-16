@@ -10,7 +10,7 @@ test.use({ pluginFixtures: true });
 test("channel members opens from the header, fits each viewport, and returns keyboard focus", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.goto(app.origin);
   await openPage(page, "Messages");
   const conversation = page.getByRole("article", { name: "Conversation" });
@@ -99,11 +99,6 @@ test("channel members opens from the header, fits each viewport, and returns key
         dialog.getByRole("button", { name: "Close" }),
       ).toBeInViewport();
     }
-    await page.screenshot({
-      path: testInfo.outputPath(
-        `channel-members-${width}-${height}-${mode}.png`,
-      ),
-    });
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
     await expect(trigger).toBeFocused();

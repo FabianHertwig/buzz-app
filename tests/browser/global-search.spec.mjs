@@ -852,7 +852,6 @@ test("search result keys follow a saved rebind alongside the arrows and update t
       await result.getAttribute("id"),
     );
   }
-  await page.screenshot({ path: test.info().outputPath("rebound.png") });
   // Unmatched keys still edit: Left moves the caret.
   await input.fill("alpa");
   await input.press("ArrowLeft");
