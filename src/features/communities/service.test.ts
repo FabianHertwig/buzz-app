@@ -98,6 +98,23 @@ it("retains separate sessions on A→B→A, and personal space does not reset th
   expect(client.snapshot().profile.name).toBe("Local");
   expect(requests.filter((url) => url.endsWith("/session"))).toHaveLength(2);
 });
+it("lists every held session, so a switch leaves the first community's session in the list", async () => {
+  const client = setup();
+  await flush();
+  client.joined(
+    { id: "primary", name: "Primary" },
+    { name: "Local", picture: "" },
+  );
+  await flush();
+  const a = client.relay.snapshot().session;
+  client.joined(
+    { id: "secondary", name: "Secondary" },
+    { name: "Different", picture: "" },
+  );
+  await flush();
+  const b = client.relay.snapshot().session;
+  expect(client.heldSessions()).toEqual([a, b]);
+});
 it("does not reuse another identity's memberships; draft and view keys include community and identity", async () => {
   const client = setup(
     {

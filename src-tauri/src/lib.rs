@@ -799,6 +799,16 @@ async fn update_restart<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<(
     relaunch::request(&app);
     Ok(())
 }
+/// An unattended install restarts only while no terminal session is open, and none can
+/// start until it restarts or calls this off with [`update_release_restart`].
+#[tauri::command]
+fn update_reserve_restart(terminals: tauri::State<'_, Terminals>) -> bool {
+    terminals.reserve_update_restart()
+}
+#[tauri::command]
+fn update_release_restart(terminals: tauri::State<'_, Terminals>) {
+    terminals.release_update_restart();
+}
 fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         credential_service::credential_pair_answer,
@@ -1076,6 +1086,8 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         terminal_close,
         terminal_close_owner,
         update_restart,
+        update_reserve_restart,
+        update_release_restart,
         update_channels::update_channels,
         update_channels::update_channel_check,
         sign_out::sign_out,
@@ -1564,6 +1576,7 @@ pub fn run() {
                 webview.state::<federated_identity::socket::Sockets>().clear();
                 webview.state::<federated_identity::FederatedIdentity>().clear_discoveries();
                 webview.state::<HostProcesses>().stop_all();
+                webview.state::<Terminals>().page_load();
                 webview.state::<managed::ManagedLocks>().page_load();
                 webview.state::<agent_env::AgentEnvs>().page_load();
                 webview.state::<HostMcpServers>().stop_all();

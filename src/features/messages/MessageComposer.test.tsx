@@ -90,6 +90,7 @@ import type { Agents, Models } from "../agents/service";
 import { ONLY_AGENTS_JOIN } from "../relay/direct-message-policy";
 import { SETTLE_MS } from "./ComposerLinkPreviews";
 import { MessageComposer, type MessageComposerProps } from "./MessageComposer";
+import { unsavedEditsHeld } from "./unsaved-edits";
 import { FixedDirectMessage } from "./mention-admission";
 import { ThreadPanel } from "./ThreadPanel";
 import {
@@ -910,6 +911,57 @@ it("keeps held text in its editor until the release can move it", () => {
   saveInFocus(c.input());
   expect(c.input()).toHaveProperty("value", "Quick words, more");
   expect(tool()).toHaveAttribute("data-held", "false");
+});
+
+it("holds an automatic restart while its edits could not be saved on this device", () => {
+  const c = mount();
+  const setItem = Storage.prototype.setItem;
+  const full = vi
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(function (this: Storage, key, value) {
+      if (key.startsWith('buzz-view.v1:["scope"'))
+        throw new DOMException("Storage is full", "QuotaExceededError");
+      setItem.call(this, key, value);
+    });
+  fillComposer(c.input(), "Only here");
+  saveInFocus(c.input());
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "Could not save this draft on this device. Your edits are kept here.",
+  );
+  expect(unsavedEditsHeld()).toBe(true);
+  full.mockRestore();
+  fillComposer(c.input(), "Only here, saved");
+  saveInFocus(c.input());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(unsavedEditsHeld()).toBe(false);
+});
+
+it("saves typed text before an automatic restart and holds it when that save fails", () => {
+  const c = mount();
+  const setItem = Storage.prototype.setItem;
+  const full = vi
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(function (this: Storage, key, value) {
+      if (key.startsWith('buzz-view.v1:["scope"'))
+        throw new DOMException("Storage is full", "QuotaExceededError");
+      setItem.call(this, key, value);
+    });
+  fillComposer(c.input(), "Typed just now");
+  let held = false;
+  act(() => {
+    held = unsavedEditsHeld();
+  });
+  expect(held).toBe(true);
+  full.mockRestore();
+  fillComposer(c.input(), "Typed just now, saved");
+  // The flush saves the text; the cleared failure releases the hold.
+  act(() => {
+    unsavedEditsHeld();
+  });
+  expect(unsavedEditsHeld()).toBe(false);
+  expect(readView("scope", "draft:channel", null)).toMatchObject({
+    text: "Typed just now, saved",
+  });
 });
 
 it("publishes typing for text edits but not caret-driven token expansion", () => {
@@ -11482,9 +11534,12 @@ it("edits in the same composer, cancels without persisting edit text, and restor
   expect(input).toHaveValue("Original message");
   h.fill("Temporary edit");
   expect(readView("scope", "draft:channel", null)).toMatchObject({ text: "" });
+  // Only this editor holds the edit, so it holds an automatic restart.
+  expect(unsavedEditsHeld()).toBe(true);
   fireEvent.keyDown(input, { key: "Escape", keyCode: 27 });
   expect(input).toHaveValue("");
   expect(input).toHaveFocus();
+  expect(unsavedEditsHeld()).toBe(false);
   fireEvent.keyDown(input, { key: "z", ctrlKey: true });
   expect(input).toHaveValue("Unsent draft");
   expect(h.messages.edit).not.toHaveBeenCalled();
@@ -15829,6 +15884,33 @@ it.each([
     text: "Not sent yet",
   });
   if (unsaved) expect(unsaved).toHaveBeenLastCalledWith(false);
+});
+
+it("holds an automatic restart while a submission draft could not be saved, until a later save succeeds", () => {
+  const h = mount({
+    submission: {
+      draftKey: "new-draft",
+      locked: false,
+      disabled: false,
+      submit: vi.fn(),
+    },
+  });
+  const setItem = Storage.prototype.setItem;
+  const full = vi
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(function (this: Storage, key, value) {
+      if (key.includes("new-draft"))
+        throw new DOMException("Storage is full", "QuotaExceededError");
+      setItem.call(this, key, value);
+    });
+  h.fill("Only here");
+  expect(unsavedEditsHeld()).toBe(true);
+  full.mockRestore();
+  h.fill("Only here, saved");
+  expect(readView("scope", "new-draft", null)).toMatchObject({
+    text: "Only here, saved",
+  });
+  expect(unsavedEditsHeld()).toBe(false);
 });
 
 it("does not apply ordinary draft reconciliation to submission-owned recovery", () => {

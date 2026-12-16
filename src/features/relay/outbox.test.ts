@@ -475,6 +475,28 @@ it("never publishes when durable storage fails and reports that failure on the s
   expect(h.publish).not.toHaveBeenCalled();
   expect(h.sign).not.toHaveBeenCalled();
 });
+it("reports a send as unsaved while its save is pending or failed, until a later save writes it", async () => {
+  let full = true;
+  const h = setup({
+    load: () => [],
+    save: () => {
+      if (full) throw new Error("disk full");
+    },
+  });
+  const failed = h.send();
+  expect(h.outbox.unsaved?.()).toBe(true);
+  await flush();
+  expect(h.outbox.snapshot()[0]).toMatchObject({
+    event: { id: failed },
+    delivery: "failed",
+  });
+  expect(h.outbox.unsaved?.()).toBe(true);
+  // Each save writes every visible record, so the next one saves both.
+  full = false;
+  h.send();
+  await flush();
+  expect(h.outbox.unsaved?.()).toBe(false);
+});
 it("two identical sends in the same second are separate events", () => {
   const h = setup();
   const one = h.send(),
