@@ -47,7 +47,7 @@ export function useCommands() {
   const refused =
     list.state === "failed" &&
     probe.source === "owner_fallback" &&
-    list.failure.status === 403;
+    list.failure.category === "forbidden";
   const viaCommands =
     !refused && !(list.state === "failed" && unsupported(list.failure));
   return { list, reload, viaCommands, refused };
