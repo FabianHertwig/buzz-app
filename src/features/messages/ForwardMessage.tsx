@@ -595,7 +595,10 @@ function ForwardMessageDialog({
             channels={channels}
             channel={target?.kind === "channel" ? target.channel : undefined}
             onChannel={(item) => setChannelId(item?.id ?? "")}
-            onChange={setPeople}
+            onChange={(next) => {
+              if (next.length) setChannelId("");
+              setPeople(next);
+            }}
             onTyped={setTyped}
             onComplete={() => noteField.current?.focus()}
           />

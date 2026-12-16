@@ -152,8 +152,13 @@ function setup({
     scope: { viewer, communityOrigin: "https://relay.example" },
   });
   stops.push(controller.dispose);
-  const channels = { channels: channelList },
-    profiles = new Map();
+  let channels = { channels: channelList };
+  const channelListeners = new Set<() => void>();
+  const publishChannels = (next: ChannelSummary[]) => {
+    channels = { channels: next };
+    for (const listener of [...channelListeners]) listener();
+  };
+  const profiles = new Map();
   const choices = {
     identities: [] as { pubkey: string; managed: boolean }[],
     // None is archived or being deleted.
@@ -220,7 +225,13 @@ function setup({
     directMessages,
     messages,
     outbox,
-    channels: { list: () => channels, subscribeList: () => () => {} },
+    channels: {
+      list: () => channels,
+      subscribeList: (listener: () => void) => {
+        channelListeners.add(listener);
+        return () => channelListeners.delete(listener);
+      },
+    },
     profiles: { snapshot: () => profiles, subscribe: () => () => {} },
     agentChoices: { snapshot: () => choices, subscribe: () => () => {} },
     media: (url: string) => url,
@@ -257,6 +268,7 @@ function setup({
     outbox,
     operations: () => operations,
     publish,
+    publishChannels,
     choices,
     profiles,
   };
@@ -717,6 +729,28 @@ it("sends to a channel chosen after removing the person", async () => {
   await waitFor(() => expect(messages.send).toHaveBeenCalledTimes(1));
   expect(messages.send.mock.calls[0]?.[0]).toBe(general);
   expect(directMessages.open).not.toHaveBeenCalled();
+});
+
+it("forgets a hidden channel once a person is chosen, so removing the person leaves To empty", async () => {
+  const user = userEvent.setup();
+  const { publishChannels } = setup({ channelList: writable });
+  await chooseChannel(user, "general");
+  const readOnly = [{ ...writable[0], readOnly: true }] as ChannelSummary[];
+  act(() => publishChannels(readOnly));
+  expect(
+    screen.queryByRole("button", { name: "Remove #general" }),
+  ).not.toBeInTheDocument();
+  await user.type(
+    screen.getByRole("combobox", { name: "Message recipients" }),
+    "avery",
+  );
+  await user.click(await screen.findByRole("option", { name: /Avery Chen/ }));
+  act(() => publishChannels(writable));
+  await user.click(screen.getByRole("button", { name: /^Remove Avery Chen/ }));
+  expect(
+    screen.queryByRole("button", { name: "Remove #general" }),
+  ).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Forward" })).toBeDisabled();
 });
 
 it("restores a saved channel forward after reload and confirms its exact event", async () => {
