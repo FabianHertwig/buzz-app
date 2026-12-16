@@ -1107,7 +1107,11 @@ Settings never reports a result: the user may or may not set it there.
 
 All of them refuse an undeclared slot and work only while your plugin is running. Other plugins run in the same window, so this keeps honest plugins apart; it doesn't hide which slots exist. Buzz's native commands aren't limited this way: plugin code that calls them directly can check, open, clear or reset any plugin's credentials and make requests with them inside their slots' policies. Those commands never return or accept a value, but on Windows and Linux a plugin that starts a process can read saved values straight from the OS credential store, as any program running as the user can; on macOS the Keychain asks the user first.
 
-Other grants (`mcp`, `managedFiles`, `publicImages`, `publicPages`, `agentHooks`, `agentPromptSections`, `deviceSettingWrites`) are in the types. A host that doesn't know a `host` field refuses the whole manifest.
+Other grants (`mcp`, `managedFiles`, `publicFiles`, `publicImages`, `publicPages`, `agentHooks`, `agentPromptSections`, `deviceSettingWrites`) are in the types. A host that doesn't know a `host` field refuses the whole manifest.
+
+### Downloading a file
+
+With `host.managedFiles`, `await ctx.host.retrieveFile?.({ url, maxBytes, timeoutMs })` makes one GET to one of your `networkOrigins` and saves a complete `200` body of up to 50 MiB as a managed file. `host.publicFiles` (which needs `managedFiles`) also allows any public HTTPS address on port 443. It returns `{ status: 200, file, type }`, where `file` is `{ path, size, sha256, expiresAt }` and `type` is the response's media type, if any. Any other status comes back alone, with a redirect's `location` to check before asking again; nothing is followed or retried, and no cookies or headers of yours are sent. `timeoutMs` (up to 120000) counts from the call, waiting and saving included. A timeout, Stop or lost reply leaves the outcome unknown: a file may have been saved, and it stays until it expires. Hand `file.path` to an agent to send as an ordinary attachment. The method is missing in older Buzz versions and where the host can't download, such as in a browser, so check for it; older versions also refuse a manifest that declares `publicFiles`.
 
 ## Inline embeds on desktop
 

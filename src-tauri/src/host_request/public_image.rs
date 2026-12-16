@@ -138,23 +138,50 @@ pub(super) fn request(
     accept: &str,
     timeout: Duration,
 ) -> Result<reqwest::RequestBuilder, String> {
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        // A proxy would resolve the name again, out of reach of the check.
-        .no_proxy()
-        .pool_max_idle_per_host(0)
-        // Some image hosts, such as Wikimedia's, refuse requests without one.
-        .user_agent(crate::relay::user_agent());
-    if let Some(name) = url.domain() {
-        builder = builder.resolve_to_addrs(name, addresses);
-    }
-    let client = builder
+    let client = pinned(&url, addresses)
         .build()
         .map_err(|_| "Host request client is unavailable")?;
     Ok(client
         .get(url)
         .header(reqwest::header::ACCEPT, accept)
         .timeout(timeout))
+}
+
+/// A GET for any file at `url`, as `request` connects, never retried and
+/// with its body as sent, so its size and type are the server's own.
+pub(super) fn file_request(
+    url: reqwest::Url,
+    addresses: &[SocketAddr],
+    timeout: Duration,
+) -> Result<reqwest::RequestBuilder, String> {
+    let builder = pinned(&url, addresses)
+        .retry(reqwest::retry::never())
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd();
+    // Tests' loopback servers use one self-signed root.
+    #[cfg(test)]
+    let builder = builder.tls_certs_only([crate::federated_identity::testing::trusted_root()]);
+    let client = builder
+        .build()
+        .map_err(|_| "Host request client is unavailable")?;
+    Ok(client.get(url).timeout(timeout))
+}
+
+/// A client of its own that can reach only `addresses` for `url`'s name.
+fn pinned(url: &reqwest::Url, addresses: &[SocketAddr]) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        // A proxy would resolve the name again, out of reach of the check.
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        // Some image hosts, such as Wikimedia's, refuse requests without one.
+        .user_agent(crate::relay::user_agent());
+    match url.domain() {
+        Some(name) => builder.resolve_to_addrs(name, addresses),
+        None => builder,
+    }
 }
 
 /// A redirect's status and `Location`, a raster image's status, type and

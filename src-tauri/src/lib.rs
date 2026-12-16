@@ -171,7 +171,8 @@ use host_process::{
 };
 use host_request::{
     plugin_host_call_context, plugin_host_post_bytes, plugin_host_read_page, plugin_host_request,
-    plugin_host_request_bytes, plugin_host_upload, plugin_host_upload_bytes_once, HostCalls,
+    plugin_host_request_bytes, plugin_host_retrieve_file, plugin_host_upload,
+    plugin_host_upload_bytes_once, HostCalls,
 };
 use host_secrets::{
     plugin_host_secret_cancel, plugin_host_secret_clear, plugin_host_secret_entry_context,
@@ -996,6 +997,7 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         plugin_host_read_page,
         plugin_host_upload_bytes_once,
         plugin_host_save_bytes,
+        plugin_host_retrieve_file,
         plugin_host_delete_managed_file,
         plugin_host_upload,
         plugin_host_process_spawn,
@@ -1623,6 +1625,8 @@ pub fn run() {
             if host_secrets::is_entry(window.label()) && matches!(event, tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. }) { window.state::<HostSecrets>().entry_closed(&window.state::<IdentityHost>(), window.label()); }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::CloseRequested { .. }) { window.state::<HostSecrets>().retire(buzzodz_plugins::Retire::All); }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) { window.state::<HostSecrets>().stop(); }
+            // A file retrieval from the closed page refuses to save.
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) { window.state::<HostCalls>().page_load(); }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. }) { window.state::<pairing::Pairing>().cancel_all(); }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) { window.state::<relay::Spools>().cancel_all(&window.state::<relay::Uploads>()); relay::cancel_reads(); }
             // The plugin updates its cached geometry here, for its next file save.

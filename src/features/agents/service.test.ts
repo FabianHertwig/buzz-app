@@ -28638,6 +28638,32 @@ const heldCommand = async () => ({
   end: async () => {},
 });
 
+/** The file the native retrieval test saved, when its receipt is given,
+ * else one of the same size written here. */
+async function retrievedFile(dir: string) {
+  const receipt = process.env.BUZZ_RETRIEVED_FILE_RECEIPT;
+  if (receipt) {
+    const saved: unknown = JSON.parse(await readLocalFile(receipt, "utf8"));
+    const { path, size, sha256 } = (saved ?? {}) as Record<string, unknown>;
+    if (
+      typeof path !== "string" ||
+      typeof size !== "number" ||
+      size <= 16 * 1024 * 1024 ||
+      typeof sha256 !== "string"
+    )
+      throw new Error(`Invalid retrieved file receipt ${receipt}`);
+    const bytes = await readLocalFile(path);
+    expect(bytes.length).toBe(size);
+    expect(createHash("sha256").update(bytes).digest("hex")).toBe(sha256);
+    return { path, size, sha256 };
+  }
+  const path = join(dir, "retrieved.pdf");
+  const bytes = new Uint8Array(17 * 1024 * 1024).map((_, i) => i % 251);
+  await writeFile(path, bytes, { flag: "wx", mode: 0o600 });
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  return { path, size: bytes.length, sha256 };
+}
+
 it("sends actual private-file bytes through the app-owned sourceCommand reader and existing attachment publication", async () => {
   const { service, plugin, ctx, native } = await setup();
   await service.create({ type: "example/echo", name: "Echo" });
@@ -28732,6 +28758,46 @@ it("sends actual private-file bytes through the app-owned sourceCommand reader a
     expect(published?.[1].content).toContain(
       "https://files.example.test/bytes",
     );
+    // A file over 16 MiB, as host.retrieveFile saves one, sends the same
+    // way with no cleanup hint.
+    const large = await retrievedFile(dir);
+    native.upload.mockClear();
+    native.publish.mockClear();
+    native.upload.mockResolvedValue({
+      url: "https://files.example.test/large",
+      sha256: large.sha256,
+      size: large.size,
+      type: "application/octet-stream",
+    });
+    const sentLarge = await request({
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "send",
+        arguments: { text: "Large", files: [large.path], audience: "everyone" },
+      },
+    });
+    expect(sentLarge).not.toHaveProperty("result.isError", true);
+    expect(readFile).toHaveBeenLastCalledWith(large.path, undefined);
+    expect(native.upload).toHaveBeenCalledOnce();
+    const [uploader, uploaded] = native.upload.mock.calls[0] as unknown as [
+      unknown,
+      string,
+    ];
+    expect(uploader).toEqual(member(bot));
+    const sentBytes = Buffer.from(uploaded, "base64");
+    expect(sentBytes.length).toBe(large.size);
+    expect(createHash("sha256").update(sentBytes).digest("hex")).toBe(
+      large.sha256,
+    );
+    const publishedLarge = native.publish.mock.calls.filter(
+      ([, template]) => template.kind === 9,
+    );
+    expect(publishedLarge).toHaveLength(1);
+    expect(publishedLarge[0]?.[1].content).toContain(
+      "https://files.example.test/large",
+    );
+    expect((publishedLarge[0] as unknown[] | undefined)?.[2]).toBeUndefined();
     // A path with the same label but missing bytes must never synthesize an upload.
     native.upload.mockClear();
     native.publish.mockClear();

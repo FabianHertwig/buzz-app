@@ -16,6 +16,8 @@ export type {
   HostBytePostRequest,
   HostBytePostResponse,
   HostSavedBytes,
+  HostRetrieveFileRequest,
+  HostRetrievedFile,
   HostMcpServer,
   HostSecretEntryButtonOptions,
   HostSecretEntryResult,

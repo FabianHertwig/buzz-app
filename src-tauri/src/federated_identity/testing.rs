@@ -172,12 +172,15 @@ fn jwt(viewer: &str, relay: &str, minted: u64, expires: u64) -> String {
 }
 
 /// The loopback certificate every native transport trusts in tests, and only
-/// in tests: `127.0.0.1`, self-signed, generated once per test process.
+/// in tests: `127.0.0.1` and the name `files.example.test`, self-signed,
+/// generated once per test process.
 fn certificate() -> &'static rcgen::CertifiedKey<rcgen::KeyPair> {
     static CERTIFICATE: std::sync::OnceLock<rcgen::CertifiedKey<rcgen::KeyPair>> =
         std::sync::OnceLock::new();
-    CERTIFICATE
-        .get_or_init(|| rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap())
+    CERTIFICATE.get_or_init(|| {
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "files.example.test".into()])
+            .unwrap()
+    })
 }
 pub(crate) fn trusted_root() -> reqwest::Certificate {
     reqwest::Certificate::from_der(certificate().cert.der()).unwrap()

@@ -137,6 +137,11 @@ pub struct HostGrants {
     /// HTTPS address, one hop at a time, with no cookies; never its HTML.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub public_pages: bool,
+    /// `retrieveFile` may also save a file from any public HTTPS address, one
+    /// hop at a time, with no cookies. Needs `managedFiles`. Kept only in the
+    /// checked artifact: older builds reject the whole registry on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public_files: bool,
     /// Credential slots, each with the requests its credential may be sent with.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<secret_slots::SecretSlot>,
@@ -579,6 +584,9 @@ impl Manifest {
             if host.file_writes && !host.files {
                 return Err("File writes need host.files".into());
             }
+            if host.public_files && !host.managed_files {
+                return Err("Public files need host.managedFiles".into());
+            }
             if !host.private_folders.is_empty()
                 && (!host.file_writes
                     || !host
@@ -1015,6 +1023,7 @@ fn registry_manifest<S: serde::Serializer>(
         host.secrets.clear();
         // Newer than Buzz 1.0.17, which rejects it; kept beside the artifact.
         host.agent_instruction_reads = false;
+        host.public_files = false;
     }
     saved.serialize(serializer)
 }
@@ -1429,7 +1438,14 @@ fn same_source_listed() -> BTreeSet<String> {
     }
     listed
 }
-type CatalogSlots = BTreeMap<String, (String, Vec<secret_slots::SecretSlot>)>;
+/// A current revision's host declarations that shared registry writes omit.
+#[derive(Clone)]
+struct ArtifactOnly {
+    revision: String,
+    secrets: Vec<secret_slots::SecretSlot>,
+    public_files: bool,
+}
+type ArtifactOnlyHosts = BTreeMap<String, ArtifactOnly>;
 
 #[derive(Clone)]
 pub struct Manager {
@@ -1451,7 +1467,7 @@ pub struct Manager {
     /// The running Buzz, for manifests' `minBuzzVersion`. `None` refuses nothing.
     buzz_version: Option<BuzzVersion>,
     /// Only the current revision per plugin. Never used to authorize a request.
-    catalog_slots: std::sync::Arc<std::sync::Mutex<CatalogSlots>>,
+    artifact_only: std::sync::Arc<std::sync::Mutex<ArtifactOnlyHosts>>,
 }
 /// The `(slot, policy)` pairs a manifest's credential slots authorize.
 fn slot_policies(manifest: &Manifest) -> Vec<(String, String)> {
@@ -1498,7 +1514,7 @@ impl Manager {
             retire: None,
             forgot: None,
             buzz_version: None,
-            catalog_slots: Default::default(),
+            artifact_only: Default::default(),
         })
     }
     /// Refuse to install a plugin, or update, reload or roll one back, when its
@@ -1891,22 +1907,33 @@ impl Manager {
     }
     /// Only a network grant can have slots. Read them once per content hash,
     /// outside the registry and cache locks, rather than on every catalog poll.
-    fn restore_slots(&self, id: &str, revision: &str, host: &mut HostGrants) -> Result<()> {
-        if host.network_origins.is_empty() {
+    /// Restores the declarations shared registry writes omit, from the
+    /// revision's checked artifact. Both need another grant, so a plugin
+    /// with neither has nothing to restore.
+    fn restore_artifact_only(&self, id: &str, revision: &str, host: &mut HostGrants) -> Result<()> {
+        if host.network_origins.is_empty() && !host.managed_files {
             return Ok(());
         }
-        if let Some((saved, slots)) = self.catalog_slots.lock().map_err(err)?.get(id) {
-            if saved == revision {
-                host.secrets.clone_from(slots);
-                return Ok(());
+        let cached = self.artifact_only.lock().map_err(err)?.get(id).cloned();
+        let saved = match cached {
+            Some(saved) if saved.revision == revision => saved,
+            _ => {
+                let declared = self.read_artifact(id, revision)?.manifest.host;
+                let declared = declared.unwrap_or_default();
+                let saved = ArtifactOnly {
+                    revision: revision.to_owned(),
+                    secrets: declared.secrets,
+                    public_files: declared.public_files,
+                };
+                self.artifact_only
+                    .lock()
+                    .map_err(err)?
+                    .insert(id.to_owned(), saved.clone());
+                saved
             }
-        }
-        let manifest = self.read_artifact(id, revision)?.manifest;
-        host.secrets = manifest.host.unwrap_or_default().secrets;
-        self.catalog_slots
-            .lock()
-            .map_err(err)?
-            .insert(id.to_owned(), (revision.to_owned(), host.secrets.clone()));
+        };
+        host.secrets = saved.secrets;
+        host.public_files = saved.public_files;
         Ok(())
     }
     pub fn external_plugins_paused(&self) -> bool {
@@ -1935,15 +1962,12 @@ impl Manager {
             eprintln!("buzz: {error}");
         }
         drop(lock);
-        self.catalog_slots
-            .lock()
-            .map_err(err)?
-            .retain(|id, (revision, _)| {
-                registry
-                    .installed
-                    .get(id)
-                    .is_some_and(|p| p.current == *revision)
-            });
+        self.artifact_only.lock().map_err(err)?.retain(|id, saved| {
+            registry
+                .installed
+                .get(id)
+                .is_some_and(|p| p.current == saved.revision)
+        });
         let mut plugins: Vec<PluginInfo> = bundled
             .into_iter()
             .map(|manifest| {
@@ -1999,7 +2023,7 @@ impl Manager {
                 ..p.manifest
             };
             if let Some(host) = &mut manifest.host {
-                if let Err(reason) = self.restore_slots(&id, &p.current, host) {
+                if let Err(reason) = self.restore_artifact_only(&id, &p.current, host) {
                     error.get_or_insert(reason);
                 }
             }
@@ -2342,7 +2366,7 @@ impl Manager {
             return Err("Reloaded plugin manifest ID changed; import it as a new plugin".into());
         }
         if !live {
-            self.restore_slots(id, &current, &mut granted)?;
+            self.restore_artifact_only(id, &current, &mut granted)?;
             if effective_grants(manifest.host.clone().unwrap_or_default())
                 != effective_grants(granted)
             {
@@ -3693,6 +3717,11 @@ mod tests {
             artifact_from_text(&manifest.to_string(), "export const x = 1".into()).unwrap(),
             artifact_from_text(&managed.to_string(), "export const x = 1".into()).unwrap()
         );
+        let mut public = managed.clone();
+        public["host"]["publicFiles"] = serde_json::json!(true);
+        assert!(artifact_from_text(&public.to_string(), "export const x = 1".into()).is_ok());
+        public["host"]["managedFiles"] = serde_json::json!(false);
+        assert!(artifact_from_text(&public.to_string(), "export const x = 1".into()).is_err());
         managed["host"]["managedFiles"] = serde_json::json!("true");
         assert!(serde_json::from_value::<Manifest>(managed).is_err());
         assert!(!old.host.as_ref().unwrap().public_images);
@@ -4952,6 +4981,70 @@ mod tests {
             .unwrap()
             .commands
             .is_empty());
+    }
+
+    #[test]
+    fn public_files_stay_in_the_artifact_and_restore_after_reopening() {
+        let temp = tempfile::tempdir().unwrap();
+        let open = || Manager::open(Some(temp.path().into()), "test", false).unwrap();
+        let source = temp.path().join("build");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();
+        let declare = |host: &str| {
+            let manifest =
+                format!(r#"{{"id":"example.page","name":"Example","apiVersion":1,"host":{host}}}"#);
+            fs::write(source.join("manifest.json"), manifest).unwrap();
+            sign_source(&source);
+        };
+        let public = |manager: &Manager| {
+            plugin_info(manager)
+                .manifest
+                .host
+                .unwrap_or_default()
+                .public_files
+        };
+        declare(r#"{"managedFiles":true}"#);
+        let manager = open();
+        manager.install(&source).unwrap();
+        assert!(!public(&manager));
+        // Gaining public reach on reload needs a new review.
+        declare(r#"{"managedFiles":true,"publicFiles":true}"#);
+        assert!(manager
+            .reload("example.page")
+            .err()
+            .unwrap()
+            .contains("Load from folder"));
+        let revision = manager
+            .install(&source)
+            .unwrap()
+            .plugins
+            .into_iter()
+            .find(|plugin| plugin.manifest.id == "example.page")
+            .unwrap()
+            .revision;
+        let registry = temp
+            .path()
+            .join("profiles")
+            .join("test")
+            .join("registry.json");
+        assert!(!fs::read_to_string(&registry)
+            .unwrap()
+            .contains("publicFiles"));
+        // A new process has no cached declarations.
+        let reopened = open();
+        assert!(public(&reopened));
+        reopened.reload("example.page").unwrap();
+        reopened.change("enable", "example.page").unwrap();
+        assert!(!fs::read_to_string(&registry)
+            .unwrap()
+            .contains("publicFiles"));
+        assert!(
+            open()
+                .host_grants("example.page", &revision)
+                .unwrap()
+                .public_files
+        );
+        assert!(public(&open()));
     }
 
     #[test]

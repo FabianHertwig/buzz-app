@@ -320,6 +320,24 @@ it("discloses public page reads and that only preview fields come back", async (
     expect(screen.getByText(/returns only its preview fields/)).toBeVisible(),
   );
 });
+const publicFiles = (granted: boolean): PluginManifest => ({
+  ...manifest(false),
+  host: { managedFiles: true, publicFiles: granted },
+});
+it("discloses public file downloads and counts adding them as more access", async () => {
+  render(<PluginAccessReview manifest={publicFiles(true)} />);
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: /Download files from any public website/,
+    }),
+  );
+  await waitFor(() =>
+    expect(screen.getByText(/follows\s+no redirect/)).toBeVisible(),
+  );
+  expect(pluginAccessIncreases(publicFiles(true), publicFiles(false))).toBe(
+    true,
+  );
+});
 it("discloses device setting writes only when declared, and counts adding them as more access", () => {
   const writes = (deviceSettingWrites: boolean): PluginManifest => ({
     ...manifest(false),
@@ -383,6 +401,7 @@ it("discloses webhook gateway access and that the community check can be bypasse
 it.each([
   ["public image", publicImages, /Contact any public website for images/],
   ["public page", publicPages, /Contact any public website for link previews/],
+  ["public file", publicFiles, /Download files from any public website/],
   [
     "webhook gateway",
     webhookGateway,
