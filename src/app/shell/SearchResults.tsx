@@ -357,6 +357,7 @@ export function SearchResults({
     channelId: string,
     messageId?: string,
     threadRootId?: string,
+    focus?: "composer",
   ) => void;
   /** Open a New message draft to someone the viewer has no DM with. */
   openNewMessage: (pubkey: string) => void;
@@ -2292,7 +2293,7 @@ export function SearchResults({
           : `${name} replied in a thread`,
       ),
       run: choose(destination.key, () =>
-        openConversation(channel.id, thread.rootId, thread.rootId),
+        openConversation(channel.id, thread.rootId, thread.rootId, "composer"),
       ),
     };
   };
@@ -2332,7 +2333,9 @@ export function SearchResults({
     return {
       ...row,
       ...(root && {
-        run: choose(row.key, () => openConversation(channel.id, root, root)),
+        run: choose(row.key, () =>
+          openConversation(channel.id, root, root, "composer"),
+        ),
       }),
       ...(shown && { detail: shown }),
       ...(thread && {

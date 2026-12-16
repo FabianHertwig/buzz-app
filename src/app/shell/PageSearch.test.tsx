@@ -1221,6 +1221,7 @@ it("finds and opens saved conversations while the community is unreachable or st
     fireEvent.click(within(dialog).getByRole("option", { name: /^Beta/ }));
     expect(open).toHaveBeenCalledWith(
       expect.objectContaining({ kind: "conversation", channelId: "beta" }),
+      undefined,
     );
     expect(query).not.toHaveBeenCalled();
 

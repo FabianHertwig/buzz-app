@@ -650,20 +650,24 @@ function CommunitySearch({
     channelId: string,
     messageId?: string,
     threadRootId?: string,
+    focus?: "composer",
   ) => {
     if (!current() || !connection.session.channels.get?.(channelId)) return;
     close(messageId ? undefined : channelId);
-    void services.navigation.open({
-      version: 1,
-      kind: "conversation",
-      scope,
-      channelId,
-      ...(messageId ? { messageId } : {}),
-      // A page may claim the thread, as it may a link to it.
-      ...(messageId && threadRootId
-        ? { threadRootId, messageLink: "thread" as const }
-        : {}),
-    });
+    void services.navigation.open(
+      {
+        version: 1,
+        kind: "conversation",
+        scope,
+        channelId,
+        ...(messageId ? { messageId } : {}),
+        // A page may claim the thread, as it may a link to it.
+        ...(messageId && threadRootId
+          ? { threadRootId, messageLink: "thread" as const }
+          : {}),
+      },
+      focus && { focus },
+    );
   };
   const views =
     !scopedChannelId && !saved && connection.session.channels.readDirectory

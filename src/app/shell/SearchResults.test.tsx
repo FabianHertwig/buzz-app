@@ -606,13 +606,24 @@ it("previews the newest unread reply of a channel unread only through threads an
       "Thread reply, Larry: Only DM thread reply",
     );
     fireEvent.click(row("Larry") as HTMLElement);
-    expect(open).toHaveBeenLastCalledWith("solo", soloRoot.id, soloRoot.id);
+    expect(open).toHaveBeenLastCalledWith(
+      "solo",
+      soloRoot.id,
+      soloRoot.id,
+      "composer",
+    );
     expect(row("Moe")).not.toHaveTextContent("Thread reply,");
     fireEvent.click(row("Moe") as HTMLElement);
     expect(open).toHaveBeenLastCalledWith("pair");
-    // The row opens the thread it previews, which starts at its first unread reply.
+    // The row opens the thread it previews, which starts at its first unread
+    // reply, ready to reply.
     fireEvent.click(row("team") as HTMLElement);
-    expect(open).toHaveBeenLastCalledWith("team", newerRoot.id, newerRoot.id);
+    expect(open).toHaveBeenLastCalledWith(
+      "team",
+      newerRoot.id,
+      newerRoot.id,
+      "composer",
+    );
     // Reading that thread previews the other one's newest reply.
     const read = (rootId: string, messageId: string) =>
       act(async () => {
@@ -627,7 +638,7 @@ it("previews the newest unread reply of a channel unread only through threads an
     );
     expect(row("team")).not.toHaveTextContent("audio");
     fireEvent.click(row("team") as HTMLElement);
-    expect(open).toHaveBeenLastCalledWith("team", root.id, root.id);
+    expect(open).toHaveBeenLastCalledWith("team", root.id, root.id, "composer");
     // Reading every thread takes the channel out of Unread.
     await read(root.id, older.id);
     await waitFor(() => expect(row("team")).toBeUndefined());
@@ -928,6 +939,7 @@ it("counts a reply that mentions you, even muted, tiers Thread only for threads 
       "two-threads",
       mentionRoot.id,
       mentionRoot.id,
+      "composer",
     );
     // With no mention, it previews your thread, but a broadcast in a thread
     // you're not in is ordinary channel unread, like a top-level post, so the

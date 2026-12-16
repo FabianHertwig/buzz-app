@@ -353,7 +353,7 @@ test.describe("mentioned reply priority", () => {
     await expect(composer).toHaveText("Still typing");
   });
 
-  test("search's Unread row opens the previewed thread at its first unread reply with focus, and reading it updates the row", async ({
+  test("search's Unread row opens the previewed thread at its first unread reply, focused to reply, and reading it updates the row", async ({
     page,
     app,
   }) => {
@@ -404,14 +404,11 @@ test.describe("mentioned reply priority", () => {
     await expect(
       thread.getByRole("separator", { name: "New messages" }),
     ).toBeVisible();
-    // The thread takes focus from search, so it reads without another gesture.
-    await expect
-      .poll(() =>
-        page.evaluate(
-          () => !!document.activeElement?.closest("[data-reading-surface]"),
-        ),
-      )
-      .toBe(true);
+    // The thread opens ready to reply, as a notification does, and reads
+    // without another gesture.
+    await expect(
+      thread.getByRole("textbox", { name: "Reply to thread", exact: true }),
+    ).toBeFocused();
     // Unread replies nested under another reply wait in their branch.
     for (const branch of await thread
       .getByRole("button", { name: /new in available replies/ })
