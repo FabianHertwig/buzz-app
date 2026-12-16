@@ -4,7 +4,7 @@ import { useChannelList } from "../relay/react";
 import type { RelaySession } from "../relay/session";
 import type { Recipient } from "../direct-messages/usePeople";
 
-const LIMIT = 3;
+const LIMIT = 6;
 
 /** The agents and people the viewer talked with most recently, from the
  * channels they share: DMs, chats and channels, newest activity first. No

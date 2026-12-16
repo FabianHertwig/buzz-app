@@ -86,6 +86,7 @@ export function RecipientPicker({
   excludedPubkeys = noExclusions,
   initiallyOpen = true,
   searchOnly = false,
+  recents,
   maxRecipients = 8,
   appearance = "header",
   placeholders,
@@ -108,6 +109,11 @@ export function RecipientPicker({
   initiallyOpen?: boolean;
   /** Keep results closed until a search is typed. */
   searchOnly?: boolean;
+  /** Who you talked with most recently, shown in place of the full list
+   * until a search is typed: agents and people as two groups. */
+  recents?:
+    | { agents: readonly Recipient[]; people: readonly Recipient[] }
+    | undefined;
   maxRecipients?: number;
   /** A panel's header row, a filled control inside a dialog form, or a bare
    * row that sits directly above a composer. */
@@ -384,10 +390,50 @@ export function RecipientPicker({
             !query.trim().replace(/^#/, "") ||
             matchPerson(channel.name, query.replace(/^#/, "")) !== undefined,
         );
-  const keys = [
-    ...matchingChannels.map((channel) => `channel:${channel.id}`),
-    ...(candidates.length ? peopleKeys : []),
-  ];
+  // Before anything is typed, recents stand in for the full list.
+  const grouped = useMemo(() => {
+    if (!recents || needle || matchingChannels.length) return undefined;
+    const named = (list: readonly Recipient[]) =>
+      withVerifiedNames(
+        list.filter(
+          (person) =>
+            person.pubkey !== viewer &&
+            !excludedPubkeys.includes(person.pubkey) &&
+            !agentUnavailable(session, person.pubkey) &&
+            (!person.isAgent || controlled.has(person.pubkey)) &&
+            !selected.some((item) => item.pubkey === person.pubkey),
+        ),
+        new Map(),
+        profiles,
+      );
+    const agents = named(recents.agents);
+    const people = named(recents.people);
+    return agents.length || people.length ? { agents, people } : undefined;
+  }, [
+    recents,
+    needle,
+    matchingChannels.length,
+    viewer,
+    excludedPubkeys,
+    session,
+    controlled,
+    selected,
+    profiles,
+  ]);
+  const groupedByPubkey = new Map(
+    grouped
+      ? [...grouped.agents, ...grouped.people].map((person) => [
+          person.pubkey,
+          person,
+        ])
+      : [],
+  );
+  const keys = grouped
+    ? [...groupedByPubkey.keys()]
+    : [
+        ...matchingChannels.map((channel) => `channel:${channel.id}`),
+        ...(candidates.length ? peopleKeys : []),
+      ];
   const chooseKey = (key: string) => {
     const channel = matchingChannels.find(
       (item) => `channel:${item.id}` === key,
@@ -399,7 +445,7 @@ export function RecipientPicker({
       setOpen(false);
       input.current?.focus();
     } else {
-      const person = byPubkey.get(key);
+      const person = byPubkey.get(key) ?? groupedByPubkey.get(key);
       if (person) choose(person);
     }
   };
@@ -412,7 +458,43 @@ export function RecipientPicker({
     onChoose: chooseKey,
     open: listed,
     onOpen: () => setOpen(true),
+    highlightEmpty: !!grouped,
   });
+  const groups = useRef<HTMLDivElement>(null);
+  /** Arrows in the grouped recents: Up and Down within a group, Left and
+   * Right across. Stacked groups (a narrow popup) read as one column. */
+  function moveInGroups(key: string) {
+    if (!grouped) return false;
+    const columns = [grouped.agents, grouped.people]
+      .filter((column) => column.length)
+      .map((column) => column.map((person) => person.pubkey));
+    const column = columns.findIndex((keys) => keys.includes(highlight.active));
+    const first = columns[0]?.[0];
+    if (column < 0) {
+      if (first) highlight.select(first);
+      return true;
+    }
+    const current = columns[column] ?? [];
+    const row = current.indexOf(highlight.active);
+    const stacked =
+      !!groups.current &&
+      getComputedStyle(groups.current).gridTemplateColumns.split(" ").length <
+        2;
+    let next: string | undefined;
+    if (key === "ArrowUp" || key === "ArrowDown") {
+      const down = key === "ArrowDown";
+      next = current[row + (down ? 1 : -1)];
+      if (!next && stacked) {
+        const other = columns[column + (down ? 1 : -1)];
+        next = down ? other?.[0] : other?.at(-1);
+      }
+    } else {
+      const other = columns[column + (key === "ArrowRight" ? 1 : -1)];
+      next = other?.[Math.min(row, other.length - 1)];
+    }
+    if (next) highlight.select(next);
+    return true;
+  }
   // Space completes like an @ mention: only for one exact name, and only when
   // no longer name continues it ("Avery" waits while "Avery Chen" exists).
   // A search still running, failed, or with more pages could hold that longer
@@ -574,7 +656,6 @@ export function RecipientPicker({
                     session.media,
                   )}
                   agent={person.isAgent}
-                  action="remove"
                   label={`Remove ${label(person)}`}
                   disabled={disabled}
                   detail={
@@ -675,6 +756,15 @@ export function RecipientPicker({
                 onComplete();
               } else if (atLimit) {
                 if (event.key === "Enter" && open) event.preventDefault();
+              } else if (
+                listed &&
+                grouped &&
+                ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(
+                  event.key,
+                )
+              ) {
+                event.preventDefault();
+                moveInGroups(event.key);
               } else if (event.key === " " && !event.shiftKey) {
                 const person = exactRecipient();
                 if (person) {
@@ -728,6 +818,7 @@ export function RecipientPicker({
               initialFocus={false}
               finalFocus={false}
               className={styles.picker}
+              data-grouped={grouped ? "" : undefined}
             >
               {/* Shown whenever a full field's list is open: right after the
                   eighth pick in New message, and when a full one-person
@@ -772,6 +863,7 @@ export function RecipientPicker({
                     if (
                       list.scrollHeight - list.scrollTop - list.clientHeight <
                         80 &&
+                      !grouped &&
                       !channelsOnly &&
                       !directory.loading &&
                       !directory.error
@@ -779,42 +871,81 @@ export function RecipientPicker({
                       directory.loadMore();
                   }}
                 >
-                  <Virtualizer
-                    data={keys}
-                    keepMounted={
-                      keys.includes(highlight.active)
-                        ? [keys.indexOf(highlight.active)]
-                        : []
-                    }
-                  >
-                    {(key, index) => {
-                      const channel = matchingChannels.find(
-                        (item) => `channel:${item.id}` === key,
-                      );
-                      if (!channel) {
-                        const person = byPubkey.get(key);
-                        return person ? renderOption(person, index) : <></>;
+                  {grouped ? (
+                    <div className={styles.groups} ref={groups}>
+                      {(
+                        [
+                          ["Agents", grouped.agents],
+                          ["People", grouped.people],
+                        ] as const
+                      ).map(([heading, people], column) =>
+                        people.length ? (
+                          // biome-ignore lint/a11y/useSemanticElements: a listbox's option group, which a fieldset can't be.
+                          <div
+                            key={heading}
+                            role="group"
+                            aria-label={heading}
+                            className={styles.group}
+                          >
+                            {grouped.agents.length > 0 &&
+                              grouped.people.length > 0 && (
+                                <div
+                                  aria-hidden="true"
+                                  className={styles.groupHeading}
+                                >
+                                  {heading}
+                                </div>
+                              )}
+                            {people.map((person, index) =>
+                              renderOption(
+                                person,
+                                index + (column ? grouped.agents.length : 0),
+                              ),
+                            )}
+                          </div>
+                        ) : null,
+                      )}
+                    </div>
+                  ) : (
+                    <Virtualizer
+                      data={keys}
+                      keepMounted={
+                        keys.includes(highlight.active)
+                          ? [keys.indexOf(highlight.active)]
+                          : []
                       }
-                      return (
-                        <NavigationItem
-                          key={key}
-                          id={highlight.rowProps(key).id}
-                          data-recipient-key={key}
-                          variant="option"
-                          role="option"
-                          tabIndex={-1}
-                          selected={highlight.active === key}
-                          aria-selected={highlight.active === key}
-                          aria-current={false}
-                          aria-label={`${channel.name}, ${destinationKind(channel).replace(/^\w/, (c) => c.toLowerCase())}`}
-                          label={destinationLabel(channel)}
-                          trailing={destinationKind(channel)}
-                          onMouseDown={(event) => event.preventDefault()}
-                        />
-                      );
-                    }}
-                  </Virtualizer>
-                  {(channelsOnly || (!directory.loading && !directory.error)) &&
+                    >
+                      {(key, index) => {
+                        const channel = matchingChannels.find(
+                          (item) => `channel:${item.id}` === key,
+                        );
+                        if (!channel) {
+                          const person = byPubkey.get(key);
+                          return person ? renderOption(person, index) : <></>;
+                        }
+                        return (
+                          <NavigationItem
+                            key={key}
+                            id={highlight.rowProps(key).id}
+                            data-recipient-key={key}
+                            variant="option"
+                            role="option"
+                            tabIndex={-1}
+                            selected={highlight.active === key}
+                            aria-selected={highlight.active === key}
+                            aria-current={false}
+                            aria-label={`${channel.name}, ${destinationKind(channel).replace(/^\w/, (c) => c.toLowerCase())}`}
+                            label={destinationLabel(channel)}
+                            trailing={destinationKind(channel)}
+                            onMouseDown={(event) => event.preventDefault()}
+                          />
+                        );
+                      }}
+                    </Virtualizer>
+                  )}
+                  {!grouped &&
+                    (channelsOnly ||
+                      (!directory.loading && !directory.error)) &&
                     !candidates.length &&
                     !matchingChannels.length && (
                       <p>
@@ -826,7 +957,8 @@ export function RecipientPicker({
                             : "No matching people."}
                       </p>
                     )}
-                  {!channelsOnly &&
+                  {!grouped &&
+                    !channelsOnly &&
                     directory.loading &&
                     (!query.trim() || !candidates.length) && (
                       <div role="status" aria-label="Loading people">
@@ -850,17 +982,20 @@ export function RecipientPicker({
                   {!channelsOnly && directory.error && (
                     <p role="alert">Could not load people.</p>
                   )}
-                  {!channelsOnly && !directory.loading && directory.hasMore && (
-                    <Button
-                      type="button"
-                      onMouseDown={(event) => event.preventDefault()}
-                      onClick={directory.loadMore}
-                    >
-                      {directory.error
-                        ? "Retry loading people"
-                        : "Load more people"}
-                    </Button>
-                  )}
+                  {!grouped &&
+                    !channelsOnly &&
+                    !directory.loading &&
+                    directory.hasMore && (
+                      <Button
+                        type="button"
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={directory.loadMore}
+                      >
+                        {directory.error
+                          ? "Retry loading people"
+                          : "Load more people"}
+                      </Button>
+                    )}
                 </div>
               )}
             </Popover.Popup>

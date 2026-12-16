@@ -1,17 +1,16 @@
 import { useState, type ReactNode, type Ref } from "react";
 import { AvatarStack } from "../../shared/design-system/ui/AvatarStack";
 import { Button } from "../../shared/design-system/ui/Button";
-import { PlusIcon, XIcon } from "../../shared/design-system/icons/index";
+import { XIcon } from "../../shared/design-system/icons/index";
 import styles from "./NewMessage.module.css";
 
-/** A person or agent as the composer pill's button: picked on To (filled,
- * removes on click) or suggested (outline, adds on click). Pointing at it or
- * focusing it by keyboard swaps the face for what a click does. */
+/** A person or agent picked on To, as the composer pill's button: a click
+ * removes them. Pointing at it or focusing it by keyboard swaps the face for
+ * an x. */
 export function RecipientChip({
   name,
   picture,
   agent,
-  action,
   label,
   detail,
   disabled,
@@ -22,7 +21,6 @@ export function RecipientChip({
   name: string;
   picture: string | undefined;
   agent: boolean | undefined;
-  action: "remove" | "add";
   label: string;
   /** Shown after the name, such as a discriminator for a shared name. */
   detail?: ReactNode;
@@ -33,13 +31,12 @@ export function RecipientChip({
 }) {
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
-  const Icon = action === "remove" ? XIcon : PlusIcon;
   const swapped = !disabled && (hovered || focused);
   return (
     <Button
       ref={buttonRef}
       size="sm"
-      variant={action === "remove" ? "subtle" : "outline-subtle"}
+      variant="subtle"
       aria-label={label}
       disabled={disabled}
       onPointerDown={onPointerDown}
@@ -61,7 +58,7 @@ export function RecipientChip({
             name,
             src: swapped ? undefined : picture,
             ...(swapped && {
-              fallbackContent: <Icon size={12} aria-hidden="true" />,
+              fallbackContent: <XIcon size={12} aria-hidden="true" />,
             }),
             shape: agent ? "squircle" : "circle",
           },

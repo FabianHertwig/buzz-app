@@ -14,10 +14,7 @@ import { SoloDraftView } from "../solo/SoloPresentation";
 import styles from "./NewChat.module.css";
 import { DraftSlot } from "../solo/draft-slot";
 import { CHAT_LABEL } from "./labels";
-import { ScrollRow } from "../../shared/design-system/ui/ScrollRow";
 import { useRecentContacts } from "./recent-contacts";
-import { RecipientChip } from "../direct-messages/RecipientChip";
-import { avatarMedia } from "../../shared/avatar-source";
 import type { MentionPicks } from "../relay/messages";
 import { WorkspaceControl } from "../solo/WorkspaceControl";
 import { RecipientPicker } from "../direct-messages/RecipientPicker";
@@ -155,6 +152,10 @@ function NewChatEditor({
   // page was opened for a particular agent.
   const toKey = `${draftKey}:to`;
   const [to, setTo] = useState<readonly Recipient[] | null>(() => {
+    // To alone isn't a draft: it comes back only with the message it was for.
+    const text = mentionDraft(readView<unknown>(scope, composerKey, "")).text;
+    const files = readView<unknown>(scope, `${composerKey}:files`, []);
+    if (!text.trim() && !(Array.isArray(files) && files.length)) return null;
     const saved = readView<unknown>(scope, toKey, null);
     return Array.isArray(saved)
       ? saved.filter(
@@ -223,7 +224,6 @@ function NewChatEditor({
     session,
     useMemo(() => people.map((person) => person.pubkey), [people]),
   );
-  const suggestions = [...recent.agents, ...recent.people];
   const [error, setError] = useState<string>();
   const submitting = useRef(false);
   const mounted = useRef(true);
@@ -426,7 +426,7 @@ function NewChatEditor({
               }}
               onChange={changeTo}
               initiallyOpen={startsInTo}
-              searchOnly
+              recents={recent}
               onComplete={() =>
                 prompt.current
                   ?.querySelector<HTMLElement>(
@@ -436,28 +436,6 @@ function NewChatEditor({
               }
               onTyped={setToTyped}
             />
-            {!busy && suggestions.length > 0 && (
-              <ScrollRow
-                as="ul"
-                aria-label="Suggested people and agents"
-                className={styles.suggestions}
-              >
-                {suggestions.map((person) => (
-                  <li key={person.pubkey}>
-                    <RecipientChip
-                      name={person.name}
-                      picture={avatarMedia(person.picture, session.media)}
-                      agent={person.isAgent}
-                      action="add"
-                      label={`Add ${person.name}${person.isAgent ? ", Agent" : ""}`}
-                      onClick={() =>
-                        changeTo([...people, recipientView(person)])
-                      }
-                    />
-                  </li>
-                ))}
-              </ScrollRow>
-            )}
             {toNudge && (
               <p role="status" className="mt-1 text-body-sm text-danger">
                 Add someone to start the chat.

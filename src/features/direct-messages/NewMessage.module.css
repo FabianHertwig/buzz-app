@@ -80,8 +80,34 @@
   width: min(23.75rem, var(--available-width));
   padding: var(--space-1);
 }
+/* Recents as two groups: agents beside people where both fit, stacked
+   (agents first) where they don't. */
+.picker[data-grouped] {
+  width: min(36rem, var(--available-width));
+}
+.picker[data-grouped] .groups {
+  display: grid;
+  gap: var(--space-1);
+}
+@container (min-width: 30rem) {
+  .groups:has(> .group + .group) {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+.group {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.groupHeading {
+  @apply text-label-sm;
+  margin: 0;
+  padding: var(--space-2) var(--space-3) var(--space-1);
+  color: var(--text-subtle);
+}
 .people {
   --radius-row: var(--floating-inner-radius);
+  container-type: inline-size;
   max-height: min(25rem, 50vh, calc(var(--available-height) - 0.625rem));
   overflow-y: auto;
   overscroll-behavior: contain;
