@@ -375,7 +375,7 @@ creationSidebar(
 
     const channels = page
       .getByRole("navigation", { name: "Subscribed channels" })
-      .locator('[data-sidebar-section="forums"]');
+      .locator('[data-sidebar-section="channels"]');
     const summary = channels.locator("summary");
     const create = channels.getByRole("button", { name: "New public chat" });
     const createContainer = create.locator("..");
@@ -437,7 +437,7 @@ test("channel navigation preserves sidebar DOM and group state", async ({
   expect(await node.evaluate((element) => element.isConnected)).toBe(true);
   const group = sidebar
     .locator("details")
-    .filter({ has: page.locator("summary", { hasText: /^Public$/ }) });
+    .filter({ has: page.locator("summary", { hasText: /^Team$/ }) });
   await group.locator("summary").click();
   await expect(group).not.toHaveAttribute("open");
   await button(page, "Go back").click();
@@ -475,7 +475,7 @@ test("navigation reveals the current sidebar entry without moving a visible one"
     .getByRole("button", { name: "Workflows", exact: true });
   const group = sidebar
     .locator("details")
-    .filter({ has: page.locator("summary", { hasText: /^Public$/ }) });
+    .filter({ has: page.locator("summary", { hasText: /^Team$/ }) });
   await expect(alpha).toHaveAttribute("aria-current", "page");
   expect(await toBottom()).toBeGreaterThan(100);
   await expect(alpha).not.toBeInViewport();
@@ -580,7 +580,7 @@ for (const destination of ["Workflows", "Settings", "Back/Forward"]) {
     });
     const group = sidebar
       .locator("details")
-      .filter({ has: page.locator("summary", { hasText: /^Public$/ }) });
+      .filter({ has: page.locator("summary", { hasText: /^Team$/ }) });
     const node = await sidebar.elementHandle();
     const toBottom = () =>
       sidebar.evaluate((element) => {
@@ -703,7 +703,7 @@ test("sidebar view state does not leak across communities", async ({
   const sidebar = page.getByRole("navigation", { name: "Subscribed channels" });
   const group = sidebar
     .locator("details")
-    .filter({ has: page.locator("summary", { hasText: /^Public$/ }) });
+    .filter({ has: page.locator("summary", { hasText: /^Team$/ }) });
   await group.locator("summary").click();
   await expect(group).not.toHaveAttribute("open");
   await selectCommunity(page, "Secondary");

@@ -24223,17 +24223,16 @@ it("reads the sidebar order by name and puts listed sections first", async () =>
   try {
     expect(await handle.workspaces?.order(undefined)).toEqual([
       { key: "pages", name: "Plugins" },
-      { key: "solo", name: "Personal" },
+      { key: "solo", name: "Solo" },
       { key: "starred", name: "Favorites" },
       { key: "group:work", name: "Work" },
-      { key: "channels", name: "Group" },
-      { key: "forums", name: "Public" },
+      { key: "channels", name: "Team" },
       { key: "dms", name: "Direct messages" },
     ]);
     const moved = await handle.workspaces?.order(["pages", "solo", "dms"]);
     expect(preferences.reorderSections).toHaveBeenCalledExactlyOnceWith(
       "pages",
-      ["pages", "solo", "dms", "starred", "group:work", "channels", "forums"],
+      ["pages", "solo", "dms", "starred", "group:work", "channels"],
       expect.any(AbortSignal),
     );
     expect(moved?.map(({ key }) => key)).toEqual([
@@ -24243,7 +24242,6 @@ it("reads the sidebar order by name and puts listed sections first", async () =>
       "starred",
       "group:work",
       "channels",
-      "forums",
     ]);
     await expect(handle.workspaces?.order(["group:gone"])).rejects.toThrow(
       "Not in the sidebar: group:gone",

@@ -19,7 +19,7 @@ test("a native draft resumes in a plugin and starts one chat", async ({
   await page.goto(`${app.origin}/?new-chat-fixture`);
   await openPage(page, "Messages");
   await clickSidebarHeadingAction(
-    page.getByRole("button", { name: "New personal chat", exact: true }),
+    page.getByRole("button", { name: "New Solo chat", exact: true }),
   );
   await page
     .getByRole("textbox", { name: "Message your agents" })
@@ -86,7 +86,7 @@ test("a native draft resumes in a plugin and starts one chat", async ({
     ["public"],
   ]);
   const published = page.locator(
-    `[data-sidebar-section="forums"] button[data-channel-id="${id}"]`,
+    `[data-sidebar-section="channels"] button[data-channel-id="${id}"]`,
   );
   await expect(published.getByTitle(/Public/)).toBeVisible();
   await expect(published).toHaveAccessibleDescription(/Public/);
@@ -111,6 +111,10 @@ test("a native draft resumes in a plugin and starts one chat", async ({
   await expect(published).toBeVisible();
   await published.click();
   await expect(composer).toHaveText("Before the audience changed");
+  // The editor can reopen from cache before the live access check completes.
+  await expect(
+    page.getByRole("button", { name: /^Public chat\. .* Share$/ }),
+  ).toBeVisible();
   await expect(composer).toHaveAttribute("contenteditable", "true");
   await composer.press("Enter");
   await expect(warning).toContainText("Everyone in the community");
@@ -127,10 +131,7 @@ test("a native draft resumes in a plugin and starts one chat", async ({
     .toBe(1);
 });
 
-for (const [visibility, section] of [
-  ["private", "channels"],
-  ["open", "forums"],
-]) {
+for (const visibility of ["private", "open"]) {
   test(`New group chat creates one ${visibility} chat with selected members before any message`, async ({
     page,
     app,
@@ -178,7 +179,7 @@ for (const [visibility, section] of [
     ).toBeVisible();
     const row = page
       .getByRole("navigation", { name: "Subscribed channels" })
-      .locator(`[data-sidebar-section="${section}"]`)
+      .locator(`[data-sidebar-section="channels"]`)
       .getByRole("button", { name: "Launch team", exact: true });
     await expect(row).toHaveAttribute("aria-current", "page");
     const creates = app.report.publications.filter(
@@ -224,45 +225,65 @@ async function firstSentence(page, app, tags) {
   );
 }
 
-test("creating private from Public sends the first sentence only to that chat", async ({
-  page,
-  app,
-}) => {
-  await page.goto(app.origin);
-  await openPage(page, "Messages");
-  await clickSidebarHeadingAction(
-    page.getByRole("button", { name: "New public chat", exact: true }),
-  );
-  const dialog = page.getByRole("dialog");
-  await dialog.getByRole("switch", { name: "Private" }).click();
-  await dialog.getByRole("button", { name: "Continue" }).click();
-  await dialog.getByRole("textbox", { name: "Name" }).fill("Private room");
-  await dialog.getByRole("button", { name: "Create channel" }).click();
-  await expect(dialog).toBeHidden();
-  const { tags } = app.report.publications.find(
-    ({ event }) => event.kind === 9007,
-  ).event;
-  expect(tags).toContainEqual(["visibility", "private"]);
-  await firstSentence(page, app, tags);
-});
+for (const [startPrivate, toggle] of [
+  [false, false],
+  [true, false],
+  [false, true],
+  [true, true],
+]) {
+  test(`New public chat keeps focus and sends to the created chat (start private: ${startPrivate}, toggle: ${toggle})`, async ({
+    page,
+    app,
+  }) => {
+    await page.addInitScript((enabled) => {
+      localStorage.setItem(
+        "buzz-new-channels-private.v1",
+        enabled ? "on" : "off",
+      );
+    }, startPrivate);
+    await page.goto(app.origin);
+    await openPage(page, "Messages");
+    await clickSidebarHeadingAction(
+      page.getByRole("button", { name: "New public chat", exact: true }),
+    );
+    const dialog = page.getByRole("dialog");
+    const privacy = dialog.getByRole("switch", { name: "Private" });
+    await expect(privacy).toBeChecked({ checked: startPrivate });
+    if (toggle) {
+      await privacy.click();
+      await dialog.getByRole("button", { name: "Continue" }).click();
+    }
+    await dialog.getByRole("textbox", { name: "Name" }).fill("Test room");
+    await dialog.getByRole("button", { name: "Create channel" }).click();
+    await expect(dialog).toBeHidden();
+    const { tags } = app.report.publications.find(
+      ({ event }) => event.kind === 9007,
+    ).event;
+    expect(tags).toContainEqual([
+      "visibility",
+      startPrivate !== toggle ? "private" : "open",
+    ]);
+    await firstSentence(page, app, tags);
+  });
+}
 
 test.describe("custom chat sections", () => {
   test.use({ savedSidebar: true });
-  test("the Public header opens public creation and a workspace keeps a group as its access changes", async ({
+  test("the Team header opens channel creation and a workspace keeps a group as its access changes", async ({
     page,
     app,
   }) => {
     await page.goto(app.origin);
     await openPage(page, "Messages");
     const headings = page.locator(
-      'summary:is([aria-label="Personal"],[aria-label="Group"],[aria-label="Public"])',
+      'summary:is([aria-label="Solo"],[aria-label="Team"],[aria-label="Public"])',
     );
-    await expect(headings).toHaveCount(3);
+    await expect(headings).toHaveCount(2);
     expect(
       await headings.evaluateAll((nodes) =>
         nodes.map((node) => node.getAttribute("aria-label")),
       ),
-    ).toEqual(["Personal", "Group", "Public"]);
+    ).toEqual(["Solo", "Team"]);
     await clickSidebarHeadingAction(
       page.getByRole("button", { name: "New public chat", exact: true }),
     );
@@ -276,7 +297,7 @@ test.describe("custom chat sections", () => {
       work.getByRole("button", { name: "New options in Work" }),
     );
     for (const name of [
-      "New personal chat",
+      "New Solo chat",
       "New group chat",
       "New public chat",
       "New DM",

@@ -112,7 +112,7 @@ const rowSensorOptions = {
   activationConstraint: { distance: ROW_CLICK_SLOP },
 };
 
-const channelsRowKinds = [...sidebarDropRowKinds("channels"), "public"];
+const channelsRowKinds = sidebarDropRowKinds("channels");
 
 /**
  * A Channels row (a channel or forum) is a click target first: a press that

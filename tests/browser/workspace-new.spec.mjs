@@ -14,7 +14,7 @@ test("workspace headings remember their own creation action", async ({
   await openPage(page, "Messages");
   const work = page.locator('[data-sidebar-section="group:work"]');
   const initial = work.getByRole("button", {
-    name: "New personal chat in Work",
+    name: "New Solo chat in Work",
     exact: true,
   });
   await initial.focus();
@@ -25,9 +25,7 @@ test("workspace headings remember their own creation action", async ({
     exact: true,
   });
   await expect(
-    page
-      .getByRole("tooltip")
-      .filter({ hasText: /^New personal chat in Work$/ }),
+    page.getByRole("tooltip").filter({ hasText: /^New Solo chat in Work$/ }),
   ).toBeVisible();
   await arrow.click();
   await expect(
@@ -43,7 +41,7 @@ test("workspace headings remember their own creation action", async ({
   const planning = page.locator('[data-sidebar-section="group:laptop"]');
   await expect(
     planning.getByRole("button", {
-      name: "New personal chat in Laptop",
+      name: "New Solo chat in Laptop",
       exact: true,
     }),
   ).toBeAttached();

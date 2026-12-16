@@ -92,20 +92,21 @@ if that desktop app is up and running.
   - **Channels**: community channels where you exchange messages, with threads via
     **Reply**. Channels have permissions.
   - Select **New chat** above the sidebar and start typing. The first send
-    creates a private channel in **Personal**. While it’s just you and
-    your agents, replies stay in the main conversation. Adding someone else
-    moves it to **Group** and enables threads. Opening it to everyone
-    moves it to **Public** and enables threads. Favorites and custom
-    sections keep their chats when access changes.
-    On older relays without channel labels, New chat starts in Group
+    creates a private chat in **Solo**. While it’s just you and your agents,
+    replies stay in the main conversation. Adding someone else or opening the
+    chat to everyone moves it to **Team** and enables threads. Favorites and
+    custom sections keep their chats when access changes.
+    On older relays without channel labels, New chat starts in **Team**
     with threads. **Continue writing** returns to the open draft.
-    Each section’s **+** starts that kind of chat. **New group chat** lets you
+    **Team** holds group chats and public channels. **New group chat** lets you
     name a private chat and add people or agents before sending a message.
     Group chats always have threads, even when you only add your agents.
     Mention an agent to get a reply and continue in its thread.
     Turn on **Public** to let everyone in the community read the full history.
     You can still add people and agents when creating a public chat.
-    **New public chat** opens channel creation with public access selected.
+    **New public chat** opens channel creation. Check the **Private** switch
+    before creating the chat. It starts on if you’ve enabled **Start new
+    channels as private** in Settings.
     A custom section can create and hold all three kinds of chat and DMs.
     Once someone besides you or your own agents joins
     a private chat, it can’t be made public, even if they leave.
@@ -178,10 +179,10 @@ if that desktop app is up and running.
   the text.
 - **Left Sidebar**: a stack of cards. The **Plugins** card includes your pinned
   plugin pages. Open **All plugins** to find other pages, pin or unpin a plugin,
-  or reorder your pins. Then come **Personal**,
+  or reorder your pins. Then come **Solo**,
   **Favorites**, your workspaces (which organize groups of channels/chats/dms),
-  **Group**, **Public** and **Direct messages**, with "new" buttons for creating more of the
-  same. Cards that plugins add, including extra Solo sections, start at the
+  **Team** and **Direct messages**. Use the buttons in each heading to start
+  a conversation. Cards that plugins add, including extra Solo sections, start at the
   bottom. Drag a card to move it, or choose **Move up** / **Move down** in its
   menu. Plugin cards and extra Solo sections keep their position on this device.
   Drag a card's bottom edge to choose how many rows it shows.
@@ -430,7 +431,7 @@ if that desktop app is up and running.
   GitHub and collapses the file. If a push changes the file, it opens for
   review again.
 - **Channels** are open (anyone can find and join them) or private (invite
-  only). To have **New channel** start with Private on, turn on **Start new
+  only). To have **New public chat** start with Private on, turn on **Start new
   channels as private** in **Settings → Appearance**. The member avatars in the header manage members, access and roles.
   Archived channels are read-only, and owners and admins can unarchive them.
 - **Workspaces.** Drag conversations in, or use **Move to**: it lists

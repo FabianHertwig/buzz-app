@@ -100,7 +100,7 @@ test.describe("plugin sidebar contributions", () => {
         sidebar.locator('[data-sidebar-section="solo"]'),
       ).toBeVisible();
       await expect(
-        sidebar.locator('[data-sidebar-section="forums"]'),
+        sidebar.locator('[data-sidebar-section="channels"]'),
       ).toBeVisible();
       await expect(
         page.locator('button[data-channel-id="alpha"]'),
@@ -696,7 +696,7 @@ appTest.describe("independent workspace controls", () => {
         page.getByRole("region", { name: "Chat Ordinary chat", exact: true }),
       ).toBeVisible();
       const newSoloChat = solo.getByRole("button", {
-        name: "New personal chat",
+        name: "New Solo chat",
         exact: true,
       });
       await clickSidebarHeadingAction(newSoloChat);
@@ -930,7 +930,7 @@ appTest.describe("sidebar refresh", () => {
         `[data-solo-destination-id="${soloChannels.at(-1)}"]`,
       );
       const showMore = viewport.getByRole("button", {
-        name: "Show more in Personal",
+        name: "Show more in Solo",
       });
       // The roster can be ready while the Solo section lists only its first rows.
       await expect(lastSoloRow.or(showMore).first()).toBeVisible();
@@ -1865,7 +1865,7 @@ appTest.describe("Solo header accessories", () => {
       const newDoc = workMenu.getByRole("menuitem", { name: "New doc" });
       await expect(newDoc).toBeVisible();
       await expect(
-        workMenu.getByRole("menuitem", { name: "New personal chat" }),
+        workMenu.getByRole("menuitem", { name: "New Solo chat" }),
       ).toBeVisible();
       // Start Escape inside the menu. A pointer click can leave focus outside it.
       await newDoc.focus();
@@ -2534,7 +2534,7 @@ appTest.describe("Focus", () => {
       await page.goto(app.origin);
       await openPage(page, "Messages");
       const solo = page.locator('[data-sidebar-section="solo"]');
-      const team = page.locator('[data-sidebar-section="forums"]');
+      const team = page.locator('[data-sidebar-section="channels"]');
       await expect(team).toBeVisible();
       await expect(solo.locator("[data-solo-destination-id]")).toHaveCount(0);
       await page.keyboard.press("Alt+f");
@@ -2570,14 +2570,14 @@ appTest.describe("Team-row tiles", () => {
         `${app.origin}/?solo-region-fixture&team-row-channel-group&team-row-tiles`,
       );
       await openPage(page, "Messages");
-      const team = page.locator('[data-sidebar-section="forums"]');
+      const team = page.locator('[data-sidebar-section="channels"]');
       const alpha = team.locator('button[data-channel-id="alpha"]');
       // The list keeps the group on the row.
       await expect(
         page.locator('[data-team-row-channel-group="alpha"]'),
       ).toBeVisible();
-      await clickSidebarHeadingAction(moreActionsButton(page, "Public"));
-      await expect(openMenu(page, "More actions for Public")).toBeVisible();
+      await clickSidebarHeadingAction(moreActionsButton(page, "Team"));
+      await expect(openMenu(page, "More actions for Team")).toBeVisible();
       await page.getByRole("menuitemradio", { name: "Icons" }).click();
       await closeMenus(page);
       await expect(team.locator('[data-card-display="icons"]')).toBeAttached();
@@ -2637,11 +2637,11 @@ appTest.describe("Team-row tiles in a clipped card", () => {
     channelNames: Object.fromEntries(ids.map((id) => [id, `Room ${id}`])),
   });
 
-  const team = (page) => page.locator('[data-sidebar-section="forums"]');
-  const grip = (page) => page.getByRole("separator", { name: "Resize Public" });
+  const team = (page) => page.locator('[data-sidebar-section="channels"]');
+  const grip = (page) => page.getByRole("separator", { name: "Resize Team" });
   const showAs = async (page, layout) => {
-    await clickSidebarHeadingAction(moreActionsButton(page, "Public"));
-    await expect(openMenu(page, "More actions for Public")).toBeVisible();
+    await clickSidebarHeadingAction(moreActionsButton(page, "Team"));
+    await expect(openMenu(page, "More actions for Team")).toBeVisible();
     await page.getByRole("menuitemradio", { name: layout }).click();
     await closeMenus(page);
   };

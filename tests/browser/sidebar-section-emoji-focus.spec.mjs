@@ -12,10 +12,7 @@ test("picked section emoji returns focus to the ringed trigger", async ({
   await page.goto(app.origin);
   await openPage(page, "Messages");
   await clickSidebarHeadingAction(
-    page.getByRole("button", {
-      name: "More actions for Group",
-      exact: true,
-    }),
+    page.getByRole("button", { name: "More actions for Team", exact: true }),
   );
   const create = page.getByRole("dialog", { name: "New workspace" });
   await page

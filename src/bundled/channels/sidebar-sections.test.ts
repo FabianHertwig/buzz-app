@@ -1,9 +1,6 @@
 import { expect, it } from "vitest";
 import type { ChannelSummary } from "../../features/relay/contracts";
-import {
-  SIDEBAR_PAGES_SECTION,
-  PUBLIC_CHATS_SECTION,
-} from "../../features/relay/sidebar-preferences";
+import { SIDEBAR_PAGES_SECTION } from "../../features/relay/sidebar-preferences";
 import {
   mergeSidebarOrder,
   orderContributedSidebarSections,
@@ -177,12 +174,12 @@ const row = (
 ): ChannelSummary => ({ id, name: id, ...extra });
 it("allows every kind in Starred and workspaces, and each kind in its home section", () => {
   for (const [key, kinds] of [
-    ["starred", ["solo", "channel", "forum", "dm", "public"]],
-    ["group:work", ["solo", "channel", "forum", "dm", "public"]],
+    ["starred", ["solo", "channel", "forum", "dm"]],
+    ["group:work", ["solo", "channel", "forum", "dm"]],
     ["solo", ["solo"]],
     ["channels", ["channel", "forum"]],
     ["dms", ["dm"]],
-    [PUBLIC_CHATS_SECTION, ["public"]],
+    ["forums", []],
   ] as const)
     expect(sidebarDropRowKinds(key)).toEqual(kinds);
 });
@@ -270,7 +267,6 @@ it("intersects groups/stars with active authorized streams and movable DMs", () 
     { key: "starred", ids: ["forum", "solo", "star", "starred-dm"] },
     { key: "group:channels", ids: ["grouped-dm", "grouped-forum", "work"] },
     { key: "channels", ids: ["loose-forum", "other"] },
-    { key: PUBLIC_CHATS_SECTION, ids: [] },
     { key: "dms", ids: ["home-dm"] },
   ];
   expect(project(roster, new Set(["hidden-dm"]))).toEqual(expectedProjection);
@@ -298,17 +294,11 @@ it("intersects groups/stars with active authorized streams and movable DMs", () 
       new Set(["hidden-dm"]),
     ).find(({ key }) => key === "starred")?.ids,
   ).toEqual(["forum", "solo", "star"]);
-  // Empty sections still offer their creation actions.
+  // Forums shows only once there is a forum to list.
   expect(sidebarSections([])).toEqual([
-    { key: "solo", title: "Personal", icon: undefined, rows: [] },
+    { key: "solo", title: "Solo", icon: undefined, rows: [] },
     { key: "starred", title: "Favorites", icon: undefined, rows: [] },
-    { key: "channels", title: "Group", icon: undefined, rows: [] },
-    {
-      key: PUBLIC_CHATS_SECTION,
-      title: "Public",
-      icon: undefined,
-      rows: [],
-    },
+    { key: "channels", title: "Team", icon: undefined, rows: [] },
     { key: "dms", title: "Direct messages", icon: undefined, rows: [] },
   ]);
   expect(
@@ -370,7 +360,6 @@ it("sorts every section independently with deterministic inactive and tie fallba
     ["starred", []],
     ["group:work", ["new", "a-id", "z-id", "quiet-a", "quiet-b"]],
     ["channels", ["forum-new", "forum-old"]],
-    [PUBLIC_CHATS_SECTION, []],
     ["dms", []],
   ]);
   // Unsaved, a section reads as A–Z.
@@ -437,7 +426,6 @@ it("Star projection is exclusive and retains empty saved groups", () => {
     ["starred", ["alpha", "beta"]],
     ["group:work", []],
     ["channels", []],
-    [PUBLIC_CHATS_SECTION, []],
     ["dms", []],
   ]);
   expect(placements(["alpha"])).toEqual([
@@ -445,7 +433,6 @@ it("Star projection is exclusive and retains empty saved groups", () => {
     ["starred", ["alpha"]],
     ["group:work", ["beta"]],
     ["channels", []],
-    [PUBLIC_CHATS_SECTION, []],
     ["dms", []],
   ]);
   expect(saved.assignments).toEqual({ beta: "work" });
@@ -476,10 +463,7 @@ it.each(["starred", "section:work", "channels", "dms"])(
     });
     expect(
       sections
-        .filter(
-          (section) =>
-            section.key !== "solo" && section.key !== PUBLIC_CHATS_SECTION,
-        )
+        .filter((section) => section.key !== "solo")
         .map((section) => section.rows.map((row) => row.name)),
     ).toEqual(
       keys.map((section) =>
@@ -488,6 +472,20 @@ it.each(["starred", "section:work", "channels", "dms"])(
     );
   },
 );
+
+it("keeps the Plugins section when only Solo chats show", () => {
+  expect(
+    sidebarSections(
+      [],
+      undefined,
+      new Set(),
+      true,
+      new Set(),
+      new Set(),
+      true,
+    ).map((section) => section.key),
+  ).toEqual([SIDEBAR_PAGES_SECTION, "solo"]);
+});
 
 it("follows access changes without overriding a workspace or Favorites", () => {
   const chat = row("chat", {
@@ -510,7 +508,7 @@ it("follows access changes without overriding a workspace or Favorites", () => {
   expect(home({ ...chat, labels: [] })).toBe("channels");
   expect(home({ ...chat, metadataPending: true })).toBe("channels");
   const shared = { ...chat, visibility: "public" as const };
-  expect(home(shared)).toBe(PUBLIC_CHATS_SECTION);
+  expect(home(shared)).toBe("channels");
   for (const item of [chat, shared]) {
     const cards = sidebarSections(
       [item, { ...item, id: "star" }],
@@ -534,18 +532,4 @@ it("follows access changes without overriding a workspace or Favorites", () => {
       ["group:work", "chat"],
     ]);
   }
-});
-
-it("keeps the Plugins section when only Solo chats show", () => {
-  expect(
-    sidebarSections(
-      [],
-      undefined,
-      new Set(),
-      true,
-      new Set(),
-      new Set(),
-      true,
-    ).map((section) => section.key),
-  ).toEqual([SIDEBAR_PAGES_SECTION, "solo"]);
 });

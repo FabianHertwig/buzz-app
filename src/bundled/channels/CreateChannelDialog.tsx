@@ -539,7 +539,7 @@ function OpenCreateChannelDialog({
                   options: [
                     {
                       value: "",
-                      label: privateChannel ? "Group" : "Public",
+                      label: "Team",
                     },
                     ...(groupId && !destination
                       ? [{ value: groupId, label: "Saved workspace" }]

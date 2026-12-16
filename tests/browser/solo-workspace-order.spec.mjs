@@ -240,7 +240,7 @@ test("independent Solo sections drag among native cards and keep their local ord
   const favorites = sidebar.locator('[data-sidebar-section="starred"]');
   const favoritesHeading = favorites.locator('summary[aria-label="Favorites"]');
   const solo = sidebar.locator('[data-sidebar-section="solo"]');
-  const soloHeading = solo.locator('summary[aria-label="Personal"]');
+  const soloHeading = solo.locator('summary[aria-label="Solo"]');
   const publications = app.report.sidebarPublications?.length ?? 0;
   const order = () => sectionOrder(sidebar);
 

@@ -15,7 +15,7 @@ test.use({
   productionBroker: true,
   savedSidebar: true,
   sortingSidebar: true,
-  initialSidebarSort: { forums: "alpha" },
+  initialSidebarSort: { channels: "alpha" },
 });
 
 // Pause real WAAPI animations at creation, before a busy renderer can finish
@@ -24,7 +24,7 @@ test.describe("section sort persistence", () => {
   // Both cards start on an explicit A–Z. An unsaved card reads as A–Z, so A–Z is
   // stored as absence and Recent as an explicit choice.
   test.use({
-    initialSidebarSort: { forums: "alpha", "section:work": "alpha" },
+    initialSidebarSort: { channels: "alpha", "section:work": "alpha" },
   });
   test("section sort applies immediately, rolls back on failure, and persists retry independently", async ({
     page,
@@ -38,9 +38,9 @@ test.describe("section sort persistence", () => {
       name: "Subscribed channels",
       includeHidden: true,
     });
-    const channels = sidebar.locator('[data-sidebar-section="forums"]');
+    const channels = sidebar.locator('[data-sidebar-section="channels"]');
     const work = sidebar.locator('[data-sidebar-section="group:work"]');
-    const trigger = moreActionsButton(channels, "Public");
+    const trigger = moreActionsButton(channels, "Team");
     const rows = channels.locator("[data-channel-id]");
     const order = () =>
       rows.evaluateAll((elements) =>
@@ -63,10 +63,10 @@ test.describe("section sort persistence", () => {
     expect(startupActivity.length).toBeGreaterThan(2);
     expect(new Set(startupActivity).size).toBe(startupActivity.length);
     const popup = page
-      .getByRole("menu", { name: "Sort Public", exact: true })
+      .getByRole("menu", { name: "Sort Team", exact: true })
       .and(page.locator(":not([data-closed])"));
     async function openSort() {
-      await sortChoices(page, "Public");
+      await sortChoices(page, "Team");
       await expect(channels.locator("details")).toHaveAttribute("open", "");
     }
     await openSort();
@@ -115,7 +115,7 @@ test.describe("section sort persistence", () => {
     }
     const error = page
       .getByRole("alert")
-      .filter({ hasText: "Couldn’t save the sort order for Public" });
+      .filter({ hasText: "Couldn’t save the sort order for Team" });
     await expect(error).toContainText("Relay request failed (502)");
     await expect.poll(order).toEqual(alphaOrder);
     await page.unroute("**/sidebar-sort");
@@ -182,7 +182,7 @@ test.describe("section sort persistence", () => {
     await closeMenus(page);
     await expect(workMenu).not.toBeVisible();
     expect(app.report.sidebarPublications.at(-1).blob.groups).toEqual({
-      forums: "recent",
+      channels: "recent",
       "section:work": "recent",
     });
     await expect.poll(order).toEqual(recentOrder);
@@ -220,7 +220,7 @@ test.describe("activity read failures", () => {
     initialSidebarSort: {
       starred: "alpha",
       solo: "alpha",
-      forums: "alpha",
+      channels: "alpha",
       dms: "alpha",
       "section:work": "alpha",
     },
@@ -253,7 +253,7 @@ test.describe("activity read failures", () => {
       await route.fulfill({ response: await route.fetch() });
     });
     await open(page, app);
-    const channels = page.locator('[data-sidebar-section="forums"]');
+    const channels = page.locator('[data-sidebar-section="channels"]');
     const rows = channels.locator("[data-channel-id]");
     const order = () =>
       rows.evaluateAll((elements) =>
@@ -263,7 +263,7 @@ test.describe("activity read failures", () => {
     const alphaOrder = await order();
     let menu;
     async function openSort() {
-      menu = await sortChoices(page, "Public");
+      menu = await sortChoices(page, "Team");
     }
     async function setSort(mode) {
       await openSort();
@@ -342,7 +342,7 @@ test.describe("activity read failures", () => {
 // Cold-start paint is a composition contract: real saved sort, activity response,
 // and independent conversation opening. Timer/order permutations live in RTL.
 test.describe("cold sidebar presentation", () => {
-  test.use({ initialSidebarSort: { forums: "recent" } });
+  test.use({ initialSidebarSort: { channels: "recent" } });
   test("reveals saved placement and Recent together without blocking the conversation", async ({
     page,
     app,
@@ -403,7 +403,7 @@ test.describe("cold sidebar presentation", () => {
       await expect(sidebar.locator("[data-channel-id]")).toHaveCount(0);
       releaseActivity();
       const rows = sidebar.locator(
-        '[data-sidebar-section="forums"] [data-channel-id]',
+        '[data-sidebar-section="channels"] [data-channel-id]',
       );
       await expect(rows.first()).toBeVisible();
       expect(
@@ -433,7 +433,7 @@ test.describe("cold sidebar presentation", () => {
 test.describe("sorting with lifecycle visibility", () => {
   test.use({
     channelLifecycle: true,
-    initialSidebarSort: { forums: "recent", dms: "recent" },
+    initialSidebarSort: { channels: "recent", dms: "recent" },
   });
   test("archive and DM hide preserve Recent ordering through reload", async ({
     page,
@@ -443,7 +443,7 @@ test.describe("sorting with lifecycle visibility", () => {
     const sidebar = page.getByRole("navigation", {
       name: "Subscribed channels",
     });
-    const channels = sidebar.locator('[data-sidebar-section="forums"]');
+    const channels = sidebar.locator('[data-sidebar-section="channels"]');
     const ids = () =>
       channels
         .locator("[data-channel-id]")
@@ -498,7 +498,7 @@ test.describe("sorting with lifecycle visibility", () => {
     await expect(composer).toHaveCount(0);
     // Opening Sort proves saved preference decoding and sidebar startup settled.
     await expect(
-      (await sortChoices(page, "Public")).getByRole("menuitemradio", {
+      (await sortChoices(page, "Team")).getByRole("menuitemradio", {
         name: "Recent",
       }),
     ).toHaveAttribute("aria-checked", "true");

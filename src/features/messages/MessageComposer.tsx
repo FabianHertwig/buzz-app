@@ -160,7 +160,7 @@ import {
 } from "react";
 import {
   draftAudience,
-  privateDraftReaders,
+  draftBaseline,
   widerAudienceThan,
   unverifiedAudience,
 } from "../solo/private-history";
@@ -1651,12 +1651,14 @@ function Composer({
     };
   }, [flushDraft, recoveryKey]);
 
-  // A restored private draft with content but no snapshot predates audience
-  // tracking. Editing it must not silently adopt the current readers.
+  // A chat may already be public by the time an older draft is reopened.
+  // Only an explicit public snapshot tells us it was written for everyone.
   function originalReaders() {
     const draft = valueRef.current;
-    if (draft.privateReaders) return draft.privateReaders;
-    const readers = privateDraftReaders(mentionChannel(session, channelId));
+    if (draft.privateReaders && draft.privateReaders !== "public")
+      return draft.privateReaders;
+    const readers = draftBaseline(mentionChannel(session, channelId));
+    if (draft.privateReaders === "public") return readers ?? "public";
     return readers &&
       draft === draftAtRevision.current &&
       (hasDraftContent(draft) || hadFiles.current)
@@ -2128,12 +2130,12 @@ function Composer({
   );
   const composerFiles = replacing ? scheduledFiles : attachments;
   const sentFiles = composerFiles.items;
-  // Record unknown readers on restore, before the chat can become public.
+  // Preserve unknown readers across edits and changes in visibility.
   // The first attachment also starts a draft when the editor only has a prefill.
   const missingAudience =
     value === draftAtRevision.current &&
     !value.privateReaders &&
-    !!privateDraftReaders(place) &&
+    !!draftBaseline(place) &&
     hasDraftContent(value, attachments.items.length);
   const syncDraftAudience = useEffectEvent(() => {
     if (
@@ -6287,7 +6289,7 @@ function Composer({
           }
           description={
             widerAudience.readers === "public"
-              ? "Everyone in the community can now read this message. You started it in a private chat."
+              ? "Everyone in the community can read this message."
               : !widerAudience.draft.privateReaders?.length
                 ? "This draft’s original audience is unknown. Everyone who can read this chat will see your message."
                 : "More people can now read this message than when you started it."

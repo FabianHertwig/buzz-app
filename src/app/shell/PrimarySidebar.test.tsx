@@ -325,7 +325,7 @@ it("shows only chats and the Plugins card under a plugin restriction and restore
   expect(screen.getByRole("button", { name: "Inbox" })).toBeVisible();
   expect(screen.getByRole("button", { name: /^Planning/ })).toBeVisible();
   expect(
-    screen.queryByRole("button", { name: "More actions for Group" }),
+    screen.queryByRole("button", { name: "More actions for Team" }),
   ).toBeNull();
   expect(screen.queryByText("Plugin heading")).toBeNull();
   expect(screen.queryByText("Team plugin slot")).toBeNull();
@@ -346,7 +346,7 @@ it("keeps Solo creation to chats and the New menu above the sections", async () 
   const solo = document.querySelector('[data-sidebar-section="solo"]');
   if (!(solo instanceof HTMLElement)) throw new Error("Missing Solo section");
   expect(
-    within(solo).getByRole("button", { name: "New personal chat" }),
+    within(solo).getByRole("button", { name: "New Solo chat" }),
   ).not.toHaveAttribute("aria-haspopup");
   expect(
     within(solo).queryByRole("button", { name: "New options" }),
@@ -407,9 +407,9 @@ it("mounts one action menu for each home section", async () => {
     await act(() => vi.advanceTimersByTimeAsync(SIDEBAR_REVEAL_BUDGET_MS));
     const more = (title: string) =>
       document.querySelector(`button[aria-label="More actions for ${title}"]`);
-    expect(more("Personal")).not.toBeNull();
-    expect(more("Group")).not.toBeNull();
-    expect(more("Public")).not.toBeNull();
+    expect(more("Solo")).not.toBeNull();
+    expect(more("Team")).not.toBeNull();
+    expect(more("Public")).toBeNull();
     expect(more("Channels")).toBeNull();
   } finally {
     vi.useRealTimers();
@@ -597,7 +597,7 @@ it.each([
 
 it("the channel command expands the saved destination without changing other collapsed sections", async () => {
   writeView(scope, "channel-sidebar", {
-    collapsed: ["forums", "starred"],
+    collapsed: ["channels", "starred"],
     width: 280,
   });
   const f = fixture(true, true);
@@ -690,7 +690,7 @@ it("contains a Solo render failure without rendering the failed inventory in its
 
 it("does not reveal or open a channel when its creation completes in a replaced session", async () => {
   writeView(scope, "channel-sidebar", {
-    collapsed: ["forums", "starred"],
+    collapsed: ["channels", "starred"],
     width: 280,
   });
   const f = fixture(true, true);
@@ -726,7 +726,7 @@ it("does not reveal or open a channel when its creation completes in a replaced 
   }
   expect(f.open).not.toHaveBeenCalled();
   expect(readView(scope, "channel-sidebar", null)).toMatchObject({
-    collapsed: ["forums", "starred"],
+    collapsed: ["channels", "starred"],
     width: 280,
   });
 });
@@ -759,7 +759,7 @@ it.each(["empty", "chats", "projects", "both"])(
     });
     f.connection({});
     expect(
-      await screen.findByLabelText("Personal", { selector: "summary" }),
+      await screen.findByLabelText("Solo", { selector: "summary" }),
     ).toBeVisible();
     const trigger = screen.getByRole("button", { name: "New options" });
     await user.click(screen.getByRole("button", { name: "New chat" }));
@@ -1567,24 +1567,30 @@ it("shows Try again beside a settled failure, and Connecting while the connectio
 
 it("renders each framed workspace once with creation controls and restores the ordinary frame when the source goes away", async () => {
   const h = createSoloRegionFixture(viewer);
+  let workspace: string | undefined = "work";
+  const read = async () => ({
+    sections: [
+      { id: "work", name: "Work", order: 0 },
+      { id: "empty", name: "Empty", order: 1 },
+      { id: "mixed", name: "Mixed", order: 2 },
+    ],
+    assignments: {
+      ...(workspace ? { chat: workspace } : {}),
+      "public-row": "mixed",
+      "mixed-chat": "mixed",
+    },
+    starred: [],
+    muted: [],
+  });
   const preferences = createSidebarPreferencesStore({
     available: true,
-    write: async () => ({ sections: [], assignments: {} }),
+    write: async ({ channelId, sectionId }) => {
+      expect(channelId).toBe("chat");
+      workspace = sectionId;
+      return read();
+    },
     writeStar: async () => [],
-    read: async () => ({
-      sections: [
-        { id: "work", name: "Work", order: 0 },
-        { id: "empty", name: "Empty", order: 1 },
-        { id: "mixed", name: "Mixed", order: 2 },
-      ],
-      assignments: {
-        chat: "work",
-        "public-row": "mixed",
-        "mixed-chat": "mixed",
-      },
-      starred: [],
-      muted: [],
-    }),
+    read,
   });
   await preferences.queries.ensure();
   Object.assign(h.session, {
@@ -1621,16 +1627,18 @@ it("renders each framed workspace once with creation controls and restores the o
   const user = userEvent.setup();
   const checkOrdinary = async () => {
     expect(
-      await screen.findByRole("button", { name: "New personal chat in Work" }),
+      await screen.findByRole("button", { name: "New Solo chat in Work" }),
     ).toBeVisible();
     expect(
-      screen.getByRole("button", { name: "New personal chat in Empty" }),
+      screen.getByRole("button", { name: "New Solo chat in Empty" }),
     ).toBeVisible();
-    expect(
-      view.container.querySelectorAll(
-        '[data-solo-channel-id="chat"], [data-solo-destination-id="chat"]',
-      ),
-    ).toHaveLength(1);
+    await waitFor(() =>
+      expect(
+        view.container.querySelectorAll(
+          '[data-solo-channel-id="chat"], [data-solo-destination-id="chat"]',
+        ),
+      ).toHaveLength(1),
+    );
     expect(screen.queryByRole("button", { name: "Chats" })).toBeNull();
     expect(screen.getByRole("button", { name: "New chat" })).toBeVisible();
   };
@@ -1663,7 +1671,7 @@ it("renders each framed workspace once with creation controls and restores the o
       view.container.querySelector('[data-solo-workspace="work"]'),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "New personal chat in Work" }),
+      screen.getByRole("button", { name: "New Solo chat in Work" }),
     ).toBeVisible();
     const mixed = view.container.querySelectorAll(
       '[data-sidebar-section="group:mixed"]',
@@ -1685,12 +1693,8 @@ it("renders each framed workspace once with creation controls and restores the o
     ).toBeVisible();
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-    // Sharing a legacy chat must keep its workspace and change the menu
-    // and drag target for moving it back out of that workspace.
-    for (const [visibility, destination] of [
-      ["private", "Group"],
-      ["public", "Public"],
-    ] as const) {
+    // Removing a shared legacy chat from Work returns it to its current home.
+    for (const visibility of ["private", "public"] as const) {
       const shared = { ...chat, visibility, members: [viewer, outsider] };
       act(() => h.roster([shared, ...otherRows], "ready"));
       expect(
@@ -1703,15 +1707,48 @@ it("renders each framed workspace once with creation controls and restores the o
         "data-sidebar-section",
         "group:work",
       );
-      fireEvent.keyDown(row, { key: "ContextMenu" });
-      await user.hover(
-        await screen.findByRole("menuitem", { name: "Move to…" }),
+      const collapse = async (key: string) => {
+        const heading = view.container.querySelector<HTMLElement>(
+          `[data-sidebar-section="${key}"] [aria-controls]`,
+        );
+        if (!heading) throw new Error(`Missing chat section ${key}`);
+        await user.click(heading);
+      };
+      await collapse("channels");
+      const move = async () => {
+        fireEvent.keyDown(screen.getByRole("button", { name: "Chat" }), {
+          key: "ContextMenu",
+        });
+        await user.hover(
+          await screen.findByRole("menuitem", { name: "Move to" }),
+        );
+      };
+      await move();
+      fireEvent.click(
+        await screen.findByRole("menuitem", { name: "Remove from Work" }),
       );
-      expect(
-        await screen.findByRole("menuitemradio", { name: destination }),
-      ).toBeVisible();
-      await user.keyboard("{Escape}{Escape}");
+      const home = await screen.findByRole("button", { name: "Chat" });
+      expect(home.closest("[data-sidebar-section]")).toHaveAttribute(
+        "data-sidebar-section",
+        "channels",
+      );
+      await waitFor(() => expect(home).toHaveFocus());
+      await collapse("group:work");
+      await move();
+      fireEvent.click(
+        await screen.findByRole("menuitemradio", { name: "Work" }),
+      );
       await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      await waitFor(() =>
+        expect(
+          screen
+            .getByRole("button", { name: "Chat" })
+            .closest("[data-sidebar-section]"),
+        ).toHaveAttribute("data-sidebar-section", "group:work"),
+      );
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Chat" })).toHaveFocus(),
+      );
     }
     await act(() => source.fiber.dispose());
     await checkOrdinary();
@@ -1759,7 +1796,7 @@ it("offers a plugin's preferred create action in a workspace header while the pl
   );
   const user = userEvent.setup();
   try {
-    await screen.findByRole("button", { name: "New personal chat in Work" });
+    await screen.findByRole("button", { name: "New Solo chat in Work" });
     const plugin = h.root
       .extend({ pluginOwner: { id: "notes", revision: "one" } })
       .plugin((ctx) => {
@@ -1790,7 +1827,7 @@ it("offers a plugin's preferred create action in a workspace header while the pl
       (await screen.findAllByRole("menuitem")).map((item) => item.textContent),
     ).toEqual([
       "New doc",
-      "New personal chat",
+      "New Solo chat",
       "New group chat",
       "New public chat",
       "New DM",
@@ -1799,7 +1836,7 @@ it("offers a plugin's preferred create action in a workspace header while the pl
     // A cached connection has no Solo binding to run the action with.
     act(() => h.cache());
     expect(
-      await screen.findByRole("button", { name: "New personal chat in Work" }),
+      await screen.findByRole("button", { name: "New Solo chat in Work" }),
     ).toBeVisible();
     act(() => h.cache(false));
     expect(
@@ -1807,7 +1844,7 @@ it("offers a plugin's preferred create action in a workspace header while the pl
     ).toBeVisible();
     await act(() => plugin.dispose());
     expect(
-      await screen.findByRole("button", { name: "New personal chat in Work" }),
+      await screen.findByRole("button", { name: "New Solo chat in Work" }),
     ).toBeVisible();
   } finally {
     view.unmount();
@@ -2255,7 +2292,7 @@ it("gives an independent source native workspace controls while preserving Solo,
   );
   const user = userEvent.setup();
   try {
-    await screen.findByRole("button", { name: "New personal chat in Work" });
+    await screen.findByRole("button", { name: "New Solo chat in Work" });
     await screen.findByRole("button", { name: "Work item" });
     const solo = view.container.querySelector<HTMLElement>(
       '[data-sidebar-section="solo"]',
@@ -2275,11 +2312,11 @@ it("gives an independent source native workspace controls while preserving Solo,
     // Ordinary Solo, Solo workspaces and mixed workspaces stay in place once.
     expect(within(solo).getByRole("button", { name: /^Chat$/ })).toBeVisible();
     expect(
-      within(solo).getByRole("button", { name: "New personal chat" }),
+      within(solo).getByRole("button", { name: "New Solo chat" }),
     ).toBeVisible();
     expect(
       within(workGroup).getByRole("button", {
-        name: "New personal chat in Work",
+        name: "New Solo chat in Work",
       }),
     ).toBeVisible();
     expect(
@@ -2334,7 +2371,7 @@ it("gives an independent source native workspace controls while preserving Solo,
     );
     expect(within(items).queryByRole("button", { name: "Owned" })).toBeNull();
     await user.click(
-      within(solo).getByRole("button", { name: "New personal chat" }),
+      within(solo).getByRole("button", { name: "New Solo chat" }),
     );
     expect(open).toHaveBeenLastCalledWith(soloDraftTarget(h.scope));
 
@@ -2343,7 +2380,7 @@ it("gives an independent source native workspace controls while preserving Solo,
       within(items).getByLabelText("Items", { selector: "summary" }),
     );
     await user.click(
-      within(solo).getByLabelText("Personal", { selector: "summary" }),
+      within(solo).getByLabelText("Solo", { selector: "summary" }),
     );
     expect(within(solo).queryByRole("button", { name: /^Chat$/ })).toBeNull();
     await user.click(within(items).getByRole("button", { name: "New item" }));

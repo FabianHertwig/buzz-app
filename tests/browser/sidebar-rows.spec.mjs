@@ -26,7 +26,7 @@ appTest(
   async ({ page, app }) => {
     await page.goto(app.origin);
     await openPage(page, "Messages");
-    const section = page.locator('[data-sidebar-section="forums"]');
+    const section = page.locator('[data-sidebar-section="channels"]');
     const rows = section.locator("[data-channel-id]");
     const expectOrder = (ids) =>
       expect
@@ -44,7 +44,7 @@ appTest(
     await expect(
       section.locator('[data-plugin-row="decorated"] [data-channel-id="beta"]'),
     ).toBeVisible();
-    const options = await openSortMenu(page, "Public");
+    const options = await openSortMenu(page, "Team");
     await expect(
       options.getByRole("menuitemradio", { name: "Reverse name" }),
     ).toBeVisible();
@@ -188,7 +188,7 @@ appTest(
   async ({ page, app }) => {
     await page.goto(app.origin);
     await openPage(page, "Messages");
-    const section = page.locator('[data-sidebar-section="forums"]');
+    const section = page.locator('[data-sidebar-section="channels"]');
     await openSettings(page);
     await selectSettingsSection(page, "Manage plugins");
     await setPluginEnabled(page, "Host row fixture", true);

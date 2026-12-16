@@ -73,7 +73,6 @@ import { Tooltip } from "../../shared/design-system/ui/Tooltip";
 import {
   DEFAULT_ACTIVE_WINDOW_SECONDS,
   SIDEBAR_PAGES_SECTION,
-  PUBLIC_CHATS_SECTION,
   workspaceSectionOrder,
   type SidebarFilterMode,
 } from "../../features/relay/sidebar-preferences";
@@ -142,6 +141,7 @@ import {
   BellIcon,
   BellSlashIcon,
   PlusIcon,
+  UsersIcon,
   XIcon,
 } from "../../shared/design-system/icons";
 import { ChannelReadMenuItem } from "./ChannelReadMenuItem";
@@ -1198,14 +1198,13 @@ export function ChannelInventory({
   const composedChatSections = new Set<string>();
   if (composesChats) {
     // Plugin composition understands only legacy Solo rows. Keep a mixed
-    // personal card, or a legacy chat now shared elsewhere, in one renderer.
+    // Solo card, or a legacy chat now shared elsewhere, in one renderer.
     if (
       !cards.some(({ key, rows }) =>
         rows.some((row) =>
           key === "solo"
             ? row.channelType !== "solo"
-            : (key === "channels" || key === PUBLIC_CHATS_SECTION) &&
-              row.channelType === "solo",
+            : key === "channels" && row.channelType === "solo",
         ),
       )
     )
@@ -1689,14 +1688,8 @@ export function ChannelInventory({
     setActingOn(undefined);
   }, [current?.id]);
   const focusChannelPlacement = (channelId: string) => {
-    const key = channelSectionKey(channelId);
-    // Solo chats show here only as favorites; elsewhere Solo owns their rows.
-    if (
-      key === "starred" ||
-      queries.channels.list().channels.find(({ id }) => id === channelId)
-        ?.channelType !== "solo"
-    )
-      sidebar.toggle(key, true);
+    // The move itself can change who renders the section. Both use this state.
+    sidebar.toggle(channelSectionKey(channelId), true);
     setRowFocus(channelId);
   };
   /** Keeps a moved row in its new section, past that section's filter, and
@@ -2480,13 +2473,25 @@ export function ChannelInventory({
         ?.querySelector<HTMLButtonElement>("button"),
     [sidebar.list],
   );
+  // A move into an empty workspace can hand it back from a plugin.
+  // Restore focus once the host row has actually mounted.
+  const awaitingRow =
+    !!rowFocus &&
+    workspaceFrames.has(channelSectionKey(rowFocus)) &&
+    !composedChatSections.has(channelSectionKey(rowFocus));
   useLayoutEffect(() => {
-    if (!rowFocus || !slotsMounted) return;
+    if (!rowFocus || !slotsMounted || awaitingRow) return;
     (rowFocusTarget(rowFocus) ?? sidebarFocusFallback())?.focus({
       preventScroll: true,
     });
     setRowFocus(undefined);
-  }, [rowFocus, rowFocusTarget, sidebarFocusFallback, slotsMounted]);
+  }, [
+    rowFocus,
+    rowFocusTarget,
+    sidebarFocusFallback,
+    slotsMounted,
+    awaitingRow,
+  ]);
   useLayoutEffect(() => {
     const intent = renameFocus.current;
     if (renamingChat || !intent || !slotsMounted) return;
@@ -3063,8 +3068,8 @@ export function ChannelInventory({
                           ) : section.key === "solo" ? (
                             <IconButton
                               size="compact"
-                              aria-label="New personal chat"
-                              title="New personal chat"
+                              aria-label="New Solo chat"
+                              title="New Solo chat"
                               icon={<PlusIcon size={15} strokeWidth={2.5} />}
                               onClick={() => newChat()}
                             />
@@ -3074,7 +3079,7 @@ export function ChannelInventory({
                               aria-label="New group chat"
                               title="New group chat"
                               disabled={!canCreateGroup}
-                              icon={<PlusIcon size={15} strokeWidth={2.5} />}
+                              icon={<UsersIcon size={15} />}
                               onClick={(event) => {
                                 groupTrigger.current = event.currentTarget;
                                 setGroupChat({});
@@ -3090,7 +3095,7 @@ export function ChannelInventory({
                           )
                         }
                         createChannel={
-                          section.key === PUBLIC_CHATS_SECTION
+                          section.key === "channels"
                             ? {
                                 available: queries.channelCreation.available,
                                 open: (trigger) => {

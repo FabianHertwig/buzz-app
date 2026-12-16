@@ -12,7 +12,7 @@ test.use({
   productionBroker: true,
   savedSidebar: true,
   largeSidebar: true,
-  initialSidebarSort: { forums: "recent" },
+  initialSidebarSort: { channels: "recent" },
   historyCounts: { alpha: 1, beta: 0 },
 });
 
@@ -96,7 +96,7 @@ test("a replacement sidebar unmounts Messages and returning restores its view", 
   await expectViewOption(workOptions, "A–Z");
   await closeMenus(page);
   await expect(workOptions).toHaveCount(0);
-  const team = await openSortMenu(page, "Public");
+  const team = await openSortMenu(page, "Team");
   await expect(
     team.getByRole("menuitemradio", { name: "Recent", exact: true }),
   ).toHaveAttribute("aria-checked", "true");

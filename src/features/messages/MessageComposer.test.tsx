@@ -904,7 +904,7 @@ it("sends past a posting-only addition but asks before sharing a draft after a p
   await waitFor(() => expect(h.messages.send).toHaveBeenCalledTimes(2));
 });
 
-it.each(["text", "file", "made public"])(
+it.each(["text", "file", "made public", "already public", "already view only"])(
   "asks once for a restored private draft without saved readers (%s)",
   async (kind) => {
     const h = mount();
@@ -920,8 +920,13 @@ it.each(["text", "file", "made public"])(
         },
       ],
     };
-    if (kind !== "text")
-      writeView("scope", "draft:channel:files", [uploadDescriptor()]);
+    if (kind.startsWith("already"))
+      Object.assign(list.channels[0] ?? {}, {
+        visibility: "public",
+        ...(kind === "already view only" ? { joinRole: "guest" } : {}),
+      });
+    const text = kind === "text" || kind === "already public";
+    if (!text) writeView("scope", "draft:channel:files", [uploadDescriptor()]);
     else writeView("scope", "draft:channel", "Older draft");
     h.retarget({
       session: {
@@ -930,7 +935,7 @@ it.each(["text", "file", "made public"])(
       },
     });
     h.remount();
-    if (kind === "text") {
+    if (text) {
       expect(h.input()).toHaveValue("Older draft");
       h.fill("Older draft edited");
     } else expect(await screen.findByText("notes.txt")).toBeVisible();
@@ -940,7 +945,7 @@ it.each(["text", "file", "made public"])(
     }
     h.submit();
     expect(await screen.findByRole("alertdialog")).toHaveTextContent(
-      kind === "made public"
+      kind === "made public" || kind.startsWith("already")
         ? "Everyone in the community"
         : "original audience",
     );
@@ -949,6 +954,32 @@ it.each(["text", "file", "made public"])(
     await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
   },
 );
+
+it("recognizes a draft written and reopened in a public chat", async () => {
+  const h = mount();
+  const list = {
+    status: "ready" as const,
+    channels: [
+      {
+        id: "channel",
+        name: "General",
+        channelType: "stream" as const,
+        visibility: "public" as const,
+      },
+    ],
+  };
+  h.retarget({
+    session: {
+      ...h.session,
+      channels: { ...h.session.channels, list: () => list },
+    },
+  });
+  h.fill("Written for everyone");
+  h.remount();
+  expect(h.input()).toHaveValue("Written for everyone");
+  h.submit();
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+});
 
 it("holds a private draft for newly admitted readers and checks again on confirmation", async () => {
   const h = mount();

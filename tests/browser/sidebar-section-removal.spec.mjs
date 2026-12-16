@@ -5,7 +5,7 @@ import { clickSidebarHeadingAction, openPage } from "./navigation.mjs";
 test.use({ productionBroker: true, savedSidebar: true, largeSidebar: false });
 test.describe("section removal", () => {
   test.use({
-    initialSidebarSort: { "section:work": "recent", forums: "recent" },
+    initialSidebarSort: { "section:work": "recent", channels: "recent" },
   });
   test("confirmed section removal preserves channels and survives reload", async ({
     page,
@@ -50,11 +50,11 @@ test.describe("section removal", () => {
     await expect(dialog).toHaveCount(0);
     await expect(group).toHaveCount(0);
     await expect(
-      page.getByRole("button", { name: "More actions for Group" }),
+      page.getByRole("button", { name: "More actions for Team" }),
     ).toBeFocused();
     await expect(
       page.locator(
-        `[data-sidebar-section="forums"] [data-channel-id="${channel}"]`,
+        `[data-sidebar-section="channels"] [data-channel-id="${channel}"]`,
       ),
     ).toBeVisible();
     await expect(row).toHaveCount(1);
@@ -64,7 +64,7 @@ test.describe("section removal", () => {
     const reset = app.report.sidebarPublications[0];
     expect(reset.coordinate).toBe("channel-workspace-sort");
     expect(reset.blob.meta.g[`section:${id}`][2]).toBeNull();
-    expect(reset.blob.groups).toEqual({ forums: "recent" });
+    expect(reset.blob.groups).toEqual({ channels: "recent" });
     const filterReset = app.report.sidebarPublications[1];
     expect(filterReset.coordinate).toBe("channel-workspace-filter");
     expect(filterReset.blob.meta.g[`section:${id}`][2]).toBeNull();
@@ -94,7 +94,7 @@ test.describe("section removal", () => {
     await expect(group).toHaveCount(0);
     await expect(
       page.locator(
-        `[data-sidebar-section="forums"] [data-channel-id="${channel}"]`,
+        `[data-sidebar-section="channels"] [data-channel-id="${channel}"]`,
       ),
     ).toBeVisible();
     await expect(

@@ -142,7 +142,7 @@ test("an existing unified layout remains writable during a legacy read failure",
       json: { error: "Legacy read unavailable" },
     });
   });
-  await openMove(page, rowIn(page, "forums"));
+  await openMove(page, rowIn(page, "channels"));
   await page.getByRole("menuitemradio", { name: "Work", exact: true }).click();
   await saved(page, app, 2);
   expect(rejected).toBeGreaterThan(0);
@@ -203,7 +203,7 @@ test("a failed first legacy read keeps verified preferences and disables only wo
     .getByRole("menuitem", { name: "Remove from Work", exact: true })
     .click();
   await saved(page, app, 3);
-  await expect(rowIn(page, "forums")).toBeVisible();
+  await expect(rowIn(page, "channels")).toBeVisible();
 });
 
 // Browser-owned keyboard nesting, portal geometry, and exclusive row/focus relocation.
@@ -263,11 +263,11 @@ test("row menu moves and removes a channel optimistically, retaining keyboard na
   ).toBeFocused();
   await page.keyboard.press("ArrowDown");
   await page.keyboard.press("Enter");
-  await expect(rowIn(page, "forums")).toBeFocused();
+  await expect(rowIn(page, "channels")).toBeFocused();
   await expect(beta).toHaveCount(0);
   await saved(page, app, 1);
   expect(app.report.sidebarPublications[0].blob.assignments).toEqual({});
-  await openMove(page, rowIn(page, "forums"));
+  await openMove(page, rowIn(page, "channels"));
   await menu.getByRole("menuitemradio", { name: "Work" }).click();
   await expect(beta).toBeFocused();
   await expect(sidebar(page).locator('[data-channel-id="beta"]')).toHaveCount(
@@ -304,7 +304,7 @@ test("row menu moves and removes a channel optimistically, retaining keyboard na
   });
   try {
     await selected.click();
-    await expect(rowIn(page, "forums")).toBeFocused();
+    await expect(rowIn(page, "channels")).toBeFocused();
     await started.promise;
     await expect(menu).toHaveCount(0);
     await expect(beta).toHaveCount(0);
@@ -320,15 +320,15 @@ test("row menu moves and removes a channel optimistically, retaining keyboard na
     .filter({ hasText: "Couldn’t save the move for Beta" });
   await expect(error).toContainText("Relay request failed (502)");
   await expect(beta).toBeVisible();
-  await expect(rowIn(page, "forums")).toHaveCount(0);
+  await expect(rowIn(page, "channels")).toHaveCount(0);
   await page.unroute("**/sidebar-assignment");
   await error.getByRole("button", { name: "Retry move" }).click();
-  await expect(rowIn(page, "forums")).toBeFocused();
+  await expect(rowIn(page, "channels")).toBeFocused();
   await expect(error).toHaveCount(0);
   await saved(page, app, 3);
   expect(app.report.sidebarPublications.at(-1).blob.assignments).toEqual({});
   await page.reload();
-  await expect(rowIn(page, "forums")).toBeVisible();
+  await expect(rowIn(page, "channels")).toBeVisible();
   await expect(beta).toHaveCount(0);
 
   // The built sidebar and broker share one queue: a pending section sort must
@@ -338,12 +338,12 @@ test("row menu moves and removes a channel optimistically, retaining keyboard na
   // notices (Loading conversations…) that shift the sidebar after a reload.
   // Pointer opening is covered by navigation-sorting.
   const openSort = async () => {
-    await moreActionsButton(page, "Public").focus();
+    await moreActionsButton(page, "Team").focus();
     await page.keyboard.press("Enter");
-    await expect(openMenu(page, "More actions for Public")).toBeVisible();
+    await expect(openMenu(page, "More actions for Team")).toBeVisible();
     await page.getByRole("menuitem", { name: "Sort", exact: true }).focus();
     await page.keyboard.press("ArrowRight");
-    const options = openMenu(page, "Sort Public");
+    const options = openMenu(page, "Sort Team");
     await expect(options).toBeVisible();
     return options;
   };
@@ -361,12 +361,12 @@ test("row menu moves and removes a channel optimistically, retaining keyboard na
     await sortMenu.getByRole("menuitemradio", { name: "Recent" }).click();
     await closeMenus(page);
     await sortStarted.promise;
-    const moveMenu = await openMove(page, rowIn(page, "forums"));
+    const moveMenu = await openMove(page, rowIn(page, "channels"));
     await moveMenu
       .getByRole("menuitemradio", { name: "Work", exact: true })
       .click();
     await expect(beta).toBeFocused();
-    await expect(rowIn(page, "forums")).toHaveCount(0);
+    await expect(rowIn(page, "channels")).toHaveCount(0);
     const pendingSort = await openSort();
     await expect(
       pendingSort.getByRole("menuitemradio", { name: "Recent" }),
@@ -387,7 +387,7 @@ test("row menu moves and removes a channel optimistically, retaining keyboard na
     app.report.sidebarPublications.find(
       ({ coordinate }) => coordinate === "channel-workspace-sort",
     ).blob.groups,
-  ).toEqual({ forums: "recent" });
+  ).toEqual({ channels: "recent" });
   await page.unroute("**/sidebar-sort");
   await page.reload();
   await expect(beta).toBeVisible();
@@ -405,7 +405,7 @@ test("dragging a channel between a group and Channels saves, reloads, and rolls 
 }) => {
   await open(page, app);
   const beta = rowIn(page, "group:work");
-  const ungrouped = rowIn(page, "forums");
+  const ungrouped = rowIn(page, "channels");
   async function drag(row, section) {
     await pull(page, row, section);
     await expect(
@@ -415,7 +415,7 @@ test("dragging a channel between a group and Channels saves, reloads, and rolls 
   }
   await expect(beta).toBeVisible();
 
-  await drag(beta, "forums");
+  await drag(beta, "channels");
   await expect(ungrouped).toBeFocused();
   await expect(beta).toHaveCount(0);
   await saved(page, app, 1);
@@ -453,7 +453,7 @@ test("dragging a channel between a group and Channels saves, reloads, and rolls 
       body: JSON.stringify({ error: "Group removal failed; retry" }),
     });
   });
-  await drag(beta, "forums");
+  await drag(beta, "channels");
   const error = page
     .getByRole("alert")
     .filter({ hasText: "Couldn’t save the move for Beta" });
@@ -501,7 +501,7 @@ test("Starred stays visible when empty and accepts saved drag moves", async ({
 
   // Keep Alpha starred while moving Beta into and out of Starred.
   const alphaInChannels = page.locator(
-    '[data-sidebar-section="forums"] [data-channel-id="alpha"]',
+    '[data-sidebar-section="channels"] [data-channel-id="alpha"]',
   );
   await openMove(page, alphaInChannels, "Alpha");
   await menu
@@ -545,8 +545,8 @@ test("Starred stays visible when empty and accepts saved drag moves", async ({
   await drag(beta, "starred");
   await expect(starred).toBeFocused();
   await saved(page, app, 5);
-  await drag(starred, "forums");
-  await expect(rowIn(page, "forums")).toBeFocused();
+  await drag(starred, "channels");
+  await expect(rowIn(page, "channels")).toBeFocused();
   await saved(page, app, 7);
   expect(app.report.sidebarPublications.at(-2)).toMatchObject({
     coordinate: "channel-workspaces",
@@ -557,7 +557,7 @@ test("Starred stays visible when empty and accepts saved drag moves", async ({
     blob: { channels: { beta: { starred: false } } },
   });
   await page.reload();
-  await expect(rowIn(page, "forums")).toBeVisible();
+  await expect(rowIn(page, "channels")).toBeVisible();
   await expect(beta).toHaveCount(0);
   await expect(alpha).toBeVisible();
   await expect(sidebar(page).locator('[data-channel-id="beta"]')).toHaveCount(

@@ -1,5 +1,4 @@
 import { NEW_CHAT_LABEL } from "../../features/relay/channel-labels";
-import { PUBLIC_CHATS_SECTION } from "../../features/relay/sidebar-preferences";
 import { ChatRowIcon } from "./ChatIcon";
 import type { ChatIcon } from "../../features/conversation/service";
 import type { Navigation } from "../../features/navigation/controller";
@@ -456,13 +455,11 @@ function ChannelSidebarItemCore({
             channelId={channel.id}
             sectionKey={sectionKey}
             rowKind={
-              home === PUBLIC_CHATS_SECTION
-                ? "public"
-                : home === "solo"
-                  ? "solo"
-                  : home === "channels"
-                    ? "channel"
-                    : sidebarRowKind(channel)
+              home === "solo"
+                ? "solo"
+                : home === "channels"
+                  ? "channel"
+                  : sidebarRowKind(channel)
             }
           >
             {select}

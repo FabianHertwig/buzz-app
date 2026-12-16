@@ -58,7 +58,7 @@ it("keeps today's remembered pick and items without contributions", async () => 
   render(menu());
   expect(screen.getByRole("button", { name: "New DM in Work" })).toBeVisible();
   expect(await menuItems(userEvent.setup())).toEqual([
-    "New personal chat",
+    "New Solo chat",
     "New group chat",
     "New public chat",
     "New DM",
@@ -76,7 +76,7 @@ it("offers the preferred contribution over a pick saved before contributions, an
   expect(await menuItems(user)).toEqual([
     "New meeting notes",
     "New doc",
-    "New personal chat",
+    "New Solo chat",
     "New group chat",
     "New public chat",
     "New DM",
@@ -111,10 +111,10 @@ it("remembers a contributed pick, and falls back when its plugin is gone", async
   const docOnly = render(menu([doc]));
   expect(screen.getByRole("button", { name: "New doc in Work" })).toBeVisible();
   docOnly.unmount();
-  // Builds without the item, this one or an older one, show New personal chat.
+  // Builds without the item, this one or an older one, show New Solo chat.
   render(menu());
   expect(
-    screen.getByRole("button", { name: "New personal chat in Work" }),
+    screen.getByRole("button", { name: "New Solo chat in Work" }),
   ).toBeVisible();
 });
 
@@ -134,7 +134,7 @@ it("keeps the latest built-in pick, even one made while no item was contributed"
   const user = userEvent.setup();
   const withDoc = render(menu([doc]));
   await menuItems(user);
-  await user.click(screen.getByRole("menuitem", { name: "New personal chat" }));
+  await user.click(screen.getByRole("menuitem", { name: "New Solo chat" }));
   withDoc.unmount();
   const without = render(menu());
   await menuItems(user);
@@ -185,7 +185,7 @@ it("lists contributions first in the overflow-menu copy", async () => {
   const items = await screen.findAllByRole("menuitem");
   expect(items.map((item) => item.textContent)).toEqual([
     "New doc",
-    "New personal chat",
+    "New Solo chat",
     "New group chat",
     "New public chat",
     "New DM",

@@ -6,7 +6,6 @@ import {
 } from "../../features/solo/labels";
 import {
   SIDEBAR_PAGES_SECTION,
-  PUBLIC_CHATS_SECTION,
   sidebarSectionTitle,
   workspaceSectionOrder,
   type SidebarPreferences,
@@ -15,19 +14,12 @@ import { defaultSidebarSort } from "../../features/relay/sidebar-sort";
 
 export { sidebarSectionTitle };
 
-export type SidebarRowKind = "channel" | "dm" | "solo" | "forum" | "public";
+export type SidebarRowKind = "channel" | "dm" | "solo" | "forum";
 
-const anyRow: readonly SidebarRowKind[] = [
-  "solo",
-  "channel",
-  "forum",
-  "dm",
-  "public",
-];
+const anyRow: readonly SidebarRowKind[] = ["solo", "channel", "forum", "dm"];
 const homeRows: Partial<Record<string, readonly SidebarRowKind[]>> = {
   solo: ["solo"],
   channels: ["channel", "forum"],
-  [PUBLIC_CHATS_SECTION]: ["public"],
   dms: ["dm"],
 };
 
@@ -61,7 +53,7 @@ export function sidebarPlacement(
   session?: ChatSession,
 ) {
   if (channel.channelType === "dm") return "dms";
-  if (channel.visibility === "public") return PUBLIC_CHATS_SECTION;
+  if (channel.visibility === "public") return "channels";
   if (channel.channelType === "solo") {
     if (!session) return "solo";
     if (channel.creator && channel.creator !== session.viewer)

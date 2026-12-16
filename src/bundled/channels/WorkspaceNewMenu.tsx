@@ -12,7 +12,7 @@ import { readView, writeView } from "../../shared/view-state";
 import { ContributionBoundary } from "../../features/conversation/ContributionBoundary";
 
 const labels = {
-  chat: "New personal chat",
+  chat: "New Solo chat",
   group: "New group chat",
   channel: "New public chat",
   dm: "New DM",
