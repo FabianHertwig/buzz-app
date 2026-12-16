@@ -931,8 +931,69 @@ function externalSemantic(node: Node, mode: ComposerMarkdownMode): Node[] {
 
 const externalBlockChild =
   "p, div, ul, ol, li, blockquote, pre, table, h1, h2, h3, h4, h5, h6";
-const listMarker =
-  /(?:[-*+\u2022\u25cf\u25cb\u25e6\u25aa\u00b7]|\d+[.)]|[a-z]{1,4}[.)])[ \t]+/iy;
+const bulletMarker = /[-*+\u2022\u25cf\u25cb\u25e6\u25aa\u00b7][ \t]+/y;
+const orderedMarker = /(\d+|[a-z]{1,4})[.)][ \t]+/iy;
+
+function romanNumeral(value: number): string {
+  const numerals: [number, string][] = [
+    [1000, "m"],
+    [900, "cm"],
+    [500, "d"],
+    [400, "cd"],
+    [100, "c"],
+    [90, "xc"],
+    [50, "l"],
+    [40, "xl"],
+    [10, "x"],
+    [9, "ix"],
+    [5, "v"],
+    [4, "iv"],
+    [1, "i"],
+  ];
+  let out = "";
+  for (const [size, numeral] of numerals)
+    while (value >= size) {
+      out += numeral;
+      value -= size;
+    }
+  return out;
+}
+
+function alphaLabel(value: number): string {
+  let out = "";
+  for (let rest = value; rest > 0; rest = Math.floor((rest - 1) / 26))
+    out = String.fromCharCode(97 + ((rest - 1) % 26)) + out;
+  return out;
+}
+
+/** Where a list item's marker ends in the plain text at `at`, or undefined
+ * when none is there. A bullet list accepts only bullet markers; an ordered
+ * list accepts only its own item's number, letter or numeral, so a word like
+ * "Dr." is never taken for a marker. */
+function listMarkerEnd(
+  item: Element | undefined,
+  text: string,
+  at: number,
+): number | undefined {
+  const list = item?.parentElement;
+  if (item && list?.tagName === "OL") {
+    orderedMarker.lastIndex = at;
+    const label = orderedMarker.exec(text)?.[1]?.toLowerCase();
+    if (!label) return;
+    const start = Number.parseInt(list.getAttribute("start") ?? "1", 10);
+    const index =
+      (Number.isFinite(start) ? start : 1) +
+      [...list.children]
+        .filter((child) => child.tagName === "LI")
+        .indexOf(item);
+    const matches = /^\d+$/.test(label)
+      ? Number(label) === index
+      : label === alphaLabel(index) || label === romanNumeral(index);
+    return matches ? orderedMarker.lastIndex : undefined;
+  }
+  bulletMarker.lastIndex = at;
+  return bulletMarker.test(text) ? bulletMarker.lastIndex : undefined;
+}
 
 type CopyMark = {
   kind: "block" | "item" | "open" | "close";
@@ -978,7 +1039,7 @@ function copyWords(copy: Element): CopyWord[] {
     )
       mark({ kind: "open", element: node });
     if (block) mark({ kind: "block" });
-    if (node.tagName === "LI") mark({ kind: "item" });
+    if (node.tagName === "LI") mark({ kind: "item", element: node });
     for (const child of node.childNodes) walk(child);
     if (block) mark({ kind: "block" });
     if (node.tagName === "PRE") mark({ kind: "close" });
@@ -1043,11 +1104,13 @@ function showsPlain(
       /\n[ \t]*\n/.test(between)
     )
       blank.push(paragraph);
-    if (marks.some((mark) => mark.kind === "item")) {
+    const item = marks.find((mark) => mark.kind === "item");
+    if (item) {
       const line = text.lastIndexOf("\n", cursor - 1) + 1;
-      listMarker.lastIndex = cursor;
-      if (!text.slice(line, cursor).trim() && listMarker.test(text))
-        cursor = listMarker.lastIndex;
+      const end = text.slice(line, cursor).trim()
+        ? undefined
+        : listMarkerEnd(item.element, text, cursor);
+      if (end !== undefined) cursor = end;
     }
     if (code && code.from === undefined)
       code.from = text.lastIndexOf("\n", cursor - 1) + 1;

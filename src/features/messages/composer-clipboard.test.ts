@@ -529,6 +529,26 @@ it("reads external rich text as this app's own copy, in chat and documents", () 
   expect(document?.lastChild?.firstChild?.type).toBe(list_item);
 });
 
+it("takes only a list's own markers, so a title like Dr. is never dropped", () => {
+  const bullets = "<ul><li>Lee</li></ul>";
+  expect(externalCopyDocument(bullets, "Dr. Lee")).toBeUndefined();
+  expect(externalCopyDocument(bullets, "1. Lee")).toBeUndefined();
+  expect(externalCopyDocument(bullets, "• Lee")?.textContent).toBe("Lee");
+  const ordered = "<ol><li>Lee</li><li>Kim</li></ol>";
+  expect(externalCopyDocument(ordered, "Dr. Lee\nKim")).toBeUndefined();
+  expect(externalCopyDocument(ordered, "2. Lee\n1. Kim")).toBeUndefined();
+  expect(externalCopyDocument(ordered, "1. Lee\n2. Kim")?.textContent).toBe(
+    "LeeKim",
+  );
+  expect(externalCopyDocument(ordered, "a. Lee\nb. Kim")?.textContent).toBe(
+    "LeeKim",
+  );
+  expect(
+    externalCopyDocument('<ol start="3"><li>Lee</li></ol>', "iii. Lee")
+      ?.textContent,
+  ).toBe("Lee");
+});
+
 it("leaves this app's copies, unformatted HTML and other words to the other paste paths", () => {
   expect(
     externalCopyDocument('<div data-buzz-copy="composer"><b>x</b></div>', "x"),
