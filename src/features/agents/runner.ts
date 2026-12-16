@@ -868,6 +868,12 @@ export class AgentRunners {
   /** Wakes whose failure to start was reported, until one of their turns
    * starts again, so a failing repeat reports once. */
   private readonly reportedWakes = new Set<string>();
+  /** Each runner's runs while they work: where, and the message that asked,
+   * if one did. */
+  private readonly asking = new WeakMap<
+    Runner,
+    Set<Readonly<{ channel: string | undefined; request?: RelayEvent }>>
+  >();
   /** Jobs wake_cancel dropped while their classifier ran. */
   private readonly cancelled = new WeakSet<Job>();
   /** The rate window each queued watch job was charged to. */
@@ -4391,13 +4397,34 @@ export class AgentRunners {
     ]);
     const anchor = conversationWake(job.trigger, "");
     this.showWork(runner, job, anchor);
+    const asked = Object.freeze({
+      channel: job.channelId ?? anchor?.channel,
+      ...(job.trigger.type === "mention" ? { request: job.trigger.event } : {}),
+    });
+    const asking = this.asking.get(runner) ?? new Set();
+    this.asking.set(runner, asking);
+    asking.add(asked);
+    // The messages its reads answer to: its own, and any other run's that
+    // works in the same conversation meanwhile, as a steer does.
+    const requests = () => [
+      asked.request,
+      ...[...asking]
+        .filter(
+          (other) =>
+            other !== asked &&
+            (!other.channel ||
+              !asked.channel ||
+              other.channel === asked.channel),
+        )
+        .map((other) => other.request),
+    ];
     const handle = this.handleFor(
       runner,
       agent,
       true,
       job.work,
       lifetime,
-      job.trigger.type === "mention" ? job.trigger.event : undefined,
+      requests,
     );
     const destination = !addressed(job.trigger) ? anchor : undefined;
     const working = this.working(
@@ -4920,6 +4947,7 @@ export class AgentRunners {
               }),
             ]),
           );
+    void Promise.all([held, working.settled]).then(() => asking.delete(asked));
     void held.then(() => {
       runner.busy.delete(lane);
       runner.active.delete(lane);
@@ -4935,7 +4963,7 @@ export class AgentRunners {
     run = false,
     work?: ReturnType<LocalAgentActivity["begin"]>,
     lifetime?: AbortSignal,
-    request?: RelayEvent,
+    requests?: () => readonly (RelayEvent | undefined)[],
   ): AgentHandle {
     return createRunnerHandle(
       this.host,
@@ -4948,7 +4976,7 @@ export class AgentRunners {
       run,
       work,
       lifetime,
-      request,
+      requests,
     );
   }
 

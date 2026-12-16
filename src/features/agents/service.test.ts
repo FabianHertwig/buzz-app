@@ -34,6 +34,7 @@ import { takeNotesForActualTurn } from "./mention-context";
 import { createAgentChoices, deletingAgent } from "./choices";
 import { createAgentLibrary } from "./library";
 import * as destinations from "../communities/destination";
+import * as relayEvents from "../relay/events";
 import type { AttentionSource } from "./attention-sources";
 import { appClient } from "../../buzz-mcp/app-client";
 import { ClaudeDefaults } from "../../bundled/claude-code/defaults";
@@ -7086,11 +7087,20 @@ describe("an agent in several communities", () => {
     const agentOnly = "cc46fea2-6bc8-4a55-9fdc-932602be51a0";
     const strangerDm = "dd46fea2-6bc8-4a55-9fdc-932602be51a0";
     const hidden = "ee46fea2-6bc8-4a55-9fdc-932602be51a0";
+    const homeRelay = "e".repeat(64);
+    const destinationRelay = "f".repeat(64);
     const metadata = (id: string, ...tags: string[][]) =>
-      event(`meta-${id}`, { kind: 39000, tags: [["d", id], ...tags] });
+      event(`meta-${id}`, {
+        kind: 39000,
+        pubkey: [dm, groupDm, channel].includes(id)
+          ? homeRelay
+          : destinationRelay,
+        tags: [["d", id], ...tags],
+      });
     const roster = (id: string, ...members: string[]) =>
       event(`roster-${id}`, {
         kind: 39002,
+        pubkey: destinationRelay,
         tags: [["d", id], ...members.map((key) => ["p", key])],
       });
     const post = (id: string, channelId: string, content: string) =>
@@ -7155,10 +7165,19 @@ describe("an agent in several communities", () => {
 
     async function fixture(request = ask()) {
       const f = await joined();
+      const proven = relayEvents.hasEventProof;
+      vi.spyOn(relayEvents, "hasEventProof").mockImplementation(
+        (item) => item === request || proven(item),
+      );
+      onTestFinished(() => {
+        vi.mocked(relayEvents.hasEventProof).mockRestore();
+      });
       f.readsCommunity(homeId);
+      f.readsRelayAuthor(homeRelay);
       f.connect(false);
       f.connect(true);
       f.second.readsCommunity(destinationId);
+      f.second.readsRelayAuthor(destinationRelay);
       f.second.connect(false);
       f.second.connect(true);
       f.select(home);
@@ -7293,6 +7312,7 @@ describe("an agent in several communities", () => {
       ] as const) {
         store[index] = event(`roster-${shared}`, {
           kind: 39002,
+          pubkey: destinationRelay,
           tags: [
             ["d", shared],
             ["p", writer, "", "writer"],
@@ -7355,6 +7375,26 @@ describe("an agent in several communities", () => {
         "Echo reads https://other.example.test only when its owner asks for it directly in their DM.",
       );
       expect(f.destinationReads()).toEqual([]);
+    });
+
+    it("reads nothing while another message in the DM is still being answered", async () => {
+      const f = await fixture();
+      const steer = runnerGate();
+      f.run.mockImplementationOnce(() => steer.promise);
+      f.emit({
+        events: [ask(dm, { id: "steer".padEnd(64, "0"), pubkey: other })],
+      });
+      await vi.waitFor(() => expect(f.run).toHaveBeenCalledTimes(2));
+      await expect(
+        f.read({ community: destination, channel: open }),
+      ).rejects.toThrow("only when its owner asks for it directly");
+      expect(f.destinationReads()).toEqual([]);
+      steer.resolve(undefined);
+      await vi.waitFor(() =>
+        expect(
+          f.read({ community: destination, channel: open }),
+        ).resolves.toContain("The launch moved to Friday."),
+      );
     });
 
     it("shares nothing when access changes while the result is reviewed", async () => {

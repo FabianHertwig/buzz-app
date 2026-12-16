@@ -265,6 +265,7 @@ export async function setup({
     listing: fake.listing,
     connect: fake.connect,
     readsCommunity: fake.readsCommunity,
+    readsRelayAuthor: fake.readsRelayAuthor,
     signIn: fake.signIn,
     fail: fake.fail,
     relay: fake.relay,

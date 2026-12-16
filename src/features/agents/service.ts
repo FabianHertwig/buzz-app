@@ -1829,8 +1829,8 @@ export class AgentsService extends Service implements Agents {
       handoff: (agent, { from, ...wake }) =>
         this.wakeIn(agent.key, wake, { from }),
       threadsApart: (agent, channelId) => this.threadsApart(agent, channelId),
-      readElsewhere: (agent, origin, context, signal, request) =>
-        this.readElsewhere(agent, origin, context, signal, request),
+      readElsewhere: (agent, origin, context, signal, requests) =>
+        this.readElsewhere(agent, origin, context, signal, requests),
       verifiedProfileAuthority: (agent) => {
         const snapshot = this.relay(agent.key)?.snapshot();
         // Not knowing the authority is not having none: a session still
@@ -3813,7 +3813,7 @@ export class AgentsService extends Service implements Agents {
     origin: string,
     context: ToolContext,
     signal: AbortSignal,
-    request: RelayEvent | undefined,
+    requests: () => readonly (RelayEvent | undefined)[],
   ) {
     const native = this.native;
     const destination = originOf(origin);
@@ -3851,7 +3851,9 @@ export class AgentsService extends Service implements Agents {
       owner: agent.owner,
       origin: destination,
       context,
-      request,
+      requests,
+      sourceAuthor: sourceBinding.session.relayAuthor,
+      destinationAuthor: binding.session.relayAuthor,
       source: (filters) => native.query(source, filters),
       destination: (filters) => native.query(member, filters),
       current: () =>
