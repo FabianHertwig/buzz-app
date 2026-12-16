@@ -42,6 +42,8 @@ export type ConversationTab =
       focusRequest?: number | undefined;
       /** Each new value reveals `messageId` again; set only by openings at it. */
       revealRequest?: number | undefined;
+      /** Counts the tab's reveals and never resets, so each one is new. */
+      revealSequence?: number | undefined;
       /** Transient visual cue when an opening reuses this tab. */
       attentionRequest?: number | undefined;
       /** Each opening that names a read time asks for its divider anew. */
@@ -241,6 +243,10 @@ function withThread(
       ? `${baseId}:${crypto.randomUUID()}`
       : baseId);
   const prior = existing?.kind === "thread" ? existing : undefined;
+  const revealSequence =
+    intent === "reveal"
+      ? Math.max(prior?.revealSequence ?? 0, prior?.revealRequest ?? 0) + 1
+      : prior?.revealSequence;
   const next: ConversationTab = {
     id,
     kind: "thread",
@@ -262,13 +268,15 @@ function withThread(
       intent === "focus" || (attention && intent === undefined)
         ? (prior?.focusRequest ?? 0) + 1
         : prior?.focusRequest,
-    // An opening at a read time asks for its line, not an earlier reveal.
+    // An earlier reveal belongs to its message: an opening at another message,
+    // or at a read time, does not carry it.
     revealRequest:
       intent === "reveal"
-        ? (prior?.revealRequest ?? 0) + 1
-        : unreadSince === undefined
+        ? revealSequence
+        : unreadSince === undefined && prior?.messageId === messageId
           ? prior?.revealRequest
           : undefined,
+    revealSequence,
     // Detail visits need the source thread in the other pane.
     pane: prior && !relocate ? tabPane(prior) : pane,
     rootId: prior?.rootId,

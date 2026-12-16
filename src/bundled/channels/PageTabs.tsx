@@ -1189,7 +1189,9 @@ export function PageTabs({
             >
               {hasTabs && (
                 <div className={styles.retainedPanel}>
-                  <Panel as="div" flat joined>
+                  {/* A reveal near a timeline's end must not scroll the pane
+                      under its header. */}
+                  <Panel as="div" flat joined clip>
                     <PanelWorkspace
                       drag={secondary.drag.side}
                       actions={paneToggle(secondary.closePane)}

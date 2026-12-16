@@ -4,10 +4,15 @@ import {
   useChannelIdentityNames,
   useIdentityNames,
 } from "../identity-names/react";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type { RelaySession } from "../relay/session";
 import { threadFailure, type ThreadView } from "../relay/threads";
-import type { ChannelReference } from "../relay/contracts";
+import type { ChannelMessage, ChannelReference } from "../relay/contracts";
 import {
   LightningIcon,
   LockIcon,
@@ -34,25 +39,70 @@ export const previewFailures = {
   unavailable: "Couldn’t load this preview.",
 } as const;
 type FoundChannel = Extract<ChannelReference, { state: "found" }>;
-const loading = <span role="status">Loading message…</span>;
+const noop = () => () => {};
+const empty = () => undefined;
 
-/** Mounted only while a preview is open. The session owns access, edits and
- * deletion. Like a click, the card looks the channel up before trusting a
- * refused read: an unjoined public channel is readable once found, and one
- * the viewer left once a lookup confirms it is still open. */
+/** Keep the trigger mounted while the exact read catches up. A null body
+ * means the card has nothing to position yet. */
 export function BuzzLinkPreview({
   session,
   channelId,
   messageId,
+  enabled = true,
+  requested = true,
+  children = (body) => body,
 }: {
   session: RelaySession;
   channelId: string;
   messageId: string;
+  enabled?: boolean;
+  /** Only a rested pointer or keyboard focus starts the feedback timers. */
+  requested?: boolean;
+  children?: (body: ReactNode, loading: boolean) => ReactNode;
 }) {
-  const reference = useChannelReference(session.channels, channelId);
+  const body = usePreviewBody(
+    enabled ? session : undefined,
+    channelId,
+    messageId,
+  );
+  const waiting = enabled && requested && !body;
+  const [feedback, setFeedback] = useState<"silent" | "inline" | "announce">(
+    "silent",
+  );
+  useEffect(() => {
+    if (!waiting) {
+      setFeedback("silent");
+      return;
+    }
+    const inline = setTimeout(() => setFeedback("inline"), 150);
+    const announce = setTimeout(() => setFeedback("announce"), 600);
+    return () => {
+      clearTimeout(inline);
+      clearTimeout(announce);
+    };
+  }, [waiting]);
+  const loading = waiting && feedback !== "silent";
+  return (
+    <>
+      {children(body, loading)}
+      {loading && (
+        <span role="status" aria-live="polite" className="sr-only select-none">
+          {feedback === "announce" && "Loading message preview"}
+        </span>
+      )}
+    </>
+  );
+}
+
+function usePreviewBody(
+  session: RelaySession | undefined,
+  channelId: string,
+  messageId: string,
+) {
+  const reference = useChannelReference(session?.channels, channelId);
   const listLoading = useSyncExternalStore(
-    session.channels.subscribeList,
-    () => session.channels.list().status === "loading",
+    session?.channels.subscribeList ?? noop,
+    () => session?.channels.list().status === "loading",
     () => false,
   );
   const readable = reference.state === "found" && reference.readable !== false;
@@ -62,9 +112,13 @@ export function BuzzLinkPreview({
   const [read, setRead] = useState<{
     view: ThreadView | undefined;
     readable: boolean;
+    failure?: "not-found" | "unavailable" | undefined;
   }>();
   useEffect(() => {
-    if (withheld) return;
+    if (!session || withheld) {
+      setRead(undefined);
+      return;
+    }
     try {
       const owned = session.thread(channelId, messageId, { exact: true });
       setRead({ view: owned, readable });
@@ -74,51 +128,59 @@ export function BuzzLinkPreview({
       setRead({ view: undefined, readable });
     }
   }, [session, channelId, messageId, readable, withheld]);
-  const destination = namedChannel(reference);
-  if (withheld) return <PreviewFailure reason="withheld" />;
-  if (read?.readable !== readable) return loading;
-  if (!read.view)
-    return <PreviewFailure reason="unavailable" channel={destination} />;
-  return (
-    <PreviewContent
-      view={read.view}
-      session={session}
-      messageId={messageId}
-      destination={destination}
-      // A lookup is on the way while one is queued or in flight, or while
-      // discovery is still loading the list, which then either looks the
-      // channel up or errors. Otherwise (the list errored, a failed lookup is
-      // backing off, or the store is cached-only), the read's answer stands.
-      looking={
-        reference.state === "looking" ||
-        (reference.state === "found" && !!reference.looking) ||
-        listLoading
-      }
-    />
+  const view = read?.readable === readable ? read.view : undefined;
+  const snapshot = useSyncExternalStore(
+    view?.subscribe ?? noop,
+    view?.snapshot ?? empty,
+    view?.snapshot ?? empty,
   );
+  if (!session) return null;
+  if (withheld) return <PreviewFailure reason="withheld" />;
+  if (read?.readable !== readable) return null;
+  const destination = namedChannel(reference);
+  if (!snapshot)
+    return <PreviewFailure reason="unavailable" channel={destination} />;
+  const { message, ready, stopped } = linkedMessage(snapshot, messageId);
+  // A reconnect can retry a failed exact read. Keep its destination mounted
+  // for keyboard users, without retaining any message across access changes.
+  if (snapshot.status === "loading" && read.failure && !ready)
+    return <PreviewFailure reason={read.failure} channel={destination} />;
+  if (ready && message) {
+    if (read.failure) setRead({ ...read, failure: undefined });
+    return (
+      <PreviewContent
+        session={session}
+        message={message}
+        destination={destination}
+      />
+    );
+  }
+  // A refused read can still succeed once discovery or a queued lookup
+  // admits the reader to an unjoined public channel.
+  if (
+    !stopped ||
+    reference.state === "looking" ||
+    (reference.state === "found" && reference.looking) ||
+    listLoading
+  )
+    return null;
+  const reason =
+    threadFailure(snapshot, true) ??
+    (snapshot.status === "ready" ? "not-found" : "unavailable");
+  if (read.failure !== reason) setRead({ ...read, failure: reason });
+  return <PreviewFailure reason={reason} channel={destination} />;
 }
 
 function PreviewContent({
-  view,
   session,
-  messageId,
+  message,
   destination,
-  looking,
 }: {
-  view: ThreadView;
   session: RelaySession;
-  messageId: string;
+  message: ChannelMessage;
   destination: FoundChannel | undefined;
-  /** A channel lookup is on the way, so a refused read may yet succeed. */
-  looking: boolean;
 }) {
-  const snapshot = useSyncExternalStore(
-    view.subscribe,
-    view.snapshot,
-    view.snapshot,
-  );
-  const { message, ready, stopped } = linkedMessage(snapshot, messageId);
-  const resolveName = useChannelIdentityNames(session, message?.channelId);
+  const resolveName = useChannelIdentityNames(session, message.channelId);
   const identityName = useIdentityNames(session.names);
   const profiles = useSyncExternalStore(
     session.profiles.subscribe,
@@ -130,22 +192,12 @@ function PreviewContent({
     session.channels.list,
     session.channels.list,
   );
-  const authorId = message?.workflowOwnerId ?? message?.authorId;
+  const displayId = message.workflowOwnerId ?? message.authorId;
   const profileGeneration = useProfileGeneration(session.profiles);
   useEffect(() => {
     void profileGeneration;
-    if (authorId)
-      void session.profiles.ensure([authorId], "background").catch(() => {});
-  }, [session, authorId, profileGeneration]);
-  if (!ready || !message) {
-    if (!stopped || looking) return loading;
-    // The card stops at any failed read, as navigation does at a failed root.
-    const reason =
-      threadFailure(snapshot, true) ??
-      (snapshot.status === "ready" ? "not-found" : "unavailable");
-    return <PreviewFailure reason={reason} channel={destination} />;
-  }
-  const displayId = message.workflowOwnerId ?? message.authorId;
+    void session.profiles.ensure([displayId], "background").catch(() => {});
+  }, [session, displayId, profileGeneration]);
   const profile = profiles.get(displayId);
   const resolved = resolveName(
     displayId,

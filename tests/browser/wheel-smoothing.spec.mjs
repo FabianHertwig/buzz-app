@@ -48,13 +48,12 @@ const NOTCH_DOWN = 6554 * 31 * (40 / 65536); // about 124px
 /**
  * Dispatches wheels at `target`. Reports whether they were prevented, and a
  * message in view: its paragraph's viewport Y before, at once and after the
- * glide's first frame. That frame runs 16ms on, however slow the runner's real
- * frames are, so it is always partway. Later frames run normally. The timeline
- * corrects scrollTop as rows above it measure, so movement is read against
- * content, as timeline.mjs anchors are, not scrollTop.
+ * glide's first frame.
+ * The timeline corrects scrollTop as rows above it measure, so read movement
+ * against content, as timeline.mjs anchors do.
  */
 const dispatch = (target, ...deltas) =>
-  target.evaluate((node, deltas) => {
+  target.evaluate(async (node, deltas) => {
     const scroller = node.closest("[data-message-scroller]");
     const bounds = scroller.getBoundingClientRect();
     const inView = [...scroller.querySelectorAll("[data-message-id] p")].filter(
@@ -71,9 +70,6 @@ const dispatch = (target, ...deltas) =>
         .getBoundingClientRect().top - bounds.top;
     const start = top();
     const timeStamp = window.__wheelGesture();
-    const held = [];
-    const raf = window.requestAnimationFrame;
-    window.requestAnimationFrame = (callback) => held.push(callback);
     const events = deltas.map((deltaY) => {
       const event = new WheelEvent("wheel", {
         bubbles: true,
@@ -84,16 +80,18 @@ const dispatch = (target, ...deltas) =>
       node.dispatchEvent(event);
       return event;
     });
-    window.requestAnimationFrame = raf;
     const immediate = top();
-    const now = performance.now();
-    for (const callback of held.splice(0)) callback(now + 16);
+    // Sample after the glide's first callback in the same frame. Advancing
+    // its timestamp by hand can put it ahead of the next browser frame.
+    const frame = await new Promise((resolve) =>
+      requestAnimationFrame(() => resolve(top())),
+    );
     return {
       prevented: events.every((event) => event.defaultPrevented),
       id,
       start,
       immediate,
-      frame: top(),
+      frame,
     };
   }, deltas);
 /**

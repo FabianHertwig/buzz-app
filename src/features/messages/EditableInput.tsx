@@ -658,14 +658,18 @@ export function EditableInput({
     return () => document.removeEventListener("selectionchange", track);
   }, []);
 
+  const pendingDestroy = useRef<(() => void) | undefined>(undefined);
   useLayoutEffect(() => {
     if (!mount.current) return;
+    // React can replay this effect on the same node.
+    pendingDestroy.current?.();
     const initial = readComposerDocument(
       current.current.draft,
       current.current.decorationsFor(current.current.draft),
       current.current.markdownMode,
     );
     let editor: EditorView;
+    let released = false;
     // Retained by the pending token/history, including mixed inline marks.
     const pastedMentionFragments = new WeakMap<object, Fragment>();
     const literalMention = (token: EditorNode): EditorNode | Fragment => {
@@ -701,7 +705,7 @@ export function EditableInput({
     const restoreReplacedCaret = () => {
       const head = replacedCaret;
       replacedCaret = undefined;
-      if (head === undefined || editor.isDestroyed) return;
+      if (head === undefined || released) return;
       const { selection, doc } = editor.state;
       if (
         !selection.empty ||
@@ -745,7 +749,9 @@ export function EditableInput({
     const projection = () => projectComposerDocument(editor.state.doc);
     const isEmptyForShortcuts = () =>
       current.current.isEmptyForShortcuts?.() ?? false;
-    const tokenViews = () => refresh((revision) => revision + 1);
+    const tokenViews = () => {
+      if (!released) refresh((revision) => revision + 1);
+    };
     const { markdown_table: table, paragraph } = composerSchema.nodes;
     const endsWithTable = (doc: EditorNode) => doc.lastChild?.type === table;
     const preserveTableSources = (tr: Transaction, overBudget = false) => {
@@ -854,8 +860,7 @@ export function EditableInput({
         .filter(({ from, to }) => from < to);
     };
     const flushTokens = () => {
-      if (editor.isDestroyed || editor.composing || !pendingTokens.length)
-        return;
+      if (released || editor.composing || !pendingTokens.length) return;
       pendingTokens = [];
       const tr = editor.state.tr
         .setMeta("composer-decorations", true)
@@ -1654,7 +1659,7 @@ export function EditableInput({
       id: string,
       recipient: MentionRecipient | null,
     ): boolean | Promise<boolean> => {
-      if (!pendingToken(id)) return false;
+      if (released || !pendingToken(id)) return false;
       // A document change under a composition can drop or commit it early,
       // and this runs from a promise at any time. Hold it until compositionend
       // and answer with the replay's outcome, so the host does not treat a
@@ -1708,7 +1713,7 @@ export function EditableInput({
       id: string,
       remainder: string,
     ): boolean | Promise<boolean> => {
-      if (!remainder || !pendingToken(id)) return false;
+      if (released || !remainder || !pendingToken(id)) return false;
       if (composing.current) return hold(() => applyExtend(id, remainder));
       return applyExtend(id, remainder);
     };
@@ -2707,6 +2712,7 @@ export function EditableInput({
           writingsuggestions: "false",
         }),
         dispatchTransaction(tr: Transaction) {
+          if (released) return;
           if (tr.docChanged && current.current.markdownMode === "document") {
             if (current.current.images) limitDocumentImageAtoms(tr);
             preserveTableSources(tr);
@@ -3826,12 +3832,22 @@ export function EditableInput({
     tokenViews();
     selected();
     return () => {
+      released = true;
       ref.current = null;
       view.current = null;
       api.current = null;
       openAnnotation.current = undefined;
+      composing.current = false;
       for (const held of heldSettles.current.splice(0)) held.resolve(false);
-      editor.destroy();
+      // Destroy removes editing attributes. Wait until React detaches the
+      // focused node so this does not trigger layout during the commit.
+      const destroy = () => {
+        if (pendingDestroy.current !== destroy) return;
+        pendingDestroy.current = undefined;
+        editor.destroy();
+      };
+      pendingDestroy.current = destroy;
+      queueMicrotask(destroy);
     };
   }, [ref]);
 
@@ -4010,7 +4026,10 @@ export function EditableInput({
           // microtask queued by its own compositionend handler, which ran
           // first; a settle dispatched before that flush would rewrite the
           // text node those records point at and lose the committed text.
-          queueMicrotask(() => api.current?.settleHeld());
+          const composingEditor = api.current;
+          queueMicrotask(() => {
+            if (api.current === composingEditor) composingEditor?.settleHeld();
+          });
           events.onCompositionEnd?.(event as never);
         }}
       />

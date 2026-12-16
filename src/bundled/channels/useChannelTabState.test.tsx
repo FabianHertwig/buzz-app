@@ -450,11 +450,17 @@ test.each(["main", "side"] as const)(
   },
 );
 
-test("an opening at a read time asks for its line instead of an earlier reveal", () => {
+test("an opening at a read time or another message drops an earlier reveal; the next reveal is still new", () => {
   const session = {} as RelaySession;
   const h = renderHook(() => useChannelTabState(session, "alpha"));
   act(() => h.result.current.openThreadTab("alpha", "reply", "root", "reveal"));
   expect(h.result.current.tabs[0]).toMatchObject({ revealRequest: 1 });
+  act(() => h.result.current.openThreadTab("alpha", "reply", "root", "focus"));
+  expect(h.result.current.tabs[0]).toMatchObject({ revealRequest: 1 });
+  act(() => h.result.current.openThreadTab("alpha", "root", "root", "reply"));
+  expect(h.result.current.tabs[0]).toMatchObject({ revealRequest: undefined });
+  act(() => h.result.current.openThreadTab("alpha", "other", "root", "reveal"));
+  expect(h.result.current.tabs[0]).toMatchObject({ revealRequest: 2 });
   act(() =>
     h.result.current.openThreadTab("alpha", "root", "root", "focus", "side", 5),
   );

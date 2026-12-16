@@ -732,17 +732,17 @@ it("opens profile settings from the session cache while refreshing", async () =>
   }
 });
 
-it("opens Plugins from the account menu and switches back to profile settings", async () => {
+it("opens Plugins and profile settings from the account menu", async () => {
   const user = await setup();
   await user.click(screen.getByRole("button", { name: "Your profile" }));
   await user.click(await screen.findByRole("menuitem", { name: "Plugins" }));
-  const settings = await screen.findByRole("dialog", { name: "Settings" });
+  expect(await screen.findByRole("region", { name: "Plugins" })).toBeVisible();
   expect(
-    await within(settings).findByRole("region", {
-      name: "Manage plugins",
-    }),
+    await screen.findByRole("tab", { name: "All", selected: true }),
   ).toBeVisible();
-  await user.click(within(settings).getByRole("button", { name: "Profile" }));
+  await user.click(screen.getByRole("button", { name: "Your profile" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
+  const settings = await screen.findByRole("dialog", { name: "Settings" });
   expect(
     await within(settings).findByRole("region", {
       name: "Profile",

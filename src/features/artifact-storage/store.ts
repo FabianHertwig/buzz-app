@@ -38,6 +38,29 @@ type IndexKey = [
   id: string,
 ];
 const INDEX_BATCH_SIZE = 256;
+// Up to this many IDs, direct reads cost no more than a key probe and its hits.
+const DIRECT_PREFERENCE_READS = 2;
+// Bounds the keys one page decodes to find which IDs have a preference.
+const PREFERENCE_KEY_BATCH = 256;
+// A dense page lacks a preference for at most this share of its IDs. Each
+// miss costs a direct read a request that a range read and probe can skip.
+const DENSE_MISS_SHARE = 0.25;
+const preferenceId = (key: IDBValidKey | undefined) =>
+  (key as [scope: string, collection: string, id: string])[2];
+/** The sorted `rest` IDs that a probe's preference keys cannot rule out. */
+function unresolvedIds(rest: string[], keys: IDBValidKey[]) {
+  const present = new Set(keys.map(preferenceId));
+  // A full key batch says nothing about IDs after its last key.
+  const reached =
+    keys.length === PREFERENCE_KEY_BATCH
+      ? preferenceId(keys.at(-1))
+      : undefined;
+  return rest.filter(
+    (id) =>
+      present.has(id) ||
+      (reached !== undefined && indexedDB.cmp(id, reached) > 0),
+  );
+}
 
 // Bound both transaction hints and queued delivery, including unusually long IDs.
 const MAX_CHANGE_IDS = 512;
@@ -169,6 +192,149 @@ function readResult<T, K extends keyof T>(source: T, key: K): T[K] {
   }
 }
 
+type Then = <T>(request: IDBRequest<T>, next: (value: T) => void) => void;
+/**
+ * What a collection handle's pages showed about its preferences. `dense` is
+ * set while pages find a preference for most selected IDs; pages then read
+ * each ID and skip a value batch that, in a dense collection, holds mostly
+ * unselected IDs, and the key probe after it. `resets` advances on each
+ * reset, so a page that chose its reads before one cannot judge `dense`.
+ */
+type PagePreferenceHint = { dense: boolean; resets: number };
+/** The preference reads of one page's transaction. */
+type PreferenceReads = {
+  then: Then;
+  store: IDBObjectStore;
+  key: (id: string) => IDBValidKey;
+};
+function thenAll<T>(
+  then: Then,
+  requests: readonly IDBRequest<T>[],
+  next: (values: T[]) => void,
+) {
+  const last = requests.at(-1);
+  if (!last) {
+    next([]);
+    return;
+  }
+  // IndexedDB runs requests in transaction order. An earlier request error
+  // still aborts the transaction, even without a handler on that request.
+  then(last, (value) => {
+    next(
+      requests.map((request) =>
+        request === last ? value : readResult(request, "result"),
+      ),
+    );
+  });
+}
+/**
+ * Whether a page found a preference for most of its IDs. `values` holds
+ * only the page's own IDs when it read each ID directly (`direct`); after a
+ * range read it also holds unselected ones.
+ */
+function isDensePage(
+  ids: string[],
+  values: Map<string, JsonValue>,
+  direct: boolean,
+) {
+  const allowed = ids.length * DENSE_MISS_SHARE;
+  if (direct) return ids.length - values.size <= allowed;
+  let missing = 0;
+  for (const id of ids) if (!values.has(id) && ++missing > allowed) break;
+  return missing <= allowed;
+}
+/** Reads each of `ids`' preferences into `values`, then calls `done`. */
+function readEachPreference(
+  { then, store, key }: PreferenceReads,
+  ids: string[],
+  values: Map<string, JsonValue>,
+  done: () => void,
+) {
+  thenAll(
+    then,
+    ids.map(
+      (id): IDBRequest<StoredPreference | undefined> => store.get(key(id)),
+    ),
+    (found) => {
+      for (const [position, id] of ids.entries()) {
+        const pref = found[position];
+        if (pref) values.set(id, pref.value);
+      }
+      done();
+    },
+  );
+}
+/**
+ * Reads the preferences of a page's sorted, distinct IDs. `done` gets every
+ * selected preference, and maybe unselected ones. The hint only picks the
+ * reads; every path finds the same preferences.
+ */
+function readPagePreferences(
+  reads: PreferenceReads,
+  ids: string[],
+  hint: PagePreferenceHint,
+  done: (values: Map<string, JsonValue>) => void,
+) {
+  const { then, store, key } = reads;
+  const values = new Map<string, JsonValue>();
+  const hinted = hint.dense;
+  const resetsAtChoice = hint.resets;
+  // Only pages that read IDs directly judge the hint: a range read that did
+  // not fill its batch was already cheap. Pages of a few IDs cost about the
+  // same either way and say little about the collection.
+  const readEach = (rest: string[]) =>
+    readEachPreference(reads, rest, values, () => {
+      const judged =
+        ids.length > DIRECT_PREFERENCE_READS && resetsAtChoice === hint.resets;
+      if (judged) hint.dense = isDensePage(ids, values, hinted);
+      done(values);
+    });
+  if (hinted) {
+    readEach(ids);
+    return;
+  }
+  // Keys show which remaining IDs have a preference without decoding the
+  // values of unselected ones, so only those IDs need their own read.
+  const probeAfter = (end: string, rest: string[]) => {
+    if (rest.length <= DIRECT_PREFERENCE_READS) {
+      readEach(rest);
+      return;
+    }
+    const bounds = IDBKeyRange.bound(
+      key(end),
+      key(rest.at(-1) as string),
+      true,
+    );
+    then(store.getAllKeys(bounds, PREFERENCE_KEY_BATCH), (keys) =>
+      readEach(unresolvedIds(rest, keys)),
+    );
+  };
+  // When few entries have a preference, one bounded read of the preferences
+  // between the page's lowest and highest ID finds them all.
+  const lowest = ids[0] as string;
+  const highest = ids.at(-1) as string;
+  // A full batch includes at least one unselected ID. Bound the values we
+  // decode by the page size even when the selected IDs are far apart.
+  const batch = ids.length + 1;
+  then(
+    store.getAll(IDBKeyRange.bound(key(lowest), key(highest)), batch),
+    (found: (StoredPreference & { id: string })[]) => {
+      for (const pref of found) values.set(pref.id, pref.value);
+      if (found.length < batch) {
+        done(values);
+        return;
+      }
+      // A full batch proves presence only up to its last ID. Decoding more
+      // full batches costs more than it saves.
+      const end = (found.at(-1) as { id: string }).id;
+      probeAfter(
+        end,
+        ids.filter((id) => indexedDB.cmp(id, end) > 0),
+      );
+    },
+  );
+}
+
 /** Same IndexedDB transaction boundary as the relay journals. No head-cache eviction. */
 export function createArtifactStore(viewer: string, relay: string) {
   if (!viewer || !relay)
@@ -198,7 +364,6 @@ export function createArtifactStore(viewer: string, relay: string) {
     }
     return opening;
   }
-  type Then = <T>(request: IDBRequest<T>, next: (value: T) => void) => void;
   async function transact<T>(
     mode: IDBTransactionMode,
     stores: string[],
@@ -269,26 +434,7 @@ export function createArtifactStore(viewer: string, relay: string) {
       );
     });
   }
-  function thenAll<T>(
-    then: Then,
-    requests: readonly IDBRequest<T>[],
-    next: (values: T[]) => void,
-  ) {
-    const last = requests.at(-1);
-    if (!last) {
-      next([]);
-      return;
-    }
-    // IndexedDB runs requests in transaction order. An earlier request error
-    // still aborts the transaction, even without a handler on that request.
-    then(last, (value) => {
-      next(
-        requests.map((request) =>
-          request === last ? value : readResult(request, "result"),
-        ),
-      );
-    });
-  }
+
   function collection(
     owner: string,
     definition: ArtifactCollectionDefinition,
@@ -315,7 +461,12 @@ export function createArtifactStore(viewer: string, relay: string) {
     >();
     const pending = changeBuffer();
     let scheduled = false;
+    const preferenceHint: PagePreferenceHint = { dense: false, resets: 0 };
     const notifyChanges = (change: ArtifactCollectionChange | undefined) => {
+      if (change && "reset" in change) {
+        preferenceHint.resets++;
+        preferenceHint.dense = false;
+      }
       if (disposed || !change || !changeListeners.size) return;
       pending.add(change);
       if (scheduled) return;
@@ -576,6 +727,12 @@ export function createArtifactStore(viewer: string, relay: string) {
         },
       );
     }
+    const blankRow = (id: string): Row => ({
+      record: { id, availability: { state: "unknown" } },
+      scope,
+      collection,
+      id,
+    });
     function mutate(
       tx: IDBTransaction,
       then: Then,
@@ -594,15 +751,7 @@ export function createArtifactStore(viewer: string, relay: string) {
           (pref: StoredPreference | undefined) => {
             // A preference callback can edit its input before it returns.
             const previousPreference = structuredClone(pref?.value);
-            const result = change(
-              saved ?? {
-                record: { id, availability: { state: "unknown" } },
-                scope,
-                collection,
-                id,
-              },
-              pref?.value,
-            );
+            const result = change(saved ?? blankRow(id), pref?.value);
             const preference =
               result.preference !== undefined ? result.preference : pref?.value;
             const recordChanged =
@@ -628,15 +777,41 @@ export function createArtifactStore(viewer: string, relay: string) {
         );
       });
     }
+    /**
+     * `mutate` for a change that keeps the preference. An unchanged row
+     * returns before its preference read; a changed one reindexes with it.
+     */
+    function mutateRecord(
+      tx: IDBTransaction,
+      then: Then,
+      id: string,
+      change: (row: Row) => { row: Row },
+      next: () => void,
+      changes: ReturnType<typeof changeBuffer>,
+    ) {
+      if (!id) throw new Error("Artifact identity is empty");
+      then(tx.objectStore("records").get(key(id)), (saved: Row | undefined) => {
+        const { row } = change(saved ?? blankRow(id));
+        if (saved && sameStoredValue(saved.record, row.record)) {
+          next();
+          return;
+        }
+        then(
+          tx.objectStore("preferences").get(key(id)),
+          (pref: StoredPreference | undefined) => {
+            tx.objectStore("records").put(row);
+            changes.add({ ids: [id] });
+            reindex(tx, then, row, pref?.value, next);
+          },
+        );
+      });
+    }
     function series(items: readonly (() => void)[]) {
       let at = 0;
       return () => {
         items[at++]?.();
       };
     }
-    // Chooses only how a page reads its preferences. Every read still
-    // fetches them all in its own transaction.
-    let densePreferences = false;
     function hydratePage(
       tx: IDBTransaction,
       then: Then,
@@ -653,14 +828,12 @@ export function createArtifactStore(viewer: string, relay: string) {
       }
       const next = { id: last.id, order: last.order };
       const records = tx.objectStore("records");
-      const preferences = tx.objectStore("preferences");
       // Requests in one transaction return in queue order, so every record
       // result is ready when a later preference callback runs.
       const saved = rows.map(
         (row): IDBRequest<Row | undefined> => records.get(key(row.id)),
       );
-      const values = new Map<string, JsonValue>();
-      const finish = () => {
+      const finish = (values: Map<string, JsonValue>) => {
         const shown = new Set<string>();
         done({
           entries: rows.map((row, at) => {
@@ -682,47 +855,11 @@ export function createArtifactStore(viewer: string, relay: string) {
       const ids = [...new Set(rows.map((row) => row.id))].sort((left, right) =>
         indexedDB.cmp(left, right),
       );
-      const readEach = (rest: string[]) => {
-        if (!rest.length) {
-          finish();
-          return;
-        }
-        let remaining = rest.length;
-        for (const id of rest)
-          then(
-            preferences.get(key(id)),
-            (pref: StoredPreference | undefined) => {
-              if (pref) values.set(id, pref.value);
-              if (--remaining === 0) finish();
-            },
-          );
-      };
-      if (densePreferences) {
-        readEach(ids);
-        return;
-      }
-      // Most entries have no preference. One bounded read of the preferences
-      // between the page's lowest and highest ID usually finds all of them.
-      const lowest = ids[0] as string;
-      const highest = ids.at(-1) as string;
-      // A full batch includes at least one unselected ID. Bound the values
-      // we decode by the page size even when the selected IDs are far apart.
-      const batch = ids.length + 1;
-      then(
-        preferences.getAll(IDBKeyRange.bound(key(lowest), key(highest)), batch),
-        (found: (StoredPreference & { id: string })[]) => {
-          for (const pref of found) values.set(pref.id, pref.value);
-          const end = found.at(-1)?.id;
-          if (found.length < batch || end === undefined) {
-            finish();
-            return;
-          }
-          // A full batch proves presence only up to its last ID. Decoding
-          // full batches costs more than it saves, so later pages read
-          // each preference.
-          densePreferences = true;
-          readEach(ids.filter((id) => indexedDB.cmp(id, end) > 0));
-        },
+      readPagePreferences(
+        { then, store: tx.objectStore("preferences"), key },
+        ids,
+        preferenceHint,
+        finish,
       );
     }
     function readPage(
@@ -893,7 +1030,7 @@ export function createArtifactStore(viewer: string, relay: string) {
           const next = series(jobs);
           for (const record of batch.records ?? [])
             jobs.push(() =>
-              mutate(
+              mutateRecord(
                 tx,
                 then,
                 record.id,
@@ -1082,7 +1219,7 @@ export function createArtifactStore(viewer: string, relay: string) {
             jobs.push(() => checkRefresh(tx, then, batch.refresh, next));
             for (const incoming of batch.records ?? [])
               jobs.push(() =>
-                mutate(
+                mutateRecord(
                   tx,
                   then,
                   incoming.id,
@@ -1121,7 +1258,7 @@ export function createArtifactStore(viewer: string, relay: string) {
               );
             for (const availability of batch.availability ?? [])
               jobs.push(() =>
-                mutate(
+                mutateRecord(
                   tx,
                   then,
                   availability.id,

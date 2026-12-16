@@ -4214,7 +4214,9 @@ function ChannelWorkspace({
                 className={styles.retainedPanel}
                 hidden={!!companion && !showingChannelPanel}
               >
-                <Panel as="div" flat joined>
+                {/* A reveal near a timeline's end must not scroll the pane
+                    under its header. */}
+                <Panel as="div" flat joined clip>
                   <PaneShownScope shown={!companion || !!showingChannelPanel}>
                     <PanelWorkspace
                       key={currentId}

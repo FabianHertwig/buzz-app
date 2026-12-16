@@ -4,6 +4,7 @@ const measurementFiles = [
   "channel-opening.spec.mjs",
   "profile-roster-scale.spec.mjs",
   "scroll.spec.mjs",
+  "sidebar-card-hover-scale.spec.mjs",
 ];
 // Cases that need a scrollbar that takes space. Headless Chromium passes
 // --hide-scrollbars by default and only Linux guarantees classic scrollbars,

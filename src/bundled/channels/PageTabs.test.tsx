@@ -459,10 +459,10 @@ it("opens a thread at one of its messages", () => {
   // Each open at a message asks the reader to show it again.
   page.open({ channelId: "alpha", threadId: "root", messageId: "reply" });
   expect(thread()).toHaveAttribute("data-reveal", "2");
-  // Opening the thread itself asks for no reveal.
+  // Opening the thread itself asks for no reveal, and drops the reply's.
   page.open({ channelId: "alpha", threadId: "root" });
   expect(thread()).toHaveAttribute("data-message", "root");
-  expect(thread()).toHaveAttribute("data-reveal", "2");
+  expect(thread()).not.toHaveAttribute("data-reveal");
 });
 
 it("reopens a thread opened at a reply in its tab once its root resolves", () => {

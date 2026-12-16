@@ -596,9 +596,16 @@ html[data-keyboard-navigation] .agentAvatarGroupItem:focus-visible {
 }
 /* Paint 12px artwork at 14px (10.5pt), keeping the capsule's layout box. */
 .reactionGlyph [data-reaction-artwork],
-.reactionGlyph .reactionCustomEmoji,
 .reactionGlyph .reactionPlaceholder {
   scale: calc(7 / 6);
+}
+/* Custom emoji take a real 14px box instead, so their shrunk copy (see
+   useSharpImage) is drawn pixel for pixel rather than scaled up. */
+.reactionGlyph .reactionCustomEmoji {
+  width: 0.875rem;
+  max-width: none;
+  height: 0.875rem;
+  margin: calc(var(--space-half) / -2);
 }
 .reactionPreviewContent {
   display: grid;
@@ -1496,6 +1503,23 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   from {
     opacity: 0;
   }
+}
+.threadRoot {
+  display: contents;
+}
+/* A held root takes one loading row; it stays laid out so its height is known. */
+.threadRootHeld {
+  position: relative;
+}
+.threadRootPlaceholder {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  visibility: hidden;
+}
+.threadHistoryLimit {
+  margin: 0;
+  padding: var(--space-2);
 }
 .threadHistoryPageStatus {
   display: flex;
