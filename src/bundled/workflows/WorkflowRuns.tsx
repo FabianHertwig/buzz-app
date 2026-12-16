@@ -103,13 +103,13 @@ function RunList({
     (oldest.current ?? list.region)?.focus();
   });
   // A view replaced for the same workflow keeps the runs it had read.
-  if (!snapshot && !list.loaded && !list.denied)
+  if (!snapshot && !list.loaded && !list.refused)
     return <p role="status">Reading runs…</p>;
   const status = snapshot?.status;
   // A failure lasts until a read succeeds, so its line and its retry stay put
   // while the list tries again by itself.
   const needsRefresh =
-    status === "idle" || list.failed || list.denied || refreshing;
+    status === "idle" || list.failed || !!list.refused || refreshing;
   return (
     <section
       ref={list.section}
@@ -135,9 +135,10 @@ function RunList({
           )}
         </div>
       )}
-      {status === "loading" && !list.loaded && !list.failed && !list.denied && (
-        <p role="status">Reading runs…</p>
-      )}
+      {status === "loading" &&
+        !list.loaded &&
+        !list.failed &&
+        !list.refused && <p role="status">Reading runs…</p>}
       {status === "unavailable" && (
         <p role="status">
           Run history is unavailable. This does not mean the workflow was
@@ -147,10 +148,14 @@ function RunList({
       {status === "idle" && (
         <p role="status">History cleared. Refresh to read it again.</p>
       )}
-      {list.denied && (
+      {list.refused && (
+        // The relay answers 404 both for a workflow that is missing and for
+        // one this person may no longer read, so that line gives no reason.
         <p role="alert" className="text-danger">
-          The relay refused to show this workflow’s runs, so the ones shown here
-          were removed. Retry with Refresh runs.
+          {list.refused === "access"
+            ? "You don’t have access to this workflow’s runs."
+            : "Workflow unavailable."}{" "}
+          Retry with Refresh runs.
         </p>
       )}
       {list.failed && (

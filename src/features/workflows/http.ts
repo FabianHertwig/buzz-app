@@ -1,6 +1,6 @@
 import { ReadError } from "../relay/errors.ts";
 import { readApiFailure } from "../relay/http-admission.ts";
-import type { WorkflowHost } from "./host.ts";
+import { WorkflowNotFound, type WorkflowHost } from "./host.ts";
 import { record, runsPath } from "./protocol.ts";
 
 export const WORKFLOW_READ_BYTES = 1024 * 1024;
@@ -64,6 +64,8 @@ export function workflowHost(
       const response = await request("workflow-runs", body, signal);
       if (!response.ok) {
         const failure = await readApiFailure(response);
+        if (response.status === 404)
+          throw new WorkflowNotFound(failure.error, failure.retryAfterMs);
         throw new ReadError(
           response.status === 401 || response.status === 403
             ? "denied"

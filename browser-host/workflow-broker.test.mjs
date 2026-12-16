@@ -9,6 +9,7 @@ import { createRelayReader } from "../src/features/relay/reader.ts";
 import { matchesEvent } from "../src/features/relay/projection.ts";
 import { createWorkflows } from "../src/features/workflows/capability.ts";
 import { WORKFLOW_READ_BYTES } from "../src/features/workflows/http.ts";
+import { WorkflowNotFound } from "../src/features/workflows/host.ts";
 
 vi.mock("nostr-tools", async (importOriginal) => {
   const actual = await importOriginal();
@@ -305,7 +306,7 @@ it("workflow quota gates the existing query lane while another community remains
     await h.close();
   }
 });
-it("workflow 404 remains unavailable, over-budget body is cancelled without leaking bytes", async () => {
+it("workflow 404 arrives as its own typed failure, over-budget body is cancelled without leaking bytes", async () => {
   let large = false,
     cancelled = false;
   const h = await harness(() =>
@@ -328,9 +329,11 @@ it("workflow 404 remains unavailable, over-budget body is cancelled without leak
   );
   try {
     const transport = await connectBrokerTransport(h.base);
-    await expect(
-      transport.workflows.runs(id, undefined, signal()),
-    ).rejects.toMatchObject({ status: 404 });
+    const missing = await transport.workflows
+      .runs(id, undefined, signal())
+      .catch((error) => error);
+    expect(missing).toBeInstanceOf(WorkflowNotFound);
+    expect(missing.message).not.toContain("PRIVATE");
     large = true;
     await expect(
       transport.workflows.runs(id, undefined, signal()),

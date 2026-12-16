@@ -1,6 +1,7 @@
 import { afterEach, assert, expect, it, vi } from "vitest";
 import { createWorkflows } from "./capability";
 import { ReadError } from "../relay/errors";
+import { WorkflowNotFound } from "./host";
 import {
   createOutbox,
   PublishNotSent,
@@ -1062,7 +1063,7 @@ it("batch definitions use one bounded filter and count unique events before coor
   expect(view.snapshot().status).toBe("error");
 });
 
-it("marks a run read the relay refused, and no other failure, while local access still stands", async () => {
+it("marks a run read the relay refused or answered 404, and no other failure, while local access still stands", async () => {
   const failure: { current: Error } = {
     current: new ReadError("denied", "refused", 403),
   };
@@ -1100,6 +1101,8 @@ it("marks a run read the relay refused, and no other failure, while local access
       { cause: "paused", retryAfterMs: 1000 },
     ],
     [new Error("Relay read failed (403)"), { cause: "access" }],
+    // The relay's 404 claims no reason: missing and unreadable look alike.
+    [new WorkflowNotFound("gone"), { notFound: true }],
   ] as const) {
     failure.current = error;
     await view.refresh();

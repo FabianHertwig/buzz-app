@@ -17,14 +17,22 @@ import {
   RUNS_SETTLED_POLL_MS,
 } from "./useWorkflowRunList";
 
-const REFUSED =
-  "The relay refused to show this workflow’s runs, so the ones shown here were removed. Retry with Refresh runs.";
+const NO_ACCESS =
+  "You don’t have access to this workflow’s runs. Retry with Refresh runs.";
+const UNAVAILABLE = "Workflow unavailable. Retry with Refresh runs.";
+/** The relay's two refusals of a run read and the line each leaves. It answers
+ * 404 both for a workflow that does not exist and for one this person may no
+ * longer read, so that line gives no reason. */
+const REFUSALS = [
+  [403, NO_ACCESS],
+  [404, UNAVAILABLE],
+] as const;
 const NEWEST = "newest";
 type Status = "completed" | "running";
 const runId = (name: string) => `${fixtureRun.id.slice(0, -1)}${name}`;
 /** The session's real capability over a relay answering in pages of two. The
  * person's local membership never changes: `canAccess` stays true while the
- * relay answers `status(page)`, so a 403 here is the relay's word alone.
+ * relay answers `status(page)`, so a 403 or 404 here is the relay's word alone.
  * `reads` names each page read by the run it follows. */
 function relayOf(runs: [name: string, status: Status][]) {
   const relay = {
@@ -51,7 +59,14 @@ function relayOf(runs: [name: string, status: Status][]) {
         await relay.holds(name);
         if (status !== 200)
           return Response.json(
-            { error: status === 403 ? "not a channel member" : "unavailable" },
+            {
+              error:
+                status === 403
+                  ? "not a channel member"
+                  : status === 404
+                    ? "workflow not found"
+                    : "unavailable",
+            },
             { status },
           );
         const start = cursor
@@ -99,11 +114,11 @@ const advance = (ms: number) =>
   act(async () => {
     await vi.advanceTimersByTimeAsync(ms);
   });
-/** No run, no trace, the reason, and the one way back. */
-function expectPurged(container: HTMLElement) {
+/** No run, no trace, exactly this line, and the one way back. */
+function expectPurged(container: HTMLElement, line: string = NO_ACCESS) {
   expect(rows()).toEqual([]);
   expect(container).not.toHaveTextContent("trace of");
-  expect(screen.getByRole("alert")).toHaveTextContent(REFUSED);
+  expect(screen.getByRole("alert").textContent).toBe(line);
   expect(screen.queryByText("No runs yet.")).toBeNull();
   expect(screen.getByRole("button", { name: "Refresh runs" })).toBeEnabled();
 }
@@ -118,82 +133,99 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it("removes the runs and an open trace when the relay refuses the newest page, and reads again only on request", async () => {
-  const relay = relayOf([
-    ["b", "completed"],
-    ["a", "completed"],
-  ]);
-  const { container } = show(relay);
-  await advance(0);
-  expect(rows()).toEqual(["Completed b", "Completed a"]);
-  const details = container.querySelector("details") as HTMLDetailsElement;
-  details.open = true;
-  expect(details).toHaveTextContent("trace of b");
+it.each(REFUSALS)(
+  "removes the runs and an open trace when the relay answers %i for the newest page, and reads again only on request",
+  async (refusal, line) => {
+    const relay = relayOf([
+      ["b", "completed"],
+      ["a", "completed"],
+    ]);
+    const { container } = show(relay);
+    await advance(0);
+    expect(rows()).toEqual(["Completed b", "Completed a"]);
+    const details = container.querySelector("details") as HTMLDetailsElement;
+    details.open = true;
+    expect(details).toHaveTextContent("trace of b");
 
-  relay.status = () => 403;
-  await advance(RUNS_SETTLED_POLL_MS);
-  expect(relay.reads).toEqual([NEWEST, NEWEST]);
-  expectPurged(container);
+    relay.status = () => refusal;
+    await advance(RUNS_SETTLED_POLL_MS);
+    expect(relay.reads).toEqual([NEWEST, NEWEST]);
+    expectPurged(container, line);
 
-  // A workflow the relay refuses is not asked about again unasked.
-  await advance(10 * RUNS_SETTLED_POLL_MS);
-  expect(relay.reads).toHaveLength(2);
+    // A workflow the relay refuses is not asked about again unasked.
+    await advance(10 * RUNS_SETTLED_POLL_MS);
+    expect(relay.reads).toHaveLength(2);
 
-  // Still refused: the same line, and still no polling.
-  fireEvent.click(screen.getByRole("button", { name: "Refresh runs" }));
-  await advance(0);
-  expect(relay.reads).toHaveLength(3);
-  expectPurged(container);
+    // Still refused: the same line, and still no polling.
+    fireEvent.click(screen.getByRole("button", { name: "Refresh runs" }));
+    await advance(0);
+    expect(relay.reads).toHaveLength(3);
+    expectPurged(container, line);
+    await advance(10 * RUNS_SETTLED_POLL_MS);
+    expect(relay.reads).toHaveLength(3);
 
-  relay.status = () => 200;
-  fireEvent.click(screen.getByRole("button", { name: "Refresh runs" }));
-  await advance(0);
-  expect(rows()).toEqual(["Completed b", "Completed a"]);
-  expect(screen.queryByRole("alert")).toBeNull();
-  expect(screen.queryByRole("button", { name: "Refresh runs" })).toBeNull();
-  await advance(RUNS_SETTLED_POLL_MS);
-  expect(relay.reads).toHaveLength(5);
-});
+    relay.status = () => 200;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh runs" }));
+    await advance(0);
+    expect(rows()).toEqual(["Completed b", "Completed a"]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Refresh runs" })).toBeNull();
+    // Polling is back.
+    const read = relay.reads.length;
+    await advance(RUNS_SETTLED_POLL_MS);
+    expect(relay.reads).toHaveLength(read + 1);
+  },
+);
 
-it("removes every run when the relay refuses an older page", async () => {
-  const relay = relayOf([
-    ["c", "completed"],
-    ["b", "completed"],
-    ["a", "completed"],
-  ]);
-  const { container } = show(relay);
-  await advance(0);
-  relay.status = (page: string) => (page === "b" ? 403 : 200);
-  fireEvent.click(screen.getByRole("button", { name: "Load older runs" }));
-  await advance(0);
-  expect(relay.reads).toEqual([NEWEST, "b"]);
-  expectPurged(container);
-  expect(screen.queryByRole("button", { name: "Load older runs" })).toBeNull();
-  await advance(10 * RUNS_SETTLED_POLL_MS);
-  expect(relay.reads).toHaveLength(2);
-});
+it.each(REFUSALS)(
+  "removes every run when the relay answers %i for an older page",
+  async (refusal, line) => {
+    const relay = relayOf([
+      ["c", "completed"],
+      ["b", "completed"],
+      ["a", "completed"],
+    ]);
+    const { container } = show(relay);
+    await advance(0);
+    relay.status = (page: string) => (page === "b" ? refusal : 200);
+    fireEvent.click(screen.getByRole("button", { name: "Load older runs" }));
+    await advance(0);
+    expect(relay.reads).toEqual([NEWEST, "b"]);
+    expectPurged(container, line);
+    expect(
+      screen.queryByRole("button", { name: "Load older runs" }),
+    ).toBeNull();
+    await advance(10 * RUNS_SETTLED_POLL_MS);
+    expect(relay.reads).toHaveLength(2);
+  },
+);
 
-it("removes every run when the relay refuses the reread of a page with an active run", async () => {
-  const relay = relayOf([
-    ["d", "completed"],
-    ["c", "completed"],
-    ["b", "running"],
-    ["a", "completed"],
-  ]);
-  const { container } = show(relay);
-  await advance(0);
-  fireEvent.click(screen.getByRole("button", { name: "Load older runs" }));
-  await advance(0);
-  expect(rows()).toHaveLength(4);
+it.each(REFUSALS)(
+  "removes every run when the relay answers %i for the reread of a page with an active run",
+  async (refusal, line) => {
+    const relay = relayOf([
+      ["d", "completed"],
+      ["c", "completed"],
+      ["b", "running"],
+      ["a", "completed"],
+    ]);
+    const { container } = show(relay);
+    await advance(0);
+    fireEvent.click(screen.getByRole("button", { name: "Load older runs" }));
+    await advance(0);
+    expect(rows()).toHaveLength(4);
+    (container.querySelectorAll("details")[2] as HTMLDetailsElement).open =
+      true;
 
-  // The newest page still reads; only the page holding the active run does not.
-  relay.status = (page: string) => (page === "c" ? 403 : 200);
-  await advance(RUNS_ACTIVE_POLL_MS);
-  expect(relay.reads).toEqual([NEWEST, "c", NEWEST, "c"]);
-  expectPurged(container);
-  await advance(10 * RUNS_SETTLED_POLL_MS);
-  expect(relay.reads).toHaveLength(4);
-});
+    // The newest page still reads; only the page holding the active run does not.
+    relay.status = (page: string) => (page === "c" ? refusal : 200);
+    await advance(RUNS_ACTIVE_POLL_MS);
+    expect(relay.reads).toEqual([NEWEST, "c", NEWEST, "c"]);
+    expectPurged(container, line);
+    await advance(10 * RUNS_SETTLED_POLL_MS);
+    expect(relay.reads).toHaveLength(4);
+  },
+);
 
 it.each([429, 503])(
   "keeps the runs shown when a read fails with %i",

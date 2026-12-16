@@ -39,6 +39,11 @@ export interface WorkflowView<T> {
      * whatever was copied from earlier reads must go. Absent for a failure
      * that may pass on its own. */
     denied?: true;
+    /** With "error": the relay answered 404 for this workflow's runs. It
+     * answers that both for a workflow that does not exist and for one this
+     * person may not read, so the copies go as for `denied` and no reason is
+     * known. */
+    notFound?: true;
   }>;
   subscribe(listener: () => void): () => void;
   refresh(options?: { ifStale?: boolean }): Promise<void>;

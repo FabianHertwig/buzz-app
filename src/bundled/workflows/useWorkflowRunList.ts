@@ -51,6 +51,20 @@ const activeInterval = (quiet: number) =>
  * that, so the host says so and the list stops polling until it is uncovered. */
 export const WorkflowRunsCovered = createContext(false);
 
+/** Why the relay refused a read: the person may not read it (401 or 403), or
+ * the relay says the workflow is not there (404), which it also answers for
+ * one they may no longer read. */
+type Refusal = "access" | "not-found";
+type Snapshot = ReturnType<WorkflowView<WorkflowRunPage>["snapshot"]>;
+const refusalOf = (snapshot: Snapshot): Refusal | undefined =>
+  snapshot.status !== "error"
+    ? undefined
+    : snapshot.denied
+      ? "access"
+      : snapshot.notFound
+        ? "not-found"
+        : undefined;
+
 type State = Readonly<{
   list: WorkflowRunList;
   /** The newest page has been read at least once since the list was empty. */
@@ -66,15 +80,15 @@ type State = Readonly<{
   /** Polls started since a read last changed a shown run. */
   quiet: number;
   /** The relay refused a read, so the list was emptied. Until the person asks
-   * again, no read puts a run back: one that was under way predates the
-   * refusal. */
-  denied: boolean;
+   * again, no read puts a run back or changes the reason: one that was under
+   * way predates the refusal. */
+  refused: Refusal | undefined;
 }>;
 type Action =
   | { type: "newest"; page: WorkflowRunPage }
   | { type: "failed"; error: string | undefined }
   | { type: "clear" }
-  | { type: "denied" }
+  | { type: "refused"; refusal: Refusal }
   | { type: "retry" }
   | { type: "page"; page: WorkflowRunPage }
   | { type: "polling" }
@@ -95,16 +109,16 @@ const EMPTY: State = {
   added: null,
   ended: false,
   quiet: 0,
-  denied: false,
+  refused: undefined,
 };
 function reduce(state: State, action: Action): State {
   switch (action.type) {
-    case "denied":
-      return state.denied ? state : { ...EMPTY, denied: true };
+    case "refused":
+      return state.refused ? state : { ...EMPTY, refused: action.refusal };
     case "retry":
-      return state.denied ? EMPTY : state;
+      return state.refused ? EMPTY : state;
     case "newest": {
-      if (state.denied) return state;
+      if (state.refused) return state;
       const list = withNewest(state.list, action.page);
       return {
         ...state,
@@ -122,7 +136,7 @@ function reduce(state: State, action: Action): State {
       };
     }
     case "failed":
-      return state.denied || (state.failed && state.error === action.error)
+      return state.refused || (state.failed && state.error === action.error)
         ? state
         : { ...state, failed: true, error: action.error };
     // The session purged what it held; copies of it go too.
@@ -175,7 +189,7 @@ export function useWorkflowRunList({
 }: {
   capability: WorkflowCapability;
   workflow: WorkflowReference;
-  newest: ReturnType<WorkflowView<WorkflowRunPage>["snapshot"]> | undefined;
+  newest: Snapshot | undefined;
   refresh: () => Promise<void>;
 }) {
   const [state, dispatch] = useReducer(reduce, EMPTY);
@@ -188,9 +202,10 @@ export function useWorkflowRunList({
       dispatch({ type: "newest", page: newest.data });
     } else if (newest?.status === "error") {
       readAt.current = performance.now();
+      const refusal = refusalOf(newest);
       dispatch(
-        newest.denied
-          ? { type: "denied" }
+        refusal
+          ? { type: "refused", refusal }
           : { type: "failed", error: newest.error },
       );
     } else if (newest?.status === "idle" || newest?.status === "unavailable")
@@ -229,7 +244,7 @@ export function useWorkflowRunList({
   // History the session cleared, or the relay refused, waits for an explicit
   // refresh.
   const live =
-    !state.denied &&
+    !state.refused &&
     (newest?.status === "ready" ||
       newest?.status === "loading" ||
       newest?.status === "error");
@@ -256,8 +271,8 @@ export function useWorkflowRunList({
       await view.refresh();
       const snapshot = view.snapshot();
       // A refusal of any page empties the whole list.
-      if (snapshot.status === "error" && snapshot.denied)
-        dispatch({ type: "denied" });
+      const refusal = refusalOf(snapshot);
+      if (refusal) dispatch({ type: "refused", refusal });
       return snapshot.status === "ready" ? snapshot.data : undefined;
     } catch {
       return undefined;
@@ -269,7 +284,7 @@ export function useWorkflowRunList({
   /** The person asks for the newest page, which is the only way back from a
    * refusal. */
   const retry = useCallback(async () => {
-    if (latest.current.state.denied) {
+    if (latest.current.state.refused) {
       // A read begun before the refusal is not an answer to this request.
       if (latest.current.newest?.status === "loading")
         await latest.current.refresh();
@@ -394,7 +409,8 @@ export function useWorkflowRunList({
     loaded: state.loaded,
     failed: state.failed,
     error: state.error,
-    denied: state.denied,
+    /** Set while the list is empty because the relay refused a read. */
+    refused: state.refused,
     refresh: retry,
     /** Older runs exist that are not shown yet. */
     more: !!next,

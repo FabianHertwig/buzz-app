@@ -4,7 +4,7 @@ import type { EventData } from "../relay/events";
 import type { RelayReader } from "../relay/reader";
 import type { ProfileQueries } from "../relay/profile-directory";
 import type { Outbox, LocalEvents } from "../relay/outbox";
-import type { WorkflowHost } from "./host";
+import { WorkflowNotFound, type WorkflowHost } from "./host";
 import type {
   WorkflowCapability,
   WorkflowOperation,
@@ -362,7 +362,9 @@ export function createWorkflows({
               // can precede this session learning that access was lost.
               ...(error instanceof ReadError && error.kind === "denied"
                 ? { denied: true as const }
-                : {}),
+                : error instanceof WorkflowNotFound
+                  ? { notFound: true as const }
+                  : {}),
             });
             emit();
           })
