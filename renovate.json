@@ -72,6 +72,12 @@
       "matchPackageNames": ["pnpm"],
       "matchDepTypes": ["packageManager"],
       "enabled": false
+    },
+    {
+      "description": "CI and the Linux installers run on Ubuntu 24.04, the oldest Ubuntu Buzz supports, so its runners and containers take digest updates but not newer Ubuntu releases.",
+      "matchDatasources": ["github-runners", "docker"],
+      "matchPackageNames": ["ubuntu"],
+      "allowedVersions": "/^24\\.04$/"
     }
   ]
 }

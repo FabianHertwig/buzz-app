@@ -303,7 +303,7 @@ fn each_coalesced_read_is_bounded_while_a_child_writes_continuously() {
 }
 
 #[test]
-fn only_an_idle_terminal_registry_allows_a_recovery_relaunch() {
+fn only_an_idle_terminal_registry_allows_a_relaunch() {
     let state = Terminals::default();
     let owner = state.create_owner().unwrap();
     let id = state
@@ -317,6 +317,48 @@ fn only_an_idle_terminal_registry_allows_a_recovery_relaunch() {
     assert!(state
         .spawn_with(&owner, |_| Ok(script("exit 0")), 80, 24)
         .is_err());
+
+    // Only an update's reservation can be called off.
+    state.release_update_restart();
+    state.page_load();
+    assert!(state.create_owner().is_err());
+}
+
+#[test]
+fn an_update_restart_hold_ends_with_its_page_but_not_with_shutdown() {
+    let state = Terminals::default();
+    let owner = state.create_owner().unwrap();
+    let id = state
+        .spawn_with(&owner, |_| Ok(script("exec sleep 30")), 80, 24)
+        .unwrap();
+    assert!(!state.reserve_update_restart());
+    state.close(&owner, &id).unwrap();
+
+    // Called off by its page, the hold admits terminals again.
+    assert!(state.reserve_update_restart());
+    assert!(state
+        .spawn_with(&owner, |_| Ok(script("exit 0")), 80, 24)
+        .is_err());
+    assert!(!state.stop_admission_if_idle());
+    state.release_update_restart();
+    let id = state
+        .spawn_with(&owner, |_| Ok(script("exit 0")), 80, 24)
+        .unwrap();
+    state.close(&owner, &id).unwrap();
+
+    // A reloaded or recovered main page has no install waiting to restart.
+    assert!(state.reserve_update_restart());
+    state.page_load();
+    let id = state
+        .spawn_with(&owner, |_| Ok(script("exit 0")), 80, 24)
+        .unwrap();
+    state.close(&owner, &id).unwrap();
+
+    // A shutdown while it is held stays final.
+    assert!(state.reserve_update_restart());
+    state.shutdown().unwrap();
+    state.page_load();
+    assert!(state.create_owner().is_err());
 }
 
 #[test]

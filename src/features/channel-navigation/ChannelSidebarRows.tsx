@@ -6,7 +6,6 @@ import {
   memo,
   useCallback,
   useEffect,
-  useImperativeHandle,
   useLayoutEffect,
   useRef,
   useState,
@@ -351,7 +350,14 @@ const ChannelRow = memo(
     const playback = useRef<ReturnType<typeof animate> | null>(null);
     const tilePlayback = useRef<Animation | null>(null);
     const [present, safeToRemove] = usePresence();
-    useImperativeHandle(forwardedRef, () => ref.current as HTMLDivElement);
+    const attachRef = useCallback(
+      (node: HTMLDivElement | null) => {
+        ref.current = node;
+        if (typeof forwardedRef === "function") forwardedRef(node);
+        else if (forwardedRef) forwardedRef.current = node;
+      },
+      [forwardedRef],
+    );
     useEffect(() => {
       const node = ref.current;
       return () => {
@@ -519,10 +525,9 @@ const ChannelRow = memo(
 
     return (
       <div
-        ref={ref}
+        ref={attachRef}
         className={styles.row}
         data-card-row=""
-        inert={!present}
         aria-hidden={!present || undefined}
         data-card-leaving={!present || undefined}
       >

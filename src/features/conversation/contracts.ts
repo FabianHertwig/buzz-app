@@ -187,6 +187,12 @@ export type ComposerTool = Readonly<{
   title: string;
   /** Lower values appear first; defaults to zero. Equal values sort by contribution key. */
   order?: number;
+  /** `send` puts the tool just before the Send button, as a compact control,
+   * instead of in the tool row. The host shows it only while composing a new
+   * message, not while editing a sent one. Hosts that support it set
+   * `conversation.sendTools`; older hosts ignore it and show the tool in the
+   * row. */
+  placement?: "send" | undefined;
   component: ComponentType<ComposerToolProps>;
   /** Optional emoji-only chooser for the message reaction row. */
   reactionComponent?: ComponentType<ReactionToolProps>;
@@ -406,7 +412,9 @@ export type ComposerAccessoryProps = Readonly<{
   /** `anchoredAgents`: under a later message of the agent's, which the host
    * names with `useWorkPlaces` and marks with `anchorsWork`. The work stays
    * under this message while the host names none or its row is not mounted,
-   * and never goes to the conversation's cue. */
+   * and never goes to the conversation's cue. A host may pass every row the
+   * same list, of agents with a later message anywhere in the conversation:
+   * the places it names say which follow this message. */
   anchoredAgents?: readonly string[] | undefined;
   /** This row is where its host places its author's work still running on an
    * earlier message. */
@@ -853,6 +861,7 @@ export type PageTabTarget = {
  * such as a share of a wide reader. */
 export type WorkspaceAsideWidth = number;
 export type WorkspaceSlots = Readonly<{
+  body?: true;
   headerActions?: true;
   trailing?: true;
   aside?: true;
@@ -894,9 +903,19 @@ export type ConversationWorkspaceHandle = {
    * card the page also shows, can reveal it. Unlike ✕, it leaves focus to
    * the page. Side-pane tabs stay. */
   closeMessage(): void;
+  /** False requests the caller's full-page fallback (including Main placement). */
+  openPanel?(target: string): boolean;
 };
+export const WORKSPACE_BODY_RECENT_ROWS = 8;
+
 /** A page-owned conversation with the host's reader, composer, and side pane. */
 export type ConversationWorkspaceProps = {
+  /** Render only the reader and composer inside an existing panel. Omits
+   * workspace controls, ref and body. An explicit message still opens in place. */
+  embedded?: boolean;
+  /** Replace the main history while retaining its composer. Up to eight
+   * loaded rows (thread replies), oldest first. An explicit message takes priority. */
+  body?: ((recent: readonly ChannelMessage[]) => ReactNode) | undefined;
   /** Set when `workspaceSlots.openMessage` is true; older hosts leave it
    * unset. */
   ref?: Ref<ConversationWorkspaceHandle> | undefined;

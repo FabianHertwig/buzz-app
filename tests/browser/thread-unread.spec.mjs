@@ -404,14 +404,9 @@ test.describe("mentioned reply priority", () => {
     await expect(
       thread.getByRole("separator", { name: "New messages" }),
     ).toBeVisible();
-    // The thread takes focus from search, so it reads without another gesture.
-    await expect
-      .poll(() =>
-        page.evaluate(
-          () => !!document.activeElement?.closest("[data-reading-surface]"),
-        ),
-      )
-      .toBe(true);
+    await expect(
+      thread.getByRole("textbox", { name: "Reply to thread", exact: true }),
+    ).toBeFocused();
     // Unread replies nested under another reply wait in their branch.
     for (const branch of await thread
       .getByRole("button", { name: /new in available replies/ })
