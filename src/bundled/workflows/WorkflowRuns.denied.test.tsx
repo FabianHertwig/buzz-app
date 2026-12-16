@@ -20,6 +20,8 @@ import {
 const NO_ACCESS =
   "You don’t have access to this workflow’s runs. Retry with Refresh runs.";
 const UNAVAILABLE = "Workflow unavailable. Retry with Refresh runs.";
+const OUT_OF_DATE =
+  "Some older runs couldn’t be updated, so their statuses may be out of date. Retrying automatically.";
 /** The relay's two refusals of a run read and the line each leaves. It answers
  * 404 both for a workflow that does not exist and for one this person may no
  * longer read, so that line gives no reason. */
@@ -248,8 +250,76 @@ it.each([429, 503])(
     expect(screen.getByRole("alert")).toHaveTextContent(
       "Couldn't read workflow data. Try again.",
     );
+    // The failed newest page already says so for the whole list.
+    expect(screen.queryByText(OUT_OF_DATE)).toBeNull();
   },
 );
+
+it("says older statuses may be out of date while the reread of a page with an active run fails, until one succeeds", async () => {
+  const relay = relayOf([
+    ["d", "completed"],
+    ["c", "completed"],
+    ["b", "running"],
+    ["a", "completed"],
+  ]);
+  show(relay);
+  await advance(0);
+  fireEvent.click(screen.getByRole("button", { name: "Load older runs" }));
+  await advance(0);
+  expect(screen.queryByText(OUT_OF_DATE)).toBeNull();
+
+  // The run finishes, but only the newest page can be read.
+  relay.runs = [
+    ["d", "completed"],
+    ["c", "completed"],
+    ["b", "completed"],
+    ["a", "completed"],
+  ];
+  relay.status = (page: string) => (page === "c" ? 503 : 200);
+  await advance(RUNS_ACTIVE_POLL_MS);
+  expect(relay.reads).toEqual([NEWEST, "c", NEWEST, "c"]);
+  // The rows stay, and nothing else about the list has failed.
+  expect(rows()).toEqual([
+    "Completed d",
+    "Completed c",
+    "Running b",
+    "Completed a",
+  ]);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Refresh runs" })).toBeNull();
+  const notice = screen.getByText(OUT_OF_DATE);
+  expect(notice).toHaveRole("status");
+
+  // A second failure leaves the same line in place, so it is not said again.
+  await advance(RUNS_ACTIVE_POLL_MS);
+  expect(relay.reads).toEqual([NEWEST, "c", NEWEST, "c", NEWEST, "c"]);
+  expect(rows()[2]).toBe("Running b");
+  expect(screen.getByText(OUT_OF_DATE)).toBe(notice);
+
+  relay.status = () => 200;
+  await advance(RUNS_ACTIVE_POLL_MS);
+  expect(rows()[2]).toBe("Completed b");
+  expect(screen.queryByText(OUT_OF_DATE)).toBeNull();
+});
+
+it("says nothing about an older page that holds only finished runs, which is never reread", async () => {
+  const relay = relayOf([
+    ["d", "running"],
+    ["c", "completed"],
+    ["b", "completed"],
+    ["a", "completed"],
+  ]);
+  show(relay);
+  await advance(0);
+  fireEvent.click(screen.getByRole("button", { name: "Load older runs" }));
+  await advance(0);
+  relay.status = (page: string) => (page === "c" ? 503 : 200);
+  await advance(RUNS_ACTIVE_POLL_MS);
+  await advance(RUNS_ACTIVE_POLL_MS);
+  expect(relay.reads).toEqual([NEWEST, "c", NEWEST, NEWEST]);
+  expect(rows()).toHaveLength(4);
+  expect(screen.queryByText(OUT_OF_DATE)).toBeNull();
+});
 
 it.each([200, 503])(
   "stays empty when a read that was under way answers %i after the refusal",

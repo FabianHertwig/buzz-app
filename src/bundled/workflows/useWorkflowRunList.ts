@@ -83,6 +83,9 @@ type State = Readonly<{
    * again, no read puts a run back or changes the reason: one that was under
    * way predates the refusal. */
   refused: Refusal | undefined;
+  /** Older pages, each by the run it follows, whose last reread failed. The
+   * active runs on them may have moved on since they were read. */
+  stale: ReadonlySet<string>;
 }>;
 type Action =
   | { type: "newest"; page: WorkflowRunPage }
@@ -90,7 +93,11 @@ type Action =
   | { type: "clear" }
   | { type: "refused"; refusal: Refusal }
   | { type: "retry" }
-  | { type: "page"; page: WorkflowRunPage }
+  | {
+      type: "page";
+      cursor: WorkflowRunCursor;
+      page: WorkflowRunPage | undefined;
+    }
   | { type: "polling" }
   | { type: "started" }
   | { type: "reading-older" }
@@ -110,7 +117,12 @@ const EMPTY: State = {
   ended: false,
   quiet: 0,
   refused: undefined,
+  stale: new Set(),
 };
+const without = (pages: ReadonlySet<string>, page: string) =>
+  pages.has(page)
+    ? new Set([...pages].filter((other) => other !== page))
+    : pages;
 function reduce(state: State, action: Action): State {
   switch (action.type) {
     case "refused":
@@ -143,8 +155,24 @@ function reduce(state: State, action: Action): State {
     case "clear":
       return EMPTY;
     case "page": {
+      const key = action.cursor.beforeId;
+      if (!action.page)
+        // A read that was cancelled or refused finds its page gone, and a
+        // failure already recorded changes nothing.
+        return state.stale.has(key) ||
+          !activePages(state.list).some((cursor) => cursor.beforeId === key)
+          ? state
+          : { ...state, stale: new Set(state.stale).add(key) };
       const list = withPage(state.list, action.page);
-      return list === state.list ? state : { ...state, list, quiet: 0 };
+      const stale = without(state.stale, key);
+      return list === state.list && stale === state.stale
+        ? state
+        : {
+            ...state,
+            list,
+            stale,
+            quiet: list === state.list ? state.quiet : 0,
+          };
     }
     // Counted as it starts, so the poll that finds a change leaves none.
     case "polling":
@@ -166,6 +194,8 @@ function reduce(state: State, action: Action): State {
         older: "idle",
         added: list.runs.length - state.list.runs.length,
         ended: !list.next,
+        // A page loaded again after the list started over is current.
+        stale: without(state.stale, action.cursor.beforeId),
       };
     }
   }
@@ -326,8 +356,12 @@ export function useWorkflowRunList({
             latest.current.refresh(),
             ...pages.slice(0, PAGES_PER_POLL).map(async (_, index) => {
               const cursor = pages[(first + index) % pages.length];
-              const page = cursor && (await readPage(cursor));
-              if (page) dispatch({ type: "page", page });
+              if (cursor)
+                dispatch({
+                  type: "page",
+                  cursor,
+                  page: await readPage(cursor),
+                });
             }),
           ]);
           // History cleared during the read is not read again unasked.
@@ -422,6 +456,13 @@ export function useWorkflowRunList({
     error: state.error,
     /** Set while the list is empty because the relay refused a read. */
     refused: state.refused,
+    /** A shown page with an active run could not be reread, so the statuses
+     * of its runs may be behind until a reread of it succeeds. */
+    stale:
+      state.stale.size > 0 &&
+      activePages(state.list).some((cursor) =>
+        state.stale.has(cursor.beforeId),
+      ),
     refresh: retry,
     /** Older runs exist that are not shown yet. */
     more: !!next,

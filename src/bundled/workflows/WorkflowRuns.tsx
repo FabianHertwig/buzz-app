@@ -164,6 +164,15 @@ function RunList({
             "Run history could not be read. Retry with Refresh runs."}
         </p>
       )}
+      {list.stale && !list.failed && (
+        // A failed newest page has the line above for the whole list. This
+        // one keeps its text from one failure to the next, so it is announced
+        // once, and it leaves when the page is reread.
+        <p role="status" className="text-warning">
+          Some older runs couldn’t be updated, so their statuses may be out of
+          date. Retrying automatically.
+        </p>
+      )}
       {list.loaded && !list.failed && !list.runs.length && <p>No runs yet.</p>}
       {list.runs.map((run) => (
         <article key={run.id} className="workflow-step">
