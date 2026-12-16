@@ -2289,6 +2289,56 @@ it("clears a delivered photo from this session once an hour-old send reads back 
   ).toEqual([]);
 });
 
+it("leaves another draft's photo shown when an hour-old send reads back as delivered", async () => {
+  const t = setup();
+  await stuck(t);
+  t.publish.mockResolvedValue();
+  // The page last showed Zoe, with a photo of their own.
+  const theirs = `direct-message:draft:${another.pubkey}`;
+  writeView(scope, "direct-message:recipients", [
+    { pubkey: another.pubkey, name: "Zoe" },
+  ]);
+  writeView(scope, `${theirs}:files`, [photo]);
+  t.mount(t.create());
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  expect(readView(scope, `${theirs}:files`, [])).toEqual([photo]);
+});
+
+it("saves a refused send's photo that this session holds but could not save", async () => {
+  const t = setup();
+  t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
+  const f = attachable(t);
+  await t.user.click(await screen.findByRole("option", { name: "Avery" }));
+  await t.user.type(screen.getByRole("textbox"), "See attached");
+  const setItem = Storage.prototype.setItem;
+  const full = vi
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key.includes(":files")) throw new Error("Quota exceeded");
+      setItem.call(this, key, value);
+    });
+  await f.attach();
+  await waitFor(() => expect(f.files.snapshot()[0]?.status).toBe("ready"));
+  await t.user.click(send());
+  await waitFor(() =>
+    expect(t.records().find((item) => item.recovery)?.delivery).toBe("unknown"),
+  );
+  f.view.unmount();
+  full.mockRestore();
+  const own = `direct-message:draft:${other.pubkey}`;
+  expect(readView(scope, `${own}:files`, null)).toBeNull();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 60 * 60_000);
+  t.publish.mockRejectedValue(new PublishRejected(OLD_EVENT_NOT_FOUND));
+  t.mount(f.owner);
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  expect(readView<unknown[]>(scope, `${own}:files`, [])).toHaveLength(1);
+});
+
 it("keeps only the caption of a refused photo send where files cannot be attached", async () => {
   const t = setup();
   t.publish.mockRejectedValueOnce(new Error("Receipt lost"));

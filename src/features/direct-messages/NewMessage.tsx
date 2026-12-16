@@ -400,15 +400,12 @@ export function NewMessage({
   // Once per sent message: this page and another mount can both see it
   // acknowledged, and a second pass would clear the draft that returned.
   const retired = useRef<string | undefined>(undefined);
-  // A send whose draft was edited since keeps its files when retired,
-  // decided before its acknowledgement can retire it.
-  const keepsFiles = useRef<string>(undefined);
+  // The completion that acknowledges a send clears its own draft and files,
+  // so retiring it only resets the page.
   const retire = useCallback(
     (id: string) => {
       if (retired.current === id) return;
       retired.current = id;
-      if (keepsFiles.current !== id)
-        clearAttachmentDraft(session, `${scope}:${shownKey.current}`);
       retiring.current = undefined;
       draftEdited(undefined);
       setRecipients([]);
@@ -417,7 +414,7 @@ export function NewMessage({
       setRestoredDraft(undefined);
       setDraftRevision((revision) => revision + 1);
     },
-    [session, scope, draftEdited],
+    [draftEdited],
   );
   useLayoutEffect(() => {
     const confirmed = pending && session.directMessages.delivery(pending.id);
@@ -480,11 +477,12 @@ export function NewMessage({
               sent.channelId,
               confirming.signal,
             );
-            const own = draftKeyFor(sent.people);
-            const edited = await finish(session, scope, sent, own, (keep) => {
-              if (keep) keepsFiles.current = sent.id;
-            });
-            if (!edited) clearAttachmentDraft(session, `${scope}:${own}`);
+            await finish(
+              { session, scope, channel: draftChannel },
+              sent,
+              draftKeyFor(sent.people),
+              true,
+            );
             saved = undefined;
             // The page opens on a new message, never on the one delivered.
             setRecipients([]);
@@ -755,18 +753,7 @@ export function NewMessage({
       );
       controller.signal.throwIfAborted();
       // A Retry that only confirms the held send keeps edits made since.
-      const sent = current.id;
-      await finish(
-        session,
-        scope,
-        current,
-        draftKey,
-        current.id === pending?.id
-          ? (keep) => {
-              if (keep) keepsFiles.current = sent;
-            }
-          : undefined,
-      );
+      await finish(keeping, current, draftKey, current.id === pending?.id);
       if (controller.signal.aborted) return;
       setLegacy(undefined);
       // The page can stay mounted (Settings open), so never leave the sent
@@ -1023,14 +1010,13 @@ function moveDraft(keeping: Keeping, from: string, to: string) {
  * releases its durable recovery. A failed clear retains the operation for
  * confirmation-only retry, even across unmount. */
 async function finish(
-  session: RelaySession,
-  scope: string,
+  keeping: Keeping,
   current: Pending,
   draftKey: string,
-  /** Given, a draft edited since the send is kept, and this hears whether
-   * it is before the acknowledgement can retire the send. */
-  decided?: (edited: boolean) => void,
+  /** Keep a draft edited since the send, which a confirmation may find. */
+  onlyAsSent = false,
 ) {
+  const { session, scope } = keeping;
   if (current.workspace) {
     // Placement can recover through the sidebar without repeating delivery.
     void session.sidebarPreferences
@@ -1041,18 +1027,22 @@ async function finish(
       .setStar(current.channelId, true)
       .catch(() => {});
   }
+  // Edited: other text, or files in this session, uploaded or not, that
+  // are not the send's.
+  const files = keptFiles(keeping, draftKey);
   const edited =
-    !!decided &&
+    onlyAsSent &&
     (!sameDraft(
       mentionDraft(readView<unknown>(scope, draftKey, null)),
       current.draft,
     ) ||
-      !sameFiles(
-        readView<unknown>(scope, `${draftKey}:files`, []),
-        imetaAttachments(current.attachments),
-      ));
-  decided?.(edited);
-  if (!edited) clearView(scope, draftKey, `${draftKey}:files`);
+      !sameFiles(files.snapshot(), imetaAttachments(current.attachments)));
+  // Its files leave this session with their saved copy, before the
+  // acknowledgement, so a failed one leaves neither to return.
+  if (!edited) {
+    clearAttachmentDraft(session, `${scope}:${draftKey}`);
+    clearView(scope, draftKey, `${draftKey}:files`);
+  }
   clearView(
     scope,
     "direct-message:pending",
@@ -1060,17 +1050,24 @@ async function finish(
     NEW_MESSAGE_DRAFT_FOR,
   );
   await session.outbox?.acknowledge(current.id);
-  return edited;
 }
-/** Whether saved files are the same selection as `sent`, in order, with
- * the same published names. */
-function sameFiles(saved: unknown, sent: readonly UploadedAttachment[]) {
-  const files = Array.isArray(saved) ? saved : [];
+/** Each upload once, by address, as a draft holds them. */
+const distinct = (uploads: readonly UploadedAttachment[]) => [
+  ...new Map(uploads.map((upload) => [upload.url, upload])).values(),
+];
+/** Whether a draft's files are uploads of `sent`, in order, with the same
+ * published names. A file still uploading or failed is not. */
+function sameFiles(
+  files: readonly { uploaded?: UploadedAttachment | undefined }[],
+  sent: readonly UploadedAttachment[],
+) {
+  const expected = distinct(sent);
   return (
-    files.length === sent.length &&
+    files.length === expected.length &&
     files.every(
-      (file: { url?: unknown; name?: unknown } | null, index) =>
-        file?.url === sent[index]?.url && file?.name === sent[index]?.name,
+      ({ uploaded }, index) =>
+        uploaded?.url === expected[index]?.url &&
+        uploaded?.name === expected[index]?.name,
     )
   );
 }
@@ -1108,27 +1105,38 @@ async function release(
   }
   return removed;
 }
-/** What a release wrote at a draft: its text and its files, as stored. */
-type Kept = { text?: string; files?: string };
+/** What a release wrote at a draft: its text as stored, and its files as
+ * stored with what was saved before and whether it added them. */
+type Kept = {
+  text?: string;
+  files?: { written: string; before: unknown; added: boolean };
+};
 /** Undoes what a release wrote that has not changed since. */
 function undoKept({ scope, session }: Keeping, own: string, kept: Kept) {
   const now = (key: string) =>
     JSON.stringify(readView<unknown>(scope, key, null));
   if (kept.text !== undefined && now(own) === kept.text) clearView(scope, own);
-  if (kept.files !== undefined && now(`${own}:files`) === kept.files) {
-    clearView(scope, `${own}:files`);
-    clearAttachmentDraft(session, `${scope}:${own}`);
+  const { files } = kept;
+  if (files && now(`${own}:files`) === files.written) {
+    if (files.added) clearAttachmentDraft(session, `${scope}:${own}`);
+    if (files.before === null) clearView(scope, `${own}:files`);
+    else writeView(scope, `${own}:files`, files.before);
     // The empty record kept for files alone goes with them.
-    if (!hasDraftContent(mentionDraft(readView<unknown>(scope, own, null))))
+    if (
+      files.added &&
+      !hasDraftContent(mentionDraft(readView<unknown>(scope, own, null)))
+    )
       clearView(scope, own);
   }
 }
-/** Makes `saved` the draft at `own` with its files where these people have
- * no draft of their own, and says what it wrote. Text, or files saved or
- * held in this session, that differ from the send are an edit and stay as
- * they are. Files this session cannot attach are left out, so the text is
- * kept alone; files it can attach must be saved, or it throws and the
- * outbox stays their one durable copy. A failure undoes what it wrote. */
+/** Makes `saved` the draft at `own` with its files, unless these people have
+ * a draft that differs from it, and says what it wrote. Text, or files in
+ * this session, uploaded or not, that differ from the send are an edit and
+ * stay as they are. The send's files are saved even when the session
+ * already holds them, since a failed save keeps them only in memory. Files
+ * this session cannot attach are left out, so the text is kept alone; files
+ * it can attach must be saved, or it throws and the outbox stays their one
+ * durable copy. A failure undoes what it wrote. */
 function keepDraft(
   keeping: Keeping,
   own: string,
@@ -1136,33 +1144,36 @@ function keepDraft(
 ) {
   const { scope, session } = keeping;
   const text = mentionDraft(readView<unknown>(scope, own, null));
-  const stored = readView<unknown>(scope, `${own}:files`, []);
-  const files = keptFiles(keeping, own);
-  const held =
-    (Array.isArray(stored) && stored.length > 0) || files.snapshot().length > 0;
-  // Text edited since the send, or files alone, are their own draft.
-  if (hasDraftContent(text) ? !sameDraft(text, saved.draft) : held)
-    return undefined;
+  const store = keptFiles(keeping, own);
+  const live = store.snapshot();
   const uploads = imetaAttachments(saved.attachments);
+  if (
+    (hasDraftContent(text) && !sameDraft(text, saved.draft)) ||
+    (live.length > 0 && !sameFiles(live, uploads))
+  )
+    return undefined;
   const kept: Kept = {};
+  const added = !live.length;
   try {
     if (
-      !held &&
       session.attachments &&
       uploads.length &&
       uploads.length <= MAX_ATTACHMENT_FILES
     ) {
-      for (const upload of uploads) files.addUploaded(upload);
-      // A failed save keeps files only in memory, and adding them again
-      // saves nothing, so they are written here, each address once.
-      const unique = [
-        ...new Map(uploads.map((upload) => [upload.url, upload])).values(),
-      ];
-      if (!writeView(scope, `${own}:files`, unique))
-        throw new Error("The draft's files could not be kept.");
-      kept.files = JSON.stringify(
-        readView<unknown>(scope, `${own}:files`, null),
-      );
+      if (added) for (const upload of uploads) store.addUploaded(upload);
+      const unique = distinct(uploads);
+      const before = readView<unknown>(scope, `${own}:files`, null);
+      if (JSON.stringify(before) !== JSON.stringify(unique)) {
+        if (!writeView(scope, `${own}:files`, unique))
+          throw new Error("The draft's files could not be kept.");
+        kept.files = {
+          written: JSON.stringify(
+            readView<unknown>(scope, `${own}:files`, null),
+          ),
+          before,
+          added,
+        };
+      }
     }
     if (!hasDraftContent(text)) {
       if (!writeView(scope, own, saved.draft))
@@ -1171,7 +1182,7 @@ function keepDraft(
     }
   } catch (reason) {
     // Files added but not saved are dropped with the record kept for them.
-    if (kept.files === undefined && files.snapshot().length && !held) {
+    if (added && !kept.files && store.snapshot().length) {
       clearAttachmentDraft(session, `${scope}:${own}`);
       if (!hasDraftContent(mentionDraft(readView<unknown>(scope, own, null))))
         clearView(scope, own);
@@ -1179,7 +1190,7 @@ function keepDraft(
     undoKept(keeping, own, kept);
     throw reason;
   }
-  return kept.files !== undefined || kept.text !== undefined ? kept : undefined;
+  return kept.files || kept.text !== undefined ? kept : undefined;
 }
 const empty: readonly never[] = [];
 const emptySnapshot = () => empty;
