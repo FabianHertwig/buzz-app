@@ -254,9 +254,13 @@ their own agents. Only the community's own record of the chat says so: a chat
 known only from this device, or from before a reconnect, is refused. For a
 chat you just started, call once `start(...).ready` settles; the host waits up
 to 15 seconds for the community to confirm it. The host checks all this when
-you call, not later, so say in your plugin that sharing the chat shares what
-the agent goes on to post from the copied session. The call authorizes
-nothing: the agent reads and posts in `target` as in any chat it was added to.
+you call, and again when the agent's first turn in `target` is about to start:
+if the chat is not one the owner alone reads by then, that turn fails with a
+message, and the copy waits until the chat is, or until the owner starts a new
+session there. Nothing is checked once that turn has started, so say in your
+plugin that sharing the chat later shares what the agent goes on to post from
+the copied session. The call authorizes nothing: the agent reads and posts in
+`target` as in any chat it was added to.
 `target` is given the folder `source` has, if any. Only the session is copied:
 no messages, members, Canvas, files or instructions, and both conversations
 work in the same folder. The copy is kept on this device until that first

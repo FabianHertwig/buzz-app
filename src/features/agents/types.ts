@@ -630,6 +630,9 @@ export type AgentHandle = Readonly<{
    * so a handoff from that conversation into a thread reaches another;
    * undefined while the channel is not known here yet. */
   threadsApart?(channel: string): boolean | undefined;
+  /** On a run's handle only: whether `channel` is a Solo chat that this
+   * agent's owner alone reads now, by the community's own record of it. */
+  ownersAlone?(channel: string): Promise<boolean>;
   /** Whether `root` in `channel` is a saved routed-subthread anchor for this agent. */
   isRoutedSubthread?(channel: string, root: string): boolean;
   /** @deprecated Use `isRoutedSubthread`; kept for plugins written against older hosts. */
@@ -2285,11 +2288,12 @@ export type Agents = {
    * apart. `target` is a Solo chat without a session that the owner made and
    * alone reads: private, with no one in it but the owner and their own
    * agents, by the community's own record of it. One this device just
-   * started is waited for, briefly, until the community confirms it. It is
-   * given the folder `source` has, if any: a harness finds a session by the
-   * folder it ran in. Only the session is copied: no
-   * messages, members, Canvas, files or instructions, and both conversations
-   * work in the same folder. The copy is kept on this device until that
+   * started is waited for, briefly, until the community confirms it. The
+   * chat is checked again as that first turn starts, which fails if someone
+   * else reads it by then, and not after. It is given the folder `source`
+   * has, if any: a harness finds a session by the folder it ran in. Only
+   * the session is copied: no messages, members, Canvas, files or
+   * instructions, and both conversations work in the same folder. The copy is kept on this device until that
    * first turn. Rejects, changing nothing, when `canForkSession` is false,
    * a turn is running in either conversation, `target` already has a
    * session, or `event` is not in the session's history on this device,

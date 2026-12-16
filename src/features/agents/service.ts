@@ -1867,6 +1867,7 @@ export class AgentsService extends Service implements Agents {
       handoff: (agent, { from, ...wake }) =>
         this.wakeIn(agent.key, wake, { from }),
       threadsApart: (agent, channelId) => this.threadsApart(agent, channelId),
+      ownersAlone: (agent, channelId) => this.ownersAlone(agent, channelId),
       verifiedProfileAuthority: (agent) => {
         const snapshot = this.relay(agent.key)?.snapshot();
         // Not knowing the authority is not having none: a session still
@@ -5218,6 +5219,26 @@ export class AgentsService extends Service implements Agents {
       !isHuddleRoom(summary.description)
     );
   }
+  /** Whether the channel is a Solo chat that the agent's owner alone reads
+   * now: one they started, private, whose members the community confirms as
+   * the owner and their agents here. */
+  private ownersAlone(
+    agent: Readonly<{ key: AgentKey; owner: string }>,
+    channelId: string,
+  ) {
+    const own = new Set(
+      this.state.agents
+        .filter((other) => other.owner === agent.owner)
+        .map((other) => other.pubkey),
+    );
+    return privateSoloChat(
+      () => this.relay(agent.key),
+      agent.owner,
+      channelId,
+      own,
+      new AbortController().signal,
+    );
+  }
   /** Whether the agent's mention of its owner in this conversation stays
    * quiet for the owner: the owner's session for the agent's community has a
    * plugin's quiet-agent conversation there that keeps mentions quiet, and
@@ -5344,14 +5365,6 @@ export class AgentsService extends Service implements Agents {
       throw new Error("This agent's sessions cannot be copied here.");
     if (!/^[0-9a-f]{64}$/.test(event))
       throw new Error("A session is copied up to a message, named by its id");
-    // The copy holds what the agent read where it worked. Only a Solo chat
-    // that its owner alone reads takes it, as the owner can already read its
-    // sessions.
-    const own = new Set(
-      this.state.agents
-        .filter((other) => other.owner === agent.owner)
-        .map((other) => other.pubkey),
-    );
     // A chat this device just started lists as pending until the relay's
     // record of it arrives, which alone says who reads it.
     const waited = new AbortController();
@@ -5365,15 +5378,10 @@ export class AgentsService extends Service implements Agents {
       throw new Error(
         "The new chat is not confirmed by the community yet. Try again.",
       );
-    if (
-      !(await privateSoloChat(
-        () => this.relay(key),
-        agent.owner,
-        target.channelId,
-        own,
-        new AbortController().signal,
-      ))
-    )
+    // The copy holds what the agent read where it worked. Only a Solo chat
+    // that its owner alone reads takes it, as the owner can already read its
+    // sessions.
+    if (!(await this.ownersAlone(agent, target.channelId)))
       throw new Error(
         "A session is copied only to a Solo chat that its owner alone reads",
       );

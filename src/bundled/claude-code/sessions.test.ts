@@ -23,6 +23,7 @@ import {
   PROCESS_LIMIT,
   FORK_LOST,
   FORK_NOTE,
+  FORK_SHARED,
   type SavedSession,
   type SessionFork,
   Spare,
@@ -68,6 +69,7 @@ function sessions(
     full: boolean;
     room: () => Promise<boolean>;
     forks: Map<string, SessionFork>;
+    allowed: (fork: SessionFork) => Promise<boolean>;
     nativeMcp: NonNullable<
       Parameters<typeof ClaudeProcess.start>[1]["nativeMcp"]
     >;
@@ -112,6 +114,7 @@ function sessions(
             get: (key) => options.forks?.get(key),
             set: (key, fork) => void options.forks?.set(key, fork),
             delete: (key) => void options.forks?.delete(key),
+            ...(options.allowed ? { allowed: options.allowed } : {}),
           },
         }
       : {}),
@@ -2002,6 +2005,81 @@ it("starts a conversation as a copy of another session, then resumes the copy", 
   );
   expect(resumed?.options.args).not.toContain("--fork-session");
   expect(resumed?.prompts).toEqual(["again"]);
+});
+
+it.each([
+  ["resumes it, with the turn it holds", true],
+  ["copies its source again when it no longer loads", false],
+])("after a copy's first turn is cut short, %s", async (_case, loads) => {
+  const forks = new Map<string, SessionFork>([
+    ["fork", { source: "saved-a", at: "reply-2" }],
+  ]);
+  const known = new Set(["saved-a"]);
+  const store = memoryStore();
+  const first = sessions({ known, forks, store, hold: true });
+  void first.pool.deliver("fork", "hello", 10);
+  // Claude took the prompt: from then the copy holds a turn of its own.
+  await vi.waitFor(() =>
+    expect(forks.get("fork")).toMatchObject({ id: "new-1", taken: true }),
+  );
+  expect(first.claudes()[0]?.prompts).toHaveLength(1);
+  expect(store.get("fork")?.id).toBe("new-1");
+  // The app quits during that turn.
+  first.pool.dispose();
+  if (!loads) known.delete("new-1");
+  const next = sessions({ known, forks, store });
+  expect((await next.pool.deliver("fork", "again", 20)).ok).toBe(true);
+  const args = next.claudes().at(-1)?.options.args;
+  if (loads) {
+    // Copying the source again would lose the turn.
+    expect(args).toEqual(expect.arrayContaining(["--resume", "new-1"]));
+    expect(args).not.toContain("--fork-session");
+    expect(next.claudes().at(-1)?.prompts).toEqual(["again"]);
+  } else {
+    // Never started over without the history it continues from.
+    expect(args).toEqual(
+      expect.arrayContaining(["--resume", "saved-a", "--fork-session"]),
+    );
+    expect(next.claudes().at(-1)?.prompts).toEqual([`${FORK_NOTE}\n\nagain`]);
+  }
+  // A turn ended in it: the conversation's own session from here.
+  expect(forks.size).toBe(0);
+});
+
+it("gives a copy its first prompt only where the copy may still start", async () => {
+  const fork = { source: "saved-a", at: "reply-2", channel: "chat" };
+  const forks = new Map<string, SessionFork>([["fork", fork]]);
+  const allowed = vi.fn(async (_fork: SessionFork) => false);
+  const { pool, claudes, store } = sessions({
+    known: new Set(["saved-a"]),
+    forks,
+    allowed,
+  });
+  expect(await pool.deliver("fork", "hello", 10)).toEqual({
+    ok: false,
+    error: FORK_SHARED,
+    undelivered: true,
+  });
+  expect(allowed).toHaveBeenLastCalledWith(expect.objectContaining(fork));
+  // Its history went nowhere, and it is not started over without it: the
+  // conversation still waits to start as the copy.
+  expect(claudes().flatMap((claude) => claude.prompts)).toEqual([]);
+  expect(forks.get("fork")).toMatchObject(fork);
+  expect(pool.active("fork")).toBe(false);
+  // A check that cannot answer allows nothing.
+  allowed.mockRejectedValueOnce(new Error("offline"));
+  expect((await pool.deliver("fork", "hello", 11)).error).toBe(FORK_SHARED);
+  expect(claudes().flatMap((claude) => claude.prompts)).toEqual([]);
+  allowed.mockResolvedValue(true);
+  expect((await pool.deliver("fork", "hello", 12)).ok).toBe(true);
+  expect(claudes().at(-1)?.options.args).toContain("--fork-session");
+  expect(claudes().at(-1)?.prompts).toEqual([`${FORK_NOTE}\n\nhello`]);
+  // The copy is the conversation's own session now: not asked again.
+  expect(store.get("fork")?.id).toBe("new-3");
+  expect(forks.size).toBe(0);
+  allowed.mockClear();
+  await pool.deliver("fork", "more", 13);
+  expect(allowed).not.toHaveBeenCalled();
 });
 
 it("fails a copied conversation's turn when its source is gone, and never starts it over", async () => {
