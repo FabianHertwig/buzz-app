@@ -40,6 +40,12 @@ const pluginsHome = (page) =>
   page
     .locator('[data-sidebar-section="pages"]')
     .or(page.getByRole("tablist", { name: "Apps" }));
+// Search's offer to start the tour; result groups are listboxes, or grids
+// when another group's rows carry controls.
+const tourOffer = (page) =>
+  page
+    .getByRole("option", { name: /Take the Buzz tour/ })
+    .or(page.getByRole("row", { name: /Take the Buzz tour/ }));
 const searchButton = (page) =>
   page.getByRole("button", { name: "Search Buzz", exact: true });
 
@@ -122,7 +128,7 @@ test("search starts the tour again, and its last card leads to setting up an age
   await page.goto(app.origin);
   await searchButton(page).click();
   await page.getByRole("combobox", { name: "Search Buzz" }).fill("tour");
-  await page.getByRole("option", { name: /Take the Buzz tour/ }).click();
+  await tourOffer(page).click();
   const card = page.getByRole("region", { name: "Welcome to Buzz" });
   await expect(card.getByRole("heading")).toHaveText("Welcome to Buzz");
   // Asked for, it has keyboard focus once Search is gone.
@@ -137,8 +143,13 @@ test("search starts the tour again, and its last card leads to setting up an age
   await page.keyboard.press("Escape");
   await expect(card.getByRole("heading")).toHaveText(titles[1]);
   await expect(card).not.toBeFocused();
-  await card.getByRole("button", { name: "Next" }).click();
-  for (let step = 3; step < titles.length; step++)
+  // Asking for it again, mid-tour, starts over at Welcome with focus.
+  await searchButton(page).click();
+  await page.getByRole("combobox", { name: "Search Buzz" }).fill("tour");
+  await tourOffer(page).click();
+  await expect(card.getByRole("heading")).toHaveText("Welcome to Buzz");
+  await expect(card).toBeFocused();
+  for (let step = 1; step < titles.length; step++)
     await page.keyboard.press("ArrowRight");
   await expect(card.getByRole("heading")).toHaveText(titles.at(-1));
   await card.getByRole("button", { name: "Set up your agent" }).click();
@@ -231,7 +242,7 @@ test("a narrow window, which hides the sidebar, offers no tour in search", async
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(app.origin);
   const search = page.getByRole("combobox", { name: "Search Buzz" });
-  const offer = page.getByRole("option", { name: /Take the Buzz tour/ });
+  const offer = tourOffer(page);
   await searchButton(page).click();
   await search.fill("tour");
   await expect(offer).toBeVisible();
@@ -239,6 +250,8 @@ test("a narrow window, which hides the sidebar, offers no tour in search", async
   await expect(search).toBeHidden();
   await page.setViewportSize({ width: 600, height: 800 });
   await searchButton(page).click();
+  // Search that's still opening can clear what's typed into it.
+  await expect(search).toBeFocused();
   await search.fill("tour");
   await expect(search).toHaveValue("tour");
   await expect(offer).toHaveCount(0);

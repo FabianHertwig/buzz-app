@@ -291,6 +291,9 @@ function AppShellContent({
   // from search takes it once as it shows; a first run never takes focus from
   // what someone is doing.
   const [tour, setTour] = useState<{ focus: boolean }>();
+  // Each start from search is a fresh run from Welcome, even while a run is
+  // open behind Search; closing Search without choosing it resumes that run.
+  const [tourRun, setTourRun] = useState(0);
   const modalOpen = useModalOpen();
   const inMessages = owner === MESSAGES && visibleSidebar && !narrow;
   // The cards point at the sidebar, so the tour waits while it's hidden, in
@@ -311,6 +314,7 @@ function AppShellContent({
         setSidebarOpen(true);
         if (owner !== MESSAGES) onSelect(MESSAGES);
         setTour({ focus: true });
+        setTourRun((run) => run + 1);
       }),
     [narrow, owner, onSelect],
   );
@@ -575,6 +579,7 @@ function AppShellContent({
       </div>
       {creationAction?.(creationOpen, setCreationOpen, creationContainer)}
       <WelcomeTour
+        key={tourRun}
         open={!!tour}
         shown={tourShown}
         takeFocus={tour?.focus === true}
