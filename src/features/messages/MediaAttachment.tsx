@@ -516,7 +516,8 @@ export function MediaAttachment({
         url={attachment.url}
         source={source}
         name={attachment.name}
-        onView={() => viewMedia(0)}
+        // Like the tile, the menu views only through the gallery.
+        onView={onOpenReview ? () => viewMedia(0) : undefined}
       >
         <a
           ref={corners}

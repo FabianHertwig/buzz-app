@@ -126,7 +126,10 @@ export function AttachmentImage({
             : `${dimensions.width} / ${dimensions.height}`,
         }
       : undefined;
+  // A covered "+N" tile stands for the gallery, so without one it does nothing.
+  const inert = overlayCount > 0 && !onOpenReview;
   const viewImage = () => {
+    if (inert) return;
     if (onOpenReview) onOpenReview(attachment, 0);
     else if (!onOpenLink?.(attachment.url)) setViewerOpen(true);
   };
@@ -155,7 +158,7 @@ export function AttachmentImage({
         url={attachment.url}
         source={source}
         name={attachment.name}
-        onView={viewImage}
+        onView={inert ? undefined : viewImage}
       >
         <a
           ref={corners}

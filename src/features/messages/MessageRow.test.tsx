@@ -3863,6 +3863,46 @@ it.each([1, 3, 4, 5])(
   },
 );
 
+it("keeps a covered tile inert while its gallery is away", () => {
+  const attachments = Array.from({ length: 5 }, (_, i) => ({
+    kind: "image" as const,
+    url: `https://image.test/${i}.png`,
+  }));
+  const open = vi.fn();
+  const openLink = vi.fn(() => true);
+  const render = (opens: boolean) => (
+    <MessageAttachments
+      row={{ ...row, attachments }}
+      groups={[attachments]}
+      drawn={() => false}
+      media={(url) => url}
+      canOpenLink={() => true}
+      onOpenLink={openLink}
+      gallery
+      {...(opens ? { onOpenMediaReview: open } : {})}
+    />
+  );
+  try {
+    const view = renderDom(render(false));
+    const tile = () => screen.getByRole("link", { name: /^View all/ });
+    expect(tile()).toHaveTextContent("+2");
+    expect(fireEvent.click(tile())).toBe(false);
+    expect(openLink).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    view.rerender(render(true));
+    fireEvent.click(tile());
+    expect(open).toHaveBeenCalledWith(
+      row.id,
+      attachments[3],
+      0,
+      true,
+      attachments,
+    );
+  } finally {
+    cleanup();
+  }
+});
+
 it.each([true, false])(
   "keeps every image reachable in a masonry, gallery support: %s",
   (gallery) => {
