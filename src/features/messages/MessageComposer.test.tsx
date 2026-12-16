@@ -9999,7 +9999,7 @@ it.each([
 ])(
   "waits for agent admission before saved $visibility Solo chat messages with a Guest default: $outcome",
   async ({ outcome, visibility }) => {
-    const view = mount();
+    const view = mount({}, undefined, second.pubkey);
     const list = {
       status: "ready",
       channels: [
@@ -10008,7 +10008,7 @@ it.each([
           channelType: "solo",
           visibility,
           joinRole: "guest",
-          members: [] as string[],
+          members: [second.pubkey],
         },
       ],
     };

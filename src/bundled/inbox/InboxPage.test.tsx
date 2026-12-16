@@ -3618,6 +3618,7 @@ it.each([true, false])(
     const h = fixture({ withWriter: true, soloChannel, memberAgents: 1 });
     if (soloChannel)
       writeView(h.owner.session.scope, "draft:room", {
+        privateReaders: [h.viewer.pubkey, h.alice.pubkey, h.agent.pubkey],
         text: "@Scout Respond to this",
         recipients: [
           { pubkey: h.agent.pubkey, name: "Scout", start: 0, end: 6 },
@@ -3688,6 +3689,11 @@ it("Inbox Solo chat activity shared with a person sends without a tag", async ()
     expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled(),
   );
   fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  expect(await screen.findByRole("alertdialog")).toHaveTextContent(
+    "original audience",
+  );
+  expect(h.published).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "Send anyway" }));
   await waitFor(() => expect(h.published).toHaveLength(1));
   expect(h.published[0]?.tags.filter(([name]) => name === "p")).toEqual([]);
 });

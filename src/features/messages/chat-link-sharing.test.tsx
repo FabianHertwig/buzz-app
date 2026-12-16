@@ -185,12 +185,14 @@ async function fixture(
     expect(owner.session.channels.list().channels).toHaveLength(members.size),
   );
   const key = `draft:${destination}${thread ? `:thread:${root}` : ""}`;
-  writeView(
-    owner.session.scope,
-    key,
-    options.draft ??
+  writeView(owner.session.scope, key, {
+    privateReaders:
+      options.destinationType === "dm" ? undefined : members.get(destination),
+    recipients: [],
+    text:
+      options.draft ??
       `${[source, ...(options.multiple ? [second] : [])].map((id) => (options.labeled ? `[Shared work](buzz://channel/${id})` : `buzz://channel/${id}`)).join("\n\n")}\n\nPlease look at this`,
-  );
+  });
   const view = render(
     <MessageComposer
       session={owner.session}

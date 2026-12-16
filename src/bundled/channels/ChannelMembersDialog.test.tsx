@@ -3114,7 +3114,7 @@ it("lets the Solo owner add an agent without sending a message", async () => {
   });
   expect(screen.queryByText(/Join this channel/)).not.toBeInTheDocument();
   expect(input).not.toHaveAttribute("aria-describedby");
-  expect(screen.getByRole("dialog")).toHaveAccessibleDescription("");
+  expect(screen.getByRole("dialog")).toHaveAccessibleDescription("Design");
   expect(
     screen.queryByRole("region", { name: "Not in this chat" }),
   ).toBeVisible();
