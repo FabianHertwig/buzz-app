@@ -342,9 +342,38 @@ export function NewMessage({
   const refused = pending
     ? operations.find((item) => item.event.id === pending?.id)
     : undefined;
-  // A Retry the host refuses as too old and not found releases the send,
-  // once per send for this page and its restore.
-  const releasing = useRef<string>(undefined);
+  // One release per send for this page and its restore, which both await. A
+  // failed one is forgotten, so a later Retry can release it.
+  const releasing = useRef<{ id: string; work: Promise<boolean> }>(undefined);
+  const releaseOnce = useCallback(
+    (
+      outbox: Outbox,
+      item: OutgoingEvent,
+      saved: Parameters<typeof release>[3],
+    ) => {
+      if (releasing.current?.id === item.event.id)
+        return releasing.current.work;
+      const work = release(
+        { session, scope, channel: draftChannel },
+        outbox,
+        item,
+        saved,
+      ).then(
+        (removed) => {
+          if (removed) setReleased(true);
+          return removed;
+        },
+        (reason) => {
+          if (releasing.current?.work === work) releasing.current = undefined;
+          throw reason;
+        },
+      );
+      releasing.current = { id: item.event.id, work };
+      return work;
+    },
+    [session, scope, draftChannel],
+  );
+  // A Retry the host refuses as too old and not found releases the send.
   useEffect(() => {
     if (
       !ready ||
@@ -353,25 +382,14 @@ export function NewMessage({
       !pending ||
       !refused ||
       !refusedNewMessage(refused) ||
-      releasing.current === refused.event.id
+      releasing.current?.id === refused.event.id
     )
       return;
-    releasing.current = refused.event.id;
-    void release(
-      { session, scope, channel: draftChannel },
-      outbox,
-      refused,
-      pending,
-    ).then(
-      (removed) => {
-        setError("");
-        if (removed) setReleased(true);
-      },
-      () => {
-        releasing.current = undefined;
-      },
+    void releaseOnce(outbox, refused, pending).then(
+      () => setError(""),
+      () => {},
     );
-  }, [ready, busy, outbox, pending, refused, session, scope, draftChannel]);
+  }, [ready, busy, outbox, pending, refused, releaseOnce]);
   // Attaching saves no text, so files alone get a record of their own, or
   // Drafts & sent would not list the draft.
   const addressed = draftFor.length > 0;
@@ -478,25 +496,11 @@ export function NewMessage({
         }
         // A send that can never be confirmed or sent never holds the page.
         const refused = held();
-        if (
-          saved &&
-          outbox &&
-          refused &&
-          refusedNewMessage(refused) &&
-          releasing.current !== refused.event.id
-        ) {
-          releasing.current = refused.event.id;
+        if (saved && outbox && refused && refusedNewMessage(refused)) {
           try {
-            const removed = await release(
-              { session, scope, channel: draftChannel },
-              outbox,
-              refused,
-              saved,
-            );
-            if (removed) setReleased(true);
+            await releaseOnce(outbox, refused, saved);
           } catch {
-            // It stays held with Retry, unless another window took it.
-            releasing.current = undefined;
+            /* It stays held with Retry, unless another window took it. */
           }
           if (!active) return;
           saved = recovered(outbox.snapshot(), session.viewer);
@@ -545,7 +549,7 @@ export function NewMessage({
       active = false;
       attempt.current?.abort();
     };
-  }, [outbox, session, scope, draftChannel]);
+  }, [outbox, session, scope, draftChannel, releaseOnce]);
   function validateAgents() {
     const controlled = new Set(
       session.agentChoices

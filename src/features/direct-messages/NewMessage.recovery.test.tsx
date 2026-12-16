@@ -58,6 +58,7 @@ import { OutboxStatus } from "../../bundled/channels/OutboxStatus";
 import { useHiddenDms } from "../../bundled/channels/useHiddenDms";
 import { createRelayProfiler } from "../relay/profiling";
 import { readView, writeView } from "../../shared/view-state";
+import { mentionDraft } from "../messages/mention-draft";
 
 composerDOMFixture();
 
@@ -679,6 +680,36 @@ it("says a refused send became a draft when the page opened before the outbox lo
     expect(t.records().some((item) => item.recovery)).toBe(false),
   );
   expect(await screen.findByText(/too old to retry/)).toBeInTheDocument();
+});
+
+it("opens a New DM choice fresh over a refused send released once its outbox loads, keeping the newer draft", async () => {
+  const t = setup();
+  await stuck(t);
+  writeView(scope, `direct-message:draft:${other.pubkey}`, {
+    text: "Newer saved draft",
+    recipients: [],
+  });
+  const owner = t.create();
+  const page = t.mount(
+    { ...owner, session: { ...owner.session, outbox: undefined } },
+    undefined,
+    undefined,
+    { to: [], at: 1 },
+  );
+  await waitFor(() => expect(screen.getByRole("combobox")).toBeEnabled());
+  page.show(owner);
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  await waitFor(() => expect(screen.getByRole("combobox")).toBeEnabled());
+  expect(
+    screen.queryByRole("button", { name: "Remove Avery" }),
+  ).not.toBeInTheDocument();
+  expect(screen.getByRole("textbox")).toHaveProperty("value", "");
+  expect(
+    mentionDraft(readView(scope, `direct-message:draft:${other.pubkey}`, null))
+      .text,
+  ).toBe("Newer saved draft");
 });
 
 it("undoes the draft it kept when the refused send cannot be removed", async () => {
