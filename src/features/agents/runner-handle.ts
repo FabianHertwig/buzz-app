@@ -123,8 +123,8 @@ export type RunnerHandleHost = {
   handoff(agent: Agent, handoff: AgentHandoff): void;
   /** Whether the agent's threads in the channel have sessions of their own. */
   threadsApart?(agent: Agent, channelId: string): boolean | undefined;
-  /** As `AgentHandle.ownersAlone`, for this agent's owner. */
-  ownersAlone?(agent: Agent, channelId: string): Promise<boolean>;
+  /** As `AgentHandle.ownerAlone`, for this agent's owner. */
+  ownerAlone?(agent: Agent, channelId: string): Promise<boolean>;
   /** Whether the thread is a saved routed-subthread anchor for the agent. */
   isRoutedSubthread?(agent: Agent, channelId: string, root: string): boolean;
   /** As `AgentHandle.quietOwnerMentions`, for this agent's owner. */
@@ -602,9 +602,9 @@ export function createRunnerHandle(
           lifetime.throwIfAborted();
           return host.threadsApart?.(agent, channelId);
         },
-        ownersAlone: async (channelId: string) => {
+        ownerAlone: async (channelId: string) => {
           lifetime.throwIfAborted();
-          return !!(await host.ownersAlone?.(agent, channelId));
+          return !!(await host.ownerAlone?.(agent, channelId));
         },
         isRoutedSubthread,
         // Deprecated name, kept for plugins written against older hosts.

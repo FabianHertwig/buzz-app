@@ -631,8 +631,10 @@ export type AgentHandle = Readonly<{
    * undefined while the channel is not known here yet. */
   threadsApart?(channel: string): boolean | undefined;
   /** On a run's handle only: whether `channel` is a Solo chat that this
-   * agent's owner alone reads now, by the community's own record of it. */
-  ownersAlone?(channel: string): Promise<boolean>;
+   * agent's owner alone reads now, by the community's own record of it.
+   * False for any other channel, and when the community cannot say. A
+   * harness reads a host without it as false. */
+  ownerAlone?(channel: string): Promise<boolean>;
   /** Whether `root` in `channel` is a saved routed-subthread anchor for this agent. */
   isRoutedSubthread?(channel: string, root: string): boolean;
   /** @deprecated Use `isRoutedSubthread`; kept for plugins written against older hosts. */
@@ -1283,7 +1285,11 @@ export type AgentType<Config = unknown> = {
      * the turn that Buzz event `event` began, steered or was posted in. The
      * session in `source` is left as it is. Rejects when `target` has a
      * session, `source` has none at rest, or the event is not in its history
-     * here. Absent when the harness cannot copy a session. */
+     * here. The host lets it be asked for only into a Solo chat that the
+     * agent's owner alone reads; the copy starts later, so before its first
+     * prompt the harness asks the run's handle `ownerAlone(target.channelId)`
+     * and, unless that is true, fails the turn and keeps the copy waiting.
+     * Absent when the harness cannot copy a session. */
     fork?(
       agent: Agent<Config>,
       source: SessionPlace,
@@ -2289,17 +2295,20 @@ export type Agents = {
    * alone reads: private, with no one in it but the owner and their own
    * agents, by the community's own record of it. One this device just
    * started is waited for, briefly, until the community confirms it. The
-   * chat is checked again as that first turn starts, which fails if someone
-   * else reads it by then, and not after. It is given the folder `source`
-   * has, if any: a harness finds a session by the folder it ran in. Only
-   * the session is copied: no messages, members, Canvas, files or
-   * instructions, and both conversations work in the same folder. The copy is kept on this device until that
-   * first turn. Rejects, changing nothing, when `canForkSession` is false,
-   * a turn is running in either conversation, `target` already has a
-   * session, or `event` is not in the session's history on this device,
-   * which a harness may delete after some weeks. It authorizes nothing: the
-   * agent reads and posts in `target` as it would in any conversation it
-   * was added to. Feature-detect on older hosts. */
+   * agent's harness asks again before that first turn's prompt, and fails
+   * the turn if someone else reads the chat by then or the community cannot
+   * say; nothing is checked after. `target` is given the folder `source`
+   * has, if any: a harness finds a session by the folder it ran in, and both
+   * conversations work there. Nothing is posted in `target`, and no members,
+   * Canvas, files or settings are copied; the copied session still holds
+   * what the agent was shown in `source`'s turns. The pending copy is kept
+   * on this device until a turn has finished in `target`. Rejects, changing
+   * nothing, when, for example, `canForkSession` is false, a turn is running
+   * in either conversation, `target` already has a session, or `event` is
+   * not in the session's history on this device, which a harness may delete
+   * after some weeks. It authorizes nothing: the agent reads and posts in
+   * `target` as it would in any conversation it was added to.
+   * Feature-detect on older hosts. */
   forkSession?(
     agent: AgentKey,
     source: SessionPlace,

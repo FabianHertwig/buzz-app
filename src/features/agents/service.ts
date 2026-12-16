@@ -1868,7 +1868,7 @@ export class AgentsService extends Service implements Agents {
       handoff: (agent, { from, ...wake }) =>
         this.wakeIn(agent.key, wake, { from }),
       threadsApart: (agent, channelId) => this.threadsApart(agent, channelId),
-      ownersAlone: (agent, channelId) => this.ownersAlone(agent, channelId),
+      ownerAlone: (agent, channelId) => this.ownerAlone(agent, channelId),
       verifiedProfileAuthority: (agent) => {
         const snapshot = this.relay(agent.key)?.snapshot();
         // Not knowing the authority is not having none: a session still
@@ -5246,7 +5246,7 @@ export class AgentsService extends Service implements Agents {
   /** Whether the channel is a Solo chat that the agent's owner alone reads
    * now: one they started, private, whose members the community confirms as
    * the owner and their agents here. */
-  private ownersAlone(
+  private ownerAlone(
     agent: Readonly<{ key: AgentKey; owner: string }>,
     channelId: string,
   ) {
@@ -5405,7 +5405,7 @@ export class AgentsService extends Service implements Agents {
     // The copy holds what the agent read where it worked. Only a Solo chat
     // that its owner alone reads takes it, as the owner can already read its
     // sessions.
-    if (!(await this.ownersAlone(agent, target.channelId)))
+    if (!(await this.ownerAlone(agent, target.channelId)))
       throw new Error(
         "A session is copied only to a Solo chat that its owner alone reads",
       );

@@ -66,6 +66,10 @@ const blocks = (value: unknown) =>
     const entry = object(block);
     return entry ? [entry] : [];
   });
+/** Whether the tool is one of Buzz's own that posts a message. */
+const postsMessage = (name: string) =>
+  name.startsWith("mcp__buzz__") &&
+  isMessageTool(name.slice("mcp__buzz__".length));
 const text = (value: unknown) =>
   typeof value === "string"
     ? value
@@ -250,11 +254,7 @@ export function claudeTurns(
       else if (block.type === "tool_use") {
         const name = str(block.name);
         const input = object(block.input) ?? {};
-        if (
-          name.startsWith("mcp__buzz__") &&
-          isMessageTool(name.slice("mcp__buzz__".length)) &&
-          str(input.text).trim()
-        ) {
+        if (postsMessage(name) && str(input.text).trim()) {
           const message: TranscriptItem & { posted?: boolean } = {
             id: key,
             at,
@@ -384,11 +384,7 @@ export function forkPoint(file: string, event: string): string | undefined {
         if (block.type !== "tool_use") continue;
         calls.add(str(block.id));
         const name = str(block.name);
-        if (
-          name.startsWith("mcp__buzz__") &&
-          isMessageTool(name.slice("mcp__buzz__".length))
-        )
-          sends.add(str(block.id));
+        if (postsMessage(name)) sends.add(str(block.id));
       }
       if (!calls.size) last = str(entry.uuid);
       continue;

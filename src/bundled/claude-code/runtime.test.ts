@@ -4747,7 +4747,7 @@ it("copies no session across a change in the agent's protection", async () => {
   cleared();
   expect(
     await turn(mention("7"), {
-      agent: { ...f.agent, ownersAlone: async () => true },
+      agent: { ...f.agent, ownerAlone: async () => true },
     } as unknown as Partial<Delivery>),
   ).toContain("--fork-session");
   f.runtime.dispose();
@@ -4800,7 +4800,7 @@ it("starts a copy only in a chat its owner still reads alone", async () => {
       .flatMap((claude) => claude.prompts);
   // Someone joined the chat since the copy was asked for, or the host has no
   // word on it: the copy's history is not given to it.
-  for (const agent of [{ ...f.agent, ownersAlone: alone }, f.agent]) {
+  for (const agent of [{ ...f.agent, ownerAlone: alone }, f.agent]) {
     await f.deliver({ type: "mention", event: copy }, {
       agent,
     } as unknown as Partial<Delivery>);
@@ -4814,7 +4814,7 @@ it("starts a copy only in a chat its owner still reads alone", async () => {
   expect(alone).toHaveBeenCalledWith(channel);
   alone.mockResolvedValue(true);
   await f.deliver({ type: "mention", event: copy }, {
-    agent: { ...f.agent, ownersAlone: alone },
+    agent: { ...f.agent, ownerAlone: alone },
   } as unknown as Partial<Delivery>);
   await vi.waitFor(() => expect(prompts()).toHaveLength(1));
   expect(f.claudes().at(-1)?.options.args).toContain("--fork-session");

@@ -1422,9 +1422,9 @@ export class ClaudeRuntime {
       throw new Error("A session is copied to another conversation");
     const control = `${agent.key}/${to}`;
     const forks = localForks(this.storage, agent.key);
-    const taken = () =>
+    const occupied = () =>
       !!this.savedSessions(agent.key).get(to) || !!forks.get(to);
-    if (taken()) throw new Error("That conversation already has a session");
+    if (occupied()) throw new Error("That conversation already has a session");
     if (
       this.sessionState(agent, source) !== "idle" ||
       this.sessionState(agent, target) !== "idle"
@@ -1458,7 +1458,8 @@ export class ClaudeRuntime {
         throw new Error(
           "That message is not in the session's history on this computer",
         );
-      if (taken()) throw new Error("That conversation already has a session");
+      if (occupied())
+        throw new Error("That conversation already has a session");
       if (this.savedSessions(agent.key).get(from)?.id !== saved.id)
         throw new Error("The session changed. Try again.");
       await forks.set(to, { source: saved.id, at, channel: target.channelId });
@@ -2631,7 +2632,7 @@ export class ClaudeRuntime {
               // The chat was its owner's alone when the copy was asked for.
               // Its history is given only to one that still is.
               allowed: async ({ channel }: SessionFork) =>
-                !!channel && !!(await entry.handle?.ownersAlone?.(channel)),
+                !!(await entry.handle?.ownerAlone?.(channel)),
             },
           }
         : {}),

@@ -73,7 +73,7 @@ export type SavedSession = Readonly<{
 export type SessionFork = Readonly<{
   source: string;
   at: string;
-  channel?: string;
+  channel: string;
   id?: string;
   taken?: true;
 }>;
@@ -83,7 +83,7 @@ export const FORK_LOST =
 /** What a turn fails with when its conversation's copy may not start there
  * now. */
 export const FORK_SHARED =
-  "This conversation continues a copy of another session, which starts only in a Solo chat that its owner alone reads. This chat could not be confirmed as one. Try again, or start a new session here.";
+  "A copied session starts only in a Solo chat that its owner alone reads, and this chat is not confirmed as one. Remove the others from it, or start a new session here.";
 /** Said first in a copied session, whose history names the conversation it
  * was copied from. */
 export const FORK_NOTE =
@@ -201,7 +201,7 @@ type Live = {
   timer?: ReturnType<typeof setTimeout>;
   /** The binding its latest attributed turn ran with. */
   binding?: GatewayBinding;
-  /** Its session is a copy that no turn has begun in yet. */
+  /** Its process started as a copy, and no turn has ended in it yet. */
   fork?: boolean;
 };
 
@@ -507,11 +507,6 @@ export class AgentSessions {
             continue;
           return { ok: false, error: message(error), undelivered: true };
         }
-      // A copy's history reaches its conversation with its first prompt.
-      if (live.fork && !live.process.started && !(await this.allowed(key))) {
-        this.drop(key, live);
-        return { ok: false, error: FORK_SHARED, undelivered: true };
-      }
       if (attribute && !live.process.busy)
         await this.attribute(key, live, attribute);
       // Its model route chooses for a new turn only.
@@ -535,6 +530,20 @@ export class AgentSessions {
         this.stale(key, live, true)
       )
         continue;
+      // A copy's history reaches its conversation with its first prompt;
+      // one steering that prompt was already let through.
+      if (
+        live.fork &&
+        !live.process.started &&
+        !live.process.busy &&
+        !(await this.allowed(key))
+      ) {
+        // The copy it opened took nothing: the conversation has no session
+        // saved yet, for Compact or a build without copies to resume.
+        await this.options.store.delete(key);
+        this.drop(key, live);
+        return { ok: false, error: FORK_SHARED, undelivered: true };
+      }
       if (this.options.strictResume) live.submitted = true;
       const copied = !!live.fork && !live.process.started;
       const savedState = this.touch(key, live, seen, contextRoot);
@@ -677,6 +686,14 @@ export class AgentSessions {
     let live = this.live.get(key);
     const saved = this.options.store.get(key);
     if (!live && !saved) return { ok: true };
+    // A copy that has taken no prompt holds no turn of its own to compact.
+    const fork = this.options.forks?.get(key);
+    if (
+      live
+        ? live.fork && !live.process.started
+        : fork && !fork.taken && saved?.id === fork.id
+    )
+      return { ok: true };
     if (!live) {
       const opened = await this.open(key, saved?.id, 0);
       if (!("process" in opened)) return opened;
@@ -986,14 +1003,16 @@ export class AgentSessions {
     if (binding) live.binding = binding;
   }
   /** Whether the conversation's copy may still start in it. A check that
-   * fails to answer allows nothing. */
+   * fails to answer allows nothing, nor does a copy that no longer waits. */
   private async allowed(key: string) {
     const forks = this.options.forks;
-    const fork = forks?.get(key);
-    if (!fork || !forks?.allowed) return true;
+    if (!forks?.allowed) return true;
+    const fork = forks.get(key);
+    if (!fork) return false;
     try {
       return await forks.allowed(fork);
-    } catch {
+    } catch (error) {
+      console.warn("Claude could not check where a session copy starts", error);
       return false;
     }
   }
@@ -1004,9 +1023,8 @@ export class AgentSessions {
    * waits to start as one. */
   private async own(key: string, live: Live, ended: boolean) {
     const forks = this.options.forks;
-    if (!forks || !live.process.started) return;
-    const fork = forks.get(key);
-    if (!fork || fork.id !== live.process.sessionId) return;
+    const fork = forks?.get(key);
+    if (!forks || !fork || fork.id !== live.process.sessionId) return;
     if (ended) {
       await forks.delete(key);
       live.fork = false;
@@ -1026,7 +1044,9 @@ export class AgentSessions {
             // Then, not when the turn ends: quitting during the turn must
             // not copy the source again and lose it. Tried again below.
             delivered: () => {
-              void this.own(key, live, false).catch(() => {});
+              void this.own(key, live, false).catch((error) =>
+                console.warn("Claude could not keep a session copy", error),
+              );
               activity.delivered?.();
             },
           }
@@ -1036,7 +1056,7 @@ export class AgentSessions {
     this.options.onChange?.();
     const settled = await sent;
     try {
-      await this.own(key, live, settled.ok);
+      if (live.process.started) await this.own(key, live, settled.ok);
     } catch (error) {
       return { ok: false, error: message(error) };
     }
@@ -1355,7 +1375,7 @@ export function localForks(storage: AgentStore, agent: string) {
       const fork = read()[conversation];
       return typeof fork?.source === "string" &&
         typeof fork.at === "string" &&
-        (fork.channel === undefined || typeof fork.channel === "string") &&
+        typeof fork.channel === "string" &&
         (fork.taken === undefined || fork.taken === true) &&
         (fork.id === undefined || typeof fork.id === "string")
         ? fork

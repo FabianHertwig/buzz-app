@@ -3148,7 +3148,7 @@ describe("a plugin's wake", () => {
         channels: [...list.channels, channel as typeof row],
       });
     lists(solo);
-    expect(await handle?.ownersAlone?.(chat)).toBe(true);
+    expect(await handle?.ownerAlone?.(chat)).toBe(true);
     // Shared since, opened up, or only this device's word for it.
     for (const changed of [
       { members: [viewer, bot, other] },
@@ -3157,9 +3157,9 @@ describe("a plugin's wake", () => {
       { metadataCached: true },
     ]) {
       lists({ ...solo, ...changed });
-      expect(await handle?.ownersAlone?.(chat)).toBe(false);
+      expect(await handle?.ownerAlone?.(chat)).toBe(false);
     }
-    expect(await handle?.ownersAlone?.("unknown-channel")).toBe(false);
+    expect(await handle?.ownerAlone?.("unknown-channel")).toBe(false);
   });
   it("tells its run an owner mention stays quiet only where it is classed as an agent", async () => {
     const f = await setup();
