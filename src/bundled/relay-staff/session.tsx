@@ -30,6 +30,7 @@ const READ_ROUTES = new Set<StaffRequest["route"]>([
   "listFeedback",
   "getFeedback",
   "listOperators",
+  "listCommands",
   "listRestrictions",
   "listCommunities",
   "searchMembers",

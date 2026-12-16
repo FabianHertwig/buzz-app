@@ -11,14 +11,24 @@ import type {
   StaffRole,
   StaffRoleSource,
 } from "../../features/relay-staff/contract";
+import { AWAITING, proposal, useCommands } from "./Approvals";
 import { describe, useRead, useSession, useWrite } from "./session";
 import { NamesSource, Person, PeopleScope, usePeople } from "./people";
 import { containsSecretKey, Loaded, SECRET_KEY_WARNING } from "./ui";
 
-type OperatorWrite = Extract<
+type Change = Extract<
   StaffRequest,
   { route: "putOperator" } | { route: "deleteOperator" }
 >;
+type OperatorWrite =
+  | Change
+  | Extract<StaffRequest, { route: "proposeCommand" }>;
+
+/** The pubkey a roster write changes. */
+const target = (write: OperatorWrite) =>
+  write.route === "proposeCommand"
+    ? (write.command.intent as { pubkey: string }).pubkey
+    : write.pubkey;
 
 const SOURCES: Record<StaffRoleSource, string> = {
   config: "config",
@@ -45,25 +55,57 @@ export function Operators() {
   const [input, setInput] = useState("");
   const [role, setRole] = useState<StaffRole>("moderator");
   const [error, setError] = useState("");
-  /** A change to your own entry re-checks your role. */
+  const [notice, setNotice] = useState("");
+  const commands = useCommands();
+  /**
+   * A change to your own entry re-checks your role. Under dual control the
+   * relay holds the change for a second operator instead of applying it.
+   */
   const write = useWrite<OperatorWrite>("operators", (outcome, change) => {
     if (!outcome.ok) return setError(describe(outcome.failure));
+    const adds =
+      change.route === "putOperator" ||
+      (change.route === "proposeCommand" &&
+        change.command.kind === "operator_upsert");
+    if (adds) setInput("");
+    if (
+      change.route === "proposeCommand" &&
+      "status" in outcome.value &&
+      outcome.value.status === "pending"
+    ) {
+      setNotice(AWAITING);
+      return commands.reload();
+    }
     reload();
-    if (change.route === "putOperator") setInput("");
-    if (change.pubkey === context.signer) staff.reprobe(context);
+    if (target(change) === context.signer) staff.reprobe(context);
   });
-  const working = write.busy ? (write.frozen?.pubkey ?? null) : null;
-  /** Every operator change shares one write, so all controls wait for it. */
-  const busy = write.busy;
+  const working = write.busy && write.frozen ? target(write.frozen) : null;
+  /**
+   * Every operator change shares one write, so all controls wait for it, and
+   * for an unconfirmed one to be sent again or discarded.
+   */
+  const busy = write.busy || write.frozen !== null;
   const [removing, setRemoving] = useState<OperatorDto | null>(null);
   const pubkey = typedPublicKey(input);
   const secret = containsSecretKey(input);
   const keys = list.state === "ok" ? list.value.map((o) => o.pubkey) : [];
   const names = usePeople(keys);
 
-  const after = (change: OperatorWrite) => {
+  const after = (change: Change) => {
     setError("");
-    write.run(change);
+    setNotice("");
+    write.run(
+      !commands.viaCommands
+        ? change
+        : proposal(
+            change.route === "putOperator"
+              ? {
+                  kind: "operator_upsert",
+                  intent: { pubkey: change.pubkey, role: change.role },
+                }
+              : { kind: "operator_remove", intent: { pubkey: change.pubkey } },
+          ),
+    );
   };
   const add = (operators: OperatorDto[]) => {
     if (!pubkey) return;
@@ -115,10 +157,28 @@ export function Operators() {
               </div>
             </div>
           )}
-          {error && (
-            <p className="text-body-sm text-danger" role="alert">
-              {error}
+          {notice && (
+            <p className="text-body-sm" role="status">
+              {notice}
             </p>
+          )}
+          {error && (
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-body-sm text-danger" role="alert">
+                {error}
+              </p>
+              {/* An unconfirmed change keeps its command ID for the resend. */}
+              {write.frozen && !write.busy && (
+                <>
+                  <Button size="sm" onClick={() => write.run()}>
+                    Send again
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={write.discard}>
+                    Discard
+                  </Button>
+                </>
+              )}
+            </div>
           )}
           {operators.length === 0 ? (
             <p className="text-body-sm text-secondary">No staff configured.</p>

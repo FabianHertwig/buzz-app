@@ -43,7 +43,7 @@ pub(crate) enum FeedbackStatus {
     Archived,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, Copy)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Role {
     Operator,
@@ -84,6 +84,27 @@ pub(crate) enum BackfillAction {
     Resume,
     Retry,
     Validate,
+}
+
+/// The operator commands this app proposes, with the relay's intent shape
+/// (operator command API). Sent as `{"kind": ..., "intent": {...}}`.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(tag = "kind", content = "intent", rename_all = "snake_case")]
+pub(crate) enum Command {
+    OperatorUpsert { pubkey: String, role: Role },
+    OperatorRemove { pubkey: String },
+    BackfillStart { id: String },
+}
+
+impl Command {
+    fn check(&self) -> Result<()> {
+        match self {
+            Self::OperatorUpsert { pubkey, .. } | Self::OperatorRemove { pubkey } => {
+                hex64(pubkey).map(drop)
+            }
+            Self::BackfillStart { id } => backfill_id(id).map(drop),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -195,6 +216,20 @@ pub(crate) enum StaffRequest {
         id: String,
         action: BackfillAction,
         request_id: String,
+    },
+    ListCommands {},
+    /// `request_id` is the command ID: minted once per user action and
+    /// reused on every retry, so the relay replays instead of duplicating.
+    #[serde(rename_all = "camelCase")]
+    ProposeCommand {
+        request_id: String,
+        command: Command,
+    },
+    ApproveCommand {
+        id: String,
+    },
+    CancelCommand {
+        id: String,
     },
 }
 
@@ -314,6 +349,7 @@ impl StaffRequest {
                 | Self::GetMember { .. }
                 | Self::GetEvent { .. }
                 | Self::ListBackfills {}
+                | Self::ListCommands {}
         )
     }
 
@@ -323,7 +359,8 @@ impl StaffRequest {
             Self::ResolveReport { request_id, .. }
             | Self::ReopenReport { request_id, .. }
             | Self::DirectAction { request_id, .. }
-            | Self::ControlBackfill { request_id, .. } => Some(request_id),
+            | Self::ControlBackfill { request_id, .. }
+            | Self::ProposeCommand { request_id, .. } => Some(request_id),
             _ => None,
         }
     }
@@ -533,6 +570,34 @@ impl StaffRequest {
                 "POST",
                 format!("/backfills/{}/{}", backfill_id(id)?, enum_text(action)),
                 Some(json!({ "requestId": request_id })),
+                SUCCESS_CAP,
+            ),
+            Self::ListCommands {} => {
+                put("status", Some("pending".into()));
+                ("GET", "/commands".into(), None, SUCCESS_CAP)
+            }
+            Self::ProposeCommand {
+                request_id,
+                command,
+            } => {
+                command.check()?;
+                (
+                    "POST",
+                    format!("/commands/{}/propose", uuid(request_id)?),
+                    Some(serde_json::to_value(command).expect("command serializes")),
+                    SUCCESS_CAP,
+                )
+            }
+            Self::ApproveCommand { id } => (
+                "POST",
+                format!("/commands/{}/approve", uuid(id)?),
+                Some(json!({})),
+                SUCCESS_CAP,
+            ),
+            Self::CancelCommand { id } => (
+                "POST",
+                format!("/commands/{}/cancel", uuid(id)?),
+                Some(json!({})),
                 SUCCESS_CAP,
             ),
         };

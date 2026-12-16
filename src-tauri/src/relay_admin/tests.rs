@@ -2110,3 +2110,225 @@ async fn a_backfill_refusal_names_the_relays_reason() {
         "backfill pause: conflict: why. State at refusal: running"
     );
 }
+
+fn command_json(id: &str, kind: &str, intent: &str, status: &str) -> String {
+    format!(
+        r#"{{"id":"{id}","kind":"{kind}","intent":{intent},"target_community":null,"proposed_by":"{PK}","proposed_at":"2026-12-15T00:00:00Z","approved_by":null,"approved_at":null,"cancelled_by":null,"cancelled_at":null,"executed_at":null,"receipt":null,"status":"{status}","signers_required":2}}"#
+    )
+}
+
+fn propose(command: Value) -> StaffRequest {
+    request(json!({ "route": "proposeCommand", "requestId": ID, "command": command }))
+}
+
+#[test]
+fn command_routes_build_their_paths_and_bodies() {
+    let origin = Url::parse("https://admin.example").unwrap();
+    let upsert = propose(
+        json!({ "kind": "operator_upsert", "intent": { "pubkey": PK, "role": "moderator" } }),
+    )
+    .build(&origin)
+    .unwrap();
+    assert_eq!(upsert.method, "POST");
+    assert_eq!(
+        upsert.url.as_str(),
+        format!("https://admin.example/api/admin/v1/commands/{ID}/propose")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&upsert.body).unwrap(),
+        json!({ "kind": "operator_upsert", "intent": { "pubkey": PK, "role": "moderator" } })
+    );
+    let start = propose(json!({ "kind": "backfill_start", "intent": { "id": "notes" } }))
+        .build(&origin)
+        .unwrap();
+    assert_eq!(
+        start.body,
+        br#"{"intent":{"id":"notes"},"kind":"backfill_start"}"#
+    );
+    let list = request(json!({ "route": "listCommands" }))
+        .build(&origin)
+        .unwrap();
+    assert_eq!(
+        (list.method, list.url.as_str()),
+        (
+            "GET",
+            "https://admin.example/api/admin/v1/commands?status=pending"
+        )
+    );
+    for (route, verb) in [("approveCommand", "approve"), ("cancelCommand", "cancel")] {
+        let built = request(json!({ "route": route, "id": ID }))
+            .build(&origin)
+            .unwrap();
+        assert_eq!(
+            (built.method, built.url.path(), built.body.as_slice()),
+            (
+                "POST",
+                format!("/api/admin/v1/commands/{ID}/{verb}").as_str(),
+                &b"{}"[..]
+            )
+        );
+    }
+    // Bad intents and ids never leave the app; a role outside the enum never parses.
+    for bad in [
+        propose(json!({ "kind": "operator_remove", "intent": { "pubkey": "nope" } })),
+        propose(json!({ "kind": "backfill_start", "intent": { "id": "../x" } })),
+        request(
+            json!({ "route": "proposeCommand", "requestId": "1", "command": { "kind": "operator_remove", "intent": { "pubkey": PK } } }),
+        ),
+        request(json!({ "route": "approveCommand", "id": "x" })),
+    ] {
+        assert!(bad.build(&origin).is_err(), "{bad:?}");
+    }
+    assert!(serde_json::from_value::<StaffRequest>(json!({
+        "route": "proposeCommand", "requestId": ID,
+        "command": { "kind": "operator_upsert", "intent": { "pubkey": PK, "role": "owner" } },
+    }))
+    .is_err());
+}
+
+#[tokio::test]
+async fn command_answers_settle_only_when_they_echo_the_request() {
+    let remove = r#"{"pubkey":"PK"}"#.replace("PK", PK);
+    let other = "1f5b8f2e-3c1a-4c7e-9a43-2b6f0d1e9a11";
+    let list = format!(
+        r#"{{"signers":2,"commands":[{}]}}"#,
+        command_json(other, "signer_mode", r#"{"signers":1}"#, "pending")
+    );
+    let cases: Vec<(StaffRequest, String, bool)> = vec![
+        (request(json!({ "route": "listCommands" })), list, true),
+        (
+            request(json!({ "route": "listCommands" })),
+            r#"{"signers":3,"commands":[]}"#.into(),
+            false,
+        ),
+        (
+            propose(json!({ "kind": "operator_remove", "intent": { "pubkey": PK } })),
+            command_json(ID, "operator_remove", &remove, "pending"),
+            true,
+        ),
+        (
+            propose(json!({ "kind": "operator_remove", "intent": { "pubkey": PK } })),
+            command_json(ID, "operator_remove", &remove, "executed"),
+            true,
+        ),
+        // A different id, kind or intent is not this proposal's answer.
+        (
+            propose(json!({ "kind": "operator_remove", "intent": { "pubkey": PK } })),
+            command_json(other, "operator_remove", &remove, "pending"),
+            false,
+        ),
+        (
+            propose(
+                json!({ "kind": "operator_upsert", "intent": { "pubkey": PK, "role": "operator" } }),
+            ),
+            command_json(ID, "operator_remove", &remove, "pending"),
+            false,
+        ),
+        (
+            request(json!({ "route": "approveCommand", "id": ID })),
+            command_json(ID, "operator_remove", &remove, "executed"),
+            true,
+        ),
+        (
+            request(json!({ "route": "approveCommand", "id": ID })),
+            command_json(ID, "operator_remove", &remove, "pending"),
+            false,
+        ),
+        (
+            request(json!({ "route": "cancelCommand", "id": ID })),
+            command_json(ID, "operator_remove", &remove, "cancelled"),
+            true,
+        ),
+        (
+            request(json!({ "route": "cancelCommand", "id": ID })),
+            command_json(ID, "operator_remove", &remove, "executed"),
+            false,
+        ),
+    ];
+    let fixture = fixture(
+        cases
+            .iter()
+            .map(|(_, body, _)| reply("200 OK", "application/json", body))
+            .collect(),
+    )
+    .await;
+    let net = net(&fixture, vec![lo(); cases.len()]);
+    let host = IdentityHost::fixture();
+    for (req, body, ok) in &cases {
+        let result = run(&net, &host, &fixture, req).await;
+        assert_eq!(result.is_ok(), *ok, "{req:?} {body}");
+        if let Err(failure) = result {
+            assert_eq!(failure.category, Category::Ambiguous);
+        }
+    }
+}
+
+#[tokio::test]
+async fn command_refusals_and_dual_control_are_definite_rejections() {
+    let flat = |code: &str| {
+        reply(
+            "409 Conflict",
+            "application/json",
+            &format!(r#"{{"error":"{code}","message":"m {code}"}}"#),
+        )
+    };
+    let approve = request(json!({ "route": "approveCommand", "id": ID }));
+    let put = request(json!({ "route": "putOperator", "pubkey": PK, "role": "moderator" }));
+    let start = request(
+        json!({ "route": "controlBackfill", "id": "notes", "action": "start", "requestId": ID }),
+    );
+    let pause = request(
+        json!({ "route": "controlBackfill", "id": "notes", "action": "pause", "requestId": ID }),
+    );
+    let cases: Vec<(&StaffRequest, Reply, Category, Option<&str>)> = vec![
+        (
+            &approve,
+            flat("same_signer"),
+            Category::Rejected,
+            Some("same_signer"),
+        ),
+        (
+            &approve,
+            flat("cancelled"),
+            Category::Rejected,
+            Some("cancelled"),
+        ),
+        (
+            &approve,
+            beta_error("409 Conflict", "backfill_conflict", false),
+            Category::Rejected,
+            Some("backfill_conflict"),
+        ),
+        (
+            &put,
+            flat("dual_control_required"),
+            Category::Rejected,
+            Some("dual_control_required"),
+        ),
+        (
+            &start,
+            flat("dual_control_required"),
+            Category::Rejected,
+            Some("dual_control_required"),
+        ),
+        // Only the dual-control code, and only where the relay sends it.
+        (&put, flat("conflict"), Category::Ambiguous, None),
+        (
+            &pause,
+            flat("dual_control_required"),
+            Category::Ambiguous,
+            None,
+        ),
+    ];
+    let fixture = fixture(cases.iter().map(|(_, r, _, _)| r.clone()).collect()).await;
+    let net = net(&fixture, vec![lo(); cases.len()]);
+    let host = IdentityHost::fixture();
+    for (req, _, category, code) in &cases {
+        let failure = run(&net, &host, &fixture, req).await.unwrap_err();
+        assert_eq!(
+            (failure.category, failure.code.as_deref()),
+            (*category, *code),
+            "{req:?}"
+        );
+    }
+}

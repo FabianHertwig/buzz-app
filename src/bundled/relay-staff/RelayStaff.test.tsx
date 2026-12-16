@@ -151,6 +151,8 @@ beforeEach(() => {
   saved = [];
   routes = {
     probe: () => probe(),
+    // An older relay without the command API keeps the direct routes.
+    listCommands: () => routeMissing,
     listReports: () => ok([]),
     listFeedback: () => ok([]),
     listCommunities: () =>
@@ -1728,6 +1730,102 @@ it("adds staff by a pasted nostr: npub as its hex key", async () => {
   expect(sent("putOperator")[0]).toMatchObject({ pubkey: member });
 });
 
+const pendingCommand = (patch: Record<string, unknown> = {}) => ({
+  id: "0f5b8f2e-3c1a-4c7e-9a43-2b6f0d1e9a11",
+  kind: "operator_upsert",
+  intent: { pubkey: member, role: "moderator" },
+  target_community: null,
+  proposed_by: signer,
+  proposed_at: "2026-12-15T00:00:00Z",
+  approved_by: null,
+  approved_at: null,
+  cancelled_by: null,
+  cancelled_at: null,
+  executed_at: null,
+  receipt: null,
+  status: "pending",
+  signers_required: 2,
+  ...patch,
+});
+
+it("under dual control a staff change is proposed and waits for a second operator", async () => {
+  routes.probe = () => probe({ role: "operator", canStaff: true });
+  routes.listOperators = () => ok([]);
+  routes.listCommands = () => ok({ signers: 2, commands: [] });
+  routes.proposeCommand = () => ok(pendingCommand());
+  mount();
+  fireEvent.click(await screen.findByRole("tab", { name: "Staff" }));
+  fireEvent.change(await screen.findByLabelText("Public key"), {
+    target: { value: member },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  await screen.findByText(/runs once a second operator approves/);
+  expect(sent("putOperator")).toHaveLength(0);
+  const [proposed] = sent("proposeCommand") as Extract<
+    StaffRequest,
+    { route: "proposeCommand" }
+  >[];
+  expect(proposed?.command).toEqual({
+    kind: "operator_upsert",
+    intent: { pubkey: member, role: "moderator" },
+  });
+  expect(proposed?.requestId).toMatch(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  );
+});
+
+it("an unconfirmed proposal is sent again with the same command id", async () => {
+  routes.probe = () => probe({ role: "operator", canStaff: true });
+  routes.listOperators = () => ok([]);
+  routes.listCommands = () => ok({ signers: 2, commands: [] });
+  routes.proposeCommand = () =>
+    fail({ category: "ambiguous", status: 502, message: "" });
+  mount();
+  fireEvent.click(await screen.findByRole("tab", { name: "Staff" }));
+  fireEvent.change(await screen.findByLabelText("Public key"), {
+    target: { value: member },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  routes.proposeCommand = () => ok(pendingCommand({ status: "executed" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Send again" }));
+  await waitFor(() => expect(sent("proposeCommand")).toHaveLength(2));
+  const [a, b] = sent("proposeCommand") as Extract<
+    StaffRequest,
+    { route: "proposeCommand" }
+  >[];
+  expect(b?.requestId).toBe(a?.requestId);
+});
+
+it("Approvals lists pending commands; only another operator's can be approved", async () => {
+  const other = "c".repeat(64);
+  const theirs = pendingCommand({
+    id: "1f5b8f2e-3c1a-4c7e-9a43-2b6f0d1e9a11",
+    kind: "backfill_start",
+    intent: { id: "notes" },
+    proposed_by: other,
+  });
+  routes.probe = () => probe({ role: "operator", canStaff: true });
+  routes.listCommands = () =>
+    ok({ signers: 2, commands: [pendingCommand(), theirs] });
+  routes.approveCommand = () => ok({ ...theirs, status: "executed" });
+  routes.cancelCommand = () =>
+    fail({ code: "same_signer", status: 409, message: "nope" });
+  mount();
+  fireEvent.click(await screen.findByRole("tab", { name: "Approvals" }));
+  expect(await screen.findByText("Start backfill notes")).toBeInTheDocument();
+  expect(screen.getByText("Set staff role")).toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: /^Approve Make .* moderator$/ }),
+  ).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Approve Start backfill notes" }),
+  );
+  await screen.findByText("Approved and run.");
+  expect(sent("approveCommand")).toEqual([
+    { route: "approveCommand", id: theirs.id },
+  ]);
+});
+
 it("operator changes without a request id start fresh each time", async () => {
   routes.probe = () => probe({ role: "operator", canStaff: true });
   routes.listOperators = () => ok([]);
@@ -2410,6 +2508,7 @@ it("opening Settings sends one probe and shows each role its entries before any 
     "Communities",
     "Staff",
     "Backfills",
+    "Approvals",
   ]);
   expect(sent("probe")).toHaveLength(1);
   for (const card of cards(operator, (node) => node))

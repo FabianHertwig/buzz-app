@@ -1,11 +1,13 @@
 import { useState } from "react";
 import {
   ChatCircleIcon,
+  CheckCircleIcon,
   FlagIcon,
   GlobeIcon,
   ShieldIcon,
   WrenchIcon,
 } from "../../shared/design-system/icons";
+import { Approvals } from "./Approvals";
 import { Backfills } from "./Backfills";
 import { CommunityPage, Communities } from "./Communities";
 import { DirectActionsProvider } from "./DirectActions";
@@ -41,6 +43,11 @@ export const SCREENS = {
     icon: WrenchIcon,
     subtitle: "Run and check data backfills on",
   },
+  approvals: {
+    title: "Approvals",
+    icon: CheckCircleIcon,
+    subtitle: "Approve or cancel operator commands waiting on",
+  },
 };
 export type Screen = keyof typeof SCREENS;
 
@@ -73,6 +80,7 @@ export function Console({ screen }: { screen: Screen }) {
             )}
             {screen === "staff" && isOperator && <Operators />}
             {screen === "backfills" && isOperator && <Backfills />}
+            {screen === "approvals" && isOperator && <Approvals />}
           </>
         )}
       </DirectActionsProvider>

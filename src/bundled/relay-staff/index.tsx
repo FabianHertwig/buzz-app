@@ -8,7 +8,7 @@ import { ProfilesContext } from "./people";
 import { RelayStaff } from "./RelayStaff";
 import type { Staff } from "./staff";
 
-const OPERATOR_SCREENS = new Set<Screen>(["staff", "backfills"]);
+const OPERATOR_SCREENS = new Set<Screen>(["staff", "backfills", "approvals"]);
 
 /** The Settings group for every relay-wide staff entry. */
 export const GROUP = "Moderation";
@@ -24,8 +24,8 @@ export const apply: PluginModule["apply"] = (ctx) => {
 
 /**
  * One Settings entry per screen, all sharing `staff`, so a held write and its
- * request id outlive moving between entries. Staff and Backfills are for
- * operators only.
+ * request id outlive moving between entries. Staff, Backfills and
+ * Approvals are for operators only.
  */
 export function cards(
   staff: Staff,

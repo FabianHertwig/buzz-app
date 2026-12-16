@@ -247,6 +247,100 @@ export type BackfillControlDto = {
 };
 
 /**
+ * An operator command this app proposes, as the relay's command API takes it
+ * (`{ kind, intent }`). Under dual control (`signers: 2`) the relay holds it
+ * until a second operator approves; with one signer it runs on propose.
+ */
+export type CommandProposal =
+  | { kind: "operator_upsert"; intent: { pubkey: string; role: StaffRole } }
+  | { kind: "operator_remove"; intent: { pubkey: string } }
+  | { kind: "backfill_start"; intent: { id: string } };
+
+/**
+ * A command as the relay returns it. snake_case, unlike the admin DTOs.
+ * `kind` stays open: other operators' tools propose kinds this app doesn't.
+ */
+export type CommandDto = {
+  id: string;
+  kind: string;
+  intent: Record<string, unknown>;
+  target_community: string | null;
+  proposed_by: string;
+  proposed_at: string;
+  approved_by: string | null;
+  approved_at: string | null;
+  cancelled_by: string | null;
+  cancelled_at: string | null;
+  executed_at: string | null;
+  receipt: unknown;
+  status: "pending" | "executed" | "cancelled";
+  signers_required: number;
+};
+
+export type CommandListDto = { signers: 1 | 2; commands: CommandDto[] };
+
+const KIND_LABELS: Record<string, string> = {
+  operator_upsert: "Set staff role",
+  operator_remove: "Remove staff",
+  service_operator_grant: "Grant service operator",
+  service_operator_revoke: "Revoke service operator",
+  signer_mode: "Change approval mode",
+  backfill_start: "Start backfill",
+  nip_fi_policy: "Change NIP-FI policy",
+  membership_policy: "Change membership policy",
+  community_transfer: "Transfer community",
+  community_deletion_approve: "Delete community",
+  user_deletion_approve: "Delete user",
+  channel_rename: "Rename channel",
+};
+
+/** A readable name for a command kind; unknown kinds show as sent. */
+export function commandLabel(kind: string) {
+  return KIND_LABELS[kind] ?? kind;
+}
+
+const str = (value: unknown) => (typeof value === "string" ? value : null);
+
+/**
+ * One line naming what a command will do. `name` renders a pubkey (a display
+ * name or short npub). Kinds without a known intent fall back to its JSON.
+ */
+export function commandSummary(
+  command: Pick<CommandDto, "kind" | "intent">,
+  name: (pubkey: string) => string = (pubkey) => pubkey,
+) {
+  const intent = command.intent ?? {};
+  const pubkey = str(intent.pubkey);
+  switch (command.kind) {
+    case "operator_upsert":
+      if (pubkey && str(intent.role))
+        return `Make ${name(pubkey)} ${String(intent.role)}`;
+      break;
+    case "operator_remove":
+      if (pubkey) return `Remove ${name(pubkey)} from staff`;
+      break;
+    case "service_operator_grant":
+      if (pubkey) return `Make ${name(pubkey)} a service operator`;
+      break;
+    case "service_operator_revoke":
+      if (pubkey) return `Remove ${name(pubkey)} as a service operator`;
+      break;
+    case "signer_mode":
+      if (intent.signers === 1) return "Let one operator act alone";
+      if (intent.signers === 2) return "Require a second operator's approval";
+      break;
+    case "backfill_start":
+      if (str(intent.id)) return `Start backfill ${String(intent.id)}`;
+      break;
+    case "channel_rename":
+      if (str(intent.new_name))
+        return `Rename "${String(intent.expected_name)}" to "${String(intent.new_name)}" on ${String(intent.community_host)}`;
+      break;
+  }
+  return JSON.stringify(intent);
+}
+
+/**
  * What a request is bound to. Native code refuses to send (`notSent`) unless
  * the signed-in identity is `signer` and a fresh discovery on `relay` still
  * advertises `origin`. A retry reuses the same context; it never retargets.
@@ -336,7 +430,16 @@ export type StaffRequest =
       id: string;
       action: BackfillAction;
       requestId: string;
-    };
+    }
+  | { route: "listCommands" }
+  | {
+      route: "proposeCommand";
+      /** The command ID: a UUID v4 per user action, reused on every retry. */
+      requestId: string;
+      command: CommandProposal;
+    }
+  | { route: "approveCommand"; id: string }
+  | { route: "cancelCommand"; id: string };
 
 export type StaffResults = {
   probe: ProbeDto;
@@ -360,6 +463,10 @@ export type StaffResults = {
   getEvent: EventPreviewDto;
   listBackfills: { backfills: BackfillDto[] };
   controlBackfill: BackfillControlDto;
+  listCommands: CommandListDto;
+  proposeCommand: CommandDto;
+  approveCommand: CommandDto;
+  cancelCommand: CommandDto;
 };
 
 /**

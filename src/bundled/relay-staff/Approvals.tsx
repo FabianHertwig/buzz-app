@@ -1,0 +1,206 @@
+import { useState } from "react";
+import { Badge } from "../../shared/design-system/ui/Badge";
+import { Button } from "../../shared/design-system/ui/Button";
+import { PreferenceRow } from "../../shared/design-system/ui/PreferenceRow";
+import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
+import {
+  commandLabel,
+  commandSummary,
+  unsupported,
+  type CommandDto,
+  type CommandProposal,
+  type StaffRequest,
+} from "../../features/relay-staff/contract";
+import { describe, useRead, useSession, useWrite } from "./session";
+import { NamesSource, Person, PeopleScope, usePeople } from "./people";
+import { Loaded, time } from "./ui";
+
+export type Proposal = Extract<StaffRequest, { route: "proposeCommand" }>;
+type Decision = Extract<
+  StaffRequest,
+  { route: "approveCommand" } | { route: "cancelCommand" }
+>;
+
+/** A fresh proposal: one command ID per user action. */
+export const proposal = (command: CommandProposal): Proposal => ({
+  route: "proposeCommand",
+  requestId: crypto.randomUUID(),
+  command,
+});
+
+export const AWAITING =
+  "Proposed. It runs once a second operator approves it in Approvals.";
+
+/**
+ * The pending operator commands and the relay's signer mode. `viaCommands`
+ * is false only when the relay lacks the command API, so older relays keep
+ * the direct roster and backfill routes.
+ */
+export function useCommands() {
+  const { context } = useSession();
+  const [list, reload] = useRead({ route: "listCommands" }, [context]);
+  const viaCommands = !(list.state === "failed" && unsupported(list.failure));
+  return { list, reload, viaCommands };
+}
+
+/** Pending operator commands, each with Approve and Cancel. */
+export function Approvals() {
+  const { context, staff, canMutate } = useSession();
+  const { list, reload } = useCommands();
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const write = useWrite<Decision>("commands", (outcome, sent) => {
+    reload();
+    if (!outcome.ok) return setError(describe(outcome.failure));
+    setNotice(
+      sent.route === "approveCommand" ? "Approved and run." : "Cancelled.",
+    );
+    if (outcome.value.intent?.pubkey === context.signer) staff.reprobe(context);
+  });
+  const keys =
+    list.state === "ok"
+      ? list.value.commands.flatMap((c) =>
+          typeof c.intent?.pubkey === "string"
+            ? [c.proposed_by, c.intent.pubkey]
+            : [c.proposed_by],
+        )
+      : [];
+  const names = usePeople(keys);
+  const decide = (route: Decision["route"], id: string) => {
+    setError("");
+    setNotice("");
+    write.run({ route, id });
+  };
+
+  return (
+    <Loaded
+      read={list}
+      onRetry={reload}
+      unsupportedText="This relay doesn't support operator approvals yet."
+    >
+      {({ signers, commands }) => (
+        <div className="flex flex-col gap-4">
+          <div className="flex items-center gap-2">
+            <p className="flex-1 text-body-sm text-secondary">
+              {signers === 2
+                ? "Staff changes and backfill starts need a second operator's approval."
+                : "Operators act alone on this relay; commands run when proposed."}
+            </p>
+            <Button size="sm" variant="ghost" onClick={reload}>
+              Refresh
+            </Button>
+          </div>
+          {notice && (
+            <p className="text-body-sm" role="status">
+              {notice}
+            </p>
+          )}
+          {error && (
+            <p className="text-body-sm text-danger" role="alert">
+              {error}
+            </p>
+          )}
+          {commands.length === 0 ? (
+            <p className="text-body-sm text-secondary">
+              Nothing is waiting for approval.
+            </p>
+          ) : (
+            <PeopleScope people={names}>
+              <NamesSource />
+              <ul className="flex flex-col gap-4">
+                {commands.map((command) => (
+                  <Pending
+                    key={command.id}
+                    command={command}
+                    summary={commandSummary(command, names.text)}
+                    mine={command.proposed_by === context.signer}
+                    canMutate={canMutate}
+                    working={
+                      write.busy && write.frozen?.id === command.id
+                        ? write.frozen.route
+                        : null
+                    }
+                    busy={write.busy}
+                    onDecide={(route) => decide(route, command.id)}
+                  />
+                ))}
+              </ul>
+            </PeopleScope>
+          )}
+        </div>
+      )}
+    </Loaded>
+  );
+}
+
+function Pending({
+  command,
+  summary,
+  mine,
+  canMutate,
+  working,
+  busy,
+  onDecide,
+}: {
+  command: CommandDto;
+  summary: string;
+  mine: boolean;
+  canMutate: boolean;
+  working: Decision["route"] | null;
+  busy: boolean;
+  onDecide(route: Decision["route"]): void;
+}) {
+  return (
+    <li>
+      <SettingsGroup>
+        <PreferenceRow
+          title={
+            <span className="flex flex-wrap items-center gap-2">
+              <Badge>{commandLabel(command.kind)}</Badge>
+              <span>{summary}</span>
+            </span>
+          }
+          subtitle={`Proposed ${time(command.proposed_at)}`}
+          trailing={
+            canMutate && (
+              <span className="flex items-center gap-1">
+                <Button
+                  size="sm"
+                  variant="prominent"
+                  aria-label={`Approve ${summary}`}
+                  disabled={mine || busy}
+                  focusableWhenDisabled={mine || undefined}
+                  title={
+                    mine
+                      ? "You proposed this. Another operator must approve it."
+                      : undefined
+                  }
+                  loading={working === "approveCommand"}
+                  onClick={() => onDecide("approveCommand")}
+                >
+                  Approve
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-label={`Cancel ${summary}`}
+                  disabled={busy}
+                  loading={working === "cancelCommand"}
+                  onClick={() => onDecide("cancelCommand")}
+                >
+                  Cancel
+                </Button>
+              </span>
+            )
+          }
+        />
+        <div className="py-2 text-body-sm">
+          <Person
+            pubkey={command.proposed_by}
+            detail={mine ? "you, proposer" : "proposer"}
+          />
+        </div>
+      </SettingsGroup>
+    </li>
+  );
+}
