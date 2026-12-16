@@ -1126,8 +1126,10 @@ export function createOutbox(
         delete attempt.held;
         if (closed || signal.aborted || !find(id)) return;
       }
+      // Past the age limit the host only reads the event back, so the checks
+      // for a new publication do not apply.
       const prepare = () =>
-        preparePublish
+        preparePublish && !tooOld()
           ? profiling.measureAsync("send.prepare", id, () =>
               Promise.race([preparePublish(signed, signal, waits), aborted]),
             )

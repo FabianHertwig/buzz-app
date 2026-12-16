@@ -339,12 +339,9 @@ export function NewMessage({
     pending && session.directMessages.delivery(pending.id) === "failed";
   const locked = !ready || !!busy || (!!pending && !failed);
   const keeping = { session, scope, channel: draftChannel };
-  const refused = pending
-    ? operations.find((item) => item.event.id === pending?.id)
-    : undefined;
-  // One release per send for this page and its restore, which both await. A
-  // failed one is forgotten, so a later Retry can release it.
-  const releasing = useRef<{ id: string; work: Promise<boolean> }>(undefined);
+  // One release per send for this page, which restore and Retry both await.
+  // A failed one is forgotten, so a later Retry can release it.
+  const releasing = useRef<{ id: string; work: Promise<void> }>(undefined);
   const releaseOnce = useCallback(
     (
       outbox: Outbox,
@@ -359,9 +356,13 @@ export function NewMessage({
         item,
         saved,
       ).then(
-        (removed) => {
+        ({ removed, kept }) => {
           if (removed) setReleased(true);
-          return removed;
+          // The composer reads its draft once, so show the one kept here.
+          if (kept && draftKeyFor(saved.people) === shownKey.current) {
+            setRestoredDraft(undefined);
+            setDraftRevision((revision) => revision + 1);
+          }
         },
         (reason) => {
           if (releasing.current?.work === work) releasing.current = undefined;
@@ -373,23 +374,6 @@ export function NewMessage({
     },
     [session, scope, draftChannel],
   );
-  // A Retry the host refuses as too old and not found releases the send.
-  useEffect(() => {
-    if (
-      !ready ||
-      busy ||
-      !outbox ||
-      !pending ||
-      !refused ||
-      !refusedNewMessage(refused) ||
-      releasing.current?.id === refused.event.id
-    )
-      return;
-    void releaseOnce(outbox, refused, pending).then(
-      () => setError(""),
-      () => {},
-    );
-  }, [ready, busy, outbox, pending, refused, releaseOnce]);
   // Attaching saves no text, so files alone get a record of their own, or
   // Drafts & sent would not list the draft.
   const addressed = draftFor.length > 0;
@@ -466,44 +450,40 @@ export function NewMessage({
         const held = () =>
           outbox?.snapshot().find((item) => item.event.id === saved?.id);
         // Past the relay's age limit a retry only reads the send back, so
-        // one attempt settles whether it was delivered.
+        // one fresh attempt settles whether it was delivered; a refusal saved
+        // earlier is never taken on trust.
         const item = held();
         if (
           saved &&
+          outbox &&
           item?.delivery === "unknown" &&
-          pastRelayAgeLimit(item.event) &&
-          !refusedNewMessage(item)
+          pastRelayAgeLimit(item.event)
         ) {
+          const sent = saved;
           const confirming = new AbortController();
           attempt.current = confirming;
           try {
             await session.directMessages.delivered(
-              saved.id,
-              saved.channelId,
+              sent.id,
+              sent.channelId,
               confirming.signal,
             );
-            await finish(session, scope, saved, draftKeyFor(saved.people));
+            await finish(session, scope, sent, draftKeyFor(sent.people), true);
             saved = undefined;
             // The page opens on a new message, never on the one delivered.
             setRecipients([]);
             setDraftFor([]);
           } catch {
-            /* Unanswered, it stays held; refused, it is released below. */
+            // Refused as too old and not found, it can never be confirmed or
+            // sent, so it never holds the page; unanswered, it stays held.
+            const refused = held();
+            if (refused && refusedNewMessage(refused))
+              await releaseOnce(outbox, refused, sent).catch(() => {});
+            if (active) saved = recovered(outbox.snapshot(), session.viewer);
           } finally {
             if (attempt.current === confirming) attempt.current = null;
           }
           if (!active) return;
-        }
-        // A send that can never be confirmed or sent never holds the page.
-        const refused = held();
-        if (saved && outbox && refused && refusedNewMessage(refused)) {
-          try {
-            await releaseOnce(outbox, refused, saved);
-          } catch {
-            /* It stays held with Retry, unless another window took it. */
-          }
-          if (!active) return;
-          saved = recovered(outbox.snapshot(), session.viewer);
         }
         if (saved) {
           const editable =
@@ -773,6 +753,15 @@ export function NewMessage({
             ? reason.message
             : "Could not send your message. Try again.",
         );
+      // This Retry's read-back refused it as too old and not found.
+      const refused = outbox
+        ?.snapshot()
+        .find((item) => item.event.id === pending?.id);
+      if (outbox && pending && refused && refusedNewMessage(refused))
+        void releaseOnce(outbox, refused, pending).then(
+          () => setError(""),
+          () => {},
+        );
     } finally {
       if (!controller.signal.aborted) setBusy(undefined);
       if (attempt.current === controller) attempt.current = null;
@@ -1010,6 +999,8 @@ async function finish(
   scope: string,
   current: Pending,
   draftKey: string,
+  /** Keep a draft edited since the send, which a restore may find. */
+  onlyAsSent = false,
 ) {
   if (current.workspace) {
     // Placement can recover through the sidebar without repeating delivery.
@@ -1021,22 +1012,31 @@ async function finish(
       .setStar(current.channelId, true)
       .catch(() => {});
   }
+  const edited =
+    onlyAsSent &&
+    !sameDraft(
+      mentionDraft(readView<unknown>(scope, draftKey, null)),
+      current.draft,
+    );
+  if (!edited) clearView(scope, draftKey, `${draftKey}:files`);
   clearView(
     scope,
-    draftKey,
-    `${draftKey}:files`,
     "direct-message:pending",
     "direct-message:recipients",
     NEW_MESSAGE_DRAFT_FOR,
   );
   await session.outbox?.acknowledge(current.id);
 }
+/** Whether two drafts say the same, chat links included. */
+const sameDraft = (a: MentionDraft, b: MentionDraft) =>
+  JSON.stringify(mentionDraft(restoreChatLinks(a))) ===
+  JSON.stringify(mentionDraft(restoreChatLinks(b)));
 /** Releases a refused send: under the outbox's lock, once the stored entry
  * is verified as still this refused send, keeps it as the draft to its
  * recipients and removes it as its owner. Removal never unsends it: the
- * relay has no copy to undo. When removal fails, the kept draft is undone
- * unless it has changed since. False when another window already removed
- * the entry. */
+ * relay has no copy to undo. When removal fails, a draft it wrote is undone
+ * unless it has changed since. `removed` is false when another window
+ * already removed the entry; `kept` says it wrote the draft's text. */
 async function release(
   keeping: Keeping,
   outbox: Outbox,
@@ -1048,7 +1048,7 @@ async function release(
   if (!recovery) throw new Error("The message has no recovery to release.");
   const own = draftKeyFor(saved.people);
   let removed = false;
-  // The draft this window kept, as saved, if it kept one.
+  // The draft this window wrote, as saved, if it wrote one.
   let kept: string | undefined;
   try {
     await outbox.dismiss(item.event.id, recovery, (stored) => {
@@ -1065,37 +1065,51 @@ async function release(
     }
     throw reason;
   }
-  return removed;
+  return { removed, kept: kept !== undefined };
 }
-/** Saves `saved` as the draft at `own` when none is there, and returns it as
- * stored. Files this session cannot attach are left out, so the text is kept
- * alone. A failure leaves nothing behind. */
+/** Makes `saved` the draft at `own` with its files, unless a newer draft is
+ * there, and returns its text as stored when it wrote it. Files this session
+ * cannot attach are left out, so the text is kept alone; files it can attach
+ * must be saved, or it throws and the outbox stays their one durable copy. A
+ * failure leaves no text it wrote. */
 function keepDraft(
   keeping: Keeping,
   own: string,
   saved: Pick<Pending, "draft" | "attachments">,
 ) {
   const { scope, session } = keeping;
-  if (written(keeping, own)) return undefined;
+  const text = mentionDraft(readView<unknown>(scope, own, null));
+  const writing = !hasDraftContent(text);
+  // Text edited since the send wins, and its files with it.
+  if (!writing && !sameDraft(text, saved.draft)) return undefined;
   const uploads = imetaAttachments(saved.attachments);
   try {
     if (session.attachments && uploads.length <= MAX_ATTACHMENT_FILES) {
       const files = keptFiles(keeping, own);
       for (const upload of uploads) files.addUploaded(upload);
-      // A failed save keeps the files only in memory; the outbox stays
-      // their one durable copy.
+      // A failed save keeps files only in memory. The draft holds each
+      // address once, as it adds them.
       const stored = readView<unknown>(scope, `${own}:files`, []);
-      if (!Array.isArray(stored) || stored.length !== uploads.length)
+      const addresses = new Set(
+        Array.isArray(stored)
+          ? stored.map((file: { url?: unknown } | null) => file?.url)
+          : [],
+      );
+      if (!uploads.every((upload) => addresses.has(upload.url)))
         throw new Error("The draft's files could not be kept.");
     }
-    if (!writeView(scope, own, saved.draft))
+    if (writing && !writeView(scope, own, saved.draft))
       throw new Error("The draft could not be kept.");
   } catch (reason) {
-    clearView(scope, own, `${own}:files`);
-    clearAttachmentDraft(session, `${scope}:${own}`);
+    if (writing) {
+      clearView(scope, own, `${own}:files`);
+      clearAttachmentDraft(session, `${scope}:${own}`);
+    }
     throw reason;
   }
-  return JSON.stringify(readView<unknown>(scope, own, null));
+  return writing
+    ? JSON.stringify(readView<unknown>(scope, own, null))
+    : undefined;
 }
 const empty: readonly never[] = [];
 const emptySnapshot = () => empty;

@@ -2139,3 +2139,39 @@ it.each([
     expect(authRefusal(error)).toBe(words);
   },
 );
+
+it("reads an aged retry back without the checks for a new publication", async () => {
+  const storage = memoryStorage();
+  const event = signed(viewer, {
+    kind: 9,
+    content: "Mentions an agent since removed",
+    tags: [["h", "c"]],
+    created_at: Math.floor(Date.now() / 1000) - 60 * 60,
+  });
+  await storage.save([
+    { event, signed: event, delivery: "unknown", error: "Receipt lost" },
+  ]);
+  const preparePublish = vi.fn(async () => {
+    throw new Error("A mentioned agent is no longer in this conversation");
+  });
+  const publish = vi.fn(async (_event: RelayEvent, _signal: AbortSignal) => "");
+  const { outbox } = createOutbox(
+    viewer.pubkey,
+    {
+      kinds: [9],
+      sign: async (template) => signed(viewer, template),
+      publish,
+    },
+    storage,
+    { preparePublish },
+  );
+  await outbox.ready();
+  outbox.retry(event.id);
+  await vi.waitFor(() =>
+    expect(
+      outbox.snapshot().find((item) => item.event.id === event.id)?.delivery,
+    ).toBe("accepted"),
+  );
+  expect(preparePublish).not.toHaveBeenCalled();
+  expect(publish.mock.calls[0]?.[0].id).toBe(event.id);
+});

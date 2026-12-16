@@ -312,6 +312,8 @@ it("control: restored signed unknown retry rejects a removed member without re-s
   const viewer = keypair(),
     relay = keypair(),
     agent = keypair();
+  // Within the relay's age limit, where a retry publishes; past it, the
+  // host only reads the event back.
   const event = signed(viewer, {
     kind: 9,
     content: "@Agent",
@@ -319,6 +321,7 @@ it("control: restored signed unknown retry rejects a removed member without re-s
       ["h", "c"],
       ["p", agent.pubkey],
     ],
+    created_at: Math.floor(Date.now() / 1000),
   });
   const h = setup({
     viewer,

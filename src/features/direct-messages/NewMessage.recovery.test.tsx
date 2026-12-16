@@ -539,6 +539,8 @@ it("frees New message on upgrade from a first send refused as too old, keeping i
           : item,
       ),
   );
+  // The relay still does not have it, so the host's read-back refuses it.
+  t.publish.mockRejectedValue(new PublishRejected(OLD_EVENT_NOT_FOUND));
   const owner = t.create();
   const fresh = t.mount(owner, undefined, undefined, { to: [], at: 1 });
   await waitFor(() =>
@@ -549,7 +551,9 @@ it("frees New message on upgrade from a first send refused as too old, keeping i
     screen.queryByRole("button", { name: "Remove Avery" }),
   ).not.toBeInTheDocument();
   expect(screen.getByRole("textbox")).toHaveProperty("value", "");
-  expect(t.publish).toHaveBeenCalledOnce();
+  // Only the read-back of the same event, never a new one.
+  expect(t.publish).toHaveBeenCalledTimes(2);
+  expect(t.publish.mock.calls[1]?.[0]).toEqual(t.publish.mock.calls[0]?.[0]);
   fresh.unmount();
   t.mount(owner, undefined, undefined, { to: [other.pubkey], at: 2 });
   await waitFor(() =>
@@ -558,9 +562,10 @@ it("frees New message on upgrade from a first send refused as too old, keeping i
     ),
   );
   expect(screen.getByRole("button", { name: "Remove Avery" })).toBeEnabled();
+  t.publish.mockResolvedValue();
   await t.user.click(send());
   await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
-  expect(t.publish.mock.calls[1]?.[0].id).not.toBe(
+  expect(t.publish.mock.calls[2]?.[0].id).not.toBe(
     t.publish.mock.calls[0]?.[0].id,
   );
 });
@@ -640,6 +645,8 @@ async function stuck(t: ReturnType<typeof setup>) {
           : item,
       ),
   );
+  // The relay still does not have it, so the host's read-back refuses it.
+  t.publish.mockRejectedValue(new PublishRejected(OLD_EVENT_NOT_FOUND));
 }
 
 it("leaves a refused send another window already completed, without bringing its text back", async () => {
@@ -710,6 +717,44 @@ it("opens a New DM choice fresh over a refused send released once its outbox loa
     mentionDraft(readView(scope, `direct-message:draft:${other.pubkey}`, null))
       .text,
   ).toBe("Newer saved draft");
+});
+
+it("confirms a send whose saved refusal says too old when the relay has it, keeping a newer edit", async () => {
+  const t = setup();
+  await stuck(t);
+  // Edited since the send, and the relay has the original after all.
+  const own = `direct-message:draft:${other.pubkey}`;
+  writeView(scope, own, { text: "Newer edit", recipients: [] });
+  t.publish.mockResolvedValue();
+  t.mount(t.create());
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  await waitFor(() => expect(screen.getByRole("combobox")).toBeEnabled());
+  expect(screen.queryByText(/too old to retry/)).not.toBeInTheDocument();
+  expect(mentionDraft(readView(scope, own, null)).text).toBe("Newer edit");
+});
+
+it("shows a refused send's text once its outbox loads after the page", async () => {
+  const t = setup();
+  await stuck(t);
+  // Its recipients are saved, but its text is only in the outbox.
+  writeView(scope, `direct-message:draft:${other.pubkey}`, null);
+  const owner = t.create();
+  const page = t.mount({
+    ...owner,
+    session: { ...owner.session, outbox: undefined },
+  });
+  await screen.findByRole("button", { name: "Remove Avery" });
+  page.show(owner);
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent(
+      "Durable first message",
+    ),
+  );
 });
 
 it("undoes the draft it kept when the refused send cannot be removed", async () => {
@@ -1986,6 +2031,42 @@ it("keeps a refused photo send held when its files cannot be saved as a draft", 
       ?.event.tags.some(([name]) => name === "imeta"),
   ).toBe(true);
   expect(readView(scope, own, null)).toBeNull();
+});
+
+it.each([
+  ["its caption was saved without its files", 1],
+  ["it carries the same photo twice", 2],
+])("releases a refused photo send with its files when %s", async (_, picks) => {
+  const t = setup();
+  t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
+  const f = attachable(t);
+  await t.user.click(await screen.findByRole("option", { name: "Avery" }));
+  await t.user.type(screen.getByRole("textbox"), "See attached");
+  for (let pick = 0; pick < picks; pick++) await f.attach();
+  await waitFor(() =>
+    expect(
+      f.files.snapshot().filter((file) => file.status === "ready"),
+    ).toHaveLength(picks),
+  );
+  await t.user.click(send());
+  await waitFor(() =>
+    expect(t.records().find((item) => item.recovery)?.delivery).toBe("unknown"),
+  );
+  f.view.unmount();
+  f.owner.dispose();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 60 * 60_000);
+  t.publish.mockRejectedValue(new PublishRejected(OLD_EVENT_NOT_FOUND));
+  // Only the outbox holds the files.
+  const own = `direct-message:draft:${other.pubkey}`;
+  writeView(scope, `${own}:files`, null);
+  if (picks > 1) writeView(scope, own, null);
+  attachable(t);
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  expect(readView<unknown[]>(scope, `${own}:files`, [])).toHaveLength(1);
+  expect(mentionDraft(readView(scope, own, null)).text).toBe("See attached");
 });
 
 it("keeps only the caption of a refused photo send where files cannot be attached", async () => {
