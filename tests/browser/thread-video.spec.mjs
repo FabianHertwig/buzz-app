@@ -131,9 +131,6 @@ test.describe("public channel preview", () => {
           .evaluate((video) => video.currentTime),
       )
       .toBeGreaterThan(0.5);
-    await page.screenshot({
-      path: test.info().outputPath("public-thread-video-open.png"),
-    });
     await dialog
       .getByRole("button", { name: "Close fullscreen viewer" })
       .click();

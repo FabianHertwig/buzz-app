@@ -176,10 +176,6 @@ for (const own of [true, false]) {
             path,
           ),
         ).toBe(false);
-        if (direction === "ltr")
-          await page.screenshot({
-            path: test.info().outputPath(`message-actions-above-${mode}.png`),
-          });
       }
     }
     await row.evaluate((node) => {
@@ -207,9 +203,6 @@ for (const own of [true, false]) {
     await expect(page.getByRole("menu")).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(menu).toBeFocused();
-    await page.screenshot({
-      path: test.info().outputPath("message-actions-raised-enlarged.png"),
-    });
     await page.locator("html").evaluate((node) => {
       node.style.removeProperty("--buzz-text-scale");
     });
@@ -635,9 +628,6 @@ test("thread actions and growing reactions paint beyond the scroller without mov
     Math.min(quickBox.y + quickBox.height - 1, bounds.y + bounds.height + 1),
   );
   await shown(actions);
-  await page.screenshot({
-    path: test.info().outputPath("thread-floating-actions.png"),
-  });
   // Native top-layer controls must retain the owning history's wheel behavior.
   const beforeWheel = await scroller.evaluate((node) => node.scrollTop);
   await wheel(page, -100, scroller);

@@ -12,6 +12,136 @@ async function open(page, url) {
   await page.waitForFunction(() => !!window.artifactTest);
 }
 
+test("separates result access from storage callback work in snapshots", async ({
+  page,
+  storageUrl,
+}) => {
+  await open(page, storageUrl);
+  const evidence = await page.evaluate(async () => {
+    const { runtimePerformance } = await import(
+      "/src/features/developer/runtime-performance.ts"
+    );
+    const { purgeArtifactStorage } = await import(
+      "/src/features/artifact-storage/store.ts"
+    );
+    let clock = 0;
+    const writer = window.artifactTest.open("viewer", "relay", "test", {
+      project({ record }) {
+        clock += 5;
+        return [{ index: "all", value: "", order: record.id }];
+      },
+    });
+    await writer.importBatch({
+      records: [{ id: "task", local: { title: "saved" } }],
+    });
+    const reader = window.artifactTest.open();
+    await reader.get("task");
+    for (const viewer of ["purge-off-viewer", "purge-on-viewer"]) {
+      const disposable = window.artifactTest.open(viewer);
+      await disposable.importBatch({ records: [{ id: "old", local: {} }] });
+    }
+
+    const getters = [
+      [IDBRequest.prototype, "result"],
+      [IDBCursor.prototype, "primaryKey"],
+      [IDBCursorWithValue.prototype, "value"],
+    ].map(([prototype, key]) => ({
+      prototype,
+      key,
+      descriptor: Object.getOwnPropertyDescriptor(prototype, key),
+    }));
+    const now = performance.now;
+    let clockReads = 0;
+    let reads = { result: 0, primaryKey: 0, value: 0 };
+    performance.now = () => {
+      clockReads++;
+      return clock;
+    };
+    for (const { prototype, key, descriptor } of getters) {
+      Object.defineProperty(prototype, key, {
+        ...descriptor,
+        get() {
+          const value = descriptor.get.call(this);
+          // Database opens are outside artifact request timing.
+          if (!(this instanceof IDBOpenDBRequest)) {
+            reads[key]++;
+            clock++;
+          }
+          return value;
+        },
+      });
+    }
+    const lifetime = new AbortController();
+    try {
+      async function readAndNotify(pinned) {
+        const changed = new Promise((resolve) => {
+          const stop = reader.subscribeChanges((change) => {
+            clock += 3;
+            stop();
+            resolve(change);
+          });
+        });
+        await writer.preferences.update("task", () => ({ pinned }));
+        const stored = await reader.page({ index: "all", value: "" });
+        const known = await reader.knownIds({});
+        return { stored, known, change: await changed };
+      }
+
+      await readAndNotify(false);
+      await purgeArtifactStorage("purge-off-viewer", "relay");
+      const off = { clockReads, reads };
+      const subscribe = () => () => {};
+      const started = await runtimePerformance.capture(1000, subscribe, [], {
+        hold: { ms: 60000, lifetime: lifetime.signal },
+      });
+      reads = { result: 0, primaryKey: 0, value: 0 };
+      const { stored, known, change } = await readAndNotify(true);
+      await purgeArtifactStorage("purge-on-viewer", "relay");
+      const report = await runtimePerformance.capture(1000, subscribe, [], {
+        holdId: started.nextHold.id,
+      });
+      return { off, reads, stored, known, change, report };
+    } finally {
+      lifetime.abort();
+      performance.now = now;
+      for (const { prototype, key, descriptor } of getters)
+        Object.defineProperty(prototype, key, descriptor);
+    }
+  });
+  expect(evidence.off.reads.result).toBeGreaterThan(0);
+  expect(evidence.off.reads.primaryKey).toBeGreaterThan(0);
+  expect(evidence.off.reads.value).toBeGreaterThan(0);
+  expect(evidence.off.clockReads).toBe(0);
+  expect(evidence.stored.entries[0].preference).toEqual({ pinned: true });
+  expect(evidence.known.ids).toEqual(["task"]);
+  expect(evidence.change).toEqual({ ids: ["task"] });
+  expect(evidence.report.missing).not.toContain("storage.result");
+  expect(evidence.report.missing).not.toContain("storage.callback");
+  expect(evidence.report.missing).toEqual(
+    expect.arrayContaining([
+      "storage.relayCache",
+      "storage.artifactTransactionLifecycle",
+      "storage.artifactPublication",
+    ]),
+  );
+  expect(evidence.reads.primaryKey).toBeGreaterThan(0);
+  expect(evidence.reads.value).toBeGreaterThan(0);
+  const resultReads =
+    evidence.reads.result + evidence.reads.primaryKey + evidence.reads.value;
+  expect(evidence.report.timeLedger).toMatchObject({
+    valid: true,
+    groups: {
+      "idb.result": {
+        count: resultReads,
+        selfMs: resultReads,
+      },
+      "idb.next": { selfMs: 5 },
+      "idb.broadcast": { count: 1 },
+      "idb.notify": { selfMs: 3 },
+    },
+  });
+});
+
 // Real IndexedDB completion, restart and BroadcastChannel cannot be proved in a DOM emulator.
 test("commits across windows and survives offline restart with isolated scopes", async ({
   page,

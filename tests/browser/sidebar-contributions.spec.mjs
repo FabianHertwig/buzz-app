@@ -17,139 +17,116 @@ import { holdReadingFocus, readJournal } from "./reading.mjs";
 appTest.use({ pluginFixtures: true });
 
 test.describe("plugin sidebar contributions", () => {
-  appTest(
-    "stay inside the unified Messages sidebar",
-    async ({ page, app }, testInfo) => {
-      const title = "Sidebar section fixture";
-      const section = page.locator(
-        '[data-sidebar-section="plugin:fixture.sidebar-sections/work"]',
+  appTest("stay inside the unified Messages sidebar", async ({ page, app }) => {
+    const title = "Sidebar section fixture";
+    const section = page.locator(
+      '[data-sidebar-section="plugin:fixture.sidebar-sections/work"]',
+    );
+    const toggle = page.locator("[data-shell-sidebar-toggle]");
+    const openSidebar = async () => {
+      await settleShellToggle(page);
+      if ((await toggle.getAttribute("aria-label"))?.startsWith("Show"))
+        await toggle.click();
+      await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    };
+    await page.goto(app.origin);
+    await openPage(page, "Messages");
+
+    for (const [width, mode, fontSize] of [
+      [1440, "light", "16px"],
+      [1440, "dark", "20px"],
+      [390, "light", "20px"],
+      [390, "dark", "16px"],
+    ]) {
+      await page.setViewportSize({ width, height: 850 });
+      await page.evaluate(
+        ({ mode, fontSize }) => {
+          document.documentElement.setAttribute("data-color-mode", mode);
+          document.documentElement.style.fontSize = fontSize;
+        },
+        { mode, fontSize },
       );
-      const toggle = page.locator("[data-shell-sidebar-toggle]");
-      const openSidebar = async () => {
-        await settleShellToggle(page);
-        if ((await toggle.getAttribute("aria-label"))?.startsWith("Show"))
-          await toggle.click();
-        await expect(toggle).toHaveAttribute("aria-expanded", "true");
-      };
-      await page.goto(app.origin);
-      await openPage(page, "Messages");
+      await openSidebar();
+      await expect(page.locator('[data-sidebar-section="solo"]')).toBeVisible();
 
-      for (const [width, mode, fontSize] of [
-        [1440, "light", "16px"],
-        [1440, "dark", "20px"],
-        [390, "light", "20px"],
-        [390, "dark", "16px"],
-      ]) {
-        await page.setViewportSize({ width, height: 850 });
-        await page.evaluate(
-          ({ mode, fontSize }) => {
-            document.documentElement.setAttribute("data-color-mode", mode);
-            document.documentElement.style.fontSize = fontSize;
-          },
-          { mode, fontSize },
-        );
-        await openSidebar();
-        await expect(
-          page.locator('[data-sidebar-section="solo"]'),
-        ).toBeVisible();
+      await openSettings(page);
+      await selectSettingsSection(page, "Manage plugins");
+      await setPluginEnabled(page, title, false);
+      await closeSettings(page);
+      await openSidebar();
+      await expect(section).toHaveCount(0);
 
-        await openSettings(page);
-        await selectSettingsSection(page, "Manage plugins");
-        await setPluginEnabled(page, title, false);
-        await closeSettings(page);
-        await openSidebar();
-        await expect(section).toHaveCount(0);
-        await page.screenshot({
-          path: testInfo.outputPath(
-            `sidebar-contribution-before-${width}-${mode}-${fontSize}-${testInfo.project.name}.png`,
-          ),
-        });
-
-        await openSettings(page);
-        await selectSettingsSection(page, "Manage plugins");
-        await setPluginEnabled(page, title, true);
-        await closeSettings(page);
-        await openSidebar();
-        await expect(section).toBeVisible();
-        await expect(
-          section.getByRole("button", { name: "Queue" }),
-        ).toBeVisible();
-        if (width === 390) {
-          const label = section
-            .getByRole("button", { name: "Queue" })
-            .locator(".navigation-item-label");
-          await expect
-            .poll(() =>
-              label.evaluate(
-                (element) => element.scrollWidth <= element.clientWidth,
-              ),
-            )
-            .toBe(true);
-        }
-        const sectionHeader = section.locator("summary");
-        await sectionHeader.focus();
-        await page.keyboard.press("Space");
-        await expect(
-          section.getByRole("button", { name: "Queue" }),
-        ).toBeHidden();
-        await page.keyboard.press("Space");
-        await expect(
-          section.getByRole("button", { name: "Queue" }),
-        ).toBeVisible();
-        await sectionHeader.evaluate((element) => element.blur());
-        await sectionHeader.click();
-        await expect(
-          section.getByRole("button", { name: "Queue" }),
-        ).toBeHidden();
-        await sectionHeader.click();
-        await expect(
-          section.getByRole("button", { name: "Queue" }),
-        ).toBeVisible();
-        const sidebar = page.getByRole("complementary", {
-          name: "Sidebar",
-          exact: true,
-        });
-        await expect(
-          sidebar.locator('[data-sidebar-section="solo"]'),
-        ).toBeVisible();
-        await expect(
-          sidebar.locator('[data-sidebar-section="channels"]'),
-        ).toBeVisible();
-        await expect(
-          page.locator('button[data-channel-id="alpha"]'),
-        ).toBeVisible();
-
-        const geometry = await sidebar.evaluate((panel) => {
-          const shell = panel.closest(".shell-sidebar");
-          const group = panel.querySelector(
-            '[data-sidebar-section="plugin:fixture.sidebar-sections/work"]',
-          );
-          if (
-            !(shell instanceof HTMLElement) ||
-            !(group instanceof HTMLElement)
+      await openSettings(page);
+      await selectSettingsSection(page, "Manage plugins");
+      await setPluginEnabled(page, title, true);
+      await closeSettings(page);
+      await openSidebar();
+      await expect(section).toBeVisible();
+      await expect(
+        section.getByRole("button", { name: "Queue" }),
+      ).toBeVisible();
+      if (width === 390) {
+        const label = section
+          .getByRole("button", { name: "Queue" })
+          .locator(".navigation-item-label");
+        await expect
+          .poll(() =>
+            label.evaluate(
+              (element) => element.scrollWidth <= element.clientWidth,
+            ),
           )
-            throw new Error("Sidebar contribution geometry is unavailable");
-          const shellBox = shell.getBoundingClientRect();
-          const groupBox = group.getBoundingClientRect();
-          return {
-            noHorizontalOverflow: shell.scrollWidth <= shell.clientWidth,
-            contained:
-              groupBox.left >= shellBox.left &&
-              groupBox.right <= shellBox.right,
-          };
-        });
-        expect(geometry).toEqual({
-          noHorizontalOverflow: true,
-          contained: true,
-        });
-        await page.screenshot({
-          path: testInfo.outputPath(
-            `sidebar-contribution-after-${width}-${mode}-${fontSize}-${testInfo.project.name}.png`,
-          ),
-        });
+          .toBe(true);
       }
-    },
-  );
+      const sectionHeader = section.locator("summary");
+      await sectionHeader.focus();
+      await page.keyboard.press("Space");
+      await expect(section.getByRole("button", { name: "Queue" })).toBeHidden();
+      await page.keyboard.press("Space");
+      await expect(
+        section.getByRole("button", { name: "Queue" }),
+      ).toBeVisible();
+      await sectionHeader.evaluate((element) => element.blur());
+      await sectionHeader.click();
+      await expect(section.getByRole("button", { name: "Queue" })).toBeHidden();
+      await sectionHeader.click();
+      await expect(
+        section.getByRole("button", { name: "Queue" }),
+      ).toBeVisible();
+      const sidebar = page.getByRole("complementary", {
+        name: "Sidebar",
+        exact: true,
+      });
+      await expect(
+        sidebar.locator('[data-sidebar-section="solo"]'),
+      ).toBeVisible();
+      await expect(
+        sidebar.locator('[data-sidebar-section="channels"]'),
+      ).toBeVisible();
+      await expect(
+        page.locator('button[data-channel-id="alpha"]'),
+      ).toBeVisible();
+
+      const geometry = await sidebar.evaluate((panel) => {
+        const shell = panel.closest(".shell-sidebar");
+        const group = panel.querySelector(
+          '[data-sidebar-section="plugin:fixture.sidebar-sections/work"]',
+        );
+        if (!(shell instanceof HTMLElement) || !(group instanceof HTMLElement))
+          throw new Error("Sidebar contribution geometry is unavailable");
+        const shellBox = shell.getBoundingClientRect();
+        const groupBox = group.getBoundingClientRect();
+        return {
+          noHorizontalOverflow: shell.scrollWidth <= shell.clientWidth,
+          contained:
+            groupBox.left >= shellBox.left && groupBox.right <= shellBox.right,
+        };
+      });
+      expect(geometry).toEqual({
+        noHorizontalOverflow: true,
+        contained: true,
+      });
+    }
+  });
 
   appTest(
     "shows a drag preview for contributed sections",
@@ -1376,7 +1353,7 @@ appTest.describe("Solo header accessories", () => {
 
     appTest(
       "shows row controls after the title, in order and clear of the row's actions",
-      async ({ page, app }, testInfo) => {
+      async ({ page, app }) => {
         await admitChatStarts(page);
         const fixture = `${app.origin}/?solo-region-fixture&team-row-channel-group&team-row-controls&team-row-second-control`;
         await page.goto(fixture);
@@ -1441,12 +1418,6 @@ appTest.describe("Solo header accessories", () => {
           }
           expect(edge).toBeLessThanOrEqual(row.right);
         };
-        const shot = (name) =>
-          group.screenshot({
-            path: testInfo.outputPath(
-              `team-row-controls-${name}-${testInfo.project.name}.png`,
-            ),
-          });
         // Another channel is open: the row rests unselected.
         await page.getByRole("button", { name: "Gamma", exact: true }).click();
         for (const mode of ["light", "dark"]) {
@@ -1462,7 +1433,6 @@ appTest.describe("Solo header accessories", () => {
           const rest = await layout();
           expect(rest.truncated).toBe(true);
           expectInOrder(rest);
-          await shot(`rest-${mode}`);
           // The revealed row actions keep their own place beside the controls.
           await channel.hover({ position: { x: 60, y: 8 } });
           await expect(createButton).toHaveCSS("opacity", "1");
@@ -1472,7 +1442,6 @@ appTest.describe("Solo header accessories", () => {
           expect(hovered.controls[1].right).toBeLessThanOrEqual(
             (await actions.boundingBox()).x,
           );
-          await shot(`row-hover-${mode}`);
         }
         await pressRestingControl();
         await expect(first).not.toHaveAttribute("aria-current");
@@ -1486,7 +1455,6 @@ appTest.describe("Solo header accessories", () => {
         });
         expect(ink.row).toBe(ink.around);
         await page.mouse.move(0, 0);
-        await shot("open-dark");
 
         // A narrow row keeps an icon and drops its text; a control without an
         // icon keeps its text.
@@ -1500,7 +1468,6 @@ appTest.describe("Solo header accessories", () => {
         expect(narrow.controls[0].width).toBeLessThan(
           narrow.controls[0].height * 1.5,
         );
-        await shot("narrow-dark");
 
         // Without a create action, a truncated name still moves the controls clear
         // of the revealed Actions button.
@@ -1558,7 +1525,7 @@ appTest.describe("Solo header accessories", () => {
 
     appTest(
       "keeps the channel icon visible on hover while retaining create and row controls",
-      async ({ page, app }, testInfo) => {
+      async ({ page, app }) => {
         await admitChatStarts(page);
         await page.goto(
           `${app.origin}/?solo-region-fixture&team-row-channel-group&team-row-controls&team-row-non-expandable`,
@@ -1606,7 +1573,6 @@ appTest.describe("Solo header accessories", () => {
 
         // Hovering the non-expandable row keeps its channel icon visible while
         // revealing + and keeping its row control clickable (both themes).
-        const teamCard = page.locator('[data-sidebar-section="channels"]');
         for (const mode of ["light", "dark"]) {
           await page.evaluate(
             (next) =>
@@ -1617,21 +1583,11 @@ appTest.describe("Solo header accessories", () => {
           await expect(handbookIcon).toBeVisible();
           await expect(handbookCreate).toBeVisible();
           await expect(handbookOwner).toBeVisible();
-          await teamCard.screenshot({
-            path: testInfo.outputPath(
-              `team-row-non-expandable-hover-${mode}-${testInfo.project.name}.png`,
-            ),
-          });
 
           // Hovering the expandable sibling still swaps its icon for the chevron.
           await accountsRow.hover({ position: { x: 40, y: 8 } });
           await expect(accountsIcon).toBeHidden();
           await expect(accountsDisclosure).toBeVisible();
-          await teamCard.screenshot({
-            path: testInfo.outputPath(
-              `team-row-expandable-hover-${mode}-${testInfo.project.name}.png`,
-            ),
-          });
         }
 
         // Actions menu and keyboard focus on the non-expandable row also keep its icon visible.

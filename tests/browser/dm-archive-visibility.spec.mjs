@@ -16,7 +16,7 @@ test.use({
 test("archived one-to-one DMs leave the sidebar while history and open drafts survive", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   const old = app.append(
     "primary",
     "dm-peer",
@@ -61,9 +61,6 @@ test("archived one-to-one DMs leave the sidebar while history and open drafts su
   await expect(group).toBeVisible();
   await expect(history).toContainText("Preserved DM history");
   await expect(composer).toHaveText("Keep this draft");
-  await page.screenshot({
-    path: testInfo.outputPath("archived-light-wide.png"),
-  });
 
   // Hold replacement evidence across a real, unrelated membership revocation.
   // The retained relay-wide archive list must prevent even a temporary row.
@@ -145,9 +142,6 @@ test("archived one-to-one DMs leave the sidebar while history and open drafts su
   });
   await expect(history).toContainText("Preserved DM history");
   await expect(dm).toHaveCount(0);
-  await page.screenshot({
-    path: testInfo.outputPath("archived-dark-narrow-large-text.png"),
-  });
 
   await refresh([]);
   await expect(dm).toBeVisible();

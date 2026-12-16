@@ -617,7 +617,7 @@ test("a rejected drag into collapsed Starred rolls back and retries the same mov
 test("optimistic Star moves close the menu before the write, roll back with visible retry, and return to their workspace after reload", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.addInitScript(() =>
     localStorage.setItem("buzz-appearance.v1", "dark"),
   );
@@ -637,10 +637,6 @@ test("optimistic Star moves close the menu before the write, roll back with visi
   expect(bounds.y).toBeGreaterThanOrEqual(0);
   expect(bounds.x + bounds.width).toBeLessThanOrEqual(viewport.width);
   expect(bounds.y + bounds.height).toBeLessThanOrEqual(viewport.height);
-  await page.screenshot({
-    path: testInfo.outputPath("move-channel-menu.png"),
-    clip: { x: 10, y: 50, width: 470, height: 470 },
-  });
   await page.keyboard.press("ArrowLeft");
   await expect(
     page.getByRole("menuitem", { name: "Move to", exact: true }),
@@ -797,7 +793,7 @@ test("dismissing a failed move restores keyboard focus to its placement or a sur
 test("Create new supports cancel, moves before publication, and retries the same section after partial failure", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.addInitScript(() =>
     localStorage.setItem("buzz-appearance.v1", "dark"),
   );
@@ -839,7 +835,6 @@ test("Create new supports cancel, moves before publication, and retries the same
   await page.getByRole("menuitem", { name: "Create new…" }).click();
   await expect(field).toBeFocused();
   await field.fill("Launch");
-  await dialog.screenshot({ path: testInfo.outputPath("create-section.png") });
   const held = gate(),
     started = gate();
   await page.route("**/sidebar-assignment", async (route) => {
@@ -900,9 +895,6 @@ test("Create new supports cancel, moves before publication, and retries the same
   await expect(sidebar(page).locator('[data-channel-id="beta"]')).toHaveCount(
     1,
   );
-  await sidebar(page).screenshot({
-    path: testInfo.outputPath("created-section-reloaded.png"),
-  });
 
   // A saved workspace row can create another workspace directly. Its
   // optimistic move appears while the modal waits for confirmation.

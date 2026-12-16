@@ -142,9 +142,6 @@ test("Buzz channel and message links render, reveal verified targets, and preser
   // Crossing the trigger-to-card gap must keep the destination clickable.
   await preview.hover();
   await expect(preview).toBeVisible();
-  await page.screenshot({
-    path: test.info().outputPath("buzz-link-preview.png"),
-  });
   await preview.click();
   await expect(
     panel.locator(`[data-message-id="${target.id}"]`),
@@ -562,9 +559,6 @@ test("thread and detail tabs preserve drafts, scroll, focus and local-detail lif
   await expect(details).toHaveCount(2);
   await expect(profileDraft).toHaveValue("Keep profile state");
   expect(await profileInput.evaluate((el) => el.isConnected)).toBe(true);
-  await page.screenshot({
-    path: test.info().outputPath("retained-panel-tabs.png"),
-  });
 
   for (const width of [800, 390]) {
     await page.setViewportSize({ width, height: 900 });

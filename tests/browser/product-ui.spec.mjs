@@ -6,7 +6,7 @@ const url = "/tests/fixtures/product-ui.html";
 // Browser-only: actual text/control geometry, focus and source selection.
 test("production composer catalogue preserves source and controls at responsive widths", async ({
   page,
-}, testInfo) => {
+}) => {
   await page.goto(url);
   const playground = page.getByRole("region", { name: "Composer playground" });
   const input = playground.getByRole("textbox");
@@ -30,9 +30,6 @@ test("production composer catalogue preserves source and controls at responsive 
       expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width);
     }
     await expect(input).toHaveJSProperty("value", source);
-    await page.screenshot({
-      path: testInfo.outputPath(`composer-${width}.png`),
-    });
   }
   await input.focus();
   await page.keyboard.press("ControlOrMeta+a");

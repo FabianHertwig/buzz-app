@@ -173,9 +173,6 @@ test("Solo activity folds, stays expanded on append/prepend, and reveals exact v
   await expect(toggle).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   await expect(toggle).toHaveCSS("text-decoration-line", "none");
   await expect(messages).toHaveCount(0);
-  await page.screenshot({
-    path: test.info().outputPath("activity-collapsed.png"),
-  });
   await expect(history.locator('[data-message-id="activity-10"]')).toHaveCount(
     0,
   );
@@ -189,9 +186,6 @@ test("Solo activity folds, stays expanded on append/prepend, and reveals exact v
   await expect
     .poll(() => history.evaluate((e) => e.scrollHeight > e.clientHeight))
     .toBe(true);
-  await page.screenshot({
-    path: test.info().outputPath("activity-expanded.png"),
-  });
   const first = history.locator('[data-message-id="activity-0"]');
   await expect(first).toBeVisible();
   const firstStep = messages.filter({
@@ -305,9 +299,6 @@ test("Solo activity folds, stays expanded on append/prepend, and reveals exact v
         ),
     )
     .toBe(true);
-  await page.screenshot({
-    path: test.info().outputPath("activity-details.png"),
-  });
   // Measure again as soon as the reveal verifies and installs its hold,
   // while the preceding Jump's retained request would still be live.
   await history.evaluate((element) => {
