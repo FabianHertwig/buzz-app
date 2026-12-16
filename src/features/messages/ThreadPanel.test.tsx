@@ -10,7 +10,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { StrictMode } from "react";
+import { StrictMode, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { ThreadPanel, type ThreadPanelProps } from "./ThreadPanel";
@@ -61,7 +61,8 @@ vi.mock("./MessageRow", () => ({
     retry,
     onReply,
     onOpenMediaReview,
-  }: MessageRowProps) => (
+    branchSummary,
+  }: MessageRowProps & { branchSummary?: ReactNode }) => (
     <article data-message-id={row.id} data-scope={scope}>
       <span>{row.content}</span>
       <button type="button" onClick={() => onReply?.(row.id)}>
@@ -83,6 +84,7 @@ vi.mock("./MessageRow", () => ({
           </div>
         ))}
       </div>
+      {branchSummary}
     </article>
   ),
 }));

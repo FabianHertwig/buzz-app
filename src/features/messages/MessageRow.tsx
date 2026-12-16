@@ -291,6 +291,10 @@ export type MessageRowProps = {
 // A thread keeps its request across row remounts. Plugins pass numbers.
 type InternalMessageRowProps = MessageRowProps & {
   mediaSeek?: MediaSeek | undefined;
+  /** The summary of the row's reply branch, from the host that draws the
+   * branch, only while the branch shows one. It follows the message, above
+   * the work the message started, which then does not join the row's group. */
+  branchSummary?: ReactNode;
 };
 
 type MessageContentProps = InternalMessageRowProps & {
@@ -333,7 +337,11 @@ function useCompletedMessageWork(
   activity: RelaySession["agentActivity"] | undefined,
   row: ChannelMessage,
 ) {
-  const subscribe = useChannelActivitySubscription(activity, row.channelId);
+  const subscribe = useChannelActivitySubscription(
+    activity,
+    row.channelId,
+    "requests",
+  );
   const read = () => {
     const snapshot = activity?.snapshot(row.channelId);
     if (!snapshot) return false;
@@ -507,6 +515,7 @@ function MessageRowContent({
   anchoredAgents,
   anchorsWork,
   stoppedRequest,
+  branchSummary,
   alignViewer = true,
 
   mediaMode = "inline",
@@ -525,6 +534,7 @@ function MessageRowContent({
   const [continued, setContinued] = useState(0);
   const stackNext = stacksNext || continued > 0;
   const ownAvatar = useRef<HTMLDivElement>(null);
+  const menuTrigger = useRef<HTMLButtonElement>(null);
   // The control last focused in this row's own avatar or in its profile
   // preview. The preview is drawn outside the avatar, but is inside it in
   // React's tree, so its focus events arrive at the avatar.
@@ -545,13 +555,39 @@ function MessageRowContent({
     window.addEventListener("focus", recheck);
     return () => window.removeEventListener("focus", recheck);
   }, [avatarFocused]);
-  const joinGroup = useCallback(() => {
+  // Work that was a row of its own, under this row's branch summary, joins
+  // with the focus that was on its own portrait or name. Both go as it joins,
+  // and the group's avatar, this row's own, names it from then on, so the
+  // focus moves there.
+  const [namedFocus, setNamedFocus] = useState<Element>();
+  const joinGroup = useCallback((named?: Element) => {
     setContinued((count) => count + 1);
+    if (named) setNamedFocus(named);
     return () => setContinued((count) => count - 1);
   }, []);
+  useLayoutEffect(() => {
+    if (!namedFocus) return;
+    setNamedFocus(undefined);
+    // An intervening move of the focus wins.
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== namedFocus) return;
+    const own = ownAvatar.current?.querySelector("button");
+    // A row that continues its sender's previous one draws no avatar. The
+    // focus goes to the row's menu, as it does from the other controls the
+    // row loses.
+    (own ?? menuTrigger.current)?.focus({ preventScroll: true });
+    // A window in the background reports no focus, so the hold does not
+    // wait for the event.
+    if (own && document.activeElement === own) {
+      ownAvatarFocus.current = own;
+      setAvatarFocused(true);
+    }
+  }, [namedFocus]);
+  // A summary ends the row: work under it is a row of its own, as it is
+  // under a request, and the message keeps its avatar.
   const messageGroup = useMemo(
-    () => (anchorsWork ? { join: joinGroup } : undefined),
-    [anchorsWork, joinGroup],
+    () => (anchorsWork && !branchSummary ? { join: joinGroup } : undefined),
+    [anchorsWork, branchSummary, joinGroup],
   );
   // Compact is a flat list: everyone's rows start at the left, with no own surface.
   const flat = useMessageDensity() === "compact";
@@ -835,7 +871,6 @@ function MessageRowContent({
     !readOnly
   );
   const rowRef = useRef<HTMLDivElement>(null);
-  const menuTrigger = useRef<HTMLButtonElement>(null);
   const reply =
     (onReply ? () => onReply(row.id) : undefined) ??
     (onOpenThread && startsThreads
@@ -2125,6 +2160,7 @@ function MessageRowContent({
           {summaryContent()}
         </div>
       </div>
+      {branchSummary}
       {responseContent()}
     </div>
   );
@@ -2201,6 +2237,9 @@ export const MessageRow = memo(function AudienceMessageRow(
   const props = numericSeek
     ? { ...inputs, mediaSeek: inputs.mediaSeek ?? numericSeek }
     : inputs;
+  // Only a full row places its branch summary. A quiet line draws itself, so
+  // the summary follows it.
+  const { branchSummary, ...line } = props;
   const { onOpenLink, canOpenLink, row } = props;
   const rootId = row.threadRootId ?? row.id;
   const view = useComposerScope();
@@ -2231,14 +2270,26 @@ export const MessageRow = memo(function AudienceMessageRow(
               : {})}
           />
         ) : (
-          <AgentsMessageRow {...props} failure />
+          <>
+            <AgentsMessageRow {...line} failure />
+            {branchSummary}
+          </>
         )
       ) : row.relayedFrom?.verified ? (
-        <RelayedMessageRow {...props} />
+        <>
+          <RelayedMessageRow {...line} />
+          {branchSummary}
+        </>
       ) : titleLine(props, titleRenderer) ? (
-        <ThreadTitleRow {...props} />
+        <>
+          <ThreadTitleRow {...line} />
+          {branchSummary}
+        </>
       ) : row.audience === "agents" ? (
-        <AgentsMessageRow {...props} />
+        <>
+          <AgentsMessageRow {...line} />
+          {branchSummary}
+        </>
       ) : (
         <FullMessageRow {...props} />
       )}

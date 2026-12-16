@@ -1,19 +1,21 @@
 diff --git a/lib/index.js b/lib/index.js
-index 107e6871c670d58f40ded2b03cac928983b64102..ae94de7494363f59904ae5c59d24a1bc8ed3ec01 100644
 --- a/lib/index.js
 +++ b/lib/index.js
-@@ -6,6 +6,10 @@ import { jsx as c } from "react/jsx-runtime";
+@@ -6,6 +6,13 @@ import { jsx as c } from "react/jsx-runtime";
  
  import { flushSync as f } from "react-dom";
  
 +// WebKit can restore a stale native scroll offset after an instant correction.
 +// Interrupt only the corrected axis; observer-inferred idle is not native idle.
 +const isMacWebKit = () => typeof navigator !== "undefined" && !y() && navigator.platform === "MacIntel" && navigator.vendor === "Apple Computer, Inc.";
++// Any scroll write ends a wheel that Linux WebKit is still animating, and the
++// reader loses the rest of it, so resize compensation waits for the wheel.
++const isLinuxWebKit = () => typeof navigator !== "undefined" && !y() && !isMacWebKit() && navigator.vendor === "Apple Computer, Inc.";
 +
  var a, u = [], {min: d, max: h, abs: g, floor: $} = Math, p = (e, t, o) => h(t, d(o, e)), m = e => e.sort((e, t) => e - t), w = setTimeout, _ = clearTimeout, S = "function" == typeof queueMicrotask ? queueMicrotask : e => {
      Promise.resolve().then(e);
  }, v = () => {
-@@ -17,16 +21,31 @@ var a, u = [], {min: d, max: h, abs: g, floor: $} = Math, p = (e, t, o) => h(t,
+@@ -17,16 +24,34 @@ var a, u = [], {min: d, max: h, abs: g, floor: $} = Math, p = (e, t, o) => h(t,
  a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
      const r = e.l(), s = t.i(r);
      t.u(o, n) && e.h(6, t.i(r) - s);
@@ -23,7 +25,7 @@ index 107e6871c670d58f40ded2b03cac928983b64102..ae94de7494363f59904ae5c59d24a1bc
 +    // A shift compensates every resize until scroll-end, a 150ms timer from
 +    // its jump's scroll event, but the rows it prepends measure in the frame
 +    // after that jump. Count the rows it awaits so a late frame cannot lose them.
-+    let shiftEnd = 0, shiftIdle = !1;
++    let shiftEnd = 0, shiftIdle = !1, wheel = !1;
 +    const shiftPending = () => {
 +        for (let e = h(I[0], 0), t = d(I[1], shiftEnd - 1, l() - 1); e <= t; e++) if (unmeasured(e)) return !0;
 +        return !1;
@@ -39,7 +41,11 @@ index 107e6871c670d58f40ded2b03cac928983b64102..ae94de7494363f59904ae5c59d24a1bc
 +        for (;anchor < e && o(anchor) < end; ) anchor++;
 +        return anchor;
      }, C = e => {
-         e && (y() && 0 !== v || x && 1 === z ? _ += e : w += e);
+-        e && (y() && 0 !== v || x && 1 === z ? _ += e : w += e);
++        // Other compensation lands with whatever a wheel holds.
++        release(), e && (y() && 0 !== v || x && 1 === z ? _ += e : w += e);
++    }, release = drop => {
++        wheel && (drop || (w += _), _ = 0, wheel = !1);
      }, M = e => {
          const o = l();
 -        if (2 === z) return o;
@@ -47,7 +53,7 @@ index 107e6871c670d58f40ded2b03cac928983b64102..ae94de7494363f59904ae5c59d24a1bc
          if (e) return 0;
          if (x && 1 === z) return d(x[0], o);
          const n = T();
-@@ -41,7 +60,9 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+@@ -41,7 +66,9 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
              let o, n;
              if (!b || a || S) [o, n] = I; else {
                  let r = T(), l = r + $;
@@ -58,12 +64,26 @@ index 107e6871c670d58f40ded2b03cac928983b64102..ae94de7494363f59904ae5c59d24a1bc
                  x && (o = d(o, x[0]), n = h(n, x[1]));
              }
              return [ o, d(n, l() - 1) ];
-@@ -71,13 +92,24 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+@@ -54,6 +81,11 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+         k: () => p,
+         t: s,
+         C: () => (S = w, w = 0, [ S, 2 === z ]),
++        // A moving Linux WebKit wheel holds native resize compensation until
++        // it ends: on that engine any scroll write cuts the wheel short.
++        W: e => {
++            e ? wheel = 0 === z && !x : release(null === e);
++        },
+         M: e => (R.add(e), () => {
+             R.delete(e);
+         }),
+@@ -71,13 +103,28 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
                  }
  
                case 2:
 -                d = 8, 0 !== v && (w += _, _ = 0, d += 1), v = 0, z = 0, x = null;
 +                d = 8, 0 !== v && (w += _, _ = 0, d += 1), v = 0, x = null;
++                // A wheel's released hold is pending even if the direction is idle.
++                w && (d |= 1);
 +                // Keep shift policy while mounted rows the shift prepended are
 +                // unmeasured; the batch that measures them ends it below.
 +                2 === z && shiftPending() ? shiftIdle = !0 : (z = 0, shiftEnd = 0, shiftIdle = !1);
@@ -77,14 +97,17 @@ index 107e6871c670d58f40ded2b03cac928983b64102..ae94de7494363f59904ae5c59d24a1bc
                case 3:
                  if (n.length) {
                      const e = M(c), t = o(e);
-                     r(n, $), C(o(e) - t), d = 3, f = !0;
+-                    r(n, $), C(o(e) - t), d = 3, f = !0;
++                    r(n, $);
++                    // An offset past the new end is clamped now: land it at once.
++                    wheel && 0 === z && O() <= s() - $ ? _ += o(e) - t : C(o(e) - t), d = 3, f = !0;
 +                    // A scroll-end deferred above lands once the shift's
 +                    // measurements are in.
 +                    shiftIdle && 2 === z && !shiftPending() && (z = 0, shiftEnd = 0, shiftIdle = !1);
                  }
                  break;
  
-@@ -88,6 +120,17 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+@@ -88,6 +135,17 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
                case 5:
                  if (n !== l()) {
                      if (c) {
@@ -102,12 +125,26 @@ index 107e6871c670d58f40ded2b03cac928983b64102..ae94de7494363f59904ae5c59d24a1bc
                          const e = s();
                          i(n, !0), C(s() - e), z = 2;
                      } else i(n);
-@@ -415,18 +458,21 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+@@ -104,11 +162,11 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+                 break;
+ 
+               case 8:
+-                z = 1;
++                release(!0), z = 1;
+                 break;
+ 
+               case 9:
+-                x = e(n, n + $), d = 1;
++                release(!0), x = e(n, n + $), d = 1;
+             }
+             d && (u = 1 + (2147483647 & u), R.forEach(e => {
+                 e(d, f);
+@@ -415,26 +473,36 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
          }
      };
  }, j = (e, t, o, n, r, s, l, i) => {
 -    let c, f, a = !1, u = !1, d = !1, h = !1;
-+    let c, f, a = !1, u = !1, d = !1, h = !1, jumped = 0, jumpBase, landed;
++    let c, f, a = !1, u = !1, d = !1, h = !1, jumped = 0, jumpBase, landed, wheeling = !1, armed = null, armedAt = 0;
      const g = r ? "scrollLeft" : "scrollTop", $ = r ? "left" : "top", p = e => s ? -e : e, m = () => p(n[g]), v = (e, t) => {
          n.scrollTo({
              [$]: e,
@@ -118,16 +155,34 @@ index 107e6871c670d58f40ded2b03cac928983b64102..ae94de7494363f59904ae5c59d24a1bc
 +        // A flushed jump's scroll event can trail this timer by a frame. Read
 +        // the native offset first so idle releases a held range only for a
 +        // jump that left the offset unmoved.
-+        a || u ? (a = !1, x()) : (d = !1, m() !== e.O() && e.h(1, m(), i && i()), e.h(2));
++        a || u ? (a = !1, x()) : (d = !1, wheeling = !1, armed = null, e.W(!1), m() !== e.O() && e.h(1, m(), i && i()), e.h(2));
      }, x = () => {
-         _(f), f = w(z, 150);
+-        _(f), f = w(z, 150);
++        // A Linux wheel can pause mid-animation; wait longer before inferring idle.
++        _(f), f = w(z, wheeling ? 400 : 150);
      }, I = () => {
 -        a = !1, d && (h = !0), e.h(1, m(), i && i()), x();
-+        jumped = 0, a = !1, d && (h = !0), e.h(1, m(), i && i()), x();
++        jumped = 0, a = !1, d && (h = !0), wheeling || null == armed || m() === armed || Date.now() - armedAt > 150 || (wheeling = !0, e.W(!0)), e.h(1, m(), i && i()), x();
      }, b = t => {
-         e.T() && !t.ctrlKey && (r ? t.deltaX : t.deltaY) && (a = !0);
+-        e.T() && !t.ctrlKey && (r ? t.deltaX : t.deltaY) && (a = !0);
++        // A Linux WebKit wheel holds compensation once the scroller moves from
++        // where the wheel found it; one a child or an edge consumes never does.
++        t.ctrlKey || (e.T() && (r ? t.deltaX : t.deltaY) && (a = !0), !r && t.deltaY && isLinuxWebKit() && (wheeling || (armed = m()), armedAt = Date.now()));
++    }, ended = t => {
++        // The wheel's own scroll-end releases compensation it held; a wheel
++        // that moves nothing is released by the idle timer the wheel armed.
++        t.target === o && wheeling && !u && (_(f), a = !1, z());
      }, R = () => {
-@@ -446,6 +492,9 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+         u = !0, d = h = !1;
+     }, O = () => {
+         u = !1, y() && (d = !0);
+     };
+-    return o.addEventListener("scroll", I), o.addEventListener("wheel", b, {
++    return o.addEventListener("scroll", I), o.addEventListener("scrollend", ended), o.addEventListener("wheel", b, {
+         passive: !0
+     }), o.addEventListener("touchstart", R, {
+         passive: !0
+@@ -446,20 +514,45 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
          D: () => {
              m() !== e.O() ? I() : i && e.h(7, i());
          },
@@ -135,9 +190,11 @@ index 107e6871c670d58f40ded2b03cac928983b64102..ae94de7494363f59904ae5c59d24a1bc
 +            c && c();
 +        },
          G: () => {
-             o.removeEventListener("scroll", I), o.removeEventListener("wheel", b), o.removeEventListener("touchstart", R), 
+-            o.removeEventListener("scroll", I), o.removeEventListener("wheel", b), o.removeEventListener("touchstart", R), 
++            o.removeEventListener("scroll", I), o.removeEventListener("scrollend", ended), o.removeEventListener("wheel", b), wheeling = !1, armed = null, e.W(null), o.removeEventListener("touchstart", R), 
              o.removeEventListener("touchend", O), o.removeEventListener("touchcancel", O), _(f), 
-@@ -454,12 +503,32 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+             c && c();
+         },
          F: () => {
              const [t, o] = e.C();
              if (t) {
@@ -167,6 +224,8 @@ index 107e6871c670d58f40ded2b03cac928983b64102..ae94de7494363f59904ae5c59d24a1bc
 +                    [$]: p(carried ? s - native : t),
                      behavior: "instant"
                  }), o && (c && c(), e.o() > e.t() && e.h(1, m()));
++                // A correction cancels a waiting wheel: its own scroll event is not the wheel moving.
++                wheeling || (armed = null);
 +                jumped = e.O() === base ? Math.max(s, 0) - base : 0, jumpBase = e.O(), landed = Math.max(s, 0);
 +                n.dispatchEvent(new CustomEvent("virtua-scroll-correction", {
 +                    detail: { before, after: m() }
@@ -174,7 +233,7 @@ index 107e6871c670d58f40ded2b03cac928983b64102..ae94de7494363f59904ae5c59d24a1bc
              }
              return o;
          },
-@@ -488,7 +557,27 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+@@ -488,7 +581,27 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
          }
      };
  }, G = (e, t, o) => {
@@ -203,7 +262,7 @@ index 107e6871c670d58f40ded2b03cac928983b64102..ae94de7494363f59904ae5c59d24a1bc
      const i = /* @__PURE__ */ new Map, c = /* @__PURE__ */ new WeakMap, f = J(s => {
          const l = [], f = [];
          for (const {target: a, contentRect: {width: u, height: d}} of s) if (a === n) (u || d) && (r.D(), 
-@@ -502,7 +591,13 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+@@ -502,7 +615,13 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
      });
      return {
          N(l, i = l.parentElement) {
@@ -218,7 +277,7 @@ index 107e6871c670d58f40ded2b03cac928983b64102..ae94de7494363f59904ae5c59d24a1bc
                  const e = o ? "overflowX" : "overflowY", t = i.style, n = t[e];
                  t[e] = "hidden", w(() => {
                      t[e] = n;
-@@ -510,7 +605,8 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+@@ -510,7 +629,8 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
              }), s[1](!0);
          },
          U() {
@@ -228,7 +287,7 @@ index 107e6871c670d58f40ded2b03cac928983b64102..ae94de7494363f59904ae5c59d24a1bc
          },
          Z: (e, t) => (i.set(e, t), f.J(e), () => {
              i.delete(e), f.j(e);
-@@ -612,7 +708,8 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+@@ -612,7 +732,8 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
          },
          N(c, a = c.parentElement) {
              f.J(r = a);
@@ -238,9 +297,12 @@ index 107e6871c670d58f40ded2b03cac928983b64102..ae94de7494363f59904ae5c59d24a1bc
                  const e = o ? "overflowX" : "overflowY", t = a.style, n = t[e];
                  t[e] = "hidden", w(() => {
                      t[e] = n;
-@@ -1268,4 +1365,3 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+@@ -1267,5 +1388,4 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+     });
  });
  
- export { ce as VGrid, ne as VList, ue as VMasonry, oe as Virtualizer, he as WindowMasonry, re as WindowVirtualizer };
-\ No newline at end of file
+-export { ce as VGrid, ne as VList, ue as VMasonry, oe as Virtualizer, he as WindowMasonry, re as WindowVirtualizer };
 -//# sourceMappingURL=index.js.map
+\ No newline at end of file
++export { ce as VGrid, ne as VList, ue as VMasonry, oe as Virtualizer, he as WindowMasonry, re as WindowVirtualizer };
+\ No newline at end of file

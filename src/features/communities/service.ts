@@ -32,11 +32,6 @@ import {
   type PendingOp,
   type SyncState,
 } from "./known-communities";
-import {
-  localCommunityNameKey,
-  readLocalCommunityName,
-  saveLocalCommunityName,
-} from "./names";
 
 export const PROFILE_ABOUT_MAX_LENGTH = 500;
 /** Native relay sockets the app may hold at once, one per session; mirrors
@@ -52,7 +47,6 @@ export type Membership = {
   /** Last-known default from joining; never inferred to be a personal override. */
   name: string;
   icon?: string;
-  localName?: string | undefined;
   /** Optional current public metadata; not ownership or membership evidence. */
   publishedName?: string | undefined;
   publishedIcon?: string | undefined;
@@ -443,10 +437,6 @@ export function createCommunities(
         }
         presenceActivity.setViewer(viewer);
         if (saved.selected) acquire(saved.selected, viewer);
-        saved.memberships = saved.memberships.map((membership) => ({
-          ...membership,
-          localName: readLocalCommunityName(membership.id, viewer),
-        }));
         // A seeded record is saved once so later configuration changes cannot revoke it.
         update({ ...saved, viewer, status: "ready" }, seeded);
         refreshPresentation();
@@ -521,39 +511,6 @@ export function createCommunities(
       }),
     );
   }
-  const syncLocalNames = (event: StorageEvent) => {
-    const viewer = state.viewer;
-    if (!viewer) return;
-    try {
-      if (event.storageArea !== localStorage) return;
-      let changed = false;
-      const memberships = state.memberships.map((membership) => {
-        if (
-          event.key !== null &&
-          event.key !== localCommunityNameKey(membership.id, viewer)
-        )
-          return membership;
-        const localName = readLocalCommunityName(
-          membership.id,
-          viewer,
-          membership.localName,
-        );
-        if (localName === membership.localName) return membership;
-        changed = true;
-        const next = { ...membership, localName };
-        return next;
-      });
-      if (changed) update({ memberships }, false);
-    } catch {
-      // Closing/unavailable storage is not a reset command.
-    }
-  };
-  if (typeof window !== "undefined") {
-    window.addEventListener("storage", syncLocalNames);
-    ctx.effect(
-      () => () => window.removeEventListener("storage", syncLocalNames),
-    );
-  }
   return {
     presence: presenceActivity,
     relay,
@@ -579,29 +536,6 @@ export function createCommunities(
       return () => {
         if (--presentationReaders === 0) presentationRead?.abort();
       };
-    },
-    setLocalName(id: string, viewer: string, value: string) {
-      id = communityDestination(id).id;
-      const membership = state.memberships.find((entry) => entry.id === id);
-      if (
-        disposed ||
-        state.status !== "ready" ||
-        state.viewer !== viewer ||
-        !membership
-      )
-        throw new Error(
-          "This account or community changed. Open Local settings again.",
-        );
-      const localName = saveLocalCommunityName(id, viewer, value);
-      const next = { ...membership, localName };
-      update(
-        {
-          memberships: state.memberships.map((entry) =>
-            entry === membership ? next : entry,
-          ),
-        },
-        false,
-      );
     },
     select(id: string | null) {
       if (id) id = communityDestination(id).id;
@@ -656,9 +590,6 @@ export function createCommunities(
       membership = {
         ...membership,
         id: communityDestination(membership.id).id,
-        ...(state.viewer
-          ? { localName: readLocalCommunityName(membership.id, state.viewer) }
-          : {}),
       };
       presentations.delete(membership.id);
       forgetPublicRelayInfo(membership.id);
@@ -748,13 +679,7 @@ export function createCommunities(
       for (const url of add) {
         const { id, name } = communityDestination(url);
         if (memberships.some((m) => m.id === id)) continue;
-        memberships.push({
-          id,
-          name,
-          ...(state.viewer
-            ? { localName: readLocalCommunityName(id, state.viewer) }
-            : {}),
-        });
+        memberships.push({ id, name });
       }
       const added = memberships.length > state.memberships.length;
       update({ memberships, sync: next }, true, !!nativeConnect && !live);

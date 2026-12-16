@@ -565,9 +565,7 @@ for (const width of [1280, 700, 390])
         panel.getByRole("region", { name: "Thread messages", exact: true }),
       ).toHaveAttribute("aria-busy", "false");
       await branch
-        .locator(":scope > div")
-        .nth(1)
-        .getByRole("button")
+        .getByRole("button", { name: /^View \d+ repl/ })
         .press("Enter");
       await expect(
         panel.locator(`[data-message-id="${ids[1]}"]`),

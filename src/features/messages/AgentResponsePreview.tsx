@@ -1,7 +1,9 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useLayoutEffect,
+  useRef,
   type MouseEvent,
   type ReactNode,
 } from "react";
@@ -15,8 +17,12 @@ import styles from "./Messages.module.css";
  * from that sender would be. */
 export type MessageGroup = Readonly<{
   /** The preview shows now, so the row stacks onto it. Returns its leave
-   * callback. */
-  join(): () => void;
+   * callback.
+   *
+   * A preview that was a row of its own until this commit gives the control
+   * that had keyboard focus in its own portraits or name line, if one had.
+   * The group's avatar names it from here on. */
+  join(named?: Element): () => void;
 }>;
 export const MessageGroupContext = createContext<MessageGroup | undefined>(
   undefined,
@@ -66,10 +72,28 @@ export function AgentResponsePreview({
   const group = continues ? offered : undefined;
   const stackPrevious = stacked || !!group;
   const hiddenAvatar = stackPrevious;
+  // A row of its own names its work with its portraits and its name line. It
+  // gives both up in the commit that joins a group, so they are gone before
+  // the join can read the focus inside them: each reports it as it goes.
+  const namedFocus = useRef<Element | undefined>(undefined);
+  const names = useCallback((node: HTMLElement | null) => {
+    if (!node) return;
+    return () => {
+      const focused = node.ownerDocument.activeElement;
+      if (!focused || !node.contains(focused)) return;
+      namedFocus.current = focused;
+      // Only a join in the commit that removed them takes that focus, and
+      // that commit ends with this task. A hidden page detaches them too,
+      // and joins when it shows, long after that focus has gone.
+      queueMicrotask(() => {
+        if (namedFocus.current === focused) namedFocus.current = undefined;
+      });
+    };
+  }, []);
   const join = continues === "live" ? group?.join : undefined;
   useLayoutEffect(() => {
     if (!join) return;
-    return join();
+    return join(namedFocus.current);
   }, [join]);
   const avatars: typeof participants = participants.length
     ? participants.slice(0, 3)
@@ -123,6 +147,7 @@ export function AgentResponsePreview({
                 return (
                   <Portrait
                     key={agent.id}
+                    ref={onClick ? names : undefined}
                     type={onClick ? "button" : undefined}
                     className={`${styles.agentAvatarGroupItem}${onClick ? ` ${styles.agentProfileButton}` : ""}`}
                     data-buzz-ui={onClick ? "" : undefined}
@@ -146,7 +171,7 @@ export function AgentResponsePreview({
             </span>
           </div>
           {!stackPrevious && (
-            <div className={styles.messageHeader}>
+            <div ref={names} className={styles.messageHeader}>
               <div className={styles.byline}>
                 <strong className={styles.author}>
                   <Author

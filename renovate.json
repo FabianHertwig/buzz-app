@@ -42,6 +42,12 @@
       "allowedVersions": "<0.42"
     },
     {
+      "description": "The Mesh crates come from one repository, so they move together and only to tagged releases.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["Mesh-LLM/mesh-llm"],
+      "groupName": "mesh-llm"
+    },
+    {
       "description": "Upgrade cordis only with a port of its patch, which pnpm-workspace.yaml applies to 4.0.2 by exact version.",
       "matchManagers": ["npm"],
       "matchPackageNames": ["@deepseek-ai/cordis"],

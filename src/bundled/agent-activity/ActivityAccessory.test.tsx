@@ -831,6 +831,31 @@ it.each([false, true])(
   },
 );
 
+// A row of its own, as work under a reply's branch summary is, never rejoins
+// a message as its work ends: the row hands the focus on.
+it.each(["View Blossom profile", "Blossom"])(
+  "hands off focus on the work row's %s control as the work ends",
+  async (control) => {
+    const f = fixture();
+    const onFocusedRemoval = vi.fn();
+    const view = render(
+      <ActivityAccessory {...f.props} onFocusedRemoval={onFocusedRemoval} />,
+    );
+    try {
+      f.send(A, "here", 1, "turn_started", { triggeringEventIds: [root] });
+      const named = screen.getByRole("button", { name: control });
+      act(() => named.focus());
+      f.send(A, "here", 2, "turn_completed");
+      expect(onFocusedRemoval).not.toHaveBeenCalled();
+      await act(async () => vi.runAllTicks());
+      expect(onFocusedRemoval).toHaveBeenCalledOnce();
+    } finally {
+      view.unmount();
+      f.dispose();
+    }
+  },
+);
+
 const settle = () => act(async () => {});
 const openBubble = () =>
   fireEvent.click(

@@ -28,7 +28,7 @@ import {
   PluginMessageBody,
   type MessageBodyProps,
 } from "../messages/PluginMessageBody";
-import { ReplyBranch } from "../messages/ReplyBranch";
+import { ReplyBranch, type ReplyBranchProps } from "../messages/ReplyBranch";
 import { ReplySummary } from "../messages/ReplySummary";
 import {
   formatDayGroupLabel,
@@ -200,7 +200,7 @@ export type Conversation = {
      * Buzz 1.0.16 and later; set `minBuzzVersion` rather than checking. */
     SmallCard: (props: SmallCardProps) => ReactNode;
     /** Controlled native reply grouping for caller-owned retained readers. */
-    ReplyBranch: typeof ReplyBranch;
+    ReplyBranch: (props: ReplyBranchProps) => ReactNode;
     /** Native reply summary from the caller's count and participant facts. */
     ReplySummary: typeof ReplySummary;
     /** The page's content as the first tab, beside conversations it opens;

@@ -1059,8 +1059,9 @@ const ReviewComments = memo(function ReviewComments({
           data-reply-continuation={stacks(index) || undefined}
         >
           <ReplyBranch
-            message={
+            message={(summary) => (
               <MessageRow
+                branchSummary={summary}
                 row={row}
                 recordedActivity={stableActivity.activity(
                   row.id,
@@ -1089,7 +1090,7 @@ const ReviewComments = memo(function ReviewComments({
                 }
                 {...(seek && canSeekTimecode(row) ? { onMediaTime: seek } : {})}
               />
-            }
+            )}
             messageProps={{
               className: styles.mediaReviewComment,
               "data-review-comment": row.id,

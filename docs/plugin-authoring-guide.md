@@ -58,6 +58,19 @@ export function apply(ctx) {
 - **State:** React state resets on reload. The module is evaluated once per revision per app session. Use the `seen` service to remember a one-time experience. A tour or other introduction that opens on its own is declared to the `tours` service in `apply`, then asks it for a turn before opening.
 - **Errors:** an invalid `register` call fails activation, and the error shows in Settings and `plugin_status`. Pages and panels render in error boundaries, but loops and global side effects aren't contained.
 
+## Artifact index presence
+
+Check for `collection.hasEntries` before calling it on an `ArtifactCollection`.
+Pass one index and up to 1,000 exact string values. The method returns one
+boolean per input value in the same order, including duplicates. The host reads
+index keys in one local transaction. Each result applies to the plugin's open
+collection in the current viewer and relay scope. A later `page()` reads the
+current index again, so its result can differ.
+
+On older hosts, keep the existing page reads. If you only need presence, use
+`collection.page({ index, value, limit: 1 })` for each value and check whether
+the page has any entries.
+
 ## Local agent action evidence
 
 `session.agentActivity.snapshot(channelId).local` may include
