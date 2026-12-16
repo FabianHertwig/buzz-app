@@ -799,6 +799,28 @@ it("visits an opening made while a close returns once the return lands", async (
   });
 });
 
+it("reopens a tab closed while its own close's return is in flight", async () => {
+  const returns = deferredReturns();
+  const page = fixture(undefined, "tabs", switchboard, returns.driver);
+  page.open({ channelId: "alpha", threadId: "root" });
+  page.open({ channelId: "dm" }, { keep: true });
+  page.close({ channelId: "dm" });
+  // The retiring visit still names the tab reopened before the return lands.
+  page.open({ channelId: "dm" }, { keep: true });
+  await returns.land();
+  expect(page.navigation.snapshot().entry.target).toEqual({
+    ...switchboard,
+    route: { version: 1, params: { tab: "conversation:dm" } },
+  });
+  expect(screen.getByText("conversation in Alice")).toBeVisible();
+  act(() => page.navigation.back());
+  await returns.land();
+  expect(page.navigation.snapshot().entry.target).toEqual({
+    ...switchboard,
+    route: { version: 1, params: { tab: "thread:alpha:root" } },
+  });
+});
+
 it("lands a return as the last close before it leaves the page", async () => {
   const returns = deferredReturns();
   const page = fixture(undefined, "tabs", switchboard, returns.driver);

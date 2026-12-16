@@ -194,11 +194,14 @@ export function PageTabs({
   };
   const visitTab = (tab: string, message?: string) => {
     const target = pageTarget(tab, message);
-    if (!target || restoring.current || visitedTab() === tab) return;
+    if (!target || restoring.current) return;
+    // The retiring visit stays current until the return lands, so an opening
+    // waits for it even when that visit names the same tab.
     if (returning() && pendingReturn.current) {
       pendingReturn.current.open = { tab, message };
       return;
     }
+    if (visitedTab() === tab) return;
     recording.current = true;
     try {
       void navigator.open(target, { focus: "preserve", sidebar: "preserve" });
