@@ -250,14 +250,19 @@ export function useWorkflowRunList({
       newest?.status === "error");
   const latest = useRef({ capability, workflow, state, newest, refresh, live });
   latest.current = { capability, workflow, state, newest, refresh, live };
-  const reading = useRef(new Set<WorkflowView<WorkflowRunPage>>());
-  useEffect(() => {
-    const views = reading.current;
-    return () => {
-      for (const view of views) view.dispose();
-      views.clear();
-    };
+  /** The page reads under way, each with what ends its wait. */
+  const reading = useRef(new Map<WorkflowView<WorkflowRunPage>, () => void>());
+  /** Ends every page read under way as having read nothing, without waiting
+   * for the host: whatever the relay answers one of them later is dropped. */
+  const cancel = useCallback(() => {
+    const views = [...reading.current];
+    reading.current.clear();
+    for (const [view, stop] of views) {
+      view.dispose();
+      stop();
+    }
   }, []);
+  useEffect(() => cancel, [cancel]);
   const readPage = useCallback(async (cursor: WorkflowRunCursor) => {
     let view: WorkflowView<WorkflowRunPage>;
     try {
@@ -266,9 +271,12 @@ export function useWorkflowRunList({
       // Access was lost, or the session is at its view limit.
       return undefined;
     }
-    reading.current.add(view);
+    const cancelled = new Promise<void>((stop) => {
+      reading.current.set(view, stop);
+    });
     try {
-      await view.refresh();
+      await Promise.race([view.refresh(), cancelled]);
+      if (!reading.current.has(view)) return undefined;
       const snapshot = view.snapshot();
       // A refusal of any page empties the whole list.
       const refusal = refusalOf(snapshot);
@@ -285,13 +293,16 @@ export function useWorkflowRunList({
    * refusal. */
   const retry = useCallback(async () => {
     if (latest.current.state.refused) {
-      // A read begun before the refusal is not an answer to this request.
+      // A read begun before this request is not an answer to it. The newest
+      // page's is waited out and dropped by the refusal; an older page's is
+      // cancelled, or its answer would reach the list this request reads.
       if (latest.current.newest?.status === "loading")
         await latest.current.refresh();
+      cancel();
       dispatch({ type: "retry" });
     }
     await latest.current.refresh();
-  }, []);
+  }, [cancel]);
 
   const polling = useRef<Promise<void> | undefined>(undefined);
   const again = useRef(false);

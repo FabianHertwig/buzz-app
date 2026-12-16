@@ -55,7 +55,9 @@ function relayOf(runs: [name: string, status: Status][]) {
         const name = cursor ? cursor.beforeId.slice(-1) : NEWEST;
         if (relay.reads.length > 99) throw new Error("Runaway reads");
         relay.reads.push(name);
+        // What the relay holds when the read arrives is what a held read answers.
         const status = relay.status(name);
+        const runs = relay.runs;
         await relay.holds(name);
         if (status !== 200)
           return Response.json(
@@ -69,10 +71,8 @@ function relayOf(runs: [name: string, status: Status][]) {
             },
             { status },
           );
-        const start = cursor
-          ? relay.runs.findIndex(([run]) => run === name) + 1
-          : 0;
-        const rows = relay.runs.slice(start, start + 2);
+        const start = cursor ? runs.findIndex(([run]) => run === name) + 1 : 0;
+        const rows = runs.slice(start, start + 2);
         const last = rows.at(-1);
         return Response.json({
           runs: rows.map(([run, state]) => ({
@@ -88,7 +88,7 @@ function relayOf(runs: [name: string, status: Status][]) {
             error_message: null,
           })),
           next:
-            last && relay.runs.length > start + 2
+            last && runs.length > start + 2
               ? {
                   before: "2026-09-12T12:00:00.123456Z",
                   before_id: runId(last[0]),
@@ -350,3 +350,107 @@ it("does not take a read begun before the refusal as the answer to Refresh runs"
   expect(rows()).toEqual(["Completed d", "Completed c"]);
   expect(screen.queryByRole("alert")).toBeNull();
 });
+
+it.each(REFUSALS)(
+  "keeps the runs Refresh runs brought back when an older page asked for before it answers %i",
+  async (refusal, line) => {
+    const relay = relayOf([
+      ["c", "completed"],
+      ["b", "completed"],
+      ["a", "completed"],
+    ]);
+    const { container } = show(relay);
+    await advance(0);
+
+    // The older page's refusal is on its way when the newest page is refused.
+    let release = () => {};
+    relay.status = () => refusal;
+    relay.holds = (page: string) =>
+      page === "b"
+        ? new Promise<void>((resolve) => {
+            release = resolve;
+          })
+        : undefined;
+    fireEvent.click(screen.getByRole("button", { name: "Load older runs" }));
+    await advance(RUNS_SETTLED_POLL_MS);
+    expect(relay.reads).toEqual([NEWEST, "b", NEWEST]);
+    expectPurged(container, line);
+
+    relay.status = () => 200;
+    relay.holds = () => {};
+    fireEvent.click(screen.getByRole("button", { name: "Refresh runs" }));
+    await advance(0);
+    expect(rows()).toEqual(["Completed c", "Completed b"]);
+
+    // The answer to a read from before the person asked again changes nothing.
+    release();
+    await advance(0);
+    expect(rows()).toEqual(["Completed c", "Completed b"]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Load older runs" }));
+    await advance(0);
+    expect(rows()).toEqual(["Completed c", "Completed b", "Completed a"]);
+  },
+);
+
+it.each([403, 404, 200])(
+  "keeps the runs Refresh runs brought back when the reread of an active page asked for before it answers %i",
+  async (late) => {
+    const relay = relayOf([
+      ["d", "completed"],
+      ["c", "completed"],
+      ["b", "running"],
+      ["a", "completed"],
+    ]);
+    const { container } = show(relay);
+    await advance(0);
+    fireEvent.click(screen.getByRole("button", { name: "Load older runs" }));
+    await advance(0);
+
+    // One poll reads both pages. The newest is refused at once while the page
+    // holding the running run is still on its way.
+    let release = () => {};
+    const refusal = late === 200 ? 403 : late;
+    relay.status = (page: string) => (page === NEWEST ? refusal : late);
+    relay.holds = (page: string) =>
+      page === "c"
+        ? new Promise<void>((resolve) => {
+            release = resolve;
+          })
+        : undefined;
+    await advance(RUNS_ACTIVE_POLL_MS);
+    expect(relay.reads).toEqual([NEWEST, "c", NEWEST, "c"]);
+    expectPurged(container, late === 404 ? UNAVAILABLE : NO_ACCESS);
+
+    // The run has finished by the time the person asks again.
+    relay.runs = [
+      ["d", "completed"],
+      ["c", "completed"],
+      ["b", "completed"],
+      ["a", "completed"],
+    ];
+    relay.status = () => 200;
+    relay.holds = () => {};
+    fireEvent.click(screen.getByRole("button", { name: "Refresh runs" }));
+    await advance(0);
+    fireEvent.click(screen.getByRole("button", { name: "Load older runs" }));
+    await advance(0);
+    const recovered = [
+      "Completed d",
+      "Completed c",
+      "Completed b",
+      "Completed a",
+    ];
+    expect(rows()).toEqual(recovered);
+    // The list does not wait for that read before it polls again.
+    const read = relay.reads.length;
+    await advance(RUNS_SETTLED_POLL_MS);
+    expect(relay.reads).toHaveLength(read + 1);
+
+    // Neither a refusal nor the run's old status comes back with it.
+    release();
+    await advance(0);
+    expect(rows()).toEqual(recovered);
+    expect(screen.queryByRole("alert")).toBeNull();
+  },
+);
