@@ -8,6 +8,7 @@ import {
 } from "react";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { MemberChange } from "../../features/channel-members/administration-protocol";
+import { ChannelMembersDialog } from "../channels/ChannelMembersDialog";
 import { useChannelIdentityNames } from "../../features/identity-names/react";
 import { useProfileGeneration } from "../../features/relay/react";
 import { formatPublicKey } from "../../shared/identity/public-key";
@@ -16,7 +17,13 @@ import { DocAuthor, DocTime } from "./DocMetadata";
 import readerStyles from "./DocsPage.module.css";
 import { useDocsUi } from "./ui";
 import { DocImageNotice, useDocImages } from "./doc-images";
-import { docUrl, type Doc } from "./model";
+import {
+  DOC_BODY_PAGE,
+  MAX_DOC_BYTES,
+  docUrl,
+  type Doc,
+  type DocCard,
+} from "./model";
 import type { DocsWorkspace } from "./workspace";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { Button } from "../../shared/design-system/ui/Button";
@@ -41,16 +48,15 @@ export function DocSharing({
   workspace,
   onClose,
   trigger,
+  visit,
 }: {
   doc: Doc;
   workspace: DocsWorkspace;
   onClose(): void;
   trigger: RefObject<HTMLElement | null>;
+  visit?: boolean;
 }) {
-  const {
-    MembersDialog: ChannelMembersDialog,
-    GeneralAccess: ChannelGeneralAccess,
-  } = useDocsUi().conversation;
+  const { GeneralAccess: ChannelGeneralAccess } = useDocsUi().conversation;
   const [error, setError] = useState("");
   const [accessChannel, setAccessChannel] = useState<ChannelSummary>();
   const [busy, setBusy] = useState(false);
@@ -110,6 +116,7 @@ export function DocSharing({
     const role = change.role;
     if (role === "owner")
       throw new Error("Doc ownership cannot be transferred.");
+    if (role === "writer") throw new Error("Docs have no writer access.");
     await run(
       (active) =>
         workspace.setMember(
@@ -127,6 +134,7 @@ export function DocSharing({
       session={session}
       channelId={doc.channel}
       trigger={trigger}
+      visit={visit ?? false}
       close={onClose}
       title="Share access"
       nonMemberLabel="Not in this doc"
@@ -179,11 +187,13 @@ function useRevisions(
   doc: Doc,
   workspace: DocsWorkspace,
   offset: number,
+  cursor: string | undefined,
   enabled = true,
 ) {
   const [page, setPage] = useState<{
-    revisions: Doc[];
+    revisions: DocCard[];
     more: boolean;
+    nextCursor?: string;
     limited: boolean;
   }>();
   const [error, setError] = useState("");
@@ -195,8 +205,10 @@ function useRevisions(
     const controller = new AbortController();
     setBusy(true);
     setError("");
-    void workspace
-      .history(doc, offset, controller.signal)
+    const request = workspace.historySummaries
+      ? workspace.historySummaries(doc, cursor, controller.signal, offset)
+      : workspace.history(doc, offset, controller.signal);
+    void request
       .then((page) => {
         controller.signal.throwIfAborted();
         setPage(page);
@@ -208,7 +220,7 @@ function useRevisions(
         if (!controller.signal.aborted) setBusy(false);
       });
     return () => controller.abort();
-  }, [workspace, doc, offset, enabled, attempt]);
+  }, [workspace, doc, offset, cursor, enabled, attempt]);
   return {
     page,
     error,
@@ -285,6 +297,7 @@ export function DocRevisionPreview({
         {revision.markdown ? (
           <Markdown
             content={revision.markdown}
+            maxLength={MAX_DOC_BYTES}
             scale="document"
             images={images}
             session={workspace.session}
@@ -306,14 +319,16 @@ export function DocHistoryMenu({
 }: {
   doc: Doc;
   workspace: DocsWorkspace;
-  onSelect(revision: string, offset: number): void;
+  onSelect(revision: string): void;
 }) {
   const [open, setOpen] = useState(false);
   const [offset, setOffset] = useState(0);
+  const [cursors, setCursors] = useState<readonly string[]>([]);
   const { page, error, busy, retry } = useRevisions(
     doc,
     workspace,
     offset,
+    cursors[offset / DOC_BODY_PAGE - 1],
     open,
   );
   const authors = useMemo(
@@ -328,7 +343,10 @@ export function DocHistoryMenu({
     <MenuSubmenu
       onOpenChange={(open) => {
         setOpen(open);
-        if (!open) setOffset(0);
+        if (!open) {
+          setOffset(0);
+          setCursors([]);
+        }
       }}
     >
       <MenuSubmenuTrigger>Revision history</MenuSubmenuTrigger>
@@ -368,7 +386,7 @@ export function DocHistoryMenu({
           <MenuItem
             key={revision.revision}
             disabled={busy || !!error}
-            onClick={() => onSelect(revision.revision, offset)}
+            onClick={() => onSelect(revision.revision)}
           >
             <span aria-hidden="true" className="shrink-0">
               <DocAuthor
@@ -412,7 +430,10 @@ export function DocHistoryMenu({
             disabled={busy}
             closeOnClick={false}
             onClick={() => {
-              setOffset(offset + 100);
+              const next = page.nextCursor;
+              if (next)
+                setCursors([...cursors.slice(0, offset / DOC_BODY_PAGE), next]);
+              setOffset(offset + DOC_BODY_PAGE);
             }}
           >
             Load older revisions
@@ -428,7 +449,7 @@ export function DocHistoryMenu({
             disabled={busy}
             closeOnClick={false}
             onClick={() => {
-              setOffset(Math.max(0, offset - 100));
+              setOffset(Math.max(0, offset - DOC_BODY_PAGE));
             }}
           >
             Newer revisions
@@ -451,6 +472,7 @@ export function DocHistory({
   onClose,
   selection,
   trigger,
+  visit,
 }: {
   doc: Doc;
   workspace: DocsWorkspace;
@@ -461,22 +483,45 @@ export function DocHistory({
   error: string;
   onRestore(revision: Doc): void;
   onClose(): void;
-  selection: { revision?: string; offset?: number };
+  selection: { revision?: string };
   trigger: RefObject<HTMLElement | null>;
+  visit?: boolean;
 }) {
-  const { page, error, busy, retry } = useRevisions(
-    doc,
-    workspace,
-    selection.offset ?? 0,
-  );
-  const selected = page?.revisions.find(
-    (revision) => revision.revision === selection.revision,
-  );
+  const revision = selection.revision;
+  const { id, channel } = doc;
+  const [loaded, setLoaded] = useState<Doc>();
+  const [failure, setFailure] = useState("");
+  const [busy, setBusy] = useState(!!revision);
+  const [attempt, retry] = useState(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: attempt retries the same revision.
+  useEffect(() => {
+    if (!revision) return;
+    const controller = new AbortController();
+    setBusy(true);
+    setFailure("");
+    setLoaded(undefined);
+    void workspace
+      .revision({ id, channel }, revision, controller.signal)
+      .then((selected) => {
+        controller.signal.throwIfAborted();
+        setLoaded(selected);
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) setFailure(message(error));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setBusy(false);
+      });
+    return () => controller.abort();
+  }, [workspace, id, channel, revision, attempt]);
+  const error = revision ? failure : "";
+  const selected = loaded?.revision === revision ? loaded : undefined;
   const [confirm, setConfirm] = useState(false);
   const restoreButton = useRef<HTMLButtonElement>(null);
   return (
     <Dialog
       open
+      visit={visit ?? false}
       onOpenChange={(open) => {
         if (!open) onClose();
       }}
@@ -508,7 +553,9 @@ export function DocHistory({
       {error && (
         <>
           <p role="alert">{error}</p>
-          <Button onClick={retry}>Retry history</Button>
+          <Button onClick={() => retry((value) => value + 1)}>
+            Retry history
+          </Button>
         </>
       )}
       {saveError && <p role="alert">{saveError}</p>}

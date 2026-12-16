@@ -316,7 +316,16 @@ async function fixture(
                 <MenuTrigger>Message actions</MenuTrigger>
                 <MenuPopup>
                   <MessageReadStateItem row={row} session={owner.session} />
-                  <MessageManagementItems row={row} session={owner.session} />
+                  <MessageManagementItems
+                    row={row}
+                    session={owner.session}
+                    group="edit"
+                  />
+                  <MessageManagementItems
+                    row={row}
+                    session={owner.session}
+                    group="more"
+                  />
                 </MenuPopup>
               </MenuRoot>
             </div>
@@ -1105,7 +1114,8 @@ it("offers the follow choice only once a restored roster is confirmed", async ()
       <MenuRoot>
         <MenuTrigger>Thread actions</MenuTrigger>
         <MenuPopup>
-          <MessageManagementItems row={row} session={session} />
+          <MessageManagementItems row={row} session={session} group="edit" />
+          <MessageManagementItems row={row} session={session} group="more" />
         </MenuPopup>
       </MenuRoot>
     </MessageManagement>,
@@ -1434,7 +1444,8 @@ it.each(["archived", "left"] as const)(
         <MenuRoot>
           <MenuTrigger>Message actions</MenuTrigger>
           <MenuPopup>
-            <MessageManagementItems row={row} session={session} />
+            <MessageManagementItems row={row} session={session} group="edit" />
+            <MessageManagementItems row={row} session={session} group="more" />
           </MenuPopup>
         </MenuRoot>
       </MessageManagement>,
@@ -1811,7 +1822,7 @@ it("offers no read action on an agents-audience message", async () => {
   ).toHaveLength(1);
 });
 
-it("offers no keyboard unread action on an agents-audience or own message, but does on your workflow's", async () => {
+it("offers no keyboard unread action on an agents-audience or own message, or on a relay unread no longer holds, but does on your workflow's", async () => {
   const h = await fixture(false, true);
   cleanup();
   const row = h.owner.session.channels.window("room").rows[0];
@@ -1832,6 +1843,13 @@ it("offers no keyboard unread action on an agents-audience or own message, but d
         authorId: viewer,
         workflowOwnerId: viewer,
       }),
+      // A verified relay of your agent whose evidence unread dropped.
+      actions.canMarkUnread({
+        ...row,
+        id: "f".repeat(64),
+        authorId: viewer,
+        relayedFrom: { agent: "a".repeat(64), verified: true },
+      }),
     );
     return null;
   };
@@ -1840,7 +1858,7 @@ it("offers no keyboard unread action on an agents-audience or own message, but d
       <Probe />
     </MessageManagement>,
   );
-  expect(seen.slice(-4)).toEqual([true, false, false, true]);
+  expect(seen.slice(-5)).toEqual([true, false, false, true, false]);
 });
 
 async function heldUnreadAction(action: "read" | "unread") {
@@ -2075,6 +2093,28 @@ it("restores the draft when an empty-edit deletion is sent and keeps a refusal r
   expect(screen.getByRole("textbox")).toHaveValue("Unsent reply draft");
   expect(screen.queryByText("Editing message")).toBeNull();
   expect(screen.queryByRole("alertdialog")).toBeNull();
+});
+
+it("closes the editor and restores the draft when the message being edited is deleted from its menu", async () => {
+  const h = await fixture();
+  fireEvent.keyDown(screen.getByRole("menuitem", { name: "Edit message" }), {
+    key: "Escape",
+  });
+  fill("Unsent draft");
+  fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
+  await edit();
+  fill("Half-finished correction");
+  fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
+  fireEvent.click(
+    await screen.findByRole("menuitem", { name: "Delete message" }),
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
+  await waitFor(() => expect(h.publications).toHaveLength(1));
+  expect(h.publication(0).event.kind).toBe(5);
+  await waitFor(() => expect(screen.queryByText("Editing message")).toBeNull());
+  await act(async () => h.publication(0).result.resolve());
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  expect(screen.getByRole("textbox")).toHaveValue("Unsent draft");
 });
 
 it("does not offer Edit message in a preview without a composer", async () => {

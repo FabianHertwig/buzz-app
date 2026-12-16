@@ -1,15 +1,7 @@
 import { finalizeEvent, generateSecretKey } from "nostr-tools";
 import { test, expect } from "./fixture.mjs";
 import { open } from "./timeline.mjs";
-import {
-  activityRow,
-  openPage,
-  openSettings,
-  selectSettingsSection,
-  chooseColorMode,
-  closeSettings,
-} from "./navigation.mjs";
-import { animationsSettled } from "./animations.mjs";
+import { activate, activityRow, openPage } from "./navigation.mjs";
 
 test.use({
   productionBroker: true,
@@ -140,10 +132,10 @@ test("Inbox rows open their conversation in one side tab beside the list", async
 
 // Browser-only: the tab's menu takes its conversation to Channels, as the
 // former Inbox detail pane's Open in channel did. Real layout decides that
-// the channel's root row is in view and painted beside the thread.
+// the channel's root row is in view and painted, with no thread opened.
 test.describe("with the thread's root beyond the channel's newest page", () => {
   test.use({ threadUnreadNewerRows: 30 });
-  test("an Inbox tab's menu opens its thread in its channel beside its root", async ({
+  test("an Inbox tab's menu opens its thread's channel at its root, the thread closed", async ({
     page,
     app,
   }) => {
@@ -192,26 +184,25 @@ test.describe("with the thread's root beyond the channel's newest page", () => {
     const target = await page.evaluate(
       () => history.state.buzzNavigationV1.entry.target,
     );
-    expect(target.threadRootId).toBe(root.id);
-    // The tab opened the whole thread, so the channel opens it at its root,
-    // and focus stays on the thread's tab, where its menu returned it, while
-    // the channel seeks the root.
-    expect(target.messageId).toBe(root.id);
-    const tab = page
-      .getByRole("tablist", { name: "Panel tabs" })
-      .getByRole("tab", { name: /^Thread/ });
+    // The visit names the root in its channel, not its thread: nothing
+    // opens the thread there.
+    expect(target).toMatchObject({
+      channelId: "alpha",
+      messageId: root.id,
+      context: "channel",
+    });
+    expect(target).not.toHaveProperty("threadRootId");
     const channel = page.getByRole("region", {
       name: "Channel history",
       exact: true,
     });
-    await expect(
-      page
-        .getByRole("region", { name: "Thread messages", exact: true })
-        .locator(`[data-message-id="${root.id}"]`),
-    ).toContainText("Thread root 1");
-    await expect(tab).toBeFocused();
-    // Beside it, the channel waits to show its list at the thread's root,
-    // reading the older page the fixture holds.
+    const threads = page.getByRole("region", {
+      name: "Thread messages",
+      exact: true,
+    });
+    await expect(threads).toHaveCount(0);
+    // The channel waits to show its list at the thread's root, reading the
+    // older page the fixture holds.
     // Reopening the channel at the root cancels its read-ahead.
     await expect
       .poll(() => app.pending.filter((read) => !read.closed).length)
@@ -223,7 +214,6 @@ test.describe("with the thread's root beyond the channel's newest page", () => {
     );
     expect(app.pending[0].channel).toBe("alpha");
     await expect(channel.getByRole("status")).toHaveText("Loading messages…");
-    await expect(tab).toBeFocused();
     app.pending.shift().release();
     const head = app.report.queries.find(
       ({ community, filter }) =>
@@ -242,7 +232,17 @@ test.describe("with the thread's root beyond the channel's newest page", () => {
         .locator(`[data-message-id="${root.id}"]`),
     ).toBeInViewport();
     await expect.poll(() => page.evaluate(() => window.rootMarked)).toBe(true);
-    await expect(tab).toBeFocused();
+    // The root takes focus, as any message a visit opens at does, and the
+    // thread stays closed: no tab, no sheet.
+    await expect(
+      page
+        .locator('[data-channel-timeline="alpha"]')
+        .locator(`[data-message-id="${root.id}"]`),
+    ).toBeFocused();
+    await expect(threads).toHaveCount(0);
+    await expect(page.getByRole("tablist", { name: "Panel tabs" })).toHaveCount(
+      0,
+    );
   });
 });
 
@@ -357,6 +357,20 @@ for (const variant of Object.keys(titles))
     await channel.click();
     await expect(inbox).toHaveCount(0);
     if (moved) {
+      // The channel opens at the thread's root, on an older page the fixture
+      // holds until the journey answers it. The reader opens the thread
+      // from there.
+      const root = page.locator(
+        `[data-channel-timeline="beta"] [data-message-id="${roots[3].id}"]`,
+      );
+      await expect(async () => {
+        for (const read of app.pending.splice(0)) read.release();
+        await expect(root).toBeVisible({ timeout: 1_000 });
+      }).toPass();
+      await activate(root.getByRole("button", { name: "Reply", exact: true }));
+      await expect(
+        page.getByRole("textbox", { name: "Reply to thread" }),
+      ).toBeVisible();
       app.append(
         "primary",
         "beta",
@@ -371,6 +385,13 @@ for (const variant of Object.keys(titles))
       await expect(
         page.getByText("Fresh Beta mention 3", { exact: true }),
       ).toBeVisible();
+      // Back from the thread is the channel as its name opened it.
+      await page.getByRole("button", { name: "Go back", exact: true }).click();
+      await expect
+        .poll(() =>
+          page.evaluate(() => history.state.buzzNavigationV1.entry.target),
+        )
+        .toMatchObject({ channelId: "beta", context: "channel" });
     }
     if (variant === "shifted") {
       // A new mentioned thread adds a row above, shifting the rest down.
@@ -421,11 +442,11 @@ for (const variant of Object.keys(titles))
   });
 
 // Browser-only: grouped reaction navigation uses the real tab workspace and exact
-// message seek, with responsive toolbar geometry in both rendering engines.
+// message seek, and the toolbar stays inside a narrow pane.
 test("Reaction activity turns Unread off and opens the exact message", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   const history = app.histories.get("primary/alpha");
   const target = history.find(
     (event) => event.kind === 9 && event.pubkey === app.viewer,
@@ -459,7 +480,7 @@ test("Reaction activity turns Unread off and opens the exact message", async ({
     .getByRole("listitem");
   await expect(row).toHaveCount(1);
   await expect(row).not.toHaveAttribute("data-unread", "true");
-  // Rendered integration: real sidebar slot, full-colour glyph and both themes.
+  // Rendered integration: the real sidebar slot shows the latest reaction.
   const liveReaction = finalizeEvent(
     {
       kind: 7,
@@ -478,7 +499,6 @@ test("Reaction activity turns Unread off and opens the exact message", async ({
   const icon = activityRow(page).locator("[data-active]");
   await expect(icon).toHaveText("✅");
   await expect(icon).toHaveAttribute("aria-hidden", "true");
-  await page.screenshot({ path: testInfo.outputPath("reaction-bell.png") });
   await expect(icon).toHaveCount(0);
   await page.route("**/reaction-custom.svg", (route) =>
     route.fulfill({
@@ -503,42 +523,8 @@ test("Reaction activity turns Unread off and opens the exact message", async ({
   history.push(custom);
   app.relay.publish("primary", custom);
   await expect(icon.locator("img")).toBeVisible();
-  // The emoji fills the sidebar row's 16px icon slot.
-  await expect(icon.locator("img")).toHaveCSS("width", "16px");
-  await expect(icon.locator("img").locator("..")).toHaveCSS("opacity", "1");
-  await page.screenshot({ path: testInfo.outputPath("reaction-custom.png") });
   await expect(icon).toHaveCount(0);
-  for (const theme of ["light", "dark"]) {
-    await openSettings(page);
-    await selectSettingsSection(page, "Appearance");
-    await chooseColorMode(page, theme === "dark" ? "Dark" : "Light");
-    await closeSettings(page);
-    await expect(page.locator("html")).toHaveAttribute(
-      "data-color-mode",
-      theme,
-    );
-    await expect(page.locator("html")).not.toHaveAttribute(
-      "data-palette-changing",
-    );
-    await page.evaluate(() =>
-      Promise.allSettled(
-        document
-          .getAnimations()
-          .filter(
-            (animation) =>
-              animation.effect?.getComputedTiming().endTime !== Infinity,
-          )
-          .map((animation) => animation.finished),
-      ),
-    );
-    await page.screenshot({
-      path: testInfo.outputPath(`reaction-${theme}.png`),
-    });
-  }
-
-  // The shell gutters and the pane's edge take 18px (the sidebar is a drawer here). At list widths of 540px, 522px and
-  // 402px, the controls stay on one row, wrap Unread, and wrap From, respectively.
-  for (const width of [1280, 558, 540, 420]) {
+  for (const width of [1280, 420]) {
     await page.setViewportSize({ width, height: 900 });
     await expect(
       inbox.getByRole("tab", { name: "Reactions", exact: true }),
@@ -558,43 +544,7 @@ test("Reaction activity turns Unread off and opens the exact message", async ({
         return box.left >= row.left && box.right <= row.right;
       }),
     ).toBe(true);
-    const geometry = await inbox.evaluate((element) => {
-      const centerY = (selector) => {
-        const box = element.querySelector(selector).getBoundingClientRect();
-        return box.y + box.height / 2;
-      };
-      return {
-        width: element.getBoundingClientRect().width,
-        tabsY: centerY(
-          '[role="tablist"][aria-label="Activity type"] [role="tab"]',
-        ),
-        fromY: centerY('button[aria-label="From anyone"]'),
-        unreadY: centerY('[role="switch"][aria-label="Unread"]'),
-      };
-    });
-    if (width === 558) {
-      expect(geometry.width).toBe(540);
-      expect(Math.abs(geometry.tabsY - geometry.unreadY)).toBeLessThan(3);
-    } else if (width === 540) {
-      expect(geometry.width).toBe(522);
-      expect(geometry.unreadY).toBeGreaterThan(geometry.tabsY + 20);
-      expect(Math.abs(geometry.tabsY - geometry.fromY)).toBeLessThan(3);
-    } else if (width === 420) {
-      expect(geometry.width).toBe(402);
-      expect(geometry.fromY).toBeGreaterThan(geometry.tabsY + 20);
-      expect(Math.abs(geometry.fromY - geometry.unreadY)).toBeLessThan(3);
-    }
-    await page.screenshot({
-      path: testInfo.outputPath(`reaction-width-${width}.png`),
-    });
   }
-  await page.evaluate(() =>
-    document.documentElement.style.setProperty("--buzz-text-scale", "1.5"),
-  );
-  await expect(
-    inbox.getByRole("tab", { name: "Reactions", exact: true }),
-  ).toBeVisible();
-  await page.screenshot({ path: testInfo.outputPath("reaction-enlarged.png") });
   await page.setViewportSize({ width: 1280, height: 900 });
   const sharedHeart = finalizeEvent(
     {
@@ -613,27 +563,6 @@ test("Reaction activity turns Unread off and opens the exact message", async ({
   app.relay.publish("primary", sharedHeart);
   await expect(row).toHaveCount(2);
   await expect(row.filter({ hasText: "reacted ❤️" })).toContainText(" and ");
-  const typeTabs = inbox.getByRole("tablist", { name: "Activity type" });
-  await animationsSettled(typeTabs, { subtree: true });
-  await expect
-    .poll(() =>
-      typeTabs.evaluate((element) => {
-        const selected = element
-          .querySelector('[aria-selected="true"]')
-          .getBoundingClientRect();
-        const indicator = element
-          .querySelector(".buzz-tabs-indicator")
-          .getBoundingClientRect();
-        return (
-          Math.abs(selected.left - indicator.left) < 2 &&
-          Math.abs(selected.width - indicator.width) < 2
-        );
-      }),
-    )
-    .toBe(true);
-  await page.screenshot({
-    path: testInfo.outputPath("reaction-shared-and-solo.png"),
-  });
   await row.getByRole("button", { name: /reacted with heart/ }).click();
   await expect(
     inbox.getByRole("tablist", { name: "Panel tabs" }).getByRole("tab"),

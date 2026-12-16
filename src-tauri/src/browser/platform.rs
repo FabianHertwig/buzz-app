@@ -17,8 +17,9 @@ mod macos {
         NSURLErrorDomain, NSURLRequest, NSURL,
     };
     use objc2_web_kit::{
-        WKFrameInfo, WKMediaCaptureType, WKNavigation, WKNavigationDelegate, WKPermissionDecision,
-        WKSecurityOrigin, WKUIDelegate, WKWebView,
+        WKFrameInfo, WKMediaCaptureType, WKNavigation, WKNavigationAction, WKNavigationDelegate,
+        WKPermissionDecision, WKSecurityOrigin, WKUIDelegate, WKWebView, WKWebViewConfiguration,
+        WKWindowFeatures,
     };
     use wry::{WebView, WebViewExtMacOS};
 
@@ -26,12 +27,37 @@ mod macos {
         #[unsafe(super(NSObject))]
         #[name = "BuzzBrowserPermissionDelegate"]
         #[thread_kind = MainThreadOnly]
-        #[ivars = ()]
+        #[ivars = Box<dyn Fn(&str)>]
         pub struct PermissionDelegate;
 
         unsafe impl NSObjectProtocol for PermissionDelegate {}
 
         unsafe impl WKUIDelegate for PermissionDelegate {
+            // The guest never opens a window of its own: a page it asks to show
+            // in one goes to `open_window`, and returning nil cancels the window.
+            // A form post is only cancelled, since a plain address loses its data.
+            #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+            fn create_webview(
+                &self,
+                _webview: &WKWebView,
+                _configuration: &WKWebViewConfiguration,
+                action: &WKNavigationAction,
+                _features: &WKWindowFeatures,
+            ) -> Option<Retained<WKWebView>> {
+                let request = unsafe { action.request() };
+                let get = request
+                    .HTTPMethod()
+                    .is_none_or(|method| method.to_string() == "GET");
+                if let Some(url) = request
+                    .URL()
+                    .and_then(|url| url.absoluteString())
+                    .filter(|_| get)
+                {
+                    (self.ivars())(&url.to_string());
+                }
+                None
+            }
+
             #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
             fn media_permission(
                 &self,
@@ -57,17 +83,23 @@ mod macos {
         }
     );
 
-    pub fn deny_permissions(guest: &WebView) -> Result<Retained<PermissionDelegate>, String> {
+    pub fn deny_permissions(
+        guest: &WebView,
+        open_window: impl Fn(&str) + 'static,
+    ) -> Result<Retained<PermissionDelegate>, String> {
         let marker = MainThreadMarker::new()
             .ok_or("Browser permissions must be installed on the UI thread")?;
-        let allocated = PermissionDelegate::alloc(marker).set_ivars(());
+        let allocated = PermissionDelegate::alloc(marker).set_ivars(Box::new(open_window));
         let delegate: Retained<PermissionDelegate> = unsafe { msg_send![super(allocated), init] };
-        // An absent createWebView/runOpenPanel implementation cancels popups/uploads.
-        // Replacing Wry's delegate also removes its unconditional media grant.
+        // An absent runOpenPanel implementation cancels uploads. Replacing
+        // Wry's delegate also removes its unconditional media grant.
         unsafe {
-            guest
-                .webview()
-                .setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            let view = guest.webview();
+            // Only a user's click, not a page on its own, may open a window.
+            view.configuration()
+                .preferences()
+                .setJavaScriptCanOpenWindowsAutomatically(false);
+            view.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         }
         Ok(delegate)
     }
@@ -530,6 +562,16 @@ mod macos {
         }
 
         #[test]
+        fn new_window_requests_reach_buzz() {
+            use objc2::ClassType;
+            // WebKit cancels a new tab or window silently when its UI delegate
+            // does not answer this.
+            assert!(PermissionDelegate::class().responds_to(sel!(
+                webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:
+            )));
+        }
+
+        #[test]
         fn only_failed_connections_retry_over_http() {
             let url_errors = unsafe { NSURLErrorDomain };
             // Connection refused, TLS handshake failure and an untrusted certificate.
@@ -794,7 +836,10 @@ pub(super) fn build_guest(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn deny_permissions(guest: &WebView) -> Result<Permissions, String> {
+pub(super) fn deny_permissions(
+    guest: &WebView,
+    _open_window: impl Fn(&str) + 'static,
+) -> Result<Permissions, String> {
     use webkit2gtk::{FileChooserRequestExt, PermissionRequestExt, WebViewExt};
     use wry::WebViewExtUnix;
     let webview = guest.webview();
@@ -827,7 +872,10 @@ pub(super) fn forward(guest: &WebView) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-pub(super) fn deny_permissions(guest: &WebView) -> Result<Permissions, String> {
+pub(super) fn deny_permissions(
+    guest: &WebView,
+    _open_window: impl Fn(&str) + 'static,
+) -> Result<Permissions, String> {
     use webview2_com::{
         Microsoft::Web::WebView2::Win32::{ICoreWebView2_13, COREWEBVIEW2_PERMISSION_STATE_DENY},
         PermissionRequestedEventHandler,

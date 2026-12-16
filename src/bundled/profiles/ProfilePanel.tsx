@@ -62,12 +62,14 @@ import {
   claimProfileTranscript,
   claimTranscriptFocus,
   profileActivityViewKey,
+  profileTranscriptInvocation,
   profileTranscriptRequest,
   readerInputs,
   subscribeProfileTranscripts,
   profileAgentHint,
   profilePanelKey,
   profileTarget,
+  type TranscriptInvocation,
 } from "../../features/profiles/target";
 import { formatPublicKey } from "../../shared/identity/public-key";
 import { selectProfiles } from "../../features/relay/profile-selection";
@@ -78,6 +80,7 @@ import {
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
 import { ProfileAgentIdentity } from "./ProfileAgentIdentity";
+import { ProfileArchiveNotice } from "./ProfileArchiveNotice";
 import styles from "./Profiles.module.css";
 import { ProfileBackdrop } from "../../features/profiles/ProfileBackdrop";
 import hero from "../../features/profiles/ProfileHero.module.css";
@@ -117,8 +120,14 @@ function panelCommunity(scope: string | undefined, viewer: string | undefined) {
 
 /** The conversation the profile was opened from. Agents keep a Solo chat or
  * a DM as one conversation, so a message's thread there is not its own. */
-function openedFrom(session: RelaySession, context: PanelProps["context"]) {
+function openedFrom(
+  session: RelaySession,
+  context: PanelProps["context"],
+  invocation?: TranscriptInvocation,
+): AgentViewProps["conversation"] {
   if (!context) return undefined;
+  if (invocation?.channelId === context.channelId)
+    return { ...invocation, invocation: true };
   const kind = session.channels
     .list()
     .channels.find((item) => item.id === context.channelId)?.channelType;
@@ -164,7 +173,15 @@ export function ProfilePanel({
   const asked = useSyncExternalStore(subscribeProfileTranscripts, () =>
     activityKey ? profileTranscriptRequest(target) : undefined,
   );
-  const [held, setHeld] = useState<number>();
+  const contextPlace = context
+    ? JSON.stringify([context.channelId, context.rootId])
+    : undefined;
+  const [held, setHeld] = useState<{
+    opening: number;
+    activityKey: string | undefined;
+    contextPlace: string | undefined;
+    invocation: TranscriptInvocation | undefined;
+  }>();
   const [offered, setOffered] = useState(0);
   // The latest opening's message, until its transcript has shown it.
   const [focus, setFocus] = useState<{
@@ -174,9 +191,10 @@ export function ProfilePanel({
   }>();
   // biome-ignore lint/correctness/useExhaustiveDependencies: each new opening is claimed.
   useEffect(() => {
+    const invocation = profileTranscriptInvocation(target);
     const claimed = claimProfileTranscript(target);
     if (claimed === undefined) return;
-    setHeld(claimed);
+    setHeld({ opening: claimed, activityKey, contextPlace, invocation });
     const events = claimTranscriptFocus(claimed);
     // Claimed as it opens: presses and keys from here on are the reader's own.
     setFocus(events && { opening: claimed, events, inputs: readerInputs() });
@@ -193,7 +211,7 @@ export function ProfilePanel({
       },
     [focus],
   );
-  const pending = asked ?? held;
+  const pending = asked ?? held?.opening;
   const request =
     pending !== undefined && pending > offered ? pending : undefined;
   const initialTranscript = useMemo(
@@ -212,6 +230,13 @@ export function ProfilePanel({
   if (!pubkey) return <p>Unsupported profile.</p>;
   if (connection.status !== "ready")
     return <p>Connect to a community to view this profile.</p>;
+  const invocation =
+    asked !== undefined
+      ? profileTranscriptInvocation(target)
+      : held?.activityKey === activityKey && held?.contextPlace === contextPlace
+        ? held?.invocation
+        : undefined;
+  const conversation = openedFrom(connection.session, context, invocation);
   // An agent's activity opens a turn's conversation in this community, as a
   // link in this panel does: beside it when it sits in a pane.
   const openConversation = conversationOpener(
@@ -242,6 +267,7 @@ export function ProfilePanel({
           scope={panelCommunity(connection.scope, connection.viewer)}
           navigation={navigation}
           context={context}
+          conversation={conversation}
           openConversation={openConversation}
           close={close}
         />
@@ -256,6 +282,7 @@ export function ProfilePanel({
           pubkey={pubkey}
           agentHint={profileAgentHint(target) || !!activityKey}
           context={context}
+          conversation={conversation}
           navigation={navigation}
           agents={agents}
           communities={communities}
@@ -281,6 +308,7 @@ function OwnedAgentProfile({
   scope,
   navigation,
   context,
+  conversation,
   openConversation,
   close,
 }: {
@@ -296,6 +324,7 @@ function OwnedAgentProfile({
   scope: NavigationScope | undefined;
   navigation: Navigation | undefined;
   context: PanelProps["context"];
+  conversation: AgentViewProps["conversation"];
   openConversation: AgentViewProps["openConversation"];
   close(): void;
 }) {
@@ -306,7 +335,14 @@ function OwnedAgentProfile({
   const [unsaved, reportUnsaved] = useAgentSaveReports();
   const [leaving, setLeaving] = useState<string>();
   const pane = useContext(PanelPane);
+  // Follow the entry: the panel renders for its own changes, not its host's.
+  useSyncExternalStore(navigation?.subscribe ?? noSubscribe, () =>
+    JSON.stringify(navigation?.snapshot().entry),
+  );
   if (leaving && !unsaved.dirty) setLeaving(undefined);
+  // A host that opens the link as a new tab keeps this one, so discarded
+  // edits are reset here rather than by leaving.
+  const [discards, setDiscards] = useState(0);
   if (!owned) return null;
   const address = navigation?.snapshot().entry.target;
   const conversationTarget = (link: string) => {
@@ -331,6 +367,7 @@ function OwnedAgentProfile({
   return (
     <AgentSaveState value={reportUnsaved}>
       <AgentDetails
+        key={discards}
         historyPresentation={
           navigation &&
           address?.kind === "conversation" &&
@@ -364,7 +401,16 @@ function OwnedAgentProfile({
         openConversation={openConversation}
         openLink={context && openLink}
         canOpenLink={context && ((link) => context.canOpen(link))}
-        conversation={openedFrom(session, context)}
+        conversation={conversation}
+        notice={(hidden) => (
+          <ProfileArchiveNotice
+            session={session}
+            pubkey={pubkey}
+            canOpen={context && ((link) => context.canOpen(link))}
+            open={openLink}
+            hidden={hidden}
+          />
+        )}
         messageAction={(variant) => (
           <AgentMessageButton
             variant={variant}
@@ -386,6 +432,7 @@ function OwnedAgentProfile({
           onKeep={() => setLeaving(undefined)}
           onDiscard={() => {
             setLeaving(undefined);
+            setDiscards((count) => count + 1);
             go(leaving);
           }}
         />
@@ -402,6 +449,7 @@ function ProfileDetails({
   session,
   pubkey,
   context,
+  conversation,
   navigation,
   agents,
   communities,
@@ -420,6 +468,7 @@ function ProfileDetails({
   session: RelaySession;
   pubkey: string;
   context: PanelProps["context"];
+  conversation: AgentViewProps["conversation"];
   navigation: Navigation | undefined;
   scope: string | undefined;
   viewer: string | undefined;
@@ -489,7 +538,7 @@ function ProfileDetails({
             open: (url) => !!context?.open(url),
           },
           communities,
-          conversation: openedFrom(session, context),
+          conversation,
           initialTranscript,
           close,
           openVersionHistory:
@@ -712,6 +761,12 @@ function ProfileDetails({
                   `· @${profile.verified.username}`}
               </p>
             )}
+            <ProfileArchiveNotice
+              session={session}
+              pubkey={pubkey}
+              canOpen={context && ((link) => context.canOpen(link))}
+              open={context && (context.push ?? context.open)}
+            />
             {presence !== "unknown" && (
               <p className="text-body-sm text-primary">
                 {

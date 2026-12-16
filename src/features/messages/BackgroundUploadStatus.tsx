@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef } from "react";
+import { memo, useId, useLayoutEffect, useRef } from "react";
 import { Button } from "../../shared/design-system/ui/Button";
 import { ToastNotice } from "../../shared/design-system/ui/Toast";
 import type { ComposerSession } from "./composer-session";
@@ -10,7 +10,7 @@ import {
 import styles from "./Messages.module.css";
 
 /** Desktop's composer upload pill and failure toasts, for this session's sends. */
-export function BackgroundUploadStatus({
+export const BackgroundUploadStatus = memo(function BackgroundUploadStatus({
   session,
   focusTarget,
   here,
@@ -132,4 +132,4 @@ export function BackgroundUploadStatus({
       })}
     </>
   );
-}
+});

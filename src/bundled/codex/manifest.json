@@ -15,6 +15,13 @@
       "https://persistent.oaistatic.com"
     ],
     "files": true,
+    "fileWrites": true,
+    "privateFolders": [
+      "codex-home",
+      "codex-login",
+      "codex-review-home",
+      "codex-review-state"
+    ],
     "processes": [
       {
         "id": "read-protected",
@@ -27,24 +34,14 @@
         ]
       },
       {
-        "id": "workspace",
-        "program": "pwd"
-      },
-      {
-        "id": "codex-sh",
+        "id": "codex",
+        "program": "codex",
         "agentEnv": true,
-        "program": "bash",
-        "args": ["-c"]
-      },
-      {
-        "id": "platform",
-        "program": "uname",
-        "args": ["-sm"]
-      },
-      {
-        "id": "read",
-        "program": "base64",
-        "args": ["-i"]
+        "managed": {
+          "dir": "codex",
+          "entry": "bin/codex",
+          "envFolders": ["CODEX_HOME"]
+        }
       }
     ]
   }

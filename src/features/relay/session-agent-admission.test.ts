@@ -9,9 +9,8 @@ import { SOLO_LABEL } from "../solo/labels";
 type ViewerRole = "owner" | "admin" | "member";
 
 function setup(
-  visibility: "private" | "public" = "private",
   initialRole: ViewerRole = "member",
-  ownership: "viewer" | "other" | "missing" = "viewer",
+  ownership: "viewer" | "missing" = "viewer",
 ) {
   let viewerRole = initialRole;
   const viewer = keypair(),
@@ -56,7 +55,7 @@ function setup(
             content: JSON.stringify({ owner: viewer.pubkey }),
           }),
         )
-      : ownedProfile(agent, ownership === "viewer" ? viewer : other);
+      : ownedProfile(agent, viewer);
   const secondProfile = ownedProfile(second, other);
   const meta = (id: string, type: string, extra: string[][] = []) =>
     signed(relay, {
@@ -147,7 +146,7 @@ function setup(
           }),
           meta(parent, "stream"),
           meta(child, "stream", [
-            [visibility],
+            ["private"],
             ["t", SOLO_LABEL],
             ["join_role", "guest"],
           ]),
@@ -250,27 +249,22 @@ function setup(
   };
 }
 
-it.each(["other", "missing"] as const)(
-  "adds a selectable agent as Bot when its signed ownership is %s",
-  async (ownership) => {
-    const test = setup("private", "owner", ownership);
-    try {
-      await test.ready();
-      await test.owner.session.channelWrites.addAgents(test.child, [
-        test.agent,
-      ]);
-      expect(test.publish.mock.calls[0]?.[0].tags).toContainEqual([
-        "role",
-        "bot",
-      ]);
-    } finally {
-      test.owner.dispose();
-    }
-  },
-);
+it("adds a selectable agent as Bot when its signed ownership is missing", async () => {
+  const test = setup("owner", "missing");
+  try {
+    await test.ready();
+    await test.owner.session.channelWrites.addAgents(test.child, [test.agent]);
+    expect(test.publish.mock.calls[0]?.[0].tags).toContainEqual([
+      "role",
+      "bot",
+    ]);
+  } finally {
+    test.owner.dispose();
+  }
+});
 
 it("refreshes cached ownership before choosing a new Solo agent's role", async () => {
-  const test = setup("private", "owner");
+  const test = setup("owner");
   try {
     await test.ready();
     await test.owner.session.profiles.ensure([test.agent]);
@@ -293,7 +287,7 @@ it("refreshes cached ownership before choosing a new Solo agent's role", async (
 it.each(["missing", "unavailable"] as const)(
   "does not use cached ownership for a later addition when the profile read is %s",
   async (response) => {
-    const test = setup("private", "owner");
+    const test = setup("owner");
     try {
       await test.ready();
       await test.owner.session.profiles.ensure([test.agent]);
@@ -319,7 +313,7 @@ it.each(["missing", "unavailable"] as const)(
 );
 
 it("chooses each new agent's role separately in a mixed-ownership Solo addition", async () => {
-  const test = setup("private", "owner");
+  const test = setup("owner");
   try {
     await test.ready();
     await test.owner.session.channelWrites.addAgents(test.child, [
@@ -337,17 +331,14 @@ it("chooses each new agent's role separately in a mixed-ownership Solo addition"
 });
 
 it.each(
-  (["private", "public"] as const).flatMap((visibility) =>
-    (["owner", "admin", "member"] as const).map((viewerRole) => ({
-      visibility,
-      viewerRole,
-      addedRole: viewerRole === "owner" ? "admin" : "bot",
-    })),
-  ),
+  (["owner", "admin", "member"] as const).map((viewerRole) => ({
+    viewerRole,
+    addedRole: viewerRole === "owner" ? "admin" : "bot",
+  })),
 )(
-  "adds an agent as $addedRole for a $viewerRole in a $visibility Solo chat with a Guest default",
-  async ({ visibility, viewerRole, addedRole }) => {
-    const test = setup(visibility, viewerRole);
+  "adds an agent as $addedRole for a $viewerRole in a Solo chat with a Guest default",
+  async ({ viewerRole, addedRole }) => {
+    const test = setup(viewerRole);
     try {
       await test.ready();
       await test.owner.session.channelWrites.addAgents(test.child, [
@@ -455,7 +446,7 @@ it.each([
 ] as const)(
   "keeps the saved $addedRole invitation when $initialRole retries as $retryRole",
   async ({ initialRole, retryRole, addedRole, ...options }) => {
-    const test = setup("private", initialRole);
+    const test = setup(initialRole);
     try {
       await test.ready();
       test.setDenied(true);
@@ -486,7 +477,7 @@ it.each([
   },
 );
 it("preserves ordinary channel admission defaults for an owner", async () => {
-  const test = setup("private", "owner");
+  const test = setup("owner");
   try {
     await test.ready();
     await test.owner.session.channelWrites.addAgents(test.parent, [test.agent]);
@@ -520,7 +511,7 @@ async function expireFailedAddition(
 it.each(["parent", "child"] as const)(
   "replaces an expired failed %s invitation with a fresh one",
   async (target) => {
-    const test = setup("private", "owner");
+    const test = setup("owner");
     try {
       await test.ready();
       const channel = test[target];
@@ -549,7 +540,7 @@ it.each(["parent", "child"] as const)(
 it.each([false, true])(
   "settles an expired unconfirmed invitation from the roster (applied: %s)",
   async (applied) => {
-    const test = setup("private", "owner");
+    const test = setup("owner");
     try {
       await test.ready();
       vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);

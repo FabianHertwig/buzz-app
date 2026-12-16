@@ -1,3 +1,4 @@
+import { getEventHash } from "nostr-tools";
 import { assert, afterEach, beforeAll, expect, it, vi } from "vitest";
 import {
   WORKFLOW_CHANNEL_BATCH,
@@ -24,18 +25,54 @@ const relay = keypair(),
 const owners: ReturnType<typeof createRelaySession>[] = [];
 let memberships: RelayEvent[];
 const names = new Map<string, { name: string; event?: RelayEvent }>();
+// Discovery folds events past the transport boundary without verifying
+// signatures; hashing preserves real Nostr IDs and exact serialized byte sizes
+// without paying 20,000 pure-JS Schnorr signings.
+function unsigned(
+  kind: number,
+  tags: string[][],
+  content: string,
+  created_at = 1_700_000_000,
+): RelayEvent {
+  const base = { pubkey: relay.pubkey, kind, created_at, tags, content };
+  return {
+    ...base,
+    id: getEventHash(base),
+    sig: "0".repeat(128),
+  } as unknown as RelayEvent;
+}
+function unsignedRoster(channelId: string, members: readonly string[]) {
+  return unsigned(
+    39002,
+    [["d", channelId], ...members.map((member) => ["p", member])],
+    "",
+  );
+}
+function unsignedMetadata(
+  channelId: string,
+  name: string,
+  created_at = 1_700_000_000,
+  extra: readonly string[][] = [],
+) {
+  return unsigned(
+    39000,
+    [["d", channelId], ["name", name], ...extra.map((tag) => [...tag])],
+    JSON.stringify({ name }),
+    created_at,
+  );
+}
 function named(id: string) {
   const entry = names.get(id);
   assert.exists(entry);
-  entry.event ??= metadata(relay, id, entry.name);
+  entry.event ??= unsignedMetadata(id, entry.name);
   return entry.event;
 }
-// Preserve real page/capacity boundaries; sign metadata lazily when requested.
+// Preserve real page/capacity boundaries; hash metadata lazily when requested.
 beforeAll(() => {
   memberships = Array.from({ length: 10_001 }, (_, i) => {
     const id = `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`;
     names.set(id, { name: `Channel ${i}` });
-    return roster(relay, id, [viewer.pubkey]);
+    return unsignedRoster(id, [viewer.pubkey]);
   }).sort((a, b) => a.id.localeCompare(b.id));
 }, 60_000);
 afterEach(() => {
@@ -61,14 +98,14 @@ function setup(
   owners.push(owner);
   const channels = owner.session.channels;
   const next = async (kind: number) => {
-    await vi.waitFor(() => expect(wire.pending.length).toBeGreaterThan(0));
-    const request = wire.next();
+    const request = await wire.sent();
     expect(request.filters[0]?.kinds).toEqual([kind]);
     return request;
   };
   const settled = async (state = "verified") => {
-    await vi.waitFor(() =>
-      expect(owner.session.live.snapshot().roster.state).toBe(state),
+    await vi.waitFor(
+      () => expect(owner.session.live.snapshot().roster.state).toBe(state),
+      { interval: 1 },
     );
   };
   return {
@@ -1324,9 +1361,9 @@ it("replaces the directory when an incremental merge would exceed its bound", as
   h.channels.ensureList();
   await h.rosters(0);
   await h.settled();
-  // Exercise the same signed merge boundary with a one-page memory budget.
+  // Exercise the same merge boundary with a one-page memory budget.
   const events = Array.from({ length: 499 }, (_, n) =>
-    metadata(relay, `bounded-${n}`, `entry-${n}`, clock / 1000, [["public"]]),
+    unsignedMetadata(`bounded-${n}`, `entry-${n}`, clock / 1000, [["public"]]),
   ).sort((a, b) => a.id.localeCompare(b.id));
   const warm = h.channels.searchPublic?.("zzz");
   for (let offset = 0; offset < events.length; offset += 500)
@@ -1642,7 +1679,7 @@ it("reads every public metadata page, and a keystroke that gives up leaves the r
   const id = (n: number) =>
     `30000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
   const open = (n: number, name: string, at: number) =>
-    metadata(relay, id(n), name, at, [["public"], ["t", "stream"]]);
+    unsignedMetadata(id(n), name, at, [["public"], ["t", "stream"]]);
   // A full first page of newer channels, as the relay orders it.
   const recent = Array.from({ length: 500 }, (_, n) =>
     open(n, `recent-${n}`, 1_700_000_100),
@@ -1687,37 +1724,54 @@ it("reads every public metadata page, and a keystroke that gives up leaves the r
   expect(h.pending).toHaveLength(0);
 });
 
+const openDirectoryId = (n: number) =>
+  `40000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+let cachedOpenDirectoryPages:
+  | { first: RelayEvent[]; second: RelayEvent[]; all: RelayEvent[] }
+  | undefined;
+function openDirectoryPages() {
+  if (!cachedOpenDirectoryPages) {
+    const open = (n: number, name: string, at: number) =>
+      unsignedMetadata(openDirectoryId(n), name, at, [
+        ["public"],
+        ["t", "stream"],
+      ]);
+    const filler = (from: number, at: number) =>
+      Array.from({ length: 499 }, (_, n) =>
+        open(from + n, `recent-${from + n}`, at),
+      );
+    const first = [
+      open(0, "nsec-backup-ux", 1_700_000_200),
+      ...filler(1, 1_700_000_200),
+    ];
+    const second = [
+      open(500, "nsec-backup-older", 1_700_000_100),
+      ...filler(501, 1_700_000_100),
+    ];
+    cachedOpenDirectoryPages = { first, second, all: [...first, ...second] };
+  }
+  return cachedOpenDirectoryPages;
+}
+
 /** Two full open-channel directory pages: `nsec-backup-ux` leads the newer
  * one and the better-named `nsec-backup-older` the older. Directory pages and
  * match resolutions run side by side, so `take` picks a read by its `#d`. */
 function openDirectory(h: ReturnType<typeof setup>) {
-  const id = (n: number) =>
-    `40000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
-  const open = (n: number, name: string, at: number) =>
-    metadata(relay, id(n), name, at, [["public"], ["t", "stream"]]);
-  const filler = (from: number, at: number) =>
-    Array.from({ length: 499 }, (_, n) =>
-      open(from + n, `recent-${from + n}`, at),
-    );
-  const first = [
-    open(0, "nsec-backup-ux", 1_700_000_200),
-    ...filler(1, 1_700_000_200),
-  ];
-  const second = [
-    open(500, "nsec-backup-older", 1_700_000_100),
-    ...filler(501, 1_700_000_100),
-  ];
-  const all = [...first, ...second];
+  const id = openDirectoryId;
+  const { first, second, all } = openDirectoryPages();
   const take = async (ids?: readonly string[]) => {
     let found: (typeof h.pending)[number] | undefined;
-    await vi.waitFor(() => {
-      found = h.pending.find(
-        (request) =>
-          JSON.stringify([...(request.filters[0]?.["#d"] ?? [])].sort()) ===
-          JSON.stringify([...(ids ?? [])].sort()),
-      );
-      expect(found).toBeDefined();
-    });
+    await vi.waitFor(
+      () => {
+        found = h.pending.find(
+          (request) =>
+            JSON.stringify([...(request.filters[0]?.["#d"] ?? [])].sort()) ===
+            JSON.stringify([...(ids ?? [])].sort()),
+        );
+        expect(found).toBeDefined();
+      },
+      { interval: 1 },
+    );
     assert.exists(found);
     h.pending.splice(h.pending.indexOf(found), 1);
     expect(found.filters[0]?.kinds).toEqual([39000]);
@@ -1784,30 +1838,6 @@ function retainedDiscoveryBytes(count: number) {
     return bytes + byteSize(event) + byteSize(named(id));
   }, 0);
 }
-
-it("leaves a nearly full discovery room for the final public search answer", async () => {
-  const h = setup({ maxDiscoveryBytes: retainedDiscoveryBytes(1023) + 512 });
-  h.channels.ensureList();
-  await h.rosters(1023);
-  await h.metadata(1023);
-  const { id, first, second, take, resolves, names } = openDirectory(h);
-  const typed: string[][] = [];
-  const done = h.channels.searchPublic?.("nsec-backup", {
-    limit: 1,
-    progress: (found) => typed.push(names(found)),
-  });
-  assert.exists(done);
-  // The remaining bytes fit one final metadata record. Provisional records
-  // cannot consume the budget for a better match on the next page.
-  (await take()).respond(first);
-  await vi.waitFor(() => expect(typed).toEqual([[]]));
-  (await take()).respond(second);
-  await vi.waitFor(() => expect(typed).toEqual([[], []]));
-  (await take()).respond([]);
-  await resolves([id(500)]);
-  expect(names(await done)).toEqual(["nsec-backup-older"]);
-  expect(h.pending).toHaveLength(0);
-});
 
 it("leaves room for the final answers of public searches that run side by side", async () => {
   const h = setup({ maxDiscoveryBytes: retainedDiscoveryBytes(1022) + 1024 });
@@ -1879,8 +1909,7 @@ it("stops a public search between pages when its caller gives up", async () => {
   await h.rosters(0);
   await h.settled();
   const page = Array.from({ length: 500 }, (_, n) =>
-    metadata(
-      relay,
+    unsignedMetadata(
       `50000000-0000-4000-8000-${String(n).padStart(12, "0")}`,
       `recent-${n}`,
       1_700_000_000,

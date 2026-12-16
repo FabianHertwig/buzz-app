@@ -16,9 +16,12 @@ export type GitUpdateSource = {
   path: string;
   commit?: string;
 };
+/** A folder install updates from the folder it was installed from. */
+export type FolderUpdateSource = { root: string; path: string };
+export type PluginUpdateSource = GitUpdateSource | FolderUpdateSource;
 export type PluginUpdate = {
   id: string;
-  source: GitUpdateSource;
+  source: PluginUpdateSource;
   installedRevision: string;
   installedPublisher: string | null;
   installedEnabled: boolean;
@@ -41,6 +44,7 @@ export function updateFailure({
   error = "",
   source,
 }: Pick<PluginUpdate, "error" | "source">): string | undefined {
+  if ("root" in source) return;
   if (
     /repository not found|repository '[^']*' not found|does not appear to be a git repository/i.test(
       error,
@@ -217,21 +221,29 @@ type ActiveUpdateReview = {
   update: PluginUpdate;
 };
 
-export function pluginUpdateSource(plugins: PluginManager, id: string) {
+export function pluginUpdateSource(
+  plugins: PluginManager,
+  id: string,
+): PluginUpdateSource | undefined {
   const { configuration } = plugins.snapshot();
   if (configuration.status !== "ready") return;
   const plugin = configuration.catalog.plugins.find(
     (p) => p.manifest.id === id,
   );
   const saved = plugin?.updateSource;
+  // Folder and Git installs follow the same opt-in and per-plugin switch.
   if (
     plugin?.source !== "external" ||
     !plugin.manifest.updates ||
     !(plugin.updateChecks ?? plugin.manifest.updates.defaultEnabled) ||
     !saved ||
-    !("repository" in saved)
+    "url" in saved
   )
     return;
+  if ("root" in saved)
+    return managedBy(configuration.managed, id)
+      ? undefined
+      : { root: saved.root, path: saved.path };
   const managed = managedBy(configuration.managed, id)?.entry;
   if (managed && "url" in managed) return;
   return managed
@@ -248,15 +260,18 @@ export function pluginUpdateSource(plugins: PluginManager, id: string) {
       };
 }
 
-export const updateSourceKey = (source: GitUpdateSource) =>
-  JSON.stringify([
-    source.repository,
-    source.reference,
-    source.path,
-    source.commit,
-  ]);
+export const updateSourceKey = (source: PluginUpdateSource) =>
+  JSON.stringify(
+    "root" in source
+      ? ["folder", source.root, source.path]
+      : [source.repository, source.reference, source.path, source.commit],
+  );
+
+const gitSource = (source: PluginUpdateSource | undefined) =>
+  source && "repository" in source ? source : undefined;
 
 const MAX_RETAINED_UPDATE_QUEUES = 50;
+const FOLDER_READ_WAIT_MS = 15_000;
 const MAX_RETAINED_UPDATE_REQUESTS = 1024;
 const MAX_RETAINED_UPDATE_OWNERS = 16;
 
@@ -288,6 +303,25 @@ export function createPluginUpdates(
   let observedChecks: PluginUpdateChecks | undefined;
   let unsubscribeChecks = () => {};
   let checking = false;
+  // Saved-folder reads in flight. They stay out of the shared status so a
+  // slow volume never blocks Git updates; explicit waits are bounded.
+  const folderReads = new Set<Promise<void>>();
+  // Reads that still hold back a batch of update notices; a hung read
+  // stops counting after the same bound as the explicit waits.
+  const countedFolderReads = new Map<
+    Promise<void>,
+    ReturnType<typeof setTimeout>
+  >();
+  const allFolderReads = () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      // A read already past its bound doesn't make later callers wait again.
+      Promise.all([...countedFolderReads.keys()]),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, FOLDER_READ_WAIT_MS);
+      }),
+    ]).then(() => clearTimeout(timer));
+  };
   let lastCheck: number | undefined;
   let lastSources = "";
   let freshnessTimer: ReturnType<typeof setTimeout> | undefined;
@@ -332,6 +366,15 @@ export function createPluginUpdates(
           }),
         )
       : "";
+  };
+  const hasGitSources = () => {
+    const { configuration } = plugins.snapshot();
+    return (
+      configuration.status === "ready" &&
+      configuration.catalog.plugins.some((plugin) =>
+        gitSource(pluginUpdateSource(plugins, plugin.manifest.id)),
+      )
+    );
   };
   const getEligibleCount = () => {
     const { configuration } = plugins.snapshot();
@@ -595,6 +638,7 @@ export function createPluginUpdates(
   function checkFolders(force: boolean) {
     const { configuration } = plugins.snapshot();
     if (closed || !plugins.imports || configuration.status !== "ready") return;
+    let started = false;
     const checks = updateChecks();
     const now = Date.now();
     for (const id of checked.keys())
@@ -606,13 +650,9 @@ export function createPluginUpdates(
         checked.delete(id);
     for (const plugin of configuration.catalog.plugins) {
       const id = plugin.manifest.id;
-      const folder =
-        plugin.source === "external" &&
-        plugin.updateSource &&
-        "root" in plugin.updateSource &&
-        !managedBy(configuration.managed, id);
-      if (!folder) {
-        if (!pluginUpdateSource(plugins, id)) checked.delete(id);
+      const source = pluginUpdateSource(plugins, id);
+      if (!source || !("root" in source)) {
+        if (!source) checked.delete(id);
         continue;
       }
       const identity = JSON.stringify([
@@ -637,13 +677,36 @@ export function createPluginUpdates(
             JSON.stringify(plugin.updateSource)
         );
       };
-      void checks.check(plugin, authorizeGit, eligible);
+      const read: Promise<void> = checks
+        .check(plugin, authorizeGit, eligible)
+        .finally(() => {
+          folderReads.delete(read);
+          clearTimeout(countedFolderReads.get(read));
+          countedFolderReads.delete(read);
+          // With no Git sources, the folder reads are the whole check.
+          if (!folderReads.size && !hasGitSources()) {
+            lastCheck = Date.now();
+            settleCheck();
+          } else publish();
+        });
+      folderReads.add(read);
+      countedFolderReads.set(
+        read,
+        setTimeout(() => {
+          countedFolderReads.delete(read);
+          publish();
+        }, FOLDER_READ_WAIT_MS),
+      );
+      started = true;
     }
+    if (started) publish();
   }
   async function run(force: boolean) {
-    if (closed || !plugins.imports || (!force && !online())) return;
+    if (closed || !plugins.imports) return;
     const { configuration } = plugins.snapshot();
     if (configuration.status !== "ready") return;
+    // Folder-only catalogs complete offline: checkFolders reads them locally.
+    if (!force && !online() && hasGitSources()) return;
     const now = Date.now();
     const sources = getSources();
     const remaining = delay(false);
@@ -657,8 +720,9 @@ export function createPluginUpdates(
       return;
     lastSources = sources;
     const checks = updateChecks();
+    // checkFolders reads folder installs; this batch fetches Git sources.
     const batch = configuration.catalog.plugins.flatMap((plugin) => {
-      const source = pluginUpdateSource(plugins, plugin.manifest.id);
+      const source = gitSource(pluginUpdateSource(plugins, plugin.manifest.id));
       return source ? [{ plugin, source }] : [];
     });
     checking = true;
@@ -680,7 +744,7 @@ export function createPluginUpdates(
               if (updateSourceKey(queuedSource) !== key) return [];
               const id = plugin.manifest.id;
               const live = installed(id);
-              const liveSource = pluginUpdateSource(plugins, id);
+              const liveSource = gitSource(pluginUpdateSource(plugins, id));
               if (
                 !live ||
                 !samePluginRelease(live, plugin) ||
@@ -698,9 +762,8 @@ export function createPluginUpdates(
                 !closed &&
                 live.status === "ready" &&
                 live.catalog.plugins.some((plugin) => {
-                  const current = pluginUpdateSource(
-                    plugins,
-                    plugin.manifest.id,
+                  const current = gitSource(
+                    pluginUpdateSource(plugins, plugin.manifest.id),
                   );
                   return (
                     current?.repository === source.repository &&
@@ -799,18 +862,20 @@ export function createPluginUpdates(
       }
     } finally {
       checking = false;
-      clearTimeout(freshnessTimer);
-      if (!closed) {
-        // Notify observers at expiry even when the hidden host does not run discovery.
-        const at = freshnessAt();
-        if (at !== undefined)
-          freshnessTimer = setTimeout(
-            () => publish(),
-            Math.max(0, at + 3_600_000 - Date.now()),
-          );
-        publish();
-      }
+      settleCheck();
     }
+  }
+  function settleCheck() {
+    clearTimeout(freshnessTimer);
+    if (closed) return;
+    // Notify observers at expiry even when the hidden host does not run discovery.
+    const at = freshnessAt();
+    if (at !== undefined)
+      freshnessTimer = setTimeout(
+        () => publish(),
+        Math.max(0, at + 3_600_000 - Date.now()),
+      );
+    publish();
   }
 
   const resolveCandidate = (token: PluginUpdateToken) => {
@@ -1095,7 +1160,8 @@ export function createPluginUpdates(
       ...[...checked]
         .filter(
           ([id]) =>
-            (!localOnly && online()) || !pluginUpdateSource(plugins, id),
+            (!localOnly && online()) ||
+            !gitSource(pluginUpdateSource(plugins, id)),
         )
         .map(([, value]) => value.at),
     );
@@ -1148,7 +1214,10 @@ export function createPluginUpdates(
     },
     refresh() {
       if (refreshing) return refreshing;
-      const next = check(true).then(readSnapshot);
+      // A background check never waits on a stalled folder; an explicit
+      // refresh answers with the folder reads in flight, up to a bound.
+      const run = check(true);
+      const next = Promise.all([run, allFolderReads()]).then(readSnapshot);
       const coalesced = next.finally(() => {
         if (refreshing === coalesced) refreshing = undefined;
       });
@@ -1240,10 +1309,16 @@ export function createPluginUpdates(
       publish([...updates]);
     },
     check,
+    /** Settles when every folder read in flight has published, or after a bound. */
+    folderReads: allFolderReads,
+    /** Whether a folder read that started recently is still in flight. */
+    folderReading: () => countedFolderReads.size > 0,
     nextCheck: () => delay(!!pending),
     dispose() {
       closed = true;
       clearTimeout(freshnessTimer);
+      for (const timer of countedFolderReads.values()) clearTimeout(timer);
+      countedFolderReads.clear();
       unsubscribe();
       unsubscribeChecks();
       for (const queue of queues.values()) {

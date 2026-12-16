@@ -1,5 +1,6 @@
 import { Switch as BaseSwitch } from "@base-ui/react/switch";
 import { useId, type ComponentProps } from "react";
+import { bool, pluginProps, str, valueFn } from "../plugin-props";
 
 type SwitchProps = Omit<
   ComponentProps<typeof BaseSwitch.Root>,
@@ -40,3 +41,15 @@ export function Switch({
     </div>
   );
 }
+
+export const plugin = pluginProps<SwitchProps>()({
+  checked: bool,
+  defaultChecked: bool,
+  onCheckedChange: valueFn,
+  disabled: bool.or(false),
+  name: str,
+  id: str,
+  label: str,
+  // A visible label names the switch itself.
+  "aria-label": str.or("").when((props) => str(props.label) === undefined),
+});

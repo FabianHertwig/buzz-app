@@ -457,6 +457,9 @@ it("an unreachable relay offers Retry, which looks again", async () => {
   expect(
     screen.getByRole("heading", { name: "Couldn’t find community" }),
   ).toBeVisible();
+  expect(
+    screen.getByText("GET / did not complete: TypeError: fetch failed"),
+  ).toBeVisible();
   expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
   expect(
     precedes(
@@ -473,6 +476,27 @@ it("an unreachable relay offers Retry, which looks again", async () => {
     await screen.findByRole("heading", { name: "Join Community" }),
   ).toBeVisible();
   expect(request).toHaveBeenCalledTimes(4);
+});
+
+it("shows which read failed under the copy, outside the alert", async () => {
+  render(
+    <FindCommunity
+      url={url}
+      onCancel={vi.fn()}
+      onJoin={vi.fn()}
+      request={relay(() => ({
+        "/": Response.json(buzz),
+        "/api/join-policy": new Response("<html></html>"),
+      }))}
+    />,
+  );
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent(
+    "Could not reach the relay. Check your connection and try again.",
+  );
+  const detail = "GET /api/join-policy returned non-JSON";
+  expect(alert).not.toHaveTextContent(detail);
+  expect(screen.getByText(detail)).toBeVisible();
 });
 
 it.each([

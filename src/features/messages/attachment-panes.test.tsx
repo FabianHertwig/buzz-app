@@ -209,6 +209,7 @@ it.each([false, true])(
     const relayData = h.relayData;
     const navigation: PageNavigation = {
       entryId: "visit",
+      openingId: "visit",
       target: conversationTarget(
         h.scope,
         "11111111-1111-4111-8111-111111111111",

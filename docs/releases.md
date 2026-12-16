@@ -1,13 +1,13 @@
 # Desktop releases
 
-Buzz ships on two channels. **Previews** build from `main` every day and reach
-preview installs automatically. **Stable** releases (and betas) are cut by an
-admin from a tag, and reach installed apps only after a second, approved step
+Buzz ships on two channels. **Previews** build from `main` every two hours and
+reach preview installs automatically. **Stable** releases (and betas) are cut by
+an admin from a tag, and reach installed apps only after a second, approved step
 promotes them to the stable updater feed.
 
-Public builds use one compiled updater feed. Distributors can also supply
-[selectable channels](#distributor-channel-selection). Without that setting,
-the installed build decides which feed Buzz uses.
+Public builds offer two [selectable channels](#distributor-channel-selection):
+**Stable** (the stable feed) and **Beta** (the preview feed). A fresh install
+starts on the feed of the build it came from.
 
 | Feed | URL |
 | --- | --- |
@@ -47,8 +47,7 @@ and matching `plugins.updater` configuration too. The endpoint must match one
 entry; that entry is the default when no choice has been saved. All channels
 must serve builds with the same app/data identity and updater signing key.
 Keep channel IDs stable across releases. Each destination build must retain the
-channel list to keep offering the choice. No public release workflow enables
-this setting automatically.
+channel list to keep offering the choice.
 
 Settings → Software updates shows **Update channel** for configured builds.
 The choice is saved in this app's local WebView storage on this device, across
@@ -67,17 +66,69 @@ only newer releases. When publishing a Beta build, follow the
 An unsupported or unreadable saved choice pauses checks until the user selects
 a supported channel. A failed save keeps the previous choice and shows an error.
 
+### Automatic installs
+
+To install Beta updates without a click, launch Buzz with
+`BUZZ_AUTOMATIC_APP_UPDATES=beta`. The value lists channel IDs separated by
+commas with no spaces, and only a configured channel with the ID `beta`
+qualifies; other listed channels keep the click. An unset or empty value, or one
+with an item that names no configured channel, turns this off. Release builds
+with `BUZZ_UPDATER_CHANNELS` read it at launch, and the restart after an update
+keeps it. Fixed-feed builds ignore it. Linux deb and rpm installs ignore it too,
+because their updates ask for an administrator password; they keep the click. So
+does a macOS app this user cannot move out of its folder, such as one an
+administrator put in `/Applications`, checked when Buzz starts.
+
+When Beta is the selected channel, the hourly check downloads a newer release
+as usual, and Buzz installs it with the same signature check and restart as
+**Install and restart**. It installs the release already downloaded; a newer
+one replaces it at the next hourly check. The install waits while a local agent
+has a turn or queued work, a call is connected, unsent drafts would have nothing
+to list them after the restart, a voice note is being recorded, a message with files is
+still sending, a sent message is not yet saved on this device, an open composer or a saved draft holds a file that is not
+uploaded or not saved, a failed send keeps files that its draft could not take
+back, a composer is editing a sent or scheduled message or shows edits it could not
+save, or a terminal session is open. Typed text that waits to be saved is saved
+first, and its composer holds the restart if that save fails. A refused New chat
+holds it from the refusal until its message is back in New chat, or until its
+Retry notice is dismissed. The file checks cover every community
+that holds a session, not only the open one. Unlike the daily
+install schedule, it never stops a working agent, because the restart loses work
+an agent started for a watch, timer or plugin; only turns started by a mention
+can resume. No terminal can start from the moment Buzz commits to the install
+until the install ends, or during the final check before the restart. A refusal
+or failure lets terminals start again. The
+other conditions are checked again right before the install, and from then until
+the restart agents start no queued work. If work queued during the install, the
+restart waits until agents are idle again; the installed update shows as waiting
+to restart and is not installed again. While it waits, terminals can open; Buzz
+takes the terminal hold again and rechecks every condition before it restarts.
+Reloading the window gives the hold back too. Right before the restart, agents
+refuse new wakes and keep live relay events for catch-up, and Buzz saves the
+mention catch-up point so the relaunched app reads again from there. If the
+restart does not happen, agents take work again. On Windows the installer
+closes Buzz itself, so agents refuse new wakes and Buzz saves the catch-up
+point before the installer starts. An older release is never installed this
+way. A failed install waits for the next check to find the release again; a
+failed restart leaves the installed update for the next launch.
+
 Older builds that only support interval timers can lose calendar timer wake
 history when they save an agent record. Buzz offers an older release only when
 the feed has a top-level JSON field `"preservesCalendarTimerHistory": true`.
 Set it only for a verified release that preserves this history on ordinary
 saves. Older releases without confirmation stay unavailable for installation.
+Feed promotion (`scripts/promote-updater-feed.sh`) sets it when the release's
+tag contains calendar timers (#4526), and stops if GitHub can't answer that
+comparison.
 
 ## Previews
 
 The **Desktop previews** workflow (`release.yml`) runs:
-- daily from `main` at 09:37 UTC (Sunday's run also rebuilds the CI caches from
-  scratch);
+- every two hours from `main`, at 37 minutes past odd hours UTC. A scheduled
+  run builds nothing when the preview feed already serves `main`'s head (the
+  commit its `v<version>` tag points to); it builds whenever that can't be
+  checked. Sunday's 09:37 run always builds and also rebuilds the CI caches
+  from scratch;
 - after each stable release, so preview installs get the release's code;
 - by hand: `gh workflow run release.yml --repo block/buzz-app --ref main`.
 
@@ -162,10 +213,8 @@ clients break, people need to install a new build by hand.
 ## External release tags
 
 Builds outside GitHub Actions use separate `desktop-vX.Y.Z` (or
-`desktop-vX.Y.Z-beta.N`) tags, which never start a workflow. Create one with
-**Desktop release tag** from `main`, giving the version and a full commit SHA
-in `main`. Until the release GitHub App is set up, an admin tags by hand the same
-way as above, with a `desktop-v` prefix.
+`desktop-vX.Y.Z-beta.N`) tags, which never start a workflow. An admin creates
+them by hand the same way as above, with a `desktop-v` prefix.
 
 ## One-time setup
 
@@ -184,12 +233,10 @@ A repository admin does these before the first release:
   workflow could then create a stable tag. Activate the ruleset before any `v*`
   tag exists.
 - **`desktop-v*` ruleset:** a separate one with no exclusions, restricting
-  create, update, delete and non-fast-forward, with the release App as its only
-  bypass actor. The workflow can't see the bypass list, so check it by hand.
-- **Environments:** `desktop-stable-feed` with required reviewers and only
-  `main` allowed to deploy; `desktop-release-tag`, also `main` only, holding the
-  `BUZZ_RELEASE_TAGGER_CLIENT_ID` variable and `BUZZ_RELEASE_TAGGER_PRIVATE_KEY`
-  secret.
+  create, update, delete and non-fast-forward, allowing only the admin role to
+  bypass.
+- **Environment:** `desktop-stable-feed` with required reviewers and only
+  `main` allowed to deploy.
 - **Sign-in servers:** builds sign in to `https://app.builderlab.xyz`. A
   nonempty `BUZZ_BUILD_FEDERATED_IDENTITY_CONFIG` Actions variable adds more
   (see [configuration](configuration.md#federated-identity-build-input)).

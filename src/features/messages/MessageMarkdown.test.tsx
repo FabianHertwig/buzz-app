@@ -280,6 +280,13 @@ second
         "<table><thead><tr><th>a     b</th></tr></thead><tbody><tr><td>c   d</td></tr></tbody></table>" +
         '<p><code>a    b</code></p><pre><code tabindex="-1">one\n  two\n</code>',
     );
+    expect(
+      render(
+        "## Two\n\n### Three\n\n#### Four\n\n##### Five\n\n###### Six\n\ntext",
+      ),
+    ).toContain(
+      "<h2>Two</h2><h3>Three</h3><h4>Four</h4><h5>Five</h5><h6>Six</h6><p>text</p>",
+    );
   });
 
   it("renders inline and fenced code without parsing markdown inside it", () => {
@@ -2359,6 +2366,34 @@ it("opens a plugin page link in message content through the host opener", () => 
   );
   fireEvent.click(screen.getByRole("link", { name: "the entry" }));
   expect(onOpenLink).toHaveBeenCalledWith(href);
+});
+
+it("marks a mention the message named only as a reference, since it notified nobody", () => {
+  const profiles = new Map([[other, { name: "Sam" } as Profile]]);
+  const reference = render("@Sam can you look", {
+    participantProfiles: profiles,
+    patch: { mentions: [], mentionReferences: [other] },
+  });
+  expect(reference).toContain("data-mention-reference");
+  expect(reference).toContain("Sam wasn&#x27;t notified");
+  const addressed = render("@Sam can you look", {
+    participantProfiles: profiles,
+    patch: { mentions: [other], mentionReferences: [other] },
+  });
+  expect(addressed).toContain("data-mention-kind");
+  expect(addressed).not.toContain("data-mention-reference");
+  // A thread reply's channel copy keeps every name as a reference, including
+  // the people the reply did notify.
+  const copy = render("@Sam can you look", {
+    participantProfiles: profiles,
+    patch: {
+      mentions: [],
+      mentionReferences: [other],
+      sentFromThread: { rootId: "a".repeat(64) },
+    },
+  });
+  expect(copy).toContain("data-mention-kind");
+  expect(copy).not.toContain("data-mention-reference");
 });
 
 it("renders frozen forwarded mention labels without source profiles or notifications", () => {

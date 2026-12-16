@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { stubAvatarBrowserApis } from "../../features/agents/avatar-testing";
+import {
+  noAvatarSources,
+  stubAvatarBrowserApis,
+} from "../../features/agents/avatar-testing";
 stubAvatarBrowserApis();
 import {
   cleanup,
@@ -12,7 +15,11 @@ import {
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { createRef } from "react";
-import type { Agent, Agents } from "../../features/agents/service";
+import type {
+  Agent,
+  Agents,
+  RegisteredAgentAvatarSource,
+} from "../../features/agents/service";
 import {
   croppedAvatar,
   uploadAvatar,
@@ -36,7 +43,21 @@ HTMLImageElement.prototype.decode = () => Promise.resolve();
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  sources = [];
 });
+
+// A plugin source whose tab is only browsed: it offers nothing to pick.
+const faces: RegisteredAgentAvatarSource = Object.freeze({
+  id: "faces",
+  key: "fixture.faces/faces",
+  pluginId: "fixture.faces",
+  revision: "bundled",
+  title: "Faces",
+  icon: null,
+  image: async () => new Blob([], { type: "image/png" }),
+  component: () => null,
+});
+let sources: readonly RegisteredAgentAvatarSource[] = [];
 
 const picture = "https://images.example/current.png";
 
@@ -53,7 +74,8 @@ const reupload = (...later: string[]) => {
     vi.mocked(uploadAvatar).mockResolvedValueOnce(url);
   const agents = {
     save: vi.fn(async () => {}),
-    subscribe: () => () => {},
+    ...noAvatarSources,
+    avatarSources: () => sources,
     memberships: () => [],
   } as unknown as Agents & { save: ReturnType<typeof vi.fn> };
   const onClose = vi.fn();
@@ -97,6 +119,32 @@ it("saves a reframed upload of the agent's current picture", async () => {
       picture: "https://images.example/cropped.png",
     }),
   );
+  expect(onClose).toHaveBeenCalledOnce();
+});
+
+it("saves a reframed upload after browsing a source's tab without a pick", async () => {
+  sources = [faces];
+  const cropped = new File(["crop"], "avatar.png", { type: "image/png" });
+  vi.mocked(croppedAvatar).mockResolvedValueOnce(cropped);
+  const { agents, onClose } = reupload("https://images.example/cropped.png");
+  const save = screen.getByRole("button", { name: "Save changes" });
+  fireEvent.change(await screen.findByRole("slider", { name: "Zoom" }), {
+    target: { value: "2" },
+  });
+  // The tab hides the photo's frame; the framed photo is still the draft.
+  await userEvent.click(screen.getByRole("tab", { name: "Faces" }));
+  expect(save).toBeEnabled();
+  await userEvent.click(save);
+  await waitFor(() =>
+    expect(agents.save).toHaveBeenCalledExactlyOnceWith("a".repeat(64), {
+      picture: "https://images.example/cropped.png",
+    }),
+  );
+  expect(croppedAvatar).toHaveBeenCalledOnce();
+  expect(vi.mocked(croppedAvatar).mock.calls[0]?.[1]).toMatchObject({
+    zoom: 2,
+  });
+  expect(vi.mocked(uploadAvatar).mock.calls.at(-1)?.[0]).toBe(cropped);
   expect(onClose).toHaveBeenCalledOnce();
 });
 

@@ -168,6 +168,39 @@ it("cancels a pending sign-in", async () => {
   await expect(pending).rejects.toThrow("canceled");
 });
 
+it.each([true, false])(
+  "keeps explicit identity unlink semantics across the development broker (reversible=%s)",
+  async (reversible) => {
+    const owner = "ab".repeat(32);
+    const h = account({
+      "/v1/buzz/nostr-identities/current": () =>
+        Response.json({
+          identity: { pubkey_hex: owner },
+          ...(reversible
+            ? { capabilities: { can_repair_identity: true } }
+            : {}),
+        }),
+    });
+    await signIn(h);
+    await h.builderlab.call(reversible ? "unbind" : "legacy-unbind", {
+      expected_pubkey_hex: owner,
+    });
+    expect(h.requests.at(-1)).toMatchObject({
+      path: `/v1/buzz/nostr-identities/${reversible ? "unpair" : "delete"}`,
+    });
+    expect(JSON.parse(h.requests.at(-1).init.body)).toEqual(
+      reversible ? { expected_pubkey_hex: owner } : {},
+    );
+    const before = h.requests.length;
+    await expect(
+      h.builderlab.call(reversible ? "legacy-unbind" : "unbind", {
+        expected_pubkey_hex: owner,
+      }),
+    ).rejects.toThrow("consequences again");
+    expect(h.requests).toHaveLength(before + 1);
+  },
+);
+
 it("forwards only allowlisted fields and ignores unknown actions", async () => {
   const h = account();
   await signIn(h);
@@ -594,6 +627,35 @@ it.each([
   expect(h.requests).toHaveLength(count);
   h.builderlab.signOut();
 });
+
+it.each([
+  { path: "/list-oauth-extensions", method: "POST", allowed: true },
+  { path: "/delete-oauth-extension", method: "POST", allowed: true },
+  { path: "/delete-oauth-extension", method: "GET", allowed: false },
+  { path: "/list-oauth-extensions?foo=bar", method: "POST", allowed: false },
+])(
+  "forwards connection route $method $path: $allowed",
+  async ({ path, method, allowed }) => {
+    const h = account({
+      "/list-oauth-extensions": () => Response.json({ extensions: [] }),
+      "/delete-oauth-extension": () => Response.json({}),
+    });
+    await signIn(h);
+    const count = h.requests.length;
+    const sent = h.builderlab.request(
+      { revision: h.builderlab.snapshot().revision, path, method, body: "{}" },
+      new AbortController().signal,
+    );
+    if (allowed) {
+      await expect(sent).resolves.toMatchObject({ status: 200 });
+      expect(h.requests).toHaveLength(count + 1);
+    } else {
+      await expect(sent).rejects.toThrow("Unsupported");
+      expect(h.requests).toHaveLength(count);
+    }
+    h.builderlab.signOut();
+  },
+);
 
 it("ends the shared session at its advertised expiry", async () => {
   const expires = new Date(Date.now() + 60_000).toISOString();

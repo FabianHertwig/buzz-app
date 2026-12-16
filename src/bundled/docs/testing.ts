@@ -18,7 +18,9 @@ import {
   type Key,
 } from "../../features/relay/testing";
 import type { RelayWriter } from "../../features/relay/transport";
+import { createArtifactSummaryReader } from "../../features/relay/artifact-summaries";
 import {
+  DOC_KIND,
   DOC_LABEL,
   docTag,
   docTemplate,
@@ -27,7 +29,9 @@ import {
   type DocDraft,
 } from "./model";
 
-export async function docsFixture(options: { live?: boolean } = {}) {
+export async function docsFixture(
+  options: { live?: boolean; artifactReadMode?: "compact" | "legacy" } = {},
+) {
   let live: LiveCallbacks | undefined;
   let liveChannels: readonly string[] = [];
   const viewer = keypair(),
@@ -93,6 +97,28 @@ export async function docsFixture(options: { live?: boolean } = {}) {
   const revisions: RelayEvent[] = [],
     accepted: RelayEvent[] = [],
     queries: ReadFilter[][] = [];
+  const artifactReadListeners = new Set<() => void>();
+  let artifactReads = {
+    summaryReads: 0,
+    bodySearches: 0,
+    fullRevisions: 0,
+    bytes: 0,
+  };
+  const encoder = new TextEncoder();
+  function recordArtifactRead(
+    response: unknown,
+    changes: Partial<Omit<typeof artifactReads, "bytes">>,
+  ) {
+    artifactReads = {
+      summaryReads: artifactReads.summaryReads + (changes.summaryReads ?? 0),
+      bodySearches: artifactReads.bodySearches + (changes.bodySearches ?? 0),
+      fullRevisions: artifactReads.fullRevisions + (changes.fullRevisions ?? 0),
+      bytes:
+        artifactReads.bytes +
+        encoder.encode(JSON.stringify(response)).byteLength,
+    };
+    for (const listener of artifactReadListeners) listener();
+  }
   let agentKeys = [carl.pubkey, ned.pubkey];
   const channelSnapshots = new Map<
     string,
@@ -122,7 +148,9 @@ export async function docsFixture(options: { live?: boolean } = {}) {
             ["name", channel.name],
             [channel.visibility ?? "private"],
             ["join_role", channel.joinRole ?? "member"],
-            ...(channel.type === "system" ? [["hidden"]] : []),
+            ...(channel.type === "system" && channel.visibility !== "public"
+              ? [["hidden"]]
+              : []),
           ],
         }),
         signed(relay, {
@@ -154,8 +182,12 @@ export async function docsFixture(options: { live?: boolean } = {}) {
       channelSnapshots.set(channel.id, { state, events });
       return events;
     });
-  const queryAs = async (who: string, filters: readonly ReadFilter[]) => {
-    queries.push(filters.map((filter) => ({ ...filter })));
+  const matchingEvents = (
+    who: string,
+    filters: readonly ReadFilter[],
+    bodyContains?: string,
+    before?: number,
+  ) => {
     return filters.flatMap((filter) => {
       let pool =
         filter.artifact === "history"
@@ -167,6 +199,14 @@ export async function docsFixture(options: { live?: boolean } = {}) {
               ...accepted.filter((event) => event.kind !== 45010),
             ];
       pool = pool.filter((event) => {
+        if (before !== undefined && revisions.indexOf(event) + 1 >= before)
+          return false;
+        if (
+          bodyContains !== undefined &&
+          (docTag(event, "op") === "delete" ||
+            !event.content.toLowerCase().includes(bodyContains.toLowerCase()))
+        )
+          return false;
         const channel = channels.get(
           docTag(
             event,
@@ -224,6 +264,10 @@ export async function docsFixture(options: { live?: boolean } = {}) {
         );
       return page;
     });
+  };
+  const queryAs = async (who: string, filters: readonly ReadFilter[]) => {
+    queries.push(filters.map((filter) => ({ ...filter })));
+    return matchingEvents(who, filters);
   };
   const publishAs = async (who: string, event: RelayEvent) => {
     const id = docTag(event, "h") ?? "";
@@ -323,6 +367,61 @@ export async function docsFixture(options: { live?: boolean } = {}) {
     publish: (event) => publishAs(key.pubkey, event),
   });
   const writer = signer(viewer);
+  const summaryReader = (who: string) =>
+    createArtifactSummaryReader(
+      async ({ query, bodyContains, cursor }, signal) => {
+        const { artifact, ...scope } = query;
+        const filter = artifact === "head" ? scope : { ...scope, artifact };
+        const summaries = matchingEvents(
+          who,
+          [filter],
+          bodyContains,
+          cursor === undefined ? undefined : Number(cursor.split(":")[0]),
+        ).flatMap((event) => {
+          const doc = parseDoc(event);
+          const previousRevision = docTag(event, "prev") ?? null;
+          const [annotation, ...duplicates] = event.tags.filter(
+            ([key]) => key === "preview",
+          );
+          const preview = annotation?.[1];
+          return doc
+            ? [
+                {
+                  artifactId: doc.id,
+                  channelId: doc.channel,
+                  artifactType: docTag(event, "type"),
+                  revision: event.id,
+                  editor: event.pubkey,
+                  createdAt: event.created_at,
+                  deleted: doc.deleted,
+                  title: doc.deleted ? null : doc.title,
+                  preview:
+                    artifact !== "history" &&
+                    !doc.deleted &&
+                    duplicates.length === 0 &&
+                    annotation?.length === 3 &&
+                    annotation[2] === (previousRevision ?? "") &&
+                    preview &&
+                    new TextEncoder().encode(preview).length <= 512
+                      ? preview
+                      : null,
+                  ...(artifact === "history"
+                    ? { cursor: `${revisions.indexOf(event) + 1}:${event.id}` }
+                    : {}),
+                  previousRevision,
+                },
+              ]
+            : [];
+        });
+        signal.throwIfAborted();
+        const response = { summaries };
+        recordArtifactRead(response, {
+          summaryReads: 1,
+          bodySearches: bodyContains === undefined ? 0 : 1,
+        });
+        return Response.json(response);
+      },
+    );
   const owner = createRelaySession(
     {
       scope: origin,
@@ -331,7 +430,21 @@ export async function docsFixture(options: { live?: boolean } = {}) {
       archiveAuthority: relay.pubkey,
       channelIdentity: true,
       media: () => undefined,
-      query: (filters) => queryAs(viewer.pubkey, filters),
+      async query(filters, signal) {
+        const events = await queryAs(viewer.pubkey, filters);
+        signal?.throwIfAborted();
+        if (options.artifactReadMode) {
+          const artifacts = events.filter((event) => event.kind === DOC_KIND);
+          if (artifacts.length)
+            recordArtifactRead(artifacts, { fullRevisions: artifacts.length });
+        }
+        return events;
+      },
+      ...(options.artifactReadMode === "compact"
+        ? {
+            artifactSummaries: summaryReader(viewer.pubkey),
+          }
+        : {}),
       writer,
       configArtifacts: writer,
       memberAdministration: writer,
@@ -368,6 +481,9 @@ export async function docsFixture(options: { live?: boolean } = {}) {
     key: key.pubkey,
     owner: viewer.pubkey,
     relayAuthor: relay.pubkey,
+    ...(options.artifactReadMode === "compact"
+      ? { artifactSummaries: summaryReader(key.pubkey) }
+      : {}),
     query: (filters: readonly Filter[]) =>
       queryAs(key.pubkey, filters as readonly ReadFilter[]),
     publish: async (template) => {
@@ -454,6 +570,13 @@ export async function docsFixture(options: { live?: boolean } = {}) {
     revisions,
     accepted,
     queries,
+    artifactReads: {
+      snapshot: () => artifactReads,
+      subscribe(listener: () => void) {
+        artifactReadListeners.add(listener);
+        return () => void artifactReadListeners.delete(listener);
+      },
+    },
     liveChannels: () => liveChannels,
     deliver: (event: RelayEvent) => deliverBatch([event]),
     deliverBatch,

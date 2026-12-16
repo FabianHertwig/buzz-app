@@ -4,7 +4,7 @@ use super::pairing::{Approver, Human, Record, SIGN_IN_AGAIN};
 use super::{digest, on_relay, permitted, unsupported};
 use super::{full_budgets, spend, CredentialService, Failure, Unsigned};
 use crate::identity::EventTemplate;
-use buzz_agent_controller::{bounded, framed, CANVAS_MAX_EVENT_BYTES};
+use buzz_agent_controller::{bounded, framed, signing_limit};
 use serde_json::json;
 use std::net::SocketAddr;
 
@@ -71,6 +71,9 @@ impl CredentialService {
         params: &[String],
     ) -> Result<String, Failure> {
         let (record, generation) = self.0.pairings.admit(token, self.human().await).await?;
+        // A pairing restored from an earlier build may name a relay this one blocks.
+        crate::relay_policy::allowed(&record.relay)
+            .map_err(|error| Failure::new("denied", &error))?;
         {
             let mut budgets = self
                 .0
@@ -125,13 +128,7 @@ impl CredentialService {
                 permitted(&event, &record.relay)?;
                 bounded(event.kind, &event.content, &event.tags)
                     .map_err(|error| Failure::new("invalid_request", &error))?;
-                // A Canvas is bounded by its content above and its complete
-                // event below, as an agent's is; every other kind by 64 KiB.
-                let limit = if event.kind == 40100 {
-                    CANVAS_MAX_EVENT_BYTES
-                } else {
-                    64 * 1024
-                };
+                let limit = signing_limit(event.kind);
                 let kind = event.kind;
                 identity
                     .sign_bounded(

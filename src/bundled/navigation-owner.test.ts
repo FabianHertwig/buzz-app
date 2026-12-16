@@ -12,7 +12,10 @@ async function bundledPages() {
     apply: () => inert,
   });
   const pages: RegisteredPage[] = [];
-  for (const { manifest, module } of bundledPlugins) {
+  for (const plugin of bundledPlugins) {
+    const { manifest } = plugin;
+    const module = plugin.module ?? (await plugin.load?.());
+    if (!module) continue;
     if (!Array.isArray(module.inject) || !module.inject.includes("pages"))
       continue;
     const registry = {

@@ -477,10 +477,12 @@ it.each([
   },
 );
 
-it("offers no dismissal on a card for a labeled link", async () => {
+it("keeps a labeled link's label when its card is dismissed", async () => {
   const h = await fixture("viewer", "none", 1, `See [docs](${url})`);
-  await h.settled();
-  await waitFor(() => expect(cards.length).toBeGreaterThan(0));
-  expect(cards.every((card) => card.dismiss === undefined)).toBe(true);
-  expect(face(url)?.dismiss).toBeUndefined();
+  await waitFor(() => expect(cards.at(-1)?.dismiss).toBeDefined());
+  await act(async () => {
+    await cards.at(-1)?.dismiss?.();
+  });
+  await waitFor(() => expect(h.published).toHaveLength(1));
+  expect(edited(h.published[0])).toBe(`See [docs](<${url}>)`);
 });

@@ -4,14 +4,11 @@ import { test } from "vitest";
 import {
   applyVoiceNotePlaybackRate,
   formatVoiceNoteDuration,
-  isAudioAttachment,
   isVoiceNoteAttachment,
   isVoiceNoteFile,
   nextVoiceNotePlaybackRate,
-  resolveAudioAttachment,
   summarizeWaveform,
   VOICE_NOTE_MAX_DURATION_SECONDS,
-  voiceNoteBarHeight,
   voiceNoteDisplayPeaks,
   waveformPeaks,
   WAVEFORM_SUMMARY_RESOLUTION,
@@ -59,78 +56,22 @@ test("isVoiceNoteFile scopes deferred audio uploads to recorder output", () => {
   );
 });
 
-test("resolveAudioAttachment accepts audio imeta and preserves metadata", () => {
-  assert.deepEqual(
-    resolveAudioAttachment(
-      {
-        duration: 12.5,
-        filename: "voice-note.webm",
-        m: "audio/webm;codecs=opus",
-        size: 2048,
-      },
-      "https://relay.example/media/voice-note.webm",
-      "Voice note",
-    ),
-    {
-      duration: 12.5,
-      filename: "voice-note.webm",
-      href: "https://relay.example/media/voice-note.webm",
-      size: 2048,
-    },
-  );
-});
-
-test("generic audio renders without triggering voice-note exclusivity", () => {
-  const entry = {
-    duration: 42,
-    filename: "meeting.mp3",
-    m: "audio/mpeg",
-  };
-  assert.equal(isVoiceNoteAttachment(entry), false);
-  assert.equal(isAudioAttachment(entry), true);
-  assert.deepEqual(
-    resolveAudioAttachment(
-      entry,
-      "https://relay.example/media/meeting.mp3",
-      "meeting.mp3",
-    ),
-    {
+test("isVoiceNoteAttachment matches packaged MP4 voice notes and excludes generic audio or video", () => {
+  assert.equal(
+    isVoiceNoteAttachment({
       duration: 42,
       filename: "meeting.mp3",
-      href: "https://relay.example/media/meeting.mp3",
-    },
+      m: "audio/mpeg",
+    }),
+    false,
   );
-});
-
-test("resolveAudioAttachment leaves non-audio files on the generic path", () => {
   assert.equal(
-    resolveAudioAttachment(
-      { filename: "notes.pdf", m: "application/pdf" },
-      "https://relay.example/media/notes.pdf",
-      "notes.pdf",
-    ),
-    null,
-  );
-});
-
-test("packaged MP4 voice notes still resolve to the audio player", () => {
-  const entry = {
-    duration: 7.2,
-    filename: "voice-note-123.mp4",
-    m: "video/mp4",
-  };
-  assert.equal(isVoiceNoteAttachment(entry), true);
-  assert.deepEqual(
-    resolveAudioAttachment(
-      entry,
-      "https://relay.example/media/hash.mp4",
-      "voice-note-123.mp4",
-    ),
-    {
+    isVoiceNoteAttachment({
       duration: 7.2,
       filename: "voice-note-123.mp4",
-      href: "https://relay.example/media/hash.mp4",
-    },
+      m: "video/mp4",
+    }),
+    true,
   );
   assert.equal(
     isVoiceNoteAttachment({ filename: "meeting.mp4", m: "video/mp4" }),
@@ -163,13 +104,6 @@ test("waveformPeaks produces normalized accessible-height bars", () => {
   const peaks = waveformPeaks(new Float32Array([0, 0.25, -0.5, 1]), 2);
   assert.deepEqual(peaks, [0.25, 1]);
   assert.deepEqual(waveformPeaks(new Float32Array(), 2), [0.12, 0.12]);
-});
-
-test("voiceNoteBarHeight keeps quiet samples circular", () => {
-  assert.equal(voiceNoteBarHeight(0), 3);
-  assert.equal(voiceNoteBarHeight(0.12), 3);
-  assert.equal(voiceNoteBarHeight(0.16), 3);
-  assert.equal(voiceNoteBarHeight(1), 20);
 });
 
 test("summarizeWaveform bounds retained data regardless of clip length", () => {

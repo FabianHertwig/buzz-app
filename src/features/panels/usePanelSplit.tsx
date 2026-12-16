@@ -144,11 +144,8 @@ function PanelSplitHandle({
     const element = ref.current;
     if (!element) return;
     const root = element.ownerDocument.documentElement;
-    const measure = () => {
-      setAvailable(element.clientWidth);
+    const measureRootFontSize = () => {
       if (mainMinRem === undefined) return;
-      // The borderless board fills the query container that supplies 100cqw.
-      setContentWidth(element.getBoundingClientRect().width);
       const fontSize = getComputedStyle(root).fontSize;
       const pixels = fontSize.endsWith("px")
         ? Number.parseFloat(fontSize)
@@ -157,11 +154,29 @@ function PanelSplitHandle({
         Number.isFinite(pixels) && pixels > 0 ? pixels : DEFAULT_ROOT_FONT_SIZE,
       );
     };
-    measure();
-    const observer = new ResizeObserver(measure);
+    const measureSize = (entry?: ResizeObserverEntry) => {
+      const borderInline = entry?.borderBoxSize?.[0]?.inlineSize;
+      if (typeof borderInline === "number" && borderInline > 0) {
+        setAvailable(Math.round(borderInline));
+        if (mainMinRem !== undefined) setContentWidth(borderInline);
+        return;
+      }
+      setAvailable(element.clientWidth);
+      if (mainMinRem === undefined) return;
+      // The borderless board fills the query container that supplies 100cqw.
+      setContentWidth(element.getBoundingClientRect().width);
+    };
+    measureRootFontSize();
+    measureSize();
+    const observer = new ResizeObserver((entries) => measureSize(entries?.[0]));
     observer.observe(element);
     const appearanceObserver =
-      mainMinRem === undefined ? undefined : new MutationObserver(measure);
+      mainMinRem === undefined
+        ? undefined
+        : new MutationObserver(() => {
+            measureRootFontSize();
+            measureSize();
+          });
     appearanceObserver?.observe(root, {
       attributes: true,
       attributeFilter: ["style"],

@@ -13,6 +13,8 @@
 @import "../design-system/styles/settings-controls.css";
 @import "../design-system/styles/overlays.css";
 @import "../design-system/styles/chips.css";
+@import "../design-system/styles/tour.css";
+@import "../design-system/styles/schematic.css";
 @import "./tokens.css";
 
 @source "../design-system/ui";
@@ -106,7 +108,11 @@
   * {
     box-sizing: border-box;
   }
-  html[data-sidebar-resizing] * {
+  html[data-sidebar-resizing="dragging"]::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 2147483647;
     cursor: ew-resize;
   }
   :where(strong, b) {
@@ -218,6 +224,9 @@
     justify-self: center;
     container-type: inline-size;
   }
+  .shell-header:has(.shell-plugin-navigation) .shell-menu-search {
+    min-width: 7rem;
+  }
   .shell-background .shell-menu-search > .buzz-button {
     width: 100%;
   }
@@ -254,10 +263,18 @@
   .shell-history > .navigation-item {
     flex-shrink: 1;
   }
+  /* Smaller text keeps the bar 44px tall so its controls stay centered on the
+     traffic lights; larger text still grows it. */
+  .shell-header.shell-header-mac {
+    min-height: max(44px, calc(var(--size-control-sm) + var(--space-3)));
+  }
+  /* The native traffic lights keep their size at every text scale, so the
+     history starts a fixed 88px from the window edge (80px past the header's
+     inline padding at 100%) instead of a rem width that shrinks under them. */
   .shell-header-mac .shell-history::before {
     content: "";
     flex: none;
-    width: calc(var(--space-16) + var(--space-4));
+    width: calc(88px - var(--space-2));
   }
   .shell-actions-fixed {
     display: flex;
@@ -267,15 +284,13 @@
   }
   .shell-pages {
     @apply flex min-w-0 flex-col gap-1;
-    /* Match the sidebar frame's true Semibold unread weight even in plugin-owned sidebars. */
-    --type-weight-semibold: 600;
   }
   .shell-pages
     .navigation-item[data-variant="row"]:has(
       > .navigation-item-trailing [data-navigation-unread="true"]
     )
     > .navigation-item-label {
-    font-weight: var(--type-weight-semibold);
+    font-weight: var(--type-weight-unread);
   }
   /* Page navigation can sit in a clipping sidebar. Keep its focus ring inside each row. */
   html[data-keyboard-navigation] .shell-pages .navigation-item:focus-visible {
@@ -352,10 +367,12 @@
   .shell-background:has(> .shell-backdrop) .shell-workspace {
     @apply glass-primary;
   }
-  /* Sidebar cards scroll up through the sheet's top gap to its real edge. */
+  /* Give the sidebar its own scroll area from edge to edge of the sheet.
+     The workspace's bottom padding still lifts the conversation and composer. */
   .shell-workspace [data-sidebar-cards] {
     --sidebar-scroll-overhang: var(--space-panel-gap);
-    margin-block-start: calc(-1 * var(--space-panel-gap));
+    --sidebar-bottom-overhang: var(--space-panel-gap);
+    margin-block-start: calc(-1 * var(--sidebar-scroll-overhang));
   }
   /* Sidebar cards on the sheet repaint `--surface-panel`, so their own fills,
      title actions and nested controls take the card's fill too. */
@@ -523,6 +540,16 @@
       background-color: var(--bg-app);
       box-shadow: var(--shadow-panel);
     }
+    /* The drawer's backdrop covers the bottom gap along with its cards. */
+    .shell-workspace
+      .shell-navigation[data-expanded="true"]:has([data-sidebar-cards]) {
+      inset-block-end: calc(-1 * var(--space-panel-gap));
+    }
+    .shell-workspace
+      .shell-navigation[data-expanded="true"]
+      [data-sidebar-cards] {
+      --sidebar-bottom-overhang: 0px;
+    }
     .shell-navigation .shell-sidebar,
     .shell-navigation .shell-sidebar-default {
       max-width: 220px;
@@ -632,8 +659,20 @@
   }
 
   /* Text inputs may match :focus-visible after a pointer click too. Apply the
-     host modality rule to legacy controls as well as design-system controls. */
-  html:not([data-keyboard-navigation]) :focus-visible {
+     host modality rule to legacy controls as well as design-system controls.
+     Scope to focusable subjects so toggling data-keyboard-navigation does not
+     trigger whole-document style invalidation. */
+  html:not([data-keyboard-navigation])
+  :where(
+    a,
+    button,
+    input,
+    textarea,
+    select,
+    summary,
+    [tabindex],
+    [contenteditable]
+  ):focus-visible {
     outline: none;
   }
 }

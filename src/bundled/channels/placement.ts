@@ -112,3 +112,45 @@ export const placeIn = (
     hasTab,
     canHold: canHoldInline(opening, host, view),
   });
+
+/** What is known, when a link is chosen, of the thread in another
+ * conversation that it names. */
+export type LinkedThread = Readonly<{
+  /** The link was chosen in a tab or panel of a pane, not in the
+   * conversation on screen or the thread read inline over it. */
+  fromPane: boolean;
+  /** The relay has confirmed the viewer in the link's conversation, and its
+   * threads read inline: it is not a Solo chat. */
+  readable: boolean;
+  /** A tab already shows the thread. */
+  hasTab: boolean;
+  /** The link's conversation, as far as it is loaded, shows the message is
+   * a top-level one with no replies: there is no thread to read. */
+  plain: boolean;
+  /** A page may claim the link, which it is offered in its conversation. */
+  claimed: boolean;
+}>;
+
+/** Where a link to a message of another conversation opens. `sheet` reads its
+ * thread inline over the conversation on screen, so the reader stays where
+ * they are; `tab` selects the tab that already shows it, as a thread is
+ * never inline and in a tab at once; `channel` goes to its conversation, as
+ * every such link does under any setting but inline. */
+export function placeLinkedThread(
+  host: InlineHost,
+  link: LinkedThread,
+): "sheet" | "tab" | "channel" {
+  if (
+    threadPlacementPreference() !== "inline" ||
+    !host.channelId ||
+    !canHoldInline({ kind: "thread" }, host, {
+      channelId: host.channelId,
+      fromSide: link.fromPane,
+    }) ||
+    !link.readable ||
+    link.plain ||
+    link.claimed
+  )
+    return "channel";
+  return link.hasTab ? "tab" : "sheet";
+}

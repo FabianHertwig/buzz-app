@@ -1,5 +1,13 @@
-import { readSubthread } from "../features/relay/subthread";
-import { messageAuthor } from "../features/relay/fold";
+import {
+  readSubthread,
+  verifiedSubthreadReplyAnchors,
+} from "../features/relay/subthread";
+import { foldMessages, messageAuthor } from "../features/relay/fold";
+import {
+  canClaimThreadTitle,
+  isThreadTitleLine,
+} from "../features/messages/thread-title-line";
+import { relayedFromClaim } from "../features/relay/relayed-from";
 import { contextTags } from "../features/relay/context-size";
 // The Buzz tools: what an agent does in Buzz, in the wire formats the `buzz`
 // CLI writes. Names, arguments and descriptions are kept short because every
@@ -38,6 +46,13 @@ import { createIdentityArchives } from "../features/relay/identity-archives";
 import type { RelayReader } from "../features/relay/reader";
 import { normalizeName } from "../features/search/person-match";
 import {
+  mentionStarts,
+  profileMentionNames,
+  renderedProfileMentionParts,
+} from "../features/messages/profile-mentions";
+import type { Profile } from "../features/relay/contracts";
+import { profileTarget } from "../features/profiles/target";
+import {
   VERIFIED_PROFILE_BATCH,
   type VerifiedProfile,
   type VerifiedProfileAuthority,
@@ -50,11 +65,21 @@ import { LIVE_CANVAS_BYTES } from "../features/channel-templates/model";
 import { threadReference } from "../features/relay/thread-reference";
 import {
   editedTags,
+  quoted as quotedValue,
   readableTags,
+  relayedSource,
 } from "../features/agent-harness/turn-records";
 import { parseBuzzLink } from "../features/navigation/buzz-links";
 import { soloChannelMetadata } from "../features/relay/discovery";
-import { channelLabelTags } from "../features/relay/channel-labels";
+import { byteSize } from "../features/relay/budget";
+import {
+  RELAY_SCAN_PAGE as PAGE,
+  scanRelayEvents,
+} from "../features/relay/scan-events";
+import {
+  channelIdentity,
+  channelLabelTags,
+} from "../features/relay/channel-labels";
 import { SOLO_LABEL, SOLO_NAMED_LABEL } from "../features/solo/labels";
 import type { RelayEvent } from "../features/relay/events";
 import {
@@ -65,6 +90,7 @@ import { attestedOwner } from "../features/agents/owner-attestation";
 import type { AgentSettingsProposal } from "../features/agents/settings-proposal";
 import { type BuzzToolName, TOOL_TITLES } from "./tool-titles";
 import { checkCodeBlocks } from "./code-blocks";
+import { deleteMemory, memoryVersion, writeMemory } from "./memory-write";
 import type {
   BuzzClient,
   BuzzEvent,
@@ -80,6 +106,10 @@ import type {
 const ROLES = ["owner", "admin", "member", "guest", "bot"];
 const str = { type: "string" } as const;
 const strs = { type: "array", items: str } as const;
+const workspaceId = {
+  ...str,
+  description: "Exact ID from workspace_list.",
+} as const;
 // Shared by send and reply_in_subthread.
 const audience = {
   type: "string",
@@ -104,6 +134,13 @@ const request = {
 const final = {
   type: "boolean",
   description: "Your last message this turn; ends the turn.",
+} as const;
+// Shared by send and edit: the NIP-TT thread-title claim, which the timeline
+// shows as a compact row.
+const threadTitle = {
+  type: "boolean",
+  description:
+    "Show the message as a thread title: one compact line whose thread holds the content, what people call a compact or minimized row. Use it only when the person you work for explicitly asked for a compact row, in this request or in a standing instruction they gave you; never on your own judgment. A sent one must be one line of text (or attachments) at the channel's top level, with audience everyone or agents; an agents title starts a quiet thread, such as one for delegated work, that never counts as unread. On edit, true makes your own top-level message a thread title and false shows it in full again; without text, the edit keeps the current text and attachments.",
 } as const;
 /** The channel types a channel list can ask for, as NIP-CL names them. */
 const CHANNEL_TYPES = ["stream", "forum", "dm", "workflow", "system"];
@@ -233,7 +270,7 @@ export const TOOLS: readonly Tool[] = [
   ),
   tool(
     "send",
-    "Post a message. Without channel, replies in the current thread. A reply goes in its message's thread. To wake yourself in another conversation, use self_handoff; self-mentions are refused, and so are mentions of anyone the relay archived.",
+    "Post a message. Without channel, replies in the current thread. A reply goes in its message's thread. To wake yourself in another conversation, use self_handoff; self-mentions are refused, and so are mentions of anyone the relay archived and an @name that wouldn't show as its person's tag; the refusal says what to write.",
     {
       text: str,
       path,
@@ -244,12 +281,13 @@ export const TOOLS: readonly Tool[] = [
       audience,
       request,
       final,
+      title: threadTitle,
     },
     ["audience"],
   ),
   tool(
     "reply_in_subthread",
-    "Reply under a specific message, nested in a subthread below it rather than in the main thread. Use when asked to reply in a subthread, or to keep a side discussion under the message it is about. Takes send's text, path, files, mentions, audience, request and final; the channel is the parent's.",
+    "Reply under a specific message, nested in a subthread below it rather than in the main thread. Use when asked to reply in a subthread, or to keep a side discussion under the message it is about. Takes send's text, path, files, mentions, audience, request and final, and refuses what send refuses; the channel is the parent's.",
     {
       parent: { ...str, description: "Id of the message to reply under" },
       text: str,
@@ -268,7 +306,12 @@ export const TOOLS: readonly Tool[] = [
     { channel: str, thread: str, text: str },
     ["channel", "text"],
   ),
-  tool("edit", "Edit your message.", { id: str, text: str }, ["id", "text"]),
+  tool(
+    "edit",
+    "Edit your message.",
+    { id: str, text: str, title: threadTitle },
+    ["id"],
+  ),
   tool(
     "delete",
     "Delete one of your own messages: only the message with this id, never another author's.",
@@ -369,6 +412,26 @@ export const TOOLS: readonly Tool[] = [
     {},
   ),
   tool(
+    "workspace_conversations",
+    "List the conversations you can read that your owner filed in a workspace. Local host only. A false complete flag means a scan or output limit was reached. Live relay changes can affect results during pagination.",
+    {
+      workspace: { ...str, description: "Exact ID from workspace_list." },
+      include_archived: {
+        type: "boolean",
+        description: "Include archived conversations. Default false.",
+      },
+    },
+    ["workspace"],
+    { readOnlyHint: true },
+  ),
+  tool(
+    "conversation_workspace",
+    "Find where your owner filed a conversation you can read. Returns null when no filing is visible to you. Local host only.",
+    { channel: { ...str, description: "Default: current conversation." } },
+    [],
+    { readOnlyHint: true },
+  ),
+  tool(
     "channel_create",
     "Create a channel. template: one of your owner's, by name. solo: a private Solo chat, with members added in the create.",
     {
@@ -409,6 +472,36 @@ export const TOOLS: readonly Tool[] = [
     },
     ["workspace"],
   ),
+  tool(
+    "workspace_create",
+    "Create an empty sidebar workspace for your owner, as New workspace does. Local host only.",
+    { name: str },
+    ["name"],
+  ),
+  tool(
+    "workspace_rename",
+    "Rename one of your owner's sidebar workspaces. Local host only.",
+    { workspace: workspaceId, name: str },
+    ["workspace", "name"],
+  ),
+  tool(
+    "workspace_remove",
+    "Remove one of your owner's sidebar workspaces. Its conversations go back to their own sections; none is left or deleted. Local host only.",
+    { workspace: workspaceId },
+    ["workspace"],
+    { readOnlyHint: false, destructiveHint: true },
+  ),
+  tool(
+    "workspace_order",
+    "Your owner's sidebar sections, top to bottom: each one's key and name. A workspace's key is group: and its ID; built-in sections have their own, such as dms. Local host only.",
+    {
+      order: {
+        ...strs,
+        description:
+          "Keys to put first, in this order; the rest keep theirs. The answer is the new order.",
+      },
+    },
+  ),
   tool("channel_update", "Change a channel's details.", {
     channel: str,
     name: str,
@@ -446,12 +539,12 @@ export const TOOLS: readonly Tool[] = [
   ),
   tool(
     "users",
-    "Profiles by pubkey or name: each row's quoted profile name, then (verified: …) when the relay verified a different name, then @username, the handle to mention them by, when the relay verified one, then the quoted about text, then archived for an identity the relay archived. A name search leaves archived identities out unless include_archived is true; ids always returns them.",
+    "Profiles by pubkey or name: each row's quoted name (the relay-verified display name when there is one, then the verified full name in parentheses when it differs), then @username, the handle to mention them by, when the relay verified one, then the quoted about text, then archived for an identity the relay archived. A name search leaves archived identities out unless include_archived is true; ids always returns them.",
     { ids: strs, q: str, include_archived: { type: "boolean" } },
   ),
   tool(
     "dm",
-    "Open a DM; returns its channel. A new DM with anyone the relay archived is refused; an existing one still opens.",
+    "Open a DM with people, never agents; returns its channel. Your owner is added, so they see what you say there. A new DM with anyone the relay archived is refused.",
     { to: strs },
     ["to"],
   ),
@@ -462,7 +555,7 @@ export const TOOLS: readonly Tool[] = [
   ),
   tool(
     "mem_set",
-    "Write memory. To replace an entry, pass the version from your latest mem_get or mem_set of it as expected; without expected it only creates.",
+    "Write memory. To replace an entry, pass the version from your latest mem_get or mem_set of it as expected; without expected it only creates. A write replaces the whole entry: write the full new text once, never placeholder text over an existing slug.",
     { slug: str, text: str, path, expected: str },
     ["slug"],
   ),
@@ -566,9 +659,6 @@ const REPO_PAGES = 5;
 /** Each agent's repository creation in progress, so its turns start one at a
  * time: a second could otherwise pass the same checks and rebind the first. */
 const creating = new Map<string, Promise<unknown>>();
-/** A read's page size and scan budget. */
-const PAGE = 500;
-const MAX_EVENTS = 10_000;
 const CHANNEL_BYTES = 16_384;
 const CHANNEL_PARTIAL =
   "Partial channel list: scan or output limit reached. Narrow with q or use a known channel ID.";
@@ -657,17 +747,17 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     if (!event && !soloChannelMetadata(metadata as RelayEvent))
       throw new Error("thread is required outside a Solo chat.");
     const same = channel === context.channel;
-    const task =
+    const routed =
       event &&
       ((same && !!context.sourceRoot && event.id === context.root) ||
-        client.isTaskThread?.(channel, event.id));
-    const root = event && (task ? event.id : rootOf(event));
+        client.isRoutedSubthread?.(channel, event.id));
+    const root = event && (routed ? event.id : rootOf(event));
     // A conversation with no thread is the whole channel, unless the host
     // says this channel's threads have sessions of their own.
     const rootless = same && !context.root && !context.wholeChannel;
     const apart = rootless ? client.threadsApart?.(channel) : undefined;
     const whole =
-      !task && (context.wholeChannel || (!context.root && apart !== true));
+      !routed && (context.wholeChannel || (!context.root && apart !== true));
     if (same && (whole || root === context.root))
       throw new Error(
         rootless && client.threadsApart && apart === undefined
@@ -797,7 +887,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       );
     const audienceTags = [...audienceOf(args), ...requestOf(args)];
     const thread = reply ? await tools.threadTags(reply, channel) : [];
-    // The thread a reply joins: its reply link, which names the task
+    // The thread a reply joins: its reply link, which names the routed
     // subthread rather than the physical root.
     const joined = thread.find(([, , , marker]) => marker === "reply")?.[1];
     return post(tools, channel, args, thread, audienceTags, joined);
@@ -829,10 +919,10 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
             ["e", parent, "", "reply"],
           ],
       audienceTags,
-      // Under the task message, or any message below it, the reply is in
-      // the task's own subthread. Unsure is no.
+      // Under the routed subthread's anchor, or any message below it, the
+      // reply is in that subthread. Unsure is no.
       parent === context.root ||
-        (target && (await tools.inTaskSubthread(target, channel)))
+        (target && (await tools.inRoutedSubthread(target, channel)))
         ? context.root
         : root,
     );
@@ -843,18 +933,74 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     const target = await tools.event(id);
     const channel = tag(target, "h");
     if (!channel) throw new Error(`${id} is not a channel message.`);
-    const content = required(args, "text");
-    await checkCodeBlocks(content);
+    const claim = threadTitleOf(args);
+    if (
+      claim !== undefined &&
+      (target.kind !== 9 ||
+        threadReference(target) ||
+        target.pubkey !== tools.client.pubkey)
+    )
+      throw new Error(
+        "Only your own top-level message can be made a thread title or shown in full. Nothing was edited.",
+      );
+    if (claim === undefined) required(args, "text");
     if (!tools.client.effectiveEdit)
       throw new Error("This host cannot obtain effective edit state.");
     const effective = await tools.client.effectiveEdit(id, channel);
+    // Claiming or withdrawing without text keeps the text the message shows,
+    // and the custom emoji it shows: the newest edit's, else the original's.
+    const keep = !(typeof args.text === "string" && args.text);
+    const content = keep ? effective.content.trim() : (args.text as string);
+    if (!content.trim()) throw new Error("text is required.");
+    // As the app's own thread-title edits: copying another key's edit (an
+    // agent owner's) would replace it, and an edit can't keep message-data.
+    if (
+      claim !== undefined &&
+      ((effective.kind === 40003 && effective.pubkey !== target.pubkey) ||
+        effective.tags.some((t) => t[0] === "message-data"))
+    )
+      throw new Error(
+        "This message shows an edit by someone else or structured data an edit can't keep. Nothing was edited.",
+      );
+    await checkCodeBlocks(content);
+    // An edit tags no one, but a mention of the owner it adds would read as
+    // an ask that never reaches them. One the message already had stays, so
+    // fixing a typo in an older message still works.
+    const editRoot = threadReference(target)?.rootId ?? target.id;
+    if (
+      tools.client.owner &&
+      tools.client.quietOwnerMentions?.(channel, editRoot)
+    ) {
+      // Who each text names, even beside an @name the send path would
+      // refuse. A failed lookup can't tell, so nothing is edited.
+      const named = (text: string) =>
+        tools
+          .mentions(channel, text, [], undefined, true)
+          .catch((error: unknown) => {
+            throw new Error(
+              `Couldn't check whether this edit mentions your owner: ${error instanceof Error ? error.message : String(error)}. Nothing was edited.`,
+            );
+          });
+      const before = new Set([
+        ...target.tags.flatMap(([name, value]) =>
+          name === "p" && value ? [value] : [],
+        ),
+        ...(await named(effective.content)),
+      ]);
+      refuseQuietOwnerMention(
+        tools,
+        channel,
+        editRoot,
+        (await named(content)).filter((mention) => !before.has(mention)),
+        "edited",
+      );
+    }
     const after = (effective.created_at + 1) * 1000;
     if (after - Date.now() > 5000)
       throw new Error(
         "The message was just changed; try again when the clock catches up.",
       );
-    await waitUntil(after);
-    await tools.client.publish({
+    const template: Template = {
       kind: 40003,
       content,
       // An edit replaces attachments too, including an explicitly empty set.
@@ -862,9 +1008,38 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
         ["h", channel],
         ["e", id],
         ...effective.tags.filter((t) => t[0] === "imeta"),
-        ...(await tools.emoji(content)),
+        ...(keep
+          ? (effective.tags.some((t) => t[0] === "emoji")
+              ? effective
+              : target
+            ).tags.filter((t) => t[0] === "emoji")
+          : await tools.emoji(content)),
+        ...(claim === undefined ? [] : [["thread-title", claim ? "1" : "0"]]),
       ],
-    });
+    };
+    // The message as the timeline folds it once this edit is its newest.
+    if (claim) {
+      const [row] = foldMessages(
+        channel,
+        "",
+        [
+          target,
+          ...(effective.kind === 40003 ? [effective] : []),
+          {
+            ...template,
+            id: "0".repeat(64),
+            pubkey: target.pubkey,
+            created_at: effective.created_at + 1,
+          },
+        ].map((event) => ({ ...event, tags: event.tags.map((t) => [...t]) })),
+      );
+      if (!row || !canClaimThreadTitle(row))
+        throw new Error(
+          "This message can't show as a thread title: it needs visible text or attachments and cannot have details audience or other unsupported content beside it. Nothing was edited.",
+        );
+    }
+    await waitUntil(after);
+    await tools.client.publish(template);
     return "edited";
   },
 
@@ -962,7 +1137,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
         );
       const link =
         typeof args.message_url === "string"
-          ? parseBuzzLink(args.message_url)
+          ? parseBuzzLink(args.message_url, tools.client.communityOrigin)
           : null;
       if (link?.format !== "legacy" || !link.messageId)
         throw new Error("message_url must be a Buzz message link.");
@@ -1020,7 +1195,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       if (!channel) throw new Error("channel is required here.");
       const sourceRoot = root === context.root ? context.sourceRoot : undefined;
       if (sourceRoot && channel !== context.channel)
-        throw new Error("The task thread is in a different channel.");
+        throw new Error("The routed subthread is in a different channel.");
       max = bound(limit, 100, 500);
       // The root comes on the first page only, apart from the replies' limit
       // and cursor.
@@ -1029,7 +1204,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
           kinds: THREAD,
           "#h": [channel],
           "#e": [sourceRoot ?? root],
-          // The task anchor may also be returned by the physical reply query.
+          // The subthread anchor may also be returned by the physical reply query.
           limit: max + (sourceRoot ? 2 : 1),
           ...cursor,
         },
@@ -1092,7 +1267,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       scope.root ? `thread ${scope.root} in ${channel}` : `channel ${channel}`,
       ...lines,
       ...(branch?.incomplete
-        ? ["Some replies could not be verified as part of this task."]
+        ? ["Some replies could not be verified as part of this subthread."]
         : []),
       last && found.length > max
         ? `Older ${noun} remain; continue with ${JSON.stringify({ ...more, before: last.created_at, before_id: last.id })}`
@@ -1186,7 +1361,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
         ? "best match first (this community can't sort a search by newest)"
         : "newest first";
     const owners = hits.flatMap((event) => tag(event, "auth") ?? []);
-    const names = await tools.names([
+    const { names, usernames } = await tools.people([
       ...(from ? [from] : []),
       ...hits.map((e) => e.pubkey),
       ...owners,
@@ -1194,7 +1369,10 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     // Always the key: anyone can take another person's display name.
     const who = (key: string) => {
       const name = names.get(key);
-      return name ? `${key} ${JSON.stringify(name)}` : key;
+      const username = usernames.get(key);
+      return [key, name && JSON.stringify(name), username && `@${username}`]
+        .filter(Boolean)
+        .join(" ");
     };
     const asked = [
       q && JSON.stringify(q),
@@ -1216,9 +1394,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       const channel = tag(event, "h");
       const thread = threadReference(event)?.rootId;
       const owner = tag(event, "auth");
-      const link = channel
-        ? `buzz://message?${new URLSearchParams({ channel, id: event.id, ...(thread ? { thread } : {}) })}`
-        : event.id;
+      const link = channel ? messageLink(channel, event.id, thread) : event.id;
       const meta = [
         link,
         channel && (places.get(channel) ?? channel),
@@ -1339,6 +1515,34 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       throw new Error("Workspaces are unavailable on this host");
     return JSON.stringify(await client.workspaces.list());
   },
+  workspace_conversations: async ({ client }, args) => {
+    if (!client.workspaces)
+      throw new Error("Workspaces are unavailable on this host");
+    const { workspace, complete, conversations } =
+      await client.workspaces.conversations(
+        required(args, "workspace"),
+        args.include_archived === true,
+      );
+    const rows: (typeof conversations)[number][] = [];
+    const result = { workspace, complete: false, conversations: rows };
+    // Reserve the larger false value and count JSON commas between rows.
+    let bytes = byteSize(result);
+    for (const row of conversations.slice(0, PAGE)) {
+      const size = byteSize(row) + Number(rows.length > 0);
+      if (bytes + size > CHANNEL_BYTES) break;
+      rows.push(row);
+      bytes += size;
+    }
+    return JSON.stringify({
+      ...result,
+      complete: complete && rows.length === conversations.length,
+    });
+  },
+  conversation_workspace: async (tools, args) => {
+    const { workspaces } = tools.client;
+    if (!workspaces) throw new Error("Workspaces are unavailable on this host");
+    return JSON.stringify(await workspaces.locate(target(tools, args)));
+  },
   channel_create: (tools, args) => tools.create(args),
   channel_move: async (tools, args) => {
     const channel = target(tools, args);
@@ -1353,6 +1557,33 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
         ? `moved ${channel} to workspace ${workspace}`
         : `unfiled ${channel}`;
     return `${channel} may not have moved: ${placement.error ?? "unconfirmed"}. Check your owner's sidebar before trying again.`;
+  },
+  workspace_create: async ({ client }, args) => {
+    const id = await localWorkspaces(client).create(required(args, "name"));
+    return `created workspace ${id}`;
+  },
+  workspace_rename: async ({ client }, args) => {
+    const workspace = required(args, "workspace");
+    await localWorkspaces(client).rename(workspace, required(args, "name"));
+    return `renamed workspace ${workspace}`;
+  },
+  workspace_remove: async ({ client }, args) => {
+    const workspace = required(args, "workspace");
+    await localWorkspaces(client).remove(workspace);
+    return `removed workspace ${workspace}`;
+  },
+  workspace_order: async ({ client }, args) => {
+    const { order } = args;
+    if (
+      order !== undefined &&
+      (!Array.isArray(order) ||
+        !order.length ||
+        !order.every((key) => typeof key === "string"))
+    )
+      throw new Error("order must list section keys from workspace_order.");
+    return JSON.stringify(
+      await localWorkspaces(client).order(order as string[] | undefined),
+    );
   },
   channel_update: (tools, args) => tools.update(target(tools, args), args),
   channel_join: (tools, args) => lifecycle(tools, args, "join"),
@@ -1376,12 +1607,14 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     const members = await tools.members(channel);
     const page = members.slice(offset, offset + limit);
     if (!page.length) return "No members.";
-    const names = await tools.names(page.map((member) => member.pubkey));
+    const { names, usernames } = await tools.people(
+      page.map((member) => member.pubkey),
+    );
     const rest = members.length - offset - page.length;
     return [
       ...page.map(
         ({ pubkey, role }) =>
-          `${pubkey} ${names.get(pubkey) ?? ""}${role === "member" ? "" : ` (${role})`}`,
+          `${pubkey} ${names.get(pubkey) ?? ""}${usernames.has(pubkey) ? ` @${usernames.get(pubkey)}` : ""}${role === "member" ? "" : ` (${role})`}`,
       ),
       ...(rest > 0
         ? [
@@ -1408,12 +1641,13 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     // One deadline bounds the key both the search and the archive check use.
     const deadline = archiveDeadline();
     const relay = tools.relayKey(deadline);
+    const authority = tools.verifiedAuthority(relay, deadline);
     const [people, byId, verifiedById, archived] = await Promise.all([
-      ids.length ? undefined : tools.searchPeople(q ?? "", relay, deadline),
+      ids.length ? undefined : tools.searchPeople(q ?? "", authority, deadline),
       ids.length
         ? client.query([{ kinds: [0], authors: ids, limit: ids.length }])
         : undefined,
-      ids.length ? tools.verifiedNames(ids, deadline, relay) : undefined,
+      ids.length ? tools.verifiedNames(ids, deadline, authority) : undefined,
       // The standalone lookup serves both the search and the archive list.
       tools.archivedIdentities(deadline, client.relayAuthorLookup && relay),
     ]);
@@ -1426,11 +1660,16 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     const profiles = people?.profiles ?? byId ?? [];
     const verified =
       people?.verified ?? verifiedById ?? new Map<string, VerifiedProfile>();
+    // A verified person is shown by the names the relay verified, never the
+    // name their own profile gives.
     const shown = (pubkey: string, name: string) => {
       const found = verified.get(pubkey);
-      if (!found) return "";
-      const label = found.fullName ?? found.displayName;
-      return `${label !== name ? ` (verified: ${label})` : ""} @${found.username}`;
+      if (!found) return name ? ` ${JSON.stringify(name)}` : "";
+      const full =
+        found.fullName && found.fullName !== found.displayName
+          ? ` (${JSON.stringify(found.fullName)})`
+          : "";
+      return ` ${JSON.stringify(found.displayName)}${full} @${found.username}`;
     };
     const byKey = new Map<string, { aliases: readonly string[]; row: string }>([
       ...newest(profiles).map((event) => {
@@ -1447,7 +1686,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
               ...profileNames(profile),
               ...verifiedAliases(verified.get(event.pubkey)),
             ],
-            row: `${event.pubkey} ${JSON.stringify(name)}${shown(event.pubkey, name)}${about}${archived?.has(event.pubkey) ? " archived" : ""}`,
+            row: `${event.pubkey}${shown(event.pubkey, name)}${about}${archived?.has(event.pubkey) ? " archived" : ""}`,
           },
         ] as const;
       }),
@@ -1482,8 +1721,16 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
 
   async dm(tools, args) {
     const { client } = tools;
-    const to = list(args.to).map(pubkey);
-    if (!to.length) throw new Error("to is required.");
+    const named = list(args.to).map(pubkey);
+    if (!named.length) throw new Error("to is required.");
+    const agents = await tools.agentsAmong(named);
+    if (agents.length) {
+      const names = await tools.names(agents);
+      throw new Error(
+        `${agents.map((key) => `${names.get(key) ?? key} (${key})`).join(", ")} ${agents.length > 1 ? "are agents" : "is an agent"}. Agents can't open DMs with agents; mention them in a channel instead. No DM was opened.`,
+      );
+    }
+    const to = tools.withOwner(named);
     const first = await tools.findDm(to);
     let found = first.dm;
     let warning = "";
@@ -1551,56 +1798,25 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       throw new Error(
         "Leave out the version line from mem_get; pass the version as expected.",
       );
-    // A write must be dated after the entry it replaces, so it waits for a
-    // read that finds the entry or confirms there is none.
-    const { entries, deleted, partial } = await tools.client.memories(
-      key,
-      true,
-    );
-    const current = entries.find((entry) => entry.slug === key);
-    if (!current && partial)
-      throw new Error(`Memory ${key} could not be read; try again.`);
-    // Another session of this agent may have written it since this one read
-    // it (a session's `core` is a copy from when it started): replacing
-    // needs the version it was shown, so nothing it never saw is lost.
-    if (!current && expected)
+    const result = await writeMemory(tools.client, key, body, expected);
+    if (!result.saved)
       throw new Error(
-        `No memory ${key} to replace; leave out expected to create it.`,
+        {
+          unreadable: `Memory ${key} could not be read; try again.`,
+          missing: `No memory ${key} to replace; leave out expected to create it.`,
+          exists: `${key} exists. Read it with mem_get, keep what still holds, and pass its version as expected.`,
+          changed: `${key} changed since version ${expected}. Read it again with mem_get, merge your change into it, and pass the new version as expected.`,
+        }[result.problem],
       );
-    if (current && !expected)
-      throw new Error(
-        `${key} exists. Read it with mem_get, keep what still holds, and pass its version as expected.`,
-      );
-    if (current && expected !== (await memoryVersion(current.body)))
-      throw new Error(
-        `${key} changed since version ${expected}. Read it again with mem_get, merge your change into it, and pass the new version as expected.`,
-      );
-    // Recreating a deleted entry follows its tombstone.
-    const tombstone = deleted?.find((entry) => entry.slug === key);
-    await tools.client.remember(
-      key,
-      body,
-      current?.createdAt ?? tombstone?.createdAt ?? 0,
-    );
-    // The relay keeps the newest write without checking the version, so only
-    // a read shows whether another session's write replaced this one. The
-    // read is from the writer, so any head other than this text, even one
-    // that restores the text this write replaced, is newer. A read that fails
-    // cannot tell.
-    const readBack = await tools.client
-      .memories(key, true)
-      .catch(() => undefined);
-    const now = readBack?.entries.find((entry) => entry.slug === key);
-    if (now && now.body !== body)
+    if (result.conflict === "replaced")
       throw new Error(
         `conflict: ${key} was saved, but another session's write replaced it. Read it again with mem_get, merge your change into it, and pass the new version as expected.`,
       );
-    const removed = readBack?.deleted?.find((entry) => entry.slug === key);
-    if (removed && removed.createdAt !== tombstone?.createdAt)
+    if (result.conflict === "deleted")
       throw new Error(
         `conflict: ${key} was saved, but another session deleted it. Check with mem_get whether it should exist before you write it again.`,
       );
-    const saved = `saved; version ${await memoryVersion(body)}`;
+    const saved = `saved; version ${result.version}`;
     if (key !== "core") return saved;
     const size = new TextEncoder().encode(body).length;
     const amount =
@@ -1613,21 +1829,16 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
   async mem_rm(tools, args) {
     const key = memorySlug(required(args, "slug"));
     const expected = required(args, "expected");
-    // NIP-AE has no tombstone for core; only a write replaces it.
-    if (key === "core")
-      throw new Error("core cannot be deleted; replace it with mem_set.");
-    const { entries, partial } = await tools.client.memories(key, true);
-    const current = entries.find((entry) => entry.slug === key);
-    if (!current && partial)
-      throw new Error(`Memory ${key} could not be read; try again.`);
-    if (!current) throw new Error(`No memory ${key}.`);
-    // As with mem_set, nothing another session wrote since this one read it
-    // is lost.
-    if (expected !== (await memoryVersion(current.body)))
+    const result = await deleteMemory(tools.client, key, expected);
+    if (!result.deleted)
       throw new Error(
-        `${key} changed since version ${expected}. Read it again with mem_get before you delete it.`,
+        {
+          core: "core cannot be deleted; replace it with mem_set.",
+          unreadable: `Memory ${key} could not be read; try again.`,
+          missing: `No memory ${key}.`,
+          changed: `${key} changed since version ${expected}. Read it again with mem_get before you delete it.`,
+        }[result.problem],
       );
-    await tools.client.remember(key, null, current.createdAt);
     return `deleted ${key}`;
   },
 
@@ -2097,6 +2308,16 @@ function requestOf(args: Args): string[][] {
   return [["buzz:request", id]];
 }
 
+/** Whether to make (true) or withdraw (false) a thread-title claim; left
+ * out, or false on a new message, it leaves none. */
+function threadTitleOf(args: Args): boolean | undefined {
+  const { title: claim } = args;
+  if (claim === undefined) return undefined;
+  if (typeof claim !== "boolean")
+    throw new Error("title must be true or false.");
+  return claim;
+}
+
 /** The tags for a message's required audience. */
 function audienceOf(args: Args): string[][] {
   const { audience } = args;
@@ -2129,6 +2350,45 @@ function ownConversation(
   );
 }
 
+/** The thread a reply's e-tags put it in, by the rule relay ingest and
+ * unread use: the last valid marked root, else the last valid reply marker.
+ * The host resolves it further through the ancestry it holds. */
+const threadRootOf = (thread: readonly string[][]) =>
+  threadReference({ tags: thread })?.rootId;
+
+/** A mention of the agent's owner that would stay quiet, because a plugin
+ * made agents quiet in this conversation and keeps their mentions quiet, is
+ * refused rather than silently notifying no one. Other people's mentions
+ * pass: their own devices decide. */
+function refuseQuietOwnerMention(
+  tools: Tools,
+  channel: string,
+  root: string | undefined,
+  mentions: readonly string[],
+  verb: "posted" | "edited",
+) {
+  const owner = tools.client.owner && pubkey(tools.client.owner);
+  if (!owner || !mentions.includes(owner)) return;
+  const quiet = tools.client.quietOwnerMentions?.(channel, root);
+  if (!quiet) return;
+  throw new Error(
+    [
+      `Mentioning your owner here would not notify them: agents' mentions of them in this conversation stay quiet. Nothing was ${verb}.`,
+      "If you need their answer or approval, ask through a tool that notifies them instead. Otherwise send again without the mention, and decide whether to tell your owner about this.",
+      ...(quiet.hint ? [quiet.hint] : []),
+    ].join(" "),
+  );
+}
+
+function messageWithAttachmentLinks(
+  body: string,
+  links: readonly string[],
+): string {
+  if (!links.length) return body;
+  const parts = body.trim() ? [body, ...links] : links;
+  return parts.join("\n\n");
+}
+
 /** Publishes `args`' text, files and mentions as a message in `channel`,
  * with `thread`'s e-tags and any `extra` tags. In the thread `root`, or at
  * the top level when undefined: a message in the session's own conversation
@@ -2146,6 +2406,45 @@ async function post(
   // Refuse an overlong message or invalid code block before uploading its files.
   checkLength(args.audience as "everyone" | "details" | "agents", body);
   await checkCodeBlocks(body);
+  // The claim, checked as the timeline would fold the message it sends.
+  const claim = threadTitleOf(args) ? [["thread-title", "1"]] : [];
+  if (claim.length) {
+    const placeholders = paths.map((path, index) => {
+      const name = attachmentName(path.split(/[\\/]/).pop() ?? "");
+      const url = `https://placeholder.invalid/${index}`;
+      return {
+        tag: ["imeta", `url ${url}`, `filename ${name}`],
+        link: attachmentMarkdown(name, {
+          url,
+          type: "application/octet-stream",
+        }),
+      };
+    });
+    const tags = [
+      ["h", channel],
+      ...thread,
+      ...extra,
+      ...claim,
+      ...placeholders.map((item) => item.tag),
+    ];
+    const [row] = foldMessages(channel, "", [
+      {
+        id: "0".repeat(64),
+        pubkey: tools.client.pubkey,
+        kind: 9,
+        content: messageWithAttachmentLinks(
+          body,
+          placeholders.map((item) => item.link),
+        ),
+        tags,
+        created_at: 0,
+      },
+    ]);
+    if (!row || !isThreadTitleLine(row))
+      throw new Error(
+        "A thread title must be one line of text (or attachments) at the channel's top level (pass channel and omit reply), with audience everyone or agents. Nothing was posted.",
+      );
+  }
   // Uploads come after every refusal; their links name no one.
   // One deadline bounds every relay read the recipients need, so a stalled
   // relay delays a send once, not once per read.
@@ -2162,13 +2461,20 @@ async function post(
     throw new Error(
       "Self-mentions do not wake your other sessions. Nothing was posted. Use self_handoff with channel, text, and thread outside a Solo chat.",
     );
+  refuseQuietOwnerMention(
+    tools,
+    channel,
+    threadRootOf(thread),
+    mentions,
+    "posted",
+  );
   const warning = await tools.unarchived(
     mentions,
     "Nothing was posted.",
     deadline,
   );
   const files = await tools.attach(paths);
-  const content = `${body}${files.links}`;
+  const content = messageWithAttachmentLinks(body, files.links);
   const template: Template = {
     kind: 9,
     content,
@@ -2179,17 +2485,37 @@ async function post(
       ...files.tags,
       ...(await tools.emoji(content)),
       ...extra,
+      ...claim,
       ...(ownConversation(tools, channel, root)
         ? contextTags(tools.client.contextTokens?.())
         : []),
     ],
   };
+  // The runner can reuse this ancestry result without another relay read.
+  if (
+    root &&
+    root === tools.context.root &&
+    tools.context.sourceRoot &&
+    channel === tools.context.channel
+  )
+    verifiedSubthreadReplyAnchors.set(template, root);
   const event = await (files.managedAttachments.length
     ? tools.client.publish(template, {
         managedAttachments: files.managedAttachments,
       })
     : tools.client.publish(template));
-  return `sent ${event.id}${warning}`;
+  const link = messageLink(
+    channel,
+    event.id,
+    threadReference(template)?.rootId,
+  );
+  return `sent ${event.id} · ${link}${warning}`;
+}
+
+/** The Buzz link that opens message `id` in `channel`, in the thread `thread`
+ * when it has one. */
+function messageLink(channel: string, id: string, thread: string | undefined) {
+  return `buzz://message?${new URLSearchParams({ channel, id, ...(thread ? { thread } : {}) })}`;
 }
 
 /** One call's helpers, so lookups it repeats are made once. */
@@ -2235,35 +2561,37 @@ class Tools {
   /** The e-tag of a `send` reply to `parent`: a reply to any message in a
    * thread is a reply to the thread's root. */
   async threadTags(parent: string, channel: string) {
-    const { channel: taskChannel, root: anchor, sourceRoot } = this.context;
+    const { channel: routedChannel, root: anchor, sourceRoot } = this.context;
     const target = parent === anchor ? undefined : await this.event(parent);
     if (anchor && sourceRoot) {
-      const taskTags = [
+      const subthreadTags = [
         ["e", sourceRoot, "", "root"],
         ["e", anchor, "", "reply"],
       ];
       if (!target) {
-        if (channel !== taskChannel)
-          throw new Error("The task thread is in a different channel.");
-        return taskTags;
+        if (channel !== routedChannel)
+          throw new Error("The routed subthread is in a different channel.");
+        return subthreadTags;
       }
-      const inTask = await this.inTaskSubthread(target, channel);
-      if (inTask) return taskTags;
-      if (inTask === undefined)
-        throw new Error("Could not verify the task reply's parent thread.");
+      const inSubthread = await this.inRoutedSubthread(target, channel);
+      if (inSubthread) return subthreadTags;
+      if (inSubthread === undefined)
+        throw new Error(
+          "Could not verify that the reply's parent is in the routed subthread.",
+        );
     }
     return [["e", target ? rootOf(target) : parent, "", "reply"]];
   }
 
-  /** Whether `target`, in `channel`, sits in the session's task subthread:
+  /** Whether `target`, in `channel`, sits in the session's routed subthread:
    * under its anchor message rather than elsewhere in the physical thread.
    * Undefined when the relay could not show the whole branch. */
-  async inTaskSubthread(target: BuzzEvent, channel: string) {
-    const { channel: taskChannel, root: anchor, sourceRoot } = this.context;
+  async inRoutedSubthread(target: BuzzEvent, channel: string) {
+    const { channel: routedChannel, root: anchor, sourceRoot } = this.context;
     if (
       !anchor ||
       !sourceRoot ||
-      channel !== taskChannel ||
+      channel !== routedChannel ||
       tag(target, "h") !== channel ||
       threadReference(target)?.rootId !== sourceRoot
     )
@@ -2280,19 +2608,12 @@ class Tools {
 
   /** Visit matching events in relay order, retaining only what the caller needs.
    * False means the scan or caller's output budget stopped the listing. */
-  async scan(filter: Filter, visit: (event: BuzzEvent) => boolean) {
-    let count = 0;
-    for (let cursor = {}; ; ) {
-      const limit = Math.min(PAGE, MAX_EVENTS - count + 1);
-      const page = await this.client.query([{ ...filter, ...cursor, limit }]);
-      for (const event of page) {
-        if (++count > MAX_EVENTS || !visit(event)) return false;
-      }
-      const last = page.at(-1);
-      if (!last || page.length < limit) return true;
-      // The relay reads newest first, then by id.
-      cursor = { until: last.created_at, before_id: last.id };
-    }
+  scan(filter: Filter, visit: (event: BuzzEvent) => boolean) {
+    return scanRelayEvents(
+      (filters) => this.client.query(filters),
+      filter,
+      visit,
+    );
   }
 
   members(channel: string) {
@@ -2315,6 +2636,39 @@ class Tools {
       { kinds: [39000], "#d": [channel], limit: 1 },
     ]);
     return metadata;
+  }
+
+  /** Which of `pubkeys` (not you) have a profile marked as an agent's: an
+   * owner's `auth` tag or `is_agent`. A guard for the dm tool, not proof. */
+  async agentsAmong(pubkeys: readonly string[]) {
+    const wanted = [...new Set(pubkeys)].filter(
+      (key) => key !== this.client.pubkey,
+    );
+    if (!wanted.length) return [];
+    const profiles = await this.client.query([
+      { kinds: [0], authors: wanted, limit: wanted.length },
+    ]);
+    return newest(profiles)
+      .filter((event) => {
+        const body = parse(event.content);
+        return (
+          event.tags.some((t) => t[0] === "auth") ||
+          body.is_agent === true ||
+          body.isAgent === true
+        );
+      })
+      .map((event) => event.pubkey);
+  }
+
+  /** `people` and your owner, when the host knows it: the people of every
+   * DM the dm tool opens, so the owner sees what the agent says there. */
+  withOwner(people: readonly string[]) {
+    const owner = this.client.owner && pubkey(this.client.owner);
+    return [
+      ...new Set(
+        owner && owner !== this.client.pubkey ? [...people, owner] : people,
+      ),
+    ];
   }
 
   /** Your DM with exactly `people`, if it exists; never creates one.
@@ -2343,14 +2697,17 @@ class Tools {
    * or a channel's ID or name (optionally #name). */
   async place(value: string) {
     const v = value.trim();
-    const link = parseBuzzLink(v);
+    const link = parseBuzzLink(v, this.client.communityOrigin);
     if (link?.format === "legacy") return this.placeOf(link.channelId);
     if (v.startsWith("@")) {
       const person = await this.author(v.slice(1));
+      // The DM the dm tool opens with them, else an older one without your
+      // owner.
       const dm =
         person === this.client.pubkey
           ? undefined
-          : (await this.findDm([person])).dm;
+          : ((await this.findDm(this.withOwner([person]))).dm ??
+            (await this.findDm([person])).dm);
       if (!dm) throw new Error(`You have no DM with ${v.slice(1)}.`);
       return this.placeOf(tag(dm, "d") as string);
     }
@@ -2838,6 +3195,28 @@ class Tools {
     return found.key;
   }
 
+  /** The community's verified-profile authority: the host's, or else one
+   * taken from the relay's key (`key`, learned when not given). Undefined
+   * when there is none; rejects when it can't be learned. */
+  async verifiedAuthority(
+    key?: Promise<string | undefined>,
+    deadline?: number,
+  ): Promise<VerifiedProfileAuthority | undefined> {
+    const { verifiedProfileAuthority } = this.client;
+    if (!verifiedProfileAuthority)
+      return relayAuthorityOf(await (key ?? this.relayKey(deadline)));
+    const found = Promise.resolve(verifiedProfileAuthority());
+    if (deadline === undefined) return found;
+    const answer = await within(
+      deadline,
+      found.then((authority) => ({ authority })),
+      undefined,
+    );
+    if (!answer)
+      throw new Error("The verified-profile authority took too long");
+    return answer.authority;
+  }
+
   /** The relay's signed NIP-IA archive list, its key learned and the list
    * read fresh by `deadline`; undefined when it can't be, so callers
    * fail open. Only the relay's NIP-11 self key signs it: the standalone
@@ -2928,13 +3307,17 @@ class Tools {
 
   /** People matching `q`. With `deadline`, a verified-name read still open
    * then is stopped and the search goes on with the verification it found. */
-  async searchPeople(q: string, key = this.relayKey(), deadline?: number) {
+  async searchPeople(
+    q: string,
+    verifiedAuthority = this.verifiedAuthority(),
+    deadline?: number,
+  ) {
     let unknownKey = false;
-    const [named, relay] = await Promise.all([
+    const [named, authority] = await Promise.all([
       [...q].length <= PROFILE_SEARCH_QUERY_MAX
         ? this.client.searchProfiles?.(q, PROFILE_SEARCH_MAX)
         : undefined,
-      key.catch(() => {
+      verifiedAuthority.catch(() => {
         unknownKey = true;
         return undefined;
       }),
@@ -2943,7 +3326,6 @@ class Tools {
       named?.filter((event) => event.kind === 0) ??
         (await this.client.query([{ kinds: [0], search: q, limit: 100 }])),
     );
-    const authority = relayAuthorityOf(relay);
     const order = [
       ...new Set(
         (named ?? profiles).flatMap((event) =>
@@ -3001,12 +3383,20 @@ class Tools {
       ]),
     );
     const handle = normalizeName(value);
-    const found = [...new Set([...names.keys(), ...verified.keys()])].filter(
+    const named = (aliases: readonly string[]) =>
+      aliases.some((name) => normalizeName(name) === handle);
+    const holders = [...new Set([...names.keys(), ...verified.keys()])].filter(
       (key) =>
-        [...(names.get(key) ?? []), ...verifiedAliases(verified.get(key))].some(
-          (name) => normalizeName(name) === handle,
-        ),
+        named([
+          ...(names.get(key) ?? []),
+          ...verifiedAliases(verified.get(key)),
+        ]),
     );
+    // A relay-verified name outranks a name someone gave their own profile.
+    const verifiedHolders = holders.filter((key) =>
+      named(verifiedAliases(verified.get(key))),
+    );
+    const found = verifiedHolders.length ? verifiedHolders : holders;
     if (found.length > 1)
       throw new Error(
         `${found.length} people are named ${value}; give their npub.\n${found
@@ -3017,77 +3407,81 @@ class Tools {
     return found[0];
   }
 
-  /** Display names of `pubkeys` that have a profile. */
+  /** Display names of `pubkeys` that have one: the relay-verified name
+   * first, then the name in their profile. */
   async names(pubkeys: readonly string[]) {
+    return (await this.people(pubkeys)).names;
+  }
+
+  /** `names`, with the verified `@username` of each verified person, the
+   * handle that tags them. */
+  async people(pubkeys: readonly string[]) {
     const wanted = [...new Set(pubkeys)];
     const names = new Map<string, string>();
-    if (!wanted.length) return names;
-    const profiles = await this.client.query([
-      { kinds: [0], authors: wanted, limit: wanted.length },
+    const usernames = new Map<string, string>();
+    if (!wanted.length) return { names, usernames };
+    const [profiles, verified] = await Promise.all([
+      this.client.query([
+        { kinds: [0], authors: wanted, limit: wanted.length },
+      ]),
+      this.verifiedNames(wanted),
     ]);
     for (const event of newest(profiles)) {
       const name = profileName(parse(event.content));
       if (name) names.set(event.pubkey, name);
     }
-    return names;
+    for (const [key, found] of verified) {
+      names.set(key, found.displayName);
+      usernames.set(key, found.username);
+    }
+    return { names, usernames };
   }
 
-  /** Every name `send` accepts after `@` for each of `pubkeys`, with its
-   * weight: lower wins when people share a name. A relay-verified name
-   * outranks a name someone gave their own profile, so a profile cannot take
-   * a verified person's name. */
-  async aliases(pubkeys: readonly string[], deadline = archiveDeadline()) {
+  /** The profiles and relay-verified names of `pubkeys`. */
+  async directory(
+    pubkeys: readonly string[],
+    deadline = archiveDeadline(),
+    strict = false,
+  ) {
     const wanted = [...new Set(pubkeys)];
-    const aliases = new Map<string, Map<string, number>>();
-    const add = (pubkey: string, name: unknown, weight: number) => {
-      if (typeof name !== "string" || !name.trim()) return;
-      const lower = name.trim().toLowerCase();
-      const names = aliases.get(lower) ?? new Map<string, number>();
-      names.set(pubkey, Math.min(names.get(pubkey) ?? weight, weight));
-      aliases.set(lower, names);
-    };
-    if (!wanted.length) return aliases;
-    const profiles = await this.client.query([
-      { kinds: [0], authors: wanted, limit: wanted.length },
+    const profiles = new Map<string, Record<string, unknown>>();
+    if (!wanted.length)
+      return { profiles, verified: new Map<string, VerifiedProfile>() };
+    const [events, verified] = await Promise.all([
+      this.client.query([
+        { kinds: [0], authors: wanted, limit: wanted.length },
+      ]),
+      this.verifiedNames(wanted, deadline, undefined, strict),
     ]);
-    for (const event of newest(profiles)) {
-      const profile = parse(event.content);
-      add(event.pubkey, profile.display_name, NAME_WEIGHT.displayName);
-      add(event.pubkey, profile.name, NAME_WEIGHT.name);
-    }
-    for (const [pubkey, verified] of await this.verifiedNames(
-      wanted,
-      deadline,
-    )) {
-      add(pubkey, verified.displayName, NAME_WEIGHT.verifiedDisplayName);
-      add(pubkey, verified.username, NAME_WEIGHT.verifiedUsername);
-      add(pubkey, verified.fullName, NAME_WEIGHT.verifiedFullName);
-    }
-    return aliases;
+    for (const event of newest(events))
+      profiles.set(event.pubkey, parse(event.content));
+    return { profiles, verified };
   }
 
   /** The relay's verified names (kind 30382) for `pubkeys`, read as the app
    * reads them, so `send` and the app agree on who is verified. None without
    * the relay's key, and none when the key or the names can't be read by
    * `deadline`, so a stalled read leaves callers the names people gave
-   * themselves. */
+   * themselves; `strict` rejects instead, for a check that must not pass on
+   * names it could not read. */
   async verifiedNames(
     pubkeys: readonly string[],
     deadline = archiveDeadline(),
-    key = this.relayKey(deadline),
+    authority = this.verifiedAuthority(undefined, deadline),
+    strict = false,
   ) {
     const none = new Map<string, VerifiedProfile>();
     const stop = new AbortController();
-    const read = key
-      .then((relay) =>
-        this.verifiedNamesBy(relayAuthorityOf(relay), pubkeys, [], stop.signal),
-      )
+    const read = authority
+      .then((found) => this.verifiedNamesBy(found, pubkeys, [], stop.signal))
       .then(
-        ({ names }) => names,
-        () => none,
+        ({ names, failed }) => (strict && failed ? undefined : names),
+        () => (strict ? undefined : none),
       );
     try {
-      return await within(deadline, read, none);
+      const names = await within(deadline, read, strict ? undefined : none);
+      if (!names) throw new Error(VERIFIED_UNREAD);
+      return names;
     } finally {
       // A read still open past the deadline is no longer wanted.
       stop.abort();
@@ -3156,10 +3550,28 @@ class Tools {
       ? await this.client.query([{ kinds: [40003], "#e": ids, limit: 500 }])
       : [];
     const messages = edited([...events, ...edits]);
-    const names = await this.names(messages.map((event) => event.pubkey));
-    return messages.map((event) =>
-      messageLine(event, names.get(event.pubkey), scope),
+    const owner = this.client.owner && pubkey(this.client.owner);
+    const sources = new Map(
+      messages.map((event) => [event.id, relayedSource(owner, event)]),
     );
+    const { names, usernames } = await this.people(
+      [...messages.map((event) => event.pubkey), ...sources.values()].filter(
+        (key): key is string => !!key,
+      ),
+    );
+    return messages.map((event) => {
+      const source = sources.get(event.id);
+      const name = source && names.get(source);
+      return messageLine(
+        event,
+        names.get(event.pubkey),
+        usernames.get(event.pubkey),
+        scope,
+        source
+          ? { pubkey: source, ...(name ? { display_name: name } : {}) }
+          : undefined,
+      );
+    });
   }
 
   /** NIP-30 tags for the community emoji `content` uses, as the composer
@@ -3175,68 +3587,197 @@ class Tools {
   }
 
   /** Who `content` notifies: `mentions`, `nostr:npub…` links, and `@Name`
-   * for a channel member, as the CLI resolves them. Each must be a member. */
+   * for a channel member, as the CLI resolves them. Each must be a member.
+   * Refuses an `@Name` that would notify someone without showing as their
+   * tag, and a guessed `@Name` beside a recipient it leaves untagged, saying
+   * what to write instead. */
   async mentions(
     channel: string,
     content: string,
     explicit: readonly string[],
     deadline = archiveDeadline(),
+    /** Only who the text names, all of them, with no recipient limit: names
+     * that would be refused are skipped rather than thrown. A failed member
+     * or directory read still throws. */
+    lenient = false,
   ) {
     const keys = new Set(explicit.map(pubkey));
     for (const match of content.matchAll(/nostr:(npub1[02-9ac-hj-np-z]{58})/g))
       keys.add(pubkey(match[1] as string));
-    const prose = content
-      .replace(/^```[\s\S]*?^```/gm, " ")
-      .replace(/`[^`\n]*`/g, " ");
-    // Only an @ that starts a word can name someone, so an email address or
-    // a URL reads no names.
-    const tags = [...prose.matchAll(/(^|\s)@/g)];
+    // Read @names exactly where the app would render one: never in code, a
+    // link or other literal Markdown, nor in a body it shows as plain text.
+    const { text: prose, starts: tags } = mentionStarts(content);
     if (!tags.length && !keys.size) return [];
     const members = await this.members(channel);
+    const outside = [...keys].filter(
+      (key) => !members.some((member) => member.pubkey === key),
+    );
+    if (outside.length && !lenient)
+      throw new Error(`Not in this channel: ${outside.join(", ")}`);
     if (tags.length) {
-      const byName = await this.aliases(
-        members.map((member) => member.pubkey),
+      const directory = await this.directory(
+        [...members.map((member) => member.pubkey), ...keys],
         deadline,
+        true,
       );
+      const byName = aliasesOf(directory);
+      // Each resolved `@` span: where it starts, who it names, as written.
+      const named: { start: number; key: string; written: string }[] = [];
       const longest = [...byName.keys()].sort((a, b) => b.length - a.length);
-      const unknown: string[] = [];
-      for (const match of tags) {
-        const rest = prose
-          .slice((match.index ?? 0) + match[0].length)
-          .toLowerCase();
-        const name = longest.find(
+      const unknown: { token: string; ambiguous: boolean }[] = [];
+      const unknownText = () =>
+        unknown
+          .map(
+            ({ token, ambiguous }) =>
+              `${quoted(`@${token}`)}${ambiguous ? " (ambiguous)" : ""}`,
+          )
+          .join(", ");
+      /** The name `rest` (lowercased text after an `@`) starts with, and who
+       * holding it in its strongest form it tags. */
+      const resolve = (rest: string) => {
+        const matches = longest.filter(
           (candidate) =>
             rest.startsWith(candidate) &&
             /^($|[\s,;!?:)\]}]|\.(?![a-z0-9_-]))/.test(
               rest.slice(candidate.length),
             ),
         );
+        // A verified handle outranks any longer name people gave themselves,
+        // as the app renders it: only a longer verified name beats it.
+        const strongest = (candidate: string) =>
+          Math.min(...(byName.get(candidate)?.values() ?? []));
+        const handle = matches.find(
+          (candidate) => strongest(candidate) === NAME_WEIGHT.verifiedUsername,
+        );
+        const name = handle
+          ? matches.find(
+              (candidate) =>
+                candidate === handle ||
+                strongest(candidate) < NAME_WEIGHT.displayName,
+            )
+          : matches[0];
         const found = name ? bestNamed(byName.get(name)) : [];
-        if (found.length === 1) keys.add(found[0] as string);
-        else {
+        // A longer name someone gave themselves must not take a verified
+        // display or full name that also reads here: whoever wrote it most
+        // likely meant the verified person.
+        const captured =
+          name && strongest(name) >= NAME_WEIGHT.displayName
+            ? matches.find(
+                (candidate) =>
+                  strongest(candidate) < NAME_WEIGHT.displayName &&
+                  bestNamed(byName.get(candidate)).some(
+                    (key) => !found.includes(key),
+                  ),
+              )
+            : undefined;
+        return { name, found, captured };
+      };
+      for (const start of tags) {
+        const at = start + 1;
+        const rest = prose.slice(at).toLowerCase();
+        // `@Name (<pubkey>)` names its member outright.
+        // Only one of that key's own names qualifies, as the app renders it;
+        // otherwise the lazy name could swallow an earlier `@name`.
+        const qualified = QUALIFIED.exec(rest);
+        const key = qualified?.[2];
+        if (qualified && key && byName.get(qualified[1] as string)?.has(key)) {
+          keys.add(key);
+          named.push({
+            start,
+            key,
+            written: `@${prose.slice(at, at + qualified[0].length)}`,
+          });
+          continue;
+        }
+        const { name, found, captured } = resolve(rest);
+        // A non-member key refuses only when it qualifies this one name.
+        if (
+          !lenient &&
+          qualified &&
+          key &&
+          !members.some((member) => member.pubkey === key) &&
+          name &&
+          rest.slice(name.length).startsWith(` (${key})`)
+        )
+          throw new Error(`Not in this channel: ${key}`);
+        if (captured && !lenient) {
+          const written = prose.slice(at, at + captured.length);
+          throw new Error(
+            `${quoted(`@${prose.slice(at, at + (name ?? "").length)}`)} would tag a name someone gave themselves, not the verified ${quoted(written)}. ${bestNamed(
+              byName.get(captured),
+            )
+              .map((key) => `Write @${written} (${key}) to tag them`)
+              .join("; ")}. Nothing was posted.`,
+          );
+        }
+        if (found.length === 1) {
+          keys.add(found[0] as string);
+          named.push({
+            start,
+            key: found[0] as string,
+            written: `@${prose.slice(at, at + (name ?? "").length)}`,
+          });
+        } else {
           const token = name ?? rest.match(/^[a-z0-9._-]+/)?.[0];
-          if (token)
-            unknown.push(`@${token}${found.length ? " (ambiguous)" : ""}`);
+          if (token) unknown.push({ token, ambiguous: found.length > 1 });
         }
       }
+      if (lenient) return [...keys];
       if (unknown.length && !explicit.length)
         throw new Error(
-          `No single channel member is ${unknown.join(", ")}. Pass their pubkeys in mentions, or drop the @.`,
+          `No single channel member is ${unknownText()}. Pass their pubkeys in mentions, or drop the @.`,
+        );
+      const recipients = [...keys];
+      const profiles = shownProfiles(directory);
+      const tagged = new Set(renderedTags(content, recipients, profiles));
+      const rendered = renderedTargets(content, recipients, profiles);
+      // A suggested name must resolve to its person among every member, not
+      // just render as theirs.
+      const resolves = (name: string, key: string) => {
+        const { found, captured } = resolve(name.toLowerCase());
+        return !captured && found.length === 1 && found[0] === key;
+      };
+      const who = (key: string) =>
+        `${quoted(profiles.get(key)?.name || key)} is ${taggingName(key, recipients, profiles, resolves)}`;
+      // Each name written must show as its person's tag right where it is
+      // written, or they are notified by a name the app shows as plain text
+      // or as someone else.
+      const plain = named.filter(
+        ({ start, key }) => rendered.get(start) !== profileTarget(key),
+      );
+      if (plain.length)
+        throw new Error(
+          `${plain.map(({ key, written }) => `${quoted(written)} won't show as a tag: ${who(key)}`).join("; ")}. Write that instead. Nothing was posted.`,
+        );
+      // A guessed name beside an untagged recipient it could name (the start
+      // of one of their names) most likely meant them. Other @text, such as
+      // `@types/node` beside a silent recipient, stays text.
+      const names = (key: string) =>
+        [
+          ...profileNames(directory.profiles.get(key) ?? {}),
+          ...verifiedAliases(directory.verified.get(key)),
+        ].map((name) => name.toLowerCase());
+      const untagged = [...new Set(explicit.map(pubkey))].filter(
+        (key) =>
+          !tagged.has(key) &&
+          unknown.some(({ token }) =>
+            names(key).some((name) => name.startsWith(token)),
+          ),
+      );
+      if (untagged.length)
+        throw new Error(
+          `No single channel member is ${unknownText()}, and ${untagged.length > 1 ? "these recipients don't" : "this recipient doesn't"} show as a tag: ${untagged.map(who).join("; ")}. Write that instead, or drop the @. Nothing was posted.`,
         );
     }
-    const outside = [...keys].filter(
-      (key) => !members.some((member) => member.pubkey === key),
-    );
-    if (outside.length)
-      throw new Error(`Not in this channel: ${outside.join(", ")}`);
-    return [...keys].slice(0, 50);
+    // Tags notify at most 50 recipients.
+    return lenient ? [...keys] : [...keys].slice(0, 50);
   }
 
   /** Uploads each file and returns its `imeta` tags and the links to append.
    * Any file the community accepts attaches; it decides the type. */
   async attach(paths: readonly string[]) {
     const tags: string[][] = [];
-    let links = "";
+    const links: string[] = [];
     // Bound bookkeeping, not ordinary attachment count. On overflow omit all hints.
     const candidates = new Map<string, ManagedAttachment | null>();
     let overflow = false;
@@ -3284,7 +3825,7 @@ class Tools {
       }
       const name = attachmentName(path.split(/[\\/]/).pop() ?? "");
       tags.push([...imeta(upload), `filename ${name}`]);
-      links += `\n${attachmentMarkdown(name, upload)}`;
+      links.push(attachmentMarkdown(name, upload));
     }
     return {
       tags,
@@ -3301,7 +3842,10 @@ class Tools {
 function messageLine(
   event: BuzzEvent,
   name: string | undefined,
+  username: string | undefined,
   scope: Readonly<{ channel?: string; root?: string }>,
+  /** The agent whose text the owner's account relayed. */
+  relayed?: Readonly<{ pubkey: string; display_name?: string }>,
 ) {
   const channel = tag(event, "h");
   const owner = tag(event, "auth");
@@ -3319,6 +3863,8 @@ function messageLine(
     event.id,
     `from ${event.pubkey}`,
     name && JSON.stringify(name),
+    username && `@${username}`,
+    relayed && `relayed_from: ${quotedValue(relayed)}`,
     owner && `claimed owner ${owner}`,
     channel && channel !== scope.channel && `in ${channel}`,
     thread && thread !== scope.root && `re ${thread}`,
@@ -3365,16 +3911,23 @@ function edited(events: readonly BuzzEvent[]) {
   return messages
     .map((event) => {
       const edit = edits.get(event.id);
+      // The shown text's `relayed-from` claim: the edit's, else the original's.
+      const relayed = (
+        edit && relayedFromClaim({ kind: 9, tags: edit.tags }) ? edit : event
+      ).tags.filter(([name]) => name === "relayed-from");
       return edit
         ? {
             ...event,
             content: edit.content,
-            tags: editedTags(
-              event.tags,
-              edit.tags,
-              (edit.tags.some(([name]) => name === "emoji") ? edit : event)
-                .tags,
-            ),
+            tags: [
+              ...editedTags(
+                event.tags,
+                edit.tags,
+                (edit.tags.some(([name]) => name === "emoji") ? edit : event)
+                  .tags,
+              ).filter(([name]) => name !== "relayed-from"),
+              ...relayed,
+            ],
           }
         : event;
     })
@@ -3450,23 +4003,14 @@ function memorySlug(slug: string) {
   return key;
 }
 
+export { memoryVersion };
+
 /** The size the base prompt asks agents to keep `core` under. */
 const CORE_TARGET_BYTES = 10_000;
 /** What a memory search shows: entries, lines of each, and characters of a line. */
 const SEARCH_ENTRIES = 20;
 const SEARCH_LINES = 3;
 const SEARCH_LINE_CHARS = 160;
-
-/** A memory's version: the start of the SHA-256 of its text. */
-export async function memoryVersion(body: string) {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(body),
-  );
-  return [...new Uint8Array(digest).slice(0, 8)]
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
-}
 
 /** The entries whose slug or text has every word of `q`, newest first, each
  * with a few of its matching lines cut around the first match. Empty when
@@ -3586,6 +4130,8 @@ async function within<T, F>(deadline: number, work: Promise<T>, fallback: F) {
     clearTimeout(timer);
   }
 }
+const VERIFIED_UNREAD =
+  "Couldn't read the community's verified names in time, so the @names weren't checked. Nothing was posted; this is retryable, so try again.";
 const ARCHIVE_UNREAD = "warning: the relay's archive list could not be read";
 
 const relayAuthorityOf = (relay: string | undefined) =>
@@ -3600,6 +4146,130 @@ const verifiedAliases = (verified: VerifiedProfile | undefined) =>
       )
     : [];
 
+/** Every name `send` accepts after `@` for each person in `directory`, with
+ * its weight: lower wins when people share a name. A relay-verified name
+ * outranks a name someone gave their own profile, so a profile cannot take a
+ * verified person's name. */
+function aliasesOf({ profiles, verified }: Directory) {
+  const aliases = new Map<string, Map<string, number>>();
+  const add = (pubkey: string, name: unknown, weight: number) => {
+    if (typeof name !== "string" || !name.trim()) return;
+    const lower = name.trim().toLowerCase();
+    const names = aliases.get(lower) ?? new Map<string, number>();
+    names.set(pubkey, Math.min(names.get(pubkey) ?? weight, weight));
+    aliases.set(lower, names);
+  };
+  for (const [pubkey, profile] of profiles) {
+    add(pubkey, profile.display_name, NAME_WEIGHT.displayName);
+    add(pubkey, profile.name, NAME_WEIGHT.name);
+  }
+  for (const [pubkey, found] of verified) {
+    add(pubkey, found.displayName, NAME_WEIGHT.verifiedDisplayName);
+    add(pubkey, found.username, NAME_WEIGHT.verifiedUsername);
+    add(pubkey, found.fullName, NAME_WEIGHT.verifiedFullName);
+  }
+  return aliases;
+}
+
+type Directory = Awaited<ReturnType<Tools["directory"]>>;
+
+/** People in `directory` as the app shows them to the renderer: a verified
+ * person by their verified name, with their verification checked. */
+function shownProfiles({ profiles, verified }: Directory) {
+  const shown = new Map<string, Profile>();
+  for (const key of new Set([...profiles.keys(), ...verified.keys()])) {
+    const found = verified.get(key);
+    const own = profiles.get(key);
+    shown.set(key, {
+      name: found?.displayName ?? (own && profileName(own)) ?? "",
+      ...(found ? { verified: { ...found, status: "checked" as const } } : {}),
+    });
+  }
+  return shown;
+}
+
+/** The people `content` would show as tags, as the app renders it. */
+function renderedTags(
+  content: string,
+  recipients: readonly string[],
+  profiles: ReadonlyMap<string, Profile>,
+) {
+  const tagged = new Set<string>();
+  for (const part of renderedProfileMentionParts(
+    { content, mentions: recipients },
+    profiles,
+  ))
+    if (part.target) tagged.add(part.target);
+  for (const match of content.matchAll(/nostr:(npub1[02-9ac-hj-np-z]{58})/g))
+    tagged.add(`nostr:${match[1]}`);
+  return recipients.filter((key) => tagged.has(profileTarget(key) ?? ""));
+}
+
+/** Each tag's offset in the rendered body, with whom it shows. */
+function renderedTargets(
+  content: string,
+  recipients: readonly string[],
+  profiles: ReadonlyMap<string, Profile>,
+) {
+  const targets = new Map<number, string>();
+  let offset = 0;
+  for (const part of renderedProfileMentionParts(
+    { content, mentions: recipients },
+    profiles,
+  )) {
+    if (part.target) targets.set(offset, part.target);
+    offset += part.text.length;
+  }
+  return targets;
+}
+
+/** What to write so `key` shows as a tag beside `recipients`: the first of
+ * their names that renders as theirs, or a name qualified by their key. */
+function taggingName(
+  key: string,
+  recipients: readonly string[],
+  profiles: ReadonlyMap<string, Profile>,
+  resolves: (name: string, key: string) => boolean,
+) {
+  const profile = profiles.get(key);
+  const names = [
+    profile?.verified?.username,
+    ...profileMentionNames(profile),
+  ].filter(
+    (name): name is string =>
+      !!name && name.length <= NAME_BOUND && !UNSAFE_NAME.test(name),
+  );
+  const tags = (text: string) =>
+    renderedTags(text, recipients, profiles).includes(key);
+  const bare = names.find((name) => resolves(name, key) && tags(`@${name}`));
+  if (bare) return `@${bare}`;
+  const qualified = names[0] && `@${names[0]} (${key})`;
+  return qualified && tags(qualified) ? qualified : `nostr:${npubEncode(key)}`;
+}
+
+/** `@Name (<pubkey>)` after its `@`, lowercased: a name qualified by its key. */
+const QUALIFIED = /^([^\n()]{1,100}?) \(([0-9a-f]{64})\)/;
+/** The longest name an error or a suggestion repeats as written. */
+const NAME_BOUND = 64;
+/** Control and bidirectional formatting characters, which could forge or
+ * reorder the text around a name. */
+const UNSAFE_NAME =
+  /[\p{Cc}\p{Zl}\p{Zp}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufff9-\ufffb]/u;
+/** A name others chose, quoted and bounded for an error message. */
+export const quoted = (name: string) => {
+  // Cut by code point, so the bound never splits a surrogate pair.
+  const points = [...name];
+  // JSON leaves bidi and separator controls raw: escape every unsafe one.
+  return JSON.stringify(
+    points.length > NAME_BOUND
+      ? `${points.slice(0, NAME_BOUND).join("")}…`
+      : name,
+  ).replace(
+    new RegExp(UNSAFE_NAME.source, "gu"),
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+};
+
 /** Who a name tags: everyone holding it in its strongest form. */
 function bestNamed(holders: ReadonlyMap<string, number> | undefined) {
   if (!holders?.size) return [];
@@ -3609,10 +4279,12 @@ function bestNamed(holders: ReadonlyMap<string, number> | undefined) {
     .map(([key]) => key);
 }
 
+/** A profile's own names as the app takes them: trimmed, without control
+ * or bidirectional formatting characters. */
 const profileNames = (profile: Record<string, unknown>) =>
-  [profile.display_name, profile.name].filter(
-    (name): name is string => typeof name === "string" && !!name.trim(),
-  );
+  [profile.display_name, profile.name]
+    .map((name) => (typeof name === "string" ? name.trim() : ""))
+    .filter((name) => !!name && !UNSAFE_NAME.test(name));
 const profileName = (profile: Record<string, unknown>) =>
   profileNames(profile)[0];
 function parse(content: string): Record<string, unknown> {
@@ -3790,6 +4462,7 @@ async function lifecycle(
   const { client } = tools;
   const channel = target(tools, args);
   const { kind, content, tags } = lifecycleTemplate(action, channel);
+  if (action === "leave") await refuseOwnConfigChannel(tools, channel);
   await client.publish({ kind, content, tags });
   const shown = async () => {
     if (action === "join" || action === "leave")
@@ -3831,6 +4504,7 @@ async function changeMembers(
     throw new Error("For yourself, use channel_join or channel_leave.");
   if (pubkeys.length > 50)
     throw new Error("Change at most 50 members at a time.");
+  await refuseOwnConfigChannel(tools, channel);
   const { lines, changed } = await tools.change(
     channel,
     change === "add" ? pubkeys : [],
@@ -3839,6 +4513,27 @@ async function changeMembers(
   );
   if (!changed) throw new Error(lines.join("\n"));
   return lines.join("\n");
+}
+
+/** NIP-AP "Config channels": the agent never changes the roster of its own
+ * config or attention channel, or leaves it; only its owner does. The relay
+ * lets a member add keys and leave, so the tools refuse. (It already refuses
+ * a member's archive or delete.) Labels prove nothing, so a channel that only
+ * looks like one is refused too. */
+async function refuseOwnConfigChannel(tools: Tools, channel: string) {
+  const metadata = await tools.metadata(channel);
+  if (!metadata) return;
+  const { type, labels } = channelIdentity(metadata as RelayEvent);
+  if (
+    type === "system" &&
+    labels.includes(tools.client.pubkey) &&
+    labels.some(
+      (label) => label === "agent-config" || label === "agent-attention",
+    )
+  )
+    throw new Error(
+      "This is your own config or Attention channel. Only your owner manages it.",
+    );
 }
 
 /** The `channel` argument, or the current channel only when it is left out. */
@@ -3984,6 +4679,11 @@ const list = (value: unknown) =>
   Array.isArray(value)
     ? value.filter((item): item is string => typeof item === "string")
     : [];
+function localWorkspaces(client: BuzzClient) {
+  if (!client.workspaces)
+    throw new Error("Workspaces are unavailable on this host");
+  return client.workspaces;
+}
 function required(args: Args, name: string) {
   const value = args[name];
   if (typeof value !== "string" || !value)

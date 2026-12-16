@@ -26,11 +26,15 @@ import type {
 } from "../features/navigation/controller";
 import { isBuiltInSettingsSection } from "./settings-sections";
 import { linkedPage, linkedPageTarget } from "../features/pages/plugin-link";
-import { offerMessageLink } from "../features/pages/message-link";
+import {
+  claimsMessageLinks,
+  claimsThreadOpens,
+  offerMessageLink,
+} from "../features/pages/message-link";
 
 const channelsKey = "buzz.channels/channels";
 const isMessageLink = (target: OpenTarget) =>
-  target.kind === "conversation" && target.messageLink === true;
+  target.kind === "conversation" && !!target.messageLink;
 /** Presentation-only lease for an already-confirmed Settings departure. */
 export type PendingSettingsDeparture = {
   attempt: OpenAttempt;
@@ -491,9 +495,9 @@ export function useAppNavigation(
       settings || !!owner.page,
       link && {
         available: () =>
-          services.pages
-            .snapshot()
-            .some((page) => page.route?.resolveMessageLink),
+          link.messageLink === "thread"
+            ? claimsThreadOpens(services.pages)
+            : claimsMessageLinks(services.pages),
         // Leave time for the ordinary reader to commit its reveal.
         remaining,
         projectInline: (target) =>

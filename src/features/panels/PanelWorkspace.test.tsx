@@ -136,6 +136,47 @@ test("a plugin panel names its tab with panels.useTabTitle, and renders without 
   render(<Build id="3" />);
   expect(screen.getByText("Build 3")).toBeInTheDocument();
 });
+test("a tab renamed after opening is scrolled back into view unless the strip was scrolled since", () => {
+  const scroll = vi.fn();
+  Element.prototype.scrollIntoView = scroll;
+  const workspace = (value: string, label: string) => (
+    <PanelWorkspace
+      value={value}
+      select={() => {}}
+      items={[
+        { id: "thread", label, content: null },
+        { id: "other", label: "Other", content: null },
+      ]}
+    />
+  );
+  const { rerender } = render(workspace("thread", "Thread"));
+  const strip = tabs();
+  const item = tab("Thread").parentElement;
+  scroll.mockClear();
+  // Shorter, then longer, as a panel named in steps is. A scroll event that
+  // leaves the strip where it was, such as a wheel at its end, is no scroll.
+  rerender(workspace("thread", "Doc"));
+  fireEvent.scroll(strip);
+  rerender(workspace("thread", "A much longer thread title"));
+  expect(scroll.mock.contexts).toEqual([item, item]);
+  // The person scrolls; a shorter name then clamps the strip, and a longer
+  // one still leaves it where they put it.
+  strip.scrollLeft = 40;
+  fireEvent.scroll(strip);
+  strip.scrollLeft = 20;
+  rerender(workspace("thread", "Doc"));
+  fireEvent.scroll(strip);
+  rerender(workspace("thread", "Renamed again"));
+  expect(scroll).toHaveBeenCalledTimes(2);
+  // Choosing a tab reveals it, and its later names, again.
+  rerender(workspace("other", "Renamed again"));
+  rerender(workspace("thread", "Renamed again"));
+  scroll.mockClear();
+  rerender(workspace("thread", "Renamed once more"));
+  // @ts-expect-error jsdom has no scrollIntoView to restore.
+  delete Element.prototype.scrollIntoView;
+  expect(scroll).toHaveBeenCalledTimes(1);
+});
 test("switches retained panels, associates their tabs, and closes inactive or active tabs with focus recovery", async () => {
   const user = userEvent.setup();
   render(
@@ -969,39 +1010,6 @@ test("a menu opened in the previous channel cannot close the new channel's tabs"
   ).not.toBeInTheDocument();
   fireEvent.click(oldAction);
   expect(screen.getAllByRole("tab")).toHaveLength(2);
-});
-
-test("an identity menu opened in the previous channel cannot close the new channel's tabs", async () => {
-  const closeAll = vi.fn(() => false);
-  const workspace = (scope: string) => (
-    <PanelWorkspace
-      main
-      identity={<button type="button">Channel identity</button>}
-      tabMenu={{ key: scope, closeAll }}
-      value="conversation"
-      select={() => {}}
-      items={[
-        {
-          id: "conversation",
-          label: "Channel",
-          content: <input aria-label="Channel draft" />,
-        },
-      ]}
-    />
-  );
-  const view = render(workspace("alpha"));
-  fireEvent.contextMenu(
-    screen.getByRole("button", { name: "Channel identity" }),
-  );
-  const oldAction = await screen.findByRole("menuitem", {
-    name: "Close all tabs",
-  });
-  view.rerender(workspace("beta"));
-  expect(
-    screen.queryByRole("menuitem", { name: "Close all tabs" }),
-  ).not.toBeInTheDocument();
-  fireEvent.click(oldAction);
-  expect(closeAll).not.toHaveBeenCalled();
 });
 
 // Close uses focus first, then the visible side pane when the main selection

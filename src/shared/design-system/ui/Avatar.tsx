@@ -7,15 +7,24 @@ import {
   useEffect,
   useState,
   type ReactNode,
+  type ComponentProps,
 } from "react";
 import { useReadyImage } from "../useReadyImage";
+import { oneOf, pluginProps, str } from "../plugin-props";
 
 /** The host may supply artwork for recognized sources; unknown images keep normal loading. */
 export const AvatarArtworkContext = createContext<
   ((src: string) => ReactNode) | null
 >(null);
 
-type AvatarSize = "tiny" | "compact" | "small" | "default" | "large" | "fill";
+type AvatarSize =
+  | "tiny"
+  | "compact"
+  | "small"
+  | "default"
+  | "large"
+  | "xlarge"
+  | "fill";
 
 function AvatarArtwork({
   src,
@@ -59,6 +68,7 @@ export function Avatar({
   fallback,
   fallbackContent,
   fallbackSurface = "subtle",
+  artworkSurface = "subtle",
   size = "default",
   shape = "circle",
   statusBadge,
@@ -79,6 +89,8 @@ export function Avatar({
     | "categorical-blue"
     | "categorical-green"
     | "categorical-amber";
+  /** Let cutout artwork reveal the surface behind it while fallbacks stay filled. */
+  artworkSurface?: "subtle" | "transparent";
   size?: AvatarSize;
   shape?: "circle" | "squircle";
   statusBadge?: "online" | "away" | "offline" | undefined;
@@ -109,6 +121,7 @@ export function Avatar({
         data-size={size}
         data-avatar-shape={shape}
         data-fallback-surface={fallbackSurface}
+        data-artwork-surface={artworkSurface}
         role={alt ? "img" : undefined}
         aria-label={
           alt ? `${alt}${statusBadge ? `, ${statusBadge}` : ""}` : undefined
@@ -136,3 +149,26 @@ export function Avatar({
     </span>
   );
 }
+
+export const plugin = pluginProps<ComponentProps<typeof Avatar>>()({
+  src: str,
+  alt: str.or(""),
+  fallback: str.from("fallback", "alt").or(""),
+  size: oneOf("tiny", "compact", "small", "default", "large", "fill").or(
+    "default",
+  ),
+  shape: oneOf("circle", "squircle").or("circle"),
+  fallbackSurface: oneOf(
+    "subtle",
+    "panel",
+    "accent",
+    "categorical-purple",
+    "categorical-blue",
+    "categorical-green",
+    "categorical-amber",
+  )
+    .from("surface")
+    .or("subtle"),
+  statusBadge: oneOf("online", "away", "offline").from("status"),
+  statusBadgeSize: oneOf("default", "small").from("statusSize").or("default"),
+});

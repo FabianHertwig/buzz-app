@@ -54,6 +54,7 @@ vi.mock("../plugins/storage", async (original) => {
         async getCatalog() {
           await catalogGate.value;
           const result = await storage.getCatalog();
+          if (result.status === "unchanged") return result;
           return catalogGate.edit?.(result) ?? result;
         },
       };
@@ -1205,13 +1206,12 @@ function legacyPageFixture(
   return current;
 }
 
-it.each(
-  ["Inbox", "Bestie"].flatMap((name) => [
-    { name, scope: undefined },
-    { name, scope: null },
-    { name, scope: { viewer, communityOrigin: origin } },
-  ]),
-)(
+// The scope is copied whatever the name, so each name and scope appears once.
+it.each([
+  { name: "Inbox", scope: undefined },
+  { name: "Inbox", scope: null },
+  { name: "Bestie", scope: { viewer, communityOrigin: origin } },
+])(
   "normalizes old $name links in the same visit and caller, retaining $scope scope",
   async ({ name, scope }) => {
     if (name === "Bestie")

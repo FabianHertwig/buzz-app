@@ -199,76 +199,50 @@ for (const variant of variants) {
   });
 }
 
-// Only browser paint can prove nested fills remain visible on the real composer.
-test("composer code and recipient fills remain distinct in both themes", async ({
+// Browsers have no caret position between a line break and an uneditable
+// node. Without the editor's separator, the caret before a mention that starts
+// a line sits on the line above in WebKit and after the mention in Chromium.
+test("the caret moves, types and deletes before a mention that starts a line", async ({
   page,
 }) => {
-  const { input } = await compose(page, variants[0]);
+  await page.goto("/tests/fixtures/mentions.html");
+  await page.evaluate(() => window.mentionFixture.releaseProfiles());
+  const key = await page.evaluate(() => window.mentionFixture.first);
+  const input = page.getByRole("textbox", { name: "Message #General" });
+  await input.click();
+  await page.keyboard.type("line one");
+  await page.keyboard.press("Shift+Enter");
   await page
-    .getByRole("button", { name: "Toggle formatting", exact: true })
+    .getByRole("button", { name: "Mention a member", exact: true })
     .click();
-  await page.getByRole("button", { name: "Code", exact: true }).click();
-  await page.keyboard.type("sample");
-  await expect(input.locator("code")).toHaveText("sample");
   await page
-    .getByRole("button", { name: "Close formatting", exact: true })
+    .getByRole("button")
+    .and(page.locator(`[data-mention-choice="${key}"]`))
     .click();
-  const composer = input.locator("xpath=ancestor::form");
-  await expect(composer.locator("[data-recipients]")).toBeVisible();
-  for (const mode of ["light", "dark"]) {
-    await page.evaluate((mode) => {
-      document.documentElement.dataset.colorMode = mode;
-    }, mode);
-    await settleComposer(page, composer);
-    const points = await composer.evaluate((el) => {
-      const box = el.getBoundingClientRect();
-      const code = el.querySelector("code").getBoundingClientRect();
-      const pill = el
-        .querySelector("[data-recipients]")
-        .getBoundingClientRect();
-      return {
-        clip: {
-          x: Math.floor(box.left),
-          y: Math.floor(box.top),
-          width: Math.ceil(box.right) - Math.floor(box.left),
-          height: Math.ceil(box.bottom) - Math.floor(box.top),
-        },
-        surface: { x: box.right - 10, y: box.top + box.height / 2 },
-        code: { x: code.left + 1, y: code.top + code.height / 2 },
-        pill: { x: pill.left + 1, y: pill.top + pill.height / 2 },
-      };
-    });
-    const colors = await samplePaint(page, points);
-    expect.soft(colors.code, `${mode} inline code`).not.toEqual(colors.surface);
-    expect
-      .soft(colors.pill, `${mode} recipient pill`)
-      .not.toEqual(colors.surface);
-    await page
-      .getByRole("button", { name: "Toggle formatting", exact: true })
-      .click();
-    const active = page.getByRole("button", { name: "Code", exact: true });
-    await expect(active).toHaveAttribute("aria-pressed", "true");
-    await page.mouse.move(0, 0);
-    await settleComposer(page, composer);
-    const surface = await composer.evaluate(
-      (el) => getComputedStyle(el).backgroundColor,
-    );
-    await expect(active).not.toHaveCSS("background-color", surface);
-    const resting = await active.evaluate(
-      (el) => getComputedStyle(el).backgroundColor,
-    );
-    await active.hover();
-    await settleComposer(page, composer);
-    await expect(active).not.toHaveCSS("background-color", resting);
-    await page.mouse.move(0, 0);
-    await settleComposer(page, composer);
-    await expect(active).toHaveCSS("background-color", resting);
-    await page
-      .getByRole("button", { name: "Close formatting", exact: true })
-      .click();
-  }
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  await expect(input).toHaveJSProperty("value", "line one\n@Honey ");
+
+  const caret = (offset) =>
+    input.evaluate((el, at) => el.setSelectionRange(at, at), offset);
+  await caret(8);
+  await input.press("ArrowRight");
+  await expect(input).toHaveJSProperty("selectionStart", 9);
+  await input.press("ArrowLeft");
+  await expect(input).toHaveJSProperty("selectionStart", 8);
+
+  await caret(15);
+  await input.press("ArrowLeft");
+  await expect(input).toHaveJSProperty("selectionStart", 9);
+  await page.keyboard.type("X");
+  await expect(input).toHaveJSProperty("value", "line one\nX@Honey ");
+  await input.press("Backspace");
+  await expect(input).toHaveJSProperty("value", "line one\n@Honey ");
+  await expect(input).toHaveJSProperty("selectionStart", 9);
+  await input.press("Backspace");
+  await expect(input).toHaveJSProperty("value", "line one@Honey ");
 });
 
+// Only browser paint can prove nested fills remain visible on the real composer.
 // WebKit paints list markers and their indent apart from the selected text.
 test("selecting a list paints its text, not boxes around its markers", async ({
   page,
@@ -334,7 +308,7 @@ test("a selected mention stays painted while the selection outlives focus", asyn
     .toEqual(idle.mention);
 });
 
-async function settleComposer(page, composer) {
+async function _settleComposer(page, composer) {
   await page.evaluate(() => new Promise(requestAnimationFrame));
   await expect
     .poll(() =>
@@ -444,7 +418,7 @@ test("selection remains visible on outgoing bubbles and their neutral content", 
       .first(),
     page
       .getByRole("region", { name: "Code diff preview", exact: true })
-      .locator("[data-diff-only] p")
+      .locator("[data-unboxed] p")
       .first(),
   ];
   for (const [mode, accent] of [

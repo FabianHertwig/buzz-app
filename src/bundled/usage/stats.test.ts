@@ -5,7 +5,15 @@ import type {
   UsageObservation,
 } from "../../features/agents/service";
 import { estimateCost, loadPrices } from "./pricing";
-import { dayStart, merge, modelName, since, stats } from "./stats";
+import {
+  dayCount,
+  dayStart,
+  lastDays,
+  merge,
+  modelName,
+  since,
+  stats,
+} from "./stats";
 
 beforeAll(loadPrices);
 
@@ -132,8 +140,7 @@ it("totals the period, compares the previous one and ranks agents and sessions",
         ],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   // Pixel: $4 + $0.60 cache reads + $0.50 cache writes + $1 Sonnet output.
   // Relay: its recorded $1.50, and a reply from a model with no rates, not counted.
@@ -177,10 +184,46 @@ it("totals the period, compares the previous one and ranks agents and sessions",
     value: 1.5,
     partial: true,
   });
-  // Every period reads the same 30 days; only 7 days' previous period is in
-  // them, so 30 days are not compared.
-  expect(since(now)).toBe(dayStart(now, 29));
-  expect(stats([], now, 30).previousCost).toBeUndefined();
+  // A period reads as many days before it too, to compare them.
+  expect(since(lastDays(now, 30))).toBe(dayStart(now, 59));
+  expect(stats([], lastDays(now, 30)).previousCost).toEqual({
+    value: 0,
+    partial: false,
+  });
+});
+
+it("counts only the period's days, its last one included, by week past a month", () => {
+  const sessions = [
+    session("s", [
+      seen(dayStart(now, 20), full(1e6)),
+      seen(dayStart(now, 10), full(1e6)),
+      seen(dayStart(now, 9) - 1, full(1e6)),
+      seen(dayStart(now, 2), full(1e6)),
+    ]),
+  ];
+  const usage = [{ agent: agent("pixel"), harness: "x/claude", sessions }];
+  // Ten days to the end of the day ten days ago.
+  const period = { start: dayStart(now, 19), end: dayStart(now, 9) };
+  const result = stats(usage, period);
+  expect(result.days).toHaveLength(10);
+  expect(result.weekly).toBe(false);
+  expect(result.cost).toEqual({ value: expect.closeTo(8), partial: false });
+  expect(result.previousCost).toEqual({
+    value: expect.closeTo(4),
+    partial: false,
+  });
+  const months = stats(usage, lastDays(now, 90));
+  expect(months.weekly).toBe(true);
+  expect(months.days).toHaveLength(13);
+  expect(months.days[1]?.start).toBe(dayStart(now, 82));
+  expect(months.cost).toEqual({ value: expect.closeTo(16), partial: false });
+});
+
+it("counts a day of a daylight saving change as one day", () => {
+  // Days, not hours: a 23- or 25-hour day is still one.
+  const period = { start: dayStart(now, 400), end: dayStart(now, -1) };
+  expect(dayCount(period)).toBe(401);
+  expect(dayCount(lastDays(now, 1))).toBe(1);
 });
 
 it("keeps unknown usage unknown, and counts sessions without any", () => {
@@ -196,8 +239,7 @@ it("keeps unknown usage unknown, and counts sessions without any", () => {
         ],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(result.sessions).toBe(2);
   expect(result.agents).toHaveLength(1);
@@ -208,8 +250,7 @@ it("keeps unknown usage unknown, and counts sessions without any", () => {
   // No usage in the period is a true zero, not an unknown.
   const empty = stats(
     [{ agent: agent("sol"), harness: "x/codex", sessions: [] }],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(empty.cost).toEqual({ value: 0, partial: false });
   expect(empty.cacheHit).toBeUndefined();
@@ -230,8 +271,7 @@ it("marks the totals of a session it could not fully read as partial", () => {
         ],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(result.cost).toEqual({ value: expect.closeTo(8), partial: true });
   expect(result.tokens.partial).toBe(true);
@@ -268,8 +308,7 @@ it("marks the previous period partial when a gapped session began in it", () => 
         ],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(result.previousCost).toEqual({
     value: expect.closeTo(4),
@@ -286,8 +325,7 @@ it("marks every day of a harness whose read failed as partial", () => {
         sessions: [session("s", [seen(today, full(1e6))])],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
     new Set(["x/codex"]),
   );
   expect(result.cost).toEqual({ value: expect.closeTo(4), partial: true });
@@ -298,6 +336,66 @@ it("marks every day of a harness whose read failed as partial", () => {
   expect(result.days.map((day) => day.costs.get("x/codex"))).toEqual(
     Array(7).fill({ partial: true }),
   );
+});
+
+it("marks what falls before the first day a harness can still read as partial, and only that", () => {
+  const usage = [
+    {
+      agent: agent("pixel"),
+      harness: "x/claude",
+      sessions: [session("s", [seen(today, full(1e6))])],
+    },
+    // Read nothing of what is left, and still counted.
+    { agent: agent("relay"), harness: "x/claude", sessions: [] },
+  ];
+  const readable = new Map([["x/claude", dayStart(today, 29)]]);
+  const month = stats(usage, lastDays(now, 30), new Set(), readable);
+  expect(month.cost.partial).toBe(false);
+  expect(month.previousCost.partial).toBe(true);
+  const quarter = stats(usage, lastDays(now, 90), new Set(), readable);
+  for (const total of [
+    quarter.cost,
+    quarter.tokens,
+    quarter.output,
+    quarter.agents[0]?.cost,
+  ])
+    expect(total?.partial).toBe(true);
+  const days = quarter.days.map(
+    (day) => day.costs.get("x/claude")?.partial ?? false,
+  );
+  expect(days.at(0)).toBe(true);
+  expect(days.at(-1)).toBe(false);
+  // Another harness keeps everything.
+  const other = stats(
+    usage.map((entry) => ({ ...entry, harness: "x/goose" })),
+    lastDays(now, 90),
+    new Set(),
+    readable,
+  );
+  expect(other.cost.partial).toBe(false);
+  expect(other.previousCost.partial).toBe(false);
+});
+
+it("marks Other partial when an agent whose harness lost sessions read none", () => {
+  const priced = (id: string, more: Partial<SessionUsage> = {}) =>
+    session(id, [seen(today + HOUR, full(1), "acme-1", 1)], more);
+  const result = stats(
+    [
+      { agent: agent("pixel"), harness: "x/claude", sessions: [] },
+      {
+        agent: agent("relay"),
+        harness: "x/goose",
+        sessions: [priced("a", { wake: "timer/daily" }), priced("b")],
+      },
+    ],
+    lastDays(now, 90),
+    new Set(),
+    new Map([["x/claude", dayStart(today, 29)]]),
+  );
+  const partial = (wake?: string) =>
+    result.routines.find((routine) => routine.wake === wake)?.cost.partial;
+  expect(partial(undefined)).toBe(true);
+  expect(partial("timer/daily")).toBe(false);
 });
 
 it("replaces a session's snapshot only with a complete one, and keeps sessions a read missed", () => {
@@ -353,8 +451,7 @@ it("keeps costs unknown when nothing priced was known, on each day too", () => {
         ],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(result.cost).toEqual({ partial: true });
   expect(result.days.at(-1)?.costs.get("x/claude")).toEqual({ partial: true });
@@ -391,8 +488,7 @@ it("groups the period's cost by the timer or watch that started each session, th
         sessions: [priced("f", 3)],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(result.routines).toEqual([
     {
@@ -428,8 +524,7 @@ it("counts a watch's catch-up turns under that watch", () => {
         ],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(result.routines).toEqual([
     {
@@ -453,8 +548,7 @@ it("keeps each agent's routines apart when two agents name a timer alike", () =>
       { agent: pixel, harness: "x/claude", sessions: [daily("a", 3)] },
       { agent: relay, harness: "x/claude", sessions: [daily("b", 7)] },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(result.routines).toEqual([
     {
@@ -492,8 +586,7 @@ it("counts a community-session agent's timers and watches under Other, with the 
         sessions: [session("community", [at(9, 4), at(10, 5), at(11, 1)])],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(result.routines).toEqual([
     {
@@ -525,8 +618,7 @@ it("shows no routines when no session says which timer or watch started it", () 
         ],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(result.routines).toEqual([]);
 });
@@ -546,14 +638,17 @@ it("marks a routine's cost partial when its session was not fully read or a read
     },
   ];
   expect(
-    stats(usage, now, 7).routines.map(({ wake, cost }) => [wake, cost.partial]),
+    stats(usage, lastDays(now, 7)).routines.map(({ wake, cost }) => [
+      wake,
+      cost.partial,
+    ]),
   ).toEqual([
     ["timer/daily", true],
     ["timer/hourly", false],
     [undefined, false],
   ]);
   expect(
-    stats(usage, now, 7, new Set(["x/claude"])).routines.map(
+    stats(usage, lastDays(now, 7), new Set(["x/claude"])).routines.map(
       ({ cost }) => cost.partial,
     ),
   ).toEqual([true, true, true]);

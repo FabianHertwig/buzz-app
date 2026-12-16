@@ -24,6 +24,10 @@ export function eventMs(event: Pick<EventData, "created_at" | "tags">) {
   return ms;
 }
 
+/** Code-unit order for lowercase hex event IDs, matching the relay's query order. */
+export const compareIds = (a: string, b: string) =>
+  a < b ? -1 : a > b ? 1 : 0;
+
 /** The one rendered message order: effective ms ascending, then event id ascending. */
 export function compareMessages(
   a: Readonly<{ id: string; createdAt: number; createdAtMs?: number }>,
@@ -31,7 +35,7 @@ export function compareMessages(
 ) {
   return (
     (a.createdAtMs ?? a.createdAt * 1000) -
-      (b.createdAtMs ?? b.createdAt * 1000) || a.id.localeCompare(b.id)
+      (b.createdAtMs ?? b.createdAt * 1000) || compareIds(a.id, b.id)
   );
 }
 

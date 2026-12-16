@@ -1,6 +1,6 @@
 import { Context } from "@deepseek-ai/cordis";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { SeenService } from "./service";
+import { SeenService, type SharedSeenStore } from "./service";
 
 const key = "example.plugin/welcome";
 const storageKey = `buzz.seen.v1:alice:${key}`;
@@ -10,17 +10,21 @@ const windowEvents = new EventTarget();
 const read = vi.fn((key: string) => disk.get(key) ?? null);
 const write = vi.fn((key: string, value: string) => disk.set(key, value));
 
-function windowFor(viewer?: string) {
+function windowFor(viewer?: string, shared?: SharedSeenStore) {
   const root = new Context();
   roots.push(root);
   const listeners = new Set<() => void>();
-  const seen = new SeenService(root, {
-    snapshot: () => (viewer ? { viewer } : {}),
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
+  const seen = new SeenService(
+    root,
+    {
+      snapshot: () => (viewer ? { viewer } : {}),
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
     },
-  });
+    shared,
+  );
   return {
     seen,
     dispose: () => root.fiber.dispose(),
@@ -42,12 +46,49 @@ beforeEach(() => {
   read.mockClear();
   write.mockClear();
   vi.stubGlobal("window", windowEvents);
-  vi.stubGlobal("localStorage", { getItem: read, setItem: write });
+  vi.stubGlobal("localStorage", {
+    get length() {
+      return disk.size;
+    },
+    key: (index: number) => [...disk.keys()][index] ?? null,
+    getItem: read,
+    setItem: write,
+  });
 });
 
 afterEach(async () => {
   for (const root of roots.splice(0)) await root.fiber.dispose();
   vi.unstubAllGlobals();
+});
+
+it("keeps legacy and new marks when opening a worktree with empty web storage", async () => {
+  const storage = new Map<string, Set<string>>();
+  let unavailable = true;
+  const shared: SharedSeenStore = async (viewer, keys) => {
+    if (unavailable) throw new Error("Desktop storage is unavailable");
+    const marks = storage.get(viewer) ?? new Set<string>();
+    for (const key of keys) marks.add(key);
+    storage.set(viewer, marks);
+    return [...marks];
+  };
+  const legacy = "example.plugin/sidebar";
+  disk.set(`buzz.seen.v1:alice:${legacy}`, "1");
+  const first = windowFor("alice", shared);
+  expect(first.seen.has(legacy)).toBe(true);
+  await vi.waitFor(() => expect(first.seen.has(key)).toBe(false));
+  unavailable = false;
+  first.seen.mark(key);
+  await vi.waitFor(() => expect(storage.get("alice")?.has(key)).toBe(true));
+  expect(windowFor("alice").seen.has(key)).toBe(true);
+  await first.dispose();
+
+  disk.clear();
+  const next = windowFor("alice", shared);
+  expect(next.seen.has(key)).toBeUndefined();
+  await vi.waitFor(() => expect(next.seen.has(key)).toBe(true));
+  expect(next.seen.has(legacy)).toBe(true);
+  next.identify("bob");
+  await vi.waitFor(() => expect(next.seen.has(key)).toBe(false));
 });
 
 it("isolates each identity and restores its marks", () => {

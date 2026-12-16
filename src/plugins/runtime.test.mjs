@@ -317,6 +317,9 @@ test("a plugin's declared host access is readable only while the plugin is activ
     assert.equal(h.root.pluginStatus.promptSections("example.page"), undefined);
     // It is on before it is active.
     assert.equal(h.root.pluginStatus.on("example.page"), true);
+    assert.deepEqual(h.root.pluginStatus.list(), [
+      { id: "example.page", source: "external", status: "starting" },
+    ]);
     gate.resolve();
     await h.wait((s) => s["example.page"]?.status === "active");
     assert.deepEqual(h.root.pluginStatus.promptSections("example.page"), [
@@ -330,6 +333,7 @@ test("a plugin's declared host access is readable only while the plugin is activ
     h.runtime.reconcile(desired([{ ...declared, enabled: false }]));
     assert.equal(h.root.pluginStatus.promptSections("example.page"), undefined);
     assert.equal(h.root.pluginStatus.on("example.page"), false);
+    assert.deepEqual(h.root.pluginStatus.list(), []);
   } finally {
     gate.resolve();
     await h.dispose();
@@ -648,6 +652,41 @@ test("explicit retry waits for failed cleanup and leaves healthy plugins running
   } finally {
     activation.resolve();
     cleanup.resolve();
+    await h.dispose();
+  }
+});
+
+test("a plugin's webhook gateway grant reaches its owner only when declared", async () => {
+  const seen = {};
+  const h = harness(async (plugin) => ({
+    apply(ctx) {
+      seen[plugin.manifest.id] = ctx.pluginOwner.webhookGateway;
+      ctx.pages.register({ id: "main", title: "Main", component: Page });
+    },
+  }));
+  const declared = (id, host) => ({
+    ...plugin(id),
+    manifest: { ...plugin(id).manifest, host },
+  });
+  try {
+    h.runtime.reconcile(
+      desired([
+        declared("example.granted", { webhookGateway: true }),
+        declared("example.plain", { files: true }),
+        plugin("example.none"),
+      ]),
+    );
+    await h.wait((s) =>
+      ["granted", "plain", "none"].every(
+        (name) => s[`example.${name}`]?.status === "active",
+      ),
+    );
+    assert.deepEqual(seen, {
+      "example.granted": true,
+      "example.plain": false,
+      "example.none": false,
+    });
+  } finally {
     await h.dispose();
   }
 });

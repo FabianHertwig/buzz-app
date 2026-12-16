@@ -15,6 +15,8 @@ import type { MessageComposerProps } from "../../../features/messages/MessageCom
 import type { RelaySession } from "../../../features/relay/session";
 import type { Contribution } from "../../../plugins/contributions";
 import { writeView } from "../../../shared/view-state";
+import { bundledContribution } from "../../../plugins/provenance";
+import { MENTION_END_KEYS } from "../../../features/messages/mention-draft";
 
 const empty = () => () => {};
 const alice = "a".repeat(64);
@@ -155,6 +157,8 @@ const completions: readonly Contribution<ComposerCompletion>[] = [
     id: "typeahead",
     key: "buzz.mentions/typeahead",
     pluginId: "buzz.mentions",
+    endKeys: MENTION_END_KEYS,
+    style: "mention",
     revision: "preview",
     title: "Mention",
     order: -10,
@@ -162,6 +166,8 @@ const completions: readonly Contribution<ComposerCompletion>[] = [
     component: MentionCompletion,
   },
 ];
+// Buzz's own mention provider, so the lab keeps agent and identity marks.
+for (const completion of completions) bundledContribution(completion);
 const extensions: ConversationExtensions = {
   tools: { snapshot: () => tools, subscribe: empty },
   inline: { snapshot: () => emptyList, subscribe: empty },

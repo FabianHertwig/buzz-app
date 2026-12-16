@@ -14,10 +14,12 @@ import {
   signed,
 } from "./testing";
 import type { LiveCallbacks } from "./live";
-import type { ReadFilter, RelayEvent } from "./events";
+import { eventDto, type ReadFilter, type RelayEvent } from "./events";
 import type { HeadPersistence, SavedHead } from "./persistence";
 import {
+  channelRowChannel,
   diffPreview,
+  hasMember,
   rowProfileIds,
   rowsProfileKey,
   viewerMember,
@@ -873,4 +875,40 @@ it("keys the loaded rows by their profile demand, again after a row is replaced 
   expect(rowsProfileKey([replaced, second])).not.toBe(
     rowsProfileKey([first, second]),
   );
+});
+
+it("finds roster members in frozen and still-changing arrays alike", () => {
+  const keys = Array.from({ length: 64 }, (_, index) => `key${index}`);
+  const frozen = Object.freeze([...keys]);
+  expect(hasMember(frozen, "key63")).toBe(true);
+  expect(hasMember(frozen, "key63")).toBe(true);
+  expect(hasMember(frozen, "missing")).toBe(false);
+  const changing = [...keys];
+  expect(hasMember(changing, "late")).toBe(false);
+  changing.push("late");
+  expect(hasMember(changing, "late")).toBe(true);
+  expect(hasMember(["a", "b"], "b")).toBe(true);
+  expect(hasMember(undefined, "a")).toBe(false);
+});
+
+it("reads a channel home from tags, and rereads tags that are not from an admitted event", () => {
+  const sent = message(viewer, "a", "hi", 10);
+  const admitted = eventDto(sent);
+  expect(channelRowChannel(admitted)).toBe("a");
+  expect(channelRowChannel(admitted)).toBe("a");
+  const loose = { ...sent, tags: [["h", "a"]] };
+  expect(channelRowChannel(loose)).toBe("a");
+  loose.tags = [["h", "b"]];
+  expect(channelRowChannel(loose)).toBe("b");
+  const ambiguous = eventDto(
+    signed(viewer, {
+      kind: 9,
+      content: "hi",
+      tags: [
+        ["h", "a"],
+        ["h", "b"],
+      ],
+    }),
+  );
+  expect(channelRowChannel(ambiguous)).toBeUndefined();
 });

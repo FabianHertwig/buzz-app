@@ -10,6 +10,7 @@ import { flushSync } from "react-dom";
 import {
   observeMessageActionHover,
   rememberMessagePointer,
+  messageActionScroller,
 } from "./messageActionHover";
 import { useMessageDensity } from "../../shared/theme/message-density";
 import {
@@ -17,9 +18,11 @@ import {
   observeOverlays,
 } from "../../shared/design-system/overlayLayer";
 
+// A rail keeps a blank card mounted but hidden, with no box to place from.
+const attachmentSelector = "[data-message-attachments] > :not([hidden])";
+
 /** A row's rendered message content, without its byline or day divider. */
-export const contentSelector =
-  "[data-message-action-anchor], [data-message-attachments] > *";
+export const contentSelector = `[data-message-action-anchor], ${attachmentSelector}`;
 
 const floatingQuery = "(hover: hover) and (pointer: fine)";
 // One MediaQueryList for every row: `matchMedia` allocates and evaluates the
@@ -110,6 +113,7 @@ export function useFloatingActionBar(
   barRef: RefObject<HTMLDivElement | null>,
   slotRef: RefObject<HTMLDivElement | null>,
   open: boolean,
+  actionHeaderRef?: RefObject<HTMLElement | null>,
 ) {
   const floating = useSyncExternalStore(subscribe, snapshot, () => false);
   const compact = useMessageDensity() === "compact";
@@ -131,10 +135,14 @@ export function useFloatingActionBar(
         : null;
     // Retain local gaps and the scroller gutter here. Travel over neighboring
     // rows belongs to the shared hover owner.
-    const scroller = row.closest("[data-message-scroller]");
+    let scroller: HTMLElement | null | undefined;
+    const scrollScope = () => {
+      if (scroller === undefined) scroller = messageActionScroller(row);
+      return scroller;
+    };
     const routeSurface = (target: Element) =>
       row.contains(target) ||
-      (!!scroller?.contains(target) && !target.closest("[data-layout]"));
+      (!!scrollScope()?.contains(target) && !target.closest("[data-layout]"));
     const hit = (target: EventTarget | null) =>
       target instanceof Element &&
       !target.closest("[data-media-timecode], [data-message-reactions]") &&
@@ -207,6 +215,8 @@ export function useFloatingActionBar(
           ":is([data-media-timecode], [data-message-reactions]):hover",
         )) ||
       bar.matches(":hover");
+    row.setAttribute("data-actions-hover-tracked", "");
+    row.toggleAttribute("data-actions-hovered", hovered);
     // Read modality with focus on every update: pointer focus must not pin the
     // bar when hover leaves, including after keyboard-to-pointer transitions.
     const keyboardFocus = () =>
@@ -240,10 +250,12 @@ export function useFloatingActionBar(
       {
         row,
         bar,
+        scope: scrollScope,
         hit,
         retain: hoverTarget,
         changed: (next) => {
           hovered = next;
+          row.toggleAttribute("data-actions-hovered", next);
           update();
         },
       },
@@ -277,6 +289,8 @@ export function useFloatingActionBar(
       stopHover();
       observer.disconnect();
       row.removeAttribute("data-actions-revealed");
+      row.removeAttribute("data-actions-hovered");
+      row.removeAttribute("data-actions-hover-tracked");
     };
   }, [floating, compact, open, rowRef, barRef]);
 
@@ -285,7 +299,8 @@ export function useFloatingActionBar(
     const bar = barRef.current;
     const slot = slotRef.current;
     if (!floating || !revealed || !row || !bar || !slot) return;
-    const scroller = row.closest<HTMLElement>("[data-message-scroller]");
+    const scroller = messageActionScroller(row);
+    let header: HTMLElement | null = null;
     const threadRoot =
       row.parentElement?.matches("[data-thread-rows] > [data-message-id]") ??
       false;
@@ -374,7 +389,7 @@ export function useFloatingActionBar(
       // Resolve the painted message again when edits replace text with media.
       const visual =
         row.querySelector<HTMLElement>("[data-message-action-anchor]") ??
-        row.querySelector("[data-message-attachments]")?.firstElementChild ??
+        row.querySelector<HTMLElement>(attachmentSelector) ??
         slot;
       // Read every rect before writing any style. A write between reads forces
       // a synchronous layout of the whole timeline on each positioning frame.
@@ -382,7 +397,7 @@ export function useFloatingActionBar(
       // The payload wrapper can be full width. Measure only rendered content,
       // excluding bylines, reactions, activity and the row's empty side space.
       let whole = anchor;
-      let first = visual;
+      let first: Element = visual;
       for (const element of row.querySelectorAll(contentSelector)) {
         const rect =
           element === visual ? anchor : element.getBoundingClientRect();
@@ -401,6 +416,36 @@ export function useFloatingActionBar(
       const author = row
         .querySelector("[data-message-author]")
         ?.getBoundingClientRect();
+      const pin = row
+        .querySelector("[data-message-pin]")
+        ?.getBoundingClientRect();
+      const nextHeader = actionHeaderRef?.current;
+      const mountedHeader =
+        nextHeader?.isConnected &&
+        nextHeader.ownerDocument === row.ownerDocument
+          ? nextHeader
+          : null;
+      if (header !== mountedHeader) {
+        if (header) observer.unobserve(header);
+        header = mountedHeader;
+        if (header) observer.observe(header);
+      }
+      const headerBounds = header?.getBoundingClientRect();
+      const messageId =
+        row.closest<HTMLElement>("[data-message-id]")?.dataset.messageId;
+      const seamMarks =
+        compact && messageId && scroller?.hasAttribute("data-message-scroller")
+          ? [
+              ...(scroller?.querySelectorAll<HTMLElement>(
+                "[data-gutter-next-message]",
+              ) ?? []),
+            ]
+              .filter((run) => run.dataset.gutterNextMessage === messageId)
+              .flatMap((run) => [
+                ...run.querySelectorAll('[data-gutter-side="right"]'),
+              ])
+              .map((mark) => mark.getBoundingClientRect())
+          : [];
       if (covered(anchor)) {
         hide();
         return;
@@ -414,24 +459,39 @@ export function useFloatingActionBar(
       const gap = Number.parseFloat(style.scrollMarginInlineEnd) || 0;
       const rtl = getComputedStyle(row).direction === "rtl";
       const viewport = scroller?.getBoundingClientRect();
+      const clipTop = Math.max(viewport?.top ?? 0, headerBounds?.bottom ?? 0);
       const rowBounds = row.getBoundingClientRect();
-      if (viewport && (threadRoot ? whole.bottom : whole.top) <= viewport.top) {
+      if (
+        (viewport || headerBounds) &&
+        (threadRoot || headerBounds ? whole.bottom : whole.top) <= clipTop
+      ) {
         hide();
         return;
       }
       const start =
         Math.max(0, viewport?.left ?? rowBounds.left) + (viewport ? gap : 0);
-      const end =
+      let end =
         Math.min(
           document.documentElement.clientWidth,
           viewport?.right ?? rowBounds.right,
         ) - (viewport ? gap : 0);
-      const maxWidth = `${Math.max(0, end - start)}px`;
-      // Update the constraint only when the toolbar layout changes.
-      if (bar.style.maxWidth !== maxWidth || !bar.matches(":popover-open")) {
-        bar.style.maxWidth = maxWidth;
+      // A closed popover has no measurable size. Reveal it once to measure;
+      // an already open bar keeps its constraint through positioning frames.
+      if (!bar.matches(":popover-open")) {
+        bar.style.maxWidth = `${Math.max(0, end - start)}px`;
         bar.showPopover?.();
       }
+      // Compact actions sit above their row, beside its preceding seam. Give
+      // that mark room in the top layer without covering or clipping controls.
+      // An expanded tray moves the mark away, so it reserves nothing here.
+      const seamBottom = rowBounds.top + overlap;
+      const initialHeight = bar.offsetHeight;
+      for (const mark of seamMarks) {
+        if (mark.top < seamBottom && mark.bottom > seamBottom - initialHeight)
+          end = Math.max(start, Math.min(end, mark.left - 6));
+      }
+      const maxWidth = `${Math.max(0, end - start)}px`;
+      if (bar.style.maxWidth !== maxWidth) bar.style.maxWidth = maxWidth;
       const width = bar.offsetWidth;
       // Layout height: an opening scale transition must not move the bar.
       const height = bar.offsetHeight;
@@ -448,35 +508,23 @@ export function useFloatingActionBar(
       const nested =
         threadRoot &&
         !!viewport &&
-        abovePaintedTop < viewport.top + height + overlap;
-      const compactClipped =
-        compact && !!viewport && abovePaintedTop < viewport.top;
-      const paintedTop = nested
-        ? Math.max(rowBounds.top + overlap, viewport.top + overlap)
-        : compactClipped
-          ? viewport.top + overlap
-          : abovePaintedTop;
-      const top = paintedTop + height;
-      if (viewport && paintedTop >= viewport.bottom) {
+        abovePaintedTop < clipTop + height + overlap;
+      const headerClipped = !!headerBounds && abovePaintedTop < clipTop;
+      const compactClipped = compact && !!viewport && abovePaintedTop < clipTop;
+      if (headerClipped && whole.bottom - clipTop < height) {
         hide();
         return;
       }
-      bar.style.transformOrigin =
-        nested || compactClipped
-          ? rtl
-            ? "left top"
-            : "right top"
-          : rtl
-            ? "left bottom"
-            : "right bottom";
-      // The row's siblings observer would reschedule on every row write; an
-      // unchanged toggle records no mutation.
-      placed = true;
-      row.toggleAttribute("data-actions-revealed", rowRevealed);
-      // Keep the pane header clickable as actions scroll beneath its edge.
-      const hidden = viewport ? viewport.top - paintedTop : 0;
-      bar.style.clipPath =
-        hidden > 0 ? `inset(${hidden}px -100vmax -100vmax)` : "";
+      const rawPaintedTop =
+        nested || headerClipped
+          ? Math.max(rowBounds.top + overlap, clipTop + overlap)
+          : compactClipped
+            ? clipTop + overlap
+            : abovePaintedTop;
+      const paintedTop = headerClipped
+        ? Math.max(clipTop, Math.min(rawPaintedTop, whole.bottom - height))
+        : rawPaintedTop;
+      const top = paintedTop + height;
       const left = compact
         ? rtl
           ? start
@@ -498,22 +546,59 @@ export function useFloatingActionBar(
             : Math.max(left, author.right + gap)
           : left;
       const placedLeft = Math.max(start, Math.min(cleared, end - width));
-      const toolbar = new DOMRect(placedLeft, paintedTop, width, height);
+      // The bar paints in the top layer, so an overlapping bar would take
+      // clicks meant for the pin beside the timestamp.
+      const coversPin =
+        pin?.width &&
+        pin.left < placedLeft + width &&
+        pin.right > placedLeft &&
+        pin.top < top &&
+        pin.bottom > paintedTop;
+      const pinAbove = coversPin && pin.top - height >= clipTop;
+      const barTop = coversPin
+        ? pinAbove
+          ? pin.top - height
+          : pin.bottom
+        : paintedTop;
+      if (viewport && barTop >= viewport.bottom) {
+        hide();
+        return;
+      }
+      bar.style.transformOrigin = (
+        coversPin
+          ? !pinAbove
+          : nested || compactClipped || headerClipped
+      )
+        ? rtl
+          ? "left top"
+          : "right top"
+        : rtl
+          ? "left bottom"
+          : "right bottom";
+      // The row's siblings observer would reschedule on every row write; an
+      // unchanged toggle records no mutation.
+      placed = true;
+      row.toggleAttribute("data-actions-revealed", rowRevealed);
+      // Keep the pane header clickable as actions scroll beneath its edge.
+      const hidden = viewport || headerBounds ? clipTop - barTop : 0;
+      bar.style.clipPath =
+        hidden > 0 ? `inset(${hidden}px -100vmax -100vmax)` : "";
+      const toolbar = new DOMRect(placedLeft, barTop, width, height);
       const clearanceLeft = Math.min(whole.left, toolbar.left);
       contentBounds.current = {
         content: whole,
         toolbar,
         clearance:
-          cleared === left
+          cleared === left && !coversPin
             ? null
             : new DOMRect(
                 clearanceLeft,
-                paintedTop,
+                barTop,
                 Math.max(whole.right, toolbar.right) - clearanceLeft,
-                height,
+                coversPin ? Math.max(height, whole.top - barTop) : height,
               ),
       };
-      bar.style.top = `${top}px`;
+      bar.style.top = `${barTop + height}px`;
       bar.style.left = `${placedLeft}px`;
       bar.style.right = "auto";
     };
@@ -561,7 +646,7 @@ export function useFloatingActionBar(
     ];
     // Native top-layer boxes do not participate in their DOM ancestor's wheel
     // scroll chain. Keep scrolling the owning history when actions are under
-    // the pointer; leave browser zoom gestures alone.
+    // the pointer; leave browser zoom gestures and boundary chaining alone.
     const wheel = (event: WheelEvent) => {
       if (!scroller || event.ctrlKey || !bar.matches(":popover-open")) return;
       const unit =
@@ -570,13 +655,26 @@ export function useFloatingActionBar(
           : event.deltaMode === WheelEvent.DOM_DELTA_LINE
             ? Number.parseFloat(getComputedStyle(scroller).lineHeight) || 16
             : 1;
+      const dx = event.deltaX * unit;
+      const dy = event.deltaY * unit;
+      const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      const canScrollY =
+        (dy < 0 && scroller.scrollTop > 0) ||
+        (dy > 0 && scroller.scrollTop < maxTop - 0.5);
+      const maxLeft = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+      const canScrollX =
+        maxLeft > 1 &&
+        ((dx < 0 && scroller.scrollLeft > 0) ||
+          (dx > 0 && scroller.scrollLeft < maxLeft - 0.5));
+      if (!canScrollY && !canScrollX) return;
       event.preventDefault();
       scroller.scrollBy({
-        left: event.deltaX * unit,
-        top: event.deltaY * unit,
+        left: dx,
+        top: dy,
         behavior: "instant",
       });
     };
+    const observer = new ResizeObserver(schedule);
     bar.addEventListener("wheel", wheel, { passive: false });
     position();
     if (moving()) follow();
@@ -584,7 +682,6 @@ export function useFloatingActionBar(
       document.addEventListener(type, motion, true);
     document.addEventListener("scroll", schedule, true);
     window.addEventListener("resize", schedule);
-    const observer = new ResizeObserver(schedule);
     observer.observe(slot);
     observer.observe(row);
     observer.observe(bar);
@@ -625,7 +722,7 @@ export function useFloatingActionBar(
       // hover update removing it and React committing the hidden bar.
       row.removeAttribute("data-actions-revealed");
     };
-  }, [floating, compact, revealed, rowRef, barRef, slotRef]);
+  }, [floating, compact, revealed, rowRef, barRef, slotRef, actionHeaderRef]);
 
   return floating;
 }

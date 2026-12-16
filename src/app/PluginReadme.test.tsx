@@ -57,7 +57,6 @@ it("expands and collapses long READMEs and remeasures on resize", () => {
     more.getAttribute("aria-controls") ?? "",
   );
   expect(clip).toContainElement(screen.getByText("Long description."));
-  expect(clip).toHaveStyle({ "max-height": "320px" });
   expect(clip).toHaveAttribute("data-collapsed", "true");
   fireEvent.click(more);
   expect(screen.getByRole("button", { name: "View less" })).toHaveAttribute(

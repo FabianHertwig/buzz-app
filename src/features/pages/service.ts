@@ -55,6 +55,9 @@ export type Page = Readonly<{
       link: AdmittedMessageLink,
       signal: AbortSignal,
     ): JsonValue | undefined | Promise<JsonValue | undefined>;
+    /** Also offer `resolveMessageLink` the threads the viewer opens in Buzz,
+     * not only the links they activate. Requires `resolveMessageLink`. */
+    offerThreadOpens?: boolean;
   }>;
   /** This page acknowledges its own domain reveal rather than just successful mounting. */
   handlesNavigation?: boolean;
@@ -109,8 +112,61 @@ export type QuickView = Readonly<{
   component: ComponentType<QuickViewProps>;
 }>;
 export type RegisteredQuickView = Contribution<QuickView>;
+/** One row a search supplement offers for the open query. */
+export type SearchSupplementItem = Readonly<{
+  /** Unique within one result. */
+  id: string;
+  /** One line. Search ranks and underlines rows by it. */
+  label: string;
+  /** One line that tells rows with the same label apart. */
+  detail?: string;
+  /**
+   * A version 1 `page` target for one of the registering plugin's own pages,
+   * with the request's `scope` and no `join`. Search drops any other item.
+   * The page's route validator still decides whether its route applies.
+   */
+  target: import("../navigation/targets").OpenTarget;
+}>;
+export type SearchSupplementResult = Readonly<{
+  items: readonly SearchSupplementItem[];
+  /** One quiet line below the group, such as how to narrow it. */
+  status?: string;
+}>;
+export type SearchSupplementRequest = Readonly<{
+  /** The typed text, trimmed and never empty. */
+  query: string;
+  /** The viewer and community the search is open in. */
+  scope: NavigationScope;
+  /** The most items search shows. It drops the rest. */
+  limit: number;
+  /** Aborts when the query, scope or search changes. */
+  signal: AbortSignal;
+}>;
+/**
+ * A group of plugin rows in Buzz search. Search asks it on every change of
+ * the typed text, so it must answer from data the plugin already holds,
+ * without a relay or network request per call.
+ */
+export type SearchSupplement = Readonly<{
+  id: string;
+  /** The group heading, such as "Docs". */
+  title: string;
+  search(
+    request: SearchSupplementRequest,
+  ): SearchSupplementResult | Promise<SearchSupplementResult>;
+  /** Fires when its answers may have changed; search asks again. */
+  subscribe?(listener: () => void): () => void;
+}>;
+export type RegisteredSearchSupplement = Contribution<SearchSupplement>;
 export type Pages = PagesReader & {
-  register(page: Page): void;
+  /** Returns a function that removes the page again. */
+  register(page: Page): () => void;
+  /** Newer hosts. Check it exists before calling. */
+  registerSearchSupplement?(supplement: SearchSupplement): void;
+  readonly searchSupplements?: Readonly<{
+    snapshot: () => readonly RegisteredSearchSupplement[];
+    subscribe: (listener: () => void) => () => void;
+  }>;
   registerQuickView(view: QuickView): void;
   /** Open one of the calling plugin's own quick views, replacing any other. */
   openQuickView(id: string): void;
@@ -148,6 +204,12 @@ export class PagesService extends Service implements Pages {
   constructor(ctx: Context) {
     super(ctx, "pages");
     this.contributions = createContributions<Page>(ctx);
+    this.searchSupplementContributions =
+      createContributions<SearchSupplement>(ctx);
+    this.searchSupplements = Object.freeze({
+      snapshot: this.searchSupplementContributions.snapshot,
+      subscribe: this.searchSupplementContributions.subscribe,
+    });
     this.overlayContributions = createContributions<AppOverlay>(ctx);
     this.quickViewContributions = createContributions<QuickView>(ctx);
     // Read-only: registering goes through `registerOverlay`'s check.
@@ -181,8 +243,32 @@ export class PagesService extends Service implements Pages {
       close: () => this.setOpenQuickView(undefined),
     });
   }
+  private readonly searchSupplementContributions;
+  readonly searchSupplements;
   readonly overlays;
   readonly quickViews;
+  registerSearchSupplement(supplement: SearchSupplement) {
+    if (
+      !supplement ||
+      typeof supplement.id !== "string" ||
+      !/^[a-z0-9][a-z0-9._-]*$/.test(supplement.id) ||
+      typeof supplement.title !== "string" ||
+      !supplement.title.trim() ||
+      typeof supplement.search !== "function" ||
+      (supplement.subscribe !== undefined &&
+        typeof supplement.subscribe !== "function")
+    )
+      throw new Error("A search supplement needs an id, a title and search()");
+    const { id, title, search, subscribe } = supplement;
+    // Keep only the contract's fields, bound, so search never reads a
+    // plugin object's later changes.
+    this.searchSupplementContributions.register(this.ctx, {
+      id,
+      title: title.trim(),
+      search: search.bind(supplement),
+      ...(subscribe ? { subscribe: subscribe.bind(supplement) } : {}),
+    });
+  }
   private setOpenQuickView(key: string | undefined) {
     if (key === this.quickViewState.key) return;
     this.quickViewState.key = key;
@@ -253,10 +339,13 @@ export class PagesService extends Service implements Pages {
         page.route.version < 1 ||
         typeof page.route.validate !== "function" ||
         (page.route.resolveMessageLink !== undefined &&
-          typeof page.route.resolveMessageLink !== "function"))
+          typeof page.route.resolveMessageLink !== "function") ||
+        (page.route.offerThreadOpens !== undefined &&
+          (typeof page.route.offerThreadOpens !== "boolean" ||
+            page.route.resolveMessageLink === undefined)))
     )
       throw new Error("Invalid page route contract");
-    this.contributions.register(
+    return this.contributions.register(
       this.ctx,
       this.withAcceptedPlacement(this.withAcceptedIcon(page)),
     );

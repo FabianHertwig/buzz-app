@@ -120,6 +120,11 @@ it hashes to `sha256`, so publish each version at its own URL.
 Unknown fields are errors. A broken file recommends nothing; a broken entry is skipped
 while the rest apply. Both show their reason in Settings → Plugins.
 
+A build that bundles an organization plugin (`src/bundled/org.json`) quietly skips entries
+for that plugin and for the ids its `replaces` lists, so one policy can keep serving older
+builds while newer ones bundle the plugin. On those builds, an installed copy under one of
+those ids gives way to the bundled plugin, which keeps its on/off choice.
+
 ### Version 2: automatic installs and updates
 
 Version 2 adds two optional fields to each entry:
@@ -135,6 +140,11 @@ only when the new version declares the same host access and publisher as the ins
 one. Otherwise the person gets the update to review. The pin wins over the person's own
 choice of version. A plugin installed from a folder or bundled with Buzz is never
 replaced.
+
+A pinned version whose manifest sets a `minBuzzVersion` newer than the running Buzz is
+not installed. An installed copy stays at its current version. Buzz remembers the pin and
+doesn't fetch it again for an automatic entry until Buzz itself changes version. Pin such a
+version only once the people it reaches can have that Buzz.
 
 ### Signed policies
 

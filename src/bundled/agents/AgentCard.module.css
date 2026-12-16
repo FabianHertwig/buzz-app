@@ -183,7 +183,12 @@ html[data-keyboard-navigation] .card:focus-visible {
   margin-block: 0;
 }
 /* Keep photos at their existing size without invisible spacing around them. */
-.agentCard .portrait:has(> [class~="buzz-avatar-status"]) {
+.agentCard
+.portrait:has(
+  > /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoid [class~=] with :has() in Chromium. */ :global(
+      .buzz-avatar-status
+    )
+) {
   width: clamp(3rem, 12cqw, 6rem);
   height: clamp(3rem, 12cqw, 6rem);
 }
@@ -205,6 +210,13 @@ html[data-keyboard-navigation] .card:focus-visible {
 }
 .detailText {
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sharer {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--text-secondary);
   text-overflow: ellipsis;
   white-space: nowrap;
 }

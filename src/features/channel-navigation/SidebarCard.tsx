@@ -12,16 +12,20 @@ import {
 } from "react";
 import { Button } from "../../shared/design-system/ui/Button";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
+import { MenuItem, MenuSeparator } from "../../shared/design-system/ui/Menu";
 import { SpringLoadedNavigationItem } from "./SpringLoadedNavigationItem";
 import { OwnedContribution } from "../../plugins/OwnedContribution";
 import styles from "../../bundled/channels/Channels.module.css";
 import { SidebarCardFrame } from "../../bundled/channels/SidebarCardFrame";
 import type { Navigation } from "../navigation/controller";
 import { targetKey, type OpenTarget } from "../navigation/targets";
-import type {
-  RegisteredSidebarCard,
-  SidebarCardRowProps,
-  SidebarSections,
+import { relayPartition } from "../relay/partition";
+import {
+  checkCardMenuActions,
+  type RegisteredSidebarCard,
+  type SidebarCardMenuAction,
+  type SidebarCardRowProps,
+  type SidebarSections,
 } from "./sidebar-sections-service";
 import {
   DroppableSidebarSection,
@@ -29,24 +33,20 @@ import {
 } from "./ChannelSidebarDnd";
 import { sidebarTarget } from "./routes";
 
+function isWholeChannelDestination(
+  destination: OpenTarget,
+): destination is Extract<OpenTarget, { kind: "conversation" }> {
+  return (
+    destination.kind === "conversation" &&
+    targetKey(destination) === targetKey(sidebarTarget(destination))
+  );
+}
+
 function isSelectedDestination(destination: OpenTarget, target: OpenTarget) {
   const selectedKey = targetKey(target);
   if (targetKey(destination) === selectedKey) return true;
-  if (
-    destination.kind === "conversation" &&
-    target.kind === "conversation" &&
-    destination.messageId === undefined &&
-    destination.panel === undefined
-  ) {
-    const conversationKey = (conversation: typeof destination) =>
-      targetKey({
-        version: 1,
-        kind: "conversation",
-        scope: conversation.scope,
-        channelId: conversation.channelId,
-      });
-    return conversationKey(destination) === conversationKey(target);
-  }
+  if (isWholeChannelDestination(destination) && target.kind === "conversation")
+    return targetKey(destination) === targetKey(sidebarTarget(target));
   if (
     destination.kind !== "page" ||
     target.kind !== "page" ||
@@ -66,6 +66,7 @@ type Move = { up?: () => void; down?: () => void } | undefined;
 export function SidebarCard({
   entry,
   registry,
+  scope,
   navigator,
   target,
   open,
@@ -77,6 +78,8 @@ export function SidebarCard({
 }: {
   entry: RegisteredSidebarCard;
   registry: Pick<SidebarSections, "snapshot">;
+  /** The sidebar's community and viewer partition, for matching host rows. */
+  scope?: string | undefined;
   navigator: Navigation;
   target: OpenTarget;
   open: boolean;
@@ -107,7 +110,8 @@ export function SidebarCard({
     accepts: [],
     open,
     onToggle,
-    move,
+    // Move up and Move down show only on a card that can move.
+    move: reorderable ? move : undefined,
     hideMoreActions: !reorderable,
   };
   return (
@@ -137,6 +141,7 @@ export function SidebarCard({
         <CardContents
           entry={card}
           active={active}
+          scope={scope}
           navigator={navigator}
           target={target}
           place={place}
@@ -150,6 +155,7 @@ export function SidebarCard({
 
 type CardState = {
   current: OpenTarget;
+  scope: string | undefined;
   open: (destination: OpenTarget) => void;
   rowCommitted: () => void;
 };
@@ -158,6 +164,7 @@ const Card = createContext<CardState | undefined>(undefined);
 function CardContents({
   entry,
   active,
+  scope,
   navigator,
   target,
   place,
@@ -166,6 +173,7 @@ function CardContents({
 }: {
   entry: RegisteredSidebarCard;
   active: () => boolean;
+  scope: string | undefined;
   navigator: Navigation;
   target: OpenTarget;
   place: CardPlace;
@@ -183,6 +191,33 @@ function CardContents({
     return targetKey(sidebarTarget(open)) === targetKey(target) ? open : target;
   });
   const [actionError, setActionError] = useState(false);
+  // While a body that already rendered suspends again, React hides it but
+  // keeps its effects, so its items still name what it showed before.
+  const [suspended, setSuspended] = useState(false);
+  const [menuItems, setMenuItems] = useState<readonly SidebarCardMenuAction[]>(
+    [],
+  );
+  // Bad items fail the card wherever the body passes them, even from an
+  // event handler, where a throw alone would never reach the card's boundary.
+  const [menuError, setMenuError] = useState<{ error: unknown }>();
+  if (menuError) throw menuError.error;
+  // Stable for the body's lifetime, so its effect doesn't rerun whenever the
+  // sidebar renders.
+  const isActive = useRef(active);
+  isActive.current = active;
+  const setMenuActions = useCallback(
+    (actions: readonly SidebarCardMenuAction[]) => {
+      try {
+        checkCardMenuActions(actions);
+      } catch (error) {
+        setMenuError({ error });
+        throw error;
+      }
+      if (!isActive.current()) return;
+      setMenuItems([...actions]);
+    },
+    [],
+  );
   const run = useCallback(
     (action: () => unknown) => {
       if (!active()) return;
@@ -215,9 +250,19 @@ function CardContents({
       onRowsCommitted();
     });
   }, [onRowsCommitted]);
+  const sidebarScope =
+    scope ??
+    ("scope" in target && target.scope
+      ? relayPartition(target.scope.communityOrigin, target.scope.viewer)
+      : undefined);
   const state = useMemo(
-    () => ({ current, open: openDestination, rowCommitted }),
-    [current, openDestination, rowCommitted],
+    () => ({
+      current,
+      scope: sidebarScope,
+      open: openDestination,
+      rowCommitted,
+    }),
+    [current, sidebarScope, openDestination, rowCommitted],
   );
   const notice = actionError && (
     <p className={styles.contributionFeedback} role="alert">
@@ -225,26 +270,46 @@ function CardContents({
     </p>
   );
   const Body = entry.component;
-  const body = (
-    <Card value={state}>
-      {/* A tall body scrolls inside its card instead of pushing the cards
+  // Publishing menu items rerenders the card but not its body: the same
+  // element bails out, so a body that publishes on every render doesn't loop.
+  const body = useMemo(
+    () =>
+      Body && (
+        <Card value={state}>
+          {/* A tall body scrolls inside its card instead of pushing the cards
           below it away. */}
-      <div className={styles.contributionCardBody} data-contribution-body="">
-        {/* A body that suspends waits in its own card, not the sidebar's. */}
-        <Suspense fallback={null}>
-          <Body
-            target={current}
-            open={openDestination}
-            active={active}
-            Row={SidebarCardRow}
-          />
-        </Suspense>
-      </div>
-    </Card>
+          <div
+            className={styles.contributionCardBody}
+            data-contribution-body=""
+          >
+            {/* A body that suspends waits in its own card, not the sidebar's. */}
+            <Suspense fallback={<SuspendedBody onShown={setSuspended} />}>
+              <Body
+                target={current}
+                open={openDestination}
+                active={active}
+                Row={SidebarCardRow}
+                {...(entry.header === false ? {} : { setMenuActions })}
+              />
+            </Suspense>
+          </div>
+        </Card>
+      ),
+    [
+      Body,
+      state,
+      current,
+      openDestination,
+      active,
+      entry.header,
+      setMenuActions,
+    ],
   );
+  if (!body) return null;
+  const unpadded = entry.padding === false;
   if (entry.header === false)
     return (
-      <HeaderlessCard {...place} notice={notice}>
+      <HeaderlessCard {...place} unpadded={unpadded} notice={notice}>
         {body}
       </HeaderlessCard>
     );
@@ -258,9 +323,32 @@ function CardContents({
       onClick={() => run(() => action.onSelect())}
     />
   ));
+  // The body's items follow Buzz's own Move up and Move down.
+  const menuActions =
+    menuItems.length && !suspended
+      ? (dismiss: () => void) => (
+          <>
+            {titled.move && <MenuSeparator />}
+            {menuItems.map((action) => (
+              <MenuItem
+                key={action.id}
+                onClick={() => {
+                  dismiss();
+                  run(() => action.onSelect());
+                }}
+              >
+                {action.label}
+              </MenuItem>
+            ))}
+          </>
+        )
+      : undefined;
   return (
     <DroppableSidebarSection
       {...titled}
+      hideMoreActions={!!titled.hideMoreActions && !menuActions}
+      menuActions={menuActions}
+      unpadded={unpadded}
       icon={entry.icon}
       headerActions={actions}
       headerNotice={notice}
@@ -268,6 +356,15 @@ function CardContents({
       {body}
     </DroppableSidebarSection>
   );
+}
+
+/** A suspended body's fallback: draws nothing, and says while it shows. */
+function SuspendedBody({ onShown }: { onShown: (shown: boolean) => void }) {
+  useLayoutEffect(() => {
+    onShown(true);
+    return () => onShown(false);
+  }, [onShown]);
+  return null;
 }
 
 type CardPlace = {
@@ -286,18 +383,24 @@ function HeaderlessCard({
   title,
   reorderable,
   groupIndex,
+  unpadded = false,
   notice,
   children,
-}: CardPlace & { notice: ReactNode; children: ReactNode }) {
+}: CardPlace & {
+  unpadded?: boolean;
+  notice: ReactNode;
+  children: ReactNode;
+}) {
   const { frame, handle } = useSidebarCardDnd({
     sectionKey,
     reorderable,
     groupIndex,
     accepts: [],
     headerless: true,
+    unpadded,
   });
   return (
-    <SidebarCardFrame {...frame} headerless>
+    <SidebarCardFrame {...frame} headerless unpadded={unpadded}>
       {notice}
       {/* biome-ignore lint/a11y/useSemanticElements: a card body holds any content, not a form's fields. */}
       <div
@@ -323,6 +426,20 @@ function SidebarCardRow({
   const card = useContext(Card);
   if (!card) throw new Error("A sidebar card row renders inside its card");
   const selected = isSelectedDestination(destination, card.current);
+  const conversation = destination.kind === "conversation";
+  const wholeChannel = isWholeChannelDestination(destination);
+  const inSidebarScope =
+    conversation &&
+    card.scope !== undefined &&
+    relayPartition(
+      destination.scope.communityOrigin,
+      destination.scope.viewer,
+    ) === card.scope;
+  const rowId = conversation
+    ? wholeChannel && inSidebarScope
+      ? destination.channelId
+      : targetKey(destination)
+    : undefined;
   // A body's own store updates rerender it, not the sidebar that reveals the
   // open destination: committed rows retry a pending reveal.
   const item = useRef<HTMLDivElement>(null);
@@ -344,6 +461,8 @@ function SidebarCardRow({
   return (
     <div ref={item} className={styles.contributionNavigationItem}>
       <SpringLoadedNavigationItem
+        data-sidebar-row-id={rowId}
+        data-sidebar-channel-id={wholeChannel ? rowId : undefined}
         label={label}
         icon={icon}
         trailing={

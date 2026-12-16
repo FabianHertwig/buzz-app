@@ -5,6 +5,7 @@ import { Input } from "@base-ui/react/input";
 import { MagnifyingGlassIcon, XIcon } from "../icons/index";
 import { useRef, type ComponentProps, type Ref, type ReactNode } from "react";
 import { IconButton } from "./IconButton";
+import { bool, node, oneOf, pluginProps, str, valueFn } from "../plugin-props";
 
 export function SearchField({
   value,
@@ -111,3 +112,16 @@ export function SearchField({
     </Field>
   );
 }
+
+export const plugin = pluginProps<ComponentProps<typeof SearchField>>()({
+  value: str.or(""),
+  onValueChange: valueFn.or(() => {}),
+  label: str,
+  placeholder: str,
+  variant: oneOf("default", "capsule", "compact").or("default"),
+  description: node,
+  error: node,
+  disabled: bool.or(false),
+  name: str,
+  id: str,
+});

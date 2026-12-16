@@ -1,5 +1,5 @@
 import { isStableArray } from "../../shared/freeze-array.ts";
-import { localActivity } from "./local-activity";
+import { localActivity, localWorkMatchesThread } from "./local-activity";
 import type { createAgentActivity } from "./activity";
 import { requestWork } from "./request-work";
 
@@ -41,7 +41,7 @@ export function threadWorkingAgents(
     .filter(
       (row) =>
         row.channelId === channelId &&
-        row.threadRootId === rootId &&
+        localWorkMatchesThread(row, rootId) &&
         (row.state === "waiting" || row.state === "working") &&
         !(
           represented?.messageId === row.messageId &&

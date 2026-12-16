@@ -90,18 +90,10 @@ async function expectUnavailable() {
   expect(document.querySelector("video")).toBeNull();
 }
 
-it.each([
-  ["reports none", () => vi.mocked(invoke).mockResolvedValue(null)],
-  [
-    "lookup fails",
-    () => vi.mocked(invoke).mockRejectedValue(new Error("no listener")),
-  ],
-])(
-  "review opened after the listener %s shows the video unavailable",
-  async (_, mock) => {
-    mock();
-    await reviewAfterCachedFailure();
-    await expectUnavailable();
-  },
-  15_000,
-);
+// Both listener failures (none, lookup error) map to unavailable in
+// use-media-element-source.test.ts; this checks that review honours the cache.
+it("review opened after the listener reports none shows the video unavailable", async () => {
+  vi.mocked(invoke).mockResolvedValue(null);
+  await reviewAfterCachedFailure();
+  await expectUnavailable();
+}, 15_000);

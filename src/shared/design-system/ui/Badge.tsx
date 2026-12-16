@@ -1,4 +1,8 @@
-import type { ReactNode } from "react";
+import type { ReactNode, ComponentProps } from "react";
+import { node, oneOf, pluginProps } from "../plugin-props";
+
+export const BADGE_TONES = ["neutral", "success", "warning", "danger"] as const;
+export type BadgeTone = (typeof BADGE_TONES)[number];
 
 /** Non-interactive metadata; counts retain the dedicated CountBadge semantics. */
 export function Badge({
@@ -8,7 +12,7 @@ export function Badge({
 }: {
   children: ReactNode;
   size?: "xs";
-  tone?: "neutral" | "success";
+  tone?: BadgeTone;
 }) {
   return (
     <span
@@ -21,3 +25,8 @@ export function Badge({
     </span>
   );
 }
+
+export const plugin = pluginProps<ComponentProps<typeof Badge>>()({
+  children: node,
+  tone: oneOf(...BADGE_TONES).or("neutral"),
+});

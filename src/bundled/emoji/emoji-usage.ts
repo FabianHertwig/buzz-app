@@ -78,6 +78,12 @@ export function emojiUsage(scope: string): (id: string) => number {
   };
 }
 
+/** How many times each picker emoji was chosen, by its picker ID. */
+export function pickerEmojiUsage(): (key: string) => number {
+  const counts = readCounts();
+  return (key) => uses(counts, key);
+}
+
 /** Count one inserted emoji by its picker ID. */
 export function addEmojiUsage(key: string) {
   try {

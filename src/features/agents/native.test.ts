@@ -144,6 +144,39 @@ it("admits the query in relay order using native signature checks", async () => 
   ).rejects.toThrow(/malformed or invalidly signed/);
 });
 
+it("reads artifact summaries through the agent-authenticated native query", async () => {
+  const channelId = "22222222-2222-4222-8222-222222222222";
+  const artifactId = "11111111-1111-4111-8111-111111111111";
+  const filter = {
+    artifact: "summary",
+    query: {
+      artifact: "head",
+      kinds: [45010],
+      "#h": [channelId],
+      "#d": [artifactId],
+      limit: 1,
+    },
+  } as const;
+  const row = {
+    artifactId,
+    channelId,
+    artifactType: "sample.doc",
+    revision: message.id,
+    editor: message.pubkey,
+    createdAt: message.created_at,
+    deleted: false,
+    title: "Plan",
+    preview: null,
+    previousRevision: null,
+  };
+  vi.mocked(invoke).mockResolvedValueOnce({ summaries: [row] });
+  expect(await native.artifactSummaries?.(member, filter)).toEqual([row]);
+  expect(invoke).toHaveBeenLastCalledWith("app_agent_query", {
+    ...member,
+    filters: [filter],
+  });
+});
+
 it("reads effective edit state through the agent-authenticated native query", async () => {
   const edit = signed(agent, {
     kind: 40003,

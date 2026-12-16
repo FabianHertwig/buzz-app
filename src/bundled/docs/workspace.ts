@@ -1,3 +1,7 @@
+import {
+  isArtifactSummaryUnsupported,
+  type ArtifactSummaryReader,
+} from "../../features/relay/artifact-summaries";
 import { attestedOwner } from "../../features/agents/owner-attestation";
 import {
   memberAuthority,
@@ -13,31 +17,37 @@ import { PublishRejected } from "../../features/relay/outbox";
 import { createDocLinkTitles } from "./doc-link-titles";
 import {
   DocConflict,
+  DOC_BODY_PAGE,
   DOC_KIND,
   DOC_LABEL,
   DOC_PAGE,
+  DOC_TYPE,
   PUBKEY,
   UUID,
   docAddress,
   docKey,
+  docCardFromSummary,
   independentDocStorage,
   docTag,
   docTemplate,
   parseDoc,
   readDoc,
   readDocHistory,
+  readDocHistorySummaries,
+  readDocRevision,
   saveDoc,
   validateDraft,
   type Doc,
   type DocAddress,
+  type DocCard,
   type DocDraft,
   type DocPublish,
   type DocRead,
 } from "./model";
 
 type Cursor = { until: number; before_id: string };
-export type DocsPage = {
-  docs: Doc[];
+export type DocsPage<T extends DocCard = Doc> = {
+  docs: T[];
   more: boolean;
   cursor?: Cursor | undefined;
 };
@@ -456,6 +466,7 @@ export function createDocsWorkspace(session: RelaySession) {
       );
     }
   }
+  const summaries = session.artifactSummaries;
   async function reconcile(
     addresses: readonly DocAddress[],
     caller: AbortSignal,
@@ -468,33 +479,27 @@ export function createDocsWorkspace(session: RelaySession) {
     const readable = addresses.filter((address) =>
       session.channels.get?.(address.channel),
     );
-    if (!readable.length) return [];
-    const expected = new Set(readable.map(docKey));
-    const events = await snapshot(
-      [
-        {
-          kinds: [DOC_KIND],
-          "#h": readable.map((address) => address.channel),
-          "#d": readable.map((address) => address.id),
-          limit: readable.length,
-          consistency: "strong",
-        },
-      ],
+    return readSummaryOrLegacy(
+      summaries &&
+        (() => readDocSummaries(summaries, readable, active, "background")),
+      () =>
+        readDocHeads(
+          (filters, caller) =>
+            snapshot(filters, caller ?? active, "background"),
+          readable,
+          active,
+        ),
       active,
-      "background",
     );
-    return events.flatMap((event) => {
-      const head = parseDoc(event);
-      return head && expected.has(docKey(head)) ? [head] : [];
-    });
   }
   const list = (cursor?: Cursor, caller?: AbortSignal) =>
-    readDocsPage(
+    listDocCards(
       read,
       session.viewer ?? "",
       session.relayAuthor ?? "",
       cursor,
-      caller,
+      signal(caller),
+      summaries,
     );
   return {
     session,
@@ -502,6 +507,33 @@ export function createDocsWorkspace(session: RelaySession) {
     publish,
     list,
     reconcile,
+    matchBodies: summaries
+      ? (addresses: readonly DocAddress[], term: string, caller: AbortSignal) =>
+          readSummaryOrLegacy(
+            () =>
+              readDocSummaries(
+                summaries,
+                addresses,
+                signal(caller),
+                "background",
+                term,
+              ),
+            async () => {
+              const docs = await readDocHeads(
+                (filters, active) =>
+                  snapshot(filters, active ?? caller, "background"),
+                addresses,
+                signal(caller),
+              );
+              const match = term.toLowerCase();
+              return docs.filter(
+                (doc) =>
+                  !doc.deleted && doc.markdown.toLowerCase().includes(match),
+              );
+            },
+            caller,
+          )
+      : undefined,
     linkTitles: createDocLinkTitles(session, reconcile, lifetime.signal),
     create,
     resolve,
@@ -520,6 +552,31 @@ export function createDocsWorkspace(session: RelaySession) {
       op?: "update" | "delete" | "restore",
       caller?: AbortSignal,
     ) => saveDoc(read, publish, base, draft, op, caller),
+    revision: (address: DocAddress, revision: string, caller?: AbortSignal) =>
+      readDocRevision(read, address, revision, signal(caller)),
+    ...(summaries
+      ? {
+          historySummaries: (
+            address: DocAddress,
+            cursor?: string,
+            caller?: AbortSignal,
+            offset = 0,
+          ) =>
+            readSummaryOrLegacy(
+              (offset === 0 || cursor !== undefined) &&
+                (() =>
+                  readDocHistorySummaries(
+                    summaries,
+                    address,
+                    cursor,
+                    signal(caller),
+                    DOC_BODY_PAGE,
+                  )),
+              () => readDocHistory(read, address, offset, signal(caller)),
+              caller,
+            ),
+        }
+      : {}),
     history: (address: DocAddress, offset = 0, caller?: AbortSignal) =>
       readDocHistory(read, address, offset, caller),
     dispose: () => {
@@ -530,6 +587,80 @@ export function createDocsWorkspace(session: RelaySession) {
 }
 export type DocsWorkspace = ReturnType<typeof createDocsWorkspace>;
 
+async function readDocSummaries(
+  read: ArtifactSummaryReader,
+  addresses: readonly DocAddress[],
+  signal: AbortSignal,
+  priority?: "foreground" | "background",
+  bodyContains?: string,
+): Promise<DocCard[]> {
+  if (!addresses.length) return [];
+  const expected = new Set(addresses.map(docKey));
+  const rows = await read(
+    {
+      artifact: "summary",
+      query: {
+        artifact: "head",
+        kinds: [DOC_KIND],
+        "#type": [DOC_TYPE],
+        "#h": [...new Set(addresses.map((address) => address.channel))],
+        "#d": [...new Set(addresses.map((address) => address.id))],
+        limit: addresses.length,
+      },
+      ...(bodyContains === undefined ? {} : { bodyContains }),
+    },
+    signal,
+    priority,
+  );
+  return rows.flatMap((row) => {
+    const card = docCardFromSummary(row);
+    return row.artifactType === DOC_TYPE && expected.delete(docKey(card))
+      ? [card]
+      : [];
+  });
+}
+
+export async function listDocCards(
+  read: DocRead,
+  viewer: string,
+  relayAuthor: string,
+  cursor: Cursor | undefined,
+  signal: AbortSignal,
+  summaries?: ArtifactSummaryReader,
+): Promise<DocsPage<DocCard>> {
+  const { addresses, ...page } = await discoverDocs(
+    read,
+    viewer,
+    relayAuthor,
+    cursor,
+    signal,
+  );
+  return {
+    ...page,
+    docs: await readSummaryOrLegacy(
+      summaries && (() => readDocSummaries(summaries, addresses, signal)),
+      () => readDocHeads(read, addresses, signal),
+      signal,
+    ),
+  };
+}
+
+export async function readSummaryOrLegacy<T>(
+  summary: (() => Promise<T>) | false | undefined,
+  legacy: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (summary) {
+    try {
+      return await summary();
+    } catch (error) {
+      if (!isArtifactSummaryUnsupported(error)) throw error;
+    }
+  }
+  signal?.throwIfAborted();
+  return legacy();
+}
+
 /** The same paged discovery for people and agents, always as its actual reader. */
 export async function readDocsPage(
   read: DocRead,
@@ -538,6 +669,52 @@ export async function readDocsPage(
   cursor?: Cursor,
   caller?: AbortSignal,
 ): Promise<DocsPage> {
+  const { addresses, ...page } = await discoverDocs(
+    read,
+    viewer,
+    relayAuthor,
+    cursor,
+    caller,
+  );
+  return { ...page, docs: await readDocHeads(read, addresses, caller) };
+}
+
+async function readDocHeads(
+  read: DocRead,
+  addresses: readonly DocAddress[],
+  signal?: AbortSignal,
+): Promise<Doc[]> {
+  const docs: Doc[] = [];
+  for (let offset = 0; offset < addresses.length; offset += DOC_BODY_PAGE) {
+    const batch = addresses.slice(offset, offset + DOC_BODY_PAGE);
+    const expected = new Set(batch.map(docKey));
+    const events = await read(
+      [
+        {
+          kinds: [DOC_KIND],
+          "#h": batch.map((address) => address.channel),
+          "#d": batch.map((address) => address.id),
+          limit: batch.length,
+          consistency: "strong",
+        },
+      ],
+      signal,
+    );
+    for (const event of events) {
+      const doc = parseDoc(event);
+      if (doc && expected.delete(docKey(doc))) docs.push(doc);
+    }
+  }
+  return docs;
+}
+
+async function discoverDocs(
+  read: DocRead,
+  viewer: string,
+  relayAuthor: string,
+  cursor?: Cursor,
+  caller?: AbortSignal,
+) {
   if (!PUBKEY.test(viewer) || !PUBKEY.test(relayAuthor))
     throw new Error("Connect to read docs.");
   if (
@@ -591,33 +768,8 @@ export async function readDocsPage(
         : undefined;
     return address && independentDocStorage(address, event) ? [address] : [];
   });
-  const docs: Doc[] = [];
-  if (addresses.length) {
-    const events = await read(
-      [
-        {
-          kinds: [DOC_KIND],
-          "#h": addresses.map((item) => item.channel),
-          "#d": addresses.map((item) => item.id),
-          limit: DOC_PAGE,
-          consistency: "strong",
-        },
-      ],
-      caller,
-    );
-    for (const event of events) {
-      const doc = parseDoc(event);
-      if (
-        doc &&
-        addresses.some(
-          (item) => item.id === doc.id && item.channel === doc.channel,
-        )
-      )
-        docs.push(doc);
-    }
-  }
   return {
-    docs,
+    addresses,
     more: metadata.length === DOC_PAGE,
     ...(last ? { cursor: { until: last.created_at, before_id: last.id } } : {}),
   };

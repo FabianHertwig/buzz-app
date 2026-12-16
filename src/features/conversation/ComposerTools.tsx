@@ -1,6 +1,7 @@
 import {
   memo,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -18,7 +19,10 @@ import { useTargetOpener } from "./opener";
 
 type HostToolProps = Omit<ComposerToolProps, keyof TargetOpener>;
 
-export function ComposerTools({
+const order = (tool: ComposerTool) =>
+  Number.isFinite(tool.order) ? (tool.order ?? 0) : 0;
+
+export const ComposerTools = memo(function ComposerTools({
   registry,
   renderLeading,
   ...props
@@ -33,11 +37,13 @@ export function ComposerTools({
     registry.snapshot,
   );
   // Activation/re-enable order must not shuffle the visual or keyboard order.
-  const order = (tool: ComposerTool) =>
-    Number.isFinite(tool.order) ? (tool.order ?? 0) : 0;
-  const sorted = [...tools].sort(
-    (a, b) =>
-      order(a) - order(b) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+  const sorted = useMemo(
+    () =>
+      [...tools].sort(
+        (a, b) =>
+          order(a) - order(b) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+      ),
+    [tools],
   );
   const render = (tool: Contribution<ComposerTool>) => (
     <ContributionBoundary
@@ -54,7 +60,7 @@ export function ComposerTools({
       {sorted.filter((tool) => order(tool) >= 0).map(render)}
     </>
   );
-}
+});
 // Props are stable across keystrokes when the host passes stable commands.
 const OwnedTool = memo(function OwnedTool({
   tool,

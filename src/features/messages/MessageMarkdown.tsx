@@ -16,6 +16,7 @@ import { MessageLink } from "../conversation/MessageLink";
 import { LinkMessageIdContext } from "../conversation/LinkLabelContext";
 import { remarkLinkForms } from "./link-forms";
 import { parseBuzzLink } from "../navigation/buzz-links";
+import { splitPartition } from "../relay/partition";
 import { bareHostParts, messageLinkParts } from "./message-link-parts";
 import { labelText } from "./label-text";
 import { placeholder } from "./placeholder-characters";
@@ -51,9 +52,9 @@ import {
   remarkSingletonGfm,
 } from "../markdown/parse-cache";
 import {
-  AUTOLINK_LITERAL,
   inlineWork,
   MAX_INLINE_WORK,
+  mayHoldAutolink,
 } from "../markdown/parse-cost";
 import { InlineText } from "../conversation/InlineText";
 import type { ChannelMessage, Profile } from "../relay/contracts";
@@ -83,6 +84,7 @@ import {
   recentResults,
   type PreparedMarkdown,
 } from "./markdown-preparation";
+import type { MediaSize } from "../relay/transport";
 
 type MarkdownNode = {
   type: string;
@@ -546,6 +548,7 @@ export function MessageMarkdown({
   directory = emptyReferenceDirectory,
   session,
   scope,
+  communityOrigin,
   extensions,
   media,
   onOpenLink,
@@ -559,8 +562,9 @@ export function MessageMarkdown({
   directory?: typeof emptyReferenceDirectory;
   session?: RelaySession | ComposerSession | undefined;
   scope?: string | undefined;
+  communityOrigin?: string | undefined;
   extensions?: ConversationExtensions | undefined;
-  media(url: string): string | undefined;
+  media(url: string, size?: MediaSize): string | undefined;
   onOpenLink(url: string): boolean;
   canOpenLink?: ((target: string) => boolean) | undefined;
   participantProfiles?: ReadonlyMap<string, Profile> | undefined;
@@ -590,6 +594,7 @@ export function MessageMarkdown({
         directory={directory}
         session={session}
         scope={scope}
+        communityOrigin={communityOrigin}
         extensions={extensions}
         media={media}
         onOpenLink={onOpenLink}
@@ -615,6 +620,7 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
   directory = emptyReferenceDirectory,
   session,
   scope,
+  communityOrigin,
   extensions,
   media,
   onOpenLink,
@@ -671,6 +677,9 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
     [sourceRow.mentionLabels],
   );
   const components = useMemo<MessageComponents>(() => {
+    const resolvedCommunityOrigin =
+      communityOrigin ??
+      splitPartition(scope ?? session?.scope ?? "")?.communityOrigin;
     const renderLink = (
       url: string,
       label?: string,
@@ -680,18 +689,27 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
         source?: { url: string; occurrence: number } | undefined;
       },
     ) => {
-      const channel = channelForLink(url, directory.channels);
+      const channel = channelForLink(
+        url,
+        directory.channels,
+        resolvedCommunityOrigin,
+      );
       return (
         <MessageLink
           url={url}
           label={label}
-          directoryLabel={channelLinkLabel(url, directory.channels)}
+          directoryLabel={channelLinkLabel(
+            url,
+            directory.channels,
+            resolvedCommunityOrigin,
+          )}
           registry={extensions?.links}
           panels={extensions?.linkPanels}
           onOpenLink={onOpenLink}
           canOpenLink={canOpenLink}
           session={session}
           scope={scope}
+          communityOrigin={resolvedCommunityOrigin}
           interactive={interactive}
           channelPrivate={!!channel?.private}
           channelSolo={channel?.channelType === "solo"}
@@ -745,10 +763,22 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
       if (typeof text !== "string" || typeof target !== "string")
         return undefined;
       const clickable = interactive && !!canOpenLink?.(target);
+      const key = profileKey(target);
       return (
         <ProfileMention
           text={text}
           target={target}
+          reference={
+            // A forwarded copy's names are all display labels: not this case.
+            // Nor is a thread reply's channel copy, which keeps every name as
+            // a reference so it notifies nobody twice.
+            signed &&
+            !row.mentionLabels &&
+            !row.sentFromThread &&
+            !!key &&
+            !row.mentions.includes(key) &&
+            !!row.mentionReferences?.includes(key)
+          }
           profiles={profiles}
           agents={directory.agents}
           viewer={session?.viewer}
@@ -781,7 +811,7 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
         );
         const href =
           target &&
-          (parseBuzzLink(target) ||
+          (parseBuzzLink(target, resolvedCommunityOrigin) ||
           profileKey(target) ||
           (interactive &&
             !/^(?:https?|buzz|nostr):/i.test(target) &&
@@ -864,6 +894,7 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
     directory,
     session,
     scope,
+    communityOrigin,
     extensions,
     media,
     onOpenLink,
@@ -1102,15 +1133,6 @@ const mayNestOrTabulate = (content: string) =>
   content.includes("[^") ||
   content.includes("~");
 
-/** A literal autolink needs `www.`, `http://`, `https://` or, for an email,
- * an `@`. GFM also finds one in text that an escape or a character reference
- * makes, such as `www\.` or `&commat;`. The link adds a level. */
-const mayHoldAutolink = (content: string) =>
-  content.includes("@") ||
-  content.includes("\\") ||
-  content.includes("&") ||
-  AUTOLINK_LITERAL.test(content);
-
 // A verdict keeps its key, the protected body: ~1M characters (~2 MB) in
 // all, enough for the largest body that protection can make.
 const messageBudgets = recentResults<boolean>(
@@ -1228,27 +1250,31 @@ function parsedMarkdownBody(
       const parserPlugin = cachedGfm
         ? [remarkCachedTree, cachedGfm.tree]
         : [remarkSingletonGfm, { cells: DOCUMENT_RENDER_CELLS }];
+      const bodyText = protectedContent.content;
+      const spoilerTag = `<${protectedContent.prefix}spoiler${placeholder.end}>`;
+      const remarkPlugins: NonNullable<
+        Parameters<typeof Markdown>[0]["remarkPlugins"]
+      > = [
+        parserPlugin as never,
+        [remarkBareLinkEnd, bodyText] as never,
+        remarkBreaks,
+      ];
+      if (bodyText.includes(spoilerTag))
+        remarkPlugins.push([remarkSpoilers, spoilerTag] as never);
+      remarkPlugins.push([remarkInlineContent, protectedContent] as never);
+      if (bodyText.includes("<"))
+        remarkPlugins.push(remarkLiteralHtml as never);
+      remarkPlugins.push([remarkLinkForms, bodyText] as never);
       try {
         return Markdown({
-          remarkPlugins: [
-            parserPlugin as never,
-            [remarkBareLinkEnd, protectedContent.content],
-            remarkBreaks,
-            [
-              remarkSpoilers,
-              `<${protectedContent.prefix}spoiler${placeholder.end}>`,
-            ],
-            [remarkInlineContent, protectedContent],
-            remarkLiteralHtml,
-            [remarkLinkForms, protectedContent.content],
-          ],
+          remarkPlugins,
           rehypePlugins: [rehypeMarkupNewlines, rehypeEditedSlot],
           components: markdownComponents,
           skipHtml: true,
           // The live anchor renderer validates URLs. Cached parsing cannot decide
           // whether a panel contribution is still registered.
           urlTransform: (value) => value,
-          children: protectedContent.content,
+          children: bodyText,
         });
       } catch (error) {
         if (isMarkdownTooDeep(error) || isOverCellBudget(error)) return null;

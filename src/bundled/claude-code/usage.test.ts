@@ -502,17 +502,16 @@ it("reads again only the files changed since the last read", async () => {
   expect(one?.observations.map((entry) => entry.tokens.input)).toEqual([
     1, 7, 3,
   ]);
-  // Until it is older than a listing looks back, it is read on every open.
-  const then = new Date(Date.now() - 2 * HOUR);
-  utimesSync(join(project, "one.jsonl"), then, then);
   reads.length = 0;
   // Sessions started since: only the agent's own is read.
   write("two.jsonl", `${threadPrompt()}\n${reply(HOUR, "m2", usage(5, 6))}`);
   write("theirs-too.jsonl", threadPrompt(other));
   expect(await ids()).toEqual(["two", "one"]);
   expect(reads).toEqual(["two.jsonl"]);
-  // A transcript deleted since is gone, not remembered.
+  // A transcript deleted since is remembered, subagents included.
+  rmSync(join(project, "one.jsonl"));
   rmSync(join(project, "one/subagents/agent-x.jsonl"));
+  reads.length = 0;
   const sessions = await readUsage(
     host,
     "~/.buzz",
@@ -521,39 +520,229 @@ it("reads again only the files changed since the last read", async () => {
     0,
     new AbortController().signal,
   );
-  expect(sessions.find((session) => session.id === "one")?.gaps).toEqual([
-    "A subagent’s transcript is gone",
+  const kept = sessions.find((session) => session.id === "one");
+  expect(kept?.gaps).toEqual([]);
+  expect(kept?.observations.map((entry) => entry.tokens.input)).toEqual([
+    1, 7, 3,
   ]);
+  expect(reads).toEqual([]);
 });
 
-it("reads everything again after the clock is set back", async () => {
-  home = mkdtempSync(join(tmpdir(), "claude-usage-"));
-  const file = join(home, ".claude/projects/-Users-me--buzz/one.jsonl");
-  mkdirSync(dirname(file), { recursive: true });
-  const old = (path: string) => {
-    const then = new Date(Date.now() - 2 * HOUR);
-    utimesSync(path, then, then);
+it("opens after a restart only the files changed since, and skips old ones", async () => {
+  const base = mkdtempSync(join(tmpdir(), "claude-usage-"));
+  home = base;
+  const project = join(base, ".claude/projects/-Users-me--buzz");
+  mkdirSync(project, { recursive: true });
+  const write = (path: string, content: string, ago: number) => {
+    writeFileSync(join(project, path), content);
+    const then = new Date(Date.now() - ago);
+    utimesSync(join(project, path), then, then);
   };
-  writeFileSync(file, `${threadPrompt()}\n${reply(1000, "m1", usage(1, 2))}`);
-  old(file);
-  const reads: string[] = [];
-  const host = desktop(home, reads);
-  const read = () =>
-    readUsage(host, "~/.buzz", agent, [], 0, new AbortController().signal);
+  write(
+    "one.jsonl",
+    `${threadPrompt()}\n${reply(1000, "m1", usage(1, 2))}`,
+    HOUR,
+  );
+  write(
+    "two.jsonl",
+    `${threadPrompt()}\n${reply(1000, "m2", usage(3, 4))}`,
+    HOUR,
+  );
+  write(
+    "old.jsonl",
+    `${threadPrompt()}\n${reply(1000, "m0", usage(9, 9))}`,
+    Date.now() - Date.UTC(2026, 8, 1),
+  );
+  const store = new Map<
+    string,
+    Map<string, { stamp: string; value: unknown }>
+  >();
+  const cache = {
+    load: async <T>(harness: string, prefix: string) =>
+      new Map(
+        [...(store.get(harness) ?? [])]
+          .filter(([key]) => key.startsWith(prefix))
+          .map(([key, saved]) => [key, saved as { stamp: string; value: T }]),
+      ),
+    save: (harness: string, key: string, stamp: string, value: unknown) => {
+      const entries = store.get(harness) ?? new Map();
+      entries.set(key, { stamp, value });
+      store.set(harness, entries);
+    },
+  };
+  const since = Date.UTC(2026, 9, 16);
+  const run = async (reads: string[]) => {
+    vi.resetModules();
+    const fresh = await import("./usage");
+    return fresh.readUsage(
+      { ...desktop(base, reads), usage: cache },
+      "~/.buzz",
+      agent,
+      [],
+      since,
+      new AbortController().signal,
+    );
+  };
+  const first: string[] = [];
+  await run(first);
+  expect(first.sort()).toEqual(["one.jsonl", "two.jsonl"]);
+  appendFileSync(
+    join(project, "two.jsonl"),
+    `\n${reply(2000, "m3", usage(5, 6))}`,
+  );
+  const second: string[] = [];
+  const sessions = await run(second);
+  expect(second).toEqual(["two.jsonl"]);
+  expect(sessions.map((session) => session.id).sort()).toEqual(["one", "two"]);
+});
+
+it("searches from its own time when a wider read joins a narrower listing", async () => {
+  const base = mkdtempSync(join(tmpdir(), "claude-usage-"));
+  home = base;
+  const project = join(base, ".claude/projects/-Users-me--buzz");
+  mkdirSync(project, { recursive: true });
+  const write = (path: string, id: string, ago: number) => {
+    writeFileSync(
+      join(project, path),
+      `${threadPrompt()}\n${reply(1000, id, usage(1, 2))}`,
+    );
+    const then = new Date(Date.UTC(2026, 9, 16, 9) - ago);
+    utimesSync(join(project, path), then, then);
+  };
+  write("new.jsonl", "m1", 0);
+  const { readUsage: read } = await import("./usage");
+  const host = desktop(base);
+  const since = (ago: number) =>
+    read(
+      host,
+      "~/.buzz",
+      agent,
+      [],
+      Date.UTC(2026, 9, 16, 9) - ago,
+      new AbortController().signal,
+    );
+  await since(100 * HOUR);
+  // Copied in with its old time kept, after the wide read listed.
+  write("old.jsonl", "m0", 50 * HOUR);
+  const [, wide] = await Promise.all([since(2 * HOUR), since(100 * HOUR)]);
+  expect(wide.map((session) => session.id).sort()).toEqual(["new", "old"]);
+});
+
+it("restores each community's cache once, after a read without one, and saves only to the reader's", async () => {
+  const base = mkdtempSync(join(tmpdir(), "claude-usage-"));
+  home = base;
+  const project = join(base, ".claude/projects/-Users-me--buzz");
+  mkdirSync(project, { recursive: true });
+  writeFileSync(
+    join(project, "one.jsonl"),
+    `${threadPrompt()}\n${reply(1000, "m1", usage(1, 2))}`,
+  );
+  writeFileSync(
+    join(project, "gone.jsonl"),
+    `${threadPrompt()}\n${reply(1000, "m2", usage(3, 4))}`,
+  );
+  const cacheOf = () => {
+    const entries = new Map<string, { stamp: string; value: unknown }>();
+    return {
+      entries,
+      load: async <T>(_harness: string, prefix: string) =>
+        new Map(
+          [...entries]
+            .filter(([key]) => key.startsWith(prefix))
+            .map(([key, saved]) => [key, saved as { stamp: string; value: T }]),
+        ),
+      save: (_harness: string, key: string, stamp: string, value: unknown) => {
+        entries.set(key, { stamp, value });
+      },
+    };
+  };
+  const ours = cacheOf();
+  const theirs = cacheOf();
+  let module = await import("./usage");
+  let host = desktop(base);
+  const read = (cache?: ReturnType<typeof cacheOf>) =>
+    module.readUsage(
+      { ...host, ...(cache ? { usage: cache } : {}) },
+      "~/.buzz",
+      agent,
+      [],
+      0,
+      new AbortController().signal,
+    );
+  await read(ours);
+  rmSync(join(project, "gone.jsonl"));
+  // After a restart, a transcript read first, without a cache.
+  vi.resetModules();
+  module = await import("./usage");
+  host = desktop(base);
   await read();
-  // Written while the clock was ahead, so older than any later window.
-  appendFileSync(file, `\n${reply(2000, "m2", usage(3, 4))}`);
-  old(file);
-  reads.length = 0;
-  const now = Date.now();
-  const clock = vi.spyOn(Date, "now").mockReturnValue(now - HOUR);
-  try {
-    const [one] = await read();
-    expect(reads).toEqual(["one.jsonl"]);
-    expect(one?.observations).toHaveLength(2);
-  } finally {
-    clock.mockRestore();
-  }
+  const ids = async (cache?: ReturnType<typeof cacheOf>) =>
+    (await read(cache)).map((session) => session.id).sort();
+  expect(await ids(ours)).toEqual(["gone", "one"]);
+  const saved = new Map(ours.entries);
+  await read(theirs);
+  appendFileSync(
+    join(project, "one.jsonl"),
+    `\n${reply(2000, "m3", usage(5, 6))}`,
+  );
+  await read(theirs);
+  expect(ours.entries).toEqual(saved);
+});
+
+it("restores once for agents read together after a restart, reading and saving nothing again", async () => {
+  const base = mkdtempSync(join(tmpdir(), "claude-usage-"));
+  home = base;
+  const project = join(base, ".claude/projects/-Users-me--buzz");
+  mkdirSync(project, { recursive: true });
+  writeFileSync(
+    join(project, "one.jsonl"),
+    `${threadPrompt()}\n${reply(1000, "m1", usage(1, 2))}`,
+  );
+  writeFileSync(
+    join(project, "gone.jsonl"),
+    `${threadPrompt(other)}\n${reply(1000, "m2", usage(3, 4))}`,
+  );
+  const entries = new Map<string, { stamp: string; value: unknown }>();
+  const cache = {
+    // As IndexedDB answers: later.
+    load: async <T>(_harness: string, prefix: string) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return new Map(
+        [...entries]
+          .filter(([key]) => key.startsWith(prefix))
+          .map(([key, saved]) => [key, saved as { stamp: string; value: T }]),
+      );
+    },
+    save: vi.fn(
+      (_harness: string, key: string, stamp: string, value: unknown) => {
+        entries.set(key, { stamp, value });
+      },
+    ),
+  };
+  const run = async (reads: string[]) => {
+    vi.resetModules();
+    const fresh = await import("./usage");
+    const host = { ...desktop(base, reads), usage: cache };
+    const read = (who: string) =>
+      fresh.readUsage(
+        host,
+        "~/.buzz",
+        who,
+        [],
+        0,
+        new AbortController().signal,
+      );
+    return Promise.all([read(agent), read(other)]);
+  };
+  await run([]);
+  rmSync(join(project, "gone.jsonl"));
+  cache.save.mockClear();
+  const reads: string[] = [];
+  const [mine, theirs] = await run(reads);
+  expect(reads).toEqual([]);
+  expect(cache.save).not.toHaveBeenCalled();
+  expect(mine.map((session) => session.id)).toEqual(["one"]);
+  expect(theirs.map((session) => session.id)).toEqual(["gone"]);
 });
 
 it("files a session under the agent its opening context names", async () => {
@@ -681,7 +870,12 @@ it("starts no more subagent reads once the read is stopped", async () => {
 it("fails rather than undercount when a search fails partway", async () => {
   const native = manifestProcesses(tmpdir());
   native.workspace.mockResolvedValue("/Users/me/.buzz");
-  native.list.mockResolvedValue(["s.jsonl", "t.jsonl"]);
+  native.list.mockResolvedValue(
+    new Map([
+      ["s.jsonl", Date.now()],
+      ["t.jsonl", Date.now()],
+    ]),
+  );
   native.starts.mockResolvedValue({
     found: new Map([["s.jsonl", ["Channel: dm", `Agent: ${agent}`]]]),
     failed: new Map([["t.jsonl", "Permission denied"]]),

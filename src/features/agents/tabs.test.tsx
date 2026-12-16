@@ -434,11 +434,13 @@ it("offers a direct history link for incompatible synced settings", async () => 
     },
     revise,
   };
+  const snapshot = { agents: [agent] };
   const agents = {
+    subscribe: () => () => {},
     configHistory: () => history,
     addedTabs: () => [],
     save: vi.fn(),
-    snapshot: () => ({ agents: [agent] }),
+    snapshot: () => snapshot,
   } as unknown as Agents;
   const type = {
     tabs: [

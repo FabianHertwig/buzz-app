@@ -23,6 +23,11 @@ const relay = keypair(),
   viewer = keypair(),
   alice = keypair(),
   bob = keypair();
+/** Outbox storage that restores `records` as this device's own writes. */
+const restoring = (records: readonly OutgoingEvent[]): OutboxStorage => ({
+  load: async () => records,
+  save: () => {},
+});
 const owners: ReturnType<typeof createRelaySession>[] = [];
 afterEach(() => {
   for (const owner of owners.splice(0)) owner.dispose();
@@ -239,6 +244,55 @@ it("a complete roster omitting a generic-only channel purges it; partial live di
   expect(view.snapshot().events).toEqual([]);
 });
 
+it("purges an abandoned chat's observed rows before publishing, while unrelated reads continue", async () => {
+  const h = setup();
+  await readRoster(h);
+  const id = "aabbccdd-0000-4000-8000-000000000000";
+  h.session.channels.start?.({ id, name: "Starting", members: [], labels: [] });
+  const row = message(alice, id, "Pending chat", 11);
+  const view = h.session.observe(filters);
+  h.emit([row]);
+  expect(view.snapshot().events.map((event) => event.id)).toEqual([row.id]);
+  const other = h.session.observe([{ kinds: [9], "#h": ["a"], limit: 20 }]);
+  const refresh = other.refresh();
+  const request = h.next();
+
+  const revoked: string[][] = [];
+  const stopFollowing = h.session.artifacts.follow(
+    [id, "a"],
+    () => {},
+    (ids) => revoked.push([...ids]),
+  );
+  let observedOnRemoval: readonly string[] | undefined;
+  h.session.channels.subscribeList(() => {
+    if (
+      !h.session.channels.list().channels.some((channel) => channel.id === id)
+    )
+      observedOnRemoval = view.snapshot().events.map((event) => event.id);
+  });
+  h.session.channels.abandon?.(id);
+  expect(view.snapshot().events).toEqual([]);
+  expect(observedOnRemoval).toEqual([]);
+  expect(h.session.observe(filters).snapshot().events).toEqual([]);
+  expect(revoked).toEqual([[id]]);
+  stopFollowing();
+  const kept = message(alice, "a", "Other chat", 12);
+  request.respond([kept]);
+  await refresh;
+  expect(other.snapshot()).toMatchObject({
+    status: "ready",
+    events: [{ id: kept.id }],
+  });
+  const fresh = message(alice, id, "New grant", 14);
+  h.emit([roster(relay, id, [viewer.pubkey], 13), fresh]);
+  expect(
+    h.session
+      .observe(filters)
+      .snapshot()
+      .events.map((event) => event.id),
+  ).toEqual([fresh.id, kept.id]);
+});
+
 it("processes access loss before reconciling other events in the same live batch", () => {
   const h = setup();
   h.emit([roster(relay, "a", [viewer.pubkey], 10)]);
@@ -426,6 +480,8 @@ it.each([false, true])(
     h.emit([roster(relay, "a", [], 11)]);
     expect(view.snapshot().events).toEqual([]);
     h.emit([roster(relay, "a", [viewer.pubkey], 12)]);
+    if (!asyncLoad)
+      expect(view.snapshot().events.map((e) => e.id)).toEqual([pending.id]);
     if (asyncLoad) release(records);
     await flush();
     assert.exists(h.session.outbox);
@@ -440,6 +496,81 @@ it.each([false, true])(
     expect(records.map((item) => item.event.id)).toEqual([pending.id]);
   },
 );
+
+it("shows a restored reaction when its readable target arrives between typing batches", async () => {
+  const target = message(alice, "a", "hello", 10);
+  const other = message(alice, "b", "other channel", 10);
+  const unknown = message(alice, "a", "never delivered", 10);
+  const reactions = [target, other, unknown].map(({ id }) =>
+    signed(viewer, {
+      kind: 7,
+      content: "+",
+      tags: [
+        ["h", "a"],
+        ["e", id],
+      ],
+    }),
+  );
+  const reaction = reactions[0];
+  assert.exists(reaction);
+  const h = setup({
+    outboxStorage: restoring(
+      reactions.map((event) => ({
+        event,
+        signed: event,
+        delivery: "seen",
+      })),
+    ),
+  });
+  await flush();
+  h.emit([
+    roster(relay, "a", [viewer.pubkey], 10),
+    roster(relay, "b", [viewer.pubkey], 10),
+  ]);
+  const view = h.session.observe([{ kinds: [7], limit: 20 }]);
+  const pulse = signed(alice, { kind: 20002, content: "", tags: [["h", "a"]] });
+  h.emit([pulse]);
+  expect(view.snapshot().events).toEqual([]);
+  h.emit([other]);
+  expect(view.snapshot().events).toEqual([]);
+  h.emit([target]);
+  expect(view.snapshot()).toEqual({
+    status: "idle",
+    events: [{ ...reaction, delivery: "seen", error: undefined }],
+  });
+  h.emit([pulse]);
+  expect(view.snapshot().events.map((event) => event.id)).toEqual([
+    reaction.id,
+  ]);
+  h.emit([roster(relay, "a", [], 11)]);
+  h.emit([pulse, target]);
+  h.emit([pulse]);
+  expect(view.snapshot().events).toEqual([]);
+});
+
+it("removes an observed reaction as soon as its only target evidence is evicted", () => {
+  const h = setup();
+  const target = signed(alice, {
+    kind: 30617,
+    content: "Repository",
+    tags: [["d", "repo"]],
+  });
+  const reaction = signed(bob, {
+    kind: 7,
+    content: "+",
+    tags: [["e", target.id]],
+  });
+  const view = h.session.observe([{ kinds: [7], limit: 20 }]);
+  h.emit([target, reaction]);
+  expect(view.snapshot().events.map((e) => e.id)).toEqual([reaction.id]);
+
+  h.emit(
+    Array.from({ length: 9 }, (_, index) =>
+      message(alice, "other", "x".repeat(1024 * 1024), 100 + index),
+    ),
+  );
+  expect(view.snapshot().events).toEqual([]);
+});
 
 it("global explicit denial purges all channel evidence but a transient error does not", async () => {
   const h = setup();

@@ -31,7 +31,9 @@ import { archiveHides, type IdentityArchives } from "./identity-archives";
 /** Shared profile reads for any feature, independent of channel history. */
 export interface ProfileQueries {
   snapshot(): ReadonlyMap<string, Profile>;
-  subscribe(listener: () => void): () => void;
+  /** A scoped subscriber keeps its displayed identities ahead of unrelated
+   * cache entries while mounted. Count and byte limits still apply. */
+  subscribe(listener: () => void, ids?: readonly string[]): () => void;
   /** Fetch missing profiles; optional enrichment can yield to conversation reads.
    * A view that shows these people's statuses reads them beside the profiles.
    * `live` marks a want that a live-delivered event raised: the first read of
@@ -65,13 +67,27 @@ export interface ProfileQueries {
    * most this many. A released view's hold keeps more profiles cached but
    * does not count here, so reads sized by it do not evict the held names. */
   limit?(): number;
-  /** Moves when the budget drops loaded profiles or a shrink cancels
-   * background reads asked for before the release. A view that requested names
-   * once and skips repeats must request again after it moves. */
+  /** Moves when the budget drops published kind-0 profiles or a shrink
+   * cancels background reads. A response that never fit does not signal a
+   * loss: rereading it immediately would not create room. */
   evictions?(): number;
+  /** Counts background batches cancelled when a reservation shrinks. Lets
+   * readers distinguish an interrupted read from cache churn after a reply. */
+  cancelledReads?(): number;
   /** The community's current verified-profile authority, or undefined while
    * it advertises none. Subscribers are notified when it changes. */
   verifiedAuthority?(): VerifiedProfileAuthority | undefined;
+  /** Identities whose current verified-profile read completed, including an
+   * absent head. Published with the profile snapshot; cached heads alone do
+   * not establish that aliases are complete. */
+  verifiedChecked?(): ReadonlySet<string>;
+  /** Published alias evidence for a current discovery. Undefined means pending. */
+  verifiedEvidence?():
+    | {
+        authority: VerifiedProfileAuthority | undefined;
+        checked: ReadonlySet<string>;
+      }
+    | undefined;
   /** Whether the published shared snapshot holds a head for `pubkey`. Its
    * profile's `verified`, present or not, then outranks a search's answer:
    * a newer inactive or malformed head revokes an older name. */
@@ -127,10 +143,12 @@ export function createProfileDirectory(
   // DM partners: eviction takes them last, so a large roster cannot turn a
   // DM label back into a key. Bounded to half the base entry count.
   let kept: ReadonlySet<string> = new Set();
+  // Scoped views share identity holds; leaving one must not release another's.
+  const observed = new Map<string, number>();
   const events = new ByteLru<RelayEvent>(
     limit,
     limit * PROFILE_ENTRY_BYTES,
-    (id) => kept.has(id),
+    (id) => observed.has(id) || kept.has(id),
   );
   // One entry per open view; the largest sets the limit.
   const reservations = new Set<{ members: number }>();
@@ -157,6 +175,9 @@ export function createProfileDirectory(
   // The batch each read attempt's signal belongs to, so the session's accept
   // of that read's answer can be told apart from live traffic.
   const attempts = new WeakMap<AbortSignal, Batch>();
+  // Count cache losses consumers could have seen, not every internal eviction.
+  let evictions = 0;
+  let lastCacheEvictions = 0;
   // Background reads a shrink cancelled; counted with evictions.
   let cancelled = 0;
   // Reservations released so far.
@@ -173,6 +194,7 @@ export function createProfileDirectory(
   const listeners = new Set<() => void>();
   let snapshot: ReadonlyMap<string, Profile> = new Map();
   let publishedVerifiedHeads: ReadonlySet<string> = new Set();
+  let publishedVerifiedChecked: ReadonlySet<string> = new Set();
   // Replaced, never mutated, so stores can compare it like `snapshot`.
   let unnamed: ReadonlySet<string> = new Set();
   // Absences this connection has read. Background enrichment does not
@@ -192,6 +214,7 @@ export function createProfileDirectory(
   // every profile. Coalesce them to one publish per macrotask so socket frames,
   // input and paint run between refolds instead of behind a burst.
   let verifiedFlush: ReturnType<typeof setTimeout> | undefined;
+  let verifiedReplaySettled = false;
   let verifiedRevision = 0;
   // The revision that published each subject's latest accepted head, oldest
   // first, so a search can tell a head the cache has already dropped.
@@ -202,10 +225,13 @@ export function createProfileDirectory(
     createVerifiedProfileDirectory(
       verification.authority,
       verification.subscribe,
-      () => {
+      (replaySettled = false) => {
+        verifiedReplaySettled ||= replaySettled;
         verifiedFlush ??= setTimeout(flushVerified);
       },
       verification.refresh,
+      (id) => observed.has(id),
+      (id) => kept.has(id),
     );
   function flushVerified() {
     clearTimeout(verifiedFlush);
@@ -259,6 +285,7 @@ export function createProfileDirectory(
   let preference: NamePreference | undefined;
   let publishedAuthority: VerifiedProfileAuthority | undefined;
   let publishedRevision = 0;
+  let publishedDiscoveryReady = !verified;
   /** Notifies on display changes, on winning-event changes for `event()`
    * readers, and on verified-authority and head changes for
    * `verifiedAuthority()`, `verifiedHeld()` and `verifiedRevision()`. */
@@ -272,7 +299,14 @@ export function createProfileDirectory(
   /** Publishes the snapshot; true when a verified collision wants archives. */
   function fold(headChanged = false): boolean {
     folded = false;
+    const replaySettled = verifiedReplaySettled;
+    verifiedReplaySettled = false;
     const authority = verified?.authority();
+    const discoveryReady = verified?.discoveryReady() ?? true;
+    const checked = verified?.checked() ?? new Set<string>();
+    const checkedChanged =
+      checked.size !== publishedVerifiedChecked.size ||
+      [...checked].some((key) => !publishedVerifiedChecked.has(key));
     const held = new Set(
       (verified?.heads(limit) ?? []).flatMap((event) => {
         const subject = authority && verifiedProfileSubject(event, authority);
@@ -306,6 +340,12 @@ export function createProfileDirectory(
         .filter((item) => item.event.kind === 0 && item.delivery !== "failed")
         .map((item) => item.event) ?? []),
     ]);
+    let lostProfiles = 0;
+    if (events.evictions !== lastCacheEvictions) {
+      for (const id of loaded) if (!next.has(id)) lostProfiles++;
+      evictions += lostProfiles;
+      lastCacheEvictions = events.evictions;
+    }
     loaded = new Set(next.keys());
     const verifiedProfiles = verified?.snapshot() ?? new Map();
     if (verifiedProfiles.size) preference ??= namePreference();
@@ -401,13 +441,19 @@ export function createProfileDirectory(
         unnamed = new Set([...unnamed].filter((id) => !next.has(id)));
     } else if (
       !headChanged &&
+      !lostProfiles &&
+      !replaySettled &&
       !headsChanged &&
-      publishedAuthority === verified?.authority() &&
+      !checkedChanged &&
+      publishedDiscoveryReady === discoveryReady &&
+      publishedAuthority === authority &&
       publishedRevision === verifiedRevision
     )
       return collision;
     publishedVerifiedHeads = held;
-    publishedAuthority = verified?.authority();
+    if (checkedChanged) publishedVerifiedChecked = checked;
+    publishedAuthority = authority;
+    publishedDiscoveryReady = discoveryReady;
     publishedRevision = verifiedRevision;
     for (const listener of listeners) notify(listener);
     return collision;
@@ -750,10 +796,23 @@ export function createProfileDirectory(
   }
   const queries: ProfileQueries = Object.freeze({
     snapshot: () => snapshot,
-    subscribe(listener: () => void) {
+    subscribe(listener: () => void, ids: readonly string[] = []) {
+      const held = [...new Set(ids)];
+      for (const id of held) {
+        observed.set(id, (observed.get(id) ?? 0) + 1);
+        events.get(id);
+      }
       listeners.add(listener);
+      let active = true;
       return () => {
+        if (!active) return;
+        active = false;
         listeners.delete(listener);
+        for (const id of held) {
+          const count = observed.get(id) ?? 0;
+          if (count > 1) observed.set(id, count - 1);
+          else observed.delete(id);
+        }
       };
     },
     ensure: (
@@ -769,8 +828,31 @@ export function createProfileDirectory(
     generation: () => generation,
     reserve,
     limit: () => opened,
-    evictions: () => events.evictions + cancelled,
+    evictions: () => evictions + cancelled,
+    cancelledReads: () => cancelled,
     verifiedAuthority: () => verified?.authority(),
+    verifiedChecked: () => publishedVerifiedChecked,
+    verifiedEvidence() {
+      if (
+        !publishedDiscoveryReady ||
+        verifiedReplaySettled ||
+        (verified &&
+          (!verified.discoveryReady() ||
+            verified.hasUnpublishedHeads() ||
+            verified.authority() !== publishedAuthority))
+      )
+        return undefined;
+      const current = verified?.checked();
+      if (
+        current &&
+        [...publishedVerifiedChecked].some((key) => !current.has(key))
+      )
+        return undefined;
+      return {
+        authority: publishedAuthority,
+        checked: publishedVerifiedChecked,
+      };
+    },
     // Held evidence and its projection become visible in the same publication.
     verifiedHeld: (pubkey: string) => publishedVerifiedHeads.has(pubkey),
     verifiedRevision: () => verifiedRevision,
@@ -866,6 +948,7 @@ export function createProfileDirectory(
       clearTimeout(shrinking);
       clearTimeout(holding);
       listeners.clear();
+      observed.clear();
     },
   };
 }

@@ -3,7 +3,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { administerMember } from "../../features/channel-members/administration";
 import { canAddMembers } from "../../features/channel-members/members";
 import type { ChannelSummary } from "../../features/relay/contracts";
-import { useChannelList } from "../../features/relay/react";
+import { useChannelRoster } from "../../features/relay/react";
 import type { RelaySession } from "../../features/relay/session";
 import { AlertDialog } from "../../shared/design-system/ui/AlertDialog";
 import { Button } from "../../shared/design-system/ui/Button";
@@ -16,7 +16,7 @@ import {
 } from "../../shared/design-system/ui/Menu";
 import { PreferenceRow } from "../../shared/design-system/ui/PreferenceRow";
 import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
-import { compareRecent } from "../channels/sidebar-sections";
+import { compareRecent, recentAt } from "../channels/sidebar-sections";
 
 /** The private channels `viewer` is in, most recent first: those `bestie` is
  * in too, and the rest. DMs, Solo chats, huddle rooms and system channels
@@ -82,7 +82,10 @@ export function PrivateChannels({
   bestie: string;
   former?: string;
 }) {
-  const list = useChannelList(session.channels);
+  const list = useChannelRoster(session.channels, {
+    activity: true,
+    rank: recentAt,
+  });
   const { joined, others } = privateChannels(
     list.channels,
     session.viewer ?? "",

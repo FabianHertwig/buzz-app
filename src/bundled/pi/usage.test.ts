@@ -225,6 +225,51 @@ it("reads every page of the conversations used since `since`, newest first", asy
   expect(sessions[0]?.revision).toMatch(/^[0-9a-f]{64}$/);
 });
 
+it("includes launcherSessionId on SessionUsage only when present on the place", () => {
+  const launcherId = "11111111-1111-4111-8111-111111111111";
+  const withId = conversationUsage([record(1, "hi"), answer(2, usage(0.1))], {
+    conversation: 2,
+    channelId: "chan",
+    launcherSessionId: launcherId,
+  });
+  const withoutId = conversationUsage(
+    [record(1, "hi"), answer(2, usage(0.1))],
+    {
+      conversation: 2,
+      channelId: "chan",
+    },
+  );
+  expect(withId?.launcherSessionId).toBe(launcherId);
+  expect(withoutId).not.toHaveProperty("launcherSessionId");
+});
+
+it("reads four conversations at once", async () => {
+  let open = 0;
+  let most = 0;
+  const request = vi.fn(async (method: string) => {
+    open += 1;
+    most = Math.max(most, open);
+    await new Promise((done) => setTimeout(done, 1));
+    open -= 1;
+    return method === "recorded"
+      ? { models: {} }
+      : { entries: [answer(2, usage(1)), ask(1, "hi")] };
+  });
+  const sessions = await readUsage(
+    { request } as never,
+    "agent",
+    Array.from({ length: 10 }, (_, conversation) => ({
+      conversation,
+      channelId: "chan",
+      at: 3000,
+    })),
+    0,
+    new AbortController().signal,
+  );
+  expect(sessions).toHaveLength(10);
+  expect(most).toBe(4);
+});
+
 it("keeps a community usage origin when Activity moves to another source", () => {
   const first = record(1, "first");
   const shared = {

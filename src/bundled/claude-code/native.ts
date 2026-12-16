@@ -146,24 +146,25 @@ export function claudeNative(host: NativeHost) {
     /** Bytes `start` to `end` of `path`, fewer at its end. */
     readPage: async (path: string, cwd: string, start: number, end: number) =>
       (await host.readFilePage(await under(cwd, path), start, end)).bytes,
-    /** The `.jsonl` files under `cwd`, by path from it, changed in the last
-     * `minutes` when given; none for a folder not there yet, which this
-     * never creates. */
-    list: async (cwd: string, minutes?: number) => {
+    /** The `.jsonl` files under `cwd`, by path from it, with their
+     * modification times; none for a folder not there yet, which this never
+     * creates. */
+    list: async (cwd: string): Promise<ReadonlyMap<string, number>> => {
       const folder = await host
         .resolveDirectory(cwd, { create: false })
         .catch((error: unknown) => {
           if (String(error).includes(`Could not find ${cwd}`)) return null;
           throw error;
         });
-      if (folder === null) return [];
+      if (folder === null) return new Map();
       const root = folder.replace(/[\\/]+$/, "");
-      const since =
-        minutes === undefined ? -Infinity : Date.now() - minutes * 60_000;
       const files = await host.listFiles(folder, { suffix: ".jsonl" });
-      return files
-        .filter((file) => file.mtimeMs >= since)
-        .map((file) => file.path.slice(root.length + 1).replaceAll("\\", "/"));
+      return new Map(
+        files.map((file) => [
+          file.path.slice(root.length + 1).replaceAll("\\", "/"),
+          file.mtimeMs,
+        ]),
+      );
     },
     /** Each of `paths` under `cwd` with the start fields of its first line
      * that has any, empty for none, or why it could not be read. */

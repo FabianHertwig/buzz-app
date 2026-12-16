@@ -60,7 +60,7 @@ export function setThreadPlacementPreference(value: ThreadPlacement): void {
 }
 
 /** Thread placement as a device setting. */
-export const threadPlacementSetting: DeviceSetting = {
+export const threadPlacementSetting = {
   key: "conversations.thread_placement",
   description:
     "Where new threads open: inline over the conversation, or in a tab in the side pane or the main pane. Inline also opens profiles and link panels over the view they were opened from.",
@@ -75,4 +75,5 @@ export const threadPlacementSetting: DeviceSetting = {
         : "This placement is active, but could not be saved on this device.",
   }),
   write: (value) => setThreadPlacementPreference(value as ThreadPlacement),
-};
+  subscribe,
+} as const satisfies DeviceSetting;

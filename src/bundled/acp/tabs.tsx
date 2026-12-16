@@ -32,6 +32,7 @@ import {
   type Config,
   problems,
   config as readConfig,
+  isPath,
   shownValue,
   withPreset,
 } from "./config";
@@ -71,7 +72,7 @@ const rowLabel = ({ name }: Row, index: number) =>
 /** The launch fields whose problems wait until the owner leaves them. */
 type Part = "command" | "args" | "env" | "workspace";
 /** A launch with nothing wrong, to check one field at a time against. */
-const SOUND = { command: "harness", args: [], env: {}, workspace: "/" };
+const SOUND = { command: "harness", args: [], env: {}, workspace: "~/" };
 /** `value`'s problems in its `part` alone. */
 const problemsIn = (value: Config, part: Part) =>
   problems({ ...value, ...SOUND, [part]: value[part] });
@@ -84,7 +85,8 @@ function rowProblems(rows: readonly Row[]): string[] {
       ? ["Name every variable that has a value."]
       : []),
     ...[...new Set(names.filter((name, i) => names.indexOf(name) !== i))].map(
-      (name) => `\`${name}\` is set more than once.`,
+      // Named as `problems` names it, so the two messages merge.
+      (name) => `\`${isPath(name) ? "PATH" : name}\` is set more than once.`,
     ),
   ];
 }
@@ -315,7 +317,6 @@ export function createTabs({
     save,
     settingsHost,
     settingsSection,
-    settingsContent,
   }: AgentViewProps<Config>) {
     const form = useId();
     // Split, Identity has who it is and Settings how it runs.
@@ -377,7 +378,8 @@ export function createTabs({
     };
     const configChanged = JSON.stringify(edited) !== JSON.stringify(saved);
     const changed = configChanged || Boolean(settingsHost?.pendingSave);
-    const found = [...problems(edited), ...rowProblems(rows)];
+    // One duplicate can break both checks, so each message shows once.
+    const found = [...new Set([...problems(edited), ...rowProblems(rows)])];
     // Until then the field counts as saved, so stored problems show at once.
     const counted = (part: Part) => submitted || left.has(part);
     const shown = {
@@ -389,8 +391,10 @@ export function createTabs({
     };
     const errorIn = (part: Part) =>
       [
-        ...problemsIn(shown, part),
-        ...(part === "env" && counted("env") ? rowProblems(rows) : []),
+        ...new Set([
+          ...problemsIn(shown, part),
+          ...(part === "env" && counted("env") ? rowProblems(rows) : []),
+        ]),
       ].join(" ");
     const launchChanged =
       JSON.stringify([
@@ -554,7 +558,7 @@ export function createTabs({
                   />
                   <Input
                     aria-label={`Value of ${rowLabel(row, index)}`}
-                    type={row.name.trim() === "PATH" ? "text" : "password"}
+                    type={isPath(row.name.trim()) ? "text" : "password"}
                     value={row.value}
                     onValueChange={(value) =>
                       setRows(replaced(rows, index, { ...row, value }))
@@ -716,8 +720,6 @@ export function createTabs({
           disabled={!changed || checking}
           dirty={changed}
         />
-        {/* What the host adds, such as the agent's version history. */}
-        {launch && settingsContent}
       </form>
     );
   }

@@ -1,3 +1,4 @@
+import { publishStable } from "../../shared/freeze-array.ts";
 import { checkedHandle } from "./profile-mentions";
 import { useChannelIdentityNames } from "../identity-names/react";
 import { useMemo, useSyncExternalStore, type ReactNode } from "react";
@@ -22,7 +23,7 @@ const handleHolders = new WeakMap<
   ReadonlyMap<string, Profile>,
   ReadonlyMap<string, number>
 >();
-function holdersOf(profiles: ReadonlyMap<string, Profile>) {
+export function holdersOf(profiles: ReadonlyMap<string, Profile>) {
   let holders = handleHolders.get(profiles);
   if (!holders) {
     const counts = new Map<string, number>();
@@ -89,6 +90,7 @@ export function ProfileMention({
   resolveName,
   onOpen,
   signed = false,
+  reference = false,
   handles,
   media,
 }: {
@@ -96,6 +98,8 @@ export function ProfileMention({
   target: string;
   /** Bound from signed prose, not an explicit profile link. */
   signed?: boolean;
+  /** Named by a reference tag only: the message didn't notify them. */
+  reference?: boolean;
   /** Verified handles a frozen copy carries, ahead of live profiles. */
   handles?: ReadonlyMap<string, string> | undefined;
   profiles: ReadonlyMap<string, Profile>;
@@ -152,6 +156,8 @@ export function ProfileMention({
       className={styles.link}
       data-mention-kind={agent ? "agent" : "person"}
       data-mention-self={key && key === viewer ? "" : undefined}
+      data-mention-reference={reference ? "" : undefined}
+      title={reference ? `${label} wasn't notified` : undefined}
       data-profile-target={target}
       data-mention-name={label}
       data-mention-avatar={avatar ? "" : undefined}
@@ -174,7 +180,7 @@ export type ReferenceChannel = Pick<
   ChannelSummary,
   "id" | "name" | "channelType" | "private" | "archived"
 >;
-const emptyChannels: readonly ReferenceChannel[] = [];
+const emptyChannels: readonly ReferenceChannel[] = Object.freeze([]);
 const emptyAgents: AgentLibrary["identities"] = [];
 export const emptyReferenceDirectory = {
   profiles: emptyProfiles,
@@ -236,7 +242,7 @@ function referenceChannels(queries: ChannelLists) {
       .filter((channel) => !channel.archived)
       .map((channel) => channel.name),
   );
-  const named = open.length
+  const combined = open.length
     ? retained(
         [
           ...channels,
@@ -247,6 +253,10 @@ function referenceChannels(queries: ChannelLists) {
         prior?.named,
       )
     : channels;
+  const named =
+    combined === prior?.named || combined === channels
+      ? combined
+      : publishStable(combined);
   const entry = { list, open, channels, named };
   referenced.set(queries, entry);
   return entry;
@@ -295,8 +305,9 @@ export function useReferenceDirectory(
 export function channelForLink(
   url: string,
   channels: readonly ReferenceChannel[],
+  communityOrigin?: string,
 ) {
-  const parsed = parseBuzzLink(url);
+  const parsed = parseBuzzLink(url, communityOrigin);
   const target = parsed?.format === "legacy" ? parsed : undefined;
   return target && channels.find((item) => item.id === target.channelId);
 }
@@ -304,9 +315,10 @@ export function channelForLink(
 export function channelLinkLabel(
   url: string,
   channels: readonly ReferenceChannel[],
+  communityOrigin?: string,
 ) {
-  const channel = channelForLink(url, channels);
-  const parsed = parseBuzzLink(url);
+  const channel = channelForLink(url, channels, communityOrigin);
+  const parsed = parseBuzzLink(url, communityOrigin);
   const target = parsed?.format === "legacy" ? parsed : undefined;
   return channel
     ? `${channel.channelType === "dm" || target?.messageId ? "" : "#"}${channel.name}`

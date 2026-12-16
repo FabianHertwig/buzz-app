@@ -32,6 +32,7 @@ token or other secret in one**. Open-source builds leave them all unset.
 | `BUZZ_BUILDERLAB_APPS_CONTROL_PLANE` | The Apps control plane origin, for deployments the built-in table doesn't list. |
 | `BUZZ_BUILD_MANAGED_PLUGINS_URL` | An `https` URL of a version 1 [managed plugin policy](managed-plugins.md#packaged-policy), used when no `managed-plugins.json` exists. |
 | `BUZZ_BUILD_INSTALL_ONLY_RECOMMENDATIONS` | JSON source/id selectors for [install-only plugin recommendations](managed-plugins.md#install-only-recommendations), including local and cached policies. |
+| `BUZZ_BUILD_RELAY_POLICY` | A [relay trust policy](#relay-trust-policy): the pinned community and the additional relays allowed. Vite and Cargo read it only from the build command's environment. |
 | `BUZZ_BUILD_REPOSITORY_ACCESS` | Default [repository access rules](repository-access.md#default-rules). |
 | `BUZZ_DATABRICKS_HOST` | An `https://` Databricks workspace URL passed to every bundled goose as `DATABRICKS_HOST`. Only the host; model and sign-in stay goose's. |
 | `BUZZ_MOBILE_APP_IOS_URL`, `BUZZ_MOBILE_APP_ANDROID_URL` | Store links shown with QR codes on the mobile Settings card, for people whose Builderlab account holds this device's backed-up key. |
@@ -46,6 +47,83 @@ and [`BUZZ_DEV_FIRST_RUN_ACCOUNT`](#first-run-account-seed-development).
 `BUZZ_BUILD_AGENT_ENV`, `BUZZ_BUILD_BUZZ_AGENT_PROVIDER`,
 `BUZZ_BUILD_AGENT_ACCESS_OWNER_ONLY` and `BUZZ_OWNER_MCP_COMMUNITIES` are no
 longer read. Remove them.
+
+## Relay trust policy
+
+Packagers can require one community and explicitly permit additional relays:
+
+```sh
+export BUZZ_BUILD_RELAY_POLICY='{"pinned":"relay.example.com","allowlist":["other.example.com:8443"]}'
+bin/pnpm tauri build
+```
+
+Vite and Cargo read this input **only from the environment of the build
+command**, never from a `.env` file. `just desktop` and `just desktop-bundle`
+copy a `.env.local` value into that environment (see
+[How values are read](#how-values-are-read)), and a value already in the
+environment wins. A direct `pnpm tauri build`, Vite or `cargo` run reads no
+`.env` file for it. Both Vite and Cargo validate the input at build time and
+embed it into their artifacts. Supply the same input to both stages;
+`tauri build` passes its environment to both. Vite development reads it when
+the server starts; native development needs a rebuild too. `VITE_` variables,
+saved preferences and the launched app's environment do not override it.
+Rebuild both artifacts to change a packaged policy. No relay policy or relay
+addresses are supplied by OSS defaults.
+
+- Absent: existing unrestricted community behavior.
+- Present: a JSON object with exactly `pinned` (a host string) and `allowlist`
+  (an array of host strings). The pin is always permitted. An empty array permits
+  only the pin; additional entries permit optional communities, without joining
+  them automatically. Equivalent duplicate hosts have the same effect as one.
+- Empty/whitespace input, invalid JSON, `null`, missing/unknown fields, wrong
+  types, empty hosts and invalid hosts fail the build or dev-server startup with
+  a `BUZZ_BUILD_RELAY_POLICY` error. Invalid values never enable unrestricted
+  operation. Errors do not echo the configured values.
+
+Each entry is `host` or `host:port`, without a scheme, credentials, path, query
+or fragment. An entry permits that host over both `wss://` and `https://`. A bare
+host means port 443; `host:port` permits only that port. Host case and a final
+DNS dot normalize away. IDNs use their ASCII form and IPv6 literals use brackets,
+such as `[2001:db8::1]:8443`. Subdomains, suffixes and different ports are
+separate relays. An allowlist entry `*.suffix` or `*.suffix:port` permits any
+host exactly one DNS label under `suffix`, on that port, such as
+`*.communities.example.com` for `a.communities.example.com`. It does not permit
+`suffix` itself or deeper subdomains. The suffix needs to be a DNS name of at least two labels, not an IP literal,
+and the pin cannot be a wildcard. Aliases resolve to an origin before
+policy checking.
+
+After identity restoration the pin is present in the saved community inventory.
+This seeded pin is never uploaded to the Builderlab account list, so it does not
+reach the account's other devices. That holds after a later build changes or
+drops the policy, until the person joins the pin themselves.
+A fresh identity starts there. An allowed saved selection or Personal space
+remains selected; a saved blocked selection falls back to the pin. Disallowed
+saved memberships are excluded before metadata reads, session acquisition and
+background agent startup, but stay in the stored community record, so a build
+that allows them restores them. Their remote memberships and relay-scoped
+device data are retained. A failed preference write does not disable policy
+enforcement. Account sync, legacy import, invites and deep links pass through
+the same destination gate; a legacy import that skipped blocked relays offers
+them again once a build allows them.
+Saved agent identities remain in the reconciliation inventory so their settings
+and teams survive policy changes; blocked relays acquire no agent sessions or
+profile publications. Unfinished joins to blocked relays remain stored and are
+excluded from recovery candidates while allowed joins remain usable.
+
+Shared community mutation and transport boundaries enforce the policy; the
+development broker independently checks registration and every routed request.
+The native host checks relay discovery, authenticated requests, signing,
+publication and media access, plus pairing community selection and agent
+creation/import/join/access. The app-held CLI uses those checked app transports.
+Advertised admin and pairing service endpoints keep their existing validation
+under an allowed community; they are not additional saved communities. The pin
+cannot be forgotten locally or left through the leave API, broker or native
+signing/publication commands. Community profile and presentation editing and
+switching among allowed communities or Personal space keep their existing behavior.
+
+`BUZZ_DEFAULT_COMMUNITY_URL`, development seeds and aliases do not grant policy
+exceptions. The default-community input remains a one-time selection seed;
+the policy is a persistent build constraint.
 
 ## Agent gateway
 
@@ -101,6 +179,11 @@ list instead with `ctx.agents.gatewayHarnesses(source)`.
 **When it can't.**
 - While an access check is pending, a turn waits up to 5 seconds, then fails
   and asks the user to try again.
+- A goose turn whose route changes before its gateway connection opens, as it
+  does during a reload, waits for the reload (up to 10 seconds) and the new
+  access check (up to 5 seconds), then opens at the new route if it still lists
+  goose for the same identity. A route that keeps changing fails the turn after
+  two tries.
 - A 401 or 403, from the check or from inference, fails the turn and asks the
   user to sign in again. It never falls back, and it holds until a check
   succeeds or the identity, community or relay session changes.
@@ -159,6 +242,33 @@ Unset, the create form has no Automatic option.
 - On a config channel the mark syncs as `"preset": "recommended"` beside
   `settings` in the agent's settings revision (kind 45010), with a matching
   `["preset", "recommended"]` tag. Older versions keep it when they edit.
+
+### MCP servers
+
+An agent's own MCP servers sync as `mcpServers` in its settings revision
+(kind 45010):
+
+```json
+{ "servers": [...], "enabledInherited": ["<name>"] }
+```
+
+Each server is `{ "name", "enabled", "slot", "transport": "stdio", "command",
+"args", "env" }` or `{ "name", "enabled", "slot", "transport": "http", "url",
+"headers" }`, where `env` and `headers` list variable names only. `slot` is 16
+hex digits; a device keeps the values under
+`BUZZMCP_<SLOT>_<hex of the name>` in its credential store, and they never
+sync. Each slot's values are their own credential store item, and a small
+index item lists the agent's slots, so sign-out can find and erase them all.
+`enabledInherited` names the servers from the harness's own config that the
+owner turned on; the rest stay off, so an empty or missing list starts none.
+
+Any member of the agent's config channel, the agent included, can publish its
+settings. So a device starts the list only from a revision the agent's owner
+published; from anyone else's, the agent starts with no servers of its own and
+none of the harness's own servers either, and its MCP servers section says
+why. The
+owner's own saves never carry such a list forward: a save, a channel reseed or
+a History revert over another member's revision drops it.
 
 A bundled plugin can replace the setup per launch with
 `ctx.agents.recommend(source)`, for example per team. Buzz waits up to five

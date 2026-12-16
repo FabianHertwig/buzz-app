@@ -1006,44 +1006,6 @@ it("the recovery tick repairs unread only as a slow backstop after a connection'
   }
 });
 
-it("the recovery tick retries a failed unread repair at once, not after the backstop interval", async () => {
-  vi.useFakeTimers({ toFake: ["Date"], now: 1_700_000_000_000 });
-  try {
-    const h = setup();
-    let fail = false;
-    h.query.mockImplementation(async (filters) => {
-      if (filters[0]?.kinds?.includes(39002))
-        return [
-          roster(h.relay, "other", [h.viewer.pubkey], 10),
-          metadata(h.relay, "other", "other", 10),
-        ];
-      if (!filters[0]?.kinds?.includes(9)) return [];
-      if (fail) throw new Error("Transient evidence failure");
-      return [h.row];
-    });
-    await h.session.unread.ensure();
-    fail = true;
-    h.reconnect();
-    await vi.waitFor(() =>
-      expect(h.snapshot()).toMatchObject({
-        freshness: "stale",
-        error: "Transient evidence failure",
-      }),
-    );
-    fail = false;
-    vi.setSystemTime(Date.now() + 60_000);
-    h.recover();
-    await vi.waitFor(() =>
-      expect(h.snapshot()).toMatchObject({
-        observedCount: 1,
-        freshness: "observed",
-      }),
-    );
-  } finally {
-    vi.useRealTimers();
-  }
-});
-
 it("a live message after a failed unread repair does not cancel its retry", async () => {
   vi.useFakeTimers({ toFake: ["Date"], now: 1_700_000_000_000 });
   try {

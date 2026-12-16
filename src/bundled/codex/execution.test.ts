@@ -7,7 +7,11 @@ import type { AgentExecution } from "../../features/agents/execution";
 import { CodexExecution } from "./execution";
 import { openHookBridge } from "./hook-bridge";
 
-it("carries scoped native hooks over guest stdio and retires callback URLs", async () => {
+it("carries scoped native hooks over guest stdio and retires callback URLs", async ({
+  skip,
+}) => {
+  // Guest execution runs in a Linux guest: the stand-in `codex` is a shebang script on a `:`-joined PATH.
+  skip(process.platform === "win32", "Linux guest only");
   const directory = await mkdtemp(join(tmpdir(), "buzz-codex-execution-"));
   const lifetime = new AbortController();
   let child: ReturnType<typeof spawn> | undefined;

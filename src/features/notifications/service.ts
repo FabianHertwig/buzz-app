@@ -1,9 +1,11 @@
 import { createUnreadIndicator } from "./indicator";
 import { Service, type Context } from "@deepseek-ai/cordis";
 import { createContributions } from "../../plugins/contributions";
+import { isBundledContribution } from "../../plugins/provenance";
 import { parseOpenTarget, type OpenTarget } from "../navigation/targets";
 import type { Navigation } from "../navigation/controller";
 import {
+  OWN_AGENT_MESSAGES,
   createNotificationPreferences,
   type NotificationPreferences,
 } from "./preferences";
@@ -41,6 +43,16 @@ export type NotificationGate = Readonly<{
   /** A throwing gate is skipped. */
   allows(target: OpenTarget): boolean;
 }>;
+/** Replaces the Dock dot with one bounded attention count while positive. */
+export type NotificationDockBadge = Readonly<{
+  id: string;
+  /** Count for the current viewer and selected community session. */
+  count(allows: (target: OpenTarget) => boolean): number;
+  subscribe(listener: () => void): () => void;
+  /** The lowest order wins among eligible badges. Host-shipped badges take
+   * precedence. Otherwise, badges are eligible only if one external plugin contributes. */
+  order?: number;
+}>;
 export interface Notifications {
   register(
     category: NotificationCategoryDescriptor,
@@ -51,6 +63,8 @@ export interface Notifications {
   /** The owner's Notify while viewing choice, for an `eligible` check about
    * a conversation the owner may have on screen. Changing it re-asks. */
   notifyWhileViewing(): boolean;
+  /** A positive count displays 1…99+. Otherwise, unread activity displays a dot. */
+  dockBadge(badge: NotificationDockBadge): () => void;
 }
 declare module "@deepseek-ai/cordis" {
   interface Context {
@@ -73,7 +87,10 @@ const categories = Object.freeze([
   { key: "direct", label: "Direct messages" },
   { key: "thread", label: "Thread replies" },
   { key: "agent", label: "Solo chat completions" },
+  { key: OWN_AGENT_MESSAGES, label: "Messages from your agents" },
 ]);
+const builtIn = (category: string) =>
+  categories.some(({ key }) => key === category);
 const FRESH_MS = 120_000;
 export type NotificationSnapshot = Readonly<{
   viewer: string | undefined;
@@ -85,6 +102,9 @@ export type NotificationSnapshot = Readonly<{
   preferencesError: string | null;
   platform: string;
   systemManaged: boolean;
+  opensSettings: boolean;
+  /** An alert was dropped because the system denies notifications. */
+  reminder: boolean;
   developmentPaused: boolean;
 }>;
 
@@ -93,6 +113,7 @@ export class NotificationsService extends Service implements Notifications {
   readonly indicator = createUnreadIndicator();
   private readonly contributions;
   private readonly gates;
+  private readonly dockBadges;
   private readonly listeners = new Set<() => void>();
   private readonly pending = new Set<Candidate>();
   // Outstanding audio decisions for submissions awaiting platform acceptance.
@@ -110,6 +131,7 @@ export class NotificationsService extends Service implements Notifications {
   private entered = false;
   private askedAutomatically = false;
   private scheduled = false;
+  private refreshDockBadge = () => this.indicator.setBadgeCount(undefined);
   private state: NotificationSnapshot;
   constructor(
     ctx: Context,
@@ -129,6 +151,7 @@ export class NotificationsService extends Service implements Notifications {
     this.contributions =
       createContributions<NotificationCategoryDescriptor>(ctx);
     this.gates = createContributions<NotificationGate>(ctx);
+    this.dockBadges = createContributions<NotificationDockBadge>(ctx);
     this.state = Object.freeze({
       viewer: undefined,
       ...preferences.snapshot(),
@@ -138,6 +161,8 @@ export class NotificationsService extends Service implements Notifications {
       requesting: false,
       platform: platform.label,
       systemManaged: platform.systemManaged ?? false,
+      opensSettings: !!platform.openSettings,
+      reminder: false,
       developmentPaused: import.meta.env.VITE_BUZZ_NOTIFICATIONS_PAUSED === "1",
     });
     ctx.effect(() => {
@@ -182,6 +207,97 @@ export class NotificationsService extends Service implements Notifications {
         return this.indicator.dispose();
       };
     });
+    ctx.effect(() => {
+      let stopBadge = () => {};
+      let badgeGeneration = 0;
+      const selectBadge = () => {
+        const badges = this.dockBadges.snapshot();
+        const bundled = badges.filter(isBundledContribution);
+        const candidates = bundled.length > 0 ? bundled : badges;
+        const owners = new Set(candidates.map(({ pluginId }) => pluginId));
+        return (
+          bundled.length > 0 || owners.size <= 1 ? [...candidates] : []
+        ).sort(
+          (a, b) =>
+            (a.order ?? 0) - (b.order ?? 0) || a.key.localeCompare(b.key),
+        )[0];
+      };
+      const sync = () => {
+        // Plugin setup and cleanup can synchronously change contributions.
+        const generation = ++badgeGeneration;
+        const stopPrevious = stopBadge;
+        stopBadge = () => {};
+        stopPrevious();
+        if (generation !== badgeGeneration) return;
+        this.refreshDockBadge = () => this.indicator.setBadgeCount(undefined);
+        const badge = selectBadge();
+        if (!badge) {
+          this.indicator.setBadgeCount(undefined);
+          return;
+        }
+        let active = true;
+        const ownsBadge = () => active && generation === badgeGeneration;
+        const update = () => {
+          if (!ownsBadge()) return;
+          const viewer = this.state.viewer;
+          if (viewer === undefined) {
+            this.indicator.setBadgeCount(undefined);
+            return;
+          }
+          let count: number | undefined;
+          try {
+            count = badge.count((target) => this.gated(target));
+          } catch {
+            count = undefined;
+          }
+          if (!ownsBadge() || this.state.viewer !== viewer) return;
+          this.indicator.setBadgeCount(
+            count !== undefined && Number.isSafeInteger(count) && count >= 0
+              ? count
+              : undefined,
+          );
+        };
+        let stopContribution: () => void;
+        try {
+          stopContribution = badge.subscribe(update);
+        } catch {
+          const shouldClear = ownsBadge();
+          active = false;
+          if (shouldClear) this.indicator.setBadgeCount(undefined);
+          return;
+        }
+        if (!ownsBadge()) {
+          active = false;
+          try {
+            stopContribution();
+          } catch {
+            // A retired callback cannot block the replacement projection.
+          }
+          return;
+        }
+        const stopGates = this.subscribeGates(update);
+        this.refreshDockBadge = update;
+        stopBadge = () => {
+          active = false;
+          try {
+            stopContribution();
+          } catch {
+            // Plugin cleanup cannot block host cleanup or the next projection.
+          }
+          stopGates();
+        };
+        update();
+      };
+      const stopContributions = this.dockBadges.subscribe(sync);
+      sync();
+      return () => {
+        stopContributions();
+        badgeGeneration++;
+        stopBadge();
+        this.refreshDockBadge = () => this.indicator.setBadgeCount(undefined);
+        this.indicator.setBadgeCount(undefined);
+      };
+    });
     void this.refreshPermission();
   }
   snapshot = () => this.state;
@@ -211,6 +327,7 @@ export class NotificationsService extends Service implements Notifications {
     this.seen.clear();
     this.publish({ viewer, error: null });
     this.preferences.selectViewer(viewer);
+    this.refreshDockBadge();
   }
   updatePreferences(patch: Partial<NotificationPreferences>) {
     return this.preferences.update(patch);
@@ -288,6 +405,11 @@ export class NotificationsService extends Service implements Notifications {
     }
     return this.permissionRequest ?? Promise.resolve();
   }
+  dismissReminder = () => this.publish({ reminder: false });
+  /** Returning to Buzz focuses its window, and that focus re-reads the status. */
+  openSettings() {
+    void this.platform.openSettings?.().catch(this.reportError);
+  }
   /** Sends the one automatic system prompt per device. Its caller has a
    * status the OS itself just reported as not yet asked. A person who is not
    * looking, or who has alerts off, is asked at a later window focus. */
@@ -344,6 +466,24 @@ export class NotificationsService extends Service implements Notifications {
     )
       throw new Error("A notification gate needs an id and allows()");
     return this.gates.register(this.ctx, gate);
+  }
+  /** Re-read the selected session's contribution without a plugin callback. */
+  revalidateDockBadge() {
+    this.refreshDockBadge();
+  }
+  dockBadge(badge: NotificationDockBadge) {
+    if (
+      !badge ||
+      typeof badge.id !== "string" ||
+      !/^[a-z0-9][a-z0-9._-]{0,127}$/.test(badge.id) ||
+      typeof badge.count !== "function" ||
+      typeof badge.subscribe !== "function" ||
+      (badge.order !== undefined && !Number.isFinite(badge.order))
+    )
+      throw new Error(
+        "A Dock badge needs an id, count(allows), subscribe(), and finite order",
+      );
+    return this.dockBadges.register(this.ctx, badge);
   }
   revalidate() {
     for (const item of this.pending) {
@@ -454,9 +594,7 @@ export class NotificationsService extends Service implements Notifications {
       "scope" in target && target.scope
         ? target.scope.communityOrigin
         : "local";
-    const source = categories.some((item) => item.key === category)
-      ? "message"
-      : category;
+    const source = builtIn(category) ? "message" : category;
     const key = JSON.stringify([scope, source, input.sourceKey]);
     const now = Date.now();
     this.revalidate();
@@ -523,8 +661,15 @@ export class NotificationsService extends Service implements Notifications {
         // Not yet asked holds the alert for an Allow, and so does a request
         // in flight: macOS reports its unanswered prompt as denied. An alert
         // never asks by itself.
-        if (permission !== "default" && !this.permissionRequest)
+        if (permission !== "default" && !this.permissionRequest) {
           this.pending.delete(item);
+          if (
+            permission === "denied" &&
+            !this.state.reminder &&
+            this.preferences.claimReminder()
+          )
+            this.publish({ reminder: true });
+        }
         return;
       }
       if (item.eligible() !== true) {
@@ -552,7 +697,14 @@ export class NotificationsService extends Service implements Notifications {
             // owns current membership/channel access; admission's
             // selected-session gate must not turn a still-valid prior
             // notification into a dead click.
-            void this.navigation.open(item.target).catch(this.reportError);
+            // A message alert opens ready to reply; plugin targets keep
+            // their destination's default focus.
+            void this.navigation
+              .open(
+                item.target,
+                builtIn(item.category) ? { focus: "composer" } : undefined,
+              )
+              .catch(this.reportError);
           },
           (error) => {
             // Native failure can arrive before `show` resolves. Cancellation is

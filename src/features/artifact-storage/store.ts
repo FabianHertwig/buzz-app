@@ -1,5 +1,11 @@
+import { runtimePerformance } from "../developer/runtime-performance";
 import type { JsonValue } from "../navigation/targets";
 import { relayPartition } from "../relay/partition";
+import {
+  ARTIFACT_DATABASE as DB,
+  ARTIFACT_STORES as STORES,
+  openArtifactDatabase,
+} from "./database";
 import type {
   ArtifactBatch,
   ArtifactCollectionChange,
@@ -15,8 +21,6 @@ import type {
   SavedArtifact,
 } from "./types";
 
-const DB = "buzz-artifacts-v1";
-const STORES = ["records", "preferences", "entries", "metadata"];
 type Row = {
   record: SavedArtifact;
   scope: string;
@@ -142,6 +146,29 @@ function sameRefresh(
   return left?.source === right.source && left.generation === right.generation;
 }
 
+type SavedSource = { value: string; unconfirmed?: true };
+/**
+ * A version change keeps relay progress but leaves its source unconfirmed.
+ * The next refresh confirms it, or binds a different query and drops the
+ * progress saved for the old one.
+ */
+function sourceBinding(saved: SavedSource | undefined, source: string) {
+  if (saved?.value === source) return saved.unconfirmed ? "confirm" : "bound";
+  if (!saved) return "bind";
+  if (saved.unconfirmed) return "rebind";
+  throw new Error("Artifact collection query changed");
+}
+
+function readResult<T, K extends keyof T>(source: T, key: K): T[K] {
+  const timing = runtimePerformance.begin("idb.result");
+  try {
+    // The first access can decode the stored value on the main thread.
+    return source[key];
+  } finally {
+    runtimePerformance.end(timing);
+  }
+}
+
 /** Same IndexedDB transaction boundary as the relay journals. No head-cache eviction. */
 export function createArtifactStore(viewer: string, relay: string) {
   if (!viewer || !relay)
@@ -153,67 +180,16 @@ export function createArtifactStore(viewer: string, relay: string) {
   function database() {
     if (closed) throw new Error("Artifact storage closed");
     if (!opening) {
-      const attempt = new Promise<IDBDatabase>((resolve, reject) => {
-        const request = indexedDB.open(DB, 3);
-        let blocked = false;
-        request.onupgradeneeded = () => {
-          const db = request.result;
-          if (db.objectStoreNames.contains("members"))
-            db.deleteObjectStore("members");
-          if (db.objectStoreNames.contains("records")) {
-            const transaction = request.transaction;
-            if (!transaction)
-              throw new Error("Artifact database upgrade has no transaction");
-            const records = transaction.objectStore("records");
-            if (!records.indexNames.contains("channel"))
-              records.createIndex("channel", [
-                "scope",
-                "collection",
-                "record.channelId",
-                "id",
-              ]);
-          }
-          for (const name of STORES) {
-            if (db.objectStoreNames.contains(name)) continue;
-            const store = db.createObjectStore(name, {
-              keyPath:
-                name === "entries"
-                  ? ["scope", "collection", "index", "value", "order", "id"]
-                  : name === "metadata"
-                    ? ["scope", "collection", "key"]
-                    : ["scope", "collection", "id"],
-            });
-            if (name === "entries")
-              store.createIndex("record", ["scope", "collection", "id"]);
-            if (name === "records")
-              store.createIndex("channel", [
-                "scope",
-                "collection",
-                "record.channelId",
-                "id",
-              ]);
-          }
+      const attempt = openArtifactDatabase(indexedDB).then((db) => {
+        if (closed) {
+          db.close();
+          throw new Error("Artifact storage closed");
+        }
+        db.onversionchange = () => {
+          db.close();
+          opening = undefined;
         };
-        request.onerror = () => reject(request.error);
-        request.onblocked = () => {
-          blocked = true;
-          reject(
-            new Error("Close other Buzz windows to open artifact storage"),
-          );
-        };
-        request.onsuccess = () => {
-          const db = request.result;
-          if (closed || blocked) {
-            db.close();
-            reject(new Error("Artifact storage closed"));
-            return;
-          }
-          db.onversionchange = () => {
-            db.close();
-            opening = undefined;
-          };
-          resolve(db);
-        };
+        return db;
       });
       opening = attempt;
       void attempt.catch(() => {
@@ -265,7 +241,16 @@ export function createArtifactStore(viewer: string, relay: string) {
         }
       };
       const then: Then = (request, next) => {
-        request.onsuccess = () => guard(() => next(request.result));
+        request.onsuccess = () =>
+          guard(() => {
+            const result = readResult(request, "result");
+            const timing = runtimePerformance.begin("idb.next");
+            try {
+              next(result);
+            } finally {
+              runtimePerformance.end(timing);
+            }
+          });
       };
       tx.oncomplete = () => {
         signal?.removeEventListener("abort", abort);
@@ -281,6 +266,26 @@ export function createArtifactStore(viewer: string, relay: string) {
         work(tx, then, (result) => {
           value = result;
         }),
+      );
+    });
+  }
+  function thenAll<T>(
+    then: Then,
+    requests: readonly IDBRequest<T>[],
+    next: (values: T[]) => void,
+  ) {
+    const last = requests.at(-1);
+    if (!last) {
+      next([]);
+      return;
+    }
+    // IndexedDB runs requests in transaction order. An earlier request error
+    // still aborts the transaction, even without a handler on that request.
+    then(last, (value) => {
+      next(
+        requests.map((request) =>
+          request === last ? value : readResult(request, "result"),
+        ),
       );
     });
   }
@@ -316,13 +321,24 @@ export function createArtifactStore(viewer: string, relay: string) {
       if (scheduled) return;
       scheduled = true;
       queueMicrotask(() => {
-        scheduled = false;
-        const hint = pending.take();
-        if (!hint || disposed) return;
-        for (const listener of changeListeners)
-          queueMicrotask(() => {
-            if (!disposed && changeListeners.has(listener)) listener(hint);
-          });
+        const timing = runtimePerformance.begin("idb.notify");
+        try {
+          scheduled = false;
+          const hint = pending.take();
+          if (!hint || disposed) return;
+          for (const listener of changeListeners)
+            queueMicrotask(() => {
+              if (disposed || !changeListeners.has(listener)) return;
+              const timing = runtimePerformance.begin("idb.notify");
+              try {
+                listener(hint);
+              } finally {
+                runtimePerformance.end(timing);
+              }
+            });
+        } finally {
+          runtimePerformance.end(timing);
+        }
       });
     };
     const channelName = `${DB}:${JSON.stringify(prefix)}`;
@@ -330,12 +346,23 @@ export function createArtifactStore(viewer: string, relay: string) {
     const changed = () => {
       for (const listener of listeners)
         queueMicrotask(() => {
-          if (!disposed && listeners.has(listener)) listener();
+          if (disposed || !listeners.has(listener)) return;
+          const timing = runtimePerformance.begin("idb.notify");
+          try {
+            listener();
+          } finally {
+            runtimePerformance.end(timing);
+          }
         });
     };
     channel.onmessage = (event) => {
-      changed();
-      notifyChanges(receivedChange(event.data));
+      const timing = runtimePerformance.begin("idb.broadcast");
+      try {
+        changed();
+        notifyChanges(receivedChange(event.data));
+      } finally {
+        runtimePerformance.end(timing);
+      }
     };
     const resetChanges = () => notifyChanges({ reset: true });
     channel.onmessageerror = resetChanges;
@@ -418,9 +445,12 @@ export function createArtifactStore(viewer: string, relay: string) {
           if (schema?.version > definition.version)
             throw new Error("Artifact collection requires a newer plugin");
           upgraded = !!schema;
-          metadata.delete(key("source"));
           metadata.delete(key("refresh"));
-          metadata.delete(key("checkpoint"));
+          // Saved records do not depend on the projection, so relay progress
+          // stays valid for the same query. See sourceBinding.
+          then(metadata.get(key("source")), (source) => {
+            if (source) metadata.put({ ...source, unconfirmed: true });
+          });
           const request = tx.objectStore("records").openCursor(range(prefix));
           then(request, (cursor) => {
             if (!cursor) {
@@ -435,10 +465,16 @@ export function createArtifactStore(viewer: string, relay: string) {
               return;
             }
             then(
-              tx.objectStore("preferences").get(key(cursor.value.id)),
+              tx
+                .objectStore("preferences")
+                .get(key(readResult(cursor, "value").id)),
               (pref: StoredPreference | undefined) =>
-                reindex(tx, then, cursor.value, pref?.value, () =>
-                  cursor.continue(),
+                reindex(
+                  tx,
+                  then,
+                  readResult(cursor, "value"),
+                  pref?.value,
+                  () => cursor.continue(),
                 ),
             );
           });
@@ -480,9 +516,9 @@ export function createArtifactStore(viewer: string, relay: string) {
       if (!source) throw new Error("Artifact source is empty");
       const metadata = tx.objectStore("metadata");
       then(metadata.get(key("source")), (saved) => {
-        if (saved && saved.value !== source)
-          throw new Error("Artifact collection query changed");
-        if (!saved)
+        const binding = sourceBinding(saved, source);
+        if (binding === "rebind") metadata.delete(key("checkpoint"));
+        if (binding !== "bound")
           metadata.put({ scope, collection, key: "source", value: source });
         next();
       });
@@ -501,26 +537,44 @@ export function createArtifactStore(viewer: string, relay: string) {
         });
       });
     }
-    function readEntry(
+    function readEntries(
       tx: IDBTransaction,
       then: Then,
-      id: string,
-      done: (entry: ArtifactEntry | undefined) => void,
+      ids: readonly string[],
+      done: (entries: (ArtifactEntry | undefined)[]) => void,
     ) {
-      then(tx.objectStore("records").get(key(id)), (row: Row | undefined) => {
-        if (!row) {
-          done(undefined);
-          return;
-        }
-        then(
-          tx.objectStore("preferences").get(key(id)),
-          (pref: StoredPreference | undefined) =>
-            done({
-              record: row.record,
-              ...(pref ? { preference: pref.value } : {}),
-            }),
-        );
-      });
+      const records = tx.objectStore("records");
+      const preferences = tx.objectStore("preferences");
+      thenAll(
+        then,
+        ids.map((id): IDBRequest<Row | undefined> => records.get(key(id))),
+        (rows) => {
+          const found = ids.flatMap((id, index) => {
+            const row = rows[index];
+            return row ? [{ id, index, row }] : [];
+          });
+          thenAll(
+            then,
+            found.map(
+              ({ id }): IDBRequest<StoredPreference | undefined> =>
+                preferences.get(key(id)),
+            ),
+            (prefs) => {
+              const entries: (ArtifactEntry | undefined)[] = rows.map(
+                () => undefined,
+              );
+              for (const [position, { index, row }] of found.entries()) {
+                const pref = prefs[position];
+                entries[index] = {
+                  record: row.record,
+                  ...(pref ? { preference: pref.value } : {}),
+                };
+              }
+              done(entries);
+            },
+          );
+        },
+      );
     }
     function mutate(
       tx: IDBTransaction,
@@ -551,15 +605,16 @@ export function createArtifactStore(viewer: string, relay: string) {
             );
             const preference =
               result.preference !== undefined ? result.preference : pref?.value;
+            const recordChanged =
+              !saved || !sameStoredValue(saved.record, result.row.record);
             if (
-              saved &&
-              sameStoredValue(saved.record, result.row.record) &&
+              !recordChanged &&
               sameStoredValue(previousPreference, preference)
             ) {
               next();
               return;
             }
-            tx.objectStore("records").put(result.row);
+            if (recordChanged) tx.objectStore("records").put(result.row);
             changes.add({ ids: [id] });
             if (result.preference !== undefined)
               tx.objectStore("preferences").put({
@@ -609,7 +664,8 @@ export function createArtifactStore(viewer: string, relay: string) {
         const shown = new Set<string>();
         done({
           entries: rows.map((row, at) => {
-            const entry = saved[at]?.result;
+            const request = saved[at];
+            const entry = request && readResult(request, "result");
             if (!entry) throw new Error("Artifact index has no record");
             if (!values.has(row.id)) return { record: entry.record };
             const value = values.get(row.id) as JsonValue;
@@ -735,7 +791,8 @@ export function createArtifactStore(viewer: string, relay: string) {
         run<ArtifactEntry | undefined>(
           "readonly",
           ["metadata", "records", "preferences"],
-          (tx, then, done) => readEntry(tx, then, id, done),
+          (tx, then, done) =>
+            readEntries(tx, then, [id], ([entry]) => done(entry)),
         ),
       getMany(ids) {
         if (!Array.isArray(ids) || ids.length > MAX_LOOKUP_IDS)
@@ -747,16 +804,7 @@ export function createArtifactStore(viewer: string, relay: string) {
         return run<(ArtifactEntry | undefined)[]>(
           "readonly",
           ["metadata", "records", "preferences"],
-          (tx, then, done) => {
-            const entries: (ArtifactEntry | undefined)[] = [];
-            let remaining = lookup.length;
-            if (!remaining) done(entries);
-            for (const [index, id] of lookup.entries())
-              readEntry(tx, then, id, (entry) => {
-                entries[index] = entry;
-                if (--remaining === 0) done(entries);
-              });
-          },
+          (tx, then, done) => readEntries(tx, then, lookup, done),
         );
       },
       page(query: ArtifactPageQuery) {
@@ -772,6 +820,31 @@ export function createArtifactStore(viewer: string, relay: string) {
             new Error("Artifact membership index and value are required"),
           );
         return readPage(query, membership);
+      },
+      hasEntries(index, values) {
+        if (!Array.isArray(values) || values.length > MAX_LOOKUP_IDS)
+          return Promise.reject(
+            new Error(
+              `Artifact index probe takes at most ${MAX_LOOKUP_IDS} values`,
+            ),
+          );
+        // The read starts after the collection is ready; keep the caller's values.
+        const probe = [...values];
+        return run<boolean[]>(
+          "readonly",
+          ["metadata", "entries"],
+          (tx, then, done) => {
+            const entries = tx.objectStore("entries");
+            const found: boolean[] = [];
+            let remaining = probe.length;
+            if (!remaining) done(found);
+            for (const [position, value] of probe.entries())
+              then(entries.getKey(range([...prefix, index, value])), (key) => {
+                found[position] = key !== undefined;
+                if (--remaining === 0) done(found);
+              });
+          },
+        );
       },
       subscribe(listener) {
         if (disposed) throw new Error("Artifact collection closed");
@@ -936,7 +1009,9 @@ export function createArtifactStore(viewer: string, relay: string) {
                 });
                 return;
               }
-              ids.push(String((cursor.primaryKey as IDBValidKey[])[2]));
+              ids.push(
+                String((readResult(cursor, "primaryKey") as IDBValidKey[])[2]),
+              );
               cursor.continue();
             });
           },
@@ -1109,7 +1184,7 @@ export function createArtifactStore(viewer: string, relay: string) {
               if (--pending === 0) done();
               return;
             }
-            affected.add(cursor.value.collection);
+            affected.add(readResult(cursor, "value").collection);
             cursor.delete();
             cursor.continue();
           });

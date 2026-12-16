@@ -11,6 +11,7 @@ import {
   describeCalendar,
   nextCalendarOccurrence,
   validTime,
+  ianaTimeZone,
   validTimeZone,
   WEEKDAYS,
 } from "./calendar";
@@ -346,6 +347,20 @@ function calendarSchedule(value: unknown) {
     fail(`schedule.days must be distinct days from ${WEEKDAYS.join(", ")}`);
 }
 
+/** Why `value`, a valid object, can't be stored on the relay or written by
+ * an agent's tools: a calendar timer's `time_zone` must be an IANA name. */
+export function zoneProblem(value: unknown): string | undefined {
+  const schedule = isObject(value)
+    ? (value as { schedule?: unknown }).schedule
+    : undefined;
+  const zone = isObject(schedule)
+    ? (schedule as { time_zone?: unknown }).time_zone
+    : undefined;
+  return typeof zone === "string" && !ianaTimeZone(zone)
+    ? `schedule.time_zone must be an IANA time zone name, such as Australia/Hobart: ${zone}`
+    : undefined;
+}
+
 /** Checks one object on its own, as a reader does. Returns a message, or nothing. */
 export function validateObject(
   slug: string,
@@ -416,15 +431,21 @@ export function addressedTo(event: EventData, agent: string) {
 export const tagsAgent = (event: EventData, agent: string) =>
   event.tags.some((tag) => tag[0] === "p" && tag[1] === agent);
 
+/** Whether any event watch could match `event`: watches need a channel
+ * source whether delivered live or polled. Global events cannot gain one by
+ * supplying h tags; multiple homes are ambiguous. */
+export function watchable(event: EventData): boolean {
+  const homes = event.tags.filter(([name]) => name === "h");
+  return (
+    !!channelSourceKind(event.kind) && homes.length === 1 && !!homes[0]?.[1]
+  );
+}
+
 /** Steps 1, 2 and 4 of event watch matching. Step 3 (addressed events and the
  * agent's own events) belongs to the caller; classifiers are not run here. */
 export function watchMatches(watch: EventWatch, event: EventData): boolean {
   if (!watch.enabled || event.created_at < watch.since) return false;
-  // Watches need a channel source whether delivered live or polled. Global
-  // events cannot gain one by supplying h tags; multiple homes are ambiguous.
-  const homes = event.tags.filter(([name]) => name === "h");
-  if (!channelSourceKind(event.kind) || homes.length !== 1 || !homes[0]?.[1])
-    return false;
+  if (!watchable(event)) return false;
   if (watch.channels !== "all") {
     const channel = event.tags.find((tag) => tag[0] === "h")?.[1];
     if (!channel || !watch.channels.includes(channel)) return false;
@@ -521,11 +542,6 @@ export function every(seconds: number) {
   const { count, unit } = interval(seconds);
   return count === 1 ? `Every ${unit}` : `Every ${plural(count, unit)}`;
 }
-/** `release-triage` reads as "Release triage". */
-export const interestTitle = (id: string) => {
-  const words = id.replace(/[-_]+/g, " ").trim() || id;
-  return words.charAt(0).toUpperCase() + words.slice(1);
-};
 
 /** One line for a watch, for rows and the peek. */
 export function describeWatch(

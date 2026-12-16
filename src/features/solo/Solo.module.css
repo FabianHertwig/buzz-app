@@ -8,38 +8,6 @@
   min-height: 0;
   overflow: hidden;
 }
-.composer {
-  padding: var(--space-3) var(--space-6);
-}
-.composer > p {
-  color: var(--text-subtle);
-  font-size: var(--text-caption);
-  padding: var(--space-2) var(--space-1) 0;
-}
-.empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-3);
-  padding: var(--space-8);
-  height: 100%;
-  text-align: center;
-}
-.empty p {
-  color: var(--text-subtle);
-  max-width: 26.25rem;
-}
-.empty h1,
-.empty h2 {
-  font-size: var(--text-heading);
-  font-weight: var(--type-weight-medium);
-}
-@container solo-conversation (max-width: 45rem) {
-  .composer {
-    padding: var(--space-2);
-  }
-}
 
 .availability {
   color: var(--text-subtle);

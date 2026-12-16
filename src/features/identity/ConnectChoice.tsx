@@ -4,7 +4,8 @@ import { Button } from "../../shared/design-system/ui/Button";
 
 /**
  * Pause on a found community that this build's Builderlab does not host (one
- * it hosts signs in at once), before any sign-in: the relay cannot sign the
+ * it hosts signs in at once for a typed address, or asks on the invited page
+ * for a link), before any sign-in: the relay cannot sign the
  * user in, but Buzz still needs a key. Connect runs the build portal's sign-in
  * exactly as the landing's button does (the key it creates is linked to that
  * account, with automatic backup); the import brings a key with no account to
@@ -53,7 +54,12 @@ export function ConnectChoice({
         </span>
       </div>
       <div className="flex flex-col gap-2">
-        <Button variant="prominent" size="lg" onClick={onConnect}>
+        <Button
+          variant="prominent"
+          size="lg"
+          data-return-focus="sign-in"
+          onClick={onConnect}
+        >
           Sign in with Builderlab
         </Button>
         <Button size="lg" data-return-focus="import" onClick={onImport}>

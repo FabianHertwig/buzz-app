@@ -1,6 +1,6 @@
 //! What agents' transcript readers need from a folder of growing files, with
 //! the user's own access and no `find`, `wc` or `dd` on the computer.
-use super::{bounded, granted, locate, READS, READ_TIMEOUT};
+use super::{granted, locate, timed, MAX_LISTED};
 use crate::PluginManager;
 use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
@@ -8,8 +8,6 @@ use std::time::UNIX_EPOCH;
 
 /// The most a page reads, so a transcript of any size is read in pieces.
 const MAX_PAGE_BYTES: u64 = 32 * 1024 * 1024;
-/// The most files a listing returns, so a huge folder can't flood the page.
-const MAX_LISTED: usize = 10_000;
 
 #[derive(serde::Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -29,7 +27,7 @@ pub(crate) struct Stat {
     file_id: String,
 }
 
-fn ms(time: std::io::Result<std::time::SystemTime>) -> f64 {
+pub(super) fn ms(time: std::io::Result<std::time::SystemTime>) -> f64 {
     time.ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map_or(0.0, |since| since.as_secs_f64() * 1000.0)
@@ -155,15 +153,6 @@ fn page(path: &Path, start: u64, end: u64) -> Result<Vec<u8>, String> {
     // The size goes last, as 8 little-endian bytes, so the page stays raw.
     data.extend_from_slice(&size.to_le_bytes());
     Ok(data)
-}
-
-async fn timed<T: Send + 'static>(
-    what: String,
-    work: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    tokio::time::timeout(READ_TIMEOUT, bounded(&READS, work))
-        .await
-        .map_err(|_| format!("{what} took too long"))?
 }
 
 fn full(path: &str) -> Result<PathBuf, String> {

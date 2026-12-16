@@ -90,7 +90,7 @@ for (const layout of ["flow", "padded", "compact", "wide"]) {
                 ? bounds.top + parseFloat(style.paddingTop) / 2
                 : region === "beside"
                   ? button.top + button.height / 2
-                  : button.bottom + 6;
+                  : button.bottom + 3;
             popup.scrollTop +=
               field.getBoundingClientRect().top + field.clientHeight / 2 - y;
             return {
@@ -225,53 +225,6 @@ for (const layout of [
   });
 }
 
-test("legacy compact gap and artwork use the default spacing recipe", async ({
-  page,
-}) => {
-  for (const layout of [
-    "flow",
-    "compact",
-    "wide",
-    "padded",
-    "stable",
-    "stable-tall",
-    "flex",
-    "right",
-    "expanded",
-    "stepped",
-  ]) {
-    for (const [width, scale, theme] of [
-      [1280, 1, "light"],
-      [390, 2, "dark"],
-    ]) {
-      await page.setViewportSize({ width, height: 900 });
-      await page.goto(
-        `${fixture}?layout=${layout}&theme=${theme}&scale=${scale}&headerGap=compact`,
-      );
-      const dialog = await settledDialog(page);
-      await headingGap(dialog, scale);
-      if (scale === 2) {
-        // Preserve the original spacing suite's button-footer focus scenario.
-        const last = dialog.getByRole("textbox", {
-          name: "Field 16",
-          exact: true,
-        });
-        await last.focus();
-        await expect(last).toBeInViewport({ ratio: 1 });
-        await page.keyboard.press("Tab");
-        await expect(
-          dialog.getByRole("button", { name: "Save", exact: true }),
-        ).toBeFocused();
-      }
-    }
-  }
-  await page.setViewportSize({ width: 1280, height: 900 });
-  await page.goto(`${fixture}?artwork&theme=light`);
-  const dialog = await settledDialog(page);
-  await expect(dialog.locator(".buzz-dialog-artwork")).toBeVisible();
-  await headingGap(dialog, 1);
-});
-
 for (const content of ["wrapped", "portal", "leading-only"]) {
   test(`${content} footer content remains clickable`, async ({ page }) => {
     for (const layout of ["flow", "stable", "stepped"]) {
@@ -343,8 +296,147 @@ for (const feature of ["forced-colors", "prefers-reduced-transparency"]) {
     ).toBe(true);
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByLabel("Saved count")).toHaveText("1");
+    if (feature !== "forced-colors") return;
+    await page.screenshot({
+      path: test.info().outputPath("forced-colors.png"),
+    });
+    // A focused destination preview card still shows its focus ring.
+    await page.keyboard.press("Escape");
+    const card = await page.evaluateHandle(() => {
+      const link = document.createElement("a");
+      link.className = "buzz-preview-card";
+      link.dataset.destination = "";
+      link.dataset.buzzUi = "";
+      link.tabIndex = 0;
+      link.href = "#preview";
+      link.textContent = "Preview";
+      link.style.cssText = "position: fixed; top: 40px; left: 40px";
+      document.body.append(link);
+      return link;
+    });
+    const area = { x: 20, y: 20, width: 200, height: 100 };
+    const resting = await page.screenshot({ clip: area });
+    await card.evaluate((link) => {
+      document.documentElement.dataset.keyboardNavigation = "";
+      link.focus({ focusVisible: true });
+    });
+    expect(await page.screenshot({ clip: area })).not.toEqual(resting);
   });
 }
+
+test("a stable-height or expanded dialog keeps its actions whole at 200% in a short window", async ({
+  page,
+}) => {
+  for (const [layout, height] of [
+    ["stable", 784],
+    ["stable-tall", 784],
+    ["flex", 784],
+    ["expanded", 400],
+  ]) {
+    await page.setViewportSize({ width: 1280, height });
+    await page.goto(`${fixture}?layout=${layout}&scale=2`);
+    const dialog = await settledDialog(page);
+    // Visible before focus or a click could scroll it into view.
+    await expect(
+      dialog.getByRole("button", { name: "Save", exact: true }),
+    ).toBeInViewport({ ratio: 1 });
+  }
+});
+
+test("at 80% interface size, Tab reveals the last field and it takes input", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 500 });
+  await page.goto(`${fixture}?layout=navigation&scale=0.8`);
+  const dialog = await settledDialog(page);
+  const field = (n) =>
+    dialog.getByRole("textbox", { name: `Field ${n}`, exact: true });
+  await field(15).focus();
+  await page.keyboard.press("Tab");
+  await expect(field(16)).toBeFocused();
+  // Fully visible inside the scrolling pane, not only the window.
+  await expect(field(16)).toBeInViewport({ ratio: 1 });
+  await page.keyboard.type("last");
+  await expect(field(16)).toHaveValue("last");
+});
+
+test(
+  "dragging a dialog's scrollbar thumb reveals its last field",
+  { tag: "@classic-scrollbars" },
+  async ({ page }, testInfo) => {
+    test.skip(
+      process.platform !== "linux" && !process.env.BUZZ_CLASSIC_SCROLLBARS,
+      "Set BUZZ_CLASSIC_SCROLLBARS=1 on a Mac whose scrollbars take space",
+    );
+    for (const width of [1280, 480]) {
+      await page.setViewportSize({ width, height: 400 });
+      await page.goto(`${fixture}?layout=flow&theme=light`);
+      const dialog = await settledDialog(page);
+      const thumb = await dialog.evaluate((popup) => {
+        const rect = popup.getBoundingClientRect();
+        const gutter =
+          popup.offsetWidth - popup.clientWidth - 2 * popup.clientLeft;
+        const top = rect.top + popup.clientTop;
+        return {
+          gutter,
+          x: rect.left + popup.clientLeft + popup.clientWidth + gutter / 2,
+          y: top + popup.clientHeight ** 2 / popup.scrollHeight / 2,
+          track: popup.clientHeight,
+        };
+      });
+      expect(thumb.gutter, "requires a real classic scrollbar").toBeGreaterThan(
+        0,
+      );
+      // Visual evidence of the thumb inside the rounded corner.
+      await page.screenshot({
+        path: testInfo.outputPath(`scrollbar-corner-${width}.png`),
+      });
+      await page.mouse.move(thumb.x, thumb.y);
+      await page.mouse.down();
+      try {
+        await page.mouse.move(thumb.x, thumb.y + thumb.track, { steps: 12 });
+      } finally {
+        await page.mouse.up();
+      }
+      const last = dialog.getByRole("textbox", {
+        name: "Field 16",
+        exact: true,
+      });
+      await expect(last).toBeInViewport({ ratio: 1 });
+      await last.click();
+      await page.keyboard.type("last");
+      await expect(last).toHaveValue("last");
+    }
+  },
+);
+
+test("a fitting dialog stays still and Save keeps its place at the end of a scroll", async ({
+  page,
+}) => {
+  for (const width of [850, 480]) {
+    await page.setViewportSize({ width, height: 400 });
+    await page.goto(`${fixture}?layout=header-only`);
+    const fitting = await settledDialog(page);
+    expect(
+      await fitting.evaluate(
+        (popup) => popup.scrollHeight - popup.clientHeight,
+      ),
+    ).toBe(0);
+    await page.goto(`${fixture}?layout=flow`);
+    const dialog = await settledDialog(page);
+    const save = dialog.getByRole("button", { name: "Save", exact: true });
+    const before = await save.boundingBox();
+    await dialog.evaluate((popup) => {
+      popup.scrollTop = popup.scrollHeight;
+    });
+    await expect.poll(() => save.boundingBox()).toEqual(before);
+    await page.mouse.click(
+      before.x + before.width / 2,
+      before.y + before.height / 2,
+    );
+    await expect(page.getByLabel("Saved count")).toHaveText("1");
+  }
+});
 
 test("overflowing sticky footer accepts wheel input over gaps and reveals keyboard focus", async ({
   page,

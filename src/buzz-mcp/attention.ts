@@ -15,11 +15,18 @@ import type {
   ShownObject,
   WriteOptions,
 } from "../features/agents/attention-objects";
+import type {
+  AttentionSpend,
+  WatchSpend,
+} from "../features/agents/attention-spend";
 import type { AgentAttention } from "../features/agents/service";
 import { WEEKDAYS } from "../features/agents/calendar";
 import { type BuzzToolName, TOOL_TITLES } from "./tool-titles";
 import type { Tool } from "./tools";
 
+/** What `last_7_days` means, for each tool that reports it. */
+const SPEND =
+  "last_7_days covers local midnight six days ago to now, on this device. wakes: times the watch woke you, counted from last_7_days_wakes_since when that is later (earlier wakes are unknown, not none). cost_usd: estimated cost of the cost_turns turns it ran on its own (no delivery channel) while Usage was on; cost_partial: some request had no known price. No cost_usd means none of its turns could be priced: a delivered wake's cost is in its conversation's, and Usage off, a per-community session or a harness that records no watch per turn keeps none; when no turn in the week can be priced, cost is not read at all. last_7_days_note says why no cost could be read at all.";
 const str = { type: "string" } as const;
 const int = { type: "integer" } as const;
 const bool = { type: "boolean" } as const;
@@ -186,11 +193,16 @@ export const ATTENTION_TOOLS: readonly Tool[] = [
     },
     ["id", "instructions", "expected_state"],
   ),
-  tool("interest_show", "One Interest and its expected_state.", { id }, ["id"]),
+  tool(
+    "interest_show",
+    `One Interest and its expected_state, and its current watches' last_7_days together. ${SPEND}`,
+    { id },
+    ["id"],
+  ),
   tool("interest_list", "Interest ids.", { search: str }),
   tool(
     "interest_remove",
-    "Remove an Interest that has no watches: once it has no remaining purpose, remove its watches, then it.",
+    'Remove an Interest that has no watches: once it has no remaining purpose, remove its watches, then it. Success returns result: "removed", or "absent" when nothing had that id (already removed, or no such id: check the id); both are success.',
     { id, expected_state: token },
     ["id", "expected_state"],
   ),
@@ -258,7 +270,7 @@ ${WRITES}`,
       ],
       [
         "watch_remove",
-        "Remove a watch whose purpose is complete, superseded, or no longer relevant.",
+        'Remove a watch whose purpose is complete, superseded, or no longer relevant. Success returns result: "removed", or "absent" when nothing had that id (already removed, or no such id: check the id); both are success.',
       ],
     ] as const
   ).map(([name, description]) =>
@@ -269,7 +281,7 @@ ${WRITES}`,
   ),
   tool(
     "watch_rearm",
-    "Arm a timer, also one that is off: its next occurrence is one interval after at (default now, never earlier), or for a schedule its next scheduled local time after at. Use it deliberately for a fresh deadline. It keeps its used occurrences and does not bypass expiration: a spent timer needs higher limits, which this takes too.",
+    "Arm a timer, also one that is off: its next occurrence is one interval after at (default now, never earlier), or for a schedule its next scheduled local time after at. Use it deliberately for a fresh deadline. It keeps its used occurrences and does not bypass expiration: a spent timer needs higher limits, which this takes too. For one more wake, set max_occurrences to used + 1 (watch_show gives used).",
     {
       id,
       interest: scope,
@@ -285,19 +297,44 @@ ${WRITES}`,
   ),
   tool(
     "watch_show",
-    "One watch and its expected_state; for a timer, its used occurrences, next_due and status. An addressed watch also reports held or blocked delivery when destination membership is unconfirmed or absent.",
+    `One watch and its expected_state; for a timer, its used occurrences, next_due and status. An addressed watch also reports held or blocked delivery when destination membership is unconfirmed or absent. ${SPEND}`,
     { id, interest: scope },
     ["id"],
   ),
-  tool("watch_list", "Watch summaries. status spent finds spent timers.", {
-    interest: str,
-    type: { type: "string", enum: ["event", "timer", "source"] },
-    status: {
-      type: "string",
-      enum: ["enabled", "disabled", "armed", "inactive", "spent", "completed"],
+  tool(
+    "watch_list",
+    `Watch summaries, each with its last_7_days. status spent finds spent timers. ${SPEND}`,
+    {
+      interest: str,
+      type: { type: "string", enum: ["event", "timer", "source"] },
+      status: {
+        type: "string",
+        enum: [
+          "enabled",
+          "disabled",
+          "armed",
+          "inactive",
+          "spent",
+          "completed",
+        ],
+      },
+      search: { ...str, description: "Case-sensitive, in ids and names." },
     },
-    search: { ...str, description: "Case-sensitive, in ids and names." },
-  }),
+  ),
+  tool(
+    "wake_list",
+    "Pending wakes your watches and timers have running, queued or held on this device now (running, then queued oldest first, then held), each with its wake id and, while it waits, why. A timer is listed once an occurrence is due. paused says why none can start; unmatched counts events not yet matched to a watch. Check it before removing or replacing a watch. For past wakes, see watch_list's last_7_days.",
+    {
+      interest: { ...str, description: "Only this Interest's wakes." },
+      watch: { ...str, description: "Only this watch's or timer's wakes." },
+    },
+  ),
+  tool(
+    "wake_cancel",
+    "Cancel one queued or held event or timer wake from wake_list. An event wake is dropped, even while its classifier checks it; a due timer occurrence is skipped and counts as used, as if it ran. Running and source wakes can't be cancelled: disable a source's watch instead.",
+    { wake: { ...str, description: "Its wake id." }, interest: scope },
+    ["wake"],
+  ),
 ];
 
 type Args = Readonly<Record<string, unknown>>;
@@ -348,6 +385,15 @@ async function run(
       ...note(object),
     };
   };
+  /** A remove that succeeded says so: the show after it finds nothing, and
+   * an agent would read that "not-found" as a failure. "absent" says nothing
+   * was there, so a mistyped id is not taken for a removal. */
+  const removed = async (write: () => ReturnType<AgentAttention["write"]>) => {
+    const { existed, expected_state } = await write();
+    return { result: existed ? "removed" : "absent", expected_state };
+  };
+  /** The last week's spend, when this agent's attention reports it. */
+  const spent = () => attention.spend?.();
   const scoped = text(args.interest);
   const watch = (key: string) => `watch/${required(args, key)}`;
   const options = () => ({
@@ -395,14 +441,29 @@ async function run(
         { expected: required(args, "expected_state") },
       );
     }
-    case "interest_show":
-      return attention.show(`interest/${required(args, "id")}`);
+    case "interest_show": {
+      const interest = required(args, "id");
+      const result = await attention.show(`interest/${interest}`);
+      const spend = result.object && (await spent());
+      if (!spend) return result;
+      return {
+        ...result,
+        last_7_days: together(
+          attention
+            .watches({ interest })
+            .map(({ id }) => spend.watches[`watch/${id}`] ?? { wakes: 0 }),
+        ),
+        ...noted(spend),
+      };
+    }
     case "interest_list":
       return { interests: attention.interests(text(args.search)) };
     case "interest_remove":
-      return attention.write(`interest/${required(args, "id")}`, null, {
-        expected: required(args, "expected_state"),
-      });
+      return removed(() =>
+        attention.write(`interest/${required(args, "id")}`, null, {
+          expected: required(args, "expected_state"),
+        }),
+      );
     case "watch_add": {
       const interest = required(args, "interest");
       // As in Janet, adding never replaces: an existing watch is changed with
@@ -510,35 +571,91 @@ async function run(
       );
     }
     case "watch_remove":
-      return attention.write(watch("id"), null, options());
-    case "watch_show":
-      return shown(attention.show(watch("id"), scoped));
+      return removed(() => attention.write(watch("id"), null, options()));
+    case "watch_show": {
+      const result = await shown(attention.show(watch("id"), scoped));
+      const spend = result.object && (await spent());
+      return spend
+        ? {
+            ...result,
+            last_7_days: spendOf(spend, String(args.id)),
+            ...noted(spend),
+          }
+        : result;
+    }
     case "watch_list": {
       const search = text(args.search);
+      const list = attention
+        .watches({
+          ...(scoped ? { interest: scoped } : {}),
+          ...(args.type === "event" ||
+          args.type === "timer" ||
+          args.type === "source"
+            ? { type: args.type }
+            : {}),
+          ...(typeof args.status === "string"
+            ? { status: args.status as never }
+            : {}),
+          ...(search ? { search } : {}),
+        })
+        .map((summary) =>
+          summary.classified && classifier === "unavailable"
+            ? { ...summary, classifier: "unavailable" }
+            : summary,
+        );
+      const spend = list.length ? await spent() : undefined;
       return {
-        watches: attention
-          .watches({
-            ...(scoped ? { interest: scoped } : {}),
-            ...(args.type === "event" ||
-            args.type === "timer" ||
-            args.type === "source"
-              ? { type: args.type }
-              : {}),
-            ...(typeof args.status === "string"
-              ? { status: args.status as never }
-              : {}),
-            ...(search ? { search } : {}),
-          })
-          .map((summary) =>
-            summary.classified && classifier === "unavailable"
-              ? { ...summary, classifier: "unavailable" }
-              : summary,
-          ),
+        watches: spend
+          ? list.map((summary) => ({
+              ...summary,
+              last_7_days: spendOf(spend, summary.id),
+            }))
+          : list,
+        ...(spend ? noted(spend) : {}),
       };
     }
+    case "wake_list":
+      return attention.wakes({
+        ...(scoped ? { interest: scoped } : {}),
+        ...(text(args.watch) ? { watch: text(args.watch) as string } : {}),
+      });
+    case "wake_cancel":
+      return {
+        cancelled: attention.cancelWake(required(args, "wake"), scoped),
+      };
     default:
       throw new Error(`No tool ${name}`);
   }
+}
+
+/** Watch `id`'s spend: no wakes when it has none recorded. */
+const spendOf = (spend: AttentionSpend, id: string): WatchSpend =>
+  together([spend.watches[`watch/${id}`] ?? { wakes: 0 }]);
+const noted = (spend: AttentionSpend) => ({
+  ...(spend.wakes_since !== undefined
+    ? { last_7_days_wakes_since: spend.wakes_since }
+    : {}),
+  ...(spend.note ? { last_7_days_note: spend.note } : {}),
+});
+const cents = (usd: number) => Math.round(usd * 100) / 100;
+/** Several watches' spend added up, as an Interest's. */
+function together(spends: readonly WatchSpend[]): WatchSpend {
+  let wakes = 0;
+  let usd: number | undefined;
+  let turns: number | undefined;
+  let partial = false;
+  for (const spend of spends) {
+    wakes += spend.wakes;
+    if (spend.cost_usd !== undefined) usd = (usd ?? 0) + spend.cost_usd;
+    if (spend.cost_turns !== undefined) turns = (turns ?? 0) + spend.cost_turns;
+    partial ||= spend.cost_partial === true;
+  }
+  return {
+    wakes,
+    ...(usd !== undefined ? { cost_usd: cents(usd) } : {}),
+    ...(turns !== undefined ? { cost_turns: turns } : {}),
+    ...(partial ? { cost_partial: true as const } : {}),
+  };
 }
 
 /** The stored value of a shown watch: without the fields a show adds. */

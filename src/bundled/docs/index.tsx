@@ -20,6 +20,7 @@ export const inject = [
   "agents",
   "conversation",
   "settingsCards",
+  "communityReader",
 ];
 export const apply: PluginModule["apply"] = (ctx) => {
   const relay = ctx.relay;
@@ -126,6 +127,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
       <DocsUiProvider value={ui}>
         <WorkingDocsPage
           {...props}
+          communities={ctx.communityReader}
           relay={relay}
           getWorkspace={getWorkspace}
           navigator={ctx.navigation}

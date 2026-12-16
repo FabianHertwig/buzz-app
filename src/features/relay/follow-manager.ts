@@ -875,4 +875,3 @@ export function createThreadFollowSync({
     },
   };
 }
-export type ThreadFollowSync = ReturnType<typeof createThreadFollowSync>;

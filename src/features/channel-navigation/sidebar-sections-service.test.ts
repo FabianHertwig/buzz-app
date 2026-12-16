@@ -188,3 +188,160 @@ it("owns neutral sidebar contexts as bundled contributions and removes them on d
   expect(registry.contextSnapshot()).toEqual([]);
   await root.fiber.dispose();
 });
+
+it("scopes soloRegion sidebar cards to the owning plugin's non-composing handle", async () => {
+  const { createSoloRegionFixture } = await import("./solo-navigation-testing");
+  const solo = createSoloRegionFixture();
+  const listeners = new Set<() => void>();
+  vi.spyOn(solo.root.pluginStatus, "subscribe").mockImplementation(
+    (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  );
+  const registry = new SidebarSectionsService(solo.root);
+  expect(registry.soloRegionCards).toBe(true);
+
+  const owned = await solo.register({ id: "board", title: "Board" }, "alpha");
+  const composing = await solo.register(
+    { id: "composed", title: "Composed", composeWorkspaces: true },
+    "alpha",
+  );
+  const alphaCtx = solo.root.extend({
+    pluginOwner: { id: "alpha", revision: "one" },
+  });
+  const betaCtx = solo.root.extend({
+    pluginOwner: { id: "beta", revision: "one" },
+  });
+
+  // Forged handle, cross-plugin handle, composing handle, and mixed card props are rejected.
+  expect(() =>
+    alphaCtx.sidebarSections?.registerCard?.({
+      id: "forged",
+      title: "Forged",
+      soloRegion: { ...owned.handle },
+    }),
+  ).toThrow(/soloNavigation\.registerSource/);
+  expect(() =>
+    betaCtx.sidebarSections?.registerCard?.({
+      id: "stolen",
+      title: "Stolen",
+      soloRegion: owned.handle,
+    }),
+  ).toThrow(/own plugin/);
+  expect(() =>
+    alphaCtx.sidebarSections?.registerCard?.({
+      id: "composed",
+      title: "Composed",
+      soloRegion: composing.handle,
+    }),
+  ).toThrow(/workspace-composing/);
+  expect(() =>
+    alphaCtx.sidebarSections?.registerCard?.({
+      id: "mixed",
+      title: "Mixed",
+      soloRegion: owned.handle,
+      component: () => null,
+    } as never),
+  ).toThrow(/component, actions, header or padding/);
+  expect(() =>
+    alphaCtx.sidebarSections?.registerCard?.({
+      id: "unpadded-solo",
+      title: "Board",
+      soloRegion: owned.handle,
+      padding: false,
+    } as never),
+  ).toThrow(/component, actions, header or padding/);
+
+  const active = vi
+    .spyOn(solo.root.pluginStatus, "isActive")
+    .mockReturnValue(false);
+  const fiber = alphaCtx.plugin((ctx) => {
+    expect(() =>
+      ctx.sidebarSections?.registerCard?.({
+        id: "renamed",
+        title: "Different title",
+        soloRegion: owned.handle,
+      }),
+    ).toThrow(/same title/);
+    ctx.sidebarSections?.registerCard?.({
+      id: "board",
+      title: "Board",
+      soloRegion: owned.handle,
+    });
+    expect(() =>
+      ctx.sidebarSections?.registerCard?.({
+        id: "board-copy",
+        title: "Board",
+        soloRegion: owned.handle,
+      }),
+    ).toThrow(/already has a sidebar card/);
+  });
+  await fiber.await();
+
+  expect(registry.snapshot()).toEqual([]);
+  active.mockReturnValue(true);
+  for (const listener of listeners) listener();
+  expect(registry.snapshot()).toMatchObject([
+    { id: "board", key: "alpha/board", soloRegion: owned.handle },
+  ]);
+  await fiber.dispose();
+  expect(registry.snapshot().some((card) => card.pluginId === "alpha")).toBe(
+    false,
+  );
+  const replacement = alphaCtx.plugin((ctx) => {
+    ctx.sidebarSections?.registerCard?.({
+      id: "replacement",
+      title: "Board",
+      soloRegion: owned.handle,
+    });
+  });
+  await replacement.await();
+  expect(registry.snapshot().some((card) => card.id === "replacement")).toBe(
+    true,
+  );
+  await solo.dispose();
+});
+
+it("accepts padding: false on titled and headerless cards and rejects other values", async () => {
+  const root = rootContext();
+  const registry = new SidebarSectionsService(root);
+  const scope = root.extend({
+    pluginOwner: { id: "example.plugin", revision: "one" },
+  });
+  const Body = () => null;
+  const fiber = scope.plugin((ctx) => {
+    ctx.sidebarSections?.registerCard?.({
+      id: "titled-bleed",
+      title: "Titled bleed",
+      padding: false,
+      component: Body,
+    });
+    ctx.sidebarSections?.registerCard?.({
+      id: "headerless-bleed",
+      title: "Headerless bleed",
+      header: false,
+      padding: false,
+      component: Body,
+    });
+    for (const padding of [true, "none", 0, null]) {
+      expect(() =>
+        ctx.sidebarSections?.registerCard?.({
+          id: "invalid-padding",
+          title: "Invalid padding",
+          padding,
+          component: Body,
+        } as never),
+      ).toThrow(/padding must be false or left out/);
+    }
+  });
+  await fiber.await();
+
+  expect(registry.snapshot()).toMatchObject([
+    { id: "titled-bleed", padding: false },
+    { id: "headerless-bleed", header: false, padding: false },
+  ]);
+  await root.fiber.dispose();
+});

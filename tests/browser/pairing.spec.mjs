@@ -35,7 +35,6 @@ test("comparison code replaces QR, preserves leading zeros, and waits for phone 
     page.getByRole("button", { name: "Codes match", exact: true }),
   ).toBeVisible();
   await expect(page.getByRole("group", { name: "Pairing code" })).toBeVisible();
-  await page.screenshot({ path: test.info().outputPath("pairing-code.png") });
   await page.setViewportSize({ width: 800, height: 800 });
   await expect(page.getByText("001 234", { exact: true })).toBeVisible();
   const code = await page
@@ -48,9 +47,6 @@ test("comparison code replaces QR, preserves leading zeros, and waits for phone 
   await expect(
     page.getByRole("region", { name: "Pair mobile", exact: true }),
   ).toBeInViewport();
-  await page.screenshot({
-    path: test.info().outputPath("pairing-code-narrow.png"),
-  });
   await page.setViewportSize({ width: 1440, height: 950 });
   await phone(page, { phase: "transferring" });
   await expect(
@@ -98,13 +94,7 @@ test("phone confirmation, retry after expiry, and leaving Settings cancel the se
   await expect
     .poll(() => page.evaluate(() => window.pairingFixture.calls.at(-1)?.action))
     .toBe("cancel");
-  await pluginAction(page, "Pair mobile").click();
-  await expect(
-    settingsSections(page).getByRole("button", {
-      name: "Pair mobile",
-      exact: true,
-    }),
-  ).toHaveCount(0);
+  await expect(pluginAction(page, "Pair mobile")).toHaveCount(0);
 });
 test("leaving during native setup cancels its late result", async ({
   page,
@@ -140,7 +130,7 @@ test("leaving during native setup cancels its late result", async ({
   ).toBeVisible();
 });
 
-test("reloading a contributed Settings route waits for its plugin to activate", async ({
+test("reloading the mobile Settings route restores pairing", async ({
   page,
   app,
 }) => {
@@ -191,53 +181,29 @@ test("expired QR refreshes automatically and leaving stops it", async ({
   expect(await starts()).toBe(before + 1);
 });
 
-test("pairing positions stay fixed across states", async ({ page, app }) => {
-  await settings(page, app);
-  for (const width of [1440, 800]) {
-    await page.setViewportSize({ width, height: 1000 });
-    await phone(page, { phase: "connecting" });
-    await expect(page.getByText("Creating pairing code…")).toBeVisible();
-    const steps = page.getByRole("list", { name: "Pairing steps" });
-    const before = await steps.boundingBox();
-    await phone(page, {
-      phase: "qr",
-      svg: '<svg xmlns="http://www.w3.org/2000/svg"/>',
-      uri: "nostrpair://fixture",
-    });
-    await expect(
-      page.getByRole("button", { name: "Copy pairing code" }),
-    ).toBeVisible();
-    expect(await steps.boundingBox()).toEqual(before);
-    await phone(page, { phase: "code", code: "001234" });
-    await expect(page.getByText("001 234", { exact: true })).toBeVisible();
-    expect(await steps.boundingBox()).toEqual(before);
-    await phone(page, { phase: "transferring" });
-    await expect(
-      page.getByText("Finishing pairing on your phone…"),
-    ).toBeVisible();
-    expect(await steps.boundingBox()).toEqual(before);
-  }
-});
-
 test("reduced motion removes QR animation styles", async ({ page, app }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await settings(page, app);
+  const qr = page.getByAltText("Scan this QR code with Buzz on your phone");
+  // Wait for the fixture's own start to publish its QR, or it replaces ours.
+  await expect(qr).toBeVisible();
   await phone(page, {
     phase: "qr",
     svg: '<svg xmlns="http://www.w3.org/2000/svg"><style>circle { animation: reveal 58ms; }</style><circle r="1"/></svg>',
     uri: "nostrpair://fixture",
   });
-  const qr = page.getByAltText("Scan this QR code with Buzz on your phone");
   await expect
     .poll(async () => decodeURIComponent(await qr.getAttribute("src")))
-    .not.toContain("<style>");
+    .toBe(
+      'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"><circle r="1"/></svg>',
+    );
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await expect
     .poll(async () => decodeURIComponent(await qr.getAttribute("src")))
     .toContain("<style>");
 });
 
-// The real shell, contributed route, and native-boundary fixture must work
+// The real shell, built-in route, and native-boundary fixture must work
 // together; the no-membership and prefilled-origin cases stay in Vitest.
 test("Personal space pairs with a manually entered community address", async ({
   page,

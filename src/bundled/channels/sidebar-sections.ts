@@ -6,10 +6,6 @@ import {
 } from "../../features/relay/sidebar-preferences";
 import { defaultSidebarSort } from "../../features/relay/sidebar-sort";
 
-export function isChannelSectionKey(key: string) {
-  return key === "channels" || key.startsWith("group:");
-}
-
 export type SidebarRowKind = "channel" | "dm" | "solo" | "forum";
 
 const anyRow: readonly SidebarRowKind[] = ["solo", "channel", "forum", "dm"];
@@ -108,6 +104,19 @@ export function placeContributedSidebarCards(
   return placed;
 }
 
+function builtInBefore(
+  list: readonly string[],
+  key: string,
+  builtInKeys: ReadonlySet<string>,
+) {
+  let anchor: string | undefined;
+  for (const item of list) {
+    if (item === key) return anchor;
+    if (builtInKeys.has(item)) anchor = item;
+  }
+  return undefined;
+}
+
 /**
  * Save a new sidebar order into the local one. Keys this sidebar doesn't
  * show now (disabled plugins, Solo regions) keep their slots; an order saved
@@ -118,6 +127,7 @@ export function mergeSidebarOrder(
   saved: readonly string[],
   order: readonly string[],
   builtIns: readonly string[],
+  moved?: string,
 ) {
   const builtInKeys = new Set(builtIns);
   const base = saved.some((key) => builtInKeys.has(key))
@@ -125,6 +135,58 @@ export function mergeSidebarOrder(
     : [...builtIns, ...saved];
   const active = new Set(order);
   const seen = new Set<string>();
+  const anchorHidden =
+    moved !== undefined &&
+    active.has(moved) &&
+    (builtInKeys.has(moved) ||
+      builtInBefore(base, moved, builtInKeys) !==
+        builtInBefore(order, moved, builtInKeys));
+  if (anchorHidden) {
+    const beforeMap = new Map<string, string[]>();
+    const afterMap = new Map<string, string[]>();
+    const tail: string[] = [];
+    const hiddenSeen = new Set<string>();
+    for (let index = 0; index < base.length; index++) {
+      const key = base[index] ?? "";
+      if (active.has(key) || hiddenSeen.has(key)) continue;
+      hiddenSeen.add(key);
+      let after: string | undefined;
+      for (let left = index - 1; left >= 0; left--) {
+        const candidate = base[left] ?? "";
+        if (active.has(candidate)) {
+          if (candidate !== moved) after = candidate;
+          break;
+        }
+      }
+      if (after !== undefined) {
+        afterMap.set(after, [...(afterMap.get(after) ?? []), key]);
+        continue;
+      }
+      let before: string | undefined;
+      for (let right = index + 1; right < base.length; right++) {
+        const candidate = base[right] ?? "";
+        if (active.has(candidate) && candidate !== moved) {
+          before = candidate;
+          break;
+        }
+      }
+      if (before !== undefined)
+        beforeMap.set(before, [...(beforeMap.get(before) ?? []), key]);
+      else tail.push(key);
+    }
+    const merged: string[] = [];
+    for (const key of order) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const before = beforeMap.get(key);
+      if (before) merged.push(...before);
+      merged.push(key);
+      const after = afterMap.get(key);
+      if (after) merged.push(...after);
+    }
+    merged.push(...tail);
+    return merged;
+  }
   const merged: string[] = [];
   let next = 0;
   for (const key of base) {

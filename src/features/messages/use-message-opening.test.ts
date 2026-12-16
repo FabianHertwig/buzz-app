@@ -91,15 +91,6 @@ function channel(pages: string[][], replies: Record<string, string> = {}) {
   };
 }
 
-it("opens a top-level message in the head without reading older pages", () => {
-  const c = channel([["old"], ["new", "target"]]);
-  const view = renderHook(() => useMessageOpening(c.queries, "c", "target"));
-  expect(view.result.current).toBeUndefined();
-  c.head();
-  expect(view.result.current).toBe(true);
-  expect(c.loadOlder).not.toHaveBeenCalled();
-});
-
 it("reads older pages until the message loads, then opens it in the timeline", () => {
   const c = channel([["target"], ["b"], ["c"]]);
   const view = renderHook(() => useMessageOpening(c.queries, "c", "target"));

@@ -14,7 +14,7 @@ import { turnPrompt } from "../claude-code/prompt";
 import { fakeSpawn } from "../goose/goose-testing";
 import { GooseHistory } from "../goose/transcript";
 import { readUsage } from "../goose/usage";
-import { dayStart, since } from "../usage/stats";
+import { dayStart, DEFAULT_DAYS, lastDays, since } from "../usage/stats";
 import { CostRow } from "./CostRow";
 import { weekCost } from "./cost";
 
@@ -97,7 +97,7 @@ it("adds the last seven days up and ignores older requests", async () => {
   expect(week.total).toEqual({ value: 2.25, partial: false });
   // Usage's own window is read, so a read Usage joins misses nothing.
   expect(usage).toHaveBeenCalledWith(agent, {
-    since: since(NOW),
+    since: since(lastDays(NOW, DEFAULT_DAYS)),
     signal: expect.any(AbortSignal),
   });
 });
@@ -170,7 +170,7 @@ it("leaves Usage's month whole when its read joins the week's", async () => {
   );
   const [week, month] = await Promise.all([
     weekCost(goosey, agent, new AbortController().signal, NOW),
-    read(since(NOW)),
+    read(since(lastDays(NOW, DEFAULT_DAYS))),
   ]);
   expect(goose.geese).toHaveLength(1);
   expect(month.map((session) => session.id).sort()).toEqual([

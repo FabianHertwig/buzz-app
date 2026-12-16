@@ -294,9 +294,10 @@ export function withRecommended<C extends object>(config: C): C {
   return { ...rest, preset: PRESET } as C;
 }
 
-/** `config` off Recommended, keeping whatever else it holds. */
+/** `config` off Recommended, keeping whatever else it holds, including a
+ * preset of another kind, such as an ACP harness's. */
 export function offRecommended<C extends object>(config: C): C {
-  if (!("preset" in config)) return config;
+  if ((config as { preset?: unknown }).preset !== PRESET) return config;
   const { preset: _, ...rest } = config as C & { preset?: unknown };
   return rest as C;
 }

@@ -12,7 +12,9 @@ import {
   type TranscriptTurn,
 } from "../../features/agents/activity-transcript";
 import type { AgentKey } from "../../features/agents/membership";
+import type { HostFileStat } from "../../features/host/service";
 import { sessionTag, sessionTitle } from "./prompt";
+import { windowBytes } from "./steps";
 import { AppServer, Oversized, type Spawn } from "./rpc";
 import { READ_LIMIT } from "../../buzz-mcp/app-client";
 import {
@@ -466,51 +468,32 @@ const TAIL_BYTES = 32 << 20;
 const CACHE_RECORDS = 8192;
 const encoder = new TextEncoder();
 
-async function fileExit(
-  child: Awaited<ReturnType<Spawn>>,
-  signal: AbortSignal,
-) {
-  const stop = () => void child.kill();
-  signal.addEventListener("abort", stop, { once: true });
-  if (signal.aborted) stop();
-  const timer = setTimeout(stop, 60_000);
-  try {
-    const code = await child.exited;
-    signal.throwIfAborted();
-    return code;
-  } finally {
-    clearTimeout(timer);
-    signal.removeEventListener("abort", stop);
-  }
-}
+/** How Buzz reads a rollout file: `host.stat` and `host.readFilePage`. */
+export type RolloutFiles = Readonly<{
+  stat: (path: string) => Promise<HostFileStat>;
+  readFilePage: (
+    path: string,
+    start: number,
+    end: number,
+  ) => Promise<Readonly<{ bytes: Uint8Array; size: number }>>;
+}>;
 
 async function rolloutStat(
-  spawn: Spawn,
-  cwd: string,
+  files: RolloutFiles,
   path: string,
   signal: AbortSignal,
 ) {
-  let output = "";
-  const child = await spawn("rollout-stat", {
-    cwd,
-    args: [path],
-    onStdout: (s) => {
-      output += s;
-    },
-  });
-  const code = await fileExit(child, signal);
-  const match = /^(\d+) (\d+:\d+) (.+)$/.exec(output.trim());
-  const size = Number(match?.[1]);
-  if (code !== 0 || !match || !Number.isSafeInteger(size))
-    throw new Error(`Could not read ${path}`);
-  return { size, id: match[2], modified: match[3] };
+  const { size, fileId, mtimeMs, ctimeMs } = await files.stat(path);
+  signal.throwIfAborted();
+  return { size, id: fileId, modified: `${mtimeMs} ${ctimeMs}` };
 }
+
+const PAGE_BYTES = 32 << 20;
 
 /** The host delivers complete UTF-8 characters. Keep split records until
  * the next newline, including a partial last record that may grow on append. */
 async function readWindow(
-  spawn: Spawn,
-  cwd: string,
+  files: RolloutFiles,
   path: string,
   signal: AbortSignal,
   from: number,
@@ -518,47 +501,35 @@ async function readWindow(
   align: boolean,
   throughLine = false,
 ) {
-  const lines: Json[] = [];
-  const fragments: string[] = [];
-  let bytes = from;
-  let stderr = "";
-  const child = await spawn("read-window", {
-    cwd,
-    args: [
-      path,
-      String(from + 1),
-      String(size - from),
-      ...(align ? ["align"] : []),
-      ...(throughLine ? ["through-line"] : []),
-    ],
-    onStdout: (chunk) => {
-      const end = chunk.lastIndexOf("\n");
-      if (end < 0) {
-        fragments.push(chunk);
-        return;
-      }
-      fragments.push(chunk.slice(0, end + 1));
-      const complete = fragments.join("");
-      if (!throughLine) bytes += encoder.encode(complete).length;
-      for (const record of recordedLines(complete)) lines.push(record);
-      fragments.length = 0;
-      fragments.push(chunk.slice(end + 1));
-    },
-    onStderr: (data) => {
-      stderr += data;
-    },
-  });
-  const code = await fileExit(child, signal);
-  if (code !== 0) throw new Error(stderr.trim() || `Could not read ${path}`);
-  const skipped = align && /^\d+$/.test(stderr.trim()) ? Number(stderr) : 0;
-  const tail = fragments.join("");
+  const count = size - from;
+  let all = new Uint8Array(0);
+  // Through a line, read on past `size` until its record ends.
+  while (
+    all.length < count ||
+    (throughLine && all.indexOf(0x0a, count - 1) < 0)
+  ) {
+    const at = from + all.length;
+    const end = throughLine ? at + PAGE_BYTES : Math.min(at + PAGE_BYTES, size);
+    const page = await files.readFilePage(path, at, end);
+    signal.throwIfAborted();
+    if (page.size < size) throw new Error(`${path} shrank`);
+    if (page.bytes.length === 0) break;
+    const joined = new Uint8Array(all.length + page.bytes.length);
+    joined.set(all);
+    joined.set(page.bytes, all.length);
+    all = joined;
+  }
+  const { skipped, bytes } = windowBytes(all, count, { align, throughLine });
+  const text = new TextDecoder().decode(bytes);
+  const end = text.lastIndexOf("\n") + 1;
+  const complete = text.slice(0, end);
   return {
-    lines,
+    lines: recordedLines(complete),
     bytes:
       !throughLine && (!align || skipped > 0) && from + skipped < size
-        ? bytes + skipped
+        ? from + skipped + encoder.encode(complete).length
         : undefined,
-    trailing: recordedLines(tail),
+    trailing: recordedLines(text.slice(end)),
   };
 }
 
@@ -576,8 +547,7 @@ function firstTurn(lines: Json[], shown: Set<string>) {
  * mid-turn. Walk back to the preceding turn or EOF before accepting that cut.
  * Include the record straddling each cut in the preceding page. */
 async function hasShownPrefix(
-  spawn: Spawn,
-  directory: string,
+  files: RolloutFiles,
   path: string,
   signal: AbortSignal,
   end: number,
@@ -586,8 +556,7 @@ async function hasShownPrefix(
   while (end > 0) {
     const from = Math.max(0, end - (4 << 20));
     const read = await readWindow(
-      spawn,
-      directory,
+      files,
       path,
       signal,
       Math.max(0, from - 1),
@@ -674,15 +643,14 @@ export function afterWindow(
 }
 
 async function rollout(
-  spawn: Spawn,
-  directory: string,
+  files: RolloutFiles,
   path: string,
   signal: AbortSignal,
   turns: readonly TranscriptTurn[],
 ) {
   const oldest = turns[0]?.turnId;
   if (!oldest) return [];
-  const source = [spawn, directory, path, signal] as const;
+  const source = [files, path, signal] as const;
   const file = await rolloutStat(...source);
   const known = rollouts.get(path);
   const tooLarge = () =>
@@ -733,6 +701,7 @@ async function rollout(
  * this device. */
 export async function readTranscript(
   spawn: Spawn,
+  files: RolloutFiles,
   lookup: Lookup,
   signal: AbortSignal,
   name?: Names,
@@ -771,12 +740,9 @@ export async function readTranscript(
         if (!thread?.path)
           throw new Error("The local session file is unavailable.");
         paths.push(thread.path);
-        // Codex supplies the rollout in Buzz's own home. Use its directory:
-        // the desktop host rejects a relative process cwd, including ".".
-        const directory = thread.path.slice(0, thread.path.lastIndexOf("/"));
         restoreRecordedTools(
           mapped,
-          await rollout(spawn, directory, thread.path, signal, mapped),
+          await rollout(files, thread.path, signal, mapped),
         );
       } catch (error) {
         signal.throwIfAborted();

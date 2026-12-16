@@ -1,4 +1,9 @@
-import { localActivity, localWorkLabel, localWorkRoot } from "./local-activity";
+import {
+  localActivity,
+  localWorkLabel,
+  localWorkMatchesThread,
+  localWorkRoot,
+} from "./local-activity";
 import type { RelaySession } from "../relay/session";
 import type { TypingEntry } from "../relay/typing";
 import {
@@ -172,7 +177,7 @@ export function currentActivity(
             (row) =>
               row.agent === agent &&
               row.channelId === channelId &&
-              (!threadRootId || row.threadRootId === threadRootId) &&
+              (!threadRootId || localWorkMatchesThread(row, threadRootId)) &&
               (row.state === "working" || row.state === "waiting"),
           )
           .map((row) => localWorkRoot(row) ?? null),
@@ -202,7 +207,7 @@ export function workingRequests(
       row.agent === agent &&
       row.channelId === channelId &&
       (threadRootId
-        ? row.threadRootId === threadRootId
+        ? localWorkMatchesThread(row, threadRootId)
         : includeThreads || !row.thread),
   );
   if (local.length)

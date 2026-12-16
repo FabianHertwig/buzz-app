@@ -7,15 +7,23 @@ import {
   render,
   screen,
 } from "@testing-library/react";
-import { useState } from "react";
+import userEvent from "@testing-library/user-event";
+import { useState, type ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { readView, writeView } from "../../shared/view-state";
-import { SidebarCardResize, useSidebarCardSize } from "./SidebarCardResize";
+import type { SeenStore } from "../../shared/design-system/ui/EducationHint";
+import {
+  SidebarCardResize,
+  useSidebarCardSize,
+  useSidebarCardWindow,
+} from "./SidebarCardResize";
+import { SeenContext, sidebarTourKey } from "./seen-context";
 
 const ROW = 32;
 afterEach(cleanup);
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 /** Reports from the card's size observer, as a width or row-height change
  * would send. */
@@ -46,8 +54,10 @@ function Card({
   marks = {},
   open,
   held,
+  onSeeMore,
 }: {
   rows: number;
+  onSeeMore?: () => void;
   /** The row of the open conversation. */
   open?: number;
   /** The row just moved into the card. */
@@ -64,6 +74,7 @@ function Card({
         size={size}
         onResize={resize}
         onToggle={toggle}
+        onSeeMore={onSeeMore}
       >
         {Array.from({ length: rows }, (_, index) => `Row ${index}`).map(
           (row) => (
@@ -221,6 +232,60 @@ it("steps a row with the keyboard, and double-click opens full and resets to sev
   expect(list.style.maxHeight).toBe(`${7 * ROW}px`);
 });
 
+/** A Seen service where the tour is behind them but the grip's tip still
+ * shows. */
+function Unseen({ children }: { children: ReactNode }) {
+  const [seen] = useState<SeenStore>(() => {
+    const marks = new Set<string>([sidebarTourKey]);
+    const listeners = new Set<() => void>();
+    return {
+      has: (key) => marks.has(key),
+      mark: (key) => {
+        marks.add(key);
+        for (const listener of listeners) listener();
+      },
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+  });
+  return <SeenContext.Provider value={seen}>{children}</SeenContext.Provider>;
+}
+
+it.each([
+  [9, false, "Drag to resize · Double-click to expand"],
+  [9, true, "Drag to resize · Double-click to collapse"],
+  [3, false, "Drag to resize"],
+  [3, true, "Drag to resize"],
+])(
+  "offers double-click in the grip's tip only when it changes what %i rows show (full: %s)",
+  async (rows, full, tip) => {
+    const user = userEvent.setup();
+    if (full)
+      writeView("scope", "sidebar:card-sizes", {
+        "group:work": Number.MAX_SAFE_INTEGER,
+      });
+    render(
+      <Unseen>
+        <Card rows={rows} />
+      </Unseen>,
+    );
+    layOut();
+    const grip = screen.getByRole("separator", { name: "Resize Work" });
+    await user.hover(grip);
+    const hint = await screen.findByRole(
+      "tooltip",
+      { hidden: true },
+      { timeout: 3000 },
+    );
+    expect(hint).toHaveTextContent(new RegExp(`^${tip}$`));
+    // The grip keeps its own name, and the tip describes it while it shows.
+    expect(grip).toHaveAccessibleName("Resize Work");
+    expect(grip).toHaveAccessibleDescription(tip);
+  },
+);
+
 it("tells assistive technology how many rows show, and Enter toggles full", () => {
   render(<Card rows={9} />);
   const list = layOut();
@@ -254,28 +319,38 @@ it("counts unread that waits on you past the edge, and opens to the lowest", () 
   for (const _ of [1, 2, 3]) fireEvent.keyDown(grip, { key: "ArrowUp" });
   expect(list.style.maxHeight).toBe(`${3 * ROW}px`);
   // The DM and the mention count; ordinary channel backlog does not.
-  const badge = screen.getByRole("button", {
-    name: "Show 2 unread conversations below in Work",
-  });
-  expect(badge).toHaveTextContent("2 unread");
-  fireEvent.click(badge);
+  fireEvent.click(
+    screen.getByRole("button", { name: "2 more unread in Work" }),
+  );
   // The mention is the last row, so the card opens full.
   expect(list.style.maxHeight).toBe("");
   expect(screen.queryByRole("button", { name: /unread/ })).toBeNull();
 });
 
-it("opens only as far as the lowest unread that waits on you", () => {
-  render(<Card rows={6} marks={{ 3: "mention", 5: "channel" }} />);
+it("opens only as far as the lowest unread that waits on you, then gives See all back", () => {
+  render(
+    <Card
+      rows={6}
+      marks={{ 3: "mention", 5: "channel" }}
+      onSeeMore={() => {}}
+    />,
+  );
   const list = layOut();
   const grip = screen.getByRole("separator", { name: "Resize Work" });
   for (const _ of [1, 2, 3]) fireEvent.keyDown(grip, { key: "ArrowUp" });
+  // The unread takes See all's place while it's hidden.
+  expect(screen.queryByRole("button", { name: /^See all/ })).toBeNull();
   fireEvent.click(
     screen.getByRole("button", {
-      name: "Show 1 unread conversation below in Work",
+      name: "1 more unread in Work",
     }),
   );
   expect(list.style.maxHeight).toBe(`${4 * ROW}px`);
   expect(screen.queryByRole("button", { name: /unread/ })).toBeNull();
+  // Rows are still past the edge, so See all returns for them.
+  expect(
+    screen.getByRole("button", { name: "See all in Work, 6 conversations" }),
+  ).toBeInTheDocument();
 });
 
 it("follows a marker that changes in place, and leaves muted ones out", async () => {
@@ -289,7 +364,7 @@ it("follows a marker that changes in place, and leaves muted ones out", async ()
   await act(async () => {});
   expect(
     screen.getByRole("button", {
-      name: "Show 1 unread conversation below in Work",
+      name: "1 more unread in Work",
     }),
   ).toBeInTheDocument();
   // Then its channel is muted, without the row re-rendering: the row stops
@@ -305,6 +380,51 @@ it("follows a marker that changes in place, and leaves muted ones out", async ()
   expect(screen.queryByRole("button", { name: /unread/ })).toBeNull();
 });
 
+it("leaves out a conversation on its way out", async () => {
+  render(<Card rows={5} marks={{ 4: "dm" }} />);
+  layOut();
+  const grip = screen.getByRole("separator", { name: "Resize Work" });
+  for (const _ of [1, 2]) fireEvent.keyDown(grip, { key: "ArrowUp" });
+  expect(
+    screen.getByRole("button", { name: "1 more unread in Work" }),
+  ).toBeInTheDocument();
+  await act(async () => {
+    document
+      .querySelector('[data-channel-id="Row 4"]')
+      ?.closest("[data-card-row]")
+      ?.setAttribute("data-card-leaving", "");
+  });
+  expect(screen.queryByRole("button", { name: /unread/ })).toBeNull();
+});
+
+it("settles what changed while the window was hidden before it shows again", async () => {
+  const { rerender } = render(
+    <Card rows={7} marks={{ 4: "mention", 5: "dm", 6: "mention" }} />,
+  );
+  const list = layOut();
+  const grip = screen.getByRole("separator", { name: "Resize Work" });
+  for (const _ of [1, 2, 3]) fireEvent.keyDown(grip, { key: "ArrowUp" });
+  expect(
+    screen.getByRole("button", { name: "3 more unread in Work" }),
+  ).toBeInTheDocument();
+  // The window goes to another Space: it draws no frames until it's back.
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal("requestAnimationFrame", (run: FrameRequestCallback) => {
+    frames.push(run);
+    return frames.length;
+  });
+  vi.stubGlobal("cancelAnimationFrame", () => {});
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+  // Meanwhile two of them are read elsewhere.
+  rerender(<Card rows={7} marks={{ 4: "mention" }} />);
+  await act(async () => {});
+  // The card already shows where it lands, so nothing moves as it returns.
+  expect(
+    screen.getByRole("button", { name: "1 more unread in Work" }),
+  ).toBeInTheDocument();
+  expect(list.style.maxHeight).toBe(`${4 * ROW}px`);
+});
+
 it("never counts a muted conversation past the edge", () => {
   render(<Card rows={5} marks={{ 3: "muted", 4: "dm" }} />);
   layOut();
@@ -312,34 +432,48 @@ it("never counts a muted conversation past the edge", () => {
   for (const _ of [1, 2]) fireEvent.keyDown(grip, { key: "ArrowUp" });
   expect(
     screen.getByRole("button", {
-      name: "Show 1 unread conversation below in Work",
+      name: "1 more unread in Work",
     }),
   ).toBeInTheDocument();
 });
 
-it("hands focus to the grip when a focused badge goes because its unread was read elsewhere", async () => {
+it("hands focus to the grip when a focused unread row goes because its unread was read elsewhere", async () => {
   const { rerender } = render(<Card rows={5} marks={{ 3: "mention" }} />);
   layOut();
   const grip = screen.getByRole("separator", { name: "Resize Work" });
   for (const _ of [1, 2]) fireEvent.keyDown(grip, { key: "ArrowUp" });
-  const badge = screen.getByRole("button", {
-    name: "Show 1 unread conversation below in Work",
+  const unreadRow = screen.getByRole("button", {
+    name: "1 more unread in Work",
   });
-  badge.focus();
+  unreadRow.focus();
   rerender(<Card rows={5} />);
   await act(async () => {});
-  expect(badge).not.toBeInTheDocument();
+  expect(unreadRow).not.toBeInTheDocument();
   expect(grip).toHaveFocus();
 });
 
-it("leaves focus the user moved when a badge goes", async () => {
+it("never hands a focused unread row's focus to See all when it takes the row back", async () => {
+  const { rerender } = render(
+    <Card rows={5} marks={{ 3: "mention" }} onSeeMore={() => {}} />,
+  );
+  layOut();
+  const grip = screen.getByRole("separator", { name: "Resize Work" });
+  for (const _ of [1, 2]) fireEvent.keyDown(grip, { key: "ArrowUp" });
+  screen.getByRole("button", { name: "1 more unread in Work" }).focus();
+  rerender(<Card rows={5} onSeeMore={() => {}} />);
+  await act(async () => {});
+  expect(
+    screen.getByRole("button", { name: /^See all in Work/ }),
+  ).not.toHaveFocus();
+  expect(grip).toHaveFocus();
+});
+
+it("leaves focus the user moved when an unread row goes", async () => {
   const { rerender } = render(<Card rows={5} marks={{ 3: "mention" }} />);
   layOut();
   const grip = screen.getByRole("separator", { name: "Resize Work" });
   for (const _ of [1, 2]) fireEvent.keyDown(grip, { key: "ArrowUp" });
-  screen
-    .getByRole("button", { name: "Show 1 unread conversation below in Work" })
-    .focus();
+  screen.getByRole("button", { name: "1 more unread in Work" }).focus();
   const elsewhere = screen.getByRole("button", { name: "Row 0" });
   elsewhere.focus();
   rerender(<Card rows={5} />);
@@ -347,29 +481,29 @@ it("leaves focus the user moved when a badge goes", async () => {
   expect(elsewhere).toHaveFocus();
 });
 
-it("hands focus to the grip when the badge is used from the keyboard", () => {
+it("hands focus to the grip when the unread row is used from the keyboard", () => {
   render(<Card rows={5} marks={{ 3: "mention" }} />);
   layOut();
   const grip = screen.getByRole("separator", { name: "Resize Work" });
   for (const _ of [1, 2]) fireEvent.keyDown(grip, { key: "ArrowUp" });
-  const badge = screen.getByRole("button", {
-    name: "Show 1 unread conversation below in Work",
+  const unreadRow = screen.getByRole("button", {
+    name: "1 more unread in Work",
   });
-  badge.focus();
+  unreadRow.focus();
   // Keyboard activation clicks with no pointer detail.
-  fireEvent.click(badge, { detail: 0 });
-  expect(badge).not.toBeInTheDocument();
+  fireEvent.click(unreadRow, { detail: 0 });
+  expect(unreadRow).not.toBeInTheDocument();
   expect(grip).toHaveFocus();
 });
 
-it("remembers full when the badge opens to the last row", () => {
+it("remembers full when the unread row opens to the last row", () => {
   render(<Card rows={5} marks={{ 4: "dm" }} />);
   const list = layOut();
   const grip = screen.getByRole("separator", { name: "Resize Work" });
   for (const _ of [1, 2]) fireEvent.keyDown(grip, { key: "ArrowUp" });
   fireEvent.click(
     screen.getByRole("button", {
-      name: "Show 1 unread conversation below in Work",
+      name: "1 more unread in Work",
     }),
   );
   expect(list.style.maxHeight).toBe("");
@@ -494,12 +628,78 @@ it("pins the open conversation under the last row while it sorts past the edge",
   expect(screen.getByRole("separator")).toHaveAttribute("aria-valuenow", "7");
   // The size it saves is the card's own, not counting the pinned row.
   expect(saved()).toEqual({});
+  // Caught mid-slide, as a reorder made while the window is hidden leaves it,
+  // it still takes one row under the edge, not the slide's distance more.
+  vi.stubGlobal(
+    "DOMMatrixReadOnly",
+    class {
+      m42: number;
+      constructor(transform: string) {
+        this.m42 = Number(/translateY\((-?[\d.]+)px\)/.exec(transform)?.[1]);
+      }
+    },
+  );
+  pinned.dataset.moving = "";
+  pinned.style.transform = `translateY(${-ROW}px)`;
+  pinned.getBoundingClientRect = () =>
+    ({ top: 9 * ROW, bottom: 10 * ROW }) as DOMRect;
+  resized();
+  expect(list.style.maxHeight).toBe(`${8 * ROW}px`);
   // Opening one that shows, or none, puts it back.
   rerender(<Card rows={12} open={2} />);
   resized();
   expect(pinned).not.toHaveAttribute("data-card-pinned");
   expect(pinned).toHaveAttribute("data-card-clipped");
   expect(list.style.maxHeight).toBe(`${7 * ROW}px`);
+});
+
+it("keeps rows showing while a glide trims past the open conversation, then pins it", () => {
+  render(<Card rows={12} open={10} />);
+  const list = layOut();
+  resized();
+  const grip = screen.getByRole("separator", { name: "Resize Work" });
+  const rows = [...document.querySelectorAll<HTMLElement>("[data-card-row]")];
+  const open = rows[10] as HTMLElement;
+  fireEvent.doubleClick(grip);
+  expect(list.style.maxHeight).toBe("");
+  // Closing full glides; until the edge lands, the rows past it still show.
+  const computed = window.getComputedStyle.bind(window);
+  const transition: Record<string, string> = {
+    transitionProperty: "max-height",
+    transitionDuration: "0.5s",
+    transitionDelay: "0s",
+  };
+  vi.spyOn(window, "getComputedStyle").mockImplementation((element, pseudo) => {
+    const style = computed(element, pseudo);
+    if (element !== list) return style;
+    return new Proxy(style, {
+      get: (target, key) =>
+        typeof key === "string" && key in transition
+          ? transition[key]
+          : Reflect.get(target, key),
+    });
+  });
+  fireEvent.doubleClick(grip);
+  expect(list.style.maxHeight).toBe(`${8 * ROW}px`);
+  expect(open).not.toHaveAttribute("data-card-pinned");
+  expect(open.inert).toBe(false);
+  expect(rows[7]).toHaveAttribute("data-card-clipped");
+  // A frame mid-glide settles again without pinning.
+  resized();
+  expect(open).not.toHaveAttribute("data-card-pinned");
+  // Another property finishing is not the edge landing.
+  fireEvent(
+    list,
+    Object.assign(new Event("transitionend"), { propertyName: "opacity" }),
+  );
+  expect(open).not.toHaveAttribute("data-card-pinned");
+  fireEvent(
+    list,
+    Object.assign(new Event("transitionend"), { propertyName: "max-height" }),
+  );
+  expect(open).toHaveAttribute("data-card-pinned");
+  expect(open.style.getPropertyValue("--card-pin-top")).toBe(`${7 * ROW}px`);
+  expect(list.style.maxHeight).toBe(`${8 * ROW}px`);
 });
 
 it("pins a row just moved past the edge in place of the open one, before focus moves", () => {
@@ -668,4 +868,115 @@ it("leaves space another card holds when a card that held it goes away", () => {
     height.mockRestore();
     restore();
   }
+});
+
+it("sizes an icon-tile card to one extra line when pinning a tile that is not last on its line", () => {
+  writeView("scope", "sidebar:card-sizes", { "group:work": 6 });
+  render(<Card rows={12} open={7} />);
+  const list = layOut(ROW, 3);
+  resized();
+  // 3 tiles/line, size 6 (2 lines) + pinned tile #7 (line 3) = 3 lines (not 4).
+  expect(list.style.maxHeight).toBe(`${3 * ROW}px`);
+  expect(list).toHaveAttribute("data-card-has-pinned");
+});
+
+it("preserves exact stop ends when row tops are non-monotonic during a reorder", () => {
+  writeView("scope", "sidebar:card-sizes", { "group:work": 1 });
+  render(<Card rows={5} />);
+  const rows = [...document.querySelectorAll<HTMLElement>("[data-card-row]")];
+  const list = rows[0]?.parentElement as HTMLElement;
+  const tops = [13, 14, 10, 15, 50];
+  for (const [index, row] of rows.entries()) {
+    const top = tops[index] ?? 0;
+    row.getBoundingClientRect = () => ({ top, bottom: top + 10 }) as DOMRect;
+  }
+  list.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
+  Object.defineProperty(list, "scrollHeight", {
+    value: 80,
+    configurable: true,
+  });
+  resized();
+  // stops([13, 14, 10, 15, 50]) = [15, 50, 15, 50, 80]: two stops <= 15 (not
+  // four, which a stale groupEnd of 50 for index 0 would produce).
+  expect(screen.getByRole("separator")).toHaveAttribute("aria-valuenow", "2");
+});
+
+it("falls back to stops() when leaving rows overlap reflowed survivors", () => {
+  writeView("scope", "sidebar:card-sizes", { "group:work": 3 });
+  render(<Card rows={5} />);
+  const rows = [...document.querySelectorAll<HTMLElement>("[data-card-row]")];
+  const list = rows[0]?.parentElement as HTMLElement;
+  // Two rows leaving at 0/32px while three survivors reflowed underneath to 0/32/64px.
+  const tops = [0, 32, 0, 32, 64];
+  rows[0]?.setAttribute("data-card-leaving", "");
+  rows[1]?.setAttribute("data-card-leaving", "");
+  for (const [index, row] of rows.entries()) {
+    const top = tops[index] ?? 0;
+    row.getBoundingClientRect = () => ({ top, bottom: top + 32 }) as DOMRect;
+  }
+  list.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
+  Object.defineProperty(list, "scrollHeight", {
+    value: 96,
+    configurable: true,
+  });
+  resized();
+  // Base stops([0, 32, 0, 32, 64]) = [32, 64, 32, 64, 96]: cap 64px, 2 shown.
+  expect(list.style.maxHeight).toBe("64px");
+  expect(screen.getByRole("separator")).toHaveAttribute("aria-valuenow", "2");
+});
+
+it("exposes windowLimit while clipped and resets expansion after grip hover and blur", () => {
+  function Probe() {
+    const limit = useSidebarCardWindow();
+    const ids = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9"];
+    return (
+      <>
+        {ids.map((id, index) => (
+          <div
+            key={id}
+            data-card-row=""
+            data-window-limit={index === 0 ? (limit ?? "full") : undefined}
+          >
+            {id}
+          </div>
+        ))}
+      </>
+    );
+  }
+  render(
+    <SidebarCardResize
+      label="Channels"
+      size={5}
+      onResize={vi.fn()}
+      onToggle={vi.fn()}
+      windowable
+    >
+      <Probe />
+    </SidebarCardResize>,
+  );
+  const rows = [...document.querySelectorAll<HTMLElement>("[data-card-row]")];
+  const list = rows[0]?.parentElement as HTMLElement;
+  for (const [index, row] of rows.entries()) {
+    row.getBoundingClientRect = () =>
+      ({ top: index * 32, bottom: (index + 1) * 32 }) as DOMRect;
+  }
+  list.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
+  Object.defineProperty(list, "scrollHeight", {
+    value: rows.length * 32,
+    configurable: true,
+  });
+  resized();
+  const probe = document.querySelector<HTMLElement>("[data-window-limit]");
+  const grip = screen.getByRole("separator");
+  expect(probe).toHaveAttribute("data-window-limit", "7");
+
+  fireEvent.pointerEnter(grip);
+  expect(probe).toHaveAttribute("data-window-limit", "full");
+  fireEvent.pointerLeave(grip);
+  expect(probe).toHaveAttribute("data-window-limit", "7");
+
+  fireEvent.focus(grip);
+  expect(probe).toHaveAttribute("data-window-limit", "full");
+  fireEvent.blur(grip);
+  expect(probe).toHaveAttribute("data-window-limit", "7");
 });

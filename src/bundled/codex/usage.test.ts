@@ -2,8 +2,8 @@ import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, expect, it } from "vitest";
+import { basename, join } from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
 import type { HostProcessOptions } from "../../features/host/service";
 import manifest from "./manifest.json";
 import type { Wire } from "./rpc";
@@ -273,7 +273,7 @@ it("finds the agent's threads by name, reads their rollouts, and later only thos
   const host = {
     spawn,
     readFile: async (path: string) => {
-      reads.push(path.slice(path.lastIndexOf("/") + 1));
+      reads.push(basename(path));
       return new Uint8Array(await readFile(path));
     },
   };
@@ -327,6 +327,103 @@ it("finds the agent's threads by name, reads their rollouts, and later only thos
   reads.length = 0;
   await read();
   expect(reads).toEqual(["gone.jsonl"]);
+});
+
+it("remembers settled threads across restarts in the usage cache", async () => {
+  const base = mkdtempSync(join(tmpdir(), "codex-usage-"));
+  home = base;
+  const path = join(base, "mine.jsonl");
+  writeFileSync(
+    path,
+    [
+      instructions(),
+      model(2, "gpt-6.1-sol"),
+      prompt,
+      record(1000, 4, 0, 2),
+    ].join("\n"),
+  );
+  const thread = {
+    id: "mine",
+    name: "Buzz #dev · Sol",
+    path,
+    updatedAt: (hour + 1000) / 1000,
+  };
+  const spawn = processes((params) => {
+    const every =
+      Array.isArray(params.modelProviders) && !params.modelProviders.length;
+    const found =
+      every &&
+      !params.parentThreadId &&
+      thread.name.includes(String(params.searchTerm));
+    return { data: found ? [thread] : [], nextCursor: null };
+  });
+  const saved = new Map<string, { stamp: string; value: unknown }>();
+  const usage = {
+    load: async <T>(_harness: string, prefix: string) =>
+      new Map(
+        [...saved]
+          .filter(([key]) => key.startsWith(prefix))
+          .map(([key, entry]) => [key, entry as { stamp: string; value: T }]),
+      ),
+    save: (_harness: string, key: string, stamp: string, value: unknown) => {
+      saved.set(key, { stamp, value });
+    },
+  };
+  const run = async (reads: string[]) => {
+    vi.resetModules();
+    const fresh = await import("./usage");
+    return fresh.readUsage(
+      {
+        spawn,
+        usage,
+        readFile: async (file: string) => {
+          reads.push(basename(file));
+          return new Uint8Array(await readFile(file));
+        },
+      },
+      { ...sol, name: "Sol" },
+      hour - HOUR,
+      new AbortController().signal,
+    );
+  };
+  const first: string[] = [];
+  expect((await run(first)).map((session) => session.id)).toEqual(["mine"]);
+  expect(first).toEqual(["mine.jsonl"]);
+  const second: string[] = [];
+  const sessions = await run(second);
+  expect(second).toEqual([]);
+  expect(sessions[0]?.observations).toHaveLength(1);
+});
+
+it("lists the agent's threads by update, stopping at the first page past the period", async () => {
+  const day = 86_400;
+  const recent = (hour + 1000) / 1000;
+  // Newest update first, as Codex sorts them when asked.
+  const threads = [
+    { id: "now", updatedAt: recent },
+    { id: "again", updatedAt: recent - 30 },
+    { id: "yesterday", updatedAt: recent - day },
+    { id: "week", updatedAt: recent - 7 * day },
+  ].map((thread) => ({ ...thread, name: "Buzz #dev · Sol", path: null }));
+  const asked: Record<string, unknown>[] = [];
+  const spawn = processes((params) => {
+    if (params.parentThreadId) return { data: [], nextCursor: null };
+    asked.push(params);
+    const start = Number(params.cursor ?? 0);
+    return {
+      data: threads.slice(start, start + 1),
+      nextCursor: start + 1 < threads.length ? String(start + 1) : null,
+    };
+  });
+  await readUsage(
+    { spawn, readFile: async () => new Uint8Array() },
+    { ...sol, name: "Sol" },
+    hour - HOUR,
+    new AbortController().signal,
+  );
+  // The third page ends before the period; the fourth is never asked for.
+  expect(asked).toHaveLength(3);
+  expect(asked[0]).toMatchObject({ sortKey: "updated_at" });
 });
 
 it("reads at most four rollouts at once, across agents and their subagents", async () => {

@@ -1,3 +1,5 @@
+// The app loads its styles first, so they set the order of the CSS layers.
+import "../../src/shared/styles/globals.css";
 import { finalizeEvent, generateSecretKey } from "nostr-tools";
 import type { RelayEvent } from "../../src/features/relay/events";
 import {
@@ -13,14 +15,13 @@ import { createConfigWriter } from "../../src/features/agents/config-writes";
 import { createAppearance } from "../../src/shared/theme/service";
 import { ClaudeLogoIcon } from "../../src/shared/design-system/icons";
 import { agentAvatars } from "../../src/features/agents/avatar-packs";
+import { bitties } from "../../src/bundled/bitties";
 import { createRoot } from "react-dom/client";
 import { useId, useState } from "react";
 import { AgentSaveButton } from "../../src/features/agents/AgentSaveButton";
 import { CreationReview } from "../../src/bundled/agents/CreationReview";
 import { UpdateReview } from "../../src/bundled/agents/UpdateReview";
 import { AgentsPage } from "../../src/bundled/agents/AgentsPage";
-import { AgentDetails } from "../../src/bundled/agents/AgentDetails";
-import { createAgentMemories } from "../../src/features/agents/memory";
 import type {
   Agent,
   Agents,
@@ -29,6 +30,7 @@ import type {
   AgentUpdateRequest,
   NewAgent,
   AgentViewProps,
+  RegisteredAgentAvatarSource,
 } from "../../src/features/agents/service";
 import type { RelayData } from "../../src/features/relay/service";
 import { AgentInstructions } from "../../src/features/agents/AgentInstructions";
@@ -38,7 +40,11 @@ import { createTabs as createClaudeTabs } from "../../src/bundled/claude-code/ta
 import { DEFAULT_CONFIG as claudeDefaults } from "../../src/bundled/claude-code/runtime";
 import { createTabs as createCodexTabs } from "../../src/bundled/codex/tabs";
 import { defaults as codexDefaults } from "../../src/bundled/codex/config";
-import "../../src/shared/styles/globals.css";
+import type { CodexProvider } from "../../src/bundled/codex/tabs";
+import type { CodexRuntime } from "../../src/bundled/codex/runtime";
+import type { Spawn } from "../../src/bundled/codex/rpc";
+import type { CodexSetup } from "../../src/bundled/codex/setup";
+import type { RolloutFiles } from "../../src/bundled/codex/transcript";
 
 const harness = new URLSearchParams(location.search).get("harness");
 const settingsSync = new URLSearchParams(location.search).has("settingsSync");
@@ -56,14 +62,8 @@ const inheritedModel = new URLSearchParams(location.search).get(
 );
 const saveFooter = new URLSearchParams(location.search).has("saveFooter");
 const instructions = new URLSearchParams(location.search).get("instructions");
-const memoryLabel = new URLSearchParams(location.search).get("memoryLabel");
 
-function Settings({
-  agent,
-  save,
-  settingsContent,
-  settingsSection,
-}: AgentViewProps<{ instructions?: string }>) {
+function Settings({ agent, save }: AgentViewProps<{ instructions?: string }>) {
   const form = useId();
   const saved = agent.config.instructions ?? "";
   const [draft, setDraft] = useState(saved);
@@ -88,7 +88,6 @@ function Settings({
         )}
       </p>
       <AgentInstructions value={draft} onChange={setDraft} />
-      {settingsSection === "runtime" && settingsContent}
       <AgentSaveButton form={form} saving={saving} disabled={draft === saved} />
     </form>
   );
@@ -280,11 +279,16 @@ if (thinkingHarness === "claude") {
     status: { state: "ready", version: "fixture" },
     running: undefined,
   });
+  const files: RolloutFiles = {
+    stat: () => Promise.reject(new Error("No such file")),
+    readFilePage: () => Promise.reject(new Error("No such file")),
+  };
   const tabs = createCodexTabs(
-    provider as never,
-    {} as never,
-    (() => Promise.resolve(undefined)) as never,
-    setup as never,
+    provider as unknown as CodexProvider,
+    {} as CodexRuntime,
+    (() => Promise.resolve(undefined)) as unknown as Spawn,
+    files,
+    setup as unknown as CodexSetup,
   );
   thinkingTypes.codex = {
     ...type,
@@ -416,7 +420,6 @@ const proposingSettings = new URLSearchParams(location.search).has(
   "proposeSettings",
 );
 const reviewing = new URLSearchParams(location.search).has("review");
-const changing = new URLSearchParams(location.search).has("change");
 const types = thinkingTypes[thinkingHarness ?? ""]
   ? [thinkingTypes[thinkingHarness ?? ""]]
   : harness
@@ -426,33 +429,15 @@ const types = thinkingTypes[thinkingHarness ?? ""]
           { ...type, title: "Alternative" },
           { ...other, title: "Claude Code", icon: ClaudeLogoIcon },
         ]
-      : changing
-        ? [type, other]
-        : [type];
-if (changing || proposingSettings) {
+      : [type];
+if (proposingSettings) {
   snapshot.agents = snapshot.agents.map((agent) => ({
     ...agent,
     relay: "wss://relay.example",
   }));
   snapshot.running = snapshot.agents;
 }
-let updates: readonly AgentUpdateRequest[] = changing
-  ? [
-      {
-        id: "change",
-        requester: "a".repeat(64),
-        requesterName: "Parent",
-        owner: "f".repeat(64),
-        community: "https://relay.example",
-        agent: "1".repeat(64),
-        agentName: "Ada",
-        agentType: type.key,
-        name: "Ada Reviewer",
-        type: other.key,
-        instructions: "Review pull requests before they merge.",
-      },
-    ]
-  : [];
+let updates: readonly AgentUpdateRequest[] = [];
 const changed: NewAgent[] = [];
 const failFirstApproval = new URLSearchParams(location.search).has("fail");
 let approvalAttempts = 0;
@@ -503,8 +488,21 @@ Object.assign(window, {
     for (const listener of listeners) listener();
   },
 });
+// `?bitties` adds the bundled Bitties source, as the app does once it is on.
+const avatarSources: readonly RegisteredAgentAvatarSource[] =
+  new URLSearchParams(location.search).has("bitties")
+    ? [
+        Object.freeze({
+          ...bitties,
+          key: "buzz.bitties/bitties",
+          pluginId: "buzz.bitties",
+          revision: "bundled",
+        }),
+      ]
+    : [];
 const agents = {
   snapshot: () => snapshot,
+  avatarSources: () => avatarSources,
   subscribe: (listener: () => void) => {
     listeners.add(listener);
     return () => listeners.delete(listener);
@@ -552,6 +550,7 @@ const agents = {
   addedTabs: () => [],
   registerTab: () => {},
   controlAttention: () => {},
+  memoryEditable: () => false,
   joinable: () => (teamImport ? joining : []),
   join: async (key: string) => {
     joined.push(key);
@@ -755,52 +754,10 @@ const relay = {
 } as unknown as RelayData;
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing fixture root");
-const memoryOwner =
-  memoryLabel === null
-    ? undefined
-    : createAgentMemories(
-        async () => ({
-          entries: [
-            {
-              slug: "core",
-              body: "Keep replies concise.",
-              eventId: "b".repeat(64),
-              createdAt: 1_700_000_000,
-            },
-            {
-              slug: memoryLabel,
-              body: `# Saved detail\n\n${"A long body remains readable. ".repeat(30)}`,
-              eventId: "c".repeat(64),
-              createdAt: 1_700_000_000,
-            },
-          ],
-          partial: false,
-        }),
-        "f".repeat(64),
-        () => true,
-      );
-const memoryAgent = snapshot.agents[0];
-if (memoryOwner && !memoryAgent) throw new Error("Missing memory agent");
 createRoot(root).render(
-  <div
-    className="h-screen"
-    style={memoryOwner ? { maxWidth: "28rem" } : undefined}
-  >
-    {memoryOwner && memoryAgent ? (
-      <AgentDetails
-        agents={agents}
-        agent={{ ...memoryAgent, relay: "wss://current.example" }}
-        type={type}
-        types={types}
-        channels={[]}
-        memories={memoryOwner.capability}
-        onRemoved={() => {}}
-        messageAction={() => null}
-      />
-    ) : (
-      <AgentsPage agents={agents} relay={relay} />
-    )}
+  <div className="h-screen">
+    <AgentsPage agents={agents} relay={relay} />
     {reviewing && <CreationReview agents={agents} />}
-    {(changing || proposingSettings) && <UpdateReview agents={agents} />}
+    {proposingSettings && <UpdateReview agents={agents} />}
   </div>,
 );

@@ -71,6 +71,21 @@ it("resolves a cold Doc link after roster discovery interrupts its first read", 
   );
 });
 
+it("resolves a bare Doc link from metadata without fetching the body", async () => {
+  const f = await workspaceFixture({ artifactReadMode: "compact" });
+  const doc = f.seed("Meeting notes", "Signed doc content");
+  const url = docUrl(doc, f.origin);
+  render(<ToastProvider>{docLinks(f)(url)}</ToastProvider>);
+  expect(await screen.findByRole("link", { name: doc.title })).toHaveAttribute(
+    "href",
+    url,
+  );
+  expect(f.artifactReads.snapshot()).toMatchObject({
+    summaryReads: 1,
+    fullRevisions: 0,
+  });
+});
+
 it("names a bare link for the current reader, follows renames, and drops the title when access is revoked", async () => {
   const readFinished = gate();
   const releaseRead = gate();

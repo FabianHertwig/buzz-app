@@ -1,4 +1,6 @@
+import { parseBuzzLink } from "../navigation/buzz-links";
 import { scanMarkdown } from "../relay/message-content";
+import { labeledAddress } from "./link-forms";
 import { preparedMarkdown, recentResults } from "./markdown-preparation";
 import { messageLinkParts } from "./message-link-parts";
 
@@ -34,27 +36,35 @@ export const httpsUrl = (value: string) => {
 export type PreviewLink = Readonly<{
   url: string;
   /** Where in `content` the link that earned the card begins, when it is
-   * written so that rewriting it to `<url>` keeps all the author wrote. */
+   * written so that putting its address in `<…>` keeps all the author wrote:
+   * `<url>`, or `[label](<url>)` for a link with a label of its own. */
   at?: number | undefined;
 }>;
 
 /** The HTTPS links a message's prose names, in order, once each: bare,
- * labeled and reference links, but not `<url>`, which asks for no preview,
- * nor links in code or spoilers, nor ones naming one of `exclude`. */
+ * labeled and reference links, but not `<url>` or `[label](<url>)`, which ask
+ * for no preview, nor links in code or spoilers, nor ones naming one of
+ * `exclude`. */
 export function previewLinks(
   content: string,
   exclude: readonly string[] = [],
+  communityOrigin?: string,
 ): readonly string[] {
-  return previewCards(content, exclude).map((link) => link.url);
+  return previewCards(content, exclude, communityOrigin).map(
+    (link) => link.url,
+  );
 }
 
 export function previewCards(
   content: string,
   exclude: readonly string[] = [],
+  communityOrigin?: string,
 ): readonly PreviewLink[] {
   if (!/https:\/\//i.test(content)) return [];
-  const key = JSON.stringify([content, exclude]);
-  return recentLinks(key, () => findPreviewLinks(content, exclude));
+  const key = JSON.stringify([content, exclude, communityOrigin ?? ""]);
+  return recentLinks(key, () =>
+    findPreviewLinks(content, exclude, communityOrigin),
+  );
 }
 
 // Rows remount on every channel switch and scroll; a revisit reuses its links.
@@ -67,6 +77,7 @@ const recentLinks = recentResults<readonly PreviewLink[]>(
 function findPreviewLinks(
   content: string,
   exclude: readonly string[],
+  communityOrigin?: string,
 ): readonly PreviewLink[] {
   // A fresh preparation hands over its scan, so the body is parsed once.
   let made: ReturnType<typeof scanMarkdown> | undefined;
@@ -82,7 +93,12 @@ function findPreviewLinks(
   const found: PreviewLink[] = [];
   const add = (raw: string | undefined, at?: number) => {
     const url = raw && httpsUrl(raw);
-    if (url && !excluded.has(url) && !found.some((link) => link.url === url))
+    if (
+      url &&
+      !excluded.has(url) &&
+      !parseBuzzLink(url, communityOrigin) &&
+      !found.some((link) => link.url === url)
+    )
       found.push({ url, at: source === content ? at : undefined });
   };
   const span = (node: Node) => [
@@ -109,15 +125,22 @@ function findPreviewLinks(
       hidden.some(([from, to]) => at >= from && at < to);
     if (node.type === "link" || node.type === "linkReference") {
       if (start === undefined || source[start] === "<" || inside(start)) return;
+      if (node.type === "linkReference") {
+        add(scan.definitions.get(node.identifier?.toLowerCase() ?? ""));
+        return;
+      }
       const [label] = node.children ?? [];
+      const address =
+        source[start] === "[" && end !== undefined
+          ? labeledAddress(node, source, start, end)
+          : undefined;
+      if (address?.angle) return;
       add(
-        node.type === "link"
-          ? node.url
-          : scan.definitions.get(node.identifier?.toLowerCase() ?? ""),
-        node.type === "link" &&
-          node.children?.length === 1 &&
-          label?.type === "text" &&
-          label.value === node.url
+        node.url,
+        address ||
+          (node.children?.length === 1 &&
+            label?.type === "text" &&
+            label.value === node.url)
           ? start
           : undefined,
       );

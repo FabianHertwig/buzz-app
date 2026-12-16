@@ -2,6 +2,7 @@ import { hostComposerProvenance } from "../../src/features/messages/mention-draf
 import { MessageComposer } from "../../src/features/messages/MessageComposer";
 import "../../src/shared/styles/globals.css";
 import { useKeyboardFocusVisibility } from "../../src/shared/design-system/useKeyboardFocusVisibility";
+import { ToastProvider } from "../../src/shared/design-system/ui/Toast";
 import { AgentSettings } from "../../src/app/AgentSettings";
 import { StrictMode, useEffect, useState, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
@@ -40,7 +41,9 @@ const viewer = keypair(),
   relay = keypair(),
   first = keypair(),
   second = keypair(),
-  outsider = keypair();
+  outsider = keypair(),
+  outsiderTwo = keypair(),
+  ownAgent = keypair();
 let members = [viewer.pubkey, first.pubkey, second.pubkey];
 let time = 1700000000;
 const publications: RelayEvent[] = [];
@@ -79,6 +82,12 @@ const admission = new URLSearchParams(location.search).has(
 );
 // With nonmember-admission: make "General" a DM, which can never add members.
 const dm = new URLSearchParams(location.search).has("dm");
+// With dm: the relay adds agents to the DM in place, and "Scout" is an agent
+// who isn't in it.
+const dmAgents = dm && new URLSearchParams(location.search).has("dm-agents");
+// With nonmember-admission: "General" is private, the viewer can add members,
+// and the relay applies each addition. The viewer owns the agent "Scout".
+const adding = admission && new URLSearchParams(location.search).has("add");
 const naming = new URLSearchParams(location.search).has("identity-names");
 let colliding = false;
 const secondProfile = () =>
@@ -110,20 +119,10 @@ const extraChannels = Array.from({ length: channelCount }, (_, index) => [
     ["t", "stream"],
   ]),
 ]).flat();
-// An open channel the viewer has not joined, for `#` public channel search.
-const openChannels = new URLSearchParams(location.search).has("open-channels")
-  ? [
-      roster(relay, "open", [first.pubkey], time),
-      metadata(relay, "open", "Gemstones", time, [["t", "stream"], ["public"]]),
-    ]
-  : [];
 const searches: string[] = [];
 const heldSearches: string[] = [];
 let searchGate: Promise<void> | undefined;
 let releaseSearch = () => {};
-// Exact channel resolves (39000 by `#d`), held to observe a pending lookup.
-let channelGate: Promise<void> | undefined;
-let releaseChannels = () => {};
 // Optional visual preview: real GIF search, with messages still local to this fixture.
 const gifRelay = new URLSearchParams(location.search).get("gif-community");
 const gifCommunity = gifRelay ? relayOrigin(gifRelay) : undefined;
@@ -138,6 +137,31 @@ const owner = createRelaySession(
   {
     viewer: viewer.pubkey,
     relayAuthor: relay.pubkey,
+    ...(dmAgents
+      ? {
+          directMessageAgents: true as const,
+          async openDirectMessage(pubkeys: readonly string[]) {
+            publications.push(
+              finalizeEvent(
+                {
+                  kind: 41011,
+                  content: "",
+                  created_at: time,
+                  tags: [
+                    ["h", "c"],
+                    ["history", "agents"],
+                    ...pubkeys.map((key) => ["p", key]),
+                  ],
+                },
+                viewer.secret,
+              ),
+            );
+            members = [...members, ...pubkeys];
+            time++;
+            return "c";
+          },
+        }
+      : {}),
     media: (url) =>
       url.startsWith("https://avatars.test/") ? new URL(url).pathname : url,
     ...(new URLSearchParams(location.search).has("attachments")
@@ -162,7 +186,9 @@ const owner = createRelaySession(
             ]
           : libraryIncludesFirst
             ? [{ pubkey: first.pubkey, name: "Honey" }]
-            : [],
+            : adding
+              ? [{ pubkey: ownAgent.pubkey, name: "Scout" }]
+              : [],
       };
     },
     subscribe(callbacks) {
@@ -189,13 +215,6 @@ const owner = createRelaySession(
       try {
         if (filters.some((filter) => filter.kinds?.includes(0)))
           await profileGate;
-        if (
-          channelGate &&
-          filters.some(
-            (filter) => filter.kinds?.includes(39000) && filter["#d"],
-          )
-        )
-          await channelGate;
         const search = filters.find((filter) => filter.search)?.search;
         if (search !== undefined) {
           searches.push(search);
@@ -219,6 +238,7 @@ const owner = createRelaySession(
                   ["d", "c"],
                   ["name", "General"],
                   ["t", dm ? "dm" : "stream"],
+                  ...(adding ? [["private"]] : []),
                 ],
               })
             : metadata(
@@ -243,8 +263,16 @@ const owner = createRelaySession(
           }),
           secondProfile(),
           ...(admission ? [profile(outsider, { name: "Outside Person" })] : []),
+          ...(dmAgents
+            ? [profile(ownAgent, { name: "Scout", is_agent: true })]
+            : []),
+          ...(adding
+            ? [
+                profile(outsiderTwo, { name: "Outside Two" }),
+                profile(ownAgent, { name: "Scout", is_agent: true }),
+              ]
+            : []),
           ...extraChannels,
-          ...openChannels,
           ...publications,
           ...history,
         ];
@@ -278,7 +306,7 @@ const owner = createRelaySession(
       }
     },
     writer: {
-      kinds: [9],
+      kinds: adding ? [9, 9000] : [9],
       async sign(event) {
         return finalizeEvent(
           { ...event, tags: event.tags.map((tag) => [...tag]) },
@@ -287,6 +315,12 @@ const owner = createRelaySession(
       },
       async publish(event) {
         publications.push(event);
+        // The relay applies an addition to the roster it serves next.
+        const added = event.tags.find(([name]) => name === "p")?.[1];
+        if (event.kind === 9000 && added && !members.includes(added)) {
+          members = [...members, added];
+          time++;
+        }
       },
     },
   },
@@ -477,6 +511,8 @@ Object.assign(window, {
     },
     qualifier: (key: string) => names?.lookup(key)?.qualifier,
     outsider: outsider.pubkey,
+    outsiderTwo: outsiderTwo.pubkey,
+    ownAgent: ownAgent.pubkey,
     first: first.pubkey,
     second: second.pubkey,
     invocation,
@@ -520,15 +556,6 @@ Object.assign(window, {
     releaseSearches() {
       searchGate = undefined;
       releaseSearch();
-    },
-    holdChannelReads() {
-      channelGate = new Promise((resolve) => {
-        releaseChannels = resolve;
-      });
-    },
-    releaseChannelReads() {
-      channelGate = undefined;
-      releaseChannels();
     },
     setLibraryAgent(included: boolean) {
       libraryIncludesFirst = included;
@@ -639,6 +666,12 @@ const root = document.getElementById("root");
 if (!root) throw new Error("Missing fixture root");
 createRoot(root).render(
   <StrictMode>
-    <Fixture />
+    {adding ? (
+      <ToastProvider>
+        <Fixture />
+      </ToastProvider>
+    ) : (
+      <Fixture />
+    )}
   </StrictMode>,
 );

@@ -199,13 +199,13 @@ const owner = createRelaySession(
     scope: "https://relay.example",
     media: (url) =>
       url === portraitUrl
-        ? "/shell-gradient.png"
+        ? "/tests/fixtures/attachment-media/portrait.png"
         : url === secondPhoto.url
           ? "/bestie.png"
           : url === photo.url || url === thirdPhoto.url
             ? gifPreview
               ? "/tests/fixtures/attachment-media/animated.gif"
-              : "/shell-gradient.png"
+              : "/tests/fixtures/attachment-media/portrait.png"
             : "/tests/fixtures/message-gallery/assets/sample.mp4",
     writer: {
       sign: async (template) => signed(viewer, template),

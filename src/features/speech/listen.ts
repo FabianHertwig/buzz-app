@@ -41,6 +41,20 @@ export const isCallSeconds = (value: unknown): value is number =>
 
 export type ListenState = "starting" | "listening" | "idle";
 
+/** How long the model may wait for more speech before it writes a word,
+ * shortest first. A longer delay shows words later and gets more of them
+ * right. */
+export type SpeechDelay = "minimal" | "low" | "medium" | "high" | "xhigh";
+export const SPEECH_DELAYS: readonly SpeechDelay[] = [
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+];
+export const isSpeechDelay = (value: unknown): value is SpeechDelay =>
+  SPEECH_DELAYS.includes(value as SpeechDelay);
+
 export type ListenOptions = Readonly<{
   /** The Buzz community (its relay URL) the speech is for. Providers that
    * bill the community, such as Builderlab, need it. */
@@ -53,6 +67,11 @@ export type ListenOptions = Readonly<{
   /** The cap the provider granted this call, in seconds, once it
    * answers. It hangs up then, and listening ends with what was heard. */
   onCallLimit?(maxSeconds: number): void;
+  /** How long the model may wait for more speech before it writes a word.
+   * Dictation can ask for a longer delay than a voice command, for more
+   * accurate words. Without it the provider's default applies. With `high`
+   * or `xhigh`, a pause also needs a longer gap in the words. */
+  delay?: SpeechDelay;
   /** The transcript so far, each time it changes. */
   onText(text: string): void;
   /** The transcript so far, once speech pauses briefly; listening goes on.
@@ -76,6 +95,11 @@ export type Listening = Readonly<{
 /** Speech that stops producing text this long has paused: reported, and
  * committed, but listening goes on. */
 const PAUSE_MS = 800;
+/** The pause for a `high` or `xhigh` delay. The model then holds words
+ * back and sends them in bursts, with gaps of up to about 1.2 seconds in the
+ * middle of a sentence. A commit there cuts the sentence, and the model
+ * loses its context, which makes more wrong words. */
+const LONG_DELAY_PAUSE_MS = 1_600;
 /** Speech that stops producing text this long has ended. */
 const END_MS = 3_000;
 /** Nothing heard this long after starting ends the attempt. */
@@ -176,6 +200,10 @@ export function listenHosted(
   connect: Connect,
 ): Listening {
   const items = transcriptItems();
+  const pauseMs =
+    options.delay === "high" || options.delay === "xhigh"
+      ? LONG_DELAY_PAUSE_MS
+      : PAUSE_MS;
   const abort = new AbortController();
   let stream: MediaStream | undefined;
   let peer: RTCPeerConnection | undefined;
@@ -260,7 +288,7 @@ export function listenHosted(
       paused = true;
       commit();
       options.onPause?.(text);
-    }, PAUSE_MS);
+    }, pauseMs);
     wait(END_MS, finish);
   };
   const receive = (event: RealtimeEvent) => {

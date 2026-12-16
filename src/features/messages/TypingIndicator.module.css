@@ -29,6 +29,147 @@
   transform: rotate(22.5deg);
 }
 
+/* One stoppable agent: Stop overlays the bubble's end, as on message activity.
+   The dots alone are narrower than Stop, so showing Stop grows the bubble to
+   the right to fit the start inset, the dots and the Stop slot. A wider bubble
+   keeps its size, and its text fades under Stop. */
+/* :has() outranks .activityBubbleControls' flex, whatever the CSS order. */
+.inlineControls:has(> .inlineStop) {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  --inline-stop-room: calc(
+    var(--space-4) +
+    var(--space-5) +
+    var(--space-2) +
+    var(--space-16) +
+    var(--space-8)
+  );
+  min-width: var(--inline-stop-room);
+}
+.inlineControls > * {
+  grid-area: 1 / 1;
+}
+/* The fade never reaches the dots, even while the bubble grows. */
+.inlineContent {
+  display: flex;
+  min-width: 0;
+  width: 100%;
+  mask-image: linear-gradient(
+    to right,
+    currentColor
+      max(
+        100% -
+        var(--space-16) -
+        var(--space-4),
+        var(--space-5) +
+        var(--space-2)
+      ),
+    transparent
+      max(
+        100% -
+        var(--space-16),
+        var(--space-5) +
+        var(--space-2) +
+        var(--space-4)
+      )
+  );
+}
+/* Out of flow, so a hidden Stop takes no room from a bubble that hugs its
+   content. It sits where the grown bubble ends from the start, so it never
+   covers the dots while the bubble grows under it. */
+.inlineStop {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: calc(
+    max(100%, var(--inline-stop-room)) -
+    var(--space-16) -
+    var(--space-8)
+  );
+  z-index: 1;
+  pointer-events: none;
+  display: flex;
+  justify-content: end;
+  align-items: center;
+  width: calc(var(--space-16) + var(--space-8));
+  padding-inline-end: var(--space-1);
+}
+.inlineStop > button {
+  pointer-events: auto;
+}
+/* While stopping, the status sits beside Stop instead of under it. */
+.inlineControls[data-stopping]:has(> .inlineStop) {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.inlineControls[data-stopping] > .inlineStop {
+  position: static;
+  grid-area: 1 / 2;
+  width: auto;
+}
+.inlineControls[data-stopping] .inlineContent {
+  mask-image: none;
+}
+/* Pointers reveal Stop on hover. Focus on the bubble reveals it only during
+   keyboard navigation, so focus a click or a focus handoff leaves behind stays
+   quiet. Focus on Stop itself always reveals it, so Enter never acts on a
+   hidden Stop (a canceled press can clear keyboard navigation and leave it). */
+@media (hover: hover) and (pointer: fine) {
+  /* At rest the bubble hugs its content. */
+  .inlineControls:has(> .inlineStop) {
+    min-width: 0;
+  }
+  .inlineStop {
+    opacity: 0;
+  }
+  .inlineStop > button {
+    pointer-events: none;
+  }
+  /* Not :focus-within: inside :is() or :not() before a descendant, WebKit
+     restyles the whole document on every focus change. */
+  .inlineControls:not(
+    :hover,
+    :has(:focus-visible),
+    :has(> .inlineStop :focus)
+  ):not([data-stopping]) .inlineContent,
+  html:not([data-keyboard-navigation])
+    .inlineControls:not(:hover, :has(> .inlineStop :focus)):not([data-stopping])
+    .inlineContent {
+    mask-image: none;
+  }
+  .inlineControls:hover:has(> .inlineStop),
+  .inlineControls[data-stopping]:has(> .inlineStop),
+  .inlineControls:has(> .inlineStop :focus),
+  html[data-keyboard-navigation]
+    .inlineControls:has(> .inlineStop):has(:focus-visible) {
+    min-width: var(--inline-stop-room);
+  }
+  .inlineControls:hover > .inlineStop,
+  .inlineControls[data-stopping] > .inlineStop,
+  .inlineControls > .inlineStop:has(:focus),
+  html[data-keyboard-navigation]
+    .inlineControls:has(:focus-visible)
+    > .inlineStop {
+    opacity: 1;
+  }
+  .inlineControls:hover > .inlineStop > button,
+  .inlineControls[data-stopping] > .inlineStop > button,
+  .inlineControls > .inlineStop:has(:focus) > button,
+  html[data-keyboard-navigation]
+    .inlineControls:has(:focus-visible)
+    > .inlineStop
+    > button {
+    pointer-events: auto;
+  }
+}
+/* The bubble's left edge stays put while it grows to fit Stop. */
+@media (hover: hover) and (pointer: fine) and (
+    prefers-reduced-motion: no-preference
+  ) {
+  .inlineControls:has(> .inlineStop) {
+    transition: min-width var(--duration-fast) var(--ease-state);
+  }
+}
+
 .typing > [data-agent-response-preview] {
   width: min(100%, var(--timeline-measure, var(--buzz-message-width, 52rem)));
 }

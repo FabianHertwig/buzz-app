@@ -18,6 +18,7 @@ import { sidebarTarget } from "../../features/channel-navigation/routes";
 import { ChannelInventory } from "./ChannelInventory";
 import { SidebarBoundary } from "../../features/channel-navigation/SidebarBoundary";
 import { SidebarList } from "../../features/channel-navigation/SidebarList";
+import { SidebarTour } from "./SidebarTour";
 import { SidebarUnread } from "./SidebarUnread";
 import { SidebarSection } from "./SidebarSection";
 import { SIDEBAR_PAGES_SECTION } from "../../features/relay/sidebar-preferences";
@@ -28,6 +29,7 @@ import type { RelaySession } from "../../features/relay/session";
 import type { Agents } from "../../features/agents/service";
 import type { Navigation } from "../../features/navigation/controller";
 import type { OpenTarget } from "../../features/navigation/targets";
+import { SidebarSubnavScope } from "./SidebarSectionSubnav";
 import { OwnedContribution } from "../../plugins/OwnedContribution";
 import type {
   RegisteredSidebarRestriction,
@@ -237,10 +239,12 @@ function ScopedSidebar({
                       {slots
                         .filter(
                           (slot) =>
-                            slot.scope === "team" &&
-                            (!restriction ||
-                              slot.source.component ===
-                                teamSidebarSource.component),
+                            (slot.scope === "team" &&
+                              (!restriction ||
+                                slot.source.component ===
+                                  teamSidebarSource.component)) ||
+                            slot.source.component ===
+                              soloSidebarSource.component,
                         )
                         .map((slot) => (
                           <SidebarSectionSlotView key={slot.key} slot={slot} />
@@ -249,7 +253,7 @@ function ScopedSidebar({
                     </>
                   );
                   return (
-                    <>
+                    <SidebarSubnavScope list={sidebar.list}>
                       {sources(
                         "solo",
                         (source) =>
@@ -279,8 +283,6 @@ function ScopedSidebar({
                             : "required"
                         }
                       >
-                        {/* Relay outages for every inventory recover through one
-                    automatic owner; its one notice shows on every page. */}
                         {!connection.cached && (
                           <CommunityRecoveryNotice
                             recovery={connection.session.recovery}
@@ -288,6 +290,7 @@ function ScopedSidebar({
                               props.federatedIdentity,
                               connection.origin,
                             )}
+                            className={styles.recoveryCause}
                           />
                         )}
                         <LiveSignIn
@@ -310,7 +313,12 @@ function ScopedSidebar({
                         >
                           {teamContent}
                           {slots
-                            .filter((slot) => slot.scope === "solo")
+                            .filter(
+                              (slot) =>
+                                slot.scope === "solo" &&
+                                slot.source.component !==
+                                  soloSidebarSource.component,
+                            )
                             .map((slot) => (
                               <SidebarSectionSlotView
                                 key={slot.key}
@@ -321,7 +329,13 @@ function ScopedSidebar({
                         {after}
                       </props.Frame>
                       {dialogs}
-                    </>
+                      {!restriction && (
+                        <SidebarTour
+                          listRef={sidebar.list}
+                          ready={committedSlots?.generation === slotGeneration}
+                        />
+                      )}
+                    </SidebarSubnavScope>
                   );
                 },
               })}
@@ -435,12 +449,16 @@ function LiveSignIn({
   memberships: readonly Membership[] | undefined;
   tryAgain: () => void;
 }) {
+  const readError = () => {
+    const snap = session.live.snapshot();
+    return snap.status === "error" ? snap : null;
+  };
   const live = useSyncExternalStore(
     session.live.subscribe,
-    session.live.snapshot,
-    session.live.snapshot,
+    readError,
+    readError,
   );
-  if (live.status !== "error") return null;
+  if (!live) return null;
   const asksAgain = !!identity && issuerMayAnswerAgain(live.error);
   return (
     <>

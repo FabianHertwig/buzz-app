@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import {
   act,
+  cleanup,
   render,
   renderHook,
   screen,
@@ -8,6 +9,8 @@ import {
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  clockPreference,
+  clockSettings,
   setClockPreference,
   useClockFormat,
   useClockPreference,
@@ -79,4 +82,22 @@ it("re-renders a formatted time when the clock changes", async () => {
   await waitFor(() => expect(screen.getByText("14:05")).toBeTruthy());
   act(() => setClockPreference({ hourCycle: "h12" }));
   expect(screen.getByText(/^2:05\sPM$/)).toBeTruthy();
+});
+
+it("an unwatched write keeps another window's clock changes", () => {
+  cleanup();
+  expect(clockPreference().seconds).toBe(false);
+  localStorage.setItem(
+    "buzz-clock.v1",
+    JSON.stringify({ ...clockPreference(), seconds: true }),
+  );
+  const hourCycle = clockSettings.find((s) => s.key === "clock.hour_cycle");
+  if (!hourCycle) throw new Error("clock.hour_cycle is not a device setting");
+  hourCycle.write("h23");
+  expect(JSON.parse(localStorage.getItem("buzz-clock.v1") ?? "")).toMatchObject(
+    {
+      hourCycle: "h23",
+      seconds: true,
+    },
+  );
 });

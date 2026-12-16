@@ -13,6 +13,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { CONFIG_STORAGE_KEY } from "./agent-config";
 import { CATCH_UP_KEY, CATCH_UP_PREFIX } from "./catch-up";
 import { INTERRUPTED_PREFIX } from "./interrupted";
+import { AUTO_RESUME_KEY, AUTO_RESUMED_PREFIX } from "./auto-resume";
 import { CONVERSATION_SECTIONS_PREFIX } from "./conversation-sections";
 import { PROMPT_SECTIONS_KEY } from "./prompt-sections";
 import { PROMPTS_PREFIX } from "./session-prompts";
@@ -40,6 +41,9 @@ export function isAgentKey(key: string) {
     key === CATCH_UP_KEY ||
     key.startsWith(CATCH_UP_PREFIX) ||
     key.startsWith(INTERRUPTED_PREFIX) ||
+    // Whether those resume without asking, and which did.
+    key === AUTO_RESUME_KEY ||
+    key.startsWith(AUTO_RESUMED_PREFIX) ||
     key.startsWith(RECORD_PREFIX) ||
     key.startsWith("buzz.agent.execution.v1:") ||
     key.startsWith("buzz.agents.session-admission.v1:") ||
@@ -69,6 +73,10 @@ export function isAgentKey(key: string) {
 }
 
 let loaded: AgentStore | undefined;
+let recovered: boolean | undefined;
+
+/** Set only for the native main document, before its agent service starts. */
+export const agentPageRecovered = () => recovered;
 
 /** Agent storage, once `loadAgentStorage` has read it; localStorage before
  * that, and outside the desktop app. */
@@ -131,11 +139,23 @@ export async function loadAgentStorage(
   timeoutMs = 15_000,
 ): Promise<AgentStore> {
   loaded = undefined;
+  recovered = undefined;
   if (!files) return localStore(local);
   let late = false;
   const move = async () => {
+    const [items, recovery] = await Promise.all([
+      files.load(),
+      files === native
+        ? invoke<boolean | null>("app_agent_take_page_recovery").catch(
+            (error: unknown) => {
+              console.warn("Agent page recovery could not be read", error);
+              return null;
+            },
+          )
+        : null,
+    ]);
     const storage = fileStore(
-      new Map(Object.entries(await files.load())),
+      new Map(Object.entries(items)),
       files.set,
       files.add,
       async (key) => (await files.load(key))[key] ?? null,
@@ -177,6 +197,7 @@ export async function loadAgentStorage(
     }
     for (const key of moved) local.removeItem(key);
     loaded = storage;
+    recovered = recovery ?? undefined;
     return storage;
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -216,6 +237,8 @@ export function fileStore(
   const durable = new Map(items);
   /** Each key's last write, until it is saved. */
   const pending = new Map<string, Promise<unknown>>();
+  /** Counts every change to `items`. */
+  let revision = 0;
   let queue: Promise<unknown> = Promise.resolve();
   const write = (key: string, value: string | null, absent = false) => {
     const same = pending.get(key)?.catch(() => {});
@@ -233,7 +256,10 @@ export function fileStore(
         else durable.set(key, kept);
         if (pending.get(key) !== next) return kept;
         pending.delete(key);
-        if (kept !== null) items.set(key, kept);
+        if (kept !== null && items.get(key) !== kept) {
+          items.set(key, kept);
+          revision++;
+        }
         return kept;
       },
       (error: unknown) => {
@@ -243,6 +269,7 @@ export function fileStore(
           const kept = durable.get(key);
           if (kept === undefined) items.delete(key);
           else items.set(key, kept);
+          revision++;
         }
         throw error;
       },
@@ -272,6 +299,7 @@ export function fileStore(
     set: async (key: string, value: string | null) => {
       if (value === null) items.delete(key);
       else items.set(key, value);
+      revision++;
       await write(key, value);
     },
     add: async (key: string, value: string) => {
@@ -281,7 +309,9 @@ export function fileStore(
         return durable.get(key) ?? held;
       }
       items.set(key, value);
+      revision++;
       return (await write(key, value, true)) ?? value;
     },
+    revision: () => revision,
   });
 }

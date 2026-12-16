@@ -22,7 +22,15 @@ export function StatusTicker({
     const slot = viewport.current;
     const label = content.current;
     if (!slot || !label) return;
+    const reducedMotion = window.matchMedia?.(
+      "(prefers-reduced-motion: reduce)",
+    );
     const measure = () => {
+      // Reduced motion wraps the copy to the slot's width, so it never overflows.
+      if (reducedMotion?.matches) {
+        setDistance(0);
+        return;
+      }
       const width =
         label.offsetWidth -
         (Number.parseFloat(getComputedStyle(label).paddingInlineStart) || 0) -
@@ -33,8 +41,12 @@ export function StatusTicker({
     const observer = new ResizeObserver(measure);
     observer.observe(slot);
     observer.observe(label);
+    reducedMotion?.addEventListener("change", measure);
     measure();
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      reducedMotion?.removeEventListener("change", measure);
+    };
   }, []);
   return (
     <span

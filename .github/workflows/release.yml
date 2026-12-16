@@ -1,9 +1,12 @@
 name: Desktop previews
 
 on:
-  # A daily preview from main. Sunday's run also refreshes main's caches
-  # (see purge_caches); keep that cron string identical to the job's test.
+  # A preview from main every two hours, skipped when the preview feed already
+  # serves main's head (see source). Sunday's 09:37 run always builds and also
+  # refreshes main's caches (see purge_caches); keep that cron string identical
+  # to the tests in purge_caches and source, and unique among these.
   schedule:
+    - cron: "37 1,3,5,7,11,13,15,17,19,21,23 * * *"
     - cron: "37 9 * * 1-6"
     - cron: "37 9 * * 0"
   # A preview of main right after each published stable release (always in
@@ -49,6 +52,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
+      unchanged: ${{ steps.served.outputs.unchanged }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,6 +63,28 @@ jobs:
       - name: Derive the preview version
         id: version
         run: node scripts/preview-version.mjs HEAD
+      - name: Check whether the preview feed already serves main
+        id: served
+        # Only ordinary scheduled runs skip; hand-started runs, previews after a
+        # stable release and Sunday's cache rebuild always build. Anything that
+        # can't be resolved builds.
+        if: github.event_name == 'schedule' && github.event.schedule != '37 9 * * 0'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          served=$(gh release download preview-feed --pattern latest.json --output - | jq -r .version) || served=''
+          commit=''
+          if [[ "$served" =~ ^[0-9]+\.[0-9]+\.[0-9]+-preview\.[1-9][0-9]*$ ]]; then
+            commit=$(git rev-parse --verify --quiet "refs/tags/v$served^{commit}") || commit=''
+          fi
+          if [[ -n "$commit" && "$commit" == "$(git rev-parse HEAD)" ]]; then
+            echo "::notice::preview-feed already serves $served, built from main's head $commit; skipping the build."
+            echo "unchanged=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Building: preview-feed serves ${served:-an unresolved version} from ${commit:-an unresolved commit}."
+          fi
 
   purge_caches:
     # A key whose exact match misses restores the newest older cache, builds,
@@ -77,11 +103,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        # Hermit saves exact keys without fallback and doesn't grow; mesh and
-        # Windows native caches aren't rebuilt by this run.
+        # Hermit saves exact keys without fallback and doesn't grow; mesh cache
+        # isn't rebuilt by this run.
         run: |
           for prefix in v0-rust-macos-prerelease- v0-rust-windows-release- v0-rust-linux-release- \
-                        v0-rust-native- v0-rust-agent-protection- v0-rust-browser-fixture- pnpm-; do
+                        v0-rust-native- v0-rust-agent-protection- v0-rust-browser-fixture- \
+                        v0-rust-windows-native- pnpm-; do
             gh cache list --ref refs/heads/main --key "$prefix" --limit 100 --json id,key \
               --jq '.[] | "\(.id) \(.key)"' | while read -r id key; do
               echo "Deleting $key"
@@ -92,11 +119,14 @@ jobs:
   desktop:
     # Candidate-only runs may build a feature branch; previews build main.
     # purge_caches only orders the build; it runs whether or not that ran.
+    # Skipped when source finds the feed already serves main's head, which also
+    # skips promotion.
     needs: [source, purge_caches]
     if: >-
       github.repository == 'block/buzz-app' && !cancelled() && needs.source.result == 'success' &&
+      needs.source.outputs.unchanged != 'true' &&
       !inputs.promote_version && (inputs.candidates || github.ref == 'refs/heads/main')
-    uses: ./.github/workflows/desktop-build.yml
+    uses: $/.github/workflows/desktop-build.yml
     permissions:
       contents: write
       id-token: write
@@ -109,9 +139,13 @@ jobs:
     # Rebuilds CI's caches out of band after Sunday's purge, even a failed one.
     needs: purge_caches
     if: ${{ !cancelled() && needs.purge_caches.result != 'skipped' }}
-    uses: ./.github/workflows/ci.yml
+    uses: $/.github/workflows/ci.yml
+    with:
+      refresh_caches: true
     permissions:
       contents: read
+      # The called workflow declares OIDC for its main-push reporting job.
+      id-token: write
 
   promote_preview:
     name: Promote verified preview

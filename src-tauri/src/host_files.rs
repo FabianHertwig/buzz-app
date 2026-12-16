@@ -7,6 +7,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 pub(crate) mod transcripts;
+pub(crate) mod writes;
 
 /// The largest file a plugin reads: the community's upload limit.
 const MAX_READ_BYTES: u64 = 50 * 1024 * 1024;
@@ -61,6 +62,20 @@ pub(crate) async fn bounded_listing<T: Send + 'static>(
     tokio::time::timeout(READ_TIMEOUT, bounded(&DIRECTORIES, work))
         .await
         .map_err(|_| late.to_string())?
+}
+
+/// The most names a listing returns, so a huge folder can't flood the page.
+const MAX_LISTED: usize = 10_000;
+
+/// Runs `work` as `bounded` does with the reads' places, answering its caller
+/// that `what` took too long after the read timeout.
+async fn timed<T: Send + 'static>(
+    what: String,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::time::timeout(READ_TIMEOUT, bounded(&READS, work))
+        .await
+        .map_err(|_| format!("{what} took too long"))?
 }
 
 /// `path`, absolute or `~/…` (`~\…` too on Windows), or else relative to
@@ -136,6 +151,51 @@ fn directory(path: &str, create: bool) -> Result<String, String> {
         .map_err(|_| format!("{path} is not a UTF-8 path"))
 }
 
+/// A canonical directory or confirmed absence. A dangling link and an
+/// unreadable or replaced ancestor are errors, even if canonicalize reports
+/// NotFound for the full path.
+fn probe_directory(path: &str) -> Result<Option<String>, String> {
+    let unavailable = || "Could not verify the directory".to_string();
+    let full = expand_home(path).map_err(|_| unavailable())?;
+    if path.contains('\0')
+        || full
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(unavailable());
+    }
+    let resolved = match dunce::canonicalize(&full) {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && confirmed_missing(&full) => {
+            return Ok(None);
+        }
+        Err(_) => return Err(unavailable()),
+    };
+    if !std::fs::metadata(resolved.join(".")).is_ok_and(|entry| entry.is_dir()) {
+        return Err(unavailable());
+    }
+    resolved
+        .into_os_string()
+        .into_string()
+        .map(Some)
+        .map_err(|_| unavailable())
+}
+
+fn confirmed_missing(full: &Path) -> bool {
+    for ancestor in full.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(entry) => {
+                return ancestor != full
+                    && entry.is_dir()
+                    && dunce::canonicalize(ancestor).is_ok_and(|found| found == ancestor);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 /// Reads a file for a plugin that declares `host.files`. `path` is absolute,
 /// `~/…`, or relative to `cwd`, which is absolute or `~/…`.
 #[tauri::command]
@@ -171,10 +231,17 @@ pub(crate) async fn plugin_host_resolve_directory(
     revision: String,
     path: String,
     create: Option<bool>,
-) -> Result<String, String> {
+    probe: Option<bool>,
+) -> Result<Option<String>, String> {
     granted(manager, id, revision).await?;
+    if probe == Some(true) {
+        return bounded_listing("Checking the directory took too long", move || {
+            probe_directory(&path)
+        })
+        .await;
+    }
     bounded(&DIRECTORIES, move || {
-        directory(&path, create.unwrap_or(true))
+        directory(&path, create.unwrap_or(true)).map(Some)
     })
     .await
 }
@@ -682,7 +749,7 @@ fn release_batch(
                 }
                 hash.update(&buffer[..count]);
             }
-            if size != record.size || format!("{:x}", hash.finalize()) != record.hash {
+            if size != record.size || hex::encode(hash.finalize()) != record.hash {
                 return Err("Managed attachment content changed".into());
             }
             // Keep the descriptor, root and reader exclusion through final identity/unlink.
@@ -859,7 +926,7 @@ fn artifact_expiry(name: &str) -> Option<u64> {
 
 fn managed_owner(id: &str) -> String {
     use sha2::{Digest as _, Sha256};
-    format!("{:x}", Sha256::digest(id.as_bytes()))
+    hex::encode(Sha256::digest(id.as_bytes()))
 }
 
 /// Deletes only host-named files owned by this plugin; legacy unowned files refuse.
@@ -1053,7 +1120,7 @@ fn save_managed_with_io(
         .map_err(|e| e.to_string())?;
     let result = (|| {
         write(&mut file, bytes).map_err(|e| e.to_string())?;
-        if format!("{:x}", Sha256::digest(bytes)) != hash {
+        if hex::encode(Sha256::digest(bytes)) != hash {
             return Err("Managed save SHA256 mismatch".into());
         }
         sync_file(&file).map_err(|e| e.to_string())?;
@@ -1122,6 +1189,72 @@ fn save_managed_with_io(
     result
 }
 
+/// What the link at `path` names, or `None` when it isn't a link.
+fn read_link(path: &Path) -> Result<Option<String>, String> {
+    writes::plain(path)?;
+    let Ok(metadata) = path.symlink_metadata() else {
+        return Ok(None);
+    };
+    if !crate::managed::is_link(&metadata) {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    let target = std::fs::read_link(path);
+    // A Developer Mode symlink is a reparse point too, but not a junction.
+    #[cfg(windows)]
+    let target = junction::get_target(path).or_else(|_| std::fs::read_link(path));
+    let target = target.map_err(|error| error.to_string())?;
+    target
+        .into_os_string()
+        .into_string()
+        .map(Some)
+        .map_err(|_| "The link is not a UTF-8 path".into())
+}
+
+/// The names directly in the folder `dir`, which must not be a link: at
+/// more than `MAX_LISTED` is an error.
+fn entries(dir: &Path) -> Result<Vec<String>, String> {
+    writes::refuse_links(dir)?;
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|error| error.to_string())? {
+        // Never a partial listing: a caller cleaning a folder would miss
+        // the rest.
+        if names.len() == MAX_LISTED {
+            return Err(format!("{} has too many names to list", dir.display()));
+        }
+        let name = entry.map_err(|error| error.to_string())?.file_name();
+        names.push(name.into_string().map_err(|_| "A name is not UTF-8")?);
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// What the link at `path` names, for a plugin that reads files.
+#[tauri::command]
+pub(crate) async fn plugin_host_read_link(
+    manager: tauri::State<'_, PluginManager>,
+    id: String,
+    revision: String,
+    path: String,
+) -> Result<Option<String>, String> {
+    granted(manager, id, revision).await?;
+    let file = locate(&path, None)?;
+    timed(format!("Reading {path}"), move || read_link(&file)).await
+}
+
+/// The names directly in a folder, for a plugin that reads files.
+#[tauri::command]
+pub(crate) async fn plugin_host_list_entries(
+    manager: tauri::State<'_, PluginManager>,
+    id: String,
+    revision: String,
+    dir: String,
+) -> Result<Vec<String>, String> {
+    granted(manager, id, revision).await?;
+    let folder = locate(&dir, None)?;
+    timed(format!("Listing {dir}"), move || entries(&folder)).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1187,7 +1320,8 @@ mod tests {
     #[test]
     fn resolves_only_existing_directories_without_creating() {
         let root = tempfile::tempdir().unwrap();
-        let missing = root.path().join("missing");
+        let canonical = dunce::canonicalize(root.path()).unwrap();
+        let missing = canonical.join("missing");
         assert!(directory(missing.to_str().unwrap(), false)
             .unwrap_err()
             .contains("Could not find"));
@@ -1202,6 +1336,59 @@ mod tests {
             dunce::canonicalize(root.path()).unwrap().to_str().unwrap()
         );
         assert!(directory("relative", false).is_err());
+        assert_eq!(
+            probe_directory(canonical.to_str().unwrap()).unwrap(),
+            canonical.to_str().map(str::to_owned)
+        );
+        assert_eq!(
+            probe_directory(missing.join("checkout").to_str().unwrap()).unwrap(),
+            None
+        );
+        assert!(probe_directory(file.join("checkout").to_str().unwrap()).is_err());
+        assert!(probe_directory("relative").is_err());
+        assert!(probe_directory(canonical.join("missing/../checkout").to_str().unwrap()).is_err());
+        assert!(!missing.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_folder_or_inaccessible_parent_is_not_missing() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        let root = tempfile::tempdir().unwrap();
+        let canonical = dunce::canonicalize(root.path()).unwrap();
+        let dangling = canonical.join("dangling");
+        symlink(canonical.join("target"), &dangling).unwrap();
+        assert!(probe_directory(dangling.join("checkout").to_str().unwrap()).is_err());
+        let restricted = canonical.join("restricted");
+        std::fs::create_dir(&restricted).unwrap();
+        std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let protected = restricted.join("checkout");
+        let probe = probe_directory(protected.to_str().unwrap());
+        let can_traverse = std::fs::metadata(restricted.join(".")).is_ok();
+        std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if !can_traverse {
+            assert!(probe.is_err());
+        }
+    }
+
+    #[test]
+    fn an_installed_plugin_with_files_cannot_write() {
+        let fixture = managed_tests::Fixture::new(false, true);
+        let file = dunce::canonicalize(fixture.temp.path())
+            .unwrap()
+            .join("written.txt");
+        let error = fixture
+            .ipc(
+                "plugin_host_write_file",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "id": "example.bytes", "revision": fixture.revision,
+                    "path": file.to_str().unwrap(), "bytes": [120]
+                })),
+                Default::default(),
+            )
+            .unwrap_err();
+        assert_eq!(error, "\"File writes are not granted\"");
+        assert!(!file.exists());
     }
 
     #[test]

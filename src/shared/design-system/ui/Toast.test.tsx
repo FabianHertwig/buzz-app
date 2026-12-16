@@ -8,6 +8,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
@@ -426,4 +427,78 @@ it("cancels a dismissed toast's pending removal when its host unmounts", async (
   expect(vi.getTimerCount()).toBeGreaterThan(0);
   view.unmount();
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it("leaves no toast behind when a notice's source goes before the toast mounts", async () => {
+  // Sonner adds a toast from a timer and applies a dismissal two frames later.
+  // On a busy page the frames can come first.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const view = render(
+    <ToastProvider>
+      <ToastNotice title="Checking deletion" />
+    </ToastProvider>,
+  );
+  view.rerender(<ToastProvider>{null}</ToastProvider>);
+  await act(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+      ),
+  );
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(screen.queryByText("Checking deletion")).toBeNull();
+});
+
+it("tells an action's source when its feedback closes without the action", async () => {
+  const retry = vi.fn();
+  const gaveUp = vi.fn();
+  function Source() {
+    const notify = useToastNotification();
+    return (
+      <Button
+        onClick={() =>
+          notify("Couldn't restore", "error", {
+            label: "Retry",
+            onClick: retry,
+            timeout: Infinity,
+            onDismiss: gaveUp,
+          })
+        }
+      >
+        Fail
+      </Button>
+    );
+  }
+  render(
+    <ToastProvider>
+      <Source />
+    </ToastProvider>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Fail" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  await waitFor(() =>
+    expect(screen.queryByText("Couldn't restore")).toBeNull(),
+  );
+  expect(retry).toHaveBeenCalledOnce();
+  expect(gaveUp).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole("button", { name: "Fail" }));
+  const card = await screen.findByRole("dialog", { name: "Couldn't restore" });
+  fireEvent.keyDown(card, { key: "Escape" });
+  await waitFor(() => expect(gaveUp).toHaveBeenCalledOnce());
+  expect(retry).toHaveBeenCalledOnce();
+  // The closed card stays through its exit, so the next lookup could find it.
+  await waitFor(() =>
+    expect(screen.queryByText("Couldn't restore")).toBeNull(),
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Fail" }));
+  const last = await screen.findByRole("dialog", { name: "Couldn't restore" });
+  fireEvent.click(
+    within(last).getByRole("button", { name: "Dismiss notification" }),
+  );
+  await waitFor(() => expect(gaveUp).toHaveBeenCalledTimes(2));
+  expect(retry).toHaveBeenCalledOnce();
 });

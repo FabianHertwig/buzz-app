@@ -31,11 +31,22 @@ vi.mock("../relay/native", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../relay/native")>()),
   clearNativeMedia: (origin: string) => record("saved images", origin),
 }));
+vi.mock("../decisions/keys", () => ({
+  clearCommunityTypeSafeKey: (community: string) =>
+    record("TypeSafe key", community),
+}));
 vi.mock("../relay/read-state-storage", () => ({
   purgeReadStateStorage: (scope: string) => record("read state", scope),
 }));
 vi.mock("../relay/outbox-storage", () => ({
   purgeOutboxStorage: (scope: string) => record("outbox", scope),
+}));
+
+vi.mock("../agents/session-usage", () => ({
+  purgeUsageCache: (scope: string) =>
+    typeof indexedDB === "undefined"
+      ? Promise.resolve()
+      : record("usage", scope),
 }));
 
 vi.mock("../messages/solo-model-picks-storage", () => ({
@@ -59,6 +70,8 @@ const kept = "https://kept.example";
 const receipt = (scope: string) => `buzz-channel-setup.v2:${scope}:general`;
 const reactions = (scope: string) => `buzz.quick-reactions.v1:${scope}`;
 const follows = (scope: string) => `buzz.thread-follows.v1:${scope}`;
+const timeZoneAnswer = (scope: string) =>
+  `buzz-time-zone-change-answered.v1:${scope}`;
 
 afterEach(() => {
   cleanup();
@@ -90,7 +103,13 @@ it("forgets every store partitioned to the left community and viewer, and nothin
   localStorage.setItem(receipt(`${kept}:${viewer}`), "1");
   localStorage.setItem(follows(scope), "[]");
   localStorage.setItem(follows(`${kept}:${viewer}`), "[]");
+  localStorage.setItem(timeZoneAnswer(scope), "Europe/Paris");
+  localStorage.setItem(timeZoneAnswer(`${kept}:${viewer}`), "Europe/Paris");
   expect(await purgeCommunityDeviceState(origin, viewer)).toEqual([]);
+  expect(localStorage.getItem(timeZoneAnswer(scope))).toBeNull();
+  expect(localStorage.getItem(timeZoneAnswer(`${kept}:${viewer}`))).toBe(
+    "Europe/Paris",
+  );
   expect(
     localStorage.getItem(localCommunityNameKey(origin, viewer)),
   ).toBeNull();
@@ -151,10 +170,13 @@ it("purges the relay's heads, read state and outbox for the exact partition, in 
     ["heads.clear"],
     ["heads.close"],
     ["saved images", origin],
+    ["usage", `${origin}:${viewer}`],
     ["read state", `${origin}:${viewer}`],
     ["outbox", `${origin}:${viewer}`],
     ["artifacts", viewer, origin],
     ["model choices", `${origin}:${viewer}`],
+    // The device's key for the community, whoever the viewer.
+    ["TypeSafe key", origin],
   ]);
 });
 
@@ -164,6 +186,7 @@ it("skips the head cache without IndexedDB and still purges the other relay stor
     ["saved images", origin],
     ["read state", `${origin}:${viewer}`],
     ["outbox", `${origin}:${viewer}`],
+    ["TypeSafe key", origin],
   ]);
 });
 
@@ -174,26 +197,31 @@ it("reports each failed relay store by name, closes heads and still clears the o
   const reads = new Error("read state blocked");
   const artifacts = new Error("artifacts blocked");
   const choices = new Error("choices blocked");
+  const key = new Error("keychain locked");
   relay.fail
     .set("heads.clear", heads)
     .set("read state", reads)
     .set("artifacts", artifacts)
-    .set("model choices", choices);
+    .set("model choices", choices)
+    .set("TypeSafe key", key);
   expect(await purgeCommunityDeviceState(origin, viewer)).toEqual([
     { store: "channel heads", error: heads },
     { store: "read state", error: reads },
     { store: "artifacts", error: artifacts },
     { store: "model and effort choices", error: choices },
+    { store: "TypeSafe key", error: key },
   ]);
   expect(relay.calls.map(([name]) => name)).toEqual([
     "heads",
     "heads.clear",
     "heads.close",
     "saved images",
+    "usage",
     "read state",
     "outbox",
     "artifacts",
     "model choices",
+    "TypeSafe key",
   ]);
   expect(warn.mock.calls).toEqual([
     [`Couldn't clear channel heads for ${origin} on this device`, heads],
@@ -203,6 +231,7 @@ it("reports each failed relay store by name, closes heads and still clears the o
       `Couldn't clear model and effort choices for ${origin} on this device`,
       choices,
     ],
+    [`Couldn't clear TypeSafe key for ${origin} on this device`, key],
   ]);
 });
 

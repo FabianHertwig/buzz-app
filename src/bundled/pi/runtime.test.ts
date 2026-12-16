@@ -17,7 +17,7 @@ import { type AgentStore, localStore } from "../../features/agents/store";
 import { memoryStorage } from "../../features/agents/test-fakes";
 import { assignConversationFolder } from "../../features/agents/conversation-folders";
 import { messageTokenTags } from "../../features/messages/message-tokens";
-import { ownerReads } from "../../features/agents/reads";
+import { ownerReads, readyAgentReads } from "../../features/agents/reads";
 import type { MemoryEntry } from "../../features/agents/memory";
 import type {
   Agent,
@@ -31,6 +31,15 @@ import { VECTOR_PROFILE } from "../../features/agents/gateway/vectors";
 import { turnContext } from "../../features/agents/gateway/turn";
 import { deferred, fakeHost, type Handler, PI_UPSTREAM } from "./pi-testing";
 import { type Config, DEFAULT_CONFIG, PiRuntime } from "./runtime";
+
+/** The agent's MCP values: none, as outside Tauri, unless a test holds them. */
+const values = vi.hoisted(() => ({
+  read: (): Promise<Readonly<Record<string, string>>> => Promise.resolve({}),
+}));
+vi.mock("../../features/agents/mcp-servers", async (original) => ({
+  ...(await original<typeof import("../../features/agents/mcp-servers")>()),
+  mcpValues: () => values.read(),
+}));
 import type { GatewayRoute, GatewaySeam } from "./gateway";
 
 type MemoryStorage = ReturnType<typeof memoryStorage>;
@@ -77,6 +86,7 @@ function setup(
   canvas?: { content: string; pubkey?: string },
   repositories?: (scope: string | undefined) => string,
   seam?: GatewaySeam,
+  readyReads?: ConstructorParameters<typeof PiRuntime>[10],
 ) {
   let submissions = 0;
   const host = fakeHost({
@@ -163,7 +173,7 @@ function setup(
     undefined,
     storage,
     seam,
-    undefined,
+    readyReads,
     () => relay.snapshot().scope,
   );
   const published: { kind: number; content: string; tags: string[][] }[] = [];
@@ -1455,6 +1465,25 @@ it("reports a turn Pi left unanswered to the owner, in its thread", async () => 
   });
 });
 
+it("tags a failure reply when Pi's saved model is no longer in its catalog", async () => {
+  const { deliver, settled, published } = setup({
+    deliver: () => {
+      throw new Error("Pi has no model claude-retired-1 from anthropic");
+    },
+  });
+  const turn = deliver({ type: "mention", event: reply("2", "@Pi look") });
+  await turn.run;
+  await expect(settled(turn)).resolves.toEqual({
+    ok: false,
+    error: "Pi has no model claude-retired-1 from anthropic",
+  });
+  await vi.waitFor(() => expect(published).toHaveLength(1));
+  expect(published[0]?.tags).toContainEqual([
+    "buzz:model-unavailable",
+    "claude-retired-1",
+  ]);
+});
+
 it("continues an owner's Solo chat at the top level, and reports its failures there", async () => {
   const { host, deliver, settled, published, solo } = setup({
     wait: ({ submission }) =>
@@ -2116,9 +2145,13 @@ it("refuses the turn of a conversation whose folder is gone, naming the folder",
   expect(published.at(-1)?.content).toContain("/repos/worktree");
 });
 
-/** Reads that wait for Buzz to be back, as `readyOwnerReads` does. */
-function waitingReads(runtime: PiRuntime) {
+/** Reads for `setup` to pass to `PiRuntime`: they answer at once until
+ * `wait`, then wait for Buzz to be back, as `readyAgentReads` does. */
+function waitingReads() {
   const back = deferred<void>();
+  let held = Promise.resolve();
+  const runtime: { reads?: (key: string) => ReturnType<PiRuntime["reads"]> } =
+    {};
   const readyReads = vi.fn(
     async (
       _agent: unknown,
@@ -2126,25 +2159,39 @@ function waitingReads(runtime: PiRuntime) {
       _channel: string | undefined,
       _what?: string,
     ) => {
-      await back.promise;
-      return runtime["reads"](self);
+      await held;
+      return runtime.reads?.(self);
     },
   );
-  Object.assign(runtime, { readyReads });
-  return { readyReads, back: () => back.resolve() };
+  return {
+    readyReads,
+    back: () => back.resolve(),
+    bind: (pi: PiRuntime) => (runtime.reads = (key) => pi["reads"](key)),
+    wait: () => {
+      held = back.promise;
+      readyReads.mockClear();
+    },
+  };
 }
 
 it("starts a turn while Buzz reconnects in its folder, and routes one that comes then once it is back", async () => {
   const placed = deferred<{ seen: number }>();
-  const { deliver, host, storage, published, desktop, link, runtime } = setup({
-    place: () => placed.promise,
-  });
+  const { readyReads, back, bind, wait } = waitingReads();
+  const { deliver, host, storage, published, desktop, link, runtime } = setup(
+    { place: () => placed.promise },
+    [],
+    undefined,
+    undefined,
+    undefined,
+    readyReads,
+  );
+  bind(runtime);
   Object.assign(desktop, { resolveDirectory: folders() });
   await assign(storage);
   // Taken in while Buzz is connected; it starts while Buzz reconnects.
   const first = deliver({ type: "mention", event: reply("2", "@Pi look") });
   await vi.waitFor(() => expect(host.requests("place")).toHaveLength(1));
-  const { readyReads, back } = waitingReads(runtime);
+  wait();
   link.status = "connecting";
   placed.resolve({ seen: 0 });
   await first.run;
@@ -2170,11 +2217,20 @@ it("starts a turn while Buzz reconnects in its folder, and routes one that comes
 });
 
 it("answers a Solo chat that writes while Buzz reconnects in its own conversation", async () => {
-  const { deliver, host, storage, desktop, link, runtime, solo } = setup();
+  const { readyReads, back, bind, wait } = waitingReads();
+  const { deliver, host, storage, desktop, link, runtime, solo } = setup(
+    {},
+    [],
+    undefined,
+    undefined,
+    undefined,
+    readyReads,
+  );
+  bind(runtime);
   Object.assign(desktop, { resolveDirectory: folders() });
   solo.add("solo-1");
   await assign(storage, "solo-1");
-  const { readyReads, back } = waitingReads(runtime);
+  wait();
   link.status = "connecting";
   const turn = deliver(
     {
@@ -3237,8 +3293,60 @@ it("reads a standalone turn's conversation as the agent's usage, with no channel
   );
   expect(sessions.map((session) => session.id)).toEqual(["99"]);
   expect(sessions[0]).not.toHaveProperty("channelId");
+  expect(sessions[0]).not.toHaveProperty("launcherSessionId");
   expect(sessions[0]?.wake).toBe("timer/t1");
   expect(sessions[0]?.observations).toHaveLength(1);
+});
+
+it("exposes launcherSessionId on SessionUsage when places has a valid gateway binding", async () => {
+  const launcherId = "11111111-1111-4111-8111-111111111111";
+  const binding = {
+    v: 1,
+    client_session_id: launcherId,
+    identity: {
+      community_id: "22222222-2222-4222-8222-222222222222",
+      human_pubkey: "a".repeat(64),
+      agent_pubkey: "b".repeat(64),
+    },
+  };
+  const answer = (timestamp: number) => ({
+    id: 2,
+    kind: "pi.assistant",
+    model: [
+      {
+        role: "assistant",
+        content: [],
+        timestamp,
+        model: "claude-x",
+        responseId: `resp-${timestamp}`,
+        usage: { input: 3, output: 4, cacheRead: 0, cacheWrite: 0 },
+      },
+    ],
+  });
+  const { runtime } = setup({
+    places: () => ({
+      places: [
+        { key: "chan/bound", conversation: 10, seen: 20, gateway: binding },
+        { key: "chan/plain", conversation: 11, seen: 19 },
+        {
+          key: "chan/malformed",
+          conversation: 12,
+          seen: 18,
+          gateway: { v: 1, client_session_id: "bad" },
+        },
+      ],
+    }),
+    recorded: () => ({ models: {} }),
+    entries: ({ conversation }) => ({
+      entries: [answer(Number(conversation) * 1000)],
+    }),
+  });
+  runtime.sync([{ key: self, pubkey: self, config: DEFAULT_CONFIG }] as never);
+  const sessions = await runtime.usage(self, 0, new AbortController().signal);
+  const byId = new Map(sessions.map((session) => [session.id, session]));
+  expect(byId.get("10")?.launcherSessionId).toBe(launcherId);
+  expect(byId.get("11")).not.toHaveProperty("launcherSessionId");
+  expect(byId.get("12")).not.toHaveProperty("launcherSessionId");
 });
 
 it("reads a standalone turn run while Usage was off as the agent's, without its timer", async () => {
@@ -3834,7 +3942,11 @@ function relayFixture() {
     };
   };
   const listeners = new Set<() => void>();
-  let snapshot: { status: string; session: ReturnType<typeof session> } = {
+  let snapshot: {
+    status: string;
+    session: ReturnType<typeof session>;
+    viewer?: string;
+  } = {
     status: "connecting",
     session: session(),
   };
@@ -3862,7 +3974,7 @@ function relayFixture() {
     followed: () => listeners.size > 0,
     /** The relay is ready with a new session. */
     connect() {
-      snapshot = { status: "ready", session: session() };
+      snapshot = { status: "ready", session: session(), viewer: alice };
       for (const listener of listeners) listener();
     },
     /** The relay's state changed without replacing its session. */
@@ -4228,13 +4340,7 @@ it("retains the Solo Canvas when a source is invalidated during preparation", as
   }
 });
 
-it.each([
-  "waiting",
-  "submitting",
-  "scope changed",
-  "thread scope",
-  "channel scope",
-] as const)(
+it.each(["waiting", "submitting", "scope changed", "thread scope"] as const)(
   "cancels a community Pi request while %s without losing native ownership",
   async (phase) => {
     const firstDone = deferred<unknown>();
@@ -4273,18 +4379,11 @@ it.each([
       await vi.waitFor(() =>
         expect(f.host.requests("deliver")).toHaveLength(1),
       );
-      if (
-        phase === "scope changed" ||
-        phase === "thread scope" ||
-        phase === "channel scope"
-      )
+      if (phase === "scope changed" || phase === "thread scope")
         f.runtime.sync([
           {
             ...f.agent,
-            config: {
-              ...config,
-              scope: phase === "channel scope" ? "channel" : "thread",
-            },
+            config: { ...config, scope: "thread" },
           } as unknown as Agent,
         ]);
       const b = f.deliver(
@@ -4299,12 +4398,7 @@ it.each([
         },
         {
           config:
-            phase === "thread scope" || phase === "channel scope"
-              ? {
-                  ...config,
-                  scope: phase === "thread scope" ? "thread" : "channel",
-                }
-              : config,
+            phase === "thread scope" ? { ...config, scope: "thread" } : config,
           channelId: "other",
           interruptible,
           agent: {
@@ -4700,7 +4794,7 @@ it("does not submit a community request stopped during source metadata storage",
   }
 });
 
-it.each(["community", "channel", "thread"] as const)(
+it.each(["community", "thread"] as const)(
   "retains accepted %s work past its handover deadline during Compact",
   async (scope) => {
     const gate = deferred<void>();
@@ -4778,7 +4872,7 @@ it("retains a community mention accepted behind a running turn past its handover
   }
 });
 
-it.each(["community", "channel", "thread"] as const)(
+it.each(["community", "thread"] as const)(
   "stops %s work while Pi prepares its first submission",
   async (scope) => {
     const gate = deferred<{ seen: number }>();
@@ -5200,7 +5294,7 @@ it("drains an addressed Pi community abort before its successor", async () => {
   }
 });
 
-it.each(["community", "channel", "thread"] as const)(
+it.each(["community", "thread"] as const)(
   "preserves queued Pi %s work when compaction is interrupted",
   async (scope) => {
     const gate = deferred<void>();
@@ -5534,4 +5628,292 @@ it("holds a turn's bind until its reload settles, then binds against the route",
   expect(bound).toMatchObject({ result: { ok: true, binding: { v: 1 } } });
   answered.resolve({ status: "done", answer: 1, text: "" });
   await f.settled(turn);
+});
+
+it("gives Pi the agent's MCP servers, again only when they change", async () => {
+  const f = setup({
+    wait: () => ({ status: "done", answer: 1, text: "Done" }),
+  });
+  const list = {
+    servers: [
+      {
+        name: "docs",
+        enabled: true,
+        slot: "00000000000000a1",
+        transport: "stdio" as const,
+        command: "docs-mcp",
+        args: ["--quiet"],
+        env: ["TOKEN"],
+      },
+      {
+        name: "web",
+        enabled: true,
+        slot: "00000000000000b2",
+        transport: "http" as const,
+        url: "https://example.com/mcp",
+        headers: ["Authorization"],
+      },
+      {
+        name: "off",
+        enabled: false,
+        slot: "00000000000000c3",
+        transport: "http" as const,
+        url: "https://example.com/off",
+        headers: [],
+      },
+    ],
+    enabledInherited: [],
+  };
+  // From the owner, whom the turn answers.
+  const mention = (id: string, text: string) => ({
+    ...reply(id, text),
+    pubkey: f.agent.owner,
+  });
+  const turn = async (id: string, mcpServers: unknown) => {
+    // A saved change reaches the runtime with the agents it runs.
+    f.runtime.sync([
+      { key: self, pubkey: self, config: { ...DEFAULT_CONFIG, mcpServers } },
+    ] as never);
+    const delivered = f.deliver(
+      { type: "mention", event: mention(id, `@Pi ${id}`) },
+      { config: { ...DEFAULT_CONFIG, mcpServers } },
+    );
+    await delivered.run;
+    return f.settled(delivered);
+  };
+  try {
+    const first = list;
+    expect(await turn("2", first)).toEqual({ ok: true });
+    expect(await turn("3", first)).toEqual({ ok: true });
+    const [one, two] = f.host.requests("open");
+    expect(one?.params.mcp).toEqual({
+      key: expect.any(String),
+      // Local servers start where the agent works.
+      cwd: DEFAULT_CONFIG.workspace,
+      servers: [
+        {
+          name: "docs",
+          transport: "stdio",
+          command: "docs-mcp",
+          args: ["--quiet"],
+          env: { TOKEN: "" },
+        },
+        {
+          name: "web",
+          transport: "http",
+          url: "https://example.com/mcp",
+          headers: { Authorization: "" },
+        },
+      ],
+    });
+    // The same list and values keep their key, so Pi keeps its servers.
+    expect(two?.params.mcp).toEqual(one?.params.mcp);
+    // An emptied list has no key, so Pi closes them.
+    const none = { servers: [], enabledInherited: [] };
+    expect(await turn("4", none)).toEqual({ ok: true });
+    expect(f.host.requests("open")[2]?.params.mcp).toEqual({
+      key: "",
+      servers: [],
+    });
+  } finally {
+    vi.unstubAllGlobals();
+    await f.runtime.dispose();
+  }
+});
+
+it("keeps a newer MCP list sent while an older one's values were read", async () => {
+  const f = setup({
+    wait: () => ({ status: "done", answer: 1, text: "Done" }),
+  });
+  const list = {
+    servers: [
+      {
+        name: "old",
+        enabled: true,
+        slot: "00000000000000a1",
+        transport: "stdio" as const,
+        command: "old-mcp",
+        args: [],
+        env: ["TOKEN"],
+      },
+    ],
+    enabledInherited: [],
+  };
+  // Another revision of the list, so a launch's key changes.
+  const next = (command: string) => ({
+    ...list,
+    servers: [{ ...list.servers[0], command }],
+  });
+  const use = (mcpServers: unknown) =>
+    f.runtime.sync([
+      { key: self, pubkey: self, config: { ...DEFAULT_CONFIG, mcpServers } },
+    ] as never);
+  const open = () =>
+    (f.runtime as unknown as { open(agent: string): Promise<void> }).open(self);
+  const read = values.read;
+  try {
+    const first = list;
+    const delivered = f.deliver(
+      {
+        type: "mention",
+        event: { ...reply("2", "@Pi 2"), pubkey: f.agent.owner },
+      },
+      { config: { ...DEFAULT_CONFIG, mcpServers: first } },
+    );
+    use(first);
+    await delivered.run;
+    await f.settled(delivered);
+    // The older open reads its values slowly; the list empties meanwhile.
+    const slow = deferred<Readonly<Record<string, string>>>();
+    const reading = deferred();
+    values.read = () => {
+      reading.resolve();
+      return slow.promise;
+    };
+    use(next("older-mcp"));
+    const older = open();
+    await reading.promise;
+    use({ servers: [], enabledInherited: [] });
+    const newer = open();
+    slow.resolve({});
+    await Promise.all([older, newer]);
+    const opens = f.host.requests("open");
+    expect(opens.at(-1)?.params.mcp).toEqual({ key: "", servers: [] });
+    expect(
+      (opens.at(-2)?.params.mcp as { servers?: unknown[] })?.servers,
+    ).toHaveLength(1);
+    // Retired while its values are read, it is neither kept nor opened.
+    const later = deferred<Readonly<Record<string, string>>>();
+    const waiting = deferred();
+    values.read = () => {
+      waiting.resolve();
+      return later.promise;
+    };
+    use(next("later-mcp"));
+    const sent = opens.length;
+    const retired = open();
+    await waiting.promise;
+    await f.runtime.retire(self);
+    later.resolve({});
+    await retired;
+    expect(f.host.requests("open")).toHaveLength(sent);
+    expect(
+      (f.runtime as unknown as { mcpSent: Map<string, unknown> }).mcpSent.has(
+        self,
+      ),
+    ).toBe(false);
+  } finally {
+    values.read = read;
+    vi.unstubAllGlobals();
+    await f.runtime.dispose();
+  }
+});
+
+it("stops reading an agent's usage once it is retired", async () => {
+  // More conversations than are read at once, so some wait their turn.
+  const places = Array.from({ length: 6 }, (_, index) => ({
+    key: `chan/${index}`,
+    conversation: 10 + index,
+    seen: 20,
+  }));
+  const answers: (() => void)[] = [];
+  let retired = false;
+  let late = 0;
+  const { runtime } = setup({
+    places: () => ({ places }),
+    recorded: () => {
+      if (retired) late += 1;
+      return new Promise((resolve) =>
+        answers.push(() => resolve({ models: {} })),
+      );
+    },
+    entries: () => {
+      if (retired) late += 1;
+      return { entries: [] };
+    },
+  });
+  runtime.sync([{ key: self, pubkey: self, config: DEFAULT_CONFIG }] as never);
+  const read = runtime.usage(self, 0, new AbortController().signal);
+  read.catch(() => {});
+  await vi.waitFor(() => expect(answers.length).toBeGreaterThan(0));
+  retired = true;
+  runtime.sync([]);
+  for (const answer of answers.splice(0)) answer();
+  await expect(read).rejects.toThrow("not running");
+  expect(late).toBe(0);
+});
+
+it("stops the rest of a usage read when one conversation fails", async () => {
+  const places = Array.from({ length: 6 }, (_, index) => ({
+    key: `chan/${index}`,
+    conversation: 10 + index,
+    seen: 20,
+  }));
+  const answers: (() => void)[] = [];
+  let failed = false;
+  let late = 0;
+  const { runtime } = setup({
+    places: () => ({ places }),
+    recorded: () => {
+      if (failed) late += 1;
+      if (answers.length === 0 && !failed) {
+        answers.push(() => {});
+        return Promise.reject(new Error("store gone"));
+      }
+      return new Promise((resolve) =>
+        answers.push(() => resolve({ models: {} })),
+      );
+    },
+    entries: () => {
+      if (failed) late += 1;
+      return { entries: [] };
+    },
+  });
+  runtime.sync([{ key: self, pubkey: self, config: DEFAULT_CONFIG }] as never);
+  const read = runtime.usage(self, 0, new AbortController().signal);
+  await expect(read).rejects.toThrow("store gone");
+  failed = true;
+  for (const answer of answers.splice(0)) answer();
+  for (let tick = 0; tick < 10; tick += 1)
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(late).toBe(0);
+});
+
+it("runs a turn on a session signed in as the agent itself", async () => {
+  const ready = deferred<void>();
+  const own = {
+    snapshot: () => ({
+      status: "ready",
+      session: f.session,
+      viewer: self,
+      origin: "https://agent.example",
+      scope: `https://agent.example:${self}`,
+    }),
+    subscribe: () => () => {},
+  } as unknown as RelayData;
+  const f = setup(
+    {},
+    [],
+    undefined,
+    undefined,
+    undefined,
+    async (agent, signal, channelId, what) => {
+      await ready.promise;
+      return readyAgentReads(
+        own,
+        { ...agent, relay: "wss://agent.example" },
+        signal,
+        channelId,
+        what,
+      );
+    },
+  );
+  const turn = f.deliver({ type: "mention", event: message("3", "@Pi hi") });
+  for (let tick = 0; tick < 10; tick += 1)
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  // No turn starts until the agent's own session is ready.
+  expect(f.host.requests("deliver")).toHaveLength(0);
+  ready.resolve();
+  await turn.run;
+  expect(f.host.requests("deliver")).toHaveLength(1);
 });

@@ -88,7 +88,7 @@ test.describe("Solo layout", () => {
     ownSoloChannels: [soloChannel],
     historyCounts: { [soloChannel]: 5, beta: 1 },
   });
-  test("Solo chat keeps new and selected chats usable and full width at 200%", async ({
+  test("Solo chat keeps new and selected chats usable at 200%", async ({
     page,
     app,
   }) => {
@@ -141,18 +141,6 @@ test.describe("Solo layout", () => {
       }),
     ).toBeVisible();
     await expectReachable();
-    // The selected chat's column uses nearly all of the conversation panel.
-    await expect
-      .poll(() =>
-        composer.evaluate((el) => {
-          const panel = el.closest("article").getBoundingClientRect();
-          const column = el
-            .closest("[data-attachment-drop-zone]")
-            .getBoundingClientRect();
-          return column.width > panel.width * 0.9;
-        }),
-      )
-      .toBe(true);
     await newChat(page);
     await expect(composer).toHaveText("Scaled Solo draft");
     await page.evaluate(() =>

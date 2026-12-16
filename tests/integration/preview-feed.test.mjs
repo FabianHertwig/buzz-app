@@ -16,7 +16,6 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { parse } from "yaml";
 
 const script = fileURLToPath(
   new URL("../../scripts/preview-feed.mjs", import.meta.url),
@@ -86,17 +85,20 @@ function fixture(dir, version = "0.0.0-preview.22", embedded = endpoint) {
   }
   writeFileSync(binary, `compiled: ${embedded} ${encodedKey}`);
   const sign = (...options) => signFile(archive, ...options);
-  const args = (action, current) => [
+  const args = (action, current, preserves = "false") => [
     localScript,
     action,
     version,
+    preserves,
     assetDir,
     manifest,
     binary,
     ...(current ? [current] : []),
   ];
-  const execute = (action, current) =>
-    spawnSync(process.execPath, args(action, current), { encoding: "utf8" });
+  const execute = (action, current, preserves) =>
+    spawnSync(process.execPath, args(action, current, preserves), {
+      encoding: "utf8",
+    });
   return {
     assetDir,
     installers,
@@ -139,7 +141,8 @@ test("preview candidate requires verified archive and updater-enabled binary wit
   writeFileSync(manifest, JSON.stringify(data));
   assert.notEqual(execute("verify").status, 0);
   assert.notEqual(
-    run("generate", "0.0.0-preview.bad", assetDir, manifest, binary).status,
+    run("generate", "0.0.0-preview.bad", "false", assetDir, manifest, binary)
+      .status,
     0,
   );
   writeFileSync(archive, "tampered archive");
@@ -329,50 +332,35 @@ test("betas and malformed versions are never served on a feed", (t) => {
   }
 });
 
-test("successful preview publication promotes automatically; manual recovery bypasses skipped builds", () => {
-  const read = (path) =>
-    readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
-  const workflow = parse(read(".github/workflows/release.yml"));
-  const { desktop, promote_preview: promotion } = workflow.jobs;
-  assert.match(desktop.if, /!inputs\.promote_version/);
-  assert.deepEqual(
-    parse(read(".github/workflows/desktop-build.yml")).jobs.publish.needs,
-    ["build", "windows", "linux", "updater_signatures"],
-  );
-  assert.deepEqual(promotion.needs, ["desktop"]);
-  assert.match(promotion.if, /!cancelled\(\)/);
-  assert.match(promotion.if, /!inputs\.candidates/);
-  assert.match(
-    promotion.if,
-    /inputs\.promote_version == '' && needs\.desktop\.result == 'success'/,
-  );
-  assert.match(
-    promotion.if,
-    /inputs\.promote_version != '' && needs\.desktop\.result == 'skipped'/,
-  );
-  assert.equal(promotion.permissions.contents, "write");
-  const promotionStep = promotion.steps.find((step) =>
-    step.run?.includes("scripts/promote-updater-feed.sh"),
-  );
-  assert.equal(
-    promotionStep.run,
-    'scripts/promote-updater-feed.sh preview-feed "$VERSION"',
-  );
-  assert.equal(
-    promotionStep.env.VERSION,
-    `\${{ inputs.promote_version || needs.desktop.outputs.version }}`,
-  );
-  const promote = read("scripts/promote-updater-feed.sh");
-  assert.ok(
-    promote.indexOf("scripts/preview-feed.mjs verify") <
-      promote.indexOf('gh release upload "$feed"'),
-  );
-  const cleanupStep = promotion.steps.at(-1);
-  assert.equal(
-    cleanupStep.run,
-    "node scripts/prune-preview-releases.mjs --apply",
-  );
-  assert.equal(cleanupStep.if, "success()");
-  assert.equal(cleanupStep.env.GH_REPO, `\${{ github.repository }}`);
-  assert.equal(cleanupStep.env.GH_TOKEN, `\${{ github.token }}`);
+test("only releases with calendar timers are marked as rollback targets", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "preview-timer-history-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { manifest, execute } = fixture(dir, "1.0.14", feedUrl("stable-feed"));
+  const field = "preservesCalendarTimerHistory";
+  for (const value of ["", "yes"])
+    assert.match(execute("generate", undefined, value).stderr, /Usage/);
+  assert.equal(execute("generate").status, 0);
+  const without = readFileSync(manifest, "utf8");
+  assert.equal(field in JSON.parse(without), false);
+  assert.equal(execute("verify").status, 0);
+  assert.match(execute("verify", undefined, "true").stderr, /Wrong/);
+  assert.equal(execute("generate", undefined, "true").status, 0);
+  const marked = readFileSync(manifest, "utf8");
+  assert.equal(JSON.parse(marked)[field], true);
+  assert.equal(execute("verify", undefined, "true").status, 0);
+  assert.match(execute("verify").stderr, /Wrong/);
+
+  // A served release keeps its manifest: the field can't be added or removed.
+  const current = join(dir, "current.json");
+  writeFileSync(current, without);
+  assert.match(execute("generate", current, "true").stderr, /Wrong/);
+  assert.equal(execute("generate", current).status, 0);
+  assert.equal(readFileSync(manifest, "utf8"), without);
+  writeFileSync(current, marked);
+  assert.match(execute("generate", current).stderr, /Wrong/);
+  assert.equal(execute("generate", current, "true").status, 0);
+  assert.equal(readFileSync(manifest, "utf8"), marked);
+  assert.equal(execute("verify", current, "true").status, 0);
+  writeFileSync(manifest, without);
+  assert.match(execute("verify", current).stderr, /differs|Wrong/);
 });

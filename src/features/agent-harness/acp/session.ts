@@ -195,8 +195,10 @@ export class AcpSession {
     public chosen: Choice = { provider: "", model: "" },
     /** Instructions that lead its first prompt, for a harness that takes no
      * system prompt. */
-    private preamble = "",
+    public preamble = "",
   ) {}
+  /** Says which of its MCP servers failed to start, after its prompt. */
+  mcpNote = "";
 
   /** A retained voice session can run work initiated by the harness. */
   private externalRuns = false;
@@ -693,7 +695,9 @@ export class AcpSession {
               error: `${this.acp.hooks.label} refused the request`,
             };
           // A stop wins over the answer, whatever it says.
-          if (SUCCESS.has(stopReason ?? "") && !this.stopped) {
+          // Buzz's own cancel after a final send ends the turn as done.
+          const ended = stopReason === "cancelled" && this.ending === true;
+          if ((SUCCESS.has(stopReason ?? "") || ended) && !this.stopped) {
             this.succeeded = true;
             // Only when nothing else committed since this turn was built.
             if (through !== undefined && from === this.covered) {

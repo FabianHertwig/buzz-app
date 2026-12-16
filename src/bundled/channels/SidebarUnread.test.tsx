@@ -116,6 +116,54 @@ it.each([
   ).toBeVisible();
 });
 
+it("keeps the visible row in place at the next frame after a burst of row changes", async () => {
+  const listRef = { current: null as HTMLElement | null };
+  render(
+    <SidebarUnread
+      listRef={listRef}
+      adjustScrollAnchor={(top) => {
+        if (listRef.current) listRef.current.scrollTop = top;
+      }}
+    >
+      {[220, 240, 260, 340].map((top) => (
+        <button key={top} type="button" data-variant="row" data-top={top}>
+          {top}
+        </button>
+      ))}
+    </SidebarUnread>,
+  );
+  const sidebar = screen.getByRole("navigation");
+  const rows = screen.getAllByRole("button");
+  for (const row of rows) {
+    Object.defineProperty(row, "getBoundingClientRect", {
+      value: () =>
+        new DOMRect(0, Number(row.dataset.top) - sidebar.scrollTop, 240, 20),
+    });
+  }
+  const visibleRow = screen.getByRole("button", { name: "220" });
+  const viewportOffset = () =>
+    visibleRow.getBoundingClientRect().top -
+    sidebar.getBoundingClientRect().top;
+  sidebar.scrollTop = 100;
+  fireEvent.scroll(sidebar);
+  await measure();
+  const initialOffset = viewportOffset();
+  expect(initialOffset).toBe(20);
+
+  // Simulate separate row mutation deliveries before the next frame.
+  for (let step = 1; step <= 5; step++) {
+    await act(async () => {
+      for (const row of rows) {
+        row.dataset.top = String(Number(row.dataset.top) + 4);
+        row.style.zIndex = String(step);
+      }
+    });
+  }
+  expect(viewportOffset()).toBe(initialOffset + 20);
+  await measure();
+  expect(viewportOffset()).toBe(initialOffset);
+});
+
 it("reveals the heading for an unread chat in a closed Solo workspace", async () => {
   const captureScrollAnchor = { current: vi.fn() };
   function Workspace() {
@@ -245,22 +293,20 @@ it("counts each destination once and suppresses any with a partly visible copy",
   expect(screen.getAllByRole("button", { name: "duplicate" })[0]).toHaveFocus();
 });
 
-it("leads to a card's badge for rows past its edge, and skips cards without one", async () => {
+it("leads to a card's unread row for rows past its edge, and skips cards without one", async () => {
   render(
     <SidebarUnread>
       <div data-card-body="">
         <div data-card-row="" data-card-clipped="">
           {row("clipped", 380)}
         </div>
-        <span data-card-waiting="">
-          <button type="button" data-top={360}>
-            badge
-          </button>
-        </span>
+        <button type="button" data-card-waiting="" data-top={360}>
+          unread row
+        </button>
       </div>
       <div data-card-body="">
         <div data-card-row="" data-card-clipped="">
-          {row("no-badge", 420)}
+          {row("no-unread-row", 420)}
         </div>
       </div>
     </SidebarUnread>,
@@ -271,7 +317,7 @@ it("leads to a card's badge for rows past its edge, and skips cards without one"
   });
   fireEvent.click(pill);
   await measure();
-  expect(screen.getByRole("button", { name: "badge" })).toHaveFocus();
+  expect(screen.getByRole("button", { name: "unread row" })).toHaveFocus();
 });
 
 it("gives ordinary channel backlog no cue", async () => {
@@ -506,10 +552,17 @@ it("shows faces only for 1:1 DMs", () => {
     participants: ["alice"],
   };
   const group = { ...dm, id: "group", participants: ["alice", "bob"] };
+  // A person and an agent: counted like a group, so it never looks like the 1:1.
+  const withAgent = { ...dm, id: "with-agent", participants: ["bot", "alice"] };
   const room = { id: "room", name: "room", channelType: "stream" };
   const previews = unreadPreviews(
-    [dm, group, room] as unknown as Parameters<typeof unreadPreviews>[0],
-    new Map([["alice", { name: "Alice" }]]),
+    [dm, group, withAgent, room] as unknown as Parameters<
+      typeof unreadPreviews
+    >[0],
+    new Map([
+      ["alice", { name: "Alice", picture: "https://example.com/alice.png" }],
+      ["bot", { name: "Bot", isAgent: true as const }],
+    ]),
     undefined,
   );
   expect([...previews.keys()]).toEqual(["dm"]);

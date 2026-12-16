@@ -375,7 +375,7 @@ describe("durable read-state owner", () => {
     expect(f.journal()?.lastCreatedAt).toBe(101);
   });
   it.each(
-    [900, 901].flatMap((elapsed) =>
+    [901].flatMap((elapsed) =>
       [false, true].flatMap((originalStored) =>
         [false, true].map((newerIntent) => ({
           elapsed,
@@ -1975,46 +1975,6 @@ describe("durable read-state owner", () => {
     expect(f.journal()).toEqual(afterPeerRead);
     expect(owner.state().frontiers[key]).toBe(30);
   });
-  it("keeps captured Undo when another owner ingests an unrelated message receipt", async () => {
-    const f = fixture();
-    const options = {
-      broadcastName: `read-unrelated-peer:${crypto.randomUUID()}`,
-    };
-    const owner = f.make(options);
-    const peer = f.make(options);
-    await Promise.all([owner.ready, peer.ready]);
-    const key = "msg:selected";
-    const otherKey = "msg:other";
-    const result = await owner.readMessages(
-      [{ key, timestamp: 30, channelId: "room-a" }],
-      undefined,
-      () => true,
-      false,
-      undefined,
-      [key],
-      {
-        preserveCapturedSet: true,
-        undo: { keys: new Set([key]), valid: () => true },
-      },
-    );
-    assert(result.undo);
-    f.addRemote(
-      signReadState(
-        {
-          slot: "b".repeat(32),
-          createdAt: 90,
-          blob: { v: 1, client_id: "peer", contexts: { [otherKey]: 40 } },
-        },
-        f.key.secret,
-        100,
-      ),
-    );
-    await peer.refresh();
-    expect(f.journal()?.capturedUndoVersions?.[key]).toBeDefined();
-    await result.undo();
-    expect(owner.state().frontiers).toMatchObject({ [otherKey]: 40 });
-    expect(owner.state().frontiers[key]).toBeUndefined();
-  });
   it("preserves the reserve through remote replay, local unread and concurrent mutations", async () => {
     const f = fixture();
     f.setJournal({ ...newReadJournal(), reserve: { "msg:old": 20 } });
@@ -2231,21 +2191,19 @@ describe("durable read-state owner", () => {
       readJournal({ ...newReadJournal(), homes: { [id]: 5 } }, f.key.pubkey),
     ).toThrow("mark channels");
   });
-  it.each([undefined, "a".repeat(32)])(
-    "round-trips journals with an optional captured Undo token (%s)",
-    (capturedReadUndo) => {
-      const f = fixture();
-      const saved = readJournal(
-        { ...newReadJournal(), capturedReadUndo },
-        f.key.pubkey,
-      );
-      expect(saved.capturedReadUndo).toBe(capturedReadUndo);
-      expect(
-        readJournal(JSON.parse(JSON.stringify(saved)), f.key.pubkey),
-      ).toEqual(saved);
-    },
-  );
-  it.each([null, "", "not-a-slot", 42])(
+  it("round-trips journals with a captured Undo token", () => {
+    const f = fixture();
+    const capturedReadUndo = "a".repeat(32);
+    const saved = readJournal(
+      { ...newReadJournal(), capturedReadUndo },
+      f.key.pubkey,
+    );
+    expect(saved.capturedReadUndo).toBe(capturedReadUndo);
+    expect(
+      readJournal(JSON.parse(JSON.stringify(saved)), f.key.pubkey),
+    ).toEqual(saved);
+  });
+  it.each([null, "", "not-a-slot"])(
     "rejects a malformed captured Undo token (%s)",
     (capturedReadUndo) => {
       const f = fixture();

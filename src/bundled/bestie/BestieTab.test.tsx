@@ -773,6 +773,22 @@ it("checks in only while memory is on, hourly and nightly apart, each as an Inte
   expect(hourly()).toBeChecked();
   // With Attention not running here, as while Watching is off, it says so.
   expect(screen.getByText(/^Paused: watches aren't running/)).toBeVisible();
+  // Relay attention not read yet says that, not that a plugin is off.
+  rerender(
+    <Tab
+      agent={
+        {
+          ...checking,
+          attentionProblem: "Reading this agent's attention from its community",
+        } as Agent
+      }
+    />,
+  );
+  expect(
+    screen.getByText(
+      "Paused: Reading this agent's attention from its community.",
+    ),
+  ).toBeVisible();
   rerender(<Tab agent={{ ...checking, attentionEnabled: true } as Agent} />);
   expect(screen.queryByText(/^Paused/)).toBeNull();
   rerender(<Tab agent={{ ...checking, attention: {} } as Agent} />);

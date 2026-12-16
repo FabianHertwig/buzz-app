@@ -356,6 +356,37 @@ it("shows only participating agents in Solo and updates when one leaves", () => 
   expect(screen.getByTitle("Remote agent")).toBeInTheDocument();
 });
 
+it("shows a DM's agents beside its people, as squircles", () => {
+  const subscribe = () => () => {};
+  const list = {
+    channels: [{ id: "dm", channelType: "dm", members: ["caroline", "bot"] }],
+  };
+  const profiles = new Map([
+    ["caroline", { name: "Caroline" }],
+    ["bot", { name: "Booronto", isAgent: true }],
+  ]);
+  const choices = { identities: [] };
+  const session = {
+    channels: { subscribeList: subscribe, list: () => list },
+    profiles: {
+      subscribe,
+      snapshot: () => profiles,
+      ensure: vi.fn().mockResolvedValue(undefined),
+    },
+    agentChoices: { subscribe, snapshot: () => choices },
+    media: (url: string) => url,
+  } as unknown as RelaySession;
+  render(<ChannelMemberAvatars session={session} channelId="dm" />);
+  expect(screen.getByTitle("Caroline")).toHaveAttribute(
+    "data-avatar-shape",
+    "circle",
+  );
+  expect(screen.getByTitle("Booronto")).toHaveAttribute(
+    "data-avatar-shape",
+    "squircle",
+  );
+});
+
 it("holds Solo agents shown with library avatars when a profile picture arrives", () => {
   const listeners = new Set<() => void>();
   const subscribe = (listener: () => void) => {

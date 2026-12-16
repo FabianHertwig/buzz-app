@@ -4,6 +4,7 @@
 //! version to run.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -84,7 +85,7 @@ pub(crate) fn program(
 }
 
 /// A real folder, or for the last part a real file; a link is refused.
-fn check(path: &Path, folder: bool) -> Result<(), String> {
+pub(crate) fn check(path: &Path, folder: bool) -> Result<(), String> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -138,30 +139,19 @@ async fn declared(
     process_id: &str,
 ) -> Result<Declared, String> {
     let (id, revision, process_id) = (id.to_owned(), revision.to_owned(), process_id.to_owned());
-    let (process, grants, declared) = with_manager(manager.clone(), move |manager| {
+    let (process, grants) = with_manager(manager.clone(), move |manager| {
         let process = crate::host_process::declared_process(&manager, &id, &revision, &process_id)?;
         let grants = manager.host_grants(&id, &revision)?;
-        // Every installed plugin's pins, enabled or not: one may launch a
-        // copy another plugin's switch would otherwise prune.
-        let declared: Vec<HostProcess> = manager
-            .catalog()?
-            .plugins
-            .into_iter()
-            .filter_map(|plugin| plugin.manifest.host)
-            .flat_map(|host| host.processes)
-            .collect();
-        Ok((process, grants, declared))
+        Ok((process, grants))
     })
     .await?;
     let managed = process.managed.clone().ok_or("Process is not managed")?;
     let root = root(&managed.dir)?;
-    let pins = pinned(&root, declared.iter());
     Ok(Declared {
         process,
         managed,
         root,
         origins: grants.network_origins,
-        pins,
     })
 }
 
@@ -170,8 +160,22 @@ struct Declared {
     managed: ManagedCopy,
     root: PathBuf,
     origins: Vec<String>,
-    /// Versions installed plugins' pinned artifacts live in.
-    pins: Vec<String>,
+}
+
+pub(crate) fn catalog_pins(
+    manager: &buzzodz_plugins::Manager,
+    root: &Path,
+) -> Result<Vec<String>, String> {
+    // A disabled plugin can later launch a copy from the same root.
+    let catalog = manager.catalog()?;
+    Ok(pinned(
+        root,
+        catalog
+            .plugins
+            .iter()
+            .filter_map(|plugin| plugin.manifest.host.as_ref())
+            .flat_map(|host| &host.processes),
+    ))
 }
 
 /// Versions under `root` that a declared pinned file is in, so pruning keeps
@@ -233,8 +237,14 @@ fn valid_checksum(sha256: &str) -> bool {
 fn sha256_of(path: &Path) -> Option<String> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut hash = Sha256::new();
-    std::io::copy(&mut file, &mut hash).ok()?;
-    Some(format!("{:x}", hash.finalize()))
+    let mut chunk = [0; 8192];
+    loop {
+        match file.read(&mut chunk).ok()? {
+            0 => break,
+            read => hash.update(&chunk[..read]),
+        }
+    }
+    Some(hex::encode(hash.finalize()))
 }
 
 #[cfg(unix)]
@@ -280,9 +290,11 @@ pub(crate) async fn plugin_host_managed_install(
     if !valid_version(&install.version) || !valid_checksum(&install.sha256) {
         return Err("Invalid release".into());
     }
-    if install.archive.is_some() {
-        return Err("Unsupported archive".into());
-    }
+    let packaged = match install.archive.as_deref() {
+        None => false,
+        Some("tar.gz") => true,
+        Some(_) => return Err("Unsupported archive".into()),
+    };
     let url = reqwest::Url::parse(&install.url).map_err(|_| "Invalid release URL")?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err("Invalid release URL".into());
@@ -291,6 +303,18 @@ pub(crate) async fn plugin_host_managed_install(
         return Err("Host request origin is not declared".into());
     }
     let client = crate::host_request::client(false)?;
+    if packaged {
+        return install_package(
+            client,
+            url,
+            &root,
+            &managed,
+            &process.program,
+            &install.version,
+            &install.sha256,
+        )
+        .await;
+    }
     install_release(
         root,
         managed,
@@ -393,6 +417,101 @@ impl Drop for Part {
     }
 }
 
+/// Installs a `.tar.gz` release: the checked download unpacks into a fresh
+/// folder beside the versions, which moves into place whole once it holds the
+/// program. The archive's checksum covers its compressed bytes, so a version
+/// already holding its program is reused as is.
+async fn install_package(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    root: &Path,
+    managed: &ManagedCopy,
+    program_name: &str,
+    version: &str,
+    sha256: &str,
+) -> Result<&'static str, String> {
+    if program(root, managed, program_name, version).is_ok() {
+        return Ok("already-installed");
+    }
+    // Checked before anything is made through a link there, and again after.
+    if root.symlink_metadata().is_ok() {
+        check(root, true)?;
+    }
+    std::fs::create_dir_all(root).map_err(|_| "Could not make the install folder")?;
+    check(root, true)?;
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let part = Part(root.join(format!(".part-{tag}")));
+    if download(client, url, &part.0).await? != sha256 {
+        return Err("The download did not match its checksum".into());
+    }
+    let (root, managed) = (root.to_path_buf(), managed.clone());
+    let (program_name, version) = (program_name.to_owned(), version.to_owned());
+    // The guards move in, so a cancelled install still cleans up after the
+    // unpack it can't stop. Every unpack runs under `.lock`, so a leftover
+    // staging folder belongs to no running install.
+    tauri::async_runtime::spawn_blocking(move || {
+        let _held = hold(&root.join(".lock"))?;
+        check(&root, true)?;
+        let installed = || program(&root, &managed, &program_name, &version).is_ok();
+        if installed() {
+            return Ok("already-installed");
+        }
+        sweep_staging(&root, &part.0);
+        let staging = Staging(root.join(format!(".tmp-{version}-{tag}")));
+        let entry = target(Path::new(""), &managed, &program_name, "");
+        crate::managed_unpack::place(&part.0, &staging.0, &root.join(&version), &entry, installed)
+    })
+    .await
+    .map_err(|_| "Install failed".to_owned())?
+}
+
+/// A folder a package unpacks into, deleted unless it was moved into place.
+struct Staging(PathBuf);
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Removes the `.tmp-*` folders and `.part-*` downloads an install that
+/// crashed left in `root`, except the caller's own download `keep`. Downloads
+/// run outside `.lock`, so only a part untouched for an hour is taken as left.
+fn sweep_staging(root: &Path, keep: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or_default();
+        if name.starts_with(".tmp-") && metadata.is_dir() && !is_link(&metadata) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        } else if name.starts_with(".part-")
+            && metadata.is_file()
+            && !is_link(&metadata)
+            && entry.path() != keep
+            && left(&metadata)
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Whether nothing has written a file for an hour, far longer than any
+/// download stalls or waits on `.lock`.
+fn left(metadata: &std::fs::Metadata) -> bool {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|idle| idle > LEFT)
+}
+
+const LEFT: Duration = Duration::from_secs(60 * 60);
+
 /// Whether the version's program is already installed with these bytes; if
 /// so, it is made executable again.
 fn program_matches(
@@ -451,7 +570,7 @@ async fn download(
     file.sync_all()
         .await
         .map_err(|_| "Could not save the download")?;
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hex::encode(hash.finalize()))
 }
 
 /// The version `current` names, if it names a valid one.
@@ -466,14 +585,14 @@ pub(crate) async fn plugin_host_managed_current(
     Ok(read_current(&root))
 }
 
-fn read_current(root: &Path) -> Option<String> {
+pub(crate) fn read_current(root: &Path) -> Option<String> {
     let text = std::fs::read_to_string(root.join("current")).ok()?;
     let version = text.trim();
     valid_version(version).then(|| version.to_owned())
 }
 
 /// Whether release `a` is newer than release `b`.
-fn newer(a: &str, b: &str) -> bool {
+pub(crate) fn newer(a: &str, b: &str) -> bool {
     // By digits rather than as numbers, which a long part would overflow.
     let parts = |version: &str| -> Vec<(usize, String)> {
         version
@@ -512,7 +631,7 @@ fn lock_path(root: &Path, dir: &str, name: &str) -> Result<PathBuf, String> {
 /// Holds an exclusive lock on `path`, shared by every Buzz build: `flock` on
 /// macOS and Linux, as the install scripts' `flock(1)` and Perl used, and
 /// `LockFileEx` on Windows. The OS drops it if Buzz ends.
-fn hold(path: &Path) -> Result<std::fs::File, String> {
+pub(crate) fn hold(path: &Path) -> Result<std::fs::File, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|_| "Could not make the lock")?;
     }
@@ -544,8 +663,9 @@ pub(crate) struct Switched {
 /// Makes an installed version the one `current` names, under the caller's
 /// lock, then removes versions nobody needs: the new one, the one before it,
 /// any newer one another build may be testing, `keep` and pinned versions
-/// stay. A version still running on Windows can't be removed; it is skipped
-/// and tried again next time.
+/// stay. A version a process still runs from is skipped; its last process
+/// removes it when it ends. One Windows refuses to remove is tried again next
+/// time.
 #[tauri::command]
 pub(crate) async fn plugin_host_managed_use(
     manager: tauri::State<'_, PluginManager>,
@@ -555,25 +675,28 @@ pub(crate) async fn plugin_host_managed_use(
     version: String,
     options: Use,
 ) -> Result<Switched, String> {
+    let catalog = manager.0.clone()?;
     let Declared {
         process,
         managed,
         root,
-        pins,
         ..
     } = declared(&manager, &id, &revision, &process_id).await?;
     let lock = lock_path(&root, &managed.dir, &options.lock)?;
     let mut keep = options.keep;
-    keep.extend(pins);
     tauri::async_runtime::spawn_blocking(move || {
-        let _held = hold(&lock)?;
+        let root_lock = root.join(".lock");
+        // Honor the caller's lock as well as the lock shared with launches and cleanup.
+        let _caller = (lock != root_lock).then(|| hold(&lock)).transpose()?;
+        let _held = hold(&root_lock)?;
+        keep.extend(catalog_pins(&catalog, &root)?);
         switch(&root, &managed, &process.program, &version, &keep)
     })
     .await
     .map_err(|_| "Switch failed")?
 }
 
-fn switch(
+pub(crate) fn switch(
     root: &Path,
     managed: &ManagedCopy,
     program_name: &str,
@@ -583,6 +706,27 @@ fn switch(
     // Checked under the lock: another build may have pruned it meanwhile.
     program(root, managed, program_name, version)?;
     let previous = read_current(root);
+    let mut outdated = Vec::new();
+    for entry in std::fs::read_dir(root).map_err(|_| "Could not read the install folder")? {
+        let Ok(entry) = entry else { continue };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let real_folder = std::fs::symlink_metadata(entry.path())
+            .is_ok_and(|metadata| metadata.is_dir() && !is_link(&metadata));
+        if !real_folder || !valid_version(&name) {
+            continue;
+        }
+        if name == version
+            || previous.as_deref() == Some(name.as_str())
+            || newer(&name, version)
+            || keep.contains(&name)
+        {
+            crate::managed_lease::cancel_prune(&entry.path())?;
+            continue;
+        }
+        outdated.push((name, entry.path()));
+    }
     let next = root.join(format!("current.{}", uuid::Uuid::new_v4().simple()));
     std::fs::write(&next, version)
         .and_then(|()| std::fs::rename(&next, root.join("current")))
@@ -591,25 +735,10 @@ fn switch(
             "Could not switch versions"
         })?;
     let (mut pruned, mut skipped) = (Vec::new(), Vec::new());
-    for entry in std::fs::read_dir(root).map_err(|_| "Could not read the install folder")? {
-        let Ok(entry) = entry else { continue };
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let real_folder = std::fs::symlink_metadata(entry.path())
-            .is_ok_and(|metadata| metadata.is_dir() && !is_link(&metadata));
-        if !real_folder
-            || !valid_version(&name)
-            || name == version
-            || previous.as_deref() == Some(name.as_str())
-            || newer(&name, version)
-            || keep.contains(&name)
-        {
-            continue;
-        }
-        match std::fs::remove_dir_all(entry.path()) {
-            Ok(()) => pruned.push(name),
-            Err(_) => skipped.push(name),
+    for (name, folder) in outdated {
+        match crate::managed_lease::prune(&folder) {
+            Ok(true) => pruned.push(name),
+            Ok(false) | Err(_) => skipped.push(name),
         }
     }
     pruned.sort();
@@ -709,6 +838,7 @@ mod tests {
             dir: "agent".into(),
             entry: entry.map(str::to_owned),
             env_presence: Vec::new(),
+            env_folders: Vec::new(),
         }
     }
 
@@ -835,7 +965,7 @@ mod tests {
         } else {
             b"#!/bin/sh\nexit 0\n".to_vec()
         };
-        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let sha256 = hex::encode(Sha256::digest(&bytes));
         let url = serve(bytes);
         let root = tempfile::tempdir().unwrap();
         let client = reqwest::Client::new();
@@ -929,6 +1059,38 @@ mod tests {
         .await;
         assert_eq!(installed, Err("The managed copy is a link".into()));
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn sweeping_removes_only_leftover_staging_and_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in [".tmp-1.0.0-a/bin", "1.0.0/bin", "keep"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        std::fs::write(root.join(".tmp-file"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("keep"), root.join(".tmp-link")).unwrap();
+        for name in [".part-old", ".part-live", ".part-mine"] {
+            std::fs::write(root.join(name), "x").unwrap();
+        }
+        for name in [".part-old", ".part-mine"] {
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(name))
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - LEFT * 2)
+                .unwrap();
+        }
+        sweep_staging(root, &root.join(".part-mine"));
+        assert!(!root.join(".part-old").exists());
+        assert!(root.join(".part-live").is_file());
+        assert!(root.join(".part-mine").is_file());
+        assert!(!root.join(".tmp-1.0.0-a").exists());
+        assert!(root.join("1.0.0/bin").is_dir());
+        assert!(root.join(".tmp-file").is_file());
+        #[cfg(unix)]
+        assert!(root.join(".tmp-link").symlink_metadata().is_ok());
     }
 
     #[test]

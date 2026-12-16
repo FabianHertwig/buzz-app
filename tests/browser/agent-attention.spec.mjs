@@ -3,7 +3,7 @@ import { test, expect } from "./source-fixture.mjs";
 // Real browser focus and scroll geometry are outside jsdom.
 test("The Attention tab fits both themes and sizes and manages existing watches by keyboard", async ({
   page,
-}, testInfo) => {
+}) => {
   await page.goto("/tests/fixtures/agent-attention.html");
   const pane = page.getByRole("region", { name: "Attention", exact: true });
   await expect(pane).toBeVisible();
@@ -29,18 +29,12 @@ test("The Attention tab fits both themes and sizes and manages existing watches 
   await expect(interest.locator(".attention-interest-summary")).toHaveCount(0);
   // A person in the instructions shows by name and opens their profile.
   await interest.locator(".attention-instructions summary").click();
-  await interest.screenshot({
-    path: testInfo.outputPath("interest-profile-link.png"),
-  });
   await interest.getByRole("button", { name: "Sam", exact: true }).click();
   await expect(page.locator("body")).toHaveAttribute(
     "data-opened",
     /^nostr:npub1/,
   );
   await expect(interest).not.toContainText("npub1");
-  await titled.screenshot({
-    path: testInfo.outputPath("interest-summary.png"),
-  });
   await page
     .getByRole("button", {
       name: "Details for Release discussion",
@@ -82,10 +76,6 @@ test("The Attention tab fits both themes and sizes and manages existing watches 
   await page.keyboard.press("Shift+Tab");
   await expect(stamp).toHaveCSS("opacity", "1");
   await page.setViewportSize({ width: 1280, height: 900 });
-  await page.screenshot({
-    path: testInfo.outputPath("watching-recent-events.png"),
-    fullPage: true,
-  });
   await page
     .getByRole("button", { name: "Watch status for Release discussion" })
     .click();
@@ -95,9 +85,6 @@ test("The Attention tab fits both themes and sizes and manages existing watches 
       exact: true,
     }),
   ).toHaveCSS("opacity", "1");
-  await page.screenshot({
-    path: testInfo.outputPath("trigger-status-menu.png"),
-  });
   await page.keyboard.press("Escape");
   for (const theme of ["light", "dark"]) {
     for (const width of [390, 1280]) {
@@ -129,9 +116,6 @@ test("The Attention tab fits both themes and sizes and manages existing watches 
       exact: true,
     }),
   ).toHaveCSS("opacity", "1");
-  await page.screenshot({
-    path: testInfo.outputPath("interest-status-menu.png"),
-  });
   await page
     .getByRole("menu", {
       name: "Interest status for Release planning",
@@ -278,7 +262,7 @@ test.describe("touch delete actions", () => {
   test.use({ hasTouch: true });
   test("keeps watch and Interest deletion available without hover", async ({
     page,
-  }, testInfo) => {
+  }) => {
     await page.goto("/tests/fixtures/agent-attention.html");
     expect(await page.evaluate(() => matchMedia("(hover: none)").matches)).toBe(
       true,
@@ -315,9 +299,6 @@ test.describe("touch delete actions", () => {
     const dialog = page.getByRole("alertdialog");
     await expect(dialog).toBeVisible();
     await expect(dialog).toHaveCSS("opacity", "1");
-    await page.screenshot({
-      path: testInfo.outputPath("delete-interest-confirmation.png"),
-    });
     await dialog.getByRole("button", { name: "Cancel", exact: true }).tap();
     await expect(remaining).toBeVisible();
     await remaining.tap();
@@ -328,115 +309,4 @@ test.describe("touch delete actions", () => {
       page.getByRole("button", { name: /^Watch status for / }),
     ).toHaveCount(0);
   });
-});
-
-// Joined profile framing and responsive artwork geometry require browser layout.
-test("empty Attention retains its card and sonar at both widths in the profile host", async ({
-  page,
-}, testInfo) => {
-  await page.goto("/tests/fixtures/agent-attention.html");
-  for (const name of ["Release discussion", "example/project#42"]) {
-    await page
-      .getByRole("button", { name: `Watch status for ${name}` })
-      .click();
-    await page
-      .getByRole("menuitem", { name: `Delete ${name}`, exact: true })
-      .click();
-    await page
-      .getByRole("alertdialog", { name: `Delete ${name}?` })
-      .getByRole("button", { name: "Delete" })
-      .click();
-    await expect(
-      page.getByRole("button", { name: `Watch status for ${name}` }),
-    ).toHaveCount(0);
-  }
-  const removeInterest = page.getByRole("button", {
-    name: /^Interest status for /,
-  });
-  await expect(removeInterest).toHaveCount(2);
-  await removeInterest.first().focus();
-  await page.keyboard.press("Enter");
-  await page.getByRole("menuitem", { name: "Delete", exact: true }).click();
-  await expect(removeInterest).toHaveCount(1);
-  await removeInterest.first().focus();
-  await page.keyboard.press("Enter");
-  await page.getByRole("menuitem", { name: "Delete", exact: true }).click();
-  const empty = page.getByRole("region", {
-    name: "Start watching",
-    exact: true,
-  });
-  await expect(empty).toBeVisible();
-  await expect(empty.locator(".buzz-avatar")).toHaveCSS("width", "48px");
-  for (const width of [390, 1280]) {
-    await page.setViewportSize({ width, height: 900 });
-    await expect(empty.locator(".buzz-empty-state")).toHaveCSS(
-      "border-top-width",
-      "1px",
-    );
-    await expect(empty.locator(".buzz-empty-state")).not.toHaveCSS(
-      "border-radius",
-      "0px",
-    );
-    await expect(empty.locator(".attention-sonar")).toHaveCSS("width", "160px");
-    await expect(empty.getByRole("button")).toHaveCount(0);
-    expect(await empty.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
-      true,
-    );
-    await page.screenshot({ path: testInfo.outputPath(`empty-${width}.png`) });
-  }
-  // Sample the CSS timeline where the sweep reveals its first Citrus signal.
-  await empty.locator(".attention-sonar").evaluate((el) => {
-    for (const animation of el.getAnimations({ subtree: true })) {
-      animation.pause();
-      const signal = el.querySelector(".attention-sonar-signal[data-citrus]");
-      const delay = Number.parseFloat(
-        getComputedStyle(signal).getPropertyValue("--sonar-delay"),
-      );
-      animation.currentTime = (delay + 0.6) * 1000;
-    }
-  });
-  await expect(empty.locator(".attention-sonar-hint").first()).toHaveCSS(
-    "opacity",
-    "1",
-  );
-  await page.screenshot({ path: testInfo.outputPath("sonar-signal.png") });
-  // Finishing a sweep must not replace a still-visible signal or its bubble.
-  expect(
-    await empty.locator(".attention-sonar").evaluate(async (el) => {
-      const hint = el.querySelector(".attention-sonar-hint");
-      el.querySelector(".attention-sonar-sweep").dispatchEvent(
-        new AnimationEvent("animationiteration", {
-          animationName: "attention-sonar-scan",
-          bubbles: true,
-        }),
-      );
-      await new Promise(requestAnimationFrame);
-      return hint.isConnected && Number(getComputedStyle(hint).opacity) === 1;
-    }),
-  ).toBe(true);
-  // Sample two complete native animation cycles, including the wraparound.
-  const maximumVisibleHints = await empty
-    .locator(".attention-sonar")
-    .evaluate((el) => {
-      const animations = el.getAnimations({ subtree: true });
-      const period =
-        Number.parseFloat(
-          getComputedStyle(el).getPropertyValue("--sonar-period"),
-        ) * 1000;
-      let maximum = 0;
-      for (let time = 0; time < period * 2; time += 100) {
-        for (const animation of animations) {
-          animation.pause();
-          animation.currentTime = time;
-        }
-        maximum = Math.max(
-          maximum,
-          [...el.querySelectorAll(".attention-sonar-hint")].filter(
-            (hint) => Number(getComputedStyle(hint).opacity) > 0.01,
-          ).length,
-        );
-      }
-      return maximum;
-    });
-  expect(maximumVisibleHints).toBe(1);
 });

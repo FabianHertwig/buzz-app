@@ -23,6 +23,7 @@ import {
 } from "./composer-document";
 import { messageLinkParts } from "./message-link-parts";
 import { parseBuzzLink } from "../navigation/buzz-links";
+import { splitPartition } from "../relay/partition";
 import { messageReferences } from "./message-references";
 import { EditableInput, type EditableInputProps } from "./EditableInput";
 
@@ -83,6 +84,8 @@ const TokenChip = memo(function TokenChip({
   avatar,
   qualifier,
   reveal,
+  muted,
+  onRemove,
 }: {
   kind: "agent" | "person";
   id: string;
@@ -90,6 +93,10 @@ const TokenChip = memo(function TokenChip({
   avatar: string | undefined;
   qualifier: string | undefined;
   reveal: boolean;
+  /** Why the chip is muted, read after the name; absent when it is not. */
+  muted: string | undefined;
+  /** Removes this recipient's mentions; absent for a chip that names no recipient. */
+  onRemove: ((pubkey: string) => void) | undefined;
 }) {
   return (
     <InlineChip
@@ -109,7 +116,9 @@ const TokenChip = memo(function TokenChip({
             }
           : undefined
       }
+      muted={muted}
       interactive={false}
+      onRemove={onRemove && ((address) => onRemove(address.id))}
     />
   );
 });
@@ -122,6 +131,9 @@ export function RichComposerInput({
   channelId,
   extensions,
   emoji,
+  muted,
+  mutedPlace = "channel",
+  onRemoveMention,
   ...input
 }: EditableInputProps & {
   draft: MentionDraft;
@@ -130,6 +142,12 @@ export function RichComposerInput({
   channelId: string;
   extensions: ConversationExtensions | undefined;
   emoji: readonly CustomEmoji[];
+  /** Recipients outside the channel who would be sent as references. */
+  muted?: readonly string[] | undefined;
+  /** What those recipients are outside of. */
+  mutedPlace?: "channel" | "DM" | "chat" | undefined;
+  /** A stable callback; each recipient chip offers it while editable. */
+  onRemoveMention?: ((pubkey: string) => void) | undefined;
 }) {
   const gifDraftPreview = useGifDraftPreview(extensions?.tools);
   const directory = useReferenceDirectory(session);
@@ -344,10 +362,13 @@ export function RichComposerInput({
     }
     // A labeled channel link is one chip, like a mention: editing never
     // exposes its Markdown or separates its label from its channel.
+    const communityOrigin = splitPartition(
+      scope ?? session.scope ?? "",
+    )?.communityOrigin;
     messageLinkParts(
       context.text,
       (start, end, _label, url) => {
-        const link = parseBuzzLink(url);
+        const link = parseBuzzLink(url, communityOrigin);
         add(
           start,
           end,
@@ -414,6 +435,14 @@ export function RichComposerInput({
               )}
               qualifier={qualifier}
               reveal={!!mention && reveal.has(mention)}
+              muted={
+                mention && muted?.includes(mention)
+                  ? `not in this ${mutedPlace}, won't be notified`
+                  : undefined
+              }
+              onRemove={
+                mention && !input.disabled ? onRemoveMention : undefined
+              }
             />
           ) : (
             <TokenMarkdown

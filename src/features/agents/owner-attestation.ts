@@ -114,6 +114,65 @@ function satisfied(
   });
 }
 
+type Tagged = Readonly<{ tags: readonly (readonly string[])[] }>;
+
+/** Whether `tags` carry exactly one `auth` tag, naming `owner`; its signature
+ * and clauses are not checked. */
+function claimsOwnerAuth(tags: Tagged["tags"], owner: string) {
+  const auth = tags.filter((tag) => tag[0] === "auth");
+  return auth.length === 1 && auth[0]?.[1] === owner;
+}
+
+/** Whether `event` could direct `owner`'s `agent`, from its tags and the
+ * profiles already read (`profile`), with no signature check or new read: the
+ * owner wrote it, it has one `auth` tag naming the owner, or it says a
+ * workflow posted it that names this agent as a step's mention, that the
+ * owner created, or that an agent created whose read profile has one `auth`
+ * tag naming the owner. Every mention a harness acts on, or notes as refused
+ * for a workflow the owner or a sibling created, passes it, so a tagged event
+ * that doesn't is heard as if it were untagged: watches may take it, as
+ * information, with no more authority than the same message untagged.
+ * `mentionAuthority` still decides what passes. Change both together. */
+export function mayDirect(
+  event: Pick<EventData, "pubkey"> & Tagged,
+  owner: string,
+  agent: string,
+  profile?: (
+    pubkey: string,
+  ) =>
+    | (Pick<EventData, "pubkey"> & Partial<Pick<EventData, "kind">> & Tagged)
+    | undefined,
+): boolean {
+  if (event.pubkey === owner || claimsOwnerAuth(event.tags, owner)) return true;
+  if (
+    !event.tags.some(
+      ([name, value]) => name === "buzz:workflow" && value === "true",
+    )
+  )
+    return false;
+  const creators = event.tags.flatMap(([name, value]) =>
+    name === "buzz:workflow-owner" && value ? [value] : [],
+  );
+  if (
+    creators.includes(owner) ||
+    event.tags.some(
+      ([name, value]) => name === "buzz:workflow-mention" && value === agent,
+    )
+  )
+    return true;
+  // `mentionAuthority` names a sibling's workflow only from a profile already
+  // read, so the same profile decides here.
+  return creators.some((creator) => {
+    const read = profile?.(creator);
+    return (
+      !!read &&
+      read.pubkey === creator &&
+      (read.kind === undefined || read.kind === 0) &&
+      claimsOwnerAuth(read.tags, owner)
+    );
+  });
+}
+
 /** How a mention from a relay workflow is checked: the community's workflow
  * key, and its creators' profiles. */
 export type WorkflowCheck = {

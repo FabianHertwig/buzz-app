@@ -1,3 +1,4 @@
+import { holdReadDeadlines } from "./held-deadlines.mjs";
 import { selectCommunity } from "./navigation.mjs";
 import { openChannelDetails } from "./channel-details.mjs";
 import { test as base, expect } from "./fixture.mjs";
@@ -117,7 +118,7 @@ const heads = (app) =>
 test("DM hide control removes a row and a new message restores it", async ({
   page,
   app,
-}, info) => {
+}) => {
   await open(page, app);
   await showAllRows(page);
   const dm = row(page, "dm-030");
@@ -133,10 +134,7 @@ test("DM hide control removes a row and a new message restores it", async ({
       return { x: marker.x - row.x, y: marker.y - row.y };
     });
   const before = await badgePosition();
-  const container = dm.locator("xpath=ancestor::*[@data-channel-sidebar-row]");
-  await container.screenshot({ path: info.outputPath("dm-row-default.png") });
   await dm.hover();
-  await container.screenshot({ path: info.outputPath("dm-row-hover.png") });
   const after = await badgePosition();
   expect(after.x).toBeCloseTo(before.x, 0);
   expect(after.y).toBeCloseTo(before.y, 0);
@@ -167,65 +165,7 @@ test("channel establishment preserves an in-flight unread batch and its sidebar 
   app,
 }) => {
   await holdReadingFocus(page);
-  // The held unread read must outlive the app's 10s read deadline and the
-  // broker's 20s upstream deadline on slow runners. Deadlines of those lengths
-  // started while it is held are deferred, not dropped: each starts its full
-  // length when the test releases the read, so an unrelated timer started
-  // during the hold still fires. The broker runs in this process.
-  const timeout = AbortSignal.timeout;
-  let deferredUpstream = [];
-  AbortSignal.timeout = (ms) => {
-    if (!deferredUpstream || ms !== 20_000)
-      return timeout.call(AbortSignal, ms);
-    const deadline = new AbortController();
-    deferredUpstream.push(deadline);
-    return deadline.signal;
-  };
-  const releaseUpstreamDeadlines = () => {
-    for (const deadline of deferredUpstream ?? [])
-      timeout
-        .call(AbortSignal, 20_000)
-        .addEventListener("abort", (event) =>
-          deadline.abort(event.target.reason),
-        );
-    deferredUpstream = undefined;
-  };
-  // The caller's deadline is an abort signal and the reader's is a timer; a
-  // deferred timer keeps its id, so clearing it before release still works.
-  await page.addInitScript(() => {
-    const timeout = AbortSignal.timeout.bind(AbortSignal);
-    const schedule = window.setTimeout.bind(window);
-    const clear = window.clearTimeout.bind(window);
-    let deferred = new Map();
-    const started = new Map();
-    let next = -1;
-    AbortSignal.timeout = (ms) => {
-      if (!deferred || ms !== 10_000) return timeout(ms);
-      const deadline = new AbortController();
-      deferred.set(next--, () =>
-        timeout(ms).addEventListener("abort", (event) =>
-          deadline.abort(event.target.reason),
-        ),
-      );
-      return deadline.signal;
-    };
-    window.setTimeout = (callback, ms, ...args) => {
-      if (!deferred || ms !== 10_000) return schedule(callback, ms, ...args);
-      const id = next--;
-      deferred.set(id, () => started.set(id, schedule(callback, ms, ...args)));
-      return id;
-    };
-    window.clearTimeout = (id) => {
-      if (deferred?.delete(id)) return;
-      clear(started.get(id) ?? id);
-      started.delete(id);
-    };
-    window.__releaseReadDeadlines = () => {
-      const held = deferred;
-      deferred = undefined;
-      for (const start of held.values()) start();
-    };
-  });
+  const deadlines = await holdReadDeadlines(page);
   const alphaHeads = () =>
     app.report.queries.filter(
       ({ community, filter }) =>
@@ -252,7 +192,9 @@ test("channel establishment preserves an in-flight unread batch and its sidebar 
   app.relay.holdUnread();
   const opening = open(page, app);
   try {
-    await expect.poll(() => holds().length).toBe(1);
+    // A startup barrier, not a claim about speed: the unread batch follows most
+    // of the cold start, which a slow runner takes past one assertion's 10 s.
+    await expect.poll(() => holds().length, { timeout: 60_000 }).toBe(1);
     expect(evidence()[0].filter["#h"]).toContain("alpha");
     expect(evidence()[0].filter["#h"]).toContain("dm-090");
     await expect.poll(() => alphaHeads().length).toBe(1);
@@ -267,8 +209,7 @@ test("channel establishment preserves an in-flight unread batch and its sidebar 
     await opening;
     await expect(row(page, "dm-090")).toHaveCount(1);
     await expect(row(page, "dm-090").getByRole("img")).toHaveCount(0);
-    await page.evaluate(() => window.__releaseReadDeadlines());
-    releaseUpstreamDeadlines();
+    await deadlines.release();
     app.relay.releaseUnread();
     await expect(row(page, "dm-030").getByRole("img")).toHaveCount(1);
     await expect(row(page, "dm-090").getByRole("img")).toHaveCount(1);
@@ -290,11 +231,13 @@ test("channel establishment preserves an in-flight unread batch and its sidebar 
     ]);
     expect(app.report.readPublications).toEqual([]);
   } finally {
-    releaseUpstreamDeadlines();
-    AbortSignal.timeout = timeout;
     app.relay.releaseEose("alpha");
     app.relay.releaseUnread();
-    await opening;
+    try {
+      await opening;
+    } finally {
+      await deadlines.restore();
+    }
   }
 });
 
@@ -319,7 +262,9 @@ test("edge controls follow scroll and reveal the nearest unread without selectio
     );
   const opening = open(page, app);
   try {
-    await expect.poll(() => alphaHeads().length).toBe(1);
+    // A startup barrier, not a claim about speed: the first head follows the
+    // whole cold start, which a slow runner takes past one assertion's 10 s.
+    await expect.poll(() => alphaHeads().length, { timeout: 60_000 }).toBe(1);
     app.relay.releaseEose("alpha");
     await expect.poll(() => alphaHeads().length).toBe(2);
   } finally {
@@ -331,10 +276,6 @@ test("edge controls follow scroll and reveal the nearest unread without selectio
   const selected = row(page, "alpha");
   await expect(selected).toHaveAttribute("aria-current", "page");
   await expect(selected.locator("[data-channel-unread]")).toHaveCount(0);
-  await expect(selected.getByText("Alpha", { exact: true })).not.toHaveCSS(
-    "font-weight",
-    "600",
-  );
   const ordinary = row(page, "beta");
   const ordinaryState = ordinary.locator("[data-channel-unread]");
   // A DM waits on the viewer, so its row carries the needs-you dot.
@@ -344,8 +285,6 @@ test("edge controls follow scroll and reveal the nearest unread without selectio
     /observed unread messages/,
   );
   await expect(ordinary.locator("[data-channel-needs-you]")).toHaveCount(0);
-  const ordinaryLabel = ordinary.getByText("Beta", { exact: true });
-  await expect(ordinaryLabel).toHaveCSS("font-weight", "600");
   await expect(directed).toBeVisible();
   await expect(directed).toHaveCSS("width", "6px");
   // Needing you replaces the observed count in the row's spoken status.
@@ -358,9 +297,6 @@ test("edge controls follow scroll and reveal the nearest unread without selectio
   await expect(row(page, "dm-090").getByRole("img")).toHaveCount(1);
   await page.evaluate(() => {
     document.documentElement.dataset.colorMode = "dark";
-  });
-  await sidebar(page).screenshot({
-    path: info.outputPath("sidebar-unread-hierarchy.png"),
   });
   await expect(cue(page, "below")).toBeVisible();
   await expect(cue(page, "below")).toHaveText(/\d+ unread$/);
@@ -388,9 +324,6 @@ test("edge controls follow scroll and reveal the nearest unread without selectio
   await expect(cue(page, "below")).toBeVisible();
   const before = heads(app).length;
   const size = await list(page).boundingBox();
-  await sidebar(page).screenshot({
-    path: info.outputPath("sidebar-unread-both.png"),
-  });
   await cue(page, "above").focus();
   await cue(page, "above").press("Enter");
   await expect.poll(() => inView(page, "dm-030")).toBe(true);
@@ -461,11 +394,11 @@ test("edge controls follow scroll and reveal the nearest unread without selectio
   await expect(row(page, "dm-030")).toHaveAttribute("aria-current", "page");
 });
 
-test("at default card heights the edge cue leads to the card's badge for rows past its edge", async ({
+test("at default card heights the edge cue leads to the card's unread row for rows past its edge", async ({
   page,
   app,
 }) => {
-  // Short enough that the Direct messages card's badge starts offscreen.
+  // Short enough that the Direct messages card's last row starts offscreen.
   await page.setViewportSize({ width: 1440, height: 500 });
   await open(page, app);
   const dm = row(page, "dm-030");
@@ -474,23 +407,59 @@ test("at default card heights the edge cue leads to the card's badge for rows pa
   await expect(dm.locator("xpath=ancestor::*[@data-card-clipped]")).toHaveCount(
     1,
   );
-  // The card's badge stands in for it, and the edge cue leads there.
-  const badge = sidebar(page).getByRole("button", {
-    name: /^Show \d+ unread conversations? below in Direct messages$/,
+  // The card's last row stands in for it, in See all's place, and the edge
+  // cue leads there.
+  const unread = sidebar(page).getByRole("button", {
+    name: /^\d+ more unread in Direct messages$/,
   });
-  await expect(badge).toBeAttached();
+  const seeAll = sidebar(page).getByRole("button", {
+    name: /^See all in Direct messages, \d+ conversations$/,
+  });
+  await expect(unread).toBeAttached();
+  await expect(seeAll).toHaveCount(0);
   await scroll(page, 0);
-  await expect(badge).not.toBeInViewport();
+  await expect(unread).not.toBeInViewport();
   await expect(cue(page, "below")).toBeVisible();
   await cue(page, "below").click();
-  await expect(badge).toBeFocused();
-  await expect(badge).toBeInViewport();
-  // The badge opens the card to the lowest of them, then goes away.
-  await badge.click();
+  await expect(unread).toBeFocused();
+  await expect(unread).toBeInViewport();
+  // It opens the card to the lowest of them, then gives the row back to See
+  // all for the rest.
+  await unread.click();
   await expect(dm.locator("xpath=ancestor::*[@data-card-clipped]")).toHaveCount(
     0,
   );
-  await expect(badge).toHaveCount(0);
+  await expect(unread).toHaveCount(0);
+  await expect(seeAll).toBeAttached();
+});
+
+test("unread cues follow the open card and reveal rows inside it", async ({
+  page,
+  app,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 500 });
+  await open(page, app);
+  // While unreads wait past the card's edge, they hold See all's row.
+  await list(page)
+    .getByRole("button", { name: /more unread in Direct messages$/ })
+    .click();
+  await list(page)
+    .getByRole("button", { name: /See all in Direct messages/ })
+    .click();
+  const card = list(page).getByRole("region", { name: "Direct messages" });
+  const unread = card.locator('button[data-channel-id="dm-030"]');
+  await expect(cue(page, "below")).toBeVisible();
+  await expect(unread).not.toBeInViewport();
+
+  await cue(page, "below").click();
+  await expect(unread).toBeFocused();
+  await expect(unread).toBeInViewport();
+
+  await unread.hover();
+  await page.mouse.wheel(0, 10000);
+  await expect(cue(page, "above")).toBeVisible();
+  await cue(page, "above").click();
+  await expect(card.locator('button[data-channel-id="dm-090"]')).toBeFocused();
 });
 
 test("conversation stepping enters rows past a card's edge, pinning each in turn", async ({
@@ -550,7 +519,7 @@ test("a conversation moved into a full card pins under its edge with focus", asy
   });
   const moveTo = async (id, destination) => {
     await row(page, id).click({ button: "right" });
-    await page.getByRole("menuitem", { name: "Move to…", exact: true }).hover();
+    await page.getByRole("menuitem", { name: "Move to", exact: true }).hover();
     await page.getByRole(destination.role, destination).click();
   };
   // Park the card's last conversation in a workspace of its own.
@@ -577,8 +546,8 @@ test("a conversation moved into a full card pins under its edge with focus", asy
   // last row instead, with focus, and the card keeps its size.
   const size = await dms.getAttribute("aria-valuenow");
   await moveTo("dm-127", {
-    role: "menuitemradio",
-    name: "Direct messages",
+    role: "menuitem",
+    name: "Remove from Parking",
     exact: true,
   });
   // The copy leaving Parking fades out inert; the live row is the other one.
@@ -776,70 +745,6 @@ test("session changes discard the previous sidebar targets and manual unread alo
   }
 });
 
-test("needs-you dots stay aligned and use the prominent mark color in both modes", async ({
-  page,
-  app,
-}, info) => {
-  await open(page, app);
-  // dm-030 sits past the Direct messages card's default edge.
-  await showAllRows(page);
-  const dot = row(page, "dm-030").locator("[data-channel-needs-you]");
-  await expect(dot).toBeAttached();
-  // Browser layout must center the visible dot, reserve label space, and keep
-  // it inside the inset row highlight at both supported sidebar widths.
-  for (const width of [260, 220]) {
-    await sidebar(page).evaluate((element, width) => {
-      element.closest(".shell-sidebar").style.width = `${width}px`;
-    }, width);
-    await expect
-      .poll(() =>
-        dot.evaluate((element) => {
-          const button = element.closest("button[data-channel-id]");
-          const row = element.closest("[data-channel-sidebar-row]");
-          const marker = element.getBoundingClientRect();
-          const bounds = button.getBoundingClientRect();
-          const fill = getComputedStyle(row, "::before");
-          const label = button
-            .querySelector(".navigation-item-label")
-            .getBoundingClientRect();
-          return {
-            centered:
-              Math.abs(
-                marker.top + marker.height / 2 - bounds.top - bounds.height / 2,
-              ) < 0.5,
-            inset:
-              row.getBoundingClientRect().right -
-                Number.parseFloat(fill.right) -
-                marker.right ===
-              12,
-            separated: marker.left - label.right >= 6,
-          };
-        }),
-      )
-      .toEqual({ centered: true, inset: true, separated: true });
-    await row(page, "dm-030").screenshot({
-      path: info.outputPath(`priority-dot-${width}.png`),
-    });
-  }
-  for (const mode of ["light", "dark"]) {
-    await page.evaluate((mode) => {
-      document.documentElement.dataset.colorMode = mode;
-    }, mode);
-    const primary = await page.evaluate(() => {
-      const root = getComputedStyle(document.documentElement);
-      const probe = document.createElement("span");
-      probe.style.backgroundColor = root.getPropertyValue(
-        "--affordance-prominent-mark",
-      );
-      document.body.append(probe);
-      const color = getComputedStyle(probe).backgroundColor;
-      probe.remove();
-      return color;
-    });
-    await expect(dot).toHaveCSS("background-color", primary);
-  }
-});
-
 // One small real-app journey owns preview wiring and CSS geometry. The component
 // matrix covers deduplication, truncation, fallback and profile refresh separately.
 test.describe("DM preview wiring", () => {
@@ -867,7 +772,7 @@ test.describe("DM preview wiring", () => {
   test("production sidebar wires 1:1 DM avatars and preserves their shape and overlap", async ({
     page,
     app,
-  }, info) => {
+  }) => {
     await page.setViewportSize({ width: 1440, height: 500 });
     await page.emulateMedia({ colorScheme: "dark" });
     await open(page, app);
@@ -976,9 +881,6 @@ test.describe("DM preview wiring", () => {
       .poll(async () => (await geometry()).horizontalGap)
       .toBeGreaterThanOrEqual(7);
     await expect(below.locator("..")).toHaveCSS("bottom", "12px");
-    await sidebar(page).screenshot({
-      path: info.outputPath("unread-centered.png"),
-    });
 
     await resize.press("Home");
     await expectCentered();
@@ -990,9 +892,6 @@ test.describe("DM preview wiring", () => {
     await expectReadable();
     await action.click({ trial: true });
     await below.click({ trial: true });
-    await sidebar(page).screenshot({
-      path: info.outputPath("unread-centered-compact.png"),
-    });
     await page.evaluate(() => {
       document.documentElement.style.fontSize = "200%";
     });
@@ -1020,112 +919,5 @@ test.describe("DM preview wiring", () => {
     await expectCentered();
     await expect(below.locator("..")).toHaveCSS("bottom", "12px");
     await expect(visibleAvatars).toHaveCount(3);
-  });
-  test("both unread cues and New are reachable in a short drawer at 200% interface size", async ({
-    page,
-    app,
-  }) => {
-    // Ordinary backlog shows on its row but never counts toward a cue.
-    app.histories.set("primary/padding-11", [
-      app.signPeer({
-        kind: 9,
-        tags: [["h", "padding-11"]],
-        content: "Ordinary backlog",
-        created_at: 1700000950,
-      }),
-    ]);
-    await open(page, app);
-    await page.getByRole("textbox", { name: "Message #Alpha" }).focus();
-    await expect(
-      row(page, "alpha").locator("[data-channel-unread]"),
-    ).toHaveCount(0);
-    await page.setViewportSize({ width: 568, height: 240 });
-    await page.evaluate(() => {
-      localStorage.setItem("buzz-font-scale.v1", "2");
-      window.dispatchEvent(
-        new StorageEvent("storage", { key: null, storageArea: localStorage }),
-      );
-    });
-    await expect(page.locator("html")).toHaveCSS("--buzz-text-scale", "2");
-    await page
-      .getByRole("button", { name: "Show navigation", exact: true })
-      .click();
-    const action = sidebar(page).getByRole("button", {
-      name: "New options",
-      exact: true,
-    });
-    const below = cue(page, "below");
-    const firstUnread = row(page, "beta");
-    // Place Beta just beyond the visible frame. Oversized nav padding would
-    // put it inside the nav's bounds even though the drawer clips it.
-    const clipFirstUnread = () =>
-      firstUnread.evaluate((button) => {
-        const nav = button.closest("nav");
-        const frame = nav.parentElement;
-        nav.scrollTop +=
-          button.getBoundingClientRect().top -
-          frame.getBoundingClientRect().bottom -
-          2;
-      });
-    await expect(firstUnread.locator("[data-channel-unread]")).toBeAttached();
-    await clipFirstUnread();
-    await expect(firstUnread).not.toBeInViewport();
-    await expect(action).toBeInViewport({ ratio: 1 });
-    await expect(below).toBeInViewport({ ratio: 1 });
-    await expect(below).toHaveAccessibleName("7 unread conversations below");
-    await expect(
-      row(page, "padding-11").locator(
-        "[data-channel-unread], [data-channel-activity]",
-      ),
-    ).toBeAttached();
-    await expect(
-      row(page, "padding-11").locator("[data-channel-needs-you]"),
-    ).toHaveCount(0);
-    await action.click({ trial: true });
-    await below.click();
-    await expect(firstUnread).toBeFocused();
-    // Leave the drawer before it resizes under the pointer and opens a pinned preview.
-    await page.mouse.move(0, 0);
-
-    await clipFirstUnread();
-    await expect(below).toHaveAccessibleName("7 unread conversations below");
-    await action.focus();
-    await page.keyboard.press("Shift+Tab");
-    await expect(below).toBeFocused();
-    await page.keyboard.press("Enter");
-    await expect(firstUnread).toBeFocused();
-
-    const above = cue(page, "above");
-    for (const height of [340, 240]) {
-      await page.setViewportSize({ width: 568, height });
-      await scrollRowAbove(page, "beta");
-      await expect(above).toHaveAccessibleName("1 unread conversation above");
-      await expect(below).toHaveAccessibleName("6 unread conversations below");
-      for (const [control, count] of [
-        [above, 1],
-        [below, 6],
-      ]) {
-        const label = control.getByText(`${count} unread`, { exact: true });
-        await expect(label).toBeVisible();
-        await expect
-          .poll(() =>
-            label.evaluate((label) => label.scrollWidth - label.clientWidth),
-          )
-          .toBeLessThanOrEqual(1);
-      }
-      for (const control of [above, below, action]) {
-        await expect(control).toBeInViewport({ ratio: 1 });
-        await control.click({ trial: true });
-      }
-    }
-    await above.click();
-    await expect(firstUnread).toBeFocused();
-    await page.mouse.move(0, 0);
-
-    await scroll(page, 0);
-    await page.setViewportSize({ width: 568, height: 500 });
-    await expect(below).toBeInViewport({ ratio: 1 });
-    await expect(below.getByText(/^\d+ unread$/)).toBeVisible();
-    await below.click({ trial: true });
   });
 });

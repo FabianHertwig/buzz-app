@@ -31,8 +31,17 @@ Never use `git stash`; worktrees share one stash list.
 
 - **Plugins first.** A new public feature that fits the plugin API starts as a
   plugin in [buzz-plugins](https://github.com/block/buzz-plugins). Bundling a
-  plugin here needs a core maintainer's agreement each time. When turning a
-  shipped plugin off by default, follow [plugin defaults](docs/plugin-defaults.md).
+  plugin here needs a core maintainer's agreement each time. When changing a
+  shipped plugin's default, follow [plugin defaults](docs/plugin-defaults.md).
+  [Plugin API design](docs/plugin-api-design.md) says what belongs in core.
+- **Plugin API.** When a plugin needs something the API can't do, add the
+  smallest generic host capability in its own PR, and keep the feature in the
+  plugin. Name and document it by what the host does (a row control, a message
+  action, a slot), never by one plugin's concept, unless the host already has
+  it. The plugin owns wording, policy and when things show. Make a slot that
+  several plugins could want a keyed list, ship a capability marker and a guide
+  entry, and name a second plausible consumer in the PR. Reviewers treat a
+  plugin-specific host API as a blocking finding.
 - **Help guide.** When a change makes a significant product change, update
   [the help guide](docs/buzz-help.md). Agents answer product questions from it,
   so keep it short.
@@ -56,6 +65,10 @@ Never use `git stash`; worktrees share one stash list.
   every Buzz agent, local and remote, so change them deliberately. Prefer many
   small tools with real schemas to one tool with an action argument, and put
   guidance that spans tools in the server instructions, not tool descriptions.
+- **Information flow.** Before planning a change to who can add an agent to a
+  channel, an agent's channel role, DMs that include an agent, what an agent
+  publishes, channel visibility or admission rules, or tools that let an agent
+  act with its owner's authority, read block/buzz's [`VISION_INFORMATION_FLOW.md`](https://github.com/block/buzz/blob/main/VISION_INFORMATION_FLOW.md) and follow it.
 
 ## Tests
 
@@ -88,24 +101,42 @@ How to write them:
 - Never hide a flake with retries, longer timeouts or looser assertions. Find
   whether the product, the fixture or the test is wrong, and fix that.
 
-## Open source
+## Open-source boundary
 
-This repository is public, and every feature must work for any community or
-distributor. Never commit anything that only makes sense for a specific organization,
-or refer to internal company context.
+This repository is public. Never commit values that only make sense inside Block: the employee-only bb-block community and its hosts (`block.builderlab.xyz`, `buzz.block.builderlab.xyz`, `*.communities.block.xyz`), private GitHub organizations or repositories, organization-specific SSH users, internal hosts, cloud accounts, IAM roles or buckets, internal ticket keys, `go/` links, internal Slack channels, or real employees' names and personal setups. Public Builderlab (`app.builderlab.xyz`, `*.communities.builderlab.xyz`) is supported and fine.
 
-Company or community specific behavior belongs in a private plugin. A host change
-made for one must be a general extension point that any plugin author could use,
-and must never name or special-case a specific plugin or organization.
+Distributor-specific values belong in the relevant release configuration: build-time settings for clients and deployment configuration for the relay. If a setting is missing, add a generic one; never hardcode a Block-only value or special-case a host or organization.
 
-The same goes for issues, PR text, commit messages and reviews: no quotes,
-links or attributions from internal discussions.
+The rule covers functionality, not only identifiers. Every feature here must be generic: useful to any operator or distributor, with no knowledge of one company's internal services, workflows or identity setup. Functionality that only serves Block lives in Block's private repositories (release builds, deployment configuration, private plugins) and reaches this code only through generic settings or documented extension points that never name, detect or special-case a specific organization, plugin or service. Review judges a change's purpose and approach, not just its strings.
+
+Tests, fixtures, docs, and examples use example values (`example.org`, `example-org`, fictional names).
+
+The same goes for issues, PR text, commit messages and reviews: no quotes, links or attributions from internal discussions. The one exception is a Buzz agent's commit attribution: its address names the relay it runs on, bb-block hosts included (see [Commits and PRs](#commits-and-prs)).
+
+This covers a commit's changes and message text, not its identity metadata: the author and committer fields and the `Co-authored-by` and `Signed-off-by` trailers may carry an internal address, such as an agent's `<pubkey>@<relay host>`. See [Commits and PRs](#commits-and-prs).
+
+Reviewers treat a violation as a blocking finding.
+
+## Where Buzz lives
+
+This repository (`block/buzz-app`) holds the Buzz desktop and web app. Buzz's open-source code is split across these repositories:
+
+| Repo | Holds |
+|------|-------|
+| [block/buzz](https://github.com/block/buzz) | Relay and the web pages it serves (invite links, repositories, admin), NIP specifications, shared Rust crates and the `buzz` CLI |
+| [block/buzz-app](https://github.com/block/buzz-app) | Desktop and web app |
+| [block/buzz-mobile](https://github.com/block/buzz-mobile) | iOS and Android app |
+| [block/buzz-plugins](https://github.com/block/buzz-plugins) | Directory of publicly installable Buzz plugins |
+
+Protocol changes (event kinds, NIPs) start in block/buzz; the apps follow its specs. Every NIP spec lives in block/buzz `docs/nips/`, and its formal models in `docs/formal/nip-<name>/`; never in block/buzz-app or block/buzz-mobile. File issues in the repo that holds the code.
 
 ## Commits and PRs
 
 Sign off every commit with `git commit --signoff`. An agent committing as its
 human adds a `Co-authored-by` trailer for itself, and an agent committing as
-itself credits its human.
+itself credits its human. A Buzz agent's trailer uses its Buzz identity:
+`Co-authored-by: <agent name> <<pubkey hex>@<relay host>>`. Other agents use
+their tool's usual co-author line.
 
 ## Inspect a live agent session
 

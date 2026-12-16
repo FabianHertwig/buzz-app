@@ -3,6 +3,8 @@ import { gfmStrikethrough } from "micromark-extension-gfm-strikethrough";
 import { gfmStrikethroughFromMarkdown } from "mdast-util-gfm-strikethrough";
 import { gfmTable } from "micromark-extension-gfm-table";
 import { gfmTableFromMarkdown } from "mdast-util-gfm-table";
+import { gfmTaskListItem } from "micromark-extension-gfm-task-list-item";
+import { gfmTaskListItemFromMarkdown } from "mdast-util-gfm-task-list-item";
 import type { Mark, Node as EditorNode } from "prosemirror-model";
 import type { RootContent } from "mdast";
 import { TextSelection, type Transaction } from "prosemirror-state";
@@ -14,24 +16,28 @@ import {
 } from "./composer-document";
 import { composerLinkUrl } from "./composer-link";
 import { mentionDraft, type MentionDraft } from "./mention-draft";
-import { composerMarkdown } from "./composer-markdown";
+import { composerMarkdown, EMPTY_TASK_LABEL } from "./composer-markdown";
+import { safeMessageUrl, scanMarkdown } from "../relay/message-content";
 import {
-  MAX_MARKDOWN_LENGTH,
-  safeMessageUrl,
-  scanMarkdown,
-} from "../relay/message-content";
-import { fitsDocumentRenderBudget } from "../markdown/document-profile";
+  DOCUMENT_DRAFT_LENGTH,
+  DOCUMENT_MARKDOWN_LENGTH,
+  fitsDocumentRenderBudget,
+} from "../markdown/document-profile";
 import { MARKDOWN_IMAGE_LIMIT } from "../markdown/image-options";
 
 /** Use the existing editor schema; unsupported syntax remains editable source. */
 export function documentEditorDraft(markdown: string, renderImages = false) {
-  if (markdown.length > MAX_MARKDOWN_LENGTH) return mentionDraft(markdown);
+  if (markdown.length > DOCUMENT_DRAFT_LENGTH) return mentionDraft(markdown);
   const scan = scanMarkdown(markdown);
   const { tooDeep } = scan;
   if (tooDeep) return mentionDraft(markdown);
   const tree = fromMarkdown(markdown, {
-    extensions: [gfmStrikethrough(), gfmTable()],
-    mdastExtensions: [gfmStrikethroughFromMarkdown(), gfmTableFromMarkdown()],
+    extensions: [gfmStrikethrough(), gfmTable(), gfmTaskListItem()],
+    mdastExtensions: [
+      gfmStrikethroughFromMarkdown(),
+      gfmTableFromMarkdown(),
+      gfmTaskListItemFromMarkdown(),
+    ],
   });
   const raw = (node: RootContent) =>
     markdown.slice(
@@ -138,12 +144,10 @@ export function documentEditorDraft(markdown: string, renderImages = false) {
     (node.type === "list" &&
       node.children.every(
         (item) =>
-          item.checked == null &&
           (item.children.length === 0 ||
             item.children[0]?.type === "paragraph") &&
           item.children.every(supportedBlock),
-      ) &&
-      !/^\s*[-*+]\s+\[[ xX]\]/m.test(raw(node)));
+      ));
   const block = (node: RootContent): EditorNode => {
     if (node.type === "heading")
       return schema.nodes.heading.create(
@@ -173,20 +177,33 @@ export function documentEditorDraft(markdown: string, renderImages = false) {
           ...(node.ordered ? { order: node.start ?? 1 } : {}),
           spread: node.spread,
         },
-        node.children.map((item) =>
-          schema.nodes.list_item.create(
-            { spread: item.spread },
+        node.children.map((item) => {
+          const first = item.children[0];
+          const label =
+            first?.type === "paragraph" && first.children.length === 1
+              ? first.children[0]
+              : undefined;
+          const emptyTask =
+            item.checked != null &&
+            label?.type === "text" &&
+            raw(label) === EMPTY_TASK_LABEL;
+          return schema.nodes.list_item.create(
+            { spread: item.spread, checked: item.checked ?? null },
             item.children.length
-              ? item.children.map(block)
+              ? item.children.map((child, index) =>
+                  emptyTask && index === 0
+                    ? schema.nodes.paragraph.create()
+                    : block(child),
+                )
               : schema.nodes.paragraph.create(),
-          ),
-        ),
+          );
+        }),
       );
     return schema.nodes.paragraph.create(null, text(raw(node)));
   };
   const withinTableBudget =
     !tree.children.some((node) => node.type === "table") ||
-    fitsDocumentRenderBudget(markdown);
+    fitsDocumentRenderBudget(markdown, undefined, DOCUMENT_MARKDOWN_LENGTH);
   const blocks = tree.children.map((node) => {
     if (supportedBlock(node)) return block(node);
     const source = raw(node);

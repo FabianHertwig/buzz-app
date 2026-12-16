@@ -1,4 +1,5 @@
 import { sourceCompleted, sourceSignature } from "./attention";
+import { sameSchedule } from "./calendar";
 // Device-local settings for agents: the attention objects of each agent's
 // membership in a community, in the `agent-attention/v1` shape, with its
 // timers' run state, and one JSON blob the agent's plugin type owns. Which
@@ -35,7 +36,26 @@ export type AgentStore = Readonly<{
   /** Saves `value` only if no program saved a value under `key`. Resolves
    * with the value then kept: `value`, or what another program saved first. */
   add(key: string, value: string): Promise<string>;
+  /** Counts changes to this program's copy. A store without it can change
+   * unseen, as localStorage does from another window. */
+  revision?(): number;
 }>;
+
+/** A reader that keeps `compute`'s result for each key while `store` is
+ * unchanged. A store without a revision is read on every call. `compute`
+ * must read only `store`, and callers must not change what it returns. */
+export function storeMemo<T>(store: AgentStore) {
+  const kept = new Map<string, { revision: number; value: T }>();
+  return (key: string, compute: () => T): T => {
+    const revision = store.revision?.();
+    if (revision === undefined) return compute();
+    const hit = kept.get(key);
+    if (hit?.revision === revision) return hit.value;
+    const value = compute();
+    kept.set(key, { revision, value });
+    return value;
+  };
+}
 
 /** `storage` as agent storage. Its writes save as they are made, so each
  * settles at once, or rejects when `storage` refused it. */
@@ -164,6 +184,9 @@ export type AgentRecord = Readonly<{
   /** Terminal source runs, matched to the exact registration. */
   sourceRuns?: Readonly<Record<string, string>>;
   attentionHistory?: Readonly<Record<string, AttentionHistory>>;
+  /** Where its attention is stored: absent for this record, "relay" for its
+   * attention channel, whose set `attention` and `skipped` then mirror. */
+  attentionStorage?: "relay";
 }>;
 type Stored = { version: 1; agents: Record<string, AgentRecord> };
 
@@ -300,6 +323,14 @@ function readRecord(
       object?.slug === slug
         ? validateObject(slug, object.value)
         : "Stored under another slug";
+    // As a relay reader rules (Interests sort first): a skipped Interest
+    // could be paused, so its watches do not run either.
+    const parent =
+      !problem && object.value.type !== "interest"
+        ? `interest/${object.value.interest_id}`
+        : undefined;
+    if (parent && skipped[parent])
+      problem = `Its Interest ${parent} is skipped`;
     if (!problem) {
       const kind = group(object.value);
       if (++counts[kind] > OBJECT_LIMIT)
@@ -380,6 +411,9 @@ function readRecord(
       : {}),
     timers,
     ...(record.attentionEnabled === true ? { attentionEnabled: true } : {}),
+    ...(record.attentionStorage === "relay"
+      ? { attentionStorage: "relay" as const }
+      : {}),
   };
 }
 
@@ -731,7 +765,7 @@ function rearmed(
     !schedule &&
     state.armedAt === timer.armed_at &&
     prior &&
-    JSON.stringify(prior.schedule) !== JSON.stringify(timer.schedule)
+    !sameSchedule(prior.schedule, timer.schedule)
   )
     return {
       ...state,

@@ -49,30 +49,12 @@
 }
 
 .refreshIndicator {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
   padding-inline-start: var(--space-3);
 }
 
-/* Hidden like `sr-only` until there is no hover, so no tooltip. */
 @media (hover: none) {
-  .refreshSlot:has(.failureText) {
+  .refreshSlot:has([role="alert"]) {
     max-width: 100%;
-  }
-
-  .refreshIndicator .failureText {
-    position: static;
-    order: 1;
-    width: auto;
-    height: auto;
-    min-width: 0;
-    margin: 0;
-    overflow: visible;
-    clip-path: none;
-    clip: auto;
-    white-space: normal;
   }
 }
 
@@ -190,7 +172,6 @@
 }
 
 .reactionPreview {
-  max-inline-size: 64ch;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

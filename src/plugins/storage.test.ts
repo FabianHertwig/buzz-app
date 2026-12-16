@@ -111,8 +111,9 @@ it.each(
         plugins: [{ enabled: true }, { enabled: true }, { enabled: expected }],
       },
     });
+    // A saved state that matches the default is left unset.
     expect(JSON.parse(values.get("buzzodz.plugins.v1") ?? "").enabled[id]).toBe(
-      expected,
+      expected === (id === "buzz.bestie") ? undefined : expected,
     );
     const initialized = values.get("buzzodz.plugins.v1");
     await createPluginStorage(defaults).getCatalog();
@@ -193,23 +194,41 @@ it.each([false, true])(
     });
   },
 );
-it("pins all known defaults across future releases and initializes new plugins once", async () => {
+it("follows later default changes until the person chooses", async () => {
   const storage = browserStorage();
+  const key = "buzzodz.plugins.v1";
+  // Saved before choices-only settings: every state, matching its default.
+  storage.setItem(
+    key,
+    JSON.stringify({
+      version: 3,
+      enabled: { "buzz.channels": true, "buzz.github": true },
+    }),
+  );
   await createPluginStorage(catalog).getCatalog();
-  const changed = (): PluginInfo[] => [
+  await createPluginStorage(() => [
+    ...catalog(),
+    bundledPlugin("example.chosen", false),
+  ]).changePlugin("disable", "example.chosen");
+  const flipped = (): PluginInfo[] => [
     ...catalog().map((plugin) => ({ ...plugin, enabled: false })),
+    bundledPlugin("example.chosen"),
     bundledPlugin("example.new"),
   ];
-  expect(await createPluginStorage(changed).getCatalog()).toMatchObject({
-    catalog: {
-      plugins: [{ enabled: true }, { enabled: true }, { enabled: true }],
-    },
+  for (let launch = 0; launch < 2; launch++)
+    expect(await createPluginStorage(flipped).getCatalog()).toMatchObject({
+      catalog: {
+        plugins: [
+          { enabled: true },
+          { enabled: false },
+          { enabled: false },
+          { enabled: true },
+        ],
+      },
+    });
+  expect(JSON.parse(storage.getItem(key) ?? "").enabled).toEqual({
+    "example.chosen": false,
   });
-  const saved = storage.getItem("buzzodz.plugins.v1");
-  await createPluginStorage(() =>
-    changed().map((p) => ({ ...p, enabled: false })),
-  ).getCatalog();
-  expect(storage.getItem("buzzodz.plugins.v1")).toBe(saved);
 });
 it("requires recovery for unreadable settings and resets to current defaults durably", async () => {
   const storage = browserStorage();
@@ -284,6 +303,7 @@ it.each(["corrupt", "saved"])(
             },
           });
     storage.setItem(`buzz-client.v1:${"a".repeat(64)}`, "{}");
+    storage.setItem(`${key}.choices-only`, "1");
     storage.setItem(key, original);
     const write = storage.setItem.getMockImplementation();
     if (!write) throw new Error("Missing storage writer");
@@ -407,7 +427,7 @@ it.each([true, false])(
     }
     expect(JSON.parse(values.get("buzzodz.plugins.v1") ?? "")).toEqual({
       version: 3,
-      enabled: { "buzz.agents": enabled },
+      enabled: enabled ? {} : { "buzz.agents": false },
     });
   },
 );
@@ -436,9 +456,9 @@ it.each([
         plugins: [{ manifest: { id: "buzz.docs" }, enabled: expected }],
       },
     });
-    expect(JSON.parse(storage.getItem(key) ?? "").enabled).toEqual({
-      "buzz.docs": expected,
-    });
+    expect(JSON.parse(storage.getItem(key) ?? "").enabled).toEqual(
+      expected ? { "buzz.docs": true } : {},
+    );
     await open().changePlugin(expected ? "disable" : "enable", "buzz.docs");
     expect(await open().getCatalog()).toMatchObject({
       status: "ready",

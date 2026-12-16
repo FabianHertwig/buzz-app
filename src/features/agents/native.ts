@@ -1,11 +1,21 @@
+import {
+  parseArtifactSummaries,
+  type ArtifactSummary,
+  type ArtifactSummaryFilter,
+} from "../relay/artifact-summaries";
 import type { PublishOptions } from "../../buzz-mcp/client";
 import type {
   ProtectionBinding,
   ProtectionDefaults,
 } from "../agent-protection/service";
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import type { SessionScope } from "../agent-harness/session-scope";
-import { createEventVerifier, type RelayEvent } from "../relay/events";
+import {
+  createEventVerifier,
+  eventDto,
+  type RelayEvent,
+} from "../relay/events";
+import type { ControlAnswer, ControlRequest } from "./remote-stop";
 import { effectiveEditDto, effectiveEditFilter } from "../relay/effective-edit";
 import { verifyNativeSignatures } from "../relay/native";
 import { parseEvents } from "../relay/transport";
@@ -61,6 +71,8 @@ export type PortableAgent = Readonly<{
   picture?: string;
   /** The community it was saved for there, if valid. */
   relay: string;
+  /** When old Buzz last started it, as old Buzz saved it. */
+  lastStarted?: string;
 }>;
 /** An old Buzz team as old Buzz last saved it, keyed by its old ID. */
 export type OldTeam = Readonly<{
@@ -197,8 +209,30 @@ export type AgentsNative = {
     event: AgentEventTemplate,
     options?: PublishOptions,
   ): Promise<RelayEvent>;
+  signMessage?(
+    member: Membership & { owner: string },
+    event: AgentEventTemplate,
+  ): Promise<RelayEvent>;
+  postMessage?(
+    member: Membership & { owner: string },
+    event: RelayEvent,
+    canDispatch: () => boolean,
+  ): Promise<"confirmed" | "refused" | "unknown" | "retry">;
+  /** Checks and decrypts the owner's control frame to the agent, in the copy
+   * of the app that runs it; refused anywhere else, and for anything but a
+   * fresh, unseen `cancel_turn` from the agent's owner. */
+  decodeControl?(
+    member: Membership,
+    event: RelayEvent,
+  ): Promise<ControlRequest>;
+  /** Answers that request as the agent, encrypted to its owner. */
+  answerControl?(member: Membership, answer: ControlAnswer): Promise<void>;
   /** Reads the membership's community as the agent: one to eight filters. */
   query(member: Membership, filters: readonly object[]): Promise<RelayEvent[]>;
+  artifactSummaries?(
+    member: Membership,
+    filter: ArtifactSummaryFilter,
+  ): Promise<readonly ArtifactSummary[]>;
   effectiveEdit(
     member: Membership,
     id: string,
@@ -326,10 +360,43 @@ export const nativeAgents = (): AgentsNative | undefined =>
               tags: event.tags ?? [],
             },
           }),
+        signMessage: async ({ pubkey, relay, owner }, event) =>
+          eventDto(
+            await invoke("app_agent_sign_message", {
+              identity: { pubkey, relay, owner },
+              event,
+            }),
+          ),
+        postMessage: ({ pubkey, relay, owner }, signed, canDispatch) => {
+          const onPrepared = new Channel<string>((id) => {
+            void invoke("app_agent_dispatch_message", {
+              id,
+              allowed: canDispatch(),
+            }).catch(() => {});
+          });
+          return invoke("app_agent_post_message", {
+            identity: { pubkey, relay, owner },
+            signed,
+            onPrepared,
+          });
+        },
+        decodeControl: ({ relay }, event) =>
+          invoke("app_agent_control_decode", { relay, event }),
+        answerControl: ({ pubkey, relay }, answer) =>
+          invoke("app_agent_control_answer", { pubkey, relay, answer }),
         query: async ({ pubkey, relay }, filters) =>
           parseEvents(
             await invoke("app_agent_query", { pubkey, relay, filters }),
             verifyAgentRead,
+          ),
+        artifactSummaries: async ({ pubkey, relay }, filter) =>
+          parseArtifactSummaries(
+            await invoke("app_agent_query", {
+              pubkey,
+              relay,
+              filters: [filter],
+            }),
+            filter,
           ),
         effectiveEdit: async ({ pubkey, relay }, id, channel) =>
           effectiveEditDto(

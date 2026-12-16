@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import type { ReactNode, ComponentProps } from "react";
+import { node, oneOf, pluginProps, str } from "../plugin-props";
 
 /** Shared header frame. Product identity and controls are supplied through slots.
  * Workspace dragging and tab strips are owned by the layout, not this frame. */
@@ -53,3 +54,11 @@ export function PanelHeaderLabel({
     </div>
   );
 }
+
+export const plugin = pluginProps<ComponentProps<typeof PanelHeader>>()({
+  title: str.or(""),
+  icon: node,
+  navigation: node,
+  actions: node,
+  variant: oneOf("default", "compact").or("default"),
+});

@@ -1333,6 +1333,18 @@ describe("AgentSessions", () => {
       expect(goose?.killed).toBe(false);
       expect(sessions.snapshot().map((live) => live.key)).toEqual(["b", "a"]);
     });
+
+    it("closes a stale retained session as soon as it is released", async () => {
+      const { fake, sessions, change } = setup();
+      const held = await sessions.retain("a", new AbortController().signal);
+      const [goose] = fake.geese;
+      change({ systemPrompt: "updated" });
+      await flush(20);
+      expect(goose?.closed).toEqual([]);
+      held.release();
+      await vi.waitFor(() => expect(goose?.closed).toEqual([held.sessionId]));
+      expect(sessions.snapshot()).toEqual([]);
+    });
   });
 
   it("closes only its own sessions when disposed, ending their turns", async () => {

@@ -1,10 +1,9 @@
 import {
+  type ComponentProps,
   useContext,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
-  useState,
   useSyncExternalStore,
 } from "react";
 import { resolveMatch, type Contribution } from "../../plugins/contributions";
@@ -15,23 +14,30 @@ import {
 import { LinkDismissContext } from "../conversation/LinkLabelContext";
 import type {
   ContributionReader,
+  LinkPreviewContent,
+  LinkPreviewProps,
   LinkPreviewRenderer,
   LinkPreviewSettings,
   LinkPreviewStatus,
 } from "../conversation/contracts";
 import { useTargetOpener } from "../conversation/opener";
-import { Button } from "../../shared/design-system/ui/Button";
 import { combineStatuses, linkPreviewStatus } from "./link-preview-status";
 import type { PreviewLink } from "./preview-links";
+import { cardChoice, cardSize } from "./card-sizes";
+import { PreviewRail, type RailItem } from "./PreviewRail";
 import styles from "./LinkPreviews.module.css";
 
-/** A message shows this many cards before the rest fold behind one button. */
-export const FOLD_AFTER = 3;
+/** A message previews this many of its links; the rest stay plain links. */
+const MAX_PREVIEWS = 5;
 
 const none: readonly Contribution<LinkPreviewRenderer>[] = [];
 const noSubscribe = () => () => {};
 const noSnapshot = () => none;
 const noStatuses = combineStatuses([]);
+const noRegistry: ContributionReader<LinkPreviewRenderer> = {
+  snapshot: noSnapshot,
+  subscribe: noSubscribe,
+};
 
 /** One card, with the host's opener for targets other than its link. */
 function LinkPreviewCard({
@@ -39,27 +45,36 @@ function LinkPreviewCard({
   messageId,
   registry,
   renderer,
+  size,
   open,
   dismiss,
+  report,
 }: {
   url: string;
-  messageId: string;
+  messageId: string | undefined;
   registry: ContributionReader<LinkPreviewRenderer>;
   renderer: Contribution<LinkPreviewRenderer>;
+  size: LinkPreviewProps["size"];
   open(): boolean;
   dismiss: (() => Promise<void>) | undefined;
+  report(content: LinkPreviewContent): void;
 }) {
-  const opener = useTargetOpener(registry, renderer);
+  const opener = useTargetOpener<LinkPreviewRenderer>(registry, renderer);
+  const props = {
+    url,
+    open,
+    opener,
+    dismiss,
+    report,
+    ...(size ? { size } : {}),
+  };
+  if (renderer.drafts) {
+    const Preview = renderer.component;
+    return <Preview {...props} messageId={messageId} />;
+  }
+  if (messageId === undefined) return null;
   const Preview = renderer.component;
-  return (
-    <Preview
-      url={url}
-      messageId={messageId}
-      open={open}
-      opener={opener}
-      dismiss={dismiss}
-    />
-  );
+  return <Preview {...props} messageId={messageId} />;
 }
 
 function hostOf(url: string) {
@@ -76,89 +91,41 @@ function LinkPreviewSetup({
   url,
   title,
   onOpenSettings,
-  onFocusedRemoval,
 }: {
   url: string;
   title: string;
   onOpenSettings(): void;
-  onFocusedRemoval(): void;
 }) {
-  const host = hostOf(url);
-  const button = useRef<HTMLButtonElement>(null);
-  const removed = useRef(onFocusedRemoval);
-  removed.current = onFocusedRemoval;
-  // Layout cleanup runs while the button is still attached, so it can tell
-  // whether a status change is about to take keyboard focus with it.
-  useLayoutEffect(() => {
-    const node = button.current;
-    return () => {
-      if (node && node.ownerDocument.activeElement === node) removed.current();
-    };
-  }, []);
   return (
     <button
-      ref={button}
       type="button"
       className={styles.setup}
       onClick={onOpenSettings}
       data-link-preview-setup
     >
       <span className={styles.setupTitle}>Set up {title} for previews</span>{" "}
-      <span className={styles.setupDetail}>{host} · Open Settings</span>
+      <span className={styles.setupDetail}>{hostOf(url)} · Open Settings</span>
     </button>
   );
 }
 
-function shownWithin(element: HTMLElement, root: HTMLElement): boolean {
-  if (element.closest("[inert], [aria-hidden='true']")) return false;
-  const view = root.ownerDocument.defaultView;
-  if (!view) return false;
-  const { visibility } = view.getComputedStyle(element);
-  if (visibility === "hidden" || visibility === "collapse") return false;
-  for (
-    let node: HTMLElement | null = element;
-    node && node !== root;
-    node = node.parentElement
-  ) {
-    if (node.hidden || view.getComputedStyle(node).display === "none")
-      return false;
-  }
-  return true;
-}
-
-export function LinkPreviews({
-  links,
-  messageId,
-  registry,
-  onOpenLink,
-  settings,
-}: {
+type LinkSource = Readonly<{
   links: readonly PreviewLink[];
-  messageId: string;
+  /** Absent for a draft's links, which draw only renderers that set `drafts`. */
+  messageId?: string | undefined;
   registry: ContributionReader<LinkPreviewRenderer> | undefined;
   onOpenLink(url: string): boolean;
   /** Plugin Settings cards; without them, renderers that need setup draw no card. */
   settings?: LinkPreviewSettings | undefined;
-}) {
-  const renderers = useSyncExternalStore(
-    registry?.subscribe ?? noSubscribe,
-    registry?.snapshot ?? noSnapshot,
-    registry?.snapshot ?? noSnapshot,
-  );
-  const [open, setOpen] = useState(false);
-  const live = useRef(true);
-  useEffect(() => {
-    live.current = true;
-    return () => {
-      live.current = false;
-    };
-  }, []);
-  const dismissLink = useContext(LinkDismissContext);
-  const matched = links.flatMap(({ url, at }) => {
-    const renderer = resolveMatch(renderers, url);
-    return renderer ? [{ url, at, renderer }] : [];
-  });
-  const distinct = [...new Set(matched.map(({ renderer }) => renderer))];
+}>;
+
+/** Each renderer's status, and the Settings card a renderer that needs setup
+ * opens, read for the renderers that claimed a link. */
+function useRendererStates(
+  distinct: readonly Contribution<LinkPreviewRenderer>[],
+  registry: LinkSource["registry"],
+  settings: LinkSource["settings"],
+) {
   const identity = distinct.map(contributionKey).join(",");
   // biome-ignore lint/correctness/useExhaustiveDependencies: identity names exactly the registrations in distinct.
   const statuses = useMemo(
@@ -200,106 +167,192 @@ export function LinkPreviews({
       return section && available[index] === "1" ? [[renderer, section]] : [];
     }),
   );
-  const cards = matched.flatMap(({ url, at, renderer }) => {
-    const status = statusOf.get(renderer) ?? "checking";
-    if (status === "checking") return [];
-    if (status === "needs-setup" && !sectionOf.has(renderer)) return [];
-    return [{ url, at, renderer, status }];
-  });
-  const container = useRef<HTMLDivElement>(null);
-  const focusLost = useRef(false);
-  useLayoutEffect(() => {
-    if (!focusLost.current) return;
-    focusLost.current = false;
-    const root = container.current;
-    if (!root) return;
-    const active = root.ownerDocument.activeElement;
-    if (active && active !== root.ownerDocument.body) return;
-    const candidates = [
-      ...root.querySelectorAll<HTMLElement>("[data-link-preview-setup]"),
-      ...root.querySelectorAll<HTMLElement>(
-        "a[href], button:not([disabled]), [tabindex]:not([tabindex='-1'])",
-      ),
-    ];
-    for (const candidate of candidates) {
-      if (!shownWithin(candidate, root)) continue;
-      candidate.focus({ preventScroll: true });
-      if (root.ownerDocument.activeElement === candidate) return;
-    }
-    root.focus({ preventScroll: true });
-  });
-  if (!registry || !matched.length) return null;
-  const shown = open ? cards : cards.slice(0, FOLD_AFTER);
-  const hidden = cards.length - shown.length;
+  return { statusOf, sectionOf };
+}
+
+/** The slot a ready card gets, from what its renderer declares. */
+function linkSlot(
+  renderer: Contribution<LinkPreviewRenderer>,
+  url: string,
+): RailItem["slot"] {
+  const choice = cardChoice(renderer, url, url);
+  if (!choice) return undefined;
+  return cardSize(choice) === "large" && choice.large !== undefined
+    ? { large: choice.large }
+    : "small";
+}
+
+type LinkRegistry = ContributionReader<LinkPreviewRenderer>;
+
+function useLinkRenderers(registry: LinkRegistry | undefined) {
+  return useSyncExternalStore(
+    registry?.subscribe ?? noSubscribe,
+    registry?.snapshot ?? noSnapshot,
+    registry?.snapshot ?? noSnapshot,
+  );
+}
+
+type Claim = PreviewLink &
+  Readonly<{
+    renderer: Contribution<LinkPreviewRenderer>;
+  }>;
+
+/** The links that get a card, each with the renderer that claims it. */
+function claims(
+  links: readonly PreviewLink[],
+  renderers: ReturnType<LinkRegistry["snapshot"]>,
+  messageId: string | undefined,
+): Claim[] {
   return (
-    // biome-ignore lint/a11y/useSemanticElements: a labelled group, not a form fieldset, is where focus lands when a setup card goes away.
-    <div
-      ref={container}
-      className={styles.previews}
-      role="group"
-      aria-label="Link previews"
-      tabIndex={-1}
-      data-link-previews={cards.length ? "" : undefined}
-    >
-      {shown.map(({ url, at, renderer, status }) => {
-        const key = contributionKey(renderer);
-        const section = sectionOf.get(renderer);
-        if (status === "needs-setup" && settings && section) {
-          return (
-            <LinkPreviewSetup
-              key={`setup:${key}:${url}`}
-              url={url}
-              title={renderer.title}
-              onFocusedRemoval={() => {
-                focusLost.current = true;
-              }}
-              onOpenSettings={() => {
-                if (
-                  registry.snapshot().includes(renderer) &&
-                  settings.has(section)
-                )
-                  settings.open(section);
-              }}
-            />
-          );
-        }
-        return (
-          <ContributionBoundary
-            key={`${key}:${url}`}
-            fallback={null}
-            resetIdentity={key}
-          >
-            <LinkPreviewCard
-              url={url}
-              messageId={messageId}
-              registry={registry}
-              renderer={renderer}
-              open={() =>
-                live.current && registry.snapshot().includes(renderer)
-                  ? onOpenLink(url)
-                  : false
-              }
-              dismiss={
-                dismissLink && at !== undefined
-                  ? () => dismissLink({ url, at })
-                  : undefined
-              }
-            />
-          </ContributionBoundary>
-        );
-      })}
-      {(hidden > 0 || (open && cards.length > FOLD_AFTER)) && (
-        <Button
-          variant="ghost"
-          size="sm"
-          type="button"
-          onClick={() => setOpen((value) => !value)}
-        >
-          {open
-            ? "Show fewer previews"
-            : `Show ${hidden} more ${hidden === 1 ? "preview" : "previews"}`}
-        </Button>
-      )}
-    </div>
+    links
+      .flatMap(({ url, at }) => {
+        const renderer = resolveMatch(renderers, url);
+        return renderer ? [{ url, at, renderer }] : [];
+      })
+      // Links, not drawn cards, fill the places, so an empty card never pulls
+      // in a later link and the row stays as it first drew.
+      .slice(0, MAX_PREVIEWS)
+      // The draft shows the card the sent message will, or none: a renderer
+      // that skips drafts must not hand its link to a catch-all behind it.
+      .filter(({ renderer }) => messageId !== undefined || renderer.drafts)
+  );
+}
+
+/** The host's card for a link whose renderer needs setup first. */
+function setupItem(
+  { url, renderer }: Claim,
+  reader: ContributionReader<LinkPreviewRenderer>,
+  settings: LinkPreviewSettings,
+  section: string,
+): RailItem {
+  return {
+    key: `setup:${contributionKey(renderer)}:${url}`,
+    kind: "link",
+    slot: undefined,
+    reports: true,
+    render: () => (
+      <LinkPreviewSetup
+        url={url}
+        title={renderer.title}
+        onOpenSettings={() => {
+          if (reader.snapshot().includes(renderer) && settings.has(section))
+            settings.open(section);
+        }}
+      />
+    ),
+  };
+}
+
+/** The card a ready renderer draws for its link. */
+function cardItem(
+  { url, renderer }: Claim,
+  card: Pick<
+    ComponentProps<typeof LinkPreviewCard>,
+    "messageId" | "open" | "dismiss"
+  > & { reader: ContributionReader<LinkPreviewRenderer> },
+): RailItem {
+  const key = contributionKey(renderer);
+  const slot = linkSlot(renderer, url);
+  return {
+    key: `${key}:${url}`,
+    kind: "link",
+    slot,
+    reports: true,
+    render: (report) => (
+      <ContributionBoundary fallback={null} resetIdentity={key}>
+        <LinkPreviewCard
+          {...card}
+          url={url}
+          registry={card.reader}
+          renderer={renderer}
+          size={slot && (slot === "small" ? "small" : "large")}
+          report={report}
+        />
+      </ContributionBoundary>
+    ),
+  };
+}
+
+/** A message's or draft's links as preview rail cards: the first five links a
+ * renderer claims, each drawn by its renderer, or by the host's setup card
+ * while the renderer needs setup. */
+export function useLinkPreviewItems({
+  links,
+  messageId,
+  registry,
+  onOpenLink,
+  settings,
+}: LinkSource): { items: RailItem[]; claimed: boolean } {
+  const renderers = useLinkRenderers(registry);
+  const live = useRef(true);
+  useEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
+  const dismissLink = useContext(LinkDismissContext);
+  const matched = claims(links, renderers, messageId);
+  const distinct = [...new Set(matched.map(({ renderer }) => renderer))];
+  const { statusOf, sectionOf } = useRendererStates(
+    distinct,
+    registry,
+    settings,
+  );
+  const reader = registry ?? noRegistry;
+  const items = matched.flatMap((claim): RailItem[] => {
+    const { url, at, renderer } = claim;
+    const status = statusOf.get(renderer) ?? "checking";
+    const section = sectionOf.get(renderer);
+    if (status === "checking") return [];
+    if (status === "needs-setup")
+      return section && settings
+        ? [setupItem(claim, reader, settings, section)]
+        : [];
+    return [
+      cardItem(claim, {
+        messageId,
+        reader,
+        open: () =>
+          live.current && reader.snapshot().includes(renderer)
+            ? onOpenLink(url)
+            : false,
+        dismiss:
+          dismissLink && at !== undefined
+            ? () => dismissLink({ url, at })
+            : undefined,
+      }),
+    ];
+  });
+  return { items, claimed: matched.length > 0 };
+}
+
+/** A message's or draft's link cards in its preview rails, after `attachments`. */
+export function LinkPreviews({
+  links,
+  messageId,
+  registry,
+  onOpenLink,
+  settings,
+  attachments = [],
+  ...rail
+}: LinkSource & {
+  /** The message's file and audio cards. */
+  attachments?: readonly RailItem[] | undefined;
+} & Omit<ComponentProps<typeof PreviewRail>, "items" | "sent">) {
+  const { items, claimed } = useLinkPreviewItems({
+    links,
+    messageId,
+    registry,
+    onOpenLink,
+    settings,
+  });
+  return (
+    <PreviewRail
+      {...rail}
+      items={[...attachments, ...items]}
+      keepEmpty={claimed}
+      sent={messageId !== undefined}
+    />
   );
 }

@@ -8,11 +8,17 @@ import {
   parseDocUrl,
   readDoc,
   readDocHistory,
+  readDocHistorySummaries,
+  readDocRevision,
   saveDoc,
   type Doc,
   type DocRead,
 } from "./model";
-import { readDocsPage, type DocsWorkspace } from "./workspace";
+import {
+  listDocCards,
+  readSummaryOrLegacy,
+  type DocsWorkspace,
+} from "./workspace";
 import agentGuide from "./agent-guide.md?raw";
 
 const str = { type: "string" };
@@ -56,6 +62,10 @@ export function docTools(
   }
   const community = (client: BuzzClient) =>
     workspace(client).session.scope.replace(/:[0-9a-f]{64}$/, "");
+  const summariesFor = (client: BuzzClient) =>
+    workspace(client).session.artifactSummaries
+      ? client.artifactSummaries
+      : undefined;
   const requireWrites = (client: BuzzClient) => {
     const value = workspace(client);
     if (!value.session.configArtifactWriter)
@@ -150,11 +160,13 @@ export function docTools(
           throw new Error("Use a title query of at most 512 characters.");
         const query =
           typeof args.q === "string" ? args.q.trim().toLowerCase() : "";
-        const page = await readDocsPage(
+        const page = await listDocCards(
           asReader(client),
           client.pubkey,
           client.relayAuthor ?? "",
-          args.cursor as Parameters<typeof readDocsPage>[3],
+          args.cursor as Parameters<typeof listDocCards>[3],
+          client.signal ?? new AbortController().signal,
+          summariesFor(client),
         );
         return JSON.stringify({
           docs: page.docs
@@ -229,20 +241,84 @@ export function docTools(
     ),
     tool(
       "doc_history",
-      "Read retained revisions of a connected doc. Access is the same as the current doc; offset pages are 100 revisions. To restore an older version, read it, then doc_set its contents against the current revision.",
+      "Read retained revisions. Set metadataOnly to page titles, editors, and revision IDs, then pass revision to read one version. To restore an older version, save its contents against the current revision.",
       {
         ...addressFields,
         offset: { type: "integer", minimum: 0, maximum: 10000 },
+        cursor: str,
+        revision: str,
+        metadataOnly: { type: "boolean" },
       },
       ["id", "channel"],
-      async (client, _context, args) =>
-        JSON.stringify(
-          await readDocHistory(
-            asReader(client),
-            docAddress(args),
-            args.offset === undefined ? 0 : Number(args.offset),
+      async (client, _context, args) => {
+        const address = docAddress(args);
+        const reader = asReader(client);
+        const signal = client.signal ?? new AbortController().signal;
+        if (args.revision !== undefined) {
+          if (
+            args.cursor !== undefined ||
+            args.offset !== undefined ||
+            args.metadataOnly
+          )
+            throw new Error("Read one revision or list the history.");
+          return format(
+            await readDocRevision(
+              reader,
+              address,
+              string(args, "revision"),
+              signal,
+            ),
+            community(client),
+          );
+        }
+        const summaries =
+          args.metadataOnly === true ? summariesFor(client) : undefined;
+        if (
+          args.cursor !== undefined &&
+          (!summaries || args.offset !== undefined)
+        )
+          throw new Error(
+            "Use cursor only for compact history without offset.",
+          );
+        const offset = args.offset === undefined ? 0 : Number(args.offset);
+        const page = await readSummaryOrLegacy(
+          summaries &&
+            args.offset === undefined &&
+            (() =>
+              readDocHistorySummaries(
+                summaries,
+                address,
+                args.cursor === undefined ? undefined : string(args, "cursor"),
+                signal,
+              )),
+          () => {
+            if (args.cursor !== undefined)
+              throw new Error(
+                "The relay no longer supports compact history. Restart history without a cursor.",
+              );
+            return readDocHistory(reader, address, offset, signal);
+          },
+          signal,
+        );
+        if (args.metadataOnly !== true) return JSON.stringify(page);
+        return JSON.stringify({
+          ...page,
+          ...(!("nextCursor" in page) && page.more
+            ? { nextOffset: offset + page.revisions.length }
+            : {}),
+          revisions: page.revisions.map(
+            ({ id, channel, revision, title, deleted, event }) => ({
+              id,
+              channel,
+              revision,
+              title,
+              deleted,
+              editor: event.pubkey,
+              createdAt: event.created_at,
+            }),
           ),
-        ),
+        });
+      },
     ),
     tool(
       "doc_delete",

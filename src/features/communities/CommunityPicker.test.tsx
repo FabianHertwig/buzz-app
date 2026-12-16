@@ -1399,6 +1399,9 @@ it("shows only the active community until opened and routes creation through Hos
   expect(within(popup).getAllByRole("button").at(-1)).toHaveTextContent(
     "Create community",
   );
+  await waitFor(() =>
+    expect(popup.contains(document.activeElement)).toBe(true),
+  );
   await user.keyboard("{End}");
   expect(
     screen.getByRole("button", { name: "Create community" }),
@@ -1461,7 +1464,12 @@ it("returns focus to the trigger when the host reopens the switcher after a choi
   // The host opens the switcher without its trigger; a dismissal without a
   // choice still returns focus to the trigger, not to the earlier destination.
   await user.click(screen.getByRole("button", { name: "Choose a community" }));
-  await screen.findByRole("dialog", { name: "Switch community" });
+  const reopened = await screen.findByRole("dialog", {
+    name: "Switch community",
+  });
+  await waitFor(() =>
+    expect(reopened.contains(document.activeElement)).toBe(true),
+  );
   await user.keyboard("{Escape}");
   await waitFor(() =>
     expect(

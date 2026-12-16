@@ -1,13 +1,17 @@
 import { execFile } from "node:child_process";
-import { stat } from "node:fs/promises";
+import { open, stat } from "node:fs/promises";
 import { receiveAttachment } from "./attachment-file.mjs";
-import { mediaByteLimit } from "../src/features/relay/attachment-limits.ts";
+import {
+  fitPixels,
+  jpegDimensions,
+  mediaByteLimit,
+} from "../src/features/relay/attachment-limits.ts";
 import { join } from "node:path";
 import {
   videoDemuxer,
   isHeic,
   isVoiceNote,
-  audioDemuxer,
+  audioUploadDemuxer,
   VIDEO_PREPARATION_MS,
 } from "../src/features/relay/video-preparation.ts";
 import { UploadError, UPLOAD_MAX_BYTES } from "./attachment-upload.mjs";
@@ -57,6 +61,27 @@ function run(args, signal, timeout = VIDEO_PREPARATION_MS) {
   });
 }
 
+/** The size a converted HEIC must be scaled to for the relay's pixel limit,
+ * or undefined when it fits. */
+async function jpegFit(path) {
+  const file = await open(path);
+  let header;
+  try {
+    // Room for an ICC profile segment ahead of the frame header.
+    header = new Uint8Array(1 << 20);
+    const { bytesRead } = await file.read(header, 0, header.length, 0);
+    header = header.subarray(0, bytesRead);
+  } finally {
+    await file.close();
+  }
+  const size = jpegDimensions(header);
+  if (!size) throw new UploadError("image");
+  const fit = fitPixels(size.width, size.height);
+  return fit.width === size.width && fit.height === size.height
+    ? undefined
+    : fit;
+}
+
 /** Development host only: no signing, relay calls, source paths or shell input. */
 export async function prepareMedia(req, callerSignal, deliver) {
   // One host-owned deadline covers input, conversion AND a stalled output reader.
@@ -75,23 +100,15 @@ export async function prepareMedia(req, callerSignal, deliver) {
     const name = req.headers["x-attachment-name"]
       ? decodeURIComponent(req.headers["x-attachment-name"])
       : "";
-    const voice = isVoiceNote(name);
+    const audio = audioUploadDemuxer(name, spool.header);
+    const voice = isVoiceNote(name) || !!audio;
     const heic = !voice && isHeic(spool.header, name);
-    if (voice && spool.size > 128 * 1024 * 1024)
-      throw new UploadError("size", 413);
-    const demuxer = voice
-      ? audioDemuxer(spool.header)
-      : heic
-        ? "mov"
-        : videoDemuxer(spool.header);
+    const demuxer = voice ? audio : heic ? "mov" : videoDemuxer(spool.header);
     if (!demuxer) throw new UploadError("video");
     const type = heic ? "image/jpeg" : "video/mp4";
     const limit = mediaByteLimit(type);
     const source = spool.path;
-    const output = join(
-      spool.directory,
-      heic ? "prepared.jpg" : "prepared.mp4",
-    );
+    let output = join(spool.directory, heic ? "prepared.jpg" : "prepared.mp4");
     // Fixed demuxers prevent playlist inputs; MOV external data references are disabled.
     const input =
       demuxer === "mov"
@@ -123,7 +140,6 @@ export async function prepareMedia(req, callerSignal, deliver) {
           "-nostdin",
           "-loglevel",
           "error",
-          ...(voice ? ["-f", "lavfi", "-i", "color=c=black:s=16x16:r=1"] : []),
           "-protocol_whitelist",
           "file,pipe",
           "-f",
@@ -146,11 +162,18 @@ export async function prepareMedia(req, callerSignal, deliver) {
                 "2",
               ]
             : [
-                "-map",
-                "0:v:0",
-                "-map",
-                voice ? "1:a:0" : "0:a:0?",
-                ...(voice ? ["-shortest"] : []),
+                // Audio gets a blank 16x16 1 fps track drawn from the audio
+                // itself, so it ends with the audio (see media_preparation.rs).
+                ...(voice
+                  ? [
+                      "-filter_complex",
+                      "[0:a:0]asplit=2[a][w];[w]showwaves=s=16x16:r=1:colors=black,format=yuv420p,setpts=PTS-STARTPTS[v]",
+                      "-map",
+                      "[v]",
+                      "-map",
+                      "[a]",
+                    ]
+                  : ["-map", "0:v:0", "-map", "0:a:0?", "-vf", VIDEO_FILTER]),
                 "-map_metadata",
                 "-1",
                 "-map_chapters",
@@ -171,8 +194,6 @@ export async function prepareMedia(req, callerSignal, deliver) {
                 "23",
                 "-pix_fmt",
                 "yuv420p",
-                "-vf",
-                VIDEO_FILTER,
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -187,6 +208,42 @@ export async function prepareMedia(req, callerSignal, deliver) {
         bounded,
         heic ? 60_000 : VIDEO_PREPARATION_MS,
       );
+      // ffmpeg's automatic HEIC grid assembly can't take a -vf filter, so an
+      // image over the relay's pixel limit is scaled in a second pass.
+      const fit = heic && (await jpegFit(output));
+      if (fit) {
+        const source = output;
+        output = join(spool.directory, "scaled.jpg"); // The monitor follows it.
+        await run(
+          [
+            "-y",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-f",
+            "jpeg_pipe",
+            "-i",
+            source,
+            "-map_metadata",
+            "-1",
+            "-frames:v",
+            "1",
+            "-vf",
+            `scale=${fit.width}:${fit.height}:flags=lanczos`,
+            "-fflags",
+            "+bitexact",
+            "-flags:v",
+            "+bitexact",
+            "-q:v",
+            "2",
+            output,
+          ],
+          bounded,
+          60_000,
+        );
+      }
     } catch (error) {
       signal.throwIfAborted();
       if (outputLimitExceeded) throw new UploadError("size", 413);

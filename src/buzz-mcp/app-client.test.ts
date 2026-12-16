@@ -128,6 +128,20 @@ it.each(["call", "route"])(
   },
 );
 
+it("reads the agent's community's current verified-profile authority", () => {
+  let authority: { pubkey: string; multipleIssuers: boolean } | undefined;
+  const client = appClient(
+    {
+      pubkey: "agent",
+      verifiedProfileAuthority: () => authority,
+    } as AgentHandle,
+    { read: vi.fn(), memories: async () => ({ entries: [], partial: false }) },
+  );
+  expect(client.verifiedProfileAuthority?.()).toBeUndefined();
+  authority = { pubkey: "a".repeat(64), multipleIssuers: false };
+  expect(client.verifiedProfileAuthority?.()).toBe(authority);
+});
+
 it("binds shared-tool review to native conversation context and refuses missing context", async () => {
   const check = vi.fn<AgentProtection["check"]>().mockResolvedValue();
   const agent = {
@@ -303,7 +317,8 @@ function metadataPng() {
     10,
     26,
     10,
-    ...chunk("IHDR", Array(13).fill(0)),
+    // 1x1, 8-bit RGBA.
+    ...chunk("IHDR", [0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]),
     ...chunk("tEXt", "GPS\u000051.5,-0.12"),
     ...chunk("IDAT", [1, 2]),
     ...chunk("IEND"),
@@ -579,6 +594,25 @@ it("offers the handle's settings, checking the turn before each call", () => {
   expect(settings.get).not.toHaveBeenCalled();
 });
 
+it("answers routed-subthread checks under the current and deprecated names", () => {
+  const memories = async () => ({ entries: [], partial: false });
+  for (const agent of [
+    {
+      pubkey: "agent",
+      isRoutedSubthread: (_c: string, r: string) => r === "a",
+    },
+    { pubkey: "agent", isTaskThread: (_c: string, r: string) => r === "a" },
+  ]) {
+    const client = appClient(agent as unknown as AgentHandle, {
+      read: vi.fn(),
+      memories,
+    });
+    expect(client.isRoutedSubthread?.("c", "a")).toBe(true);
+    expect(client.isTaskThread?.("c", "a")).toBe(true);
+    expect(client.isRoutedSubthread?.("c", "b")).toBe(false);
+  }
+});
+
 it("forwards workspace discovery and one-use filing only while the app client is live", async () => {
   let live = true;
   const file = vi.fn(async () => {});
@@ -840,3 +874,71 @@ it("refuses publish when the explicit check rejects, whether localAttachments is
     expect(publish).not.toHaveBeenCalled();
   }
 });
+
+it.each([
+  ["false", (): boolean => false],
+  ["missing result", (): undefined => undefined],
+  ["truthy result", (): string => "yes"],
+  ["async result", async (): Promise<boolean> => true],
+  [
+    "rejected async result",
+    async (): Promise<boolean> => {
+      throw new Error("Async veto failed");
+    },
+  ],
+  [
+    "throw",
+    (): never => {
+      throw new Error("Caller withdrew");
+    },
+  ],
+] as const)(
+  "refuses a checked publication with a caller's %s",
+  async (kind, isCurrent) => {
+    const publish = vi.fn();
+    const client = appClient({ publish } as unknown as AgentHandle, {
+      read: vi.fn(),
+      memories: async () => ({ entries: [], partial: false }),
+    });
+    await expect(
+      client.publishChecked?.(
+        { kind: 9, content: "pending", tags: [] },
+        isCurrent as () => boolean,
+      ),
+    ).rejects.toThrow(
+      kind === "throw" ? "Caller withdrew" : "Publication is no longer current",
+    );
+    expect(publish).not.toHaveBeenCalled();
+  },
+);
+
+it.each([undefined, true, false])(
+  "preserves checked publication attachment handling when localAttachments is %s",
+  async (localAttachments) => {
+    const publish = vi.fn().mockResolvedValue({ id: "confirmed" });
+    const client = appClient({ publish } as unknown as AgentHandle, {
+      read: vi.fn(),
+      memories: async () => ({ entries: [], partial: false }),
+      ...(localAttachments === undefined ? {} : { localAttachments }),
+    });
+    const event = { kind: 9, content: "attachment", tags: [] };
+    const options = {
+      managedAttachments: [
+        {
+          path: "/saved/file",
+          sha256: "a".repeat(64),
+          size: 5,
+          url: "https://example.test/media",
+        },
+      ],
+    };
+    await expect(
+      client.publishChecked?.(event, () => true, options),
+    ).resolves.toEqual({ id: "confirmed" });
+    expect(publish).toHaveBeenCalledExactlyOnceWith(
+      event,
+      expect.any(Function),
+      ...(localAttachments === false ? [] : [options]),
+    );
+  },
+);

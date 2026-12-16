@@ -170,6 +170,8 @@ type Result = {
   messages: readonly SearchMessage[];
   error?: string;
   ambiguousAuthor?: boolean;
+  /** The one author a typed `from:` name resolved to. */
+  namedAuthor?: string;
   /** The resolved filter and the page that follows, while one may exist. */
   next?: { filter: ReadFilter; page: number };
   loadingMore?: boolean;
@@ -517,10 +519,12 @@ export function useSearchMessages(
         messages: readonly SearchMessage[];
         next?: Result["next"];
         ambiguousAuthor?: boolean;
+        namedAuthor?: string;
       }> => {
         // `to:` a person with no conversation with them, or none to search.
         if (scope?.length === 0) return { messages: [] };
         let author: string | undefined;
+        let namedAuthor: string | undefined;
         if (!parsed.from && limits.sent) {
           if (!session.viewer) return { messages: [] };
           author = session.viewer;
@@ -665,6 +669,7 @@ export function useSearchMessages(
               author = found.author;
             }
             if (!author) return { messages: [] };
+            namedAuthor = author;
           }
         }
         const filter: ReadFilter = {
@@ -714,6 +719,7 @@ export function useSearchMessages(
         // next is page n + 1, further on when a read went past dropped hits.
         return {
           messages: page.messages,
+          ...(namedAuthor ? { namedAuthor } : {}),
           ...(page.more
             ? {
                 next: {
@@ -724,13 +730,14 @@ export function useSearchMessages(
             : {}),
         };
       })()
-        .then(({ messages, next, ambiguousAuthor }) => {
+        .then(({ messages, next, ambiguousAuthor, namedAuthor }) => {
           if (controller.signal.aborted) return;
           replace({
             owner,
             messages,
             ...(next ? { next } : {}),
             ...(ambiguousAuthor ? { ambiguousAuthor } : {}),
+            ...(namedAuthor ? { namedAuthor } : {}),
           });
         })
         .catch((error: unknown) => {
@@ -819,6 +826,7 @@ export function useSearchMessages(
     needsText: !!authorKind && !parsed.text,
     error: current?.error,
     ambiguousAuthor: current?.ambiguousAuthor,
+    namedAuthor: current?.namedAuthor,
     newestFirst,
     hasMore: !!current?.next,
     loadingMore: !!current?.loadingMore,

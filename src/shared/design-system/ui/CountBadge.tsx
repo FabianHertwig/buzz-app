@@ -1,3 +1,5 @@
+import { num, oneOf, pluginProps, str } from "../plugin-props";
+import type { ComponentProps } from "react";
 /** Largest count shown in full; larger counts read as "99+". */
 const MAX_VISIBLE = 99;
 
@@ -30,3 +32,9 @@ export function CountBadge({
     </span>
   );
 }
+
+export const plugin = pluginProps<ComponentProps<typeof CountBadge>>()({
+  count: num.or(0),
+  label: str.or(""),
+  placement: oneOf("row", "corner").or("row"),
+});

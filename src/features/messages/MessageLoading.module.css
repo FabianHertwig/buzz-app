@@ -27,10 +27,11 @@
   background: var(--surface-inset);
   animation: message-loading-pulse 2s var(--easing-state) infinite;
 }
+/* Holds the avatar column the loaded messages will use. */
 .avatar {
   flex: none;
-  width: var(--space-8);
-  height: var(--space-8);
+  width: var(--size-message-avatar);
+  height: var(--size-message-avatar);
   border-radius: var(--radius-pill);
 }
 .name {

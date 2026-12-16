@@ -14,7 +14,9 @@ type Standard = EmojiMatch & {
   /** Natives by Mart skin index 1–6, for emoji that have tones. */
   skins?: readonly string[];
 };
-const normalize = (value: string) => value.toLowerCase().replace(/[-_\s]/g, "");
+/** Shortcodes compare without case or separators: `party parrot` is `party-parrot`. */
+export const normalize = (value: string) =>
+  value.toLowerCase().replace(/[-_\s]/g, "");
 let standard: Promise<readonly Standard[]> | undefined;
 /** Times a match ID was chosen, from the shared emoji usage store. */
 type Uses = (id: string) => number;

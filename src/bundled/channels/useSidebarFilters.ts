@@ -73,7 +73,13 @@ export function useSidebarFilters<
             : channel.lastActivityAt * 1000 + activeWindow > now)
       );
     });
-    return { ...section, allRows: section.rows, rows };
+    const shown = new Set(rows.map(({ id }) => id));
+    return {
+      ...section,
+      allRows: section.rows,
+      rows,
+      hiddenRows: section.rows.filter(({ id }) => !shown.has(id)),
+    };
   });
   // One owned deadline keeps an idle sidebar correct when activity ages out.
   useEffect(() => {

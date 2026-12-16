@@ -10,6 +10,8 @@ export type MentionRecipient = Readonly<{
   name: string;
   /** A recipient selected in the editor. Automatic and legacy spans omit it. */
   explicit?: true;
+  /** The chooser offered this recipient as an agent. */
+  agent?: true;
 }>;
 export type DraftRecipient = MentionRecipient &
   Readonly<{ start: number; end: number }>;
@@ -32,8 +34,14 @@ export function withHumanMentionSelection<T>(event: Event, select: () => T): T {
 export function editorMention({
   pubkey,
   name,
+  agent,
 }: MentionRecipient): MentionRecipient {
-  return { pubkey, name, ...(humanMentionSelection ? { explicit: true } : {}) };
+  return {
+    pubkey,
+    name,
+    ...(humanMentionSelection ? { explicit: true } : {}),
+    ...(agent === true ? { agent } : {}),
+  };
 }
 
 export const hasHumanMentionSelection = () => humanMentionSelection;
@@ -70,10 +78,27 @@ export type MentionDraft = {
 export const mentionBoundary = (text: string, end: number) =>
   end === text.length ||
   !/[\p{L}\p{M}\p{N}_]/u.test(String.fromCodePoint(text.codePointAt(end) ?? 0));
-/** A key typed straight after a name that selects it as Space does (mentions
- * README §5): Space, or closing punctuation, which stays after the mention in
- * place of the space. Tab, Enter and a click select the highlighted row. */
-export const mentionTerminator = (key: string) => /^[ .,!?;:)'’"”]$/u.test(key);
+/** The keys that, typed straight after a name, select it as Space does
+ * (mentions README §5): Space, or closing punctuation, which stays after the
+ * mention in place of the space. Tab, Enter and a click select the highlighted
+ * row. */
+export const MENTION_END_KEYS = Object.freeze([
+  " ",
+  ".",
+  ",",
+  "!",
+  "?",
+  ";",
+  ":",
+  ")",
+  "'",
+  "’",
+  '"',
+  "”",
+]);
+/** Whether `key` is one of {@link MENTION_END_KEYS}. */
+export const mentionTerminator = (key: string) =>
+  MENTION_END_KEYS.includes(key);
 export const MAX_DRAFT_GIFS = 10;
 /** The lone image Markdown a staged GIF keeps, as the picker writes it. */
 export function stageableGif(value: unknown): value is string {
@@ -138,12 +163,13 @@ export function mentionDraft(value: unknown): MentionDraft {
     ...(doc ? { document: document as ComposerSnapshot } : {}),
     recipients: safe
       .slice(0, 32)
-      .map(({ pubkey, name, start, end, explicit }) => ({
+      .map(({ pubkey, name, start, end, explicit, agent }) => ({
         pubkey,
         name,
         start,
         end,
         ...(explicit === true ? { explicit } : {}),
+        ...(agent === true ? { agent } : {}),
       })),
   };
 }

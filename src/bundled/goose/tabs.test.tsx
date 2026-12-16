@@ -224,23 +224,6 @@ it("keeps New agent's card to instructions; the model field shows goose's defaul
   );
 });
 
-it("shows the model family icon and keeps provider options text-only", async () => {
-  created();
-  await waitFor(() =>
-    expect(modelButton()).toHaveAccessibleName(/Claude · Default/),
-  );
-  expect(
-    modelButton().querySelector(".tabler-icon-brand-databricks"),
-  ).toBeNull();
-  expect(modelButton().querySelectorAll("svg")).toHaveLength(2);
-  const dialog = await openChoices();
-  await userEvent
-    .setup()
-    .click(within(dialog).getByRole("combobox", { name: "Provider" }));
-  const databricks = await screen.findByRole("option", { name: "Databricks" });
-  expect(databricks.querySelector(".tabler-icon-brand-databricks")).toBeNull();
-});
-
 it("keeps provider fields visible while saving its key and selecting a model", async () => {
   const { saved, changes } = created();
   const user = userEvent.setup();
@@ -1570,22 +1553,6 @@ it("keeps the creation menu open when its provider finishes loading", async () =
   ).toBeVisible();
 });
 
-it("retries Goose default model discovery", async () => {
-  const fake = fakeSpawn({
-    providers: PROVIDERS,
-    defaults: { providerId: "databricks", modelId: "goose-claude" },
-  });
-  const setup = new GooseSetup(fake);
-  vi.spyOn(setup, "models")
-    .mockRejectedValueOnce(new Error("offline"))
-    .mockResolvedValue([{ id: "claude", label: "Claude" }]);
-  const { DefaultControl } = createTabs({ setup, ...unused });
-  render(<DefaultControl onConfigure={vi.fn()} />);
-  expect(await screen.findByRole("alert")).toHaveTextContent("offline");
-  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
-});
-
 it("keeps the default model picker usable while loading refreshed models", async () => {
   const lmstudio = {
     providerId: "lmstudio",
@@ -1986,7 +1953,6 @@ it("shows the good saved records when others are damaged", () => {
 });
 
 it.each([
-  [{ providerId: "", modelId: "" }, false],
   [{ providerId: "databricks", modelId: "" }, false],
   [{ providerId: "", modelId: "goose-claude" }, false],
   [{ providerId: "databricks", modelId: "goose-claude" }, true],

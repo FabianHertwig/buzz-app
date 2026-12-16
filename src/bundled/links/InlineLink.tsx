@@ -22,17 +22,13 @@ import {
   HashIcon,
   LockIcon,
 } from "../../shared/design-system/icons/index";
-import {
-  useContext,
-  useEffect,
-  type ComponentProps,
-  type ReactNode,
-} from "react";
+import { useContext, useEffect, type ReactNode } from "react";
 import {
   LinkLabelContext,
   LinkContentContext,
   LinkChannelKindContext,
   LinkAccessibleNameContext,
+  LinkCommunityOriginContext,
 } from "../../features/conversation/LinkLabelContext";
 import { buzzLinkKind } from "../../features/navigation/buzz-links";
 import styles from "../../shared/InlineReference.module.css";
@@ -100,7 +96,7 @@ export function githubSkillLabel(href: string): string | undefined {
   }
 }
 
-export function linkKind(href: string) {
+export function linkKind(href: string, communityOrigin?: string) {
   try {
     const url = new URL(href);
     if (url.protocol === "buzz:") {
@@ -108,6 +104,10 @@ export function linkKind(href: string) {
       return parseDocLink(href) ? "doc" : buzzLinkKind(href);
     }
     if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    if (url.protocol === "https:") {
+      const buzz = buzzLinkKind(href, communityOrigin);
+      if (buzz) return buzz;
+    }
     if (githubSkillLabel(href)) return "github";
     // Microsoft's OneDrive for Business host shape; ordinary SharePoint stays generic.
     if (/^[a-z0-9-]+-my\.sharepoint\.com$/.test(url.hostname))
@@ -162,24 +162,6 @@ const icons = {
   thread: ThreadIcon,
 };
 
-/** Anchor wrapper for the isolated lab; messages use LinkLabel in a host-owned anchor. */
-export function InlineLink({
-  href,
-  children,
-  ...props
-}: Omit<ComponentProps<"a">, "className" | "children"> & {
-  href: string;
-  children?: string;
-}) {
-  const kind = linkKind(href);
-  if (!kind) return <>{children ?? href}</>;
-  return (
-    <a {...props} href={href} className={styles.link} data-kind={kind}>
-      <LinkLabel href={href} label={children ?? href} />
-    </a>
-  );
-}
-
 export function LinkLabel({
   href,
   label = href,
@@ -193,7 +175,8 @@ export function LinkLabel({
   const contextualLabel = useContext(LinkLabelContext);
   const content = useContext(LinkContentContext);
   const channelKind = useContext(LinkChannelKindContext);
-  const destination = linkKind(href);
+  const communityOrigin = useContext(LinkCommunityOriginContext);
+  const destination = linkKind(href, communityOrigin);
   const kind =
     destination === "channel" && channelKind === "chat" ? "chat" : destination;
   if (kind && label === href && contextualLabel) label = contextualLabel;
@@ -216,7 +199,7 @@ export function LinkLabel({
   const rawDestination =
     label === href ||
     (kind !== null &&
-      linkKind(label) !== null &&
+      linkKind(label, communityOrigin) !== null &&
       new URL(label).href === new URL(href).href);
   const skill =
     rawDestination || label.trim().toLowerCase() === "skill.md"

@@ -19,6 +19,9 @@ mod enterprise_relay_url;
 mod federated_identity_config;
 #[path = "src/nsec_backup_config.rs"]
 mod nsec_backup_config;
+#[allow(dead_code)]
+#[path = "src/relay_policy.rs"]
+mod relay_policy;
 #[path = "src/update_channel_config.rs"]
 #[allow(dead_code)]
 mod update_channel_config;
@@ -29,6 +32,20 @@ fn main() {
         std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory"),
     );
     build_identity::configure_native_build(&root);
+    const POLICY: &str = "BUZZ_BUILD_RELAY_POLICY";
+    println!("cargo:rerun-if-env-changed={POLICY}");
+    let policy = match std::env::var(POLICY) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => panic!("BUZZ_BUILD_RELAY_POLICY must be valid UTF-8"),
+    };
+    relay_policy::RelayPolicy::parse(policy.as_deref()).unwrap_or_else(|error| panic!("{error}"));
+    if let Some(policy) = policy {
+        // Cargo directives occupy one line even when the input JSON is formatted.
+        let value: serde_json::Value =
+            serde_json::from_str(&policy).expect("Validated relay policy");
+        println!("cargo:rustc-env={POLICY}={value}");
+    }
     configure_nsec_backup();
     configure_federated_identity();
     configure_enterprise_auth();
@@ -84,6 +101,10 @@ fn main() {
             "huddle_close",
             "huddle_pcm",
             "huddle_touch",
+            "input_mute_start",
+            "input_mute_set",
+            "input_mute_stop",
+            "input_mute_device",
             "pairing_account",
             "pairing_start",
             "pairing_status",
@@ -123,6 +144,8 @@ fn main() {
             "federated_identity_cancel_sign_in",
             "federated_identity_sign_in_link",
             "federated_identity_sign_out",
+            "federated_identity_relink_candidates",
+            "federated_identity_relink_agents",
             "credential_pair_answer",
             "credential_pair_prompt",
             "credential_pairings_list",
@@ -150,6 +173,12 @@ fn main() {
             "relay_admin_request",
             "relay_admin_attachment",
             "relay_admin_save_attachment",
+            "webhook_gateway_discover",
+            "webhook_gateway_create_integration",
+            "webhook_gateway_put_integration",
+            "webhook_gateway_put_integration_secret",
+            "webhook_gateway_delete_integration",
+            "webhook_gateway_list_integrations",
             "relay_project_git",
             "relay_project_git_cancel",
             "relay_channel_sign",
@@ -166,7 +195,9 @@ fn main() {
             "relay_git_authorization",
             "relay_agent_log_proof",
             "relay_agent_observer",
+            "relay_agent_control",
             "relay_archive",
+            "seen_merge",
             "relay_agent_memories_read",
             "relay_agent_library",
             "relay_upload_begin",
@@ -185,6 +216,7 @@ fn main() {
             "media_lift_subject",
             "media_lift_subject_supported",
             "clipboard_write_text",
+            "clipboard_read_pasted_image",
             "draft_diagnostics_save",
             "web_inspector",
             "get_build_identity",
@@ -209,10 +241,19 @@ fn main() {
             "plugin_reload",
             "plugin_module",
             "plugin_recover",
+            "plugin_host_secret_status",
+            "plugin_host_secret_open_entry",
+            "plugin_host_secret_request_entry",
+            "plugin_host_secret_clear",
+            "plugin_host_secret_reset",
+            "plugin_host_secret_entry_context",
+            "plugin_host_secret_submit",
+            "plugin_host_secret_cancel",
             "plugin_host_run_command",
             "plugin_host_call_context",
             "plugin_host_request",
             "plugin_host_request_bytes",
+            "plugin_host_post_bytes",
             "plugin_host_read_page",
             "plugin_host_upload_bytes_once",
             "plugin_host_save_bytes",
@@ -249,6 +290,14 @@ fn main() {
             "plugin_host_read_file",
             "plugin_host_resolve_directory",
             "plugin_host_repository_folders",
+            "plugin_host_write_file",
+            "plugin_host_copy_file",
+            "plugin_host_remove_file",
+            "plugin_host_delete_private",
+            "plugin_host_link",
+            "plugin_host_read_link",
+            "plugin_host_list_entries",
+            "plugin_host_env_folder",
             "app_agent_list",
             "app_agent_set_protection",
             "app_agent_protection_defaults",
@@ -267,6 +316,11 @@ fn main() {
             "app_agent_join",
             "app_agent_forget",
             "app_agent_publish",
+            "app_agent_sign_message",
+            "app_agent_post_message",
+            "app_agent_dispatch_message",
+            "app_agent_control_decode",
+            "app_agent_control_answer",
             "app_agent_publish_profile",
             "app_agent_query",
             "app_agent_search_profiles",
@@ -278,13 +332,18 @@ fn main() {
             "app_agent_release",
             "agent_env_status",
             "agent_env_set",
+            "agent_mcp_env_status",
+            "agent_mcp_env_values",
+            "agent_mcp_env_set",
             "claude_api_key_status",
             "claude_api_key_set",
             "claude_api_key_clear",
             "jev_classifier_status",
             "jev_classifier_set_key",
             "jev_classifier_clear_key",
+            "jev_classifier_adopt",
             "app_agent_state_load",
+            "app_agent_take_page_recovery",
             "app_agent_state_set",
             "decide",
             "speech_connect",
@@ -292,6 +351,7 @@ fn main() {
             "notification_show",
             "notification_permission_state",
             "request_notification_access",
+            "open_notification_settings",
             "dock_permission",
             "unread_indicator_set",
             "keep_awake_set",
@@ -305,6 +365,8 @@ fn main() {
             "terminal_close",
             "terminal_close_owner",
             "update_restart",
+            "update_reserve_restart",
+            "update_release_restart",
             "update_channels",
             "update_channel_check",
             "browser_attach",
@@ -383,7 +445,7 @@ fn configure_federated_identity() {
     println!("cargo:rerun-if-env-changed=BUZZ_DEV_VIEWER");
     let local = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
         .join("../.env.local");
-    println!("cargo:rerun-if-changed={}", local.display());
+    build_env::watch_local_env(&local);
     let servers = federated_identity_servers(&local, |key| std::env::var(key).ok());
     if !servers.is_empty() {
         println!(
@@ -448,5 +510,24 @@ mod tests {
             let ids: Vec<_> = servers.iter().map(|config| config.id.as_str()).collect();
             assert_eq!(ids, fi, "{mode}");
         }
+    }
+
+    #[test]
+    fn federated_identity_servers_cover_added_and_opt_out_configs() {
+        let directory = tempfile::tempdir().unwrap();
+        let local = directory.path().join(".env.local");
+        let fixture = r#"{"version":1,"id":"ci-fi","identityOrigin":"https://identity.example.test","communityHosts":["relay.example.test"],"adapterBase":"https://identity.example.test/api/goose/nip-fa","apiBasePath":"/api/goose/"}"#;
+        let added = super::federated_identity_servers(&local, |key| match key {
+            super::FEDERATED_IDENTITY => Some(fixture.to_string()),
+            "BUZZ_BUILDERLAB_URL" => Some(String::new()),
+            _ => None,
+        });
+        let added_ids: Vec<_> = added.iter().map(|config| config.id.as_str()).collect();
+        assert_eq!(added_ids, ["ci-fi", "bb-public"]);
+
+        let opt_out = super::federated_identity_servers(&local, |key| {
+            (key == super::FEDERATED_IDENTITY).then(String::new)
+        });
+        assert!(opt_out.is_empty());
     }
 }

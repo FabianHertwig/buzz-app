@@ -1,18 +1,17 @@
 // The session files in an agent's Claude Code project directory, and where in
-// Buzz each was started, kept while the app runs. Claude Code owns the files;
-// nothing here writes them. A later look lists the directory again and
-// searches only the files new since.
-import { limited } from "../../features/agents/session-usage";
+// Buzz each was started. Claude Code owns the files; nothing here writes them.
+// What each file said is kept by its modification time, while the app runs
+// and, for usage reads, in the usage cache across restarts: a later look
+// lists the directory again and searches only the files changed since.
+import { limited, type UsageCache } from "../../features/agents/session-usage";
 import type { ClaudeNative } from "./native";
 import type { Digest } from "./usage";
 
-/** Minutes a changed-files listing looks back past the previous one, as
- * `find -mmin` counts whole minutes. */
-const LIST_SLACK_MINUTES = 2;
 /** Files one search names, under the app's 256 process arguments. */
 const SEARCH_FILES = 200;
 /** Searches run at once, across every project. */
 const SEARCHES = 8;
+const HARNESS = "claude-code";
 
 const searching = limited(SEARCHES);
 
@@ -27,13 +26,15 @@ export type Start = Readonly<{
 
 /** One Claude Code project directory as the app's earlier reads left it. */
 export type Project = {
-  /** When the latest listing of its files started; a file changed after it
-   * is read again. */
-  listedAt: number;
-  /** The listing under way, which reads made meanwhile share. */
-  listing?: Promise<void> | undefined;
-  /** Every file the latest listing found. */
-  paths: ReadonlySet<string>;
+  /** The listing under way, which reads made meanwhile share, the time it
+   * searches from, and the usage caches of those reads, which what it searches
+   * is saved to. */
+  listing?:
+    | { done: Promise<void>; since: number; caches: Set<UsageCache> }
+    | undefined;
+  /** Each file's modification time when its start or digest was found. A
+   * file the directory no longer has stays while its digest is kept. */
+  files: Map<string, number>;
   /** Each session's subagent transcripts, by path. */
   subagents: ReadonlyMap<string, readonly string[]>;
   /** Where each session file's first prompt says it was started. */
@@ -45,18 +46,80 @@ export type Project = {
    * in neither `starts` nor `unstarted` and are searched again next time. */
   incomplete?: Error | undefined;
   /** Each file's usage digest by path, undefined when it is gone; dropped
-   * here when a listing finds the file changed or gone. */
+   * here when a listing finds the file changed. */
   digests: Map<string, Promise<Digest | undefined>>;
+  /** The digests read, which outlive their files: Claude Code deletes old
+   * transcripts, not the usage they record. */
+  kept: Map<string, Digest>;
+  /** The usage caches already restored from. */
+  restored: WeakMap<UsageCache, Promise<void>>;
 };
+/** What the usage cache keeps of a file: where it was started (null when
+ * Buzz did not start it, absent before it is searched) and its digest. */
+type Saved = Readonly<{ start?: Start | null; digest?: Digest }>;
 /** Per host, so a plugin that reloads starts over. */
 const cache = new WeakMap<ClaudeNative, Map<string, Project>>();
 
 const projectDir = (project: string) => `~/.claude/projects/${project}`;
 
-/** The project's `.jsonl` files, subagents' included, changed in the last
- * `minutes` when given. */
-const list = (native: ClaudeNative, project: string, minutes?: number) =>
-  native.list(projectDir(project), minutes);
+/** Saves what is known of the file at `path` to `caches`. */
+function save(
+  state: Project,
+  project: string,
+  path: string,
+  caches: Iterable<UsageCache>,
+) {
+  const stamp = state.files.get(path);
+  if (stamp === undefined) return;
+  const start = state.starts.get(path);
+  const digest = state.kept.get(path);
+  const saved: Saved = {
+    ...(start ? { start } : state.unstarted.has(path) ? { start: null } : {}),
+    ...(digest ? { digest } : {}),
+  };
+  for (const usage of caches)
+    usage.save(HARNESS, `${project}/${path}`, String(stamp), saved);
+}
+
+/** Keeps the digest `pending` gives the file at `path`, unless the file
+ * changed while it was read. */
+export function keep(
+  state: Project,
+  project: string,
+  path: string,
+  pending: Promise<Digest | undefined>,
+  usage?: UsageCache,
+) {
+  void pending.then(
+    (digest) => {
+      if (!digest || state.digests.get(path) !== pending) return;
+      state.kept.set(path, digest);
+      if (usage) save(state, project, path, [usage]);
+    },
+    () => {},
+  );
+}
+
+/** Fills in, between listings, what `usage` kept that `state` does not
+ * know; what it knows of a file at another time stays. */
+async function restore(state: Project, project: string, usage: UsageCache) {
+  const saved = await usage.load<Saved>(HARNESS, `${project}/`);
+  while (state.listing) await state.listing.done.catch(() => {});
+  for (const [key, { stamp, value }] of saved) {
+    const path = key.slice(project.length + 1);
+    const at = Number(stamp);
+    if ((state.files.get(path) ?? at) !== at) continue;
+    state.files.set(path, at);
+    if (!state.starts.has(path) && !state.unstarted.has(path)) {
+      if (value.start) state.starts.set(path, value.start);
+      else if (value.start === null) state.unstarted.add(path);
+    }
+    if (value.digest && !state.digests.has(path)) {
+      state.kept.set(path, value.digest);
+      state.digests.set(path, Promise.resolve(value.digest));
+    }
+  }
+}
 
 const FIELD =
   /^([^/]+\.jsonl):(Session scope|Channel|Thread root|Agent): (.*)$/;
@@ -129,53 +192,47 @@ async function search(
     : undefined;
 }
 
-/** Brings `state` up to date with the project's files: the digests of files
- * changed, gone or new since its last listing are dropped, and new session
- * files are searched for where they were started. */
-async function refresh(native: ClaudeNative, project: string, state: Project) {
-  const startedAt = Date.now();
-  // After a clock set back, file ages say nothing about the last listing:
-  // everything is read and searched again.
-  const fresh = !state.listedAt || startedAt < state.listedAt;
-  if (fresh) {
-    state.digests.clear();
-    state.starts.clear();
-    state.unstarted.clear();
+/** Brings `state` up to date with the project's files: what is known of
+ * files changed or gone since is dropped, but for kept digests, and the session
+ * files changed or new since `since` are searched for where they were
+ * started. Older ones are left unsearched, for a read from earlier. */
+async function refresh(
+  native: ClaudeNative,
+  project: string,
+  state: Project,
+  since: number,
+  caches: Iterable<UsageCache>,
+) {
+  const listed = await native.list(projectDir(project));
+  for (const [path, at] of state.files) {
+    if (listed.get(path) === at) continue;
+    if (!listed.has(path) && state.kept.has(path)) continue;
+    state.files.delete(path);
+    state.starts.delete(path);
+    state.unstarted.delete(path);
+    state.digests.delete(path);
+    state.kept.delete(path);
   }
-  const [all, changed] = await Promise.all([
-    list(native, project),
-    fresh
-      ? []
-      : list(
-          native,
-          project,
-          Math.ceil((startedAt - state.listedAt) / 60_000) + LIST_SLACK_MINUTES,
-        ),
-  ]);
-  const paths = new Set(all);
-  const recent = new Set(changed);
-  // A digest holds while its file is listed, unchanged, both times.
-  for (const path of state.digests.keys())
-    if (recent.has(path) || !paths.has(path) || !state.paths.has(path))
-      state.digests.delete(path);
+  for (const [path, at] of listed) state.files.set(path, at);
   const subagents = new Map<string, string[]>();
-  for (const path of paths) {
+  for (const path of state.files.keys()) {
     const match = /^([\w-]+)\/subagents\/[^/]+\.jsonl$/.exec(path);
     if (match?.[1])
       subagents.set(match[1], [...(subagents.get(match[1]) ?? []), path]);
   }
-  const sessions = [...paths].filter((path) => /^[^/]+\.jsonl$/.test(path));
-  for (const name of [...state.starts.keys(), ...state.unstarted])
-    if (!paths.has(name)) {
-      state.starts.delete(name);
-      state.unstarted.delete(name);
-    }
-  // A file still being written may not have its first prompt yet, or only
-  // part of it.
-  const unsearched = sessions.filter(
-    (name) =>
-      recent.has(name) ||
-      (!state.starts.has(name) && !state.unstarted.has(name)),
+  // A session written to since, or one of its subagents.
+  const recent = (name: string, at: number) =>
+    at >= since ||
+    (subagents.get(name.slice(0, -".jsonl".length)) ?? []).some(
+      (path) => (listed.get(path) ?? -Infinity) >= since,
+    );
+  const unsearched = [...listed].flatMap(([name, at]) =>
+    /^[^/]+\.jsonl$/.test(name) &&
+    recent(name, at) &&
+    !state.starts.has(name) &&
+    !state.unstarted.has(name)
+      ? [name]
+      : [],
   );
   // In parallel: one search takes a core, and the first reads every file.
   const size = Math.max(
@@ -191,35 +248,63 @@ async function refresh(native: ClaudeNative, project: string, state: Project) {
       searching(() => search(native, project, state, batch)),
     ),
   );
+  for (const name of unsearched) save(state, project, name, caches);
   state.incomplete = failures.find(Boolean);
-  state.paths = paths;
   state.subagents = subagents;
-  state.listedAt = startedAt;
 }
 
-/** The project directory's files as listed now. Reads made together share
- * one listing; files changed while it ran are listed next time. A session file
- * it could not search leaves `incomplete` set; each reader decides whether
- * what it did find will do. */
-export async function readProject(native: ClaudeNative, project: string) {
+/** The project directory's files as listed now, its session files changed
+ * since `since` searched. Reads made together share one listing; files changed
+ * while it ran are listed next time. A session file it could not search leaves
+ * `incomplete` set; each reader decides whether what it did find will do. A
+ * `usage` cache is restored from once, and what the listings it shares
+ * search is saved to it. */
+export async function readProject(
+  native: ClaudeNative,
+  project: string,
+  { since = -Infinity, usage }: { since?: number; usage?: UsageCache } = {},
+) {
   const projects = cache.get(native) ?? new Map<string, Project>();
   cache.set(native, projects);
   let state = projects.get(project);
   if (!state) {
     state = {
-      listedAt: 0,
-      paths: new Set(),
+      files: new Map(),
       subagents: new Map(),
       starts: new Map(),
       unstarted: new Set(),
       digests: new Map(),
+      kept: new Map(),
+      restored: new WeakMap(),
     };
     projects.set(project, state);
   }
   const current = state;
-  current.listing ??= refresh(native, project, current).finally(() => {
-    current.listing = undefined;
-  });
-  await current.listing;
+  if (usage) {
+    // Every read with this cache waits for its one restore.
+    const restoring =
+      current.restored.get(usage) ?? restore(current, project, usage);
+    current.restored.set(usage, restoring);
+    await restoring;
+  }
+  // A listing under way that searched from later is followed by one from
+  // `since`.
+  let joined: NonNullable<Project["listing"]>;
+  do {
+    if (!current.listing) {
+      const caches = new Set<UsageCache>();
+      const listing: NonNullable<Project["listing"]> = {
+        since,
+        caches,
+        done: refresh(native, project, current, since, caches).finally(() => {
+          if (current.listing === listing) current.listing = undefined;
+        }),
+      };
+      current.listing = listing;
+    }
+    joined = current.listing;
+    if (usage) joined.caches.add(usage);
+    await joined.done;
+  } while (joined.since > since);
   return current;
 }

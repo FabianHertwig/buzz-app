@@ -1,9 +1,11 @@
 import type { Communities } from "../communities/service";
 import { communityDestination } from "../communities/destination";
 import type { RelayData } from "../relay/service";
+import type { ChannelSummary } from "../relay/contracts";
 import type { RelaySession } from "../relay/session";
 import { viewerMember } from "../relay/membership";
 import { rowUnread } from "../relay/unread";
+import type { ReadTarget } from "../relay/read-state-model";
 import type { OpenTarget } from "../navigation/targets";
 
 /** Notification gates: only conversations they allow count as unread. */
@@ -31,81 +33,182 @@ export function observeCommunityUnread(
   communityOrigin: string,
   publish: (state: CommunityUnread | undefined, sampled?: boolean) => void,
   gates?: UnreadGates,
-  known = false,
+  {
+    known = false,
+    excludeMuted = false,
+  }: Readonly<{
+    known?: boolean;
+    /** The Dock dot excludes muted rows, even those marked unread. */
+    excludeMuted?: boolean;
+  }> = {},
 ) {
   let closed = false;
-  const channels = new Map<string, () => void>();
+  type Watch = {
+    id: string;
+    stop: () => void;
+    target: ReadTarget;
+    unread: boolean;
+    attention: number;
+    observed: boolean;
+    unsampled: boolean;
+    stale: boolean;
+  };
+  const channels = new Map<string, Watch>();
+  let watches: Watch[] = [];
   const dms = new Set<string>();
   const scope = { viewer, communityOrigin };
+  let mutedList: readonly string[] | undefined;
+  let muted: ReadonlySet<string> = new Set();
+  // Each watch holds its own contribution, so one channel's change adjusts the
+  // totals instead of walking every channel. `current` is false while a watch's
+  // contribution may predate a change that notified no channel (mutes, DMs,
+  // connection state); the next full pass settles it.
+  let unreadCount = 0;
+  let attentionTotal = 0;
+  let observedCount = 0;
+  let unsampledCount = 0;
+  let staleCount = 0;
+  let current = false;
+  const recount = (watch: Watch) => {
+    const snapshot = session.unread.snapshot(watch.target);
+    const stale = known && snapshot.freshness === "stale";
+    const counted = !stale && (!known || snapshot.coverage === "observed");
+    const unread =
+      counted &&
+      !(excludeMuted && muted.has(watch.id)) &&
+      rowUnread(snapshot, dms.has(watch.id), muted.has(watch.id));
+    const attention = counted
+      ? ((snapshot.row ?? snapshot).attentionCount ?? 0)
+      : 0;
+    const observed = known && counted;
+    const unsampled = observed && !snapshot.sampled;
+    if (watch.unread !== unread) unreadCount += unread ? 1 : -1;
+    attentionTotal += attention - watch.attention;
+    if (watch.observed !== observed) observedCount += observed ? 1 : -1;
+    if (watch.unsampled !== unsampled) unsampledCount += unsampled ? 1 : -1;
+    if (watch.stale !== stale) staleCount += stale ? 1 : -1;
+    watch.unread = unread;
+    watch.attention = attention;
+    watch.observed = observed;
+    watch.unsampled = unsampled;
+    watch.stale = stale;
+  };
+  const uncount = (watch: Watch) => {
+    if (watch.unread) unreadCount--;
+    attentionTotal -= watch.attention;
+    if (watch.observed) observedCount--;
+    if (watch.unsampled) unsampledCount--;
+    if (watch.stale) staleCount--;
+  };
+  const unavailable = (status: string) =>
+    (status !== "ready" && status !== "unsupported") ||
+    (known && session.live.snapshot().status !== "connected");
+  const emit = () => {
+    if (known && (staleCount || !observedCount)) return publish(undefined);
+    publish(
+      { unread: unreadCount > 0, attention: attentionTotal },
+      known && !unsampledCount,
+    );
+  };
   const changed = () => {
     if (closed) return;
     const preferences = session.sidebarPreferences.snapshot();
-    if (preferences.status !== "ready" && preferences.status !== "unsupported")
+    if (unavailable(preferences.status)) {
+      current = false;
       return publish(undefined);
-    if (known && session.live.snapshot().status !== "connected")
-      return publish(undefined);
-    const muted = new Set(preferences.data?.muted ?? []);
-    let unread = false;
-    let attention = 0;
-    let observed = 0;
-    let sampled = true;
-    for (const channelId of channels.keys()) {
-      const snapshot = session.unread.snapshot({ kind: "channel", channelId });
-      if (known) {
-        if (snapshot.freshness === "stale") return publish(undefined);
-        if (snapshot.coverage !== "observed") continue;
-        observed++;
-        if (!snapshot.sampled) sampled = false;
-      }
-      // Count what the channel's sidebar row shows.
-      if (rowUnread(snapshot, dms.has(channelId), muted.has(channelId)))
-        unread = true;
-      attention += (snapshot.row ?? snapshot).attentionCount ?? 0;
     }
-    if (known && !observed) return publish(undefined);
-    publish({ unread, attention }, known && sampled);
+    if (preferences.data?.muted !== mutedList) {
+      mutedList = preferences.data?.muted;
+      muted = new Set(mutedList ?? []);
+    }
+    for (let i = 0; i < watches.length; i++) recount(watches[i] as Watch);
+    current = true;
+    emit();
+  };
+  const channelChanged = (watch: Watch) => {
+    if (closed || channels.get(watch.id) !== watch) return;
+    const preferences = session.sidebarPreferences.snapshot();
+    if (
+      !current ||
+      unavailable(preferences.status) ||
+      preferences.data?.muted !== mutedList
+    )
+      return changed();
+    recount(watch);
+    emit();
+  };
+  // A roster publishes on every message, but only the changed row is a new
+  // object, so the rest keep their row checks. Plugin gates are live
+  // callbacks, so they are asked on every pass.
+  const rowEligibility = new WeakMap<ChannelSummary, boolean>();
+  const eligible = (channel: ChannelSummary) => {
+    let row = rowEligibility.get(channel);
+    if (row === undefined) {
+      row =
+        !channel.huddle &&
+        !channel.metadataPending &&
+        !channel.archived &&
+        (channel.channelType === "dm" || !channel.hidden) &&
+        viewerMember(channel, viewer);
+      rowEligibility.set(channel, row);
+    }
+    return (
+      row &&
+      (!gates ||
+        gates.allows({
+          version: 1,
+          kind: "conversation",
+          scope,
+          channelId: channel.id,
+        }))
+    );
   };
   const roster = () => {
     if (closed) return;
-    const ids = new Set(
-      session.channels
-        .list()
-        .channels.filter(
-          (channel) =>
-            !channel.huddle &&
-            !channel.metadataPending &&
-            !channel.archived &&
-            (channel.channelType === "dm" || !channel.hidden) &&
-            viewerMember(channel, viewer) &&
-            (!gates ||
-              gates.allows({
-                version: 1,
-                kind: "conversation",
-                scope,
-                channelId: channel.id,
-              })),
-        )
-        .map((channel) => {
-          if (channel.channelType === "dm") dms.add(channel.id);
-          else dms.delete(channel.id);
-          return channel.id;
-        }),
-    );
-    for (const [id, stop] of channels) {
+    const ids = new Set<string>();
+    let dmsChanged = false;
+    for (const channel of session.channels.list().channels) {
+      if (!eligible(channel)) continue;
+      if (channel.channelType === "dm") {
+        if (!dms.has(channel.id)) {
+          dms.add(channel.id);
+          dmsChanged = true;
+        }
+      } else if (dms.delete(channel.id)) dmsChanged = true;
+      ids.add(channel.id);
+    }
+    let membership = false;
+    for (const [id, watch] of channels) {
       if (ids.has(id)) continue;
-      stop();
+      watch.stop();
+      uncount(watch);
       channels.delete(id);
+      membership = true;
     }
     for (const channelId of ids)
-      if (!channels.has(channelId))
-        channels.set(
-          channelId,
-          session.unread.subscribe({ kind: "channel", channelId }, changed),
+      if (!channels.has(channelId)) {
+        const target: ReadTarget = { kind: "channel", channelId };
+        const watch: Watch = {
+          id: channelId,
+          stop: () => {},
+          target,
+          unread: false,
+          attention: 0,
+          observed: false,
+          unsampled: false,
+          stale: false,
+        };
+        watch.stop = session.unread.subscribe(target, () =>
+          channelChanged(watch),
         );
-    changed();
+        channels.set(channelId, watch);
+        membership = true;
+      }
+    if (membership) watches = [...channels.values()];
+    if (membership || dmsChanged || !current) changed();
   };
   const stopPreferences = session.sidebarPreferences.subscribe(changed);
-  const stopRoster = session.channels.subscribeList(roster);
+  const stopRoster = session.channels.subscribeList(roster, { traffic: false });
   const stopGates = gates?.subscribe(roster) ?? (() => {});
   const stopLive = known ? session.live.subscribe(changed) : () => {};
   roster();
@@ -116,8 +219,9 @@ export function observeCommunityUnread(
     stopRoster();
     stopGates();
     stopLive();
-    for (const stop of channels.values()) stop();
+    for (const { stop } of channels.values()) stop();
     channels.clear();
+    watches = [];
   };
 }
 
@@ -148,7 +252,7 @@ function repairOnRoster(
       .catch(() => {})
       .then(repaired);
   };
-  stop = session.channels.subscribeList(check);
+  stop = session.channels.subscribeList(check, { traffic: false });
   check();
   return () => stop();
 }
@@ -257,7 +361,7 @@ export function createCommunityUnreads(
         communityDestination(id).url,
         (state, complete) => set(id, state, complete),
         gates,
-        true,
+        { known: true },
       );
     }
   };

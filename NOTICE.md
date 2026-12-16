@@ -24,10 +24,10 @@ The shell palette and proportions are adapted from the supplied Buzz screenshots
 
 `public/bestie.png` is the snake portrait supplied by the user for the shell.
 
-`public/shell-gradient.png` is the background image supplied by Wes for the bento
-shell on 2026-09-09 (SHA-256
-`618ce821eaea22dd30bddb0c2a933284f0a49f6b4f0cefff5ae0b51e2b3ea651`).
-The repeating dots are drawn in CSS, not baked into the image.
+`tests/fixtures/attachment-media/portrait.png` (formerly `public/shell-gradient.png`,
+SHA-256 `618ce821eaea22dd30bddb0c2a933284f0a49f6b4f0cefff5ae0b51e2b3ea651`) was
+originally supplied by Wes on 2026-09-09 as a shell background and is now retained
+only as a portrait-aspect (`564×1002`) test fixture.
 
 The Emoji Mart picker configuration and search-input focus/correction behavior in
 `src/features/messages/emoji-mart.ts` are adapted from Block Buzz
@@ -88,14 +88,6 @@ brand kit (https://cdn.openai.com/brand/openai-logos.zip,
 `SVGs/OAI_OpenAI-Blossom_Black.svg`) to identify OpenAI's Codex harness. This
 app changes the fill to `currentColor` and crops the viewBox to the mark.
 OpenAI and the Blossom logo are trademarks of OpenAI.
-
-Hermes Agent: the bundled `icons/hermes.png` is reused unchanged from Block Buzz's
-`desktop/public/harness-logos/hermes.png`. Its upstream is
-[NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent), revision
-`6ad632b`, `website/static/img/logo.png`, MIT © 2025 Nous Research. Old Buzz
-cropped the border, padded it to square, resized to 64×64 and quantised it to
-16 colours. The MIT license terms above also apply to this artwork, with the
-Nous Research copyright notice.
 
 Builderlab: the Builderlab Event 2026 mark was supplied by Taylor Ho as native
 Figma SVG exports on October 29, 2026. Builderlab is a mark of Block, Inc.

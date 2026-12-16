@@ -6,7 +6,7 @@ import { usageOn } from "../../features/agents/standalone-sessions";
 // conversation. Pi answers with the in-process Buzz tools.
 import { isTauri } from "@tauri-apps/api/core";
 import { pubkeyOf } from "../../features/agents/membership";
-import { ownerReads, readyOwnerReads } from "../../features/agents/reads";
+import { ownerReads, readyAgentReads } from "../../features/agents/reads";
 import { repositoriesContext } from "../../features/communities/repositories";
 import type { PluginModule } from "../../plugins/api";
 import { PiLogoIcon } from "../../shared/design-system/icons";
@@ -58,7 +58,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
     // providers, as the runner sends every turn without the gateway.
     upstreamFor(HARNESS) ? GATEWAY_SEAM : undefined,
     (agent, signal, channelId, what) =>
-      readyOwnerReads(
+      readyAgentReads(
         agents.relay(agent.key),
         agent,
         signal,
@@ -198,6 +198,14 @@ export const apply: PluginModule["apply"] = (ctx) => {
       return runtime.workspaceFile(agent, path);
     },
     timeoutMs: HANDOVER_MS,
+    // Pi has no MCP servers of its own: its host runs the agent's, and
+    // starts a changed list as the agent's next turn opens.
+    mcpServers: {
+      transports: ["stdio", "http"],
+      label: "Pi",
+      note: "Pi picks up changes to these servers on its next message.",
+      inherited: async () => ({ servers: [] }),
+    },
     // Memberships whose gateway enables Pi route through it; none do while
     // this build has no gateway descriptor.
     gateway: { harness: HARNESS },

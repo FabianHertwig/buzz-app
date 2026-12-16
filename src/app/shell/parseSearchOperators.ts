@@ -93,7 +93,7 @@ export const CHANNEL_PROMPT_RE = new RegExp(
 export const FLAG_PROMPT_RE = /(?:^|\s)(is|has):([^\s]*)$/gi;
 /** The typed `operator:` tokens of `kind`, to drop when a chip replaces them. */
 export const operatorTokenRe = (kind: string) =>
-  new RegExp(String.raw`"[^"]*"?|(^|\s)${kind}:${GAP}\S*`, "gi");
+  new RegExp(String.raw`"[^"]*"?|(^|\s)${kind}:${GAP}\S+`, "gi");
 
 const MONTHS = [
   "january",

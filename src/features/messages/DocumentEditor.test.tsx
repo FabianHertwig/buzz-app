@@ -142,14 +142,10 @@ it("shows CommonMark soft breaks as spaces in rich mode", () => {
   ).toBe("First Second");
 });
 
-it("omits Spoiler from the document formatting controls", () => {
-  mount();
-  expect(screen.queryByRole("button", { name: "Spoiler" })).toBeNull();
-});
-
 it("ignores document spoiler commands while retaining literal pipe source", () => {
   const value = "Keep ||literal|| source";
   const h = mount({}, { initialValue: value });
+  expect(screen.queryByRole("button", { name: "Spoiler" })).toBeNull();
   const input = screen.getByRole("textbox", {
     name: "Document body",
   }) as ComposerInputElement;
@@ -204,8 +200,8 @@ it.each([15999, 16001])(
 );
 
 it("caps rich edits at the decoder ceiling while preserving the source budget", () => {
-  const body = "x".repeat(99_990);
-  const h = mount({ maxLength: 120_000 }, { initialValue: `**${body}**` });
+  const body = "x".repeat(262_134);
+  const h = mount({ maxLength: 300_000 }, { initialValue: `**${body}**` });
   const input = screen.getByRole("textbox", {
     name: "Document body",
   }) as ComposerInputElement;
@@ -220,11 +216,31 @@ it("caps rich edits at the decoder ceiling while preserving the source budget", 
   expect(h.change).toHaveBeenLastCalledWith(accepted);
   act(() => input.insertText("!"));
   expect(h.change).toHaveBeenCalledTimes(1);
-  h.rerender({ maxLength: 120_000, source: true });
+  h.rerender({ maxLength: 300_000, source: true });
   const source = screen.getByRole("textbox", { name: "Markdown" });
   expect(source).toHaveValue(accepted);
   fireEvent.change(source, { target: { value: `${accepted}\n\nRaw source` } });
   expect(h.change).toHaveBeenLastCalledWith(`${accepted}\n\nRaw source`);
+});
+
+it("lists every whole paragraph or line a document selection touches", () => {
+  const h = mount({}, { initialValue: "Alpha one\\\nBeta two\n\nGamma" });
+  const input = screen.getByRole("textbox", {
+    name: "Document body",
+  }) as ComposerInputElement;
+  act(() => {
+    input.focus();
+    input.setSelectionRange(3, 21);
+    input.toggleFormat("bullet_list");
+  });
+  expect(h.change).toHaveBeenLastCalledWith("- Alpha one\n- Beta two\n- Gamma");
+  act(() => {
+    input.setSelectionRange(12, 13);
+    input.toggleFormat("bullet_list");
+  });
+  expect(h.change).toHaveBeenLastCalledWith(
+    "- Alpha one\n\nBeta two\n\n- Gamma",
+  );
 });
 
 it("keeps quoted paragraphs when editing outside their quote", () => {
@@ -745,23 +761,102 @@ it.each(
   },
 );
 
-it.each(
-  [
-    {
-      name: "task list",
-      source: "- [x] a\n- [ ] b\n- [ ] c",
-      selection: "a\n- [ ] b",
-    },
-    {
-      name: "table body rows",
-      source:
-        "| Column | Value |\n| --- | --- |\n| A | B |\n| C | D |\n| E | F |",
-      selection: "| A | B |\n| C | D |",
-    },
-  ].flatMap((sample) => [true, false].map((rich) => ({ ...sample, rich }))),
-)(
-  "preserves a partial $name selection through the document clipboard (rich=$rich)",
-  ({ source, selection, rich }) => {
+it("pastes an external table into a document as a table", () => {
+  const h = mount({}, { initialValue: "Paste here" });
+  const destination = richInput();
+  selectText(destination);
+  pasteDocument(
+    destination,
+    "Run\tTime\nFast\t2:30",
+    "<table><tr><th>Run</th><th>Time</th></tr><tr><td><b>Fast</b></td><td>2:30</td></tr></table>",
+  );
+  h.rerender({ source: true });
+  expect(screen.getByRole("textbox", { name: "Markdown" })).toHaveValue(
+    "| **Run** | **Time** |\n| --- | --- |\n| **Fast** | 2:30 |",
+  );
+});
+
+it.each([true, false])(
+  "preserves selected tasks and their states through the document clipboard (rich=%s)",
+  (rich) => {
+    const selected = "- [x] First\n- [ ] Second";
+    const source = `${selected}\n- [ ] Third`;
+    const h = mount({}, { initialValue: source });
+    const copied = copySelection(richInput(), 0, "First\nSecond".length);
+    expect(copied.text).toBe(selected);
+    const destination = replaceMarkdown(
+      h,
+      "- [ ] Other\n- [x] Second\n- [ ] Third",
+    );
+    selectText(destination, 0, "Other\nSecond".length);
+    pasteDocument(destination, copied.text, rich ? copied.html : "");
+    h.rerender({ source: true });
+    expect(screen.getByRole("textbox", { name: "Markdown" })).toHaveValue(
+      source,
+    );
+  },
+);
+
+it("copies nested list items without copying their unselected parent task", () => {
+  const children = "Parent\nChild one\nChild two";
+  const start = children.indexOf("Child one") + 1;
+  const plain = "- Parent\n  - Child one\n  - Child two";
+  const h = mount({}, { initialValue: plain });
+  const expected = copySelection(richInput(), start, children.length);
+  const task = replaceMarkdown(h, plain.replace("- Parent", "- [x] Parent"));
+  expect(copySelection(task, start, children.length)).toEqual(expected);
+});
+
+it.each([
+  ["Done", 4, "Task"],
+  ["DoneNext", 4, "Next"],
+] as const)(
+  "starts a new unchecked task when splitting %s",
+  (value, caret, next) => {
+    const h = mount({}, { initialValue: `- [x] ${value}` });
+    selectText(richInput(), caret, caret);
+    fireEvent.keyDown(richInput(), { key: "Enter" });
+    expect(screen.getByRole("checkbox", { name: "Done" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: next })).not.toBeChecked();
+    const markdown: string = h.change.mock.lastCall?.[0];
+    expect(markdown).toBeDefined();
+    cleanup();
+    mount({}, { initialValue: markdown });
+    expect(screen.getByRole("checkbox", { name: "Done" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: next })).not.toBeChecked();
+  },
+);
+
+it("keeps the original task checked when inserting a task above it", () => {
+  const h = mount({}, { initialValue: "- [x] Done" });
+  selectText(richInput(), 0, 0);
+  fireEvent.keyDown(richInput(), { key: "Enter" });
+  expect(screen.getByRole("checkbox", { name: "Done" })).toBeChecked();
+  expect(screen.getByRole("checkbox", { name: "Task" })).not.toBeChecked();
+  const markdown: string = h.change.mock.lastCall?.[0];
+  expect(markdown).toBe("- [ ] &nbsp;\n- [x] Done");
+  cleanup();
+  mount({}, { initialValue: markdown });
+  expect(screen.getByRole("checkbox", { name: "Done" })).toBeChecked();
+  expect(screen.getByRole("checkbox", { name: "Task" })).not.toBeChecked();
+});
+
+it("disables task checkboxes while the document editor is disabled", () => {
+  const h = mount({}, { initialValue: "- [ ] Draft" });
+  const checkbox = screen.getByRole("checkbox", { name: "Draft" });
+  expect(checkbox).toBeEnabled();
+  h.rerender({ disabled: true });
+  expect(checkbox).toBeDisabled();
+  h.rerender({ disabled: false });
+  expect(checkbox).toBeEnabled();
+});
+
+it.each([true, false])(
+  "preserves selected table rows through the document clipboard (rich=%s)",
+  (rich) => {
+    const source =
+      "| Column | Value |\n| --- | --- |\n| A | B |\n| C | D |\n| E | F |";
+    const selection = "| A | B |\n| C | D |";
     const h = mount({}, { initialValue: source });
     const start = source.indexOf(selection);
     const end = start + selection.length;

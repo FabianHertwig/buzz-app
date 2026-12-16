@@ -9,6 +9,8 @@
 // of the plugin reaches authentication only through its exports: keep their
 // names and shapes when changing it. The optional ClaudeAuth.Settings surface
 // belongs to this authentication method; other implementations may omit it.
+// Which of a turn's errors are about credentials is not this file's to say
+// (`turn-errors.ts`): it says only how they are recovered (`turnRecovery`).
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { type ComponentType, type ReactNode, useEffect, useState } from "react";
 import { ClaudeSettings, type ClaudeConnection } from "./ClaudeSettings";
@@ -19,6 +21,11 @@ import { ENV, type Spawn } from "./claude";
 import type { ClaudeNative } from "./native";
 import { PROCESS_LIMIT } from "./sessions";
 import type { ClaudeSetup } from "./setup";
+import {
+  type ClaudeTurnRecovery,
+  explainClaudeTurnError,
+  REJECTED,
+} from "./turn-errors";
 
 const NO_KEY =
   "Claude needs an Anthropic API key. Add one in Settings → Claude.";
@@ -41,7 +48,12 @@ type Env = Readonly<Record<string, string | null>>;
 
 /** How long `claude auth status` may take; it reads only local settings. */
 const STATUS_TIMEOUT_MS = 15_000;
-type Connection = Readonly<{ account?: string }>;
+type Connection = Readonly<{
+  account?: string;
+  /** Which sign-in the person's own setup has, when Claude says: a new one
+   * changes it, though an expired one still reads as signed in. */
+  login?: string;
+}>;
 
 /** The person's own Claude setup, which works without Buzz's key: what
  * `claude auth status` finds in `~/.claude`, its settings and the app's
@@ -67,10 +79,18 @@ async function ownConnection(spawn: Spawn): Promise<Connection | undefined> {
     clearTimeout(timer);
   }
   // Signed out exits 1, still with its JSON.
-  const status = JSON.parse(stdout) as { loggedIn?: unknown } | null;
+  const status = JSON.parse(stdout) as {
+    loggedIn?: unknown;
+    authMethod?: unknown;
+    loginExpiresAt?: unknown;
+  } | null;
   if (!status || typeof status !== "object")
     throw new Error("Claude did not report its setup");
-  return status.loggedIn === true ? {} : undefined;
+  if (status.loggedIn !== true) return undefined;
+  const { authMethod, loginExpiresAt } = status;
+  return typeof loginExpiresAt === "string"
+    ? { login: `${String(authMethod)} ${loginExpiresAt}` }
+    : {};
 }
 
 /** The native store never returns saved credentials to setup or Settings.
@@ -110,7 +130,9 @@ export class ClaudeAuth {
   readonly attentionLabel = "Add Claude API key";
   /** Ends "Claude 2.1.0 …" while Claude cannot run. */
   readonly needs = "needs an Anthropic API key";
-  /** An interactive sign-in setup runs as its step, when there is one. */
+  /** An interactive sign-in setup runs as its step, when there is one. It
+   * must reject unless the person ended up signed in: setup reports one that
+   * resolves as a success and starts running sessions again for it. */
   readonly signIn: ((step: Step) => Promise<void>) | undefined = undefined;
   private saved: Promise<boolean> | undefined;
   /** The person's own setup, asked once until checked again. */
@@ -119,6 +141,8 @@ export class ClaudeAuth {
    * one has. */
   private owned: boolean | undefined;
   private readonly listeners = new Set<() => void>();
+  /** Told when a key is saved, which may let failed turns carry on. */
+  private readonly saves = new Set<() => void>();
 
   private readonly store;
 
@@ -147,6 +171,28 @@ export class ClaudeAuth {
         connection={connection}
       />
     );
+  }
+
+  /** Told when a key is saved: unlike `subscribe`, never when one is
+   * cleared or the person's own setup goes. */
+  onSaved(listener: () => void) {
+    this.saves.add(listener);
+    return () => void this.saves.delete(listener);
+  }
+
+  /** Asks Claude which sign-in the person's own setup has: undefined when
+   * it has none, or one that has expired by its own account; otherwise a
+   * value a new sign-in changes. Rejects when Claude can't say. Its own
+   * probe, so it never changes what launches and checks were told. */
+  async login(): Promise<string | undefined> {
+    if (!this.spawn) return undefined;
+    const own = await ownConnection(this.spawn);
+    // A setup launches no longer match is asked again at the next launch.
+    if (!!own !== this.owned && this.ownCurrent) this.own = undefined;
+    if (!own) return undefined;
+    const expires = own.login && Date.parse(own.login.split(" ").pop() ?? "");
+    if (expires && expires <= Date.now()) return undefined;
+    return own.login ?? "";
   }
 
   /** Told when the credentials change, so running sessions start again. */
@@ -242,7 +288,10 @@ export class ClaudeAuth {
     this.saved = undefined;
     this.own = undefined;
     const own = await this.settled();
-    if (own) return own;
+    if (own) {
+      const { login: _, ...connection } = own;
+      return connection;
+    }
     // Asked together, so the device list adds no wait to the check.
     const [key, device] = await Promise.all([this.has(), deviceSetsKey()]);
     return key || device ? {} : undefined;
@@ -306,6 +355,7 @@ export class ClaudeAuth {
       this.saved = undefined;
     }
     for (const listener of this.listeners) listener();
+    for (const listener of this.saves) listener();
     return "Saved the Anthropic API key.";
   }
 
@@ -370,24 +420,29 @@ export class ClaudeAuth {
 
   /** A failed review's error, as the person can act on it. */
   explain(error: string) {
-    return rejected(error) ? REJECTED_KEY : error;
+    return REJECTED.test(error) ? REJECTED_KEY : error;
   }
 
-  /** A failed turn's error as its report in the conversation says it, in
-   * Markdown: a missing or rejected key links to `settings`, where it is
-   * added once for every Claude agent. */
+  /** How a failed turn's credentials are recovered, as last checked: read
+   * when a failure is reported, and checking nothing itself. A saved key
+   * beside the person's own setup is still what protected launches use. */
+  get turnRecovery(): ClaudeTurnRecovery {
+    return this.usesOwnSetup
+      ? { mode: "own-setup", savedKey: this.keySaved }
+      : { mode: "api-key" };
+  }
+
+  /** A failed turn's error as the person can act on it, linking `settings`,
+   * without Claude's words. Kept so this file's exports stay as they were:
+   * the plugin explains failed turns itself, from `turnRecovery`. */
   explainTurn(error: string, settings: string) {
-    // Claude's words don't say which credential failed. Beside the person's
-    // own setup, a saved key is still what protected launches use.
-    if (this.usesOwnSetup && (rejected(error) || /\/login\b/.test(error)))
-      return this.keySaved
-        ? `Claude could not authenticate. Protected agents use the API key in [Settings](${settings}): replace it there if it was revoked or ran out of credit. Other agents use your own Claude setup: fix it with the Claude CLI. Then try again.`
-        : "Claude could not authenticate with your own Claude setup. Fix it with the Claude CLI, then try again.";
-    if (error.includes(NO_KEY))
-      return `Claude is missing an API key. Head to [Settings](${settings}) to add one.`;
-    return rejected(error)
-      ? `Anthropic rejected Claude's API key. It may have been revoked or run out of credit. Head to [Settings](${settings}) to replace it.`
-      : error;
+    return (
+      explainClaudeTurnError(error, {
+        settings,
+        recovery: this.turnRecovery,
+        refusedByBuzz,
+      }) ?? error
+    );
   }
 }
 
@@ -409,11 +464,6 @@ const agentSetsKey = async (options: Parameters<Spawn>[1]) =>
 /** Whether a turn's error is Buzz's own refusal to start Claude without a
  * key, rather than anything Claude said. */
 export const refusedByBuzz = (error: string) => error.includes(NO_KEY);
-
-/** Whether Claude's error says Anthropic refused the key; turns end with
- * "Invalid API key · Fix external API key". */
-const rejected = (error: string) =>
-  /authentication_error|invalid x-api-key|invalid api key/i.test(error);
 
 const message = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
@@ -460,13 +510,16 @@ export function SignIn({
 }
 
 /** Claude's settings once it can run: replacing the key. `onSaved` follows
- * a saved key, so a surface can close. */
+ * a saved key, so a surface can close. `onSavingChange` tells of a save in
+ * flight, so a surface starts nothing else over it. */
 export function SignedIn({
   setup,
   onSaved,
+  onSavingChange,
 }: {
   setup: ClaudeSetup;
   onSaved?: (() => void) | undefined;
+  onSavingChange?: ((saving: boolean) => void) | undefined;
 }) {
   // Claude runs as the person set it up; there is no key to replace here.
   if (setup.auth.usesOwnSetup) return null;
@@ -475,7 +528,12 @@ export function SignedIn({
       <p className="m-0 text-body-sm text-subtle">
         Claude runs with your Anthropic API key.
       </p>
-      <KeyForm setup={setup} replace onSaved={onSaved} />
+      <KeyForm
+        setup={setup}
+        replace
+        onSaved={onSaved}
+        onSavingChange={onSavingChange}
+      />
     </div>
   );
 }

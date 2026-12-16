@@ -9,6 +9,7 @@ import { worktreePort } from "./scripts/worktree-port.mjs";
 import { captureBuildIdentity } from "./scripts/build-identity.mjs";
 import {
   parseCommunityAliases,
+  parseRelayPolicy,
   relayOrigin,
 } from "./src/features/communities/destination.ts";
 import { parseFirstRunAccountSeed } from "./src/features/identity/first-run-seed.ts";
@@ -16,6 +17,40 @@ import { isBuiltInBuilderlab } from "./src/features/federated-identity/community
 import { selectGatewayDescriptor } from "./src/features/agents/gateway/descriptor.ts";
 import { parseInstallOnlyRecommendations } from "./src/plugins/managed-config.ts";
 import { parseRecommended } from "./src/features/agents/recommended.ts";
+
+/** Writes native's response policy for the credential form into that page
+ * alone, less `frame-ancestors`, which only a response header can carry. */
+function secretEntryPolicy(): PluginOption {
+  const policy = readFileSync(
+    fileURLToPath(new URL("src-tauri/secret-entry.csp", import.meta.url)),
+    "utf8",
+  )
+    .split(";")
+    .map((directive) => directive.trim())
+    .filter(
+      (directive) => directive && !directive.startsWith("frame-ancestors"),
+    )
+    .join("; ");
+  return {
+    name: "buzz-secret-entry-policy",
+    transformIndexHtml: {
+      order: "pre",
+      handler: (_, { path }) =>
+        path === "/secret-entry.html"
+          ? [
+              {
+                tag: "meta",
+                attrs: {
+                  "http-equiv": "Content-Security-Policy",
+                  content: policy,
+                },
+                injectTo: "head-prepend",
+              },
+            ]
+          : undefined,
+    },
+  };
+}
 
 /** A value native builds also read: process first, then repository-root
  * .env.local, never Vite mode files; undefined when unset. */
@@ -104,6 +139,9 @@ export default defineConfig(async ({ command, mode }) => {
   // Native builds consume only process values and repository-root .env.local.
   // Keep this frontend value on the same source so Vite mode files cannot
   // select a different same-origin deployment path.
+  // Process-only so frontend and Cargo consume exactly the same build input.
+  const relayPolicy = process.env.BUZZ_BUILD_RELAY_POLICY;
+  parseRelayPolicy(relayPolicy);
   // The development broker is the dev server's default: it runs whenever the
   // developer has pinned their public key. Production builds (`pnpm build`,
   // `pnpm tauri build`) never load it, regardless of .env.local contents.
@@ -188,7 +226,7 @@ export default defineConfig(async ({ command, mode }) => {
     ),
     process.env.BUZZ_DEFAULT_COMMUNITY_URL ?? "",
   );
-  const plugins: PluginOption[] = [react()];
+  const plugins: PluginOption[] = [react(), secretEntryPolicy()];
   if (command === "serve")
     plugins.push(
       (await import("./scripts/developer-settings.ts")).developerSettingsPlugin(
@@ -207,6 +245,7 @@ export default defineConfig(async ({ command, mode }) => {
             await import("./src/bundled/builderlab/apps/environment.ts")
           ).controlPlane(builderlabUrl, builderlabUrl, appsControlPlane),
         },
+        relayPolicy,
       }),
     );
   const profileReadyToken = process.env.BUZZ_PROFILE_VITE_READY_TOKEN;
@@ -238,6 +277,8 @@ export default defineConfig(async ({ command, mode }) => {
       "import.meta.env.VITE_BUZZ_FRONTEND_SOURCE_STATE": JSON.stringify(
         frontendIdentity.state,
       ),
+      "import.meta.env.VITE_BUZZ_RELAY_POLICY":
+        JSON.stringify(relayPolicy) ?? "undefined",
       "import.meta.env.VITE_BUZZ_LIVE": JSON.stringify(live ? "1" : "0"),
       "import.meta.env.VITE_BUZZ_AGENT_GATEWAY": JSON.stringify(
         gateway ? JSON.stringify(gateway) : "",
@@ -277,6 +318,9 @@ export default defineConfig(async ({ command, mode }) => {
           huddle: fileURLToPath(new URL("huddle.html", import.meta.url)),
           compute: fileURLToPath(
             new URL("compute-widget.html", import.meta.url),
+          ),
+          secretEntry: fileURLToPath(
+            new URL("secret-entry.html", import.meta.url),
           ),
         },
       },

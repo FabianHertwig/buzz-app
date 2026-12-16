@@ -98,8 +98,17 @@ it("captures accepted boundaries independently of steps and publication, rejecti
     { role: "assistant", text: "Please choose a scope", delivery: "pending" },
   ]);
   sent(true);
+  const confirmed = local.reader.work()[0]?.evidence;
+  expect(confirmed?.messages).toEqual([
+    handoff?.messages[0],
+    { ...handoff?.messages[1], delivery: "published" },
+  ]);
+  expect(confirmed?.lifecycle.revision).toBeGreaterThan(
+    handoff?.lifecycle.revision ?? 0,
+  );
+  sent(true);
   first.finish({ ok: true });
-  expect(local.reader.work()[0]?.evidence).toBe(handoff);
+  expect(local.reader.work()[0]?.evidence).toBe(confirmed);
   const next = local.begin({ ...input, messageId: reply }, undefined, {
     author: "owner",
     text: "Use staging",
@@ -113,6 +122,29 @@ it("captures accepted boundaries independently of steps and publication, rejecti
     "Use staging",
   ]);
   expect(steer?.messages[1]?.delivery).toBe("published");
+  first.sending("A late failed reply")(false);
+  first.sending("A late unconfirmed reply")();
+  expect(local.reader.work()[0]?.evidence).toBe(confirmed);
+  const earlier = first.sending("First late reply");
+  first.sending("Second late reply")(true);
+  earlier(true);
+  expect(local.reader.work()[0]).toMatchObject({
+    state: "done",
+    evidence: {
+      lifecycle: { id: handoff?.lifecycle.id, phase: "handoff" },
+      messages: [
+        ...(confirmed?.messages ?? []),
+        expect.objectContaining({
+          text: "First late reply",
+          delivery: "published",
+        }),
+        expect.objectContaining({
+          text: "Second late reply",
+          delivery: "published",
+        }),
+      ],
+    },
+  });
   next.started();
   const failed = next.sending("An undelivered answer");
   failed(false);
@@ -162,6 +194,17 @@ it("bounds visible history, marks synthetic input, and isolates logical sessions
   expect(bounded?.messages).toHaveLength(64);
   expect(bounded?.messages[0]?.text).toBe("1");
   expect(bounded?.omitted.messages).toBe(2);
+  first.sending("x".repeat(65_540))(true);
+  const updated = local.reader.work()[0]?.evidence;
+  expect(updated?.messages).toHaveLength(1);
+  expect(updated?.messages[0]?.text).toHaveLength(65_536);
+  expect(updated?.omitted).toEqual({
+    messages: 66,
+    characters: (bounded?.messages ?? []).reduce(
+      (count, item) => count + item.text.length,
+      (bounded?.omitted.characters ?? 0) + 4,
+    ),
+  });
   for (const [messageId, patch, sessionKey] of [
     ["new-session", {}, "two"],
     ["other-thread", { thread: true as const }, "one"],

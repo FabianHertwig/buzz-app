@@ -3,16 +3,21 @@ import type {
   ChannelSummary,
   MembershipChange,
 } from "./contracts.ts";
-import type { EventData } from "./events.ts";
+import { hasEventProof, type EventData } from "./events.ts";
 import { objectBody } from "./body.ts";
 
 /** Content rows retained by channel history/live windows, not the unread kind set. */
 export const CHANNEL_ROW_KINDS = [9, 40002, 40008, 40099, 48100, 48103];
-export const channelRowKind = (kind: number) =>
-  CHANNEL_ROW_KINDS.includes(kind);
-/** A content row has one channel home; ambiguous tags are not membership evidence. */
+const CHANNEL_ROW_KIND_SET: ReadonlySet<number> = new Set(CHANNEL_ROW_KINDS);
+export const channelRowKind = (kind: number) => CHANNEL_ROW_KIND_SET.has(kind);
+const rowHomes = new WeakMap<EventData, string>();
+
+/** A content row has one channel home; ambiguous tags are not membership evidence.
+ * An admitted event is immutable, so its home is read from its tags once. */
 export function channelRowChannel(event: EventData): string | undefined {
   if (!channelRowKind(event.kind)) return undefined;
+  const known = rowHomes.get(event);
+  if (known !== undefined) return known || undefined;
   let home: string[] | undefined;
   for (let index = 0; index < event.tags.length; index++) {
     const entry = event.tags[index];
@@ -20,7 +25,9 @@ export function channelRowChannel(event: EventData): string | undefined {
     if (home) return undefined;
     home = entry;
   }
-  return home?.[1] || undefined;
+  const channel = home?.[1] || undefined;
+  if (hasEventProof(event)) rowHomes.set(event, channel ?? "");
+  return channel;
 }
 const pubkey = (value: unknown): value is string =>
   typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
@@ -99,6 +106,28 @@ export function messagePreview(
   }
 }
 
+const memberSets = new WeakMap<readonly string[], ReadonlySet<string>>();
+
+/** `members.includes(key)` for a roster read on every event. A signed roster
+ * is frozen and never changes, so its key set is built once per array.
+ * JavaScriptCore reads a frozen array through its slow sparse path, which
+ * makes a linear `includes` over thousands of members expensive. Arrays that
+ * are not frozen may still change, so they are scanned directly. */
+export function hasMember(
+  members: readonly string[] | undefined,
+  key: string,
+): boolean {
+  if (!members) return false;
+  if (members.length < 16) return members.includes(key);
+  let set = memberSets.get(members);
+  if (!set) {
+    if (!Object.isFrozen(members)) return members.includes(key);
+    set = new Set(members);
+    memberSets.set(members, set);
+  }
+  return set.has(key);
+}
+
 /** Viewer-only membership. Legacy summaries may still carry only a signed roster.
  * Explicit viewer evidence wins even when a retained peer roster disagrees. */
 export function viewerMember(
@@ -109,5 +138,5 @@ export function viewerMember(
   const membership = channel.viewerMembership;
   return membership
     ? membership.pubkey === viewer && membership.joined
-    : !!channel.members?.includes(viewer);
+    : hasMember(channel.members, viewer);
 }
