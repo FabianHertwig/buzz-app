@@ -178,3 +178,52 @@ it("saves a newer authority roster over an older incoming one, never another sig
     ),
   ).toEqual([list, decided]);
 });
+
+it("counts an unjoined directory channel's members from its authority's roster", async () => {
+  const open = "55555555-5555-4555-8555-555555555555";
+  const browsed = metadata(relay, open, "browsed", undefined, [
+    ["t", "stream"],
+    ["membership_authority", authority.pubkey],
+  ]);
+  const roster = (signer: ReturnType<typeof keypair>, members: number) =>
+    signed(signer, {
+      kind: 39002,
+      content: "",
+      created_at: 1_700_000_100,
+      tags: [
+        ["d", open],
+        ["t", "stream"],
+        ...Array.from({ length: members }, () => [
+          "p",
+          keypair().pubkey,
+          "",
+          "member",
+        ]),
+      ],
+    });
+  const events = [browsed, roster(authority, 3), roster(relay, 7)];
+  const owner = createRelaySession({
+    viewer: viewer.pubkey,
+    relayAuthor: relay.pubkey,
+    membershipAuthority: true,
+    media: () => undefined,
+    query: async (filters) =>
+      filters.flatMap((filter) =>
+        events
+          .filter((event) => matchesEvent(event, filter))
+          .slice(0, filter.limit),
+      ),
+  });
+  const channels = owner.session.channels;
+  try {
+    channels.ensureList();
+    await vi.waitFor(() => expect(channels.list().status).toBe("ready"));
+    await channels.readDirectory?.();
+    // Only the authority's list counts, never the relay's.
+    expect((await channels.readMemberCounts?.([open]))?.counts).toEqual(
+      new Map([[open, 3]]),
+    );
+  } finally {
+    owner.dispose();
+  }
+});

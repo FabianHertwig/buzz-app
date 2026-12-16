@@ -3853,12 +3853,27 @@ export function createChannelStore(
     const chunks: string[][] = [];
     for (let start = 0; start < missing.length; start += MEMBER_COUNT_CHUNK)
       chunks.push(missing.slice(start, start + MEMBER_COUNT_CHUNK));
+    // A directory channel's metadata lives in the directory, not discovery:
+    // its relay-signed kind:39000 names the roster's signer there.
+    const directory =
+      publicDirectory?.generation === generation
+        ? latestPublicMetadata(publicDirectory.events, publicDirectory.previous)
+        : undefined;
+    const signerOf = (id: string) => {
+      if (discovery.named(id)) return discovery.rosterSigner(id);
+      const metadata = directory?.get(id);
+      return rosterSigner(
+        metadata?.pubkey === relay.relayAuthor ? metadata : undefined,
+        relay.relayAuthor,
+        discovery.membershipAuthority,
+      );
+    };
     const read = async (ids: string[]) => {
       const events = await relay.read(
         [
           {
             kinds: [39002],
-            authors: discovery.rosterSigners(ids),
+            authors: [...new Set(ids.map(signerOf))],
             "#d": ids,
             limit: ids.length,
           },
@@ -3874,7 +3889,7 @@ export function createChannelStore(
       const latest = new Map<string, RelayEvent>();
       for (const event of events) {
         const id = tag(event, "d");
-        if (discovery.rosterSignedBy(event) && id && ids.includes(id))
+        if (id && ids.includes(id) && event.pubkey === signerOf(id))
           latest.set(id, newer(latest.get(id), event));
       }
       for (const [id, event] of latest) {
