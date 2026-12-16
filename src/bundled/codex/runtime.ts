@@ -80,6 +80,7 @@ import type {
   TurnResult,
 } from "../../features/agents/service";
 import type { EventData } from "../../features/relay/events";
+import { CHANNEL_ACTIVITY_KINDS } from "../../features/relay/channel-activity";
 import { CREDENTIAL_ENV } from "../../features/host/service";
 import { isRetryableRead } from "../../features/relay/read-retry";
 import { threadReference } from "../../features/relay/thread-reference";
@@ -323,6 +324,8 @@ type Active = {
   gateway?: string | undefined;
   /** Buzz tool calls that reached Buzz during this turn. */
   buzzToolCalls: number;
+  /** When the turn started, in seconds, as relay events carry it. */
+  startedAt: number;
   /** Codex's final answer, which Buzz never posts itself. */
   finalAnswer?: string;
 };
@@ -587,6 +590,8 @@ export type SavedConversation = Partial<ChannelLabel> & {
 };
 /** How much of Codex's unsent final answer its notice shows. */
 const UNSENT_REPLY_CHARS = 4_000;
+/** How long the notice waits to learn whether the agent replied otherwise. */
+const UNSENT_REPLY_READ_MS = 5_000;
 /** How long a stopped turn's shells are looked for, and how often. Codex hands
  * one over about 50ms after the turn ends. */
 const STOP_LINGER_MS = 1_000;
@@ -4009,9 +4014,11 @@ export class CodexRuntime {
   }
   /** A mention must get a reply. When Codex answered in its own words but
    * no Buzz tool call reached Buzz, Buzz posts a notice to each typed mention
-   * still owed one. Codex's words show only when every request in the turn
-   * shares that destination and the agent is unprotected: a protected agent's
-   * words skipped its protection review. */
+   * still owed one, unless the relay holds a reply the agent posted there
+   * during the turn, or its reaction to the mention, as the `buzz` CLI posts.
+   * Codex's words show only when every request in the turn shares that
+   * destination and the agent is unprotected: a protected agent's words
+   * skipped its protection review. */
   private async postUnsentReply(active: Active) {
     const words = active.finalAnswer?.trim();
     if (active.buzzToolCalls > 0 || !words) return;
@@ -4036,8 +4043,42 @@ export class CodexRuntime {
       oneDestination && !active.reply.agent.protection
         ? `${notice} Its last message:\n\n${shown}`
         : `${notice} Send another mention to retry.`;
+    const reads = this.reads(active.reply.agent.key);
+    const replied = async (taken: Request) => {
+      if (!reads || reads.scope !== taken.scope || !taken.event) return false;
+      const authors = [taken.agent.pubkey];
+      const posted = await reads
+        .read(
+          [
+            {
+              kinds: [...CHANNEL_ACTIVITY_KINDS],
+              authors,
+              "#h": [taken.conversation.channelId],
+              ...(taken.replyRoot ? { "#e": [taken.replyRoot] } : {}),
+              since: Math.max(taken.event.created_at, active.startedAt),
+              limit: 1,
+              consistency: "strong",
+            },
+            {
+              kinds: [7],
+              authors,
+              "#e": [taken.event.id],
+              limit: 1,
+              consistency: "strong",
+            },
+          ],
+          AbortSignal.any([
+            active.signal,
+            AbortSignal.timeout(UNSENT_REPLY_READ_MS),
+          ]),
+        )
+        .catch(() => []);
+      return posted.length > 0;
+    };
     await Promise.all(
-      [...owed.values()].map((taken) => this.post(taken, content)),
+      [...owed.values()].map(async (taken) => {
+        if (!(await replied(taken))) await this.post(taken, content);
+      }),
     );
   }
   private publish(request: Request, content: string) {
@@ -4893,6 +4934,7 @@ export class CodexRuntime {
       requests: [request],
       activity: new Map(),
       buzzToolCalls: 0,
+      startedAt: Math.floor(Date.now() / 1000),
       gateway: gatewayMark(
         request.gateway,
         request.settings.scope === "community",

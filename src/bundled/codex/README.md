@@ -119,9 +119,11 @@ Mentions wait for installation; a failed first download is retried on the next m
 After a switch, the shared server restarts at the start or end of a turn,
 watch or timer that finds it idle, so it stops loading helpers from an older
 release folder. When a turn ends without any Buzz tool call, each typed mention
-it still owes a reply gets a notice. The notice shows Codex's final answer only
-when the turn's requests all share one conversation and the agent is not
-protected.
+it still owes a reply gets a notice, unless the relay holds a reply the agent
+posted in that conversation during the turn, or its reaction to the mention,
+such as one sent with the `buzz` CLI. A turn whose final answer is empty gets none. The notice
+shows Codex's final answer only when the turn's requests all share one
+conversation and the agent is not protected.
 
 ## Checks
 

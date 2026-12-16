@@ -53,7 +53,7 @@ import {
   type AgentProtection,
 } from "../../features/agent-protection/service";
 import type { RelayData } from "../../features/relay/service";
-import type { EventData } from "../../features/relay/events";
+import type { EventData, ReadFilter } from "../../features/relay/events";
 import type { Profile } from "../../features/relay/contracts";
 import { eventDto } from "../../features/relay/events";
 import { keypair, signed } from "../../features/relay/testing";
@@ -2246,14 +2246,17 @@ it("posts Codex's final answer as written when a mention's turn used no Buzz too
   await f.runtime.run(f.delivery("@Codex first"));
   await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
   endWithoutSend(f, 0, "NARRATION", "commentary");
-  await f.runtime.run(f.delivery("@Codex second"));
+  await f.runtime.run(f.delivery("@Codex quiet"));
   await vi.waitFor(() => expect(f.starts()).toHaveLength(2));
-  await f.tool("send", { audience: "everyone", text: "PROGRESS" }, 1);
-  endWithoutSend(f, 1, "FINAL AFTER SEND");
-  await f.runtime.run(f.delivery("@Codex third"));
+  endWithoutSend(f, 1, "  ");
+  await f.runtime.run(f.delivery("@Codex second"));
   await vi.waitFor(() => expect(f.starts()).toHaveLength(3));
+  await f.tool("send", { audience: "everyone", text: "PROGRESS" }, 2);
+  endWithoutSend(f, 2, "FINAL AFTER SEND");
+  await f.runtime.run(f.delivery("@Codex third"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(4));
   const answer = `Missing bearer or basic authentication ${"x".repeat(5_000)}`;
-  endWithoutSend(f, 2, answer);
+  endWithoutSend(f, 3, answer);
   await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(2));
   const [progress, posted] = contents(f.publish);
   expect(progress).toBe("PROGRESS");
@@ -2263,6 +2266,105 @@ it("posts Codex's final answer as written when a mention's turn used no Buzz too
     ),
   );
   expect(posted?.length).toBeLessThan(4_100);
+  f.runtime.dispose();
+});
+it("posts no notice when the relay holds the agent's reply or reaction from the buzz CLI, and the notice otherwise", async () => {
+  const f = fixture();
+  let stored: EventData[] = [];
+  let failing = false;
+  const matches = (filter: ReadFilter, event: EventData) =>
+    (!filter.kinds || filter.kinds.includes(event.kind)) &&
+    (!filter.authors || filter.authors.includes(event.pubkey)) &&
+    (filter.since === undefined || event.created_at >= filter.since) &&
+    (["#h", "#e"] as const).every((tag) => {
+      const values = filter[tag];
+      return (
+        !values ||
+        event.tags.some(
+          ([name, value]) => `#${name}` === tag && values.includes(value ?? ""),
+        )
+      );
+    });
+  f.read.mockImplementation(async (filters?: readonly ReadFilter[]) => {
+    if (!filters?.some((filter) => filter.consistency === "strong")) return [];
+    if (failing) throw new Error("relay unavailable");
+    return stored.filter((event) =>
+      filters.some((filter) => matches(filter, event)),
+    );
+  });
+  const now = () => Math.floor(Date.now() / 1000);
+  const agentEvent = (kind: number, tags: string[][], created_at = now()) => ({
+    id: "a".repeat(64),
+    pubkey,
+    kind,
+    created_at,
+    content: "from the CLI",
+    tags,
+  });
+  const quietTurn = async (index: number, setUp: (id: string) => void) => {
+    const delivery = f.delivery(`@Codex turn ${index}`);
+    if (delivery.trigger.type !== "mention")
+      throw new Error("Expected mention");
+    await f.runtime.run(delivery);
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(index + 1));
+    setUp(delivery.trigger.event.id);
+    endWithoutSend(f, index, "Posted my answer with the buzz CLI.");
+  };
+  // A thread reply, then a reaction to the mention: no notice.
+  await quietTurn(0, () => {
+    stored = [
+      agentEvent(9, [
+        ["h", "channel"],
+        ["e", root, "", "reply"],
+      ]),
+    ];
+  });
+  await quietTurn(1, (id) => {
+    stored = [
+      agentEvent(7, [
+        ["e", id],
+        ["p", owner],
+      ]),
+    ];
+  });
+  // A post in another thread and one from before the turn: notice.
+  await quietTurn(2, () => {
+    stored = [
+      agentEvent(9, [
+        ["h", "channel"],
+        ["e", "f".repeat(64), "", "reply"],
+      ]),
+      agentEvent(
+        9,
+        [
+          ["h", "channel"],
+          ["e", root, "", "reply"],
+        ],
+        now() - 60,
+      ),
+    ];
+  });
+  await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(1));
+  expect(f.read).toHaveBeenCalledWith(
+    [
+      expect.objectContaining({
+        kinds: [9, 40002, 40008, 45001, 45003],
+        authors: [pubkey],
+        "#h": ["channel"],
+        "#e": [root],
+        consistency: "strong",
+      }),
+      expect.objectContaining({ kinds: [7], authors: [pubkey] }),
+    ],
+    expect.anything(),
+  );
+  // The read fails: notice.
+  await quietTurn(3, () => {
+    failing = true;
+  });
+  await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(2));
+  for (const posted of contents(f.publish))
+    expect(posted).toMatch(new RegExp(`^${UNSENT}`));
   f.runtime.dispose();
 });
 it("posts a notice without Codex's words to each typed mention a turn across conversations still owes, and none to its wake", async () => {
