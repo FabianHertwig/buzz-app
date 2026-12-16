@@ -45,8 +45,7 @@
     }
   }
 
-  :where(html[data-message-density="compact"])
-    .inline-chip:is([data-kind="person"], [data-kind="agent"]) {
+  .inline-chip:is([data-kind="person"], [data-kind="agent"]) {
     padding-inline-start: var(--space-half);
   }
 
@@ -303,8 +302,7 @@
       height: 0.966em;
     }
 
-    :where(html[data-message-density="compact"])
-      .inline-chip-remove[data-lead="sigil"] {
+    .inline-chip-remove[data-lead="sigil"] {
       margin-inline-start: var(--space-half);
     }
 

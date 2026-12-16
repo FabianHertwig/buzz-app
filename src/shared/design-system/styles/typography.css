@@ -8,8 +8,11 @@
   --type-rem: calc(1rem * var(--type-scale));
 
   /* Primitive sizes are private; application code consumes named roles. */
+  --type-size-11: calc(var(--type-rem) * 0.6875);
   --type-size-12: calc(var(--type-rem) * 0.75);
+  --type-size-13: calc(var(--type-rem) * 0.8125);
   --type-size-14: calc(var(--type-rem) * 0.875);
+  --type-size-15: calc(var(--type-rem) * 0.9375);
   --type-size-16: calc(var(--type-rem) * 1);
   --type-size-18: calc(var(--type-rem) * 1.125);
   --type-size-20: calc(var(--type-rem) * 1.25);
@@ -21,8 +24,8 @@
   --type-size-56: calc(var(--type-rem) * 3.5);
   --type-size-72: calc(var(--type-rem) * 4.5);
   --type-size-96: calc(var(--type-rem) * 6);
-  /* Buzz maps xsmall to 12px while retaining its semantic identity. */
-  --type-xsmall-size: var(--type-size-12);
+  /* Buzz maps xsmall to 11px while retaining its semantic identity. */
+  --type-xsmall-size: var(--type-size-11);
   --type-weight-normal: 400;
   --type-weight-medium: 500;
   --type-weight-semibold: var(--type-weight-medium); /* Existing consumers. */
@@ -56,46 +59,46 @@
   --text-body-lg--line-height: 1.4;
   --text-body-lg--letter-spacing: -0.01em;
   --text-body-lg--font-weight: var(--type-weight-normal);
-  --text-body: var(--type-size-14);
+  --text-body: var(--type-size-13);
   --text-body--line-height: 1.4285714285714286;
   --text-body--letter-spacing: -0.005em;
   --text-body--font-weight: var(--type-weight-normal);
-  --text-body-sm: var(--type-size-14);
+  --text-body-sm: var(--type-size-13);
   --text-body-sm--line-height: 1.4285714285714286;
   --text-body-sm--letter-spacing: -0.0025em;
   --text-body-sm--font-weight: var(--type-weight-normal);
   /* Message prose and composer text share one compact reading rhythm. */
-  --text-message: var(--type-size-14);
+  --text-message: var(--type-size-13);
   --text-message--line-height: 1.5357142857142858;
   --text-message--letter-spacing: -0.01em;
   --text-message--font-weight: var(--type-weight-normal);
-  --text-label: var(--type-size-16);
+  --text-label: var(--type-size-15);
   --text-label--line-height: 1.5;
   --text-label--letter-spacing: 0em;
   --text-label--font-weight: var(--type-weight-medium);
-  --text-label-sm: var(--type-size-14);
+  --text-label-sm: var(--type-size-13);
   --text-label-sm--line-height: 1.4285714285714286;
   --text-label-sm--letter-spacing: 0.0025em;
   --text-label-sm--font-weight: var(--type-weight-medium);
   --text-card-title: var(--text-label-sm);
-  --text-card-title--line-height: calc(18 / 14);
+  --text-card-title--line-height: calc(18 / 13);
   --text-card-title--letter-spacing: var(--text-label-sm--letter-spacing);
   --text-card-title--font-weight: var(--text-label-sm--font-weight);
-  --text-caption: var(--type-size-12);
+  --text-caption: var(--type-size-11);
   --text-caption--line-height: 1.3333333333333333;
   --text-caption--letter-spacing: 0.0133em;
   --text-caption--font-weight: var(--type-weight-normal);
-  /* Legacy mono size names share detail/body-xsmall, mapped to 12/16 in Buzz. */
+  /* Legacy mono size names share detail/body-xsmall, mapped to 11/16 in Buzz. */
   --text-mono-lg: var(--type-xsmall-size);
-  --text-mono-lg--line-height: calc(16 / 12);
+  --text-mono-lg--line-height: calc(16 / 11);
   --text-mono-lg--letter-spacing: 0.03em;
   --text-mono-lg--font-weight: var(--type-weight-normal);
   --text-mono: var(--type-xsmall-size);
-  --text-mono--line-height: calc(16 / 12);
+  --text-mono--line-height: calc(16 / 11);
   --text-mono--letter-spacing: 0.03em;
   --text-mono--font-weight: var(--type-weight-normal);
   --text-mono-sm: var(--type-xsmall-size);
-  --text-mono-sm--line-height: calc(16 / 12);
+  --text-mono-sm--line-height: calc(16 / 11);
   --text-mono-sm--letter-spacing: 0.03em;
   --text-mono-sm--font-weight: var(--type-weight-normal);
 }

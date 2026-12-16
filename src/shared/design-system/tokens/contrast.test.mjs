@@ -47,6 +47,32 @@ function check(css) {
   }
 }
 
+// The sidebar selection is neutral. Rules that guard accent-filled navigation
+// still apply to any role placed on an accent ground, so these tests put the
+// sidebar back on the accent to exercise them.
+function accentSidebar(css) {
+  const swaps = [
+    [
+      "--surface-sidebar-selected: var(--affordance-subtle);",
+      "--surface-sidebar-selected: var(--accent-9);",
+    ],
+    [
+      "--text-sidebar-selected: var(--text-strong);",
+      "--text-sidebar-selected: var(--accent-contrast);",
+    ],
+    [
+      "--text-sidebar-hover: var(--text-standard);",
+      "--text-sidebar-hover: var(--accent-12);",
+    ],
+  ];
+  let next = css;
+  for (const [from, to] of swaps) {
+    expect(next).toContain(from);
+    next = next.replaceAll(from, to);
+  }
+  return next;
+}
+
 describe("semantic contrast contract", () => {
   it("checks the current text and state-boundary pairs in both modes", () => {
     const result = check(tokens);
@@ -117,20 +143,20 @@ describe("semantic contrast contract", () => {
       "magenta/neutral/light: unresolved accent pair",
     ],
     [
-      "faint sidebar label",
+      "faint accent label",
       "--magenta-12-light: #42242f;",
       "--magenta-12-light: #feedf3;",
       "magenta/neutral/light --text-sidebar-hover",
     ],
-  ])(
-    "rejects a non-default accent family's %s",
-    (_name, from, to, evidence) => {
-      expect(tokens).toContain(from);
-      const result = check(tokens.replace(from, to));
-      expect(result.status, result.output).toBe(1);
-      expect(result.output).toContain(evidence);
-    },
-  );
+  ])("rejects a non-default accent family's %s", (name, from, to, evidence) => {
+    expect(tokens).toContain(from);
+    // The sidebar is neutral; put its hover label back on the accent so a
+    // family's own label step is what gets measured.
+    const base = name === "faint accent label" ? accentSidebar(tokens) : tokens;
+    const result = check(base.replace(from, to));
+    expect(result.status, result.output).toBe(1);
+    expect(result.output).toContain(evidence);
+  });
 
   it.each(["--surface-message"])(
     "rejects text selection that disappears on %s",
@@ -146,27 +172,15 @@ describe("semantic contrast contract", () => {
     },
   );
 
-  it("rejects selection that disappears on a solid own bubble", () => {
-    const result = check(
-      tokens.replaceAll(
-        "--surface-text-selection-own: var(--accent-ink);",
-        "--surface-text-selection-own: var(--surface-message-own);",
-      ),
-    );
-    expect(result.status, result.output).toBe(1);
-    expect(result.output).toContain(
-      "--surface-text-selection-own on --surface-message-own",
-    );
-  });
-
   it("checks shared color groups at every applicable level", () => {
-    const from = "--text-sidebar-hover: var(--accent-12);";
+    const from = "--text-sidebar-hover: var(--text-standard);";
     expect(tokens).toContain(from);
     const result = check(
-      tokens.replaceAll(from, "--text-sidebar-hover: var(--accent-6);"),
+      tokens.replaceAll(from, "--text-sidebar-hover: var(--neutral-6);"),
     );
     expect(result.status, result.output).toBe(1);
-    for (const level of ["touch", "high"])
+    // Chillin’ (touch) has no overrides left; Buzzin’ (high) is the level.
+    for (const level of ["neutral", "high"])
       expect(result.output).toContain(
         `citrus/${level}/light --text-sidebar-hover`,
       );
@@ -174,13 +188,13 @@ describe("semantic contrast contract", () => {
 
   it("rejects a gray role left on an accent ground", () => {
     const from = "--text-sidebar-selected: var(--accent-contrast);";
-    expect(tokens).toContain(from);
+    const base = accentSidebar(tokens);
     const result = check(
-      tokens.replaceAll(from, "--text-sidebar-selected: var(--neutral-10);"),
+      base.replaceAll(from, "--text-sidebar-selected: var(--neutral-10);"),
     );
     expect(result.status, result.output).toBe(1);
     expect(result.output).toContain(
-      "citrus/touch/light: --text-sidebar-selected #525252 is gray on --surface-sidebar-selected",
+      "citrus/high/light: --text-sidebar-selected #525252 is gray on --surface-sidebar-selected",
     );
   });
 
@@ -192,9 +206,11 @@ describe("semantic contrast contract", () => {
     "distinguishes black ink %s from gray on the brand-filled selection",
     (ink, gray) => {
       const from = "--text-sidebar-selected: var(--accent-contrast);";
-      expect(tokens).toContain(from);
       const result = check(
-        tokens.replaceAll(from, `--text-sidebar-selected: ${ink};`),
+        accentSidebar(tokens).replaceAll(
+          from,
+          `--text-sidebar-selected: ${ink};`,
+        ),
       );
       if (gray) {
         expect(result.status, result.output).toBe(1);
@@ -285,15 +301,13 @@ describe("semantic contrast contract", () => {
     },
   );
 
-  it("fails when an accent is missing an overlay it is measured on", () => {
-    const from = "  --accent-overlay-soft-dark: var(--shade-deep-fill);\n";
-    const bee = tokens.indexOf('[data-accent="bee"] {');
-    const at = tokens.indexOf(from, bee);
-    expect(at).toBeGreaterThan(bee);
-    const result = check(tokens.slice(0, at) + tokens.slice(at + from.length));
+  it("fails when an overlay it measures on a message is missing", () => {
+    const from = /^\s*--shade-soft-fill: .*;\n/m;
+    expect(tokens).toMatch(from);
+    const result = check(tokens.replace(from, ""));
     expect(result.status, result.output).toBe(1);
     expect(result.output).toContain(
-      "bee/high/dark: unresolved overlay pair --text-message-own on --affordance-reaction-own",
+      "light: unresolved overlay pair --text-standard on --affordance-reaction",
     );
   });
 
@@ -408,42 +422,18 @@ describe("semantic contrast contract", () => {
     },
   );
 
-  // Green-10 still clears the page surfaces and falls short only on the light
-  // tinted own bubbles, through the -own pair. Purple-10 passes the whole
-  // guard (3.01–3.22:1 on the dark bubbles), so purple-9 is the first step it
-  // can see; purple-9 also fails the dark popover, but the pinned pairing is
-  // the dark received bubble. At Buzzin’ the own bubble is solid accent-9,
-  // which the base role never clears: pointing the -own pair back at it fails
-  // the own-bubble pairing on the high level. Subtle grey falls short of that
-  // fill on most families in both modes (1.04–2.98:1); the dark pairing from
-  // the report, 1.07:1 on citrus, is the one pinned here.
+  // Purple-10 passes the whole guard (3.01–3.22:1 on the dark message
+  // surface), so purple-9 is the first step it can see; purple-9 also fails
+  // the dark popover, but the pinned pairing is the dark message surface.
   it.each([
-    [
-      "success",
-      "--icon-success: var(--green-11);",
-      "--icon-success: var(--green-10);",
-      "--icon-success-own on --surface-message-own",
-    ],
     [
       "categorical purple",
       "--icon-categorical-purple: var(--purple-11);",
       "--icon-categorical-purple: var(--purple-9);",
       "--icon-categorical-purple on --surface-message",
     ],
-    [
-      "high-level own success",
-      "--icon-success-own: var(--text-message-link-own);",
-      "--icon-success-own: var(--icon-success);",
-      "/high/light: --icon-success-own on --surface-message-own",
-    ],
-    [
-      "high-level own subtle",
-      "--icon-subtle-own: var(--text-message-link-own);",
-      "--icon-subtle-own: var(--icon-subtle);",
-      "/high/dark: --icon-subtle-own on --surface-message-own",
-    ],
   ])(
-    "checks the %s state icon against the message bubbles, not only the page",
+    "checks the %s state icon against the message surface, not only the page",
     (_name, from, to, pairing) => {
       expect(tokens).toContain(from);
       const result = check(tokens.replaceAll(from, to));

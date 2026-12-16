@@ -247,6 +247,7 @@
   .buzz-dialog-header > h2,
   .buzz-dialog-heading > h2 {
     margin: 0;
+    color: var(--text-strong);
   }
   .buzz-dialog-description {
     @apply text-body-sm;

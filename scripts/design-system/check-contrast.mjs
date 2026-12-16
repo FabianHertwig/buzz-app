@@ -27,6 +27,28 @@ const TOKENS = join(ROOT, "src/shared/design-system/styles/tokens.css");
 const TARGET_BODY = 60;
 /** Metadata keeps its APCA target and still clears WCAG AA at its small size. */
 const TARGET_META = 45;
+/**
+ * Secondary text: supporting labels and resting navigation, one step below
+ * body. Dark mode sets it on the deck's #a4a4a4, which reads as secondary only
+ * below the body target, so the role holds the metadata APCA target instead.
+ * WCAG AA 4.5:1 still applies to every pair, so a secondary pair that is
+ * unreadable by WCAG still fails. Body text has no such allowance: where it
+ * falls short on a fill, that text moves to `--text-strong`.
+ */
+const TARGET_SECONDARY = 45;
+const SECONDARY_ROLES = new Set([
+  "--text-subtle",
+  "--text-secondary",
+  "--text-navigation",
+  "--text-row",
+  "--text-row-subtle",
+  "--text-chrome-subtle",
+]);
+function targetFor(role) {
+  if (META_ROLES.has(role)) return TARGET_META;
+  if (SECONDARY_ROLES.has(role)) return TARGET_SECONDARY;
+  return TARGET_BODY;
+}
 
 /**
  * Pairings that are deliberately below target, with the reason.
@@ -88,7 +110,6 @@ const acceptedAwayMeasurements = new Map();
 const META_ROLES = new Set([
   "--text-tertiary",
   "--text-metadata",
-  "--text-metadata-own",
   "--text-row-metadata",
   "--text-row-selected-metadata",
 ]);
@@ -201,32 +222,31 @@ const PAIRS = [
   ["--text-row-selected-detail", "--surface-row-selected-detail"],
   ["--text-dock-count", "--surface-dock-count"],
   ["--text-corner-count", "--surface-corner-count"],
-  ["--text-subtle", "--affordance-popover-selected"],
-  ...["control", "control-hover", "control-pressed", "selected"].map(
-    (state) => ["--text-standard", `--affordance-floating-${state}`],
-  ),
+  ...["control", "selected"].map((state) => [
+    "--text-standard",
+    `--affordance-floating-${state}`,
+  ]),
+  // Floating hover and pressed labels take the emphasis ink.
+  ...["control-hover", "control-pressed"].map((state) => [
+    "--text-strong",
+    `--affordance-floating-${state}`,
+  ]),
   ["--text-standard", "--affordance-floating-hover"],
   ["--text-danger", "--affordance-floating-hover"],
   ["--text-inverse", "--surface-inverse"],
   ["--text-on-status-success", "--surface-status-success"],
   ["--text-on-status", "--surface-status-danger"],
   ["--text-link", "--affordance-link-hover"],
-  // Mentions: ink on the highlight, and the own-bubble pairing, at rest and hover.
+  // Mentions: ink on the highlight, at rest and hover.
   ...["", "-hover"].flatMap((state) => [
     ["--text-mention", `--affordance-mention${state}`],
-    ["--text-mention-own", `--affordance-mention-own${state}`],
     ["--text-mention-self", `--affordance-mention-self${state}`],
   ]),
-  // Reaction counts sit on the strip overlay, and your whole bubble takes a
-  // quieter overlay under the pointer.
+  // Reaction counts sit on the strip overlay; a reaction you made has its own pair.
   ["--text-standard", "--affordance-reaction"],
-  ["--text-message-own", "--affordance-reaction-own"],
   ["--text-reaction-self", "--affordance-reaction-self"],
-  ["--text-reaction-self-own", "--affordance-reaction-self-own"],
-  ["--text-message-own", "--affordance-message-own-hover"],
-  // An arrival cue lays the regular step across the whole bubble.
-  ["--text-standard", "--affordance-message-highlight"],
-  ["--text-message-own", "--affordance-message-own-highlight"],
+  // A search hit lays the highlight across its line; its text takes emphasis.
+  ["--text-strong", "--affordance-message-highlight"],
   ...["subtle", "subtle-hover", "subtle-pressed"].map((state) => [
     "--text-standard",
     `--affordance-${state}`,
@@ -261,11 +281,8 @@ const BOUNDARY_SURFACES = [
 ];
 /**
  * State icons that also sit inside message bubbles: a pull request link's
- * glyph and the sidebar's. Each is measured against the received bubble, and
- * its `-own` pair against the own bubble, per accent family and level below.
- * On the high level the own bubble is the solid accent step, which neither
- * grey nor any one hue clears on every family, so there the `-own` pair is the
- * bubble's link ink.
+ * glyph and the sidebar's. Each is measured against the message surface per
+ * accent family and level below.
  */
 const MESSAGE_ICON_ROLES = [
   "--icon-subtle",
@@ -375,13 +392,8 @@ const SITS_ON = new Map([
   ["--affordance-mention", "--surface-message"],
   ["--affordance-mention-hover", "--surface-message"],
   ["--affordance-mention-pressed", "--surface-message"],
-  ["--affordance-mention-own", "--surface-message-own"],
-  ["--affordance-mention-own-hover", "--surface-message-own"],
-  ["--affordance-message-own-hover", "--surface-message-own"],
   ["--affordance-message-highlight", "--surface-message"],
-  ["--affordance-message-own-highlight", "--surface-message-own"],
   ["--affordance-reaction", "--surface-message"],
-  ["--affordance-reaction-own", "--surface-message-own"],
 ]);
 
 /** `#rgb` or `#rrggbb` as three 0–255 channels. */
@@ -453,7 +465,7 @@ function audit(mode, map, baseline) {
       return;
     }
     const lc = Math.abs(apcaContrast(text, surface));
-    const target = META_ROLES.has(textRole) ? TARGET_META : TARGET_BODY;
+    const target = targetFor(textRole);
     const wcag = wcagRatio(text, surface);
     if (lc >= target && wcag >= 4.5) return;
     // Role-wide first, then the narrow `role on surface` form.
@@ -540,6 +552,7 @@ function audit(mode, map, baseline) {
 
 for (const [mode, map] of Object.entries(declarationsByMode()))
   audit(mode, map, true);
+
 const approvedAwayFloor = Math.min(...acceptedAwayMeasurements.values());
 const LEVELS = [
   ...new Set(
@@ -559,7 +572,6 @@ const ACCENT_PAIRS = [
   ["--text-dock-count", "--surface-dock-count"],
   ["--text-corner-count", "--surface-corner-count"],
   ["--text-on-selection", "--surface-text-selection"],
-  ["--text-on-selection-own", "--surface-text-selection-own"],
   ["--text-sidebar-selected", "--surface-sidebar-selected"],
   ["--text-sidebar-hover", "--affordance-sidebar-hover"],
   ["--text-message-link", "--surface-message"],
@@ -571,10 +583,9 @@ const ACCENT_PAIRS = [
     "--text-on-accent",
     `--affordance-accent-prominent${state}`,
   ]),
-  ["--text-message-own", "--surface-message-own"],
-  ["--text-message-link-own", "--surface-message-own"],
   ["--text-metadata", "--surface-message"],
-  ["--text-metadata-own", "--surface-message-own"],
+  // A reaction you made follows the accent at higher vibes, on any message.
+  ["--text-reaction-self", "--affordance-reaction-self"],
   ...["", "-hover", "-pressed"].map((state) => [
     "--text-on-prominent",
     `--affordance-prominent${state}`,
@@ -607,7 +618,7 @@ for (const family of accentFamilies) {
           continue;
         }
         const lc = Math.abs(apcaContrast(text, surface));
-        const target = META_ROLES.has(textRole) ? TARGET_META : TARGET_BODY;
+        const target = targetFor(textRole);
         const wcag = wcagRatio(text, surface);
         if (lc < target || wcag < 4.5)
           failures.push({
@@ -624,13 +635,9 @@ for (const family of accentFamilies) {
       for (const surfaceRole of [
         ...BOUNDARY_SURFACES,
         "--surface-message",
-        "--surface-message-own",
         "--affordance-mention",
-        "--affordance-mention-own",
       ]) {
-        const selectionRole = surfaceRole.endsWith("-own")
-          ? "--surface-text-selection-own"
-          : "--surface-text-selection";
+        const selectionRole = "--surface-text-selection";
         const selection = resolve(map, selectionRole);
         const surface = resolve(map, surfaceRole);
         const ratio =
@@ -650,10 +657,7 @@ for (const family of accentFamilies) {
           );
       }
       for (const baseRole of MESSAGE_ICON_ROLES) {
-        for (const [role, surfaceRole] of [
-          [baseRole, "--surface-message"],
-          [`${baseRole}-own`, "--surface-message-own"],
-        ]) {
+        for (const [role, surfaceRole] of [[baseRole, "--surface-message"]]) {
           const icon = resolve(map, role);
           const surface = resolve(map, surfaceRole);
           const ratio = icon && surface ? wcagRatio(icon, surface) : null;
@@ -741,9 +745,21 @@ const GROUNDED = [
       "--affordance-subtle",
       "--affordance-subtle-hover",
       "--affordance-subtle-pressed",
+      "--affordance-composer-control",
+      "--affordance-composer-control-hover",
+      "--affordance-composer-control-pressed",
       "--affordance-floating-control",
-      "--affordance-floating-control-hover",
     ],
+  ),
+  ...on(
+    [
+      "--text-strong",
+      "--text-subtle",
+      "--text-metadata",
+      "--border-prominent",
+      "--border-floating-control",
+    ],
+    ["--affordance-floating-control-hover"],
   ),
   ...on(
     // Only ink-strength icons and the chrome capsule sit directly on the shell.
@@ -776,10 +792,7 @@ const GROUNDED = [
   ),
   // Received bubbles keep neutral prose and the theme’s readable link ink.
   ...on(["--text-standard", "--text-message-link"], ["--surface-message"]),
-  ...on(
-    ["--text-message-own", "--text-message-link-own"],
-    ["--surface-message-own"],
-  ),
+  ...on(["--text-reaction-self"], ["--affordance-reaction-self"]),
 ];
 const grayOnAccent = [];
 for (const family of accentFamilies)

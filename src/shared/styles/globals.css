@@ -279,8 +279,11 @@
     align-items: center;
     gap: var(--space-2);
   }
+  /* Pages share the channel rows' pitch: the same row height and the same
+     half-step between rows (ChannelSidebarRow's margin). */
   .shell-pages {
-    @apply flex min-w-0 flex-col gap-1;
+    @apply flex min-w-0 flex-col;
+    gap: var(--space-half);
   }
   .shell-pages
     .navigation-item[data-variant="row"]:has(
@@ -355,7 +358,7 @@
   .shell-workspace {
     @apply relative flex min-h-0 min-w-0 flex-1;
     --shell-sheet-radius: calc(var(--radius-container) + var(--space-1));
-    background: var(--surface-panel);
+    background: var(--surface-sheet);
     border-radius: var(--shell-sheet-radius) var(--shell-sheet-radius) 0 0;
     padding-block-start: var(--space-panel-gap);
   }
@@ -393,6 +396,22 @@
       border-color: transparent;
       border-radius: 0;
       box-shadow: none;
+    }
+    /* The conversation and its dock read as one card on the sheet: the
+       conversation gives up its end corners and the dock's outer panel
+       takes them, so the window never shows in a notch between them. */
+    .shell-workspace
+      [data-panel-cards]:has(> [data-panel-dock]:not([hidden], [data-closing]))
+      > .panel {
+      border-start-end-radius: 0;
+      border-end-end-radius: 0;
+    }
+    .shell-workspace
+      [data-panel-cards]
+      > [data-panel-dock]
+      .panel:not(.panel .panel) {
+      border-start-end-radius: var(--radius-container);
+      border-end-end-radius: var(--radius-container);
     }
   }
   /* The conversation sits on the sheet with no line beneath its header. */

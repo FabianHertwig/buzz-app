@@ -377,15 +377,22 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "bg-surface-panel",
         variable: "--surface-panel",
-        pointsAt: "neutral-1 light / neutral-3 dark",
+        pointsAt: "neutral-1 light / neutral-2 dark",
         use: "A content panel or card.",
         status: "core",
       },
       {
+        token: "bg-surface-sheet",
+        variable: "--surface-sheet",
+        pointsAt: "surface-panel light / bg-app dark",
+        use: "The workspace sheet beneath the titlebar: the conversation reads straight on it in light; in dark it is the window, with cards as darker wells.",
+        status: "proposed",
+      },
+      {
         token: "bg-surface-composer",
         variable: "--surface-composer",
-        pointsAt: "surface-panel light / neutral-4 dark",
-        use: "Message drafting surface, raised above the panel in dark mode.",
+        pointsAt: "neutral-2 light / neutral-3 dark",
+        use: "Message drafting surface: one quiet step off the panel in both modes.",
         status: "core",
       },
       {
@@ -412,9 +419,9 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "bg-surface-message-own",
         variable: "--surface-message-own",
-        pointsAt: "accent 4 at Chillin’; accent 9 at Buzzin’",
-        use: "Own message bubbles; pair with --text-message-own.",
-        status: "core",
+        pointsAt: "surface-message",
+        use: "Deprecated: there is no own-message surface. Aliased to surface-message; use that instead.",
+        status: "deprecated",
       },
       {
         token: "bg-surface-message-hover",
@@ -443,18 +450,16 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "bg-surface-message-own-hover",
         variable: "--surface-message-own-hover",
-        pointsAt:
-          "surface-message-own mixed 5% toward black in light mode / white in dark mode",
-        use: "Own bubble fill while its actions show; text and media are unchanged.",
-        status: "core",
+        pointsAt: "surface-message-hover",
+        use: "Deprecated: there is no own-message surface. Aliased to surface-message-hover; use that instead.",
+        status: "deprecated",
       },
       {
         token: "--affordance-message-own-hover",
         variable: "--affordance-message-own-hover",
-        pointsAt:
-          "black 4% on light bubbles / white 8% on dark ones; at Buzzin’, black 4% on the accent fill (white 8% on Mono in light mode)",
-        use: "Overlay across your own bubble while its actions show. It follows the bubble's lightness, as its chips do.",
-        status: "core",
+        pointsAt: "affordance-navigation-quiet",
+        use: "Deprecated: there is no own-message surface. Aliased to affordance-navigation-quiet; use that instead.",
+        status: "deprecated",
       },
       {
         token: "--affordance-message-highlight",
@@ -466,15 +471,14 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "--affordance-message-own-highlight",
         variable: "--affordance-message-own-highlight",
-        pointsAt:
-          "affordance-message-highlight; at Buzzin’, the accent's regular overlay step on its fill (black 10%, white 16% on Mono in light mode)",
-        use: "Temporary arrival cue across your own bubble. It follows the bubble's lightness, as its chips do.",
-        status: "core",
+        pointsAt: "affordance-message-highlight",
+        use: "Deprecated: there is no own-message surface. Aliased to affordance-message-highlight; use that instead.",
+        status: "deprecated",
       },
       {
         token: "--affordance-reaction",
         variable: "--affordance-reaction",
-        pointsAt: "black 6% light / black 12% dark",
+        pointsAt: "black 6% light / neutral-4 dark",
         use: "Reaction strip on received bubbles and the panel; the add-reaction hover lays it again on top. Dark mode darkens too, so Apple's grey symbol emoji stay visible.",
         status: "core",
       },
@@ -488,25 +492,23 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "--affordance-reaction-own",
         variable: "--affordance-reaction-own",
-        pointsAt:
-          "affordance-reaction; at Buzzin’, black 6% on the accent fill, 12% in dark mode (white 10% on Mono in light mode)",
-        use: "Reaction strip inside your own bubble. It follows the bubble's lightness, as its chips do.",
-        status: "core",
+        pointsAt: "affordance-reaction",
+        use: "Deprecated: there is no own-message surface. Aliased to affordance-reaction; use that instead.",
+        status: "deprecated",
       },
       {
         token: "--affordance-reaction-self",
         variable: "--affordance-reaction-self",
-        pointsAt: "surface-message-own at Buzzin’; accent-9 at Chillin’",
-        use: "A reaction you made, on received bubbles and the panel: your own bubble's fill, paired with text-reaction-self.",
+        pointsAt: "affordance-selected; accent 9 at Buzzin’",
+        use: "A reaction you made, on messages and the panel, paired with text-reaction-self.",
         status: "core",
       },
       {
         token: "--affordance-reaction-self-own",
         variable: "--affordance-reaction-self-own",
-        pointsAt:
-          "surface-message at Buzzin’; neutral-1 at Chillin’ (neutral-7 in dark mode)",
-        use: "A reaction you made inside your own bubble: the received bubble's fill, paired with text-reaction-self-own.",
-        status: "core",
+        pointsAt: "affordance-reaction-self",
+        use: "Deprecated: there is no own-message surface. Aliased to affordance-reaction-self; use that instead.",
+        status: "deprecated",
       },
       {
         token: "bg-surface-message-highlight",
@@ -518,7 +520,7 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "bg-surface-inset",
         variable: "--surface-inset",
-        pointsAt: "neutral-2 light / neutral-2 dark",
+        pointsAt: "neutral-2 light / neutral-3 dark",
         use: "A recessed region inside a panel.",
         status: "core",
       },
@@ -532,7 +534,7 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "--surface-preview-paper",
         variable: "--surface-preview-paper",
-        pointsAt: "neutral-1 light / neutral-2 dark",
+        pointsAt: "neutral-1 light / neutral-3 dark",
         use: "Paper within a document thumbnail.",
         status: "core",
       },
@@ -546,14 +548,21 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "text-standard",
         variable: "--text-standard",
-        pointsAt: "neutral-standard-text light / neutral-12 dark",
+        pointsAt: "neutral-standard-text light / neutral-11 dark",
         use: "Normal reading text.",
         status: "core",
       },
       {
+        token: "text-strong",
+        variable: "--text-strong",
+        pointsAt: "text-standard light / neutral-12 dark",
+        use: "Emphasis above reading text: author names, panel and channel titles.",
+        status: "proposed",
+      },
+      {
         token: "text-subtle",
         variable: "--text-subtle",
-        pointsAt: "neutral-10 light / neutral-11 dark",
+        pointsAt: "neutral-10 light / neutral-10 dark",
         use: "Supporting text that must remain readable.",
         status: "core",
       },
@@ -684,9 +693,9 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "text-on-selection-own",
         variable: "--text-on-selection-own",
-        pointsAt: "neutral-1 / own bubble fill at Buzzin’",
-        use: "Selected text inside outgoing bubbles, paired with surface-text-selection-own.",
-        status: "core",
+        pointsAt: "text-on-selection",
+        use: "Deprecated: there is no own-message surface. Aliased to text-on-selection; use that instead.",
+        status: "deprecated",
       },
       {
         token: "--text-on-find-match",
@@ -762,9 +771,9 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "icon-subtle-own",
         variable: "--icon-subtle-own",
-        pointsAt: "icon-subtle; the own bubble's link ink at Buzzin’",
-        use: "Neutral state icons inside your own bubble, where the solid fill clears no grey.",
-        status: "core",
+        pointsAt: "icon-subtle",
+        use: "Deprecated: there is no own-message surface. Aliased to icon-subtle; use that instead.",
+        status: "deprecated",
       },
       {
         token: "icon-success",
@@ -776,9 +785,9 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "icon-success-own",
         variable: "--icon-success-own",
-        pointsAt: "icon-success; the own bubble's link ink at Buzzin’",
-        use: "Success state icons inside your own bubble, where the solid fill clears no green.",
-        status: "core",
+        pointsAt: "icon-success",
+        use: "Deprecated: there is no own-message surface. Aliased to icon-success; use that instead.",
+        status: "deprecated",
       },
       {
         token: "text-link",
@@ -790,31 +799,31 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "text-message-own",
         variable: "--text-message-own",
-        pointsAt: "accent 12 at low contrast; accent ink at high contrast",
+        pointsAt: "text-standard",
 
-        use: "Prose on the selected outgoing message surface.",
-        status: "core",
+        use: "Deprecated: there is no own-message surface. Aliased to text-standard; use that instead.",
+        status: "deprecated",
       },
       {
         token: "text-message-link-own",
         variable: "--text-message-link-own",
-        pointsAt: "accent link at Chillin’; accent ink at Buzzin’",
-        use: "Links on the selected outgoing message surface.",
-        status: "core",
+        pointsAt: "text-message-link",
+        use: "Deprecated: there is no own-message surface. Aliased to text-message-link; use that instead.",
+        status: "deprecated",
       },
       {
         token: "text-reaction-self",
         variable: "--text-reaction-self",
-        pointsAt: "text-message-own at Buzzin’; accent ink at Chillin’",
-        use: "Count of a reaction you made on received bubbles and the panel, paired with bg-affordance-reaction-self.",
+        pointsAt: "text-strong; accent ink at Buzzin’",
+        use: "Count of a reaction you made on messages and the panel, paired with bg-affordance-reaction-self.",
         status: "core",
       },
       {
         token: "text-reaction-self-own",
         variable: "--text-reaction-self-own",
-        pointsAt: "text-standard",
-        use: "Count of a reaction you made inside your own bubble, paired with bg-affordance-reaction-self-own.",
-        status: "core",
+        pointsAt: "text-reaction-self",
+        use: "Deprecated: there is no own-message surface. Aliased to text-reaction-self; use that instead.",
+        status: "deprecated",
       },
       {
         token: "text-mention",
@@ -826,9 +835,9 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "text-mention-own",
         variable: "--text-mention-own",
-        pointsAt: "text-mention; the own bubble's ink at Buzzin’",
-        use: "Mention labels inside your own bubble, paired with bg-affordance-mention-own.",
-        status: "core",
+        pointsAt: "text-mention",
+        use: "Deprecated: there is no own-message surface. Aliased to text-mention; use that instead.",
+        status: "deprecated",
       },
       {
         token: "text-mention-self",
@@ -854,10 +863,9 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "icon-categorical-purple-own",
         variable: "--icon-categorical-purple-own",
-        pointsAt:
-          "icon-categorical-purple; the own bubble's link ink at Buzzin’",
-        use: "Categorical state icons inside your own bubble, where the solid fill clears no purple.",
-        status: "core",
+        pointsAt: "icon-categorical-purple",
+        use: "Deprecated: there is no own-message surface. Aliased to icon-categorical-purple; use that instead.",
+        status: "deprecated",
       },
       {
         token: "text-categorical-blue",
@@ -1055,7 +1063,7 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "border-standard",
         variable: "--border-standard",
-        pointsAt: "neutral-3 light / neutral-5 dark",
+        pointsAt: "neutral-3 light / neutral-4 dark",
         use: "A quiet separator or panel edge.",
         status: "core",
       },
@@ -1069,7 +1077,7 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "border-message-thread",
         variable: "--border-message-thread",
-        pointsAt: "neutral-4 light / neutral-6 dark",
+        pointsAt: "neutral-4 light / neutral-5 dark",
         use: "Reply connectors and thread spines on conversation surfaces.",
         status: "core",
       },
@@ -1153,7 +1161,7 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "text-sidebar-selected",
         variable: "--text-sidebar-selected",
-        pointsAt: "accent contrast",
+        pointsAt: "text-strong",
         use: "Labels, icons and metadata on selected sidebar rows.",
         status: "core",
       },
@@ -1195,7 +1203,7 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "--text-navigation-selected",
         variable: "--text-navigation-selected",
-        pointsAt: "text-standard (neutral)",
+        pointsAt: "text-strong (neutral)",
         use: "Labels and icons on selected navigation.",
         status: "core",
       },
@@ -1232,7 +1240,7 @@ export const ROLE_GROUPS: RoleGroup[] = [
         token: "bg-affordance-subtle",
         variable: "--affordance-subtle",
         pointsAt:
-          "neutral-2 light / neutral-4 dark; neutral-5 in dark composers",
+          "neutral-2 light / neutral-3 dark; composer-control on composers",
         use: "A secondary action fill.",
         status: "core",
       },
@@ -1240,7 +1248,7 @@ export const ROLE_GROUPS: RoleGroup[] = [
         token: "bg-affordance-subtle-hover",
         variable: "--affordance-subtle-hover",
         pointsAt:
-          "neutral-quiet-hover in both modes; neutral-6 in dark composers",
+          "neutral-quiet-hover light / neutral-4 dark; composer-control-hover on composers",
         use: "A secondary action under a pointer.",
         status: "core",
       },
@@ -1269,7 +1277,7 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "--text-navigation",
         variable: "--text-navigation",
-        pointsAt: "neutral-navigation-text light / neutral-11 dark",
+        pointsAt: "neutral-navigation-text light / neutral-10 dark",
         use: "Default sidenav labels: neutral-700 and Regular, as specified by Cynthia.",
         status: "proposed",
       },
@@ -1283,7 +1291,7 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "--affordance-navigation-quiet",
         variable: "--affordance-navigation-quiet",
-        pointsAt: "neutral-navigation-quiet",
+        pointsAt: "neutral-navigation-quiet light / neutral-3 dark",
         use: "Gentle hover and selected fill for the sidenav, requested by Cynthia; paired with standard row text in both themes.",
         status: "proposed",
       },
@@ -1292,6 +1300,27 @@ export const ROLE_GROUPS: RoleGroup[] = [
         variable: "--affordance-row-hover",
         pointsAt: "affordance-subtle (neutral)",
         use: "A list or navigation row under the pointer, separate from resting quiet control fills.",
+        status: "proposed",
+      },
+      {
+        token: "bg-affordance-composer-control",
+        variable: "--affordance-composer-control",
+        pointsAt: "neutral-3 light / neutral-4 dark",
+        use: "A quiet control's rest fill on the composer, one step past the composer surface.",
+        status: "proposed",
+      },
+      {
+        token: "bg-affordance-composer-control-hover",
+        variable: "--affordance-composer-control-hover",
+        pointsAt: "neutral-4 light / neutral-5 dark",
+        use: "A quiet composer control under the pointer.",
+        status: "proposed",
+      },
+      {
+        token: "bg-affordance-composer-control-pressed",
+        variable: "--affordance-composer-control-pressed",
+        pointsAt: "neutral-5 light / neutral-6 dark",
+        use: "A quiet composer control while pressed or its menu is open.",
         status: "proposed",
       },
       {
@@ -1311,7 +1340,7 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "bg-affordance-panel-hover",
         variable: "--affordance-panel-hover",
-        pointsAt: "neutral-2 light / neutral-4 dark",
+        pointsAt: "neutral-2 light / neutral-3 dark",
         use: "Quiet hover for navigation items on a panel. Unlike subtle controls, a panel row starts unfilled; keep its hover distinct from persistent selection.",
         status: "proposed",
         owner: "Morgan",
@@ -1498,9 +1527,9 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "bg-surface-text-selection-own",
         variable: "--surface-text-selection-own",
-        pointsAt: "neutral-12 / accent ink at Buzzin’",
-        use: "Neutral selection fill that contrasts with the outgoing bubble at either vibe.",
-        status: "core",
+        pointsAt: "surface-text-selection",
+        use: "Deprecated: there is no own-message surface. Aliased to surface-text-selection; use that instead.",
+        status: "deprecated",
       },
       {
         token: "--surface-find-match",
@@ -1547,18 +1576,16 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "bg-affordance-mention-own",
         variable: "--affordance-mention-own",
-        pointsAt:
-          "affordance-mention; at Buzzin’, black 10% on the accent fill (16% on Magenta, Iris and Cobalt; white 16% on Mono in light mode)",
-        use: "Mention chip fill inside your own bubble, paired with text-mention-own.",
-        status: "core",
+        pointsAt: "affordance-mention",
+        use: "Deprecated: there is no own-message surface. Aliased to affordance-mention; use that instead.",
+        status: "deprecated",
       },
       {
         token: "bg-affordance-mention-own-hover",
         variable: "--affordance-mention-own-hover",
-        pointsAt:
-          "affordance-mention-hover; at Buzzin’, black 14% on the accent fill (22% on Magenta, Iris and Cobalt; white 20% on Mono in light mode)",
-        use: "Own-bubble mention chip under the pointer.",
-        status: "core",
+        pointsAt: "affordance-mention-hover",
+        use: "Deprecated: there is no own-message surface. Aliased to affordance-mention-hover; use that instead.",
+        status: "deprecated",
       },
       {
         token: "bg-affordance-mention-self",
@@ -1637,7 +1664,7 @@ export const ROLE_GROUPS: RoleGroup[] = [
       {
         token: "bg-app",
         variable: "--bg-app",
-        pointsAt: "neutral-quiet-hover light / neutral 2 dark",
+        pointsAt: "neutral-quiet-hover light / neutral 3 dark",
         use: "Solid app shell below opaque panes. Its dot texture derives from this color in both modes.",
         status: "core",
       },
@@ -2213,8 +2240,16 @@ export const RADII = [
   {
     token: "radius-row",
     variable: "--radius-row",
-    value: "16px",
+    value: "4px",
     use: "Dense navigator rows, compact selected regions and compact floating surfaces.",
+  },
+  {
+    token: "radius-block",
+    variable: "--radius-block",
+    value: "8px",
+    use: "Inline blocks bigger than a row and smaller than a card, such as the message row wash.",
+    status: "proposed",
+    owner: "Messages",
   },
   {
     token: "radius-icon-button",
@@ -2231,14 +2266,14 @@ export const RADII = [
   {
     token: "radius-container",
     variable: "--radius-container",
-    value: "24px",
+    value: "12px",
     use: "Medium containers, including menus, content popovers, pickers and the media review frame.",
   },
   {
     token: "radius-panel",
     variable: "--radius-panel",
-    value: "28px",
-    use: "Major workspace panels and dialogs. Maximum standalone container radius.",
+    value: "12px",
+    use: "Major workspace panels and dialogs. Shares the 12px container maximum.",
   },
   {
     token: "radius-capsule",
@@ -2251,6 +2286,27 @@ export const RADII = [
     variable: "--radius-pill",
     value: "round",
     use: "Pills, menu rows, avatars, and fully circular controls.",
+  },
+];
+
+/** Fixed sizes: measures and extents a layout holds, as distinct from the
+ * spacing between things. */
+export const SIZES = [
+  {
+    token: "message-measure-narrow",
+    variable: "--message-measure-narrow",
+    value: "40rem",
+    use: "Default reading width of the conversation column, timeline and composer: about 75 characters a line at body size.",
+    status: "proposed",
+    owner: "Messages",
+  },
+  {
+    token: "message-measure-wide",
+    variable: "--message-measure-wide",
+    value: "78rem",
+    use: "Reading width when someone chooses the wide message setting.",
+    status: "proposed",
+    owner: "Messages",
   },
 ];
 

@@ -166,6 +166,9 @@
   --interaction-fill: var(--affordance-floating-control);
   --interaction-hover: var(--affordance-floating-control-hover);
   --interaction-pressed: var(--affordance-floating-control-pressed);
+  /* Floating hover and pressed fills are bright enough in dark mode that body
+     text falls short on them; their labels take the emphasis ink. */
+  --interaction-active-text: var(--text-strong);
   --interaction-selected: var(--affordance-floating-selected);
   --interaction-border: var(--border-floating-control);
   --interaction-row-hover: var(--affordance-floating-hover);
@@ -268,4 +271,13 @@
   @media (forced-colors: active) {
     border-bottom-color: Canvas;
   }
+}
+
+/* The composer is already the quiet step off the panel, so its controls take
+   the next steps up. Rows and selection keep the panel recipe. */
+@utility interaction-composer {
+  @apply interaction-panel;
+  --interaction-fill: var(--affordance-composer-control);
+  --interaction-hover: var(--affordance-composer-control-hover);
+  --interaction-pressed: var(--affordance-composer-control-pressed);
 }

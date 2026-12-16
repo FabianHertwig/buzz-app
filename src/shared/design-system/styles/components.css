@@ -427,6 +427,8 @@
         [data-icon-variant="glyph"]
       ) {
       background: var(--interaction-hover);
+      /* A surface whose hover fill outshines body text names its own ink. */
+      color: var(--interaction-active-text, var(--text-standard));
     }
     .buzz-button:is(
         [data-variant="destructive"],
@@ -461,6 +463,7 @@
     [data-icon-variant="glyph"]
   ) {
     background: var(--interaction-pressed);
+    color: var(--interaction-active-text, var(--text-standard));
   }
   .buzz-button:is([data-variant="destructive"], [data-variant="attention"]):is(
     :active,
@@ -1860,6 +1863,7 @@
   }
 
   .panel-header-title {
+    color: var(--text-strong);
     flex: 1 1 auto;
     overflow: hidden;
   }
@@ -2149,8 +2153,8 @@
     user-select: none;
   }
 
-  /* A sidebar card's title names the card, so it reads at full contrast
-     rather than as quiet metadata. */
+  /* A sidebar card's title is a quiet caption above its rows, so the rows
+     stay the loudest thing in the card. */
   :where([data-sidebar-cards] [data-sidebar-card])
     .navigation-section-heading[data-disclosure]
     .navigation-section-heading-label
@@ -2160,7 +2164,9 @@
     .navigation-section-heading-label
     > details
     > summary {
-    color: var(--text-standard);
+    @apply text-caption;
+    font-weight: var(--type-weight-semibold);
+    color: var(--text-metadata);
   }
 
   .navigation-section-heading[data-disclosure]
@@ -2922,7 +2928,7 @@
     background: var(--icon-status-progress);
   }
 
-  /* Quiet count: a circle for one digit, a pill for more. */
+  /* Quiet count: a small soft-cornered chip that widens for more digits. */
   .buzz-count-badge {
     @apply text-caption;
     display: grid;
@@ -2931,7 +2937,7 @@
     min-inline-size: 1lh;
     block-size: 1lh;
     padding-inline: var(--space-1);
-    border-radius: var(--radius-pill);
+    border-radius: var(--radius-row);
     background: var(--affordance-subtle);
     color: var(--text-subtle);
     font-variant-numeric: tabular-nums;
@@ -3244,7 +3250,10 @@
     --text-metadata: var(--text-standard);
     background: var(--interaction-row-hover);
   }
+  /* A checked row's fill is brighter still; its supporting copy follows. */
   .buzz-menu-item[data-selection="highlight"][data-checked] {
+    --text-subtle: var(--text-standard);
+    --text-metadata: var(--text-standard);
     background: var(--affordance-popover-selected);
   }
   .buzz-menu-item[data-tone="danger"] {
