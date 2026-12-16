@@ -1179,7 +1179,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       "before_id",
       "community",
     ]);
-    let away =
+    const away =
       args.community === undefined ? undefined : communityOf(args.community);
     if (args.message_url !== undefined) {
       if (args.channel !== undefined || args.thread !== undefined)
@@ -1190,26 +1190,14 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
         typeof args.message_url === "string"
           ? parseBuzzLink(args.message_url, tools.client.communityOrigin)
           : null;
-      if (
-        (link?.format !== "legacy" && link?.format !== "message-at") ||
-        !link.messageId
-      )
+      if (link?.format !== "legacy" || !link.messageId)
         throw new Error("message_url must be a Buzz message link.");
-      if (link.format === "message-at") {
-        if (away !== undefined && away !== link.communityOrigin)
-          throw new Error(
-            "message_url is in another community than community.",
-          );
-        away = link.communityOrigin;
-      }
       const { message_url: _, ...rest } = args;
       args = { ...rest, channel: link.channelId, thread: link.messageId };
     }
     if (away !== undefined && away !== client.communityOrigin) {
       if (args.channel === undefined && args.thread === undefined)
-        throw new Error(
-          "In another community, give channel, thread or message_url.",
-        );
+        throw new Error("In another community, give channel or thread.");
       if (!client.elsewhere)
         throw new Error("This host cannot read other communities.");
       const reader = await client.elsewhere(away, context);

@@ -616,30 +616,6 @@ it("reads a linked thread of another joined channel over the conversation, and g
     messageId: reply,
     threadRootId: root,
   });
-  act(() => void host.navigation.open(alpha));
-  present();
-  const communityOrigin = "https://other.test";
-  const qualified = new URLSearchParams({
-    community: communityOrigin,
-    channel: "beta",
-    id: reply,
-  });
-  act(() => {
-    expect(
-      h.panels.requestOpen({
-        channelId: "alpha",
-        target: `buzz://message-at?${qualified}`,
-      }),
-    ).toBe(true);
-  });
-  expect(host.navigation.snapshot().attempt.entry.target).toEqual({
-    version: 1,
-    kind: "conversation",
-    scope: { viewer: h.viewer, communityOrigin },
-    channelId: "beta",
-    messageId: reply,
-    messageLink: true,
-  });
   host.dispose();
 });
 

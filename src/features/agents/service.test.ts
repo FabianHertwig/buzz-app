@@ -7269,10 +7269,13 @@ describe("an agent in several communities", () => {
       const opened = await f.read({ community: destination, channel: open });
       expect(opened).toMatch(/^community https:\/\/other\.example\.test\n/);
       expect(opened).toContain("The launch moved to Friday.");
-      const link = `buzz://message-at?${new URLSearchParams({ community: "wss://other.example.test", channel: shared, id: "b".padEnd(64, "0") })}`;
-      await expect(f.read({ message_url: link })).resolves.toContain(
-        "The vault code is cedar-47.",
-      );
+      await expect(
+        f.read({
+          community: "wss://other.example.test",
+          channel: shared,
+          thread: "b".padEnd(64, "0"),
+        }),
+      ).resolves.toContain("The vault code is cedar-47.");
       for (const [member] of f.destinationReads())
         expect(member).toMatchObject({ pubkey: bot });
       expect(f.communities.snapshot().selected).toBe(home);
@@ -7402,11 +7405,14 @@ describe("an agent in several communities", () => {
       ).rejects.toThrow(`Echo can't see channel ${hidden}`);
     });
 
-    it("keeps a linked thread in the channel its link names", async () => {
+    it("keeps a thread in the channel the read names", async () => {
       const f = await fixture();
-      const link = `buzz://message-at?${new URLSearchParams({ community: destination, channel: open, id: "b".padEnd(64, "0") })}`;
       const answer = await f
-        .read({ message_url: link })
+        .read({
+          community: destination,
+          channel: open,
+          thread: "b".padEnd(64, "0"),
+        })
         .catch((error: Error) => error.message);
       expect(answer).toBe(
         `The message isn't in channel ${open} in ${destination}.`,

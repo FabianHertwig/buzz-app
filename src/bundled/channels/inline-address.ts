@@ -9,13 +9,6 @@ import { panelSide, type PanelOpening } from "../../features/panels/service";
 
 export type ConversationTarget = Extract<OpenTarget, { kind: "conversation" }>;
 
-export const sameCommunityScope = (
-  left: ConversationTarget["scope"],
-  right: ConversationTarget["scope"],
-) =>
-  left.viewer === right.viewer &&
-  left.communityOrigin === right.communityOrigin;
-
 /** Visits retired together, and the one that takes their place. */
 export type Dismissal = Readonly<{
   visits(visit: OpenTarget): boolean;
@@ -26,7 +19,8 @@ export type Dismissal = Readonly<{
 export const sameScope = (visit: OpenTarget, target: ConversationTarget) =>
   visit.kind === "conversation" &&
   visit.channelId === target.channelId &&
-  sameCommunityScope(visit.scope, target.scope);
+  visit.scope.viewer === target.scope.viewer &&
+  visit.scope.communityOrigin === target.scope.communityOrigin;
 
 /** Whether `visit` is the address a thread tab's visit has: `rootId`'s
  * thread in `channelId`, for `target`'s viewer, with no detail beside it. */
@@ -209,12 +203,7 @@ export function linkedInline(
   link: ConversationTarget,
 ): ConversationTarget | undefined {
   const { messageId, threadRootId } = link;
-  if (
-    !messageId ||
-    link.channelId === current.channelId ||
-    !sameCommunityScope(current.scope, link.scope)
-  )
-    return;
+  if (!messageId || link.channelId === current.channelId) return;
   return {
     ...alone(current),
     inline: threadRootId ?? messageId,

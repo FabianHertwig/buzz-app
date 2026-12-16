@@ -31,12 +31,6 @@ type BuzzLink =
   | { format: "removed" }
   | { format: "entity"; route: EntityRoute }
   | {
-      format: "message-at";
-      communityOrigin: string;
-      channelId: string;
-      messageId: string;
-    }
-  | {
       format: "plugin";
       pluginId: string;
       pageId?: string;
@@ -389,27 +383,6 @@ export function parseBuzzLink(
     if (url.hostname === "settings") return parseSettingsLink(url, href);
     const channelPattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/;
     const eventPattern = /^[a-f0-9]{64}$/i;
-    if (url.hostname === "message-at") {
-      const [community] = url.searchParams.getAll("community");
-      const [channelId] = url.searchParams.getAll("channel");
-      const [messageId] = url.searchParams.getAll("id");
-      if (
-        !/^buzz:\/\/message-at\/?\?/i.test(href) ||
-        url.searchParams.size !== 3 ||
-        !community ||
-        !channelId ||
-        !channelPattern.test(channelId) ||
-        !messageId ||
-        !eventPattern.test(messageId)
-      )
-        return null;
-      return {
-        format: "message-at",
-        communityOrigin: relayOrigin(community),
-        channelId,
-        messageId: messageId.toLowerCase(),
-      };
-    }
     // Query parameters outside a form's grammar are ignored, values and repeats
     // included, as the original Buzz desktop client does. The channel forms carry
     // everything in the path, so any query is ignored there.
@@ -481,7 +454,6 @@ export function buzzLinkKind(href: string, communityOrigin?: string) {
   const link = parseBuzzLink(href, communityOrigin);
   if (!link) return null;
   if (link.format === "plugin-install") return "plugin";
-  if (link.format === "message-at") return "message";
   if (link.format !== "legacy") return "buzz";
   return link.threadRootId ? "thread" : link.messageId ? "message" : "channel";
 }
@@ -508,15 +480,6 @@ export function buzzLinkTarget(href: string, scope: NavigationScope) {
       pageId: "repos",
       scope,
     } as const;
-  if (link.format === "message-at")
-    return parseOpenTarget({
-      version: 1,
-      kind: "conversation",
-      scope: { viewer: scope.viewer, communityOrigin: link.communityOrigin },
-      channelId: link.channelId,
-      messageId: link.messageId,
-      messageLink: true,
-    });
   const { format: _format, ...destination } = link;
   // The link was size-checked without its scope, which can push it past the target limit.
   try {

@@ -2585,7 +2585,7 @@ it("searches by name, channel and date, best match first, citing each hit", asyn
   ).resolves.toContain("relay  deploy done");
 });
 
-it("reads a qualified message link here in its own community, and elsewhere through the host", async () => {
+it("reads a channel or thread of another community through the host, and its own here", async () => {
   const { client } = fake(community);
   const there = fake(community).client;
   const admit = vi.fn(async () => {});
@@ -2600,20 +2600,23 @@ it("reads a qualified message link here in its own community, and elsewhere thro
     query: vi.fn(client.query),
     elsewhere,
   };
-  const qualified = (community: string) =>
-    `buzz://message-at?${new URLSearchParams({ community, channel: "chan", id: root })}`;
-  const local = await read(client, {
-    message_url: `buzz://message?channel=chan&id=${root}`,
-  });
-  expect(local).toContain(`thread ${root} in chan`);
+  const local = await read(client, { thread: root, channel: "chan" });
   await expect(
-    read(bound, { message_url: qualified("wss://destination.example.test/") }),
+    read(bound, {
+      community: "wss://destination.example.test/",
+      thread: root,
+      channel: "chan",
+    }),
   ).resolves.toEqual(local);
   expect(elsewhere).not.toHaveBeenCalled();
 
   bound.query.mockClear();
   await expect(
-    read(bound, { message_url: qualified("https://other.example.test") }),
+    read(bound, {
+      community: "wss://other.example.test",
+      thread: root,
+      channel: "chan",
+    }),
   ).resolves.toEqual(`community https://other.example.test\n${local}`);
   expect(bound.query).not.toHaveBeenCalled();
   expect(elsewhere).toHaveBeenCalledExactlyOnceWith(
@@ -2622,23 +2625,10 @@ it("reads a qualified message link here in its own community, and elsewhere thro
   );
   expect(admit).toHaveBeenCalledExactlyOnceWith(["chan"]);
   await expect(
-    read(bound, { community: "wss://other.example.test", channel: "chan" }),
-  ).resolves.toMatch(
-    /^community https:\/\/other\.example\.test\nchannel chan\n/,
-  );
-  await expect(
-    read(bound, {
-      community: "https://third.example.test",
-      message_url: qualified("https://other.example.test"),
-    }),
-  ).rejects.toThrow("message_url is in another community than community.");
-  await expect(
     read(bound, { community: "https://other.example.test" }),
-  ).rejects.toThrow(
-    "In another community, give channel, thread or message_url.",
-  );
+  ).rejects.toThrow("In another community, give channel or thread.");
   await expect(
-    read(client, { message_url: qualified("https://other.example.test") }),
+    read(client, { community: "https://other.example.test", channel: "chan" }),
   ).rejects.toThrow("This host cannot read other communities.");
 });
 
