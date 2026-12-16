@@ -1458,7 +1458,12 @@ pub(crate) fn expand_home(directory: &str) -> Result<PathBuf, String> {
     } else {
         PathBuf::from(directory)
     };
+    if directory.is_empty() {
+        return Err("No process directory was given".into());
+    }
     if !path.is_absolute() {
+        // Agents post this error in the conversation, so the path stays local.
+        eprintln!("Rejected process directory {directory:?}");
         return Err("The process directory must be absolute".into());
     }
     Ok(path)

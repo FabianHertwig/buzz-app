@@ -831,6 +831,31 @@ it.each([false, true])(
   },
 );
 
+// A row of its own, as work under a reply's branch summary is, never rejoins
+// a message as its work ends: the row hands the focus on.
+it.each(["View Blossom profile", "Blossom"])(
+  "hands off focus on the work row's %s control as the work ends",
+  async (control) => {
+    const f = fixture();
+    const onFocusedRemoval = vi.fn();
+    const view = render(
+      <ActivityAccessory {...f.props} onFocusedRemoval={onFocusedRemoval} />,
+    );
+    try {
+      f.send(A, "here", 1, "turn_started", { triggeringEventIds: [root] });
+      const named = screen.getByRole("button", { name: control });
+      act(() => named.focus());
+      f.send(A, "here", 2, "turn_completed");
+      expect(onFocusedRemoval).not.toHaveBeenCalled();
+      await act(async () => vi.runAllTicks());
+      expect(onFocusedRemoval).toHaveBeenCalledOnce();
+    } finally {
+      view.unmount();
+      f.dispose();
+    }
+  },
+);
+
 const settle = () => act(async () => {});
 const openBubble = () =>
   fireEvent.click(
@@ -2772,6 +2797,15 @@ it("shows an agent's running work under the message its thread places it at, onc
       "View agent activity: Blossom, Reading file.ts",
     );
     expect(cue()).toBeNull();
+    // A thread may give every row its whole list of later posters. Bubbles
+    // has no place named for the request, so its work still stays there.
+    view.rerender(ui([A, B], "first"));
+    expect(under("request")).toHaveAccessibleName(
+      "View agent activity: Bubbles, working",
+    );
+    expect(under("first")).toHaveAccessibleName(
+      "View agent activity: Blossom, Reading file.ts",
+    );
     // Under Blossom's own message the work is the next row of that message's
     // group: it joins the group, has no name of its own, and leaves the
     // group's avatar on the message itself. Bubbles' work, under the request,
@@ -3123,6 +3157,122 @@ it("hands live work to only the latest history for each agent and keeps Stop and
     fireEvent.click(screen.getByRole("button", { name: "Stop Blossom" }));
     await settle();
     expect(stop).toHaveBeenCalledOnce();
+  } finally {
+    view.unmount();
+    f.dispose();
+  }
+});
+
+/** One history group for a working, stoppable local request. */
+function stoppableGroup(stop: () => Promise<void> = async () => {}) {
+  const local = createLocalAgentActivity();
+  const f = fixture(local);
+  const work = local.begin({
+    scope: "test",
+    agent: A,
+    channelId: "c",
+    messageId: root,
+    threadRootId: root,
+    thread: true,
+  });
+  work.interruptible(stop);
+  work.step("Read", "files");
+  const group = activityPresentation(
+    [
+      {
+        ...f.props.message,
+        id: "step",
+        authorId: A,
+        threadRootId: root,
+        replyParentId: root,
+        audience: "agents" as const,
+        content: "Checking the files",
+      },
+    ],
+    f.props.session.agentActivity.snapshot(),
+    new Set([A]),
+    root,
+  ).groups[0];
+  if (!group) throw new Error("Missing activity group");
+  const ui = (expanded: boolean) => (
+    <ActivityIndicatorPresentation>
+      <ActivityGroupPreview
+        session={f.props.session}
+        group={group}
+        profiles={f.profiles}
+        media={() => undefined}
+        expanded={expanded}
+        onToggle={() => {}}
+        openActivity={f.props.open}
+        canOpenActivity={() => true}
+        renderHistory={(row: ChannelMessage) => (
+          <p>{`History: ${row.content}`}</p>
+        )}
+      />
+    </ActivityIndicatorPresentation>
+  );
+  return { f, work, ui };
+}
+
+it("keeps a group's pending Stop through collapse and finishes it while collapsed", async () => {
+  let finish = () => {};
+  const { f, ui } = stoppableGroup(
+    () =>
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const view = render(ui(true));
+  const stop = () => screen.queryByRole("button", { name: "Stop Blossom" });
+  try {
+    fireEvent.click(stop() as HTMLElement);
+    await settle();
+    expect(stop()).toHaveAttribute("aria-disabled", "true");
+    view.rerender(ui(false));
+    view.rerender(ui(true));
+    expect(stop()).toHaveAttribute("aria-disabled", "true");
+    view.rerender(ui(false));
+    finish();
+    await settle();
+    expect(notify).toHaveBeenLastCalledWith("Stopped Blossom", "success");
+    view.rerender(ui(true));
+    expect(stop()).toBeNull();
+  } finally {
+    view.unmount();
+    f.dispose();
+  }
+});
+
+it("returns focus to the group's disclosure when its focused Stop retires", async () => {
+  const { f, work, ui } = stoppableGroup();
+  const view = render(ui(true));
+  try {
+    const stop = screen.getByRole("button", { name: "Stop Blossom" });
+    act(() => stop.focus());
+    act(() => work.finish({ ok: true }));
+    expect(stop.isConnected).toBe(false);
+    await act(async () => vi.runAllTicks());
+    expect(
+      screen.getByRole("button", { name: /^Collapse activity history/ }),
+    ).toHaveFocus();
+  } finally {
+    view.unmount();
+    f.dispose();
+  }
+});
+
+it("returns focus to the group's disclosure when the group collapses with Stop focused", async () => {
+  const { f, ui } = stoppableGroup();
+  const view = render(ui(true));
+  try {
+    const stop = screen.getByRole("button", { name: "Stop Blossom" });
+    act(() => stop.focus());
+    view.rerender(ui(false));
+    expect(stop.isConnected).toBe(false);
+    await act(async () => vi.runAllTicks());
+    expect(
+      screen.getByRole("button", { name: /^Show activity history/ }),
+    ).toHaveFocus();
   } finally {
     view.unmount();
     f.dispose();

@@ -7,6 +7,7 @@ import {
   VERIFIED_PROFILE_MAX_SYNCS,
   verifiedProfileFilter,
   type VerifiedProfileFilter,
+  type VerifiedProfileResume,
   type VerifiedProfileSink,
 } from "./verified-profile.ts";
 import { getLogger } from "../developer/logging.ts";
@@ -406,11 +407,13 @@ export type LiveSubscription = {
     filter: ArtifactSyncFilter,
     sink: ArtifactSyncSink,
   ): () => void;
-  /** Bounded NIP-FI projection REQ on this community socket. */
+  /** Bounded NIP-FI projection REQ of one or two filters on this community
+   * socket. Releasing a sync that reached EOSE returns where a replacement
+   * may resume without missing a head. */
   syncVerifiedProfiles?(
-    filter: VerifiedProfileFilter,
+    filters: readonly VerifiedProfileFilter[],
     sink: VerifiedProfileSink,
-  ): () => void;
+  ): () => VerifiedProfileResume | undefined;
   /** A live-only REQ for the viewer's own records, such as NIP-SL schedules:
    * every filter names the viewer as its only author or `#p` and asks for no
    * stored events. A lost socket ends it with `disconnected:`. */
@@ -711,10 +714,11 @@ export function subscribeRelayTraffic(
   type SyncWire = (
     | { filter: ArtifactSyncFilter; sink: ArtifactSyncSink; resumable?: never }
     | {
-        filter: VerifiedProfileFilter;
+        filters: readonly VerifiedProfileFilter[];
         sink: VerifiedProfileSink;
         /** An ordinary REQ (NIP-FI), not a NIP-AR sync, which has no resume. */
         resumable: true;
+        filter?: never;
       }
     | {
         filters: readonly OwnFilter[];
@@ -1656,11 +1660,15 @@ export function subscribeRelayTraffic(
       ]);
     }
   }
-  function clearSocket() {
-    // Receiving a frame is not delivery while its native check is pending.
-    const liveUntil = authenticated
+  /** The last second whose frames were all delivered, if authenticated.
+   * Receiving a frame is not delivery while its native check is pending. */
+  function deliveredUntil() {
+    return authenticated
       ? Math.floor(Math.min(heardAt, pendingSince ?? heardAt) / 1000)
       : undefined;
+  }
+  function clearSocket() {
+    const liveUntil = deliveredUntil();
     if (liveUntil !== undefined) {
       // EOSE on this connection is the only evidence a route was live. A
       // renewal, pending or failed, still streams through the established wire
@@ -1838,6 +1846,8 @@ export function subscribeRelayTraffic(
       data: unknown[];
       bytes: number;
       receivedAt: number;
+      queuedAt?: number;
+      queueWindowId?: number;
       done: () => void;
     }[] = [];
     // Frames before `head` are delivered; the queue is `incoming.slice(head)`.
@@ -1873,6 +1883,30 @@ export function subscribeRelayTraffic(
           runtimePerformance.tally("relay.intake", "frames", batch.length);
           const preparing = runtimePerformance.begin("relay.prepare");
           try {
+            if (preparing) {
+              let samples = 0;
+              let staleSamples = 0;
+              let totalMs = 0;
+              let maxMs = 0;
+              for (const { queuedAt, queueWindowId } of batch) {
+                if (queuedAt === undefined) continue;
+                if (queueWindowId !== preparing.windowId) {
+                  staleSamples++;
+                  continue;
+                }
+                const waitMs = preparing.start - queuedAt;
+                samples++;
+                totalMs += waitMs;
+                maxMs = Math.max(maxMs, waitMs);
+              }
+              runtimePerformance.tallyRelayQueueWait(
+                preparing,
+                samples,
+                totalMs,
+                maxMs,
+                staleSamples,
+              );
+            }
             for (const { data } of batch) {
               if (data[0] !== "EVENT" || !active(data)) continue;
               try {
@@ -2126,7 +2160,20 @@ export function subscribeRelayTraffic(
         let queued: Promise<void>;
         try {
           queued = new Promise<void>((done) => {
-            incoming.push({ data, bytes, receivedAt: heardAt, done });
+            const entry: (typeof incoming)[number] = {
+              data,
+              bytes,
+              receivedAt: heardAt,
+              done,
+            };
+            if (frame) {
+              const queuedAt = runtimePerformance.timestampInWindow(frame);
+              if (queuedAt !== undefined) {
+                entry.queuedAt = queuedAt;
+                entry.queueWindowId = frame.windowId;
+              }
+            }
+            incoming.push(entry);
             incomingBytes += bytes;
             pendingSince ??= heardAt;
             runtimePerformance.tally("relay.intake", "queued");
@@ -2567,36 +2614,47 @@ export function subscribeRelayTraffic(
         syncInterests();
       };
     },
-    syncVerifiedProfiles(filter, sink) {
-      const checked = verifiedProfileFilter(
-        filter.authors[0],
-        filter["#d"],
-        filter.since,
+    syncVerifiedProfiles(filters, sink) {
+      const authority = filters[0]?.authors[0];
+      if (
+        !authority ||
+        filters.length > 2 ||
+        filters.some((filter) => filter.authors[0] !== authority)
+      )
+        throw new Error("Invalid verified-profile subscription");
+      const checked = filters.map((filter) =>
+        verifiedProfileFilter(authority, filter["#d"], filter.since),
       );
-      const sync: SyncWire = { filter: checked, sink, resumable: true };
+      const sync: SyncWire = { filters: checked, sink, resumable: true };
       if (closed) {
         queueMicrotask(() =>
           sink.closed("unsupported: relay session disposed"),
         );
-        return () => {};
+        return () => undefined;
       }
       if (profileSyncs.size >= VERIFIED_PROFILE_MAX_SYNCS) {
         queueMicrotask(() =>
           sink.closed("error: profile sync capacity reached"),
         );
-        return () => {};
+        return () => undefined;
       }
       syncs.add(sync);
       profileSyncs.add(sync);
       syncInterests();
       return () => {
         profileSyncs.delete(sync);
-        if (!syncs.delete(sync)) return;
+        if (!syncs.delete(sync)) return undefined;
+        // A sync live on this socket delivered every head until the last
+        // delivered frame; the overlap covers clock drift and late releases.
+        const until = sync.wire && sync.eose ? deliveredUntil() : undefined;
         if (sync.wire) {
           syncWires.delete(sync.wire);
           send(["CLOSE", sync.wire]);
         }
         syncInterests();
+        return until === undefined
+          ? undefined
+          : { since: Math.max(0, until - lag) };
       };
     },
     followOwn(filters, sink) {

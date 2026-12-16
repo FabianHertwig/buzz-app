@@ -1,0 +1,48 @@
+diff --git a/dist/cjs/index.js b/dist/cjs/index.js
+index 31f964eed6495ff30949a006645704bbd7a714e9..0837693e85ba78e1e8440327ca42353bd6d11150 100644
+--- a/dist/cjs/index.js
++++ b/dist/cjs/index.js
+@@ -4271,6 +4271,19 @@ function watch(native, track) {
+     track?.pooled && setCompositorLayer(track, true);
+     native.track = track;
+     native.onfinish = track ? onNativeFinish : null;
++    /**
++     * WebKit keeps an animation, and the element it moves, for as long as
++     * the animation has a timeline, even after cancel(). One that no track
++     * plays gives its timeline up until a track plays it again.
++     */
++    if (track && native.parkedTimeline) {
++        native.timeline = native.parkedTimeline;
++        native.parkedTimeline = undefined;
++    }
++    else if (!track && native.timeline) {
++        native.parkedTimeline = native.timeline;
++        native.timeline = null;
++    }
+ }
+ 
+ const supportsScrollTimeline = /* @__PURE__ */ memoSupports(() => window.ScrollTimeline !== undefined, "scrollTimeline");
+diff --git a/dist/es/animation/MultiValueAnimation.mjs b/dist/es/animation/MultiValueAnimation.mjs
+index 75fdceb44f34ed540592be4c7fc88092d42e3b04..1ba6b012bbccb864ab66c5960d432face3cf0620 100644
+--- a/dist/es/animation/MultiValueAnimation.mjs
++++ b/dist/es/animation/MultiValueAnimation.mjs
+@@ -724,6 +724,19 @@ function watch(native, track) {
+     track?.pooled && setCompositorLayer(track, true);
+     native.track = track;
+     native.onfinish = track ? onNativeFinish : null;
++    /**
++     * WebKit keeps an animation, and the element it moves, for as long as
++     * the animation has a timeline, even after cancel(). One that no track
++     * plays gives its timeline up until a track plays it again.
++     */
++    if (track && native.parkedTimeline) {
++        native.timeline = native.parkedTimeline;
++        native.parkedTimeline = undefined;
++    }
++    else if (!track && native.timeline) {
++        native.parkedTimeline = native.timeline;
++        native.timeline = null;
++    }
+ }
+ 
+ export { MultiValueAnimation, ValueTrack, endValues, fire, hold, leaveGroups, natives, regroup, run, syncNative, teardown, timelineSupport, watch };

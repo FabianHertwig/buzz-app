@@ -1810,6 +1810,10 @@
   --border-unread-divider: var(--accent-8);
   --surface-sidebar-selected: var(--accent-9);
   --text-sidebar-selected: var(--accent-contrast);
+  --surface-sidebar-row-active: var(--accent-3);
+  --affordance-sidebar-row-active-hover: var(--accent-4);
+  --border-sidebar-row-active: var(--accent-8);
+  --border-row-control-active: var(--accent-11);
   /* Corner counts keep a dark fill and readable accent ink in both modes. */
   --surface-dock-count: var(--mono-2-dark);
   --text-dock-count: var(--accent-link-dark);
@@ -1864,6 +1868,10 @@
   --border-unread-divider: var(--accent-8);
   --surface-sidebar-selected: var(--accent-9);
   --text-sidebar-selected: var(--accent-contrast);
+  --surface-sidebar-row-active: var(--accent-3);
+  --affordance-sidebar-row-active-hover: var(--accent-4);
+  --border-sidebar-row-active: var(--accent-8);
+  --border-row-control-active: var(--accent-11);
   /* Corner counts keep a dark fill and readable accent ink in both modes. */
   --surface-dock-count: var(--mono-2-dark);
   --text-dock-count: var(--accent-link-dark);
@@ -2251,6 +2259,12 @@
   --text-color-sidebar-selected: var(--text-sidebar-selected);
   --text-color-sidebar-hover: var(--text-sidebar-hover);
   --color-surface-sidebar-selected: var(--surface-sidebar-selected);
+  --color-surface-sidebar-row-active: var(--surface-sidebar-row-active);
+  --color-affordance-sidebar-row-active-hover: var(
+    --affordance-sidebar-row-active-hover
+  );
+  --border-color-sidebar-row-active: var(--border-sidebar-row-active);
+  --border-color-row-control-active: var(--border-row-control-active);
   --color-surface-dock-count: var(--surface-dock-count);
   --text-color-dock-count: var(--text-dock-count);
   --color-surface-corner-count: var(--surface-corner-count);

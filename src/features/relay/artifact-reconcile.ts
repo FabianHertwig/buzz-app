@@ -55,6 +55,26 @@ const queryFor = (type: string) => ({
   "#type": [type],
 });
 const sourceFor = (type: string) => JSON.stringify(queryFor(type));
+const MAX_CURSOR_RETRIES = 2;
+
+function waitForCursorRetry(delay: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    signal.throwIfAborted();
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(
+      () => {
+        signal.removeEventListener("abort", abort);
+        resolve();
+      },
+      delay * (1 + Math.random() / 2),
+    );
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
 function savedCheckpoint(value: string | null): string | undefined {
   if (!value) return;
   try {
@@ -259,6 +279,7 @@ export async function reconcileArtifactDelta(
   signal: AbortSignal,
   options: {
     reportFailure?: boolean;
+    cursorRetryDelay?: () => number | undefined;
     recovery?: {
       state: { rejectedCheckpoint?: string | undefined };
       admit: (rejected: boolean) => (() => void) | undefined;
@@ -289,17 +310,39 @@ export async function reconcileArtifactDelta(
       let cursor: string | undefined;
       try {
         let startedAt: string | undefined;
+        let retries = 0;
         const cursors = new Set<string>();
         while (true) {
-          const page = await reader.delta(
-            queryFor(type),
-            cursor !== undefined
-              ? { cursor }
-              : checkpoint !== undefined
-                ? { checkpoint }
-                : {},
-            signal,
-          );
+          signal.throwIfAborted();
+          let page: Awaited<ReturnType<ArtifactIncrementalReader["delta"]>>;
+          try {
+            page = await reader.delta(
+              queryFor(type),
+              cursor !== undefined
+                ? { cursor }
+                : checkpoint !== undefined
+                  ? { checkpoint }
+                  : {},
+              signal,
+            );
+          } catch (error) {
+            if (
+              cursor === undefined ||
+              retries >= MAX_CURSOR_RETRIES ||
+              !(error instanceof ArtifactIncrementalError) ||
+              error.code !== "incremental_unavailable" ||
+              error.status !== 503
+            )
+              throw error;
+            signal.throwIfAborted();
+            // The same 503 can mean a busy relay or a failed read. Only
+            // retry in place while the collection has a short retry left.
+            const delay = options.cursorRetryDelay?.();
+            if (delay === undefined) throw error;
+            retries++;
+            await waitForCursorRetry(delay, signal);
+            continue;
+          }
           signal.throwIfAborted();
           if (startedAt !== undefined && page.startedAt !== startedAt)
             throw new Error("Artifact sync capture changes between pages");

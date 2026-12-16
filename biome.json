@@ -111,6 +111,10 @@
       "plugins": ["./src/shared/clipboard.grit"]
     },
     {
+      "includes": ["src/**/*.{ts,tsx}", "!src/shared/DndContext.tsx"],
+      "plugins": ["./src/shared/dnd-context.grit"]
+    },
+    {
       "includes": [
         "src/features/relay/**/*.{ts,tsx}",
         "src/features/agents/**/*.{ts,tsx}",

@@ -224,6 +224,9 @@
     justify-self: center;
     container-type: inline-size;
   }
+  .shell-header:has(.shell-plugin-navigation) .shell-menu-search {
+    min-width: 7rem;
+  }
   .shell-background .shell-menu-search > .buzz-button {
     width: 100%;
   }

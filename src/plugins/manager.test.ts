@@ -161,8 +161,14 @@ it("keeps startup unsettled while a failed catalog read retries, but not in reco
   expect(pages.snapshot()).toHaveLength(0);
   expect(root.pluginStatus.settled?.()).toBe(true);
 });
-it("activates and observes CLI changes without any React subscribers", async () => {
-  const { plugins, pages, installation } = harness();
+it("activates and observes CLI changes without any React subscribers, polling an unchanged catalog by its key", async () => {
+  const { plugins, pages, installation } = harness({
+    getCatalog: vi.fn(async (_inUse?: readonly string[], known?: string) =>
+      known === "one"
+        ? { status: "unchanged" as const }
+        : { ...ready(), key: "one" },
+    ),
+  });
   expect(plugins.startup()).toBe("loading");
   await vi.advanceTimersByTimeAsync(0);
   expect(plugins.startup()).toBe("ready");
@@ -170,9 +176,14 @@ it("activates and observes CLI changes without any React subscribers", async () 
   const snapshot = plugins.snapshot();
   await vi.advanceTimersByTimeAsync(1000);
   expect(plugins.snapshot()).toBe(snapshot);
-  vi.mocked(installation.getCatalog).mockResolvedValue(ready(false));
+  expect(installation.getCatalog).toHaveBeenLastCalledWith(undefined, "one");
+  vi.mocked(installation.getCatalog).mockResolvedValue({
+    ...ready(false),
+    key: "two",
+  });
   await vi.advanceTimersByTimeAsync(1000);
   expect(pages.snapshot()).toHaveLength(0);
+  expect(plugins.snapshot().configuration).toEqual(ready(false));
 });
 it("publishes the managed policy beside the catalog and follows its changes without activating anything", async () => {
   const entry = {

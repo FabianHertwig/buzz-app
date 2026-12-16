@@ -531,6 +531,7 @@ export class AgentSessions {
             ...delivered,
             error:
               "The remote Claude session cannot be restored. Start a new session to continue.",
+            ...(delivered.error ? { cause: delivered.error } : {}),
           };
         let retry: string;
         try {
@@ -660,6 +661,7 @@ export class AgentSessions {
     signal?: AbortSignal,
     attribute?: Attribute,
     pick: () => Promise<TurnPick | undefined> = async () => ({}),
+    current?: () => boolean,
   ): Promise<Settled> {
     if (this.disposed) return { ok: false, error: "Claude was stopped" };
     if (signal?.aborted) return { ok: false, error: message(signal.reason) };
@@ -670,6 +672,7 @@ export class AgentSessions {
     // stopped; one that spawns after the turn was given up is stopped at once.
     let spawned: ClaudeProcess | undefined;
     let over = false;
+    let preparingInput = false;
     try {
       const live = await abortable(
         this.start(
@@ -689,6 +692,7 @@ export class AgentSessions {
       live.process.conversation = key;
       live.process.onActivity = this.options.onChange;
       this.once.set(key, live);
+      preparingInput = true;
       const text = await abortable(Promise.resolve(prompt()), signal);
       if (text === undefined || this.disposed) return { ok: true };
       const chosen = await abortable(pick(), signal);
@@ -701,12 +705,20 @@ export class AgentSessions {
             signal,
           )
         : "";
+      signal?.throwIfAborted();
+      if (current?.() === false) return { ok: true, undelivered: true };
+      preparingInput = false;
       return await abortable(
         live.process.send(note ? `${note}\n\n${text}` : text, chosen),
         signal,
       );
     } catch (error) {
-      if (signal?.aborted) return { ok: false, error: message(signal.reason) };
+      if (signal?.aborted)
+        return {
+          ok: false,
+          error: message(signal.reason),
+          ...(preparingInput && { undelivered: true }),
+        };
       console.warn("Claude could not start a one-off session", error);
       return { ok: false, error: "Claude could not start" };
     } finally {

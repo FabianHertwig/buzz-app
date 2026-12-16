@@ -147,6 +147,25 @@
 .row:is([data-selected], :has([data-spring-loaded="on"]))::before {
   background: var(--surface-sidebar-selected);
 }
+/* An active inline row control frames its unselected row in an accent-tinted
+   chassis so the row keeps its full-width landmark. Keep :has() direct-child
+   so WebKit never restyles unrelated rows. */
+.row:not([data-selected], :has([data-spring-loaded="on"])):has(
+  > [data-team-row-control-slot] [data-team-row-control][aria-current]
+)::before {
+  background: var(--surface-sidebar-row-active);
+  box-shadow: inset 0 0 0 1.25px var(--border-sidebar-row-active);
+}
+.row:not([data-selected], :has([data-spring-loaded="on"])):has(
+  > [data-team-row-control-slot] [data-team-row-control][aria-current]
+):is(:hover, :has([data-context-menu-present]))::before {
+  background: var(--affordance-sidebar-row-active-hover);
+}
+.row:not([data-selected], :has([data-spring-loaded="on"])):has(
+  > [data-team-row-control-slot] [data-team-row-control][aria-current]:hover
+)::before {
+  background: var(--surface-sidebar-row-active);
+}
 .row:has([data-spring-loaded]) {
   transition: none;
 }
@@ -241,6 +260,18 @@
    saturated accent; the weight still marks it unread. */
 .row[data-selected][data-ordinary] .label {
   color: var(--text-row-selected);
+}
+.row:not([data-selected], :has([data-spring-loaded="on"])):has(
+  > [data-team-row-control-slot] [data-team-row-control][aria-current]
+) {
+  & [data-variant="row"] {
+    --navigation-item-text: var(--text-standard);
+    color: var(--text-standard);
+  }
+
+  &:not([data-ordinary]) .label {
+    font-weight: var(--type-weight-medium);
+  }
 }
 .menu {
   width: max-content;

@@ -206,7 +206,6 @@ function useItemAppearance() {
         ease: [0.23, 1, 0.32, 1] as const,
         opacity: { duration: instant ? 0 : 0.15 },
       },
-      inert: !present,
       "aria-hidden": !present || undefined,
     },
   };

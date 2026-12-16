@@ -783,6 +783,16 @@ export function ChannelInventory({
   useEffect(() => {
     if (list.activityStatus !== "error") setActivityErrorDismissed(false);
   }, [list.activityStatus]);
+  const [preferencesErrorDismissed, setPreferencesErrorDismissed] =
+    useState(false);
+  useEffect(() => {
+    if (preferences.status === "ready") setPreferencesErrorDismissed(false);
+  }, [preferences.status]);
+  const migrationPending = !!preferences.data?.workspaceMigrationPending;
+  const [migrationDismissed, setMigrationDismissed] = useState(false);
+  useEffect(() => {
+    if (!migrationPending) setMigrationDismissed(false);
+  }, [migrationPending]);
   const handoff = useChannelNavigation();
   // Stable refs: the whole handoff changes with every navigation state, and
   // row callbacks that depend on it would rerender every sidebar row.
@@ -3479,13 +3489,12 @@ export function ChannelInventory({
               </button>
             </div>
           ))}
-        {!cached &&
-        startup.ready &&
-        preferences.data?.workspaceMigrationPending ? (
+        {!cached && startup.ready && migrationPending && !migrationDismissed ? (
           <ToastNotice
             title="Some workspaces couldn’t load"
             description="Retry to load your previous workspaces and edit the layout."
             tone="warning"
+            onDismiss={() => setMigrationDismissed(true)}
           >
             <Button type="button" size="sm" onClick={preferences.reload}>
               Retry
@@ -3494,11 +3503,13 @@ export function ChannelInventory({
         ) : !cached &&
           startup.ready &&
           preferences.status === "error" &&
-          !preferences.transient ? (
+          !preferences.transient &&
+          !preferencesErrorDismissed ? (
           <ToastNotice
             title="Saved sidebar preferences couldn’t refresh"
             description="Your conversations are still available."
             tone="warning"
+            onDismiss={() => setPreferencesErrorDismissed(true)}
           >
             <Button type="button" size="sm" onClick={preferences.reload}>
               Retry

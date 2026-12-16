@@ -334,6 +334,104 @@
   .buzz-button[data-outline-subtle] {
     --interaction-border: var(--border-standard);
   }
+  /* Inline navigation-row capsule: hollow 1px outline at rest, opaque panel
+     cutout on a selected or active-sibling row (resetting inherited
+     selected-row text roles and avoiding gray on accent), and solid accent
+     with subtle rim and lift when active. */
+  .buzz-button[data-variant="row-control"] {
+    font-weight: var(--type-weight-medium);
+    color: var(--text-subtle);
+    background: transparent;
+    box-shadow: inset 0 0 0 1px var(--border-prominent);
+  }
+  .buzz-button[data-variant="row-control"][aria-current] {
+    --text-standard: var(--text-sidebar-selected);
+    color: var(--text-sidebar-selected);
+    font-weight: var(--type-weight-semibold);
+    background: var(--surface-sidebar-selected);
+    box-shadow:
+      inset 0 0 0 1px var(--border-row-control-active),
+      var(--shadow-xs);
+  }
+  [data-selected]
+    .buzz-button[data-variant="row-control"]:not(
+      [aria-current],
+      [data-disabled]
+    ),
+  [data-row-control-active]
+    .buzz-button[data-variant="row-control"]:not(
+      [aria-current],
+      [data-disabled]
+    ) {
+    --text-standard: var(--text-control-selected);
+    --text-subtle: var(--text-secondary);
+    --text-metadata: var(--text-tertiary);
+    color: var(--text-navigation);
+    background: var(--surface-panel);
+    box-shadow: inset 0 0 0 1px var(--border-prominent);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .buzz-button[data-variant="row-control"]:not(
+        [aria-current],
+        [data-disabled]
+      ):hover {
+      background: var(--surface-panel);
+      color: var(--text-standard);
+      box-shadow: inset 0 0 0 1px var(--border-prominent);
+    }
+    .buzz-button[data-variant="row-control"][aria-current]:not(
+        [data-disabled]
+      ):hover {
+      background: var(--affordance-accent-prominent-hover);
+    }
+    [data-selected]
+      .buzz-button[data-variant="row-control"]:not(
+        [aria-current],
+        [data-disabled]
+      ):hover,
+    [data-row-control-active]
+      .buzz-button[data-variant="row-control"]:not(
+        [aria-current],
+        [data-disabled]
+      ):hover {
+      background: var(--affordance-subtle-hover);
+      color: var(--text-standard);
+      box-shadow: inset 0 0 0 1px var(--border-prominent);
+    }
+  }
+  .buzz-button[data-variant="row-control"]:not(
+    [aria-current],
+    [data-disabled]
+  ):is(:active, [aria-expanded="true"]:not([data-highlight-expanded="false"])) {
+    background: var(--affordance-subtle-pressed);
+    color: var(--text-standard);
+    box-shadow: inset 0 0 0 1px var(--border-prominent);
+  }
+  .buzz-button[data-variant="row-control"][aria-current]:not(
+    [data-disabled]
+  ):is(:active, [aria-expanded="true"]:not([data-highlight-expanded="false"])) {
+    background: var(--affordance-accent-prominent-pressed);
+  }
+  [data-selected]
+    .buzz-button[data-variant="row-control"]:not(
+      [aria-current],
+      [data-disabled]
+    ):is(
+      :active,
+      [aria-expanded="true"]:not([data-highlight-expanded="false"])
+    ),
+  [data-row-control-active]
+    .buzz-button[data-variant="row-control"]:not(
+      [aria-current],
+      [data-disabled]
+    ):is(
+      :active,
+      [aria-expanded="true"]:not([data-highlight-expanded="false"])
+    ) {
+    background: var(--affordance-subtle-pressed);
+    color: var(--text-standard);
+    box-shadow: inset 0 0 0 1px var(--border-prominent);
+  }
 
   /* Only the dashes travel around the overdue outline; its geometry stays still. */
   .buzz-button[data-variant="attention"] {
@@ -910,6 +1008,7 @@
   .buzz-button:is(
     [data-variant="ghost"],
     [data-variant="outline"],
+    [data-variant="row-control"],
     [data-variant="attention"],
     [data-variant="link"]
   )[data-disabled]:is(
@@ -923,6 +1022,10 @@
     [data-loading-appearance="disabled"]
   ),
   .buzz-button[data-variant="outline"][data-disabled]:is(
+    :not([data-loading]),
+    [data-loading-appearance="disabled"]
+  ),
+  .buzz-button[data-variant="row-control"][data-disabled]:is(
     :not([data-loading]),
     [data-loading-appearance="disabled"]
   ) {
@@ -981,7 +1084,20 @@
     @apply floating-surface;
     box-shadow: var(--shadow-popover);
     padding: var(--space-4);
+    /* Keep the scrollbar inside the rounded corners. Variants with smaller
+       padding restore the 1px border. */
+    --scroll-inset: calc(var(--space-4) - var(--space-1));
+    --scroll-edge: calc(var(--space-4) + 1px);
+    @apply scroll-inset;
     pointer-events: none;
+
+    @media (forced-colors: active) {
+      /* Redraw the contour the Canvas bands hide; a focus ring replaces it. */
+      &:not(:focus-visible) {
+        outline: 1px solid CanvasText;
+        outline-offset: -1px;
+      }
+    }
     transform-origin: var(--transform-origin);
     transition:
       opacity var(--duration-state) var(--easing-state),
@@ -1019,7 +1135,34 @@
   .buzz-preview-card[data-starting-style],
   .buzz-preview-card[data-ending-style] {
     opacity: 0;
-    transform: scale(0.98);
+    @media (prefers-reduced-motion: no-preference) {
+      transform: scale(0.98);
+    }
+  }
+
+  .buzz-preview-card[data-tone="media"] {
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    max-width: var(--available-width);
+    transform: none;
+    /* The media unmounts on close. An empty exit transition makes Base UI
+       treat re-entry as an immediate reopen even after leaving the group. */
+    transition: none;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .buzz-preview-card[data-tone="media"]:not([data-opened-warm]) {
+      &[data-open] {
+        transition:
+          opacity var(--duration-fast) var(--easing-state),
+          transform var(--duration-settle) var(--easing-enter);
+      }
+
+      &[data-starting-style] {
+        transform: scale(0.84);
+      }
+    }
   }
 
   /* A closing preview still follows its trigger; it must not take the pointer
@@ -1269,6 +1412,10 @@
 
   .panel[data-shape="capsule"] {
     border-radius: var(--radius-pill);
+  }
+
+  .panel[data-clip] {
+    overflow: clip;
   }
 
   /* A flat panel has no edge; its fill separates it from the tint. Sidebar
@@ -1632,18 +1779,20 @@
     gap: var(--space-1);
   }
 
-  /* Outlined filters with a trailing search. */
-  .buzz-tabs[data-variant="capsule"] {
+  /* Pill filters with a wrapping trailing action. */
+  .buzz-tabs:is([data-variant="capsule"], [data-variant="pills"]) {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: var(--space-3);
   }
-  .buzz-tabs[data-variant="capsule"] .buzz-tabs-list {
+  .buzz-tabs:is([data-variant="capsule"], [data-variant="pills"])
+    .buzz-tabs-list {
     gap: var(--space-2);
   }
-  .buzz-tabs[data-variant="capsule"] .buzz-tabs-tab {
+  .buzz-tabs:is([data-variant="capsule"], [data-variant="pills"])
+    .buzz-tabs-tab {
     min-height: var(--size-control-sm);
     padding: var(--space-1h) var(--space-3);
     border: 1px solid transparent;
@@ -1655,12 +1804,31 @@
     background: var(--interaction-hover);
     color: var(--text-standard);
   }
-  .buzz-tabs[data-variant="capsule"] .buzz-tabs-tab[data-selected] {
+  .buzz-tabs:is([data-variant="capsule"], [data-variant="pills"])
+    .buzz-tabs-tab[data-selected] {
     border-color: var(--border-standard);
     color: var(--text-standard);
   }
-  .buzz-tabs[data-variant="capsule"] .buzz-tabs-indicator {
+  .buzz-tabs:is([data-variant="capsule"], [data-variant="pills"])
+    .buzz-tabs-indicator {
     display: none;
+  }
+
+  .buzz-tabs[data-variant="pills"] .buzz-tabs-list {
+    max-inline-size: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .buzz-tabs[data-variant="pills"] .buzz-tabs-tab {
+    flex: none;
+    color: var(--text-standard);
+  }
+
+  .buzz-tabs[data-variant="pills"] .buzz-tabs-tab[data-selected] {
+    border-color: transparent;
+    background: var(--affordance-prominent);
+    color: var(--text-on-prominent);
   }
 
   /* Segmented filters on opaque surfaces, as used by sidebar scope. */
@@ -2611,7 +2779,9 @@
     background: transparent;
     border-color: transparent;
   }
-  /* A hovered task card is the sidebar's only shaded card until hover leaves. */
+  /* A hovered task card is the sidebar's only shaded card until hover leaves.
+     Unshaded cards are already transparent. Matching only the shaded ones
+     lets WebKit restyle those few cards on hover, not every card. */
   :where(
     .buzz-sidebar-navigation:has(
       .navigation-card
@@ -2620,6 +2790,17 @@
   )
   .navigation-card:is([data-tone="tonal"], [data-tone="inset"]):where(
     :not(:has(> :is(.navigation-card-row, .navigation-card-footer):hover))
+  ):where(
+    :has(> .navigation-card-row [aria-current="page"]),
+    :has(
+      > :is(.navigation-card-row, .navigation-card-footer)
+        :is(
+          :focus-visible,
+          [data-context-menu-present],
+          [aria-expanded="true"][aria-haspopup="menu"]
+        )
+    ),
+    [data-context-menu-present]
   ) {
     background: transparent;
     border-color: transparent;
@@ -3357,6 +3538,27 @@
   .buzz-popover-popup[data-padding="list"] .navigation-item {
     border-radius: var(--floating-inner-radius);
   }
+  /* A fit list sizes from its rows, so its rows can't size from it: a
+     percentage width there is circular, and WebKit keeps a wider earlier
+     width. The list stretches its rows as a column instead, which also
+     stretches buttons that would otherwise shrink to their label. It hugs
+     its content from the compact width up to a menu's widest, 32rem, so
+     full addresses fit; longer text wraps or truncates. */
+  .buzz-popover-popup[data-size="fit"][data-padding="list"] {
+    display: flex;
+    flex-direction: column;
+    min-width: min(14rem, var(--available-width));
+    max-width: min(32rem, var(--available-width), calc(100vw - var(--space-4)));
+  }
+  .buzz-popover-popup[data-size="fit"][data-padding="list"] .navigation-item {
+    flex: 1 1 auto;
+    width: auto;
+  }
+  /* The column scrolls past its max height rather than squeezing rows. */
+  .buzz-popover-popup[data-size="fit"][data-padding="list"] > *,
+  .buzz-popover-popup[data-size="fit"][data-padding="list"] > .navigation-item {
+    flex: none;
+  }
   .buzz-popover-popup[data-padding="none"] {
     --floating-inset: 0px;
     padding: 0;
@@ -3386,6 +3588,22 @@
     min-width: 0;
     gap: var(--space-half);
     overflow-wrap: anywhere;
+  }
+  .buzz-choice-row[data-responsive] > .buzz-choice-row-content {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  @container (max-width: 25rem) {
+    .buzz-choice-row[data-responsive] {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      row-gap: var(--space-1);
+    }
+    .buzz-choice-row[data-responsive]:has(> .buzz-choice-row-leading) {
+      grid-template-columns: auto minmax(0, 1fr);
+    }
+    .buzz-choice-row[data-responsive] > .buzz-choice-row-trailing {
+      grid-column: -2 / -1;
+    }
   }
   .buzz-choice-row-description,
   .buzz-choice-row-trailing {

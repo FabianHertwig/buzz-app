@@ -140,9 +140,9 @@ export type AttachmentRendererProps = Readonly<{
   message?: ChannelMessage | undefined;
   FileCard?: FileCardComponent | undefined;
   onRemove?: (() => void) | undefined;
-  /** The slot the host draws the card in, present only when its renderer
-   * sets `rail` and the card sits in a message's preview rail, as
-   * `LinkPreviewProps.size` is: `large` only when its `sizes` declared it.
+  /** The slot the host draws the card in, present only when the card sits in
+   * a message's preview rail, as `LinkPreviewProps.size` is: `large` only when
+   * its `sizes` declared it.
    * Buzz 1.0.16 and later; `large` with `AttachmentRenderer.sizes`. */
   size?: "small" | "large" | undefined;
 }> &
@@ -153,21 +153,20 @@ export type AttachmentRenderer = Readonly<{
   matches(attachment: Attachment): boolean;
   /** Claim strength when several renderers match an attachment; see `MatchOrder`. */
   order?: MatchOrder<Attachment> | undefined;
-  /** Opts a file or audio card into the message's preview rail, as
-   * `LinkPreviewRenderer.rail` does: the host gives it the small slot, clips
-   * whatever draws past it and passes `size`. Images and videos stay out of
-   * the rail. Buzz 1.0.16 and later; set `minBuzzVersion` rather than
-   * checking. */
+  /** @deprecated Every file or audio card is drawn in the message's preview
+   * rail, as `LinkPreviewRenderer.rail` once opted in, so this does nothing.
+   * Videos and images stay out of the rail, except, from Buzz 1.0.21, an image
+   * some attachment renderer claims. */
   rail?: true | undefined;
   /** The sizes this renderer can draw an attachment's card at, with the rules
    * of `LinkPreviewRenderer.sizes`: asked once per attachment, with only what
    * the message says about it before anything loads, so it must be
-   * synchronous and side-effect free. Undefined means small only. Honoured
-   * only with `rail`. A large card goes in the message's rail of large cards,
-   * ahead of its large link cards. The composer's row has no large slot: a
-   * draft's card that can be small draws small, and one that can only be
-   * large is replaced by the host's fallback. Hosts that honour it set
-   * `conversation.attachmentSizes`; older ones ignore it. */
+   * synchronous and side-effect free. Undefined means small only. A large
+   * card goes in the message's rail of large cards, ahead of its large link
+   * cards. The composer's row has no large slot: a draft's card that can be
+   * small draws small, and one that can only be large is replaced by the
+   * host's fallback. Hosts that honour it set `conversation.attachmentSizes`;
+   * older ones ignore it. */
   sizes?:
     | ((attachment: AttachmentSummary) => CardSizes | undefined)
     | undefined;
@@ -187,6 +186,12 @@ export type ComposerTool = Readonly<{
   title: string;
   /** Lower values appear first; defaults to zero. Equal values sort by contribution key. */
   order?: number;
+  /** `send` puts the tool just before the Send button, as a compact control,
+   * instead of in the tool row. The host shows it only while composing a new
+   * message, not while editing a sent one. Hosts that support it set
+   * `conversation.sendTools`; older hosts ignore it and show the tool in the
+   * row. */
+  placement?: "send" | undefined;
   component: ComponentType<ComposerToolProps>;
   /** Optional emoji-only chooser for the message reaction row. */
   reactionComponent?: ComponentType<ReactionToolProps>;
@@ -257,12 +262,11 @@ export type LinkPreviewProps = Readonly<{
    * preview, and rejects with an `Error` if the message has changed so that the
    * link is no longer there as drawn. */
   dismiss?: (() => Promise<void>) | undefined;
-  /** The slot the host draws the card in, present only when its renderer
-   * sets `rail`, and only a size the renderer's `sizes` declared for the
-   * link. `small` is 58px tall at the default text size, scaling with it,
-   * and at most 24rem wide, narrowing with the column: an optional 40px
-   * tile, a one-line title and one caption line, as `ui.SmallCard` draws
-   * them.
+  /** The slot the host draws the card in: only a size the renderer's `sizes`
+   * declared for the link, and `small` without them. `small` is 58px tall at
+   * the default text size, scaling with it, and at most 24rem wide, narrowing
+   * with the column: an optional 40px tile, a one-line title and one caption
+   * line, as `ui.SmallCard` draws them.
    * `large` is 15rem tall and as wide as the declared aspect, narrowed to
    * the column.
    * In a sent message, a card alone in its row widens up to 40rem, narrowed
@@ -326,20 +330,20 @@ export type LinkPreviewRenderer = Readonly<{
   subscribe?: ((listener: () => void) => () => void) | undefined;
   /** The id of a Settings card this plugin registers, where setup happens. */
   settings?: string | undefined;
-  /** Opts the cards into the message's preview rail, like strict mode: the
-   * host gives every card the same fixed slot, clips whatever draws past it
-   * and passes `size`. The card fills the slot (`width: 100%; height: 100%`),
-   * is its final size on the first frame, keeps one line of title and one of
-   * caption, and leaves the top-right 28px square to the remove control when
-   * `dismiss` is present. `ui.SmallCard` follows all of this. Without `rail`,
-   * the card keeps the size it draws itself. Hosts that predate it ignore it. */
+  /** @deprecated Every card is drawn in the message's preview rail now, so
+   * this does nothing. The host gives each card the same fixed slot, clips
+   * whatever draws past it and passes `size`. The card should fill the slot
+   * (`width: 100%; height: 100%`), be its final size on the first frame, keep
+   * one line of title and one of caption, and leave the top-right 28px square
+   * to the remove control when `dismiss` is present; `ui.SmallCard` does all
+   * of this. */
   rail?: true | undefined;
   /** The sizes this renderer can draw `url`'s card at. The host calls it
    * only for links this renderer claimed, where `matches` returned true and
    * it won on `order`, once per link before the card renders, so it must be
-   * synchronous and side-effect free. Undefined means small only. Honoured
-   * only with `rail`. A card draws large when it can only be large or
-   * prefers large, and small otherwise, whatever the cards beside it draw.
+   * synchronous and side-effect free. Undefined means small only. A card
+   * draws large when it can only be large or prefers large, and small
+   * otherwise, whatever the cards beside it draw.
    * Large cards get a rail of their own apart from the small ones, the
    * host's file and audio cards included. The composer follows the same
    * rules. The host passes only a size the card declared, and ignores keys
@@ -406,7 +410,9 @@ export type ComposerAccessoryProps = Readonly<{
   /** `anchoredAgents`: under a later message of the agent's, which the host
    * names with `useWorkPlaces` and marks with `anchorsWork`. The work stays
    * under this message while the host names none or its row is not mounted,
-   * and never goes to the conversation's cue. */
+   * and never goes to the conversation's cue. A host may pass every row the
+   * same list, of agents with a later message anywhere in the conversation:
+   * the places it names say which follow this message. */
   anchoredAgents?: readonly string[] | undefined;
   /** This row is where its host places its author's work still running on an
    * earlier message. */
@@ -853,6 +859,7 @@ export type PageTabTarget = {
  * such as a share of a wide reader. */
 export type WorkspaceAsideWidth = number;
 export type WorkspaceSlots = Readonly<{
+  body?: true;
   headerActions?: true;
   trailing?: true;
   aside?: true;
@@ -894,9 +901,19 @@ export type ConversationWorkspaceHandle = {
    * card the page also shows, can reveal it. Unlike ✕, it leaves focus to
    * the page. Side-pane tabs stay. */
   closeMessage(): void;
+  /** False requests the caller's full-page fallback (including Main placement). */
+  openPanel?(target: string): boolean;
 };
+export const WORKSPACE_BODY_RECENT_ROWS = 8;
+
 /** A page-owned conversation with the host's reader, composer, and side pane. */
 export type ConversationWorkspaceProps = {
+  /** Render only the reader and composer inside an existing panel. Omits
+   * workspace controls, ref and body. An explicit message still opens in place. */
+  embedded?: boolean;
+  /** Replace the main history while retaining its composer. Up to eight
+   * loaded rows (thread replies), oldest first. An explicit message takes priority. */
+  body?: ((recent: readonly ChannelMessage[]) => ReactNode) | undefined;
   /** Set when `workspaceSlots.openMessage` is true; older hosts leave it
    * unset. */
   ref?: Ref<ConversationWorkspaceHandle> | undefined;

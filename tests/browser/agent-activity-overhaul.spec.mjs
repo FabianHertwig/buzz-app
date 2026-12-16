@@ -396,8 +396,7 @@ test("message activity opens a grouped preview and the agent's profile without l
     has: page.getByText("Agent reply with plain avatar", { exact: true }),
   });
   // Agent 1 is still working, so its work joins the reply's group without
-  // repeating the avatar. Every group starts with its avatar beside the byline:
-  // the reply's avatar stays on the reply row, not inside the activity region.
+  // repeating the avatar. Only the reply row shows the avatar.
   const authorAvatar = agentReply.getByRole("button", {
     name: "View Agent 1 profile",
     exact: true,
