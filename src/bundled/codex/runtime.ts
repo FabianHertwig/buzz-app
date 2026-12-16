@@ -119,7 +119,6 @@ import {
   sessionHint,
   sessionTools,
   turnNote,
-  addedToolsForSession,
 } from "../../buzz-mcp/session-tools";
 import {
   config,
@@ -964,7 +963,7 @@ export class CodexRuntime {
           ...this.resolveConfig(raw, true),
           workspace: execution.workspace,
         }),
-        () => addedToolsForSession(this.added()),
+        this.added,
         () => "",
         this.hooks && { serve: transport.serve, run: this.hooks.run },
         undefined,

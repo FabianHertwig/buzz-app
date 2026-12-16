@@ -19,7 +19,6 @@ import {
   type AddedTool,
   addedKey,
   turnNote,
-  addedToolsForSession,
 } from "../../buzz-mcp/session-tools";
 import {
   AgentSessions,
@@ -261,7 +260,6 @@ export class AcpRuntime {
   private readonly lists = new Map<string, readonly Conversation[]>();
   private generations = 0;
   private readonly retiring = new Map<string, Promise<void>>();
-  private readonly added: () => readonly AddedTool[];
 
   constructor(
     private readonly host: Host,
@@ -270,7 +268,7 @@ export class AcpRuntime {
     /** The agent's `core` memory as the host keeps it (`Agents.core`). */
     private readonly core: Agents["core"],
     /** The tools plugins add to every session now. */
-    added: () => readonly AddedTool[] = () => [],
+    private readonly added: () => readonly AddedTool[] = () => [],
     /** Each launch's models, fed by its sessions' option state. */
     private readonly cache?: ModelCache,
     /** Where saved conversations are kept on this device. */
@@ -281,9 +279,7 @@ export class AcpRuntime {
     private readonly conversationReads?: (
       key: AgentKey,
     ) => AgentReads | undefined,
-  ) {
-    this.added = () => addedToolsForSession(added());
-  }
+  ) {}
   private reads(key: AgentKey) {
     return (
       this.conversationReads?.(key) ??

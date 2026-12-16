@@ -61,13 +61,6 @@ export type AddedTool = Readonly<{
 }>;
 type Listed = Pick<AddedTool, "name" | "description" | "inputSchema">;
 
-export function addedToolsForSession(
-  added: readonly AddedTool[],
-  nativeOperations = false,
-): readonly AddedTool[] {
-  return nativeOperations ? added : added.filter((tool) => !tool.operation);
-}
-
 export { isFinalMessage, isMessageTool, MESSAGE_TOOLS } from "./message-tools";
 
 export type BuzzSession = Readonly<{ tools: readonly Tool[] }>;
@@ -235,19 +228,9 @@ export async function callSessionTool(
   if (operation) {
     const session = JSON.stringify(context);
     try {
-      return await callToolOperation(
-        client,
-        context,
-        args,
-        operation,
-        async (reply) => {
-          await client.protect?.({
-            kind: "tool-result",
-            session,
-            content: reply,
-          });
-        },
-      );
+      const reply = await callToolOperation(client, context, args, operation);
+      await client.protect?.({ kind: "tool-result", session, content: reply });
+      return reply;
     } catch (error) {
       return checkedToolError(client, session, error);
     }

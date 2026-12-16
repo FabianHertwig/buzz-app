@@ -3,7 +3,14 @@
 // memory is read back through the owner's own session, to whom it is
 // encrypted.
 import { relayOrigin } from "../features/communities/destination";
-import type { BuzzClient, Memories, PublishOptions, Template } from "./client";
+import type {
+  BuzzClient,
+  Context,
+  Filter,
+  Memories,
+  PublishOptions,
+  Template,
+} from "./client";
 import { nativeToolClient } from "../features/agents/tool-operation";
 import { prepareAttachment } from "../features/messages/prepare-attachment";
 import { imageType } from "../features/relay/attachment-limits";
@@ -76,6 +83,7 @@ export function appClient(
     options.signal?.throwIfAborted();
     options.check?.();
   };
+  const readElsewhere = agent.readElsewhere;
   const publish = (
     event: Template,
     publishOptions?: PublishOptions,
@@ -259,6 +267,27 @@ export function appClient(
         return {};
       }
     })(),
+    ...(readElsewhere && {
+      elsewhere: async (origin: string, context: Context) => {
+        check();
+        const reader = await readElsewhere(origin, context);
+        check();
+        return {
+          communityOrigin: reader.communityOrigin,
+          query: async (filters: readonly Filter[]) => {
+            check();
+            const events = await reader.query(filters);
+            check();
+            return events;
+          },
+          admit: async (channels: readonly string[]) => {
+            check();
+            await reader.admit(channels);
+            check();
+          },
+        };
+      },
+    }),
     relayAuthor: options.relayAuthor,
     verifiedProfileAuthority:
       options.verifiedProfileAuthority ??

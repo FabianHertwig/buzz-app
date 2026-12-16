@@ -2585,12 +2585,20 @@ it("searches by name, channel and date, best match first, citing each hit", asyn
   ).resolves.toContain("relay  deploy done");
 });
 
-it("reads a qualified message link only in the client's bound community", async () => {
+it("reads a qualified message link here in its own community, and elsewhere through the host", async () => {
   const { client } = fake(community);
+  const there = fake(community).client;
+  const admit = vi.fn(async () => {});
+  const elsewhere = vi.fn(async (origin: string) => ({
+    communityOrigin: origin,
+    query: there.query,
+    admit,
+  }));
   const bound = {
     ...client,
     communityOrigin: "https://destination.example.test",
     query: vi.fn(client.query),
+    elsewhere,
   };
   const qualified = (community: string) =>
     `buzz://message-at?${new URLSearchParams({ community, channel: "chan", id: root })}`;
@@ -2601,17 +2609,89 @@ it("reads a qualified message link only in the client's bound community", async 
   await expect(
     read(bound, { message_url: qualified("wss://destination.example.test/") }),
   ).resolves.toEqual(local);
+  expect(elsewhere).not.toHaveBeenCalled();
 
   bound.query.mockClear();
   await expect(
     read(bound, { message_url: qualified("https://other.example.test") }),
-  ).rejects.toThrow("message_url refers to another community.");
+  ).resolves.toEqual(`community https://other.example.test\n${local}`);
   expect(bound.query).not.toHaveBeenCalled();
+  expect(elsewhere).toHaveBeenCalledExactlyOnceWith(
+    "https://other.example.test",
+    { channel: "chan", root },
+  );
+  expect(admit).toHaveBeenCalledExactlyOnceWith(["chan"]);
   await expect(
-    read(client, {
-      message_url: qualified("https://destination.example.test"),
+    read(bound, { community: "wss://other.example.test", channel: "chan" }),
+  ).resolves.toMatch(
+    /^community https:\/\/other\.example\.test\nchannel chan\n/,
+  );
+  await expect(
+    read(bound, {
+      community: "https://third.example.test",
+      message_url: qualified("https://other.example.test"),
     }),
-  ).rejects.toThrow("message_url refers to another community.");
+  ).rejects.toThrow("message_url is in another community than community.");
+  await expect(
+    read(bound, { community: "https://other.example.test" }),
+  ).rejects.toThrow(
+    "In another community, give channel, thread or message_url.",
+  );
+  await expect(
+    read(client, { message_url: qualified("https://other.example.test") }),
+  ).rejects.toThrow("This host cannot read other communities.");
+});
+
+it("returns nothing from another community its audience may not read", async () => {
+  const { client } = fake(community);
+  const gap = new Error(
+    "Withheld: this conversation isn't your DM with your owner.",
+  );
+  const bound = {
+    ...client,
+    communityOrigin: "https://destination.example.test",
+    elsewhere: async (origin: string) => ({
+      communityOrigin: origin,
+      query: fake(community).client.query,
+      admit: async () => {
+        throw gap;
+      },
+    }),
+  };
+  await expect(
+    read(bound, { community: "https://other.example.test", channel: "chan" }),
+  ).rejects.toBe(gap);
+});
+
+it("keeps the community in another community's continue line, and never writes there", async () => {
+  const messages = Array.from({ length: 3 }, (_, index) =>
+    event({
+      id: String(index + 2).repeat(64),
+      created_at: 100 + index,
+      tags: [["h", "chan"]],
+    }),
+  );
+  const { client } = fake(messages);
+  const there = fake(messages).client;
+  const bound = {
+    ...client,
+    elsewhere: async (origin: string) => ({
+      communityOrigin: origin,
+      query: there.query,
+      admit: async () => {},
+    }),
+  };
+  const answer = await read(bound, {
+    community: "https://other.example.test",
+    channel: "chan",
+    limit: 2,
+  });
+  expect(next(answer)).toMatchObject({
+    community: "https://other.example.test",
+    channel: "chan",
+  });
+  expect(client.publish).not.toHaveBeenCalled();
+  expect(there.publish).not.toHaveBeenCalled();
 });
 
 it("reads newest history without q, in a DM named by its person, a page at a time", async () => {

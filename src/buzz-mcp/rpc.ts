@@ -8,7 +8,6 @@ import {
   type ClientSource,
   callSessionTool,
   type SessionTool,
-  addedToolsForSession,
   sessionTools,
 } from "./session-tools";
 import { isBestieTool } from "./bestie";
@@ -26,7 +25,6 @@ type Message = Readonly<{
 export type Listing = Readonly<{
   instructions?: string;
   tool?: (tool: SessionTool) => object;
-  nativeOperations?: boolean;
 }>;
 
 /** Answers `input`, listing the session's Buzz tools and the `added` ones
@@ -44,7 +42,6 @@ export async function respond(
     return { jsonrpc: "2.0", id: 0, result: {} };
   const result = (value: unknown) => ({ jsonrpc: "2.0", id, result: value });
   const client = typeof source === "function" ? source() : source;
-  const available = addedToolsForSession(added, listing.nativeOperations);
   switch (method) {
     case "initialize":
       return result({
@@ -62,7 +59,7 @@ export async function respond(
         // A connection keeps its client, so its list stays the same. One
         // whose client can't change settings or the Bestie, such as a
         // plugin's, lacks their tools.
-        tools: sessionTools(available)
+        tools: sessionTools(added)
           .filter(
             ({ name }) =>
               !client ||
@@ -84,7 +81,7 @@ export async function respond(
           context,
           name,
           args as Record<string, unknown>,
-          available,
+          added,
         );
         return result({ content: content(reply) });
       } catch (error) {

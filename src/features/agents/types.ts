@@ -1,6 +1,10 @@
 import type { ArtifactSummaryReader } from "../relay/artifact-summaries";
 import type { VerifiedProfileAuthority } from "../relay/verified-profile";
-import type { PublishOptions } from "../../buzz-mcp/client";
+import type {
+  CommunityReader,
+  Context,
+  PublishOptions,
+} from "../../buzz-mcp/client";
 import type { AgentMessageDelivery } from "./message-delivery";
 import type { MemoryDelete, MemoryWrite } from "../../buzz-mcp/memory-write";
 import type {
@@ -54,7 +58,7 @@ import type {
   AgentHookDispatchOptions,
 } from "./hooks";
 import type { AgentReads } from "./reads";
-import type { AgentToolProof, AgentToolProvider } from "./tool-operation";
+import type { AgentToolProvider } from "./tool-operation";
 import type { SectionChoices } from "../agent-harness/sections/choices";
 import type { ComponentType, ReactNode } from "react";
 import type { DefinedIcon } from "../../shared/design-system/icons";
@@ -541,6 +545,8 @@ export type AgentHandle = Readonly<{
   /** Its community's verified-profile authority now, undefined while the
    * community advertises none or is not connected. */
   verifiedProfileAuthority?(): VerifiedProfileAuthority | undefined;
+  /** On a run's handle only: as `BuzzClient.elsewhere`. */
+  readElsewhere?(origin: string, context: Context): Promise<CommunityReader>;
   /** Installed local types and owner-reviewed creation requests. */
   agentTypes?(): readonly Readonly<{ key: string; title: string }>[];
   createAgent?(
@@ -1692,14 +1698,6 @@ export type ModelSettings = Readonly<{
 /** The calling plugin's note to save in the same revision: `null` removes
  * it, and leaving it out keeps it. */
 export type NoteChange = Readonly<{ note?: PluginNote | null }>;
-/** The latest post in a public channel elsewhere, as an owner-approved read
- * returns it. `text` is untrusted data from its author. */
-export type PublicPost = Readonly<{
-  link: string;
-  createdAt: number;
-  text: string;
-}>;
-
 export type Agents = {
   readonly invocationSubthreads?: true;
   readonly invocationIntentVersion?: 1;
@@ -1811,16 +1809,6 @@ export type Agents = {
   readonly messageDelivery?: AgentMessageDelivery | undefined;
   /** A provider keeps the resolver and shares only its operation descriptor. */
   createToolOperation(id: string): AgentToolProvider;
-  /** A one-call owner-approved read from a public channel at another joined relay. */
-  createPublicPostReader?(id: string):
-    | Readonly<{
-        operation: AgentToolProvider["operation"];
-        read(
-          proof: AgentToolProof,
-          args: Readonly<Record<string, unknown>>,
-        ): Promise<PublicPost | null>;
-      }>
-    | undefined;
   /** The tools active plugins add now. A name is only ever one plugin's. */
   tools(): readonly AddedTool[];
   /** Adds standing instructions to every turn of the agents this copy of the

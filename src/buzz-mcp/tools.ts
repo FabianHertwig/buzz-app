@@ -70,6 +70,7 @@ import {
   relayedSource,
 } from "../features/agent-harness/turn-records";
 import { parseBuzzLink } from "../features/navigation/buzz-links";
+import { relayOrigin } from "../features/communities/destination";
 import { soloChannelMetadata } from "../features/relay/discovery";
 import { byteSize } from "../features/relay/budget";
 import {
@@ -95,6 +96,7 @@ import type {
   BuzzClient,
   BuzzEvent,
   ChannelTemplate,
+  CommunityReader,
   Context,
   Filter,
   Memory,
@@ -337,6 +339,11 @@ export const TOOLS: readonly Tool[] = [
     message_url: {
       type: "string",
       description: "Buzz message link; replaces channel and thread.",
+    },
+    community: {
+      type: "string",
+      description:
+        "Another community you are also a member of, by relay URL: reads its channel or thread there, only into your DM with your owner.",
     },
     author: {
       type: "string",
@@ -698,6 +705,45 @@ export function callTool(
       );
   }
   return handler(new Tools(client, context), args);
+}
+
+/** A community's HTTPS origin, from the relay URL `value` gives. */
+function communityOf(value: unknown) {
+  if (typeof value !== "string")
+    throw new Error("community must be a wss:// or https:// relay URL.");
+  return relayOrigin(value);
+}
+
+/** `reader` as a client that only reads, noting each channel it touches. */
+function readerClient(
+  client: BuzzClient,
+  reader: CommunityReader,
+  channels: Set<string>,
+): BuzzClient {
+  const readOnly = () =>
+    Promise.reject(new Error("Another community is only read here."));
+  return {
+    pubkey: client.pubkey,
+    key: client.pubkey,
+    owner: client.owner,
+    communityOrigin: reader.communityOrigin,
+    async query(filters) {
+      for (const filter of filters)
+        for (const channel of list(filter["#h"])) channels.add(channel);
+      const events = await reader.query(filters);
+      for (const event of events) {
+        const channel = tag(event, "h");
+        if (channel) channels.add(channel);
+      }
+      return events;
+    },
+    publish: readOnly,
+    upload: readOnly,
+    media: readOnly,
+    read: readOnly,
+    memories: readOnly,
+    remember: readOnly,
+  };
 }
 
 const HANDLERS: Readonly<Record<string, Handler>> = {
@@ -1129,7 +1175,10 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       "message_url",
       "author",
       "before_id",
+      "community",
     ]);
+    let away =
+      args.community === undefined ? undefined : communityOf(args.community);
     if (args.message_url !== undefined) {
       if (args.channel !== undefined || args.thread !== undefined)
         throw new Error(
@@ -1144,13 +1193,35 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
         !link.messageId
       )
         throw new Error("message_url must be a Buzz message link.");
-      if (
-        link.format === "message-at" &&
-        client.communityOrigin !== link.communityOrigin
-      )
-        throw new Error("message_url refers to another community.");
-      args = { ...args, channel: link.channelId, thread: link.messageId };
+      if (link.format === "message-at") {
+        if (away !== undefined && away !== link.communityOrigin)
+          throw new Error(
+            "message_url is in another community than community.",
+          );
+        away = link.communityOrigin;
+      }
+      const { message_url: _, ...rest } = args;
+      args = { ...rest, channel: link.channelId, thread: link.messageId };
     }
+    if (away !== undefined && away !== client.communityOrigin) {
+      if (args.channel === undefined && args.thread === undefined)
+        throw new Error(
+          "In another community, give channel, thread or message_url.",
+        );
+      if (!client.elsewhere)
+        throw new Error("This host cannot read other communities.");
+      const reader = await client.elsewhere(away, context);
+      const channels = new Set<string>();
+      const output = await callTool(
+        readerClient(client, reader, channels),
+        {},
+        "read",
+        { ...args, community: reader.communityOrigin },
+      );
+      await reader.admit([...channels]);
+      return `community ${reader.communityOrigin}\n${output}`;
+    }
+    const kept = away === undefined ? {} : { community: away };
     const limit = typeof args.limit === "number" ? args.limit : undefined;
     const before = unixTime(args, "before");
     const since = unixTime(args, "since");
@@ -1230,7 +1301,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       first = events.find((event) => event.id === root);
       found = events.filter((event) => event.id !== root);
       scope = { channel, root };
-      more = { thread: root, limit: max };
+      more = { ...kept, thread: root, limit: max };
     } else {
       if (!channel) throw new Error("channel is required here.");
       max = bound(limit, 30, 200);
@@ -1245,6 +1316,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       ]);
       scope = { channel };
       more = {
+        ...kept,
         channel,
         ...(author ? { author } : {}),
         ...(since !== undefined ? { since } : {}),

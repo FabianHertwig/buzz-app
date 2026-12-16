@@ -1,4 +1,6 @@
 import { createAgentWorkspaces } from "./agent-workspaces";
+import { communityReader } from "./elsewhere";
+import type { Context as ToolContext } from "../../buzz-mcp/client";
 import { connectExternalAgent } from "./external-bridge";
 import { MODEL_FIELDS, resolveModelRoute, routable } from "./model-routing";
 import { hasMember } from "../relay/membership";
@@ -140,16 +142,7 @@ import { type AgentBinding, agentBinding, liveOf } from "./agent-binding";
 import { ownerReads, readyAgentReads, type AgentReads } from "./reads";
 import { type CancelTurnStatus, ControlUnanswered } from "./agent-control";
 import { AgentInbox } from "./inbox";
-import {
-  createToolOperation,
-  type AgentToolProof,
-  type AgentToolProvider,
-} from "./tool-operation";
-import {
-  approvePublicPost,
-  publicPostResult,
-  publicPostTarget,
-} from "./public-post";
+import { createToolOperation, type AgentToolProvider } from "./tool-operation";
 import {
   AgentMessageOutbox,
   messageQueues,
@@ -381,7 +374,6 @@ import type {
   NoteChange,
   Ported,
   PortInput,
-  PublicPost,
   RecommendedSource,
   RegisteredAgentAvatarSource,
   RegisteredAgentType,
@@ -1837,6 +1829,8 @@ export class AgentsService extends Service implements Agents {
       handoff: (agent, { from, ...wake }) =>
         this.wakeIn(agent.key, wake, { from }),
       threadsApart: (agent, channelId) => this.threadsApart(agent, channelId),
+      readElsewhere: (agent, origin, context, signal) =>
+        this.readElsewhere(agent, origin, context, signal),
       verifiedProfileAuthority: (agent) => {
         const snapshot = this.relay(agent.key)?.snapshot();
         // Not knowing the authority is not having none: a session still
@@ -2757,109 +2751,6 @@ export class AgentsService extends Service implements Agents {
         release,
       };
     });
-  }
-  createPublicPostReader(id: string):
-    | Readonly<{
-        operation: AgentToolProvider["operation"];
-        read(
-          proof: AgentToolProof,
-          args: Readonly<Record<string, unknown>>,
-        ): Promise<PublicPost | null>;
-      }>
-    | undefined {
-    const native = this.native;
-    const notices = this.ctx.notices;
-    if (!native?.latestPublicPost || !notices) return undefined;
-    const { operation, resolve } = this.createToolOperation(id);
-    return {
-      operation,
-      read: async (proof, args) => {
-        const authority = resolve(proof, args);
-        const { client, community, context, viewer } = authority;
-        const { origin, channel } = publicPostTarget(args);
-        const source = this.ready(client.key);
-        const sourceBinding = source && this.bindingOf(source);
-        const member = this.liveRows(client.pubkey).find(
-          (row) =>
-            row.owner === viewer &&
-            !row.deleting &&
-            !row.joining &&
-            originOf(row.relay) === origin,
-        );
-        const binding = member && this.bindingOf(member);
-        if (
-          origin === community ||
-          !source ||
-          !sourceBinding?.communityId ||
-          !context.channel ||
-          !member ||
-          !binding?.communityId ||
-          sourceBinding.communityId === binding.communityId ||
-          binding.origin !== origin ||
-          binding.connection.since === undefined
-        ) {
-          throw new Error("The destination agent or community is unavailable");
-        }
-        const epoch = binding.connection.epoch;
-        const signal = AbortSignal.any([
-          authority.signal,
-          sourceBinding.controller.signal,
-          binding.controller.signal,
-        ]);
-        const check = () => {
-          authority.check();
-          signal.throwIfAborted();
-          if (
-            this.liveMember(member.key) !== member ||
-            this.bindingOf(member) !== binding ||
-            binding.connection.epoch !== epoch ||
-            binding.connection.since === undefined
-          ) {
-            throw new Error("The destination agent or community changed");
-          }
-        };
-        const sourcePlace = context.root
-          ? `channel ${context.channel}, thread ${context.root}`
-          : `channel ${context.channel}`;
-        const approval = await approvePublicPost(
-          notices,
-          `${source.name} (${client.pubkey}) requests the latest public post in channel ${channel} at ${origin}. Its text, link and timestamp will return to ${sourcePlace} at ${community}.`,
-          AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
-        );
-        const guard = {
-          check() {
-            approval.check();
-            check();
-          },
-          release: approval.release,
-        };
-        try {
-          authority.guardResult(guard);
-        } catch (error) {
-          approval.release();
-          throw error;
-        }
-        guard.check();
-        const value = await native.latestPublicPost?.(member, channel);
-        guard.check();
-        const post = publicPostResult(value, {
-          community: binding.communityId,
-          channel,
-          agent: member.pubkey,
-        });
-        if (!post) return null;
-        const link = new URLSearchParams({
-          community: origin,
-          channel,
-          id: post.id,
-        });
-        return {
-          link: `buzz://message-at?${link}`,
-          createdAt: post.createdAt,
-          text: post.text,
-        };
-      },
-    };
   }
   addInstructions(instructions: AgentInstructions) {
     // What is checked is what is kept, whatever the object does later.
@@ -3914,6 +3805,66 @@ export class AgentsService extends Service implements Agents {
       inboxes.set(key, inbox);
     }
     return inbox;
+  }
+  /** The same agent's membership in another community this owner's app is
+   * connected to, read as itself there for a conversation in its own. */
+  private readElsewhere(
+    agent: Agent,
+    origin: string,
+    context: ToolContext,
+    signal: AbortSignal,
+  ) {
+    const native = this.native;
+    const destination = originOf(origin);
+    const source = this.liveMember(agent.key);
+    const sourceBinding = source && this.bindingOf(source);
+    const member = !destination
+      ? undefined
+      : this.liveRows(agent.pubkey).find(
+          (row) =>
+            row.owner === agent.owner &&
+            !row.deleting &&
+            !row.joining &&
+            originOf(row.relay) === destination,
+        );
+    const binding = member && this.bindingOf(member);
+    if (
+      !native ||
+      !destination ||
+      !source ||
+      !sourceBinding?.communityId ||
+      !member ||
+      !binding?.communityId ||
+      binding.origin !== destination ||
+      binding.viewer !== agent.owner ||
+      binding.communityId === sourceBinding.communityId ||
+      binding.connection.since === undefined
+    )
+      throw new Error(
+        `${agent.name} isn't connected to ${destination ?? origin} as itself on this device, so nothing there was read.`,
+      );
+    const epoch = binding.connection.epoch;
+    return communityReader({
+      name: agent.name,
+      pubkey: agent.pubkey,
+      owner: agent.owner,
+      origin: destination,
+      context,
+      source: (filters) => native.query(source, filters),
+      destination: (filters) => native.query(member, filters),
+      current: () =>
+        this.liveMember(source.key) === source &&
+        this.bindingOf(source) === sourceBinding &&
+        this.liveMember(member.key) === member &&
+        this.bindingOf(member) === binding &&
+        binding.connection.epoch === epoch &&
+        binding.connection.since !== undefined,
+      signal: AbortSignal.any([
+        signal,
+        sourceBinding.controller.signal,
+        binding.controller.signal,
+      ]),
+    });
   }
   conversationReads = (key: AgentKey): AgentReads | undefined =>
     this.inbox(key)?.reads ?? this.readsOf(key);

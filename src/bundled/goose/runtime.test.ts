@@ -4,17 +4,11 @@ import { memoryStorage } from "../../features/agents/test-fakes";
 import { workspaceCanvas } from "../../features/solo/workspace";
 import type { SectionChoices } from "../../features/agent-harness/sections/choices";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Context } from "@deepseek-ai/cordis";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
 import {
   createToolOperation,
   type AgentToolAuthority,
 } from "../../features/agents/tool-operation";
-import {
-  approvePublicPost,
-  registerPublicPostTool,
-} from "../../features/agents/public-post";
-import { NoticesService } from "../../features/notices/service";
 import {
   type RecommendedRun,
   recommendedRun,
@@ -1416,10 +1410,7 @@ describe("GooseRuntime", () => {
     }
   });
 
-  it("discovers and approves a public post only during an active direct Goose turn", async () => {
-    const notices = new NoticesService(
-      new Context().extend({ pluginOwner: { id: "example", revision: "one" } }),
-    );
+  it("supplies an operation proof only while the Goose turn runs unstopped", async () => {
     const provider = createToolOperation("example/proposal", () => ({
       viewer: "a".repeat(64),
       community: "https://relay.example.test",
@@ -1427,152 +1418,46 @@ describe("GooseRuntime", () => {
       release: () => {},
     }));
     let authority: AgentToolAuthority | undefined;
-    const dest = {
-      relay: "https://destination.example.test",
-      channel: "aa46fea2-6bc8-4a55-9fdc-932602be51a0",
-    };
-    const post = {
-      link: `buzz://message-at?${new URLSearchParams({
-        community: dest.relay,
-        channel: dest.channel,
-        id: "1".repeat(64),
-      })}`,
-      createdAt: 1_800_000_000,
-      text: "The destination launch moved to Friday.",
-    };
-    const readPost = vi.fn(async () => post);
-    const added: AddedTool[] = [];
-    registerPublicPostTool({
-      addTool: (tool) => {
-        added.push(tool);
+    const tool: AddedTool = {
+      name: "consumer_propose",
+      description: "Propose a question.",
+      inputSchema: { type: "object" },
+      operation: provider.operation,
+      async call(_client, _context, args, proof) {
+        if (!proof) throw new Error("Expected operation proof");
+        authority = provider.resolve(proof, args);
+        authority.check();
+        expect(authority.context.channel).toBe(channel);
+        return "accepted";
       },
-      createPublicPostReader: () => ({
-        operation: provider.operation,
-        async read(proof, args) {
-          authority = provider.resolve(proof, args);
-          expect(authority.context.channel).toBe(channel);
-          const approval = await approvePublicPost(
-            notices,
-            dest.relay,
-            authority.signal,
-          );
-          authority.guardResult(approval);
-          authority.check();
-          return readPost();
-        },
-      }),
-    });
-    const [tool] = added;
-    if (!tool) throw new Error("Public post tool did not register");
-    const opening = gated("session/new");
-    const f = setup({
-      hold: true,
-      provider: "openai",
-      added,
-      wrap: opening.wrap,
-    });
+    };
+    const f = setup({ hold: true, added: [tool] });
     // A native call's check reads the owner's attention switch.
     Object.assign(f.agent, { attention: { enabled: () => false } });
     const interruptible = vi.fn<NonNullable<Delivery["interruptible"]>>();
-    const starting = f.deliver(message("1", "@Gander propose"), {
-      interruptible,
-    });
-    try {
-      await vi.waitFor(() => expect(opening.waiting()).toHaveLength(1));
-      const listed = await f.fake.servers[0]?.handler({
-        id: 1,
-        method: "tools/list",
-      });
-      expect(JSON.stringify(listed)).toContain('"name":"read"');
-      expect(JSON.stringify(listed)).not.toContain(tool.name);
-    } finally {
-      opening.release();
-      await starting;
-    }
+    await f.deliver(message("1", "@Gander propose"), { interruptible });
     await vi.waitFor(() => expect(f.goose()?.turns).toHaveLength(1));
     const process = f.goose();
     const sessionId = process?.turns[0]?.sessionId;
     if (!process || !sessionId) throw new Error("Goose turn did not start");
-    expect(await process.mcp(sessionId, "tools/list")).toMatchObject({
-      result: {
-        tools: expect.arrayContaining([
-          {
-            name: tool.name,
-            description: tool.description,
-            inputSchema: tool.inputSchema,
-          },
-        ]),
-      },
-    });
     const call = () =>
       process.mcp(sessionId, "tools/call", {
         name: tool.name,
-        arguments: dest,
+        arguments: { question: "Question" },
       });
-    const pending = call();
-    await vi.waitFor(() => {
-      expect(notices.snapshot()[0]?.actions?.map(({ id }) => id)).toContain(
-        "allow",
-      );
-    });
-    expect(readPost).not.toHaveBeenCalled();
-    notices.snapshot()[0]?.pick("allow");
-    expect((await pending)?.result).toMatchObject({
-      content: [{ text: JSON.stringify(post) }],
-    });
-    expect(readPost).toHaveBeenCalledOnce();
+    const accepted = await call();
+    expect(JSON.stringify(accepted)).not.toContain("active native agent call");
+    expect(accepted?.result).not.toMatchObject({ isError: true });
+    expect(JSON.stringify(accepted)).toContain("accepted");
     expect(authority).toBeDefined();
     expect(() => authority?.check()).toThrow("call has ended");
     authority = undefined;
     await interruptible.mock.calls[0]?.[0]();
-    const ended = JSON.stringify(await process.mcp(sessionId, "tools/list"));
-    expect(ended).toContain('"name":"read"');
-    expect(ended).not.toContain(tool.name);
     const refused = await call();
     expect(refused?.result).toMatchObject({ isError: true });
-    expect(readPost).toHaveBeenCalledOnce();
+    expect(JSON.stringify(refused)).not.toContain("accepted");
+    expect(JSON.stringify(refused)).toContain("turn has ended");
     expect(authority).toBeUndefined();
-  });
-
-  it.each([
-    ["an explicit nested ACP provider", "claude-acp"],
-    ["Goose's externally configured default", ""],
-  ])("refuses operation-backed tools with %s", async (_, provider) => {
-    const { operation } = createToolOperation("example/proposal", () => {
-      throw new Error("This provider must not bind a native operation");
-    });
-    const tool = {
-      name: "consumer_propose",
-      description: "Propose a question.",
-      inputSchema: { type: "object" },
-      operation,
-      call: vi.fn(async () => "accepted"),
-    };
-    const f = setup({
-      hold: true,
-      provider,
-      defaultProvider: async () => "claude-acp",
-      added: [tool],
-    });
-    try {
-      await f.deliver(message("1", "@Gander propose"));
-      await vi.waitFor(() => expect(f.goose()?.turns).toHaveLength(1));
-      const process = f.goose();
-      const sessionId = process?.turns[0]?.sessionId;
-      if (!process || !sessionId) throw new Error("Goose turn did not start");
-      const listed = JSON.stringify(await process.mcp(sessionId, "tools/list"));
-      expect(listed).toContain('"name":"read"');
-      expect(listed).not.toContain(tool.name);
-      expect(
-        await process.mcp(sessionId, "tools/call", {
-          name: tool.name,
-          arguments: {},
-        }),
-      ).toMatchObject({ result: { isError: true } });
-      expect(tool.call).not.toHaveBeenCalled();
-    } finally {
-      f.runtime.dispose();
-    }
   });
 
   it("returns no read that the owner's Stop overtook", async () => {
@@ -2733,70 +2618,6 @@ describe("GooseRuntime", () => {
       ["developer", "docs", "buzz"],
       ["developer", "buzz"],
     ]);
-  });
-
-  it("reopens the tool catalog only when a provider change crosses operation support", async () => {
-    const { operation } = createToolOperation("example/proposal", () => {
-      throw new Error("The fixture only lists tools");
-    });
-    const tool = {
-      name: "consumer_propose",
-      description: "Propose a question.",
-      inputSchema: { type: "object" },
-      operation,
-      call: vi.fn(async () => "accepted"),
-    };
-    const { agent, deliver, fake, runtime } = setup({
-      hold: true,
-      added: [tool],
-    });
-    const first = message("1", "@Gander which model?");
-    const prompt = async (index: number, provider: string) => {
-      runtime.sync([
-        {
-          ...agent,
-          config: { ...DEFAULT_CONFIG, provider },
-        } as unknown as Agent,
-      ]);
-      await deliver(
-        index === 0
-          ? first
-          : message(String(index + 1), "@Gander and now?", {
-              tags: [
-                ["h", channel],
-                ["e", first.id, "", "reply"],
-                ["p", self],
-              ],
-            }),
-      );
-      await vi.waitFor(() =>
-        expect(fake.geese[0]?.turns).toHaveLength(index + 1),
-      );
-      const goose = fake.geese[0];
-      const turn = goose?.turns[index];
-      if (!goose || !turn) throw new Error("Goose turn did not start");
-      const list = JSON.stringify(
-        await goose.mcp(turn.sessionId, "tools/list"),
-      );
-      turn.finish();
-      await flush(100);
-      expect(list).toContain('"name":"read"');
-      return { id: turn.sessionId, offered: list.includes(tool.name) };
-    };
-    try {
-      const first = await prompt(0, "openrouter");
-      expect(first.offered).toBe(false);
-      expect(await prompt(1, "anthropic")).toEqual(first);
-      const supported = await prompt(2, "openai");
-      expect(supported.id).not.toBe(first.id);
-      expect(supported.offered).toBe(true);
-      const stoppedOffering = await prompt(3, "openrouter");
-      expect(stoppedOffering.id).not.toBe(supported.id);
-      expect(stoppedOffering.offered).toBe(false);
-      expect(fake.geese).toHaveLength(1);
-    } finally {
-      runtime.dispose();
-    }
   });
 
   it("starts goose at a saved compaction threshold, keeping an open thread's session when it changes", async () => {
@@ -6044,46 +5865,19 @@ describe("goose turns through the agent gateway", () => {
         return "saved";
       },
     };
-    const { operation } = createToolOperation("native_only", () => {
-      throw new Error("Native operation should not be bound");
-    });
-    const native = { ...tool, name: "native_only", operation };
     const g = gateway();
-    const opening = gated("session/new");
     const f = setup({
       forwarding: g.forwarding,
       provider: "databricks",
       hold: true,
-      added: [tool, native],
-      wrap: opening.wrap,
+      added: [tool],
     });
     try {
-      const starting = f.deliver(root, dispatched());
-      try {
-        await vi.waitFor(() => expect(opening.waiting()).toHaveLength(1));
-        const listed = await f.fake.servers[0]?.handler({
-          id: 1,
-          method: "tools/list",
-        });
-        expect(JSON.stringify(listed)).toContain(tool.name);
-        expect(JSON.stringify(listed)).not.toContain(native.name);
-      } finally {
-        opening.release();
-        await starting;
-      }
+      await f.deliver(root, dispatched());
       await vi.waitFor(() => expect(f.fake.geese[0]?.turns).toHaveLength(1));
       const goose = f.fake.geese[0];
       const sessionId = goose?.turns[0]?.sessionId;
       if (!goose || !sessionId) throw new Error("Forwarded turn missing");
-      const listed = await goose.mcp(sessionId, "tools/list");
-      expect(JSON.stringify(listed)).toContain(tool.name);
-      expect(JSON.stringify(listed)).not.toContain(native.name);
-      expect(
-        await goose.mcp(sessionId, "tools/call", {
-          name: native.name,
-          arguments: {},
-        }),
-      ).toMatchObject({ result: { isError: true } });
       const call = () =>
         goose.mcp(sessionId, "tools/call", { name: tool.name, arguments: {} });
       expect(await call()).not.toMatchObject({ result: { isError: true } });

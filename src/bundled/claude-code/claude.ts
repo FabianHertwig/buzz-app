@@ -131,6 +131,8 @@ export type ToolServer = (
   message: unknown,
   /** Aborts when the process stops, so a stopped turn's tool does not act. */
   signal: AbortSignal,
+  /** Checks the exact active work that issued a native tool request. */
+  check?: () => void,
   /** The session's context size when it called: the tokens of its last
    * model call; undefined when unknown. */
   contextTokens?: number,
@@ -268,6 +270,7 @@ export class ClaudeProcess {
   /** Aborts when the owner stops the work. The next turn, sent or its own,
    * starts anew, so a stopped turn's tool calls stay stopped. */
   private workLifetime = new AbortController();
+  private callEpoch = 0;
   private turnLifetime = new AbortController();
   /** The owner's Stop awaiting Claude's answer, for the work it stopped;
    * another Stop of that work shares it. */
@@ -1073,6 +1076,7 @@ export class ClaudeProcess {
     if (!this.alive) this.releaseIdle();
   }
   private endTurn() {
+    this.callEpoch++;
     this.turnLifetime.abort(new Error("The Claude turn has ended"));
     this.turnLifetime = new AbortController();
   }
@@ -1303,15 +1307,27 @@ export class ClaudeProcess {
     });
     let response: Message;
     if (request.subtype === "mcp_message" && this.tools) {
+      const work = this.workLifetime;
+      const epoch = this.callEpoch;
       response = success({
         mcp_response: await this.tools(
           this.conversation,
           request.message,
           AbortSignal.any([
             this.protectionLifetime.signal,
-            this.workLifetime.signal,
+            work.signal,
             this.turnLifetime.signal,
           ]),
+          () => {
+            work.signal.throwIfAborted();
+            if (
+              !this.alive ||
+              !this.active ||
+              this.workLifetime !== work ||
+              this.callEpoch !== epoch
+            )
+              throw new Error("The Claude turn has ended");
+          },
           this.context.tokens,
         ).catch((error) => ({
           jsonrpc: "2.0",

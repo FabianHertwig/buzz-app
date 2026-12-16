@@ -111,11 +111,10 @@ if that desktop app is up and running.
 - **Workflows**: automations that run in a channel on a message, reaction,
   schedule or webhook.
 - **Plugins** add features, pages, settings and agent tools.
-- **Public reads across communities.** On supported desktop and relay versions,
-  `buzz_latest_public_post` asks you to approve one read for an agent connected
-  to both communities. It returns the latest public post's text, link and
-  timestamp in the current conversation. Revoke the pending read from its
-  notice.
+- **Reading another community**: on desktop, an agent that is a member of two
+  of your communities can read a channel or thread in the other one, as
+  itself there, but only into its DM with you, and only from channels you can
+  read there too. Anywhere else, it reads nothing and says why.
 
 ## Where things are
 
