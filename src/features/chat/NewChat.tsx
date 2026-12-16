@@ -14,6 +14,10 @@ import { SoloDraftView } from "../solo/SoloPresentation";
 import styles from "./NewChat.module.css";
 import { DraftSlot } from "../solo/draft-slot";
 import { CHAT_LABEL } from "./labels";
+import { useRecentContacts } from "./recent-contacts";
+import { Button } from "../../shared/design-system/ui/Button";
+import { Avatar } from "../../shared/design-system/ui/Avatar";
+import { avatarMedia } from "../../shared/avatar-source";
 import type { MentionPicks } from "../relay/messages";
 import { WorkspaceControl } from "../solo/WorkspaceControl";
 import { RecipientPicker } from "../direct-messages/RecipientPicker";
@@ -147,8 +151,8 @@ function NewChatEditor({
     setSelectedProject(project);
     writeView(scope, projectKey, project);
   };
-  // Who is in the chat: people and agents. The text no longer decides; an
-  // untouched draft starts with the default agent here.
+  // Who is in the chat: people and agents. Nothing is pre-filled unless the
+  // page was opened for a particular agent.
   const toKey = `${draftKey}:to`;
   const [to, setTo] = useState<readonly Recipient[] | null>(() => {
     const saved = readView<unknown>(scope, toKey, null);
@@ -164,7 +168,7 @@ function NewChatEditor({
   const people = useMemo<readonly Recipient[]>(
     () =>
       to ??
-      (defaultAgent
+      (agent && defaultAgent
         ? [
             {
               pubkey: defaultAgent.pubkey,
@@ -173,7 +177,7 @@ function NewChatEditor({
             },
           ]
         : []),
-    [to, defaultAgent],
+    [to, defaultAgent, agent],
   );
   const changeTo = (next: Recipient[]) => {
     if (busy) return;
@@ -201,11 +205,24 @@ function NewChatEditor({
   );
   // To holds text that is not a recipient yet: Send waits, as in New message.
   const [toTyped, setToTyped] = useState(false);
-  const toAgents = useMemo(
+  // Every agent in To is asked too: it shows in the composer's pill, where
+  // removing it leaves it in the chat without asking it.
+  const toAgentRecipients = useMemo(
     () =>
-      people.filter((person) => person.isAgent).map((person) => person.pubkey),
+      people
+        .filter((person) => person.isAgent)
+        .map(({ pubkey, name }) => ({ pubkey, name })),
     [people],
   );
+  const toAgents = useMemo(
+    () => toAgentRecipients.map((person) => person.pubkey),
+    [toAgentRecipients],
+  );
+  const recent = useRecentContacts(
+    session,
+    useMemo(() => people.map((person) => person.pubkey), [people]),
+  );
+  const suggestions = [...recent.agents, ...recent.people];
   const [error, setError] = useState<string>();
   const submitting = useRef(false);
   const mounted = useRef(true);
@@ -416,6 +433,33 @@ function NewChatEditor({
             }
             onTyped={setToTyped}
           />
+          {!busy && suggestions.length > 0 && (
+            <ul
+              aria-label="Suggested"
+              className={`${styles.suggestions} text-body-sm`}
+            >
+              {suggestions.map((person) => (
+                <li key={person.pubkey}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline-subtle"
+                    aria-label={`Add ${person.name}${person.isAgent ? ", Agent" : ""}`}
+                    onClick={() => changeTo([...people, recipientView(person)])}
+                  >
+                    <Avatar
+                      alt=""
+                      size="tiny"
+                      fallback={person.name}
+                      src={avatarMedia(person.picture, session.media)}
+                      shape={person.isAgent ? "squircle" : "circle"}
+                    />
+                    {person.name}
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
         <div data-new-chat-prompt="" ref={prompt}>
           <MessageComposer
@@ -430,6 +474,8 @@ function NewChatEditor({
             label="Start a chat"
             inviteAgents
             textTagsOnly
+            agentRoute
+            routeFollows={toAgentRecipients}
             modelAgents={toAgents}
             trailingTool={
               session.sidebarPreferences ? (

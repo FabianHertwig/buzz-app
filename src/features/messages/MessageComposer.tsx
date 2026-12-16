@@ -445,6 +445,10 @@ export type MessageComposerProps = {
    * alone with agents, but it holds agents only and may be empty: people are
    * tagged in the text, notified and never in the pill. */
   agentRoute?: boolean | undefined;
+  /** With `agentRoute`, a new chat's agents in To: each joins the pill as it
+   * is added there and leaves it when removed there. Removed from the pill
+   * alone, an agent stays in the chat but isn't asked. */
+  routeFollows?: readonly MentionRecipient[] | undefined;
   /** People and agents tagged in the text show only there: no faces repeat
    * them beside the mention button. */
   textTagsOnly?: boolean | undefined;
@@ -781,6 +785,7 @@ function Composer({
   untaggedNotice,
   repliesNotice,
   agentRoute: requestedAgentRoute = false,
+  routeFollows,
   textTagsOnly = false,
   trailingTool,
   workspace,
@@ -2084,6 +2089,38 @@ function Composer({
           },
         }
       : undefined;
+  // The pill follows To's agents: additions join it, removals leave it, and
+  // the viewer's own removals from the pill stand.
+  const followedKey = routeFollows?.map((person) => person.pubkey).join(",");
+  const followed = useRef<readonly string[] | undefined>(undefined);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs on To's change only
+  useEffect(() => {
+    if (!agentRoute || !routeFollows) return;
+    const prior = followed.current;
+    const keys = routeFollows.map((person) => person.pubkey);
+    followed.current = keys;
+    const plain = (people: readonly MentionRecipient[]) =>
+      people.map(({ pubkey, name }) => ({ pubkey, name }));
+    if (prior === undefined) {
+      // A restored draft keeps its own pick.
+      if (Array.isArray(readView<unknown>(scope, pillKey, null))) return;
+      if (routeFollows.length) choose(plain(routeFollows));
+      return;
+    }
+    const gone = new Set(prior.filter((key) => !keys.includes(key)));
+    const added = routeFollows.filter(
+      (person) =>
+        !prior.includes(person.pubkey) &&
+        !routed.some((kept) => kept.pubkey === person.pubkey),
+    );
+    if (!gone.size && !added.length) return;
+    const next = [
+      ...routed.filter((person) => !gone.has(person.pubkey)),
+      ...plain(added),
+    ];
+    if (next.length) choose(next);
+    else setAside();
+  }, [agentRoute, followedKey]);
   const editLocked = useListedChannel(
     listed,
     channelId,
