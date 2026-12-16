@@ -4430,7 +4430,11 @@ it("approval people show names when profiles exist and short keys when they don'
   expect(document.body.textContent?.split(digest)).toHaveLength(3);
   expect(ensured.flat()).toContain(owner);
   expect(ensured.flat()).not.toContain(digest);
-  expect(screen.queryByRole("button", { name: /inventory digest/ })).toBeNull();
+  expect(
+    screen.queryByRole("button", {
+      name: `Preview ${formatPublicKey(digest)} identity`,
+    }),
+  ).toBeNull();
   expect(document.body.textContent).not.toContain(owner.slice(0, 10));
   expect(document.body.textContent).not.toContain(member.slice(0, 10));
 });
