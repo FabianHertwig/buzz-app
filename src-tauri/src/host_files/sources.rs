@@ -12,7 +12,7 @@
 //! confirmed post shares it. At most [`SOURCES`] records exist, one per backing
 //! file still occupying managed storage. The saver reconciles them before
 //! every capacity decision; see [`Sources::reconcile`].
-use super::{private_metadata, wall_ms};
+use super::wall_ms;
 use crate::app_agents::{AppAgentHost, Recipient};
 use crate::host_request::HostCalls;
 use crate::identity::IdentityHost;
@@ -23,14 +23,15 @@ use std::sync::{Arc, Mutex};
 
 const SOURCES: usize = 16;
 const READ_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
-/// A file's device and inode.
-pub(crate) type FileId = (u64, u64);
+/// Device and inode, or volume and file ID. Windows file IDs are 128 bits, so they aren't truncated.
+pub(crate) type FileId = (u64, u128);
 const UNAVAILABLE: &str = "Managed source is unavailable";
 const FULL: &str = "Too many managed sources are open; try again later";
 const UNSUPPORTED: &str = "Managed sources are not supported on this platform";
 
 /// Whether this build can anchor a source's reads; see [`anchored_read`].
-pub(crate) const SUPPORTED: bool = cfg!(unix);
+/// Windows runs the source lifecycle under test only until it has passed there.
+pub(crate) const SUPPORTED: bool = cfg!(any(unix, all(windows, test)));
 
 /// The retained sources and the epoch that local plugin management advances.
 /// Every request captures the epoch on entry, before it waits for admission
@@ -155,7 +156,7 @@ impl Sources {
 /// Removes each completed source's own file through the verified root, never
 /// by following a path. Returns those actually gone. Skips everything while
 /// any file read may hold a path open.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn reclaim(dir: &std::fs::File, root_id: FileId, retained: &[Arc<Source>]) -> Vec<Arc<Source>> {
     let completed: Vec<_> = retained
         .iter()
@@ -173,7 +174,7 @@ fn reclaim(dir: &std::fs::File, root_id: FileId, retained: &[Arc<Source>]) -> Ve
         .cloned()
         .collect()
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn reclaim(_: &std::fs::File, _: FileId, _: &[Arc<Source>]) -> Vec<Arc<Source>> {
     vec![]
 }
@@ -181,16 +182,15 @@ fn reclaim(_: &std::fs::File, _: FileId, _: &[Arc<Source>]) -> Vec<Arc<Source>> 
 /// Unlinks the source's entry only while it still names the exact private,
 /// single-link file of the recorded size and digest, then confirms the name
 /// is gone.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn remove_original(dir: &std::fs::File, source: &Source) -> Result<(), String> {
     use sha2::{Digest as _, Sha256};
     use std::io::Read as _;
-    use std::os::fd::AsRawFd as _;
     let file = open_child(dir, &source.child)?;
     let original = || -> Result<(), String> {
         let metadata = file.metadata().map_err(|_| UNAVAILABLE)?;
-        if !private_file(&metadata)
-            || super::file_identity(&metadata) != Some(source.file_id)
+        if !private_file(&file)
+            || descriptor_id(&file)? != source.file_id
             || entry_id(dir, &source.child)? != source.file_id
             || metadata.len() != source.size
         {
@@ -215,11 +215,7 @@ fn remove_original(dir: &std::fs::File, source: &Source) -> Result<(), String> {
         return Err(UNAVAILABLE.into());
     }
     original()?;
-    let name = child_name(&source.child)?;
-    // SAFETY: valid directory descriptor and C string.
-    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-        return Err(UNAVAILABLE.into());
-    }
+    unlink(dir, &source.child, &file)?;
     drop(file);
     if !entry_absent(dir, &source.child) {
         return Err(UNAVAILABLE.into());
@@ -228,7 +224,7 @@ fn remove_original(dir: &std::fs::File, source: &Source) -> Result<(), String> {
 }
 
 /// The verified root and its identity.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn root_anchor(root: &Path) -> Result<(std::fs::File, FileId), String> {
     let dir = open_root(root)?;
     let id = descriptor_id(&dir)?;
@@ -454,11 +450,8 @@ fn created_anchor(created: &Created<'_>) -> Result<(FileId, FileId), String> {
     let root_id = descriptor_id(&root)?;
     let opened = descriptor_id(created.file)?;
     let entry = entry_id(&root, created.child)?;
-    let metadata = private_metadata(&created.root.join(created.child), false)?;
-    if entry != opened
-        || super::file_identity(&metadata) != Some(opened)
-        || metadata.len() != created.size
-    {
+    let metadata = created.file.metadata().map_err(|e| e.to_string())?;
+    if entry != opened || !private_file(created.file) || metadata.len() != created.size {
         return Err("Managed file changed before its source was recorded".into());
     }
     Ok((root_id, opened))
@@ -691,7 +684,7 @@ pub(crate) fn complete(
 
 /// The source's exact bytes, read through its verified root and the one
 /// entry created there, never by following a path.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn anchored_read(source: &Source) -> Result<Vec<u8>, String> {
     use sha2::{Digest as _, Sha256};
     use std::io::Read as _;
@@ -704,8 +697,8 @@ fn anchored_read(source: &Source) -> Result<Vec<u8>, String> {
     let file = open_child(&root, &source.child)?;
     let anchored = || -> Result<(), String> {
         let metadata = file.metadata().map_err(|_| UNAVAILABLE)?;
-        if !private_file(&metadata)
-            || super::file_identity(&metadata) != Some(source.file_id)
+        if !private_file(&file)
+            || descriptor_id(&file)? != source.file_id
             || entry_id(&root, &source.child)? != source.file_id
             || metadata.len() != source.size
         {
@@ -725,18 +718,20 @@ fn anchored_read(source: &Source) -> Result<Vec<u8>, String> {
     }
     Ok(bytes)
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn anchored_read(_: &Source) -> Result<Vec<u8>, String> {
     Err(UNSUPPORTED.into())
 }
 
 #[cfg(unix)]
-fn private_file(metadata: &std::fs::Metadata) -> bool {
+fn private_file(file: &std::fs::File) -> bool {
     use std::os::unix::fs::MetadataExt as _;
-    metadata.is_file()
-        && metadata.uid() == unsafe { libc::geteuid() }
-        && metadata.mode() & 0o077 == 0
-        && metadata.nlink() == 1
+    file.metadata().is_ok_and(|metadata| {
+        metadata.is_file()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o077 == 0
+            && metadata.nlink() == 1
+    })
 }
 
 #[cfg(unix)]
@@ -759,7 +754,7 @@ fn open_root(root: &Path) -> Result<std::fs::File, String> {
     }
     Ok(file)
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn open_root(_: &Path) -> Result<std::fs::File, String> {
     Err(UNSUPPORTED.into())
 }
@@ -814,7 +809,7 @@ fn entry_id(root: &std::fs::File, child: &str) -> Result<FileId, String> {
         return Err(UNAVAILABLE.into());
     }
     #[allow(clippy::unnecessary_cast)] // dev_t and ino_t widths vary by platform.
-    Ok((stat.st_dev as u64, stat.st_ino as u64))
+    Ok((stat.st_dev as u64, u128::from(stat.st_ino as u64)))
 }
 /// Whether `child` is conclusively absent from the open directory.
 #[cfg(unix)]
@@ -836,14 +831,90 @@ fn entry_absent(root: &std::fs::File, child: &str) -> bool {
     result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
 }
 
-#[cfg(not(unix))]
+#[cfg(unix)]
+fn unlink(root: &std::fs::File, child: &str, _: &std::fs::File) -> Result<(), String> {
+    use std::os::fd::AsRawFd as _;
+    let name = child_name(child)?;
+    // SAFETY: valid directory descriptor and C string.
+    if unsafe { libc::unlinkat(root.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(())
+}
+
+// Windows: the same operations, on handles opened relative to the held root.
+// Source files need the private, single-link, plain-file facts of their own
+// handle; the root must be effectively private as well.
+#[cfg(windows)]
+fn private_file(file: &std::fs::File) -> bool {
+    super::managed_windows::object(file)
+        .is_ok_and(|object| !object.directory() && !object.reparse() && object.links == 1)
+        && crate::private_folder::windows::effective_private(file).unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn open_root(root: &Path) -> Result<std::fs::File, String> {
+    let file = super::managed_windows::boundary(root).map_err(|_| UNAVAILABLE)?;
+    if !crate::private_folder::windows::effective_private(&file).unwrap_or(false) {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_child(root: &std::fs::File, child: &str) -> Result<std::fs::File, String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, READ_CONTROL,
+    };
+    // Sharing only reads: a writer or deleter holding the file refuses this
+    // open, and none can open it after us until we close.
+    super::managed_windows::open_file(
+        root,
+        child,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE,
+        FILE_SHARE_READ,
+    )
+    .map_err(|_| UNAVAILABLE.into())
+}
+
+#[cfg(windows)]
+fn entry_id(root: &std::fs::File, child: &str) -> Result<FileId, String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let entry = super::managed_windows::open_file(
+        root,
+        child,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
+    .map_err(|_| UNAVAILABLE)?;
+    let object = super::managed_windows::object(&entry).map_err(|_| UNAVAILABLE)?;
+    if object.directory() {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok((object.volume, object.id))
+}
+
+#[cfg(windows)]
+fn entry_absent(root: &std::fs::File, child: &str) -> bool {
+    super::managed_windows::absent(root, child)
+}
+
+/// Marks the exact verified handle for deletion; the caller's close and
+/// absence check prove it actually went.
+#[cfg(windows)]
+fn unlink(_: &std::fs::File, _: &str, file: &std::fs::File) -> Result<(), String> {
+    super::managed_windows::dispose(file).map_err(|_| UNAVAILABLE.into())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn entry_id(_: &std::fs::File, _: &str) -> Result<FileId, String> {
     Err(UNSUPPORTED.into())
 }
 
 fn descriptor_id(file: &std::fs::File) -> Result<FileId, String> {
-    let metadata = file.metadata().map_err(|_| UNAVAILABLE)?;
-    super::file_identity(&metadata).ok_or_else(|| UNSUPPORTED.into())
+    super::handle_identity(file).ok_or_else(|| UNSUPPORTED.into())
 }
 
 #[cfg(test)]

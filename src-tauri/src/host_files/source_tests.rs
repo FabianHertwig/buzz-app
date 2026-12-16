@@ -179,7 +179,7 @@ async fn entered(ready: tokio::sync::oneshot::Receiver<()>) {
         .unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn issued_source_reads_exact_bytes_only_for_its_recipient_until_management_retires_it() {
     let _serial = commands();
@@ -231,7 +231,7 @@ fn issued_source_reads_exact_bytes_only_for_its_recipient_until_management_retir
     assert_eq!(read(&f, &token(&fresh), &agents.agent).unwrap(), b"again");
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn a_request_queued_behind_a_retirement_refuses_even_once_the_plugin_is_enabled_again() {
     let _serial = commands();
@@ -256,7 +256,7 @@ fn a_request_queued_behind_a_retirement_refuses_even_once_the_plugin_is_enabled_
     assert_eq!(read(&f, &token(&saved), &agents.agent).unwrap(), b"later");
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn a_writer_past_its_observation_refuses_and_cleans_up_when_retired_before_commit() {
     let _serial = commands();
@@ -290,7 +290,7 @@ fn a_writer_past_its_observation_refuses_and_cleans_up_when_retired_before_commi
     assert_eq!(sources(&f), 0);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn a_read_queued_behind_a_retirement_refuses() {
     let _serial = commands();
@@ -319,7 +319,7 @@ fn a_read_queued_behind_a_retirement_refuses() {
     });
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn only_an_eligible_recipient_of_the_owner_run_here_can_be_issued_a_source() {
     let _serial = commands();
@@ -376,7 +376,7 @@ fn only_an_eligible_recipient_of_the_owner_run_here_can_be_issued_a_source() {
     assert!(issue(&f, b"yes", &agents.agent).is_ok());
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn page_row_and_account_retirement_each_end_a_source() {
     let _serial = commands();
@@ -456,7 +456,7 @@ fn a_source_reads_only_its_own_private_regular_file() {
     assert!(!f.root().exists());
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn only_the_main_view_reads_a_source() {
     let _serial = commands();
@@ -632,7 +632,7 @@ fn exists(saved: &serde_json::Value) -> bool {
     PathBuf::from(saved["path"].as_str().unwrap()).exists()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn a_send_confirmed_after_retirement_and_an_intervening_save_reclaims_exactly_its_file() {
     let _serial = commands();
@@ -667,7 +667,7 @@ fn a_send_confirmed_after_retirement_and_an_intervening_save_reclaims_exactly_it
     assert_eq!(files(&f), 3);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn shared_sources_free_their_slots_and_storage_far_past_sixteen_and_64_mib() {
     let _serial = commands();
@@ -690,7 +690,7 @@ fn shared_sources_free_their_slots_and_storage_far_past_sixteen_and_64_mib() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn occupied_unsent_sources_refuse_more_output_without_evicting_any() {
     let _serial = commands();
@@ -725,7 +725,7 @@ fn occupied_unsent_sources_refuse_more_output_without_evicting_any() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn only_a_confirmed_coherent_send_by_its_recipient_ends_a_source() {
     let _serial = commands();
@@ -876,7 +876,7 @@ fn reclamation_waits_for_file_reads_and_removes_only_the_original_object() {
     assert_eq!(sources(&f), 0);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn a_replaced_registry_ends_reading_but_occupied_files_keep_their_slots() {
     let _serial = commands();
@@ -903,7 +903,7 @@ fn a_replaced_registry_ends_reading_but_occupied_files_keep_their_slots() {
     assert_eq!(read(&f, &token(&fresh), &agents.agent).unwrap(), b"fresh");
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn a_busy_final_liveness_lock_refuses_issuance_without_holding_its_fences() {
     let _serial = commands();
@@ -956,4 +956,163 @@ fn a_busy_final_liveness_lock_refuses_issuance_without_holding_its_fences() {
     assert_eq!(read(&f, &kept, &agents.agent).unwrap(), b"kept");
     let saved = issue(&f, b"after", &agents.agent).unwrap();
     assert_eq!(read(&f, &token(&saved), &agents.agent).unwrap(), b"after");
+}
+
+/// Windows: the handle-relative backend against real NTFS objects.
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use crate::private_folder::windows::{grant_everyone_read, private, protect};
+
+    #[test]
+    fn a_source_reads_only_its_own_private_regular_file() {
+        let _serial = commands();
+        let agents = agents();
+        let f = fixture(&agents);
+        let saved = issue(&f, b"anchored", &agents.agent).unwrap();
+        assert!(
+            private(&f.root()).unwrap(),
+            "a fresh root is created private"
+        );
+        let source = token(&saved);
+        let path = PathBuf::from(saved["path"].as_str().unwrap());
+
+        // Same bytes under the same name, but another file: refused.
+        let copy = f.root().join("copy");
+        std::fs::write(&copy, b"anchored").unwrap();
+        std::fs::rename(&copy, &path).unwrap();
+        assert!(read(&f, &source, &agents.agent).is_err());
+
+        // A file anyone else may read is not private.
+        let saved = issue(&f, b"broadened", &agents.agent).unwrap();
+        let path = PathBuf::from(saved["path"].as_str().unwrap());
+        assert_eq!(
+            read(&f, &token(&saved), &agents.agent).unwrap(),
+            b"broadened"
+        );
+        grant_everyone_read(&path);
+        assert!(read(&f, &token(&saved), &agents.agent).is_err());
+
+        // A second name for the same file is refused until it goes.
+        let saved = issue(&f, b"linked", &agents.agent).unwrap();
+        let source = token(&saved);
+        let path = PathBuf::from(saved["path"].as_str().unwrap());
+        let second = f.temp.path().join("second-link");
+        std::fs::hard_link(&path, &second).unwrap();
+        assert!(read(&f, &source, &agents.agent).is_err());
+        std::fs::remove_file(&second).unwrap();
+        assert_eq!(read(&f, &source, &agents.agent).unwrap(), b"linked");
+
+        // A reparse point in the file's place is never followed.
+        let saved = issue(&f, b"symlink", &agents.agent).unwrap();
+        let source = token(&saved);
+        let path = PathBuf::from(saved["path"].as_str().unwrap());
+        let elsewhere = f.temp.path().join("elsewhere");
+        std::fs::rename(&path, &elsewhere).unwrap();
+        std::os::windows::fs::symlink_file(&elsewhere, &path).unwrap();
+        assert!(read(&f, &source, &agents.agent).is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"symlink");
+
+        // A missing root is refused, never created by a read.
+        let saved = issue(&f, b"gone", &agents.agent).unwrap();
+        let source = token(&saved);
+        let moved = f.temp.path().join("moved-root");
+        std::fs::rename(f.root(), &moved).unwrap();
+        assert!(read(&f, &source, &agents.agent).is_err());
+        assert!(!f.root().exists());
+    }
+
+    #[test]
+    fn an_older_open_handle_keeps_a_shared_file_counted_until_it_closes() {
+        let _serial = commands();
+        let agents = agents();
+        let f = fixture(&agents);
+        let saved = issue(&f, b"original", &agents.agent).unwrap();
+        let path = PathBuf::from(saved["path"].as_str().unwrap());
+        // An ordinary reader that allows deletion, opened before the send.
+        let reader = std::fs::File::open(&path).unwrap();
+        share(&f, &agents, &saved, b"original");
+        assert!(read(&f, &token(&saved), &agents.agent).is_err());
+
+        // Deletion is requested, but the name and its bytes stay while the
+        // reader holds them, so neither the slot nor the bytes are credited.
+        f.save(b"during", &digest(b"during")).unwrap();
+        assert_eq!(files(&f), 2);
+        assert_eq!(sources(&f), 1);
+        f.save(b"again", &digest(b"again")).unwrap();
+        assert_eq!(files(&f), 3);
+        assert_eq!(sources(&f), 1);
+        drop(reader);
+
+        // Once it closes, the next save finds the name gone and drops the record.
+        f.save(b"later", &digest(b"later")).unwrap();
+        assert!(!path.exists());
+        assert_eq!(files(&f), 3);
+        assert_eq!(sources(&f), 0);
+
+        // A same-named replacement with the same bytes is another file: it
+        // stays, counted as ordinary storage, and the original's record drops.
+        let saved = issue(&f, b"original", &agents.agent).unwrap();
+        share(&f, &agents, &saved, b"original");
+        let path = PathBuf::from(saved["path"].as_str().unwrap());
+        let copy = f.root().join("copy");
+        std::fs::write(&copy, b"original").unwrap();
+        std::fs::rename(&copy, &path).unwrap();
+        f.save(b"replaced", &digest(b"replaced")).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(sources(&f), 0);
+    }
+
+    #[test]
+    fn an_inherited_private_legacy_root_issues_reads_and_reclaims_sources() {
+        let _serial = commands();
+        let agents = agents();
+        let f = fixture(&agents);
+        // An older build's root: created plainly inside a private folder,
+        // so its list is inherited rather than protected.
+        let parent = f.root().parent().unwrap().to_owned();
+        std::fs::create_dir_all(&parent).unwrap();
+        protect(&parent).unwrap();
+        std::fs::create_dir(f.root()).unwrap();
+        assert!(!private(&f.root()).unwrap());
+
+        let saved = issue(&f, b"inherited", &agents.agent).unwrap();
+        assert_eq!(
+            read(&f, &token(&saved), &agents.agent).unwrap(),
+            b"inherited"
+        );
+        share(&f, &agents, &saved, b"inherited");
+        f.save(b"next", &digest(b"next")).unwrap();
+        assert!(!exists(&saved));
+        assert_eq!(sources(&f), 0);
+        assert!(
+            !private(&f.root()).unwrap(),
+            "the root's list is left alone"
+        );
+    }
+
+    #[test]
+    fn a_broader_legacy_root_keeps_ordinary_saves_but_issues_no_source() {
+        let _serial = commands();
+        let agents = agents();
+        let f = fixture(&agents);
+        std::fs::create_dir_all(f.root()).unwrap();
+        grant_everyone_read(&f.root());
+
+        let plain = f.save(b"plain", &digest(b"plain")).unwrap();
+        assert_eq!(
+            std::fs::read(plain["path"].as_str().unwrap()).unwrap(),
+            b"plain"
+        );
+        assert!(issue(&f, b"source", &agents.agent).is_err());
+        assert_eq!(files(&f), 1, "a refused source leaves no file");
+        assert_eq!(sources(&f), 0);
+        delete(&f, &plain);
+        assert!(!exists(&plain));
+        assert!(
+            !private(&f.root()).unwrap(),
+            "the root's list is left alone"
+        );
+    }
 }

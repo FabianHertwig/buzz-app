@@ -124,7 +124,7 @@ webview2-com = "=0.39.1"
 windows-core = "=0.62.2"
 tauri-winrt-notification = "=0.8.1"
 junction = "=2.1.0"
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_SystemServices", "Win32_System_Threading", "Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_System_IO"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Deep-link 2.6.2 requires rust-ini's two-field ParseOption from 0.21.1.

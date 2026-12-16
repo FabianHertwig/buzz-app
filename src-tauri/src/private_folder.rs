@@ -97,24 +97,28 @@ pub(crate) fn make_at(folder: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-mod windows {
+pub(crate) mod windows {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE};
     use windows_sys::Win32::Security::Authorization::{
-        GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
-        NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
-        TRUSTEE_W,
+        GetNamedSecurityInfoW, GetSecurityInfo, SetEntriesInAclW, SetNamedSecurityInfoW,
+        EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID,
+        TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{
         CreateWellKnownSid, EqualSid, GetAce, GetSecurityDescriptorControl, GetTokenInformation,
+        InitializeSecurityDescriptor, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
         TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER,
-        ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
-        SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+        ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
+        OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED,
+        TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
-    use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+    use windows_sys::Win32::System::SystemServices::{
+        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION,
+    };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     fn wide(path: &Path) -> Vec<u16> {
@@ -172,8 +176,17 @@ mod windows {
         Ok(sids)
     }
 
-    /// Replaces the folder's access list with a protected one for `owners()`.
-    pub(super) fn protect(folder: &Path) -> Result<(), String> {
+    /// A list granting full access to `owners()` only, for the folder and
+    /// everything it holds. Freed with `LocalFree` on drop.
+    pub(crate) struct Acl(*mut ACL);
+    impl Drop for Acl {
+        fn drop(&mut self) {
+            // SAFETY: allocated by SetEntriesInAclW, freed once here.
+            unsafe { LocalFree(self.0.cast()) };
+        }
+    }
+
+    pub(crate) fn private_acl() -> Result<Acl, String> {
         let mut sids = owners()?;
         let entries: Vec<EXPLICIT_ACCESS_W> = sids
             .iter_mut()
@@ -191,38 +204,140 @@ mod windows {
             })
             .collect();
         let mut acl: *mut ACL = std::ptr::null_mut();
-        // SAFETY: `entries` and the SIDs it points at outlive both calls, and
-        // the new list is freed with `LocalFree` as the API requires.
-        unsafe {
-            let status = SetEntriesInAclW(
+        // SAFETY: `entries` and the SIDs it points at outlive the call; the
+        // API copies them into the new list.
+        let status = unsafe {
+            SetEntriesInAclW(
                 entries.len() as u32,
                 entries.as_ptr(),
                 std::ptr::null(),
                 &mut acl,
-            );
-            if status != ERROR_SUCCESS {
-                return Err(std::io::Error::from_raw_os_error(status as i32).to_string());
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(status as i32).to_string());
+        }
+        Ok(Acl(acl))
+    }
+
+    /// A protected descriptor holding [`private_acl`], for creating an
+    /// object that never exists with a broader list.
+    pub(crate) struct PrivateDescriptor {
+        _acl: Acl,
+        descriptor: SECURITY_DESCRIPTOR,
+    }
+    impl PrivateDescriptor {
+        pub(crate) fn new() -> Result<Self, String> {
+            let acl = private_acl()?;
+            let mut descriptor = SECURITY_DESCRIPTOR::default();
+            let pointer: PSECURITY_DESCRIPTOR =
+                (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast();
+            // SAFETY: `descriptor` is an absolute descriptor we own; the list
+            // it points at lives in `_acl` for as long as `self`.
+            unsafe {
+                if InitializeSecurityDescriptor(pointer, SECURITY_DESCRIPTOR_REVISION) == 0
+                    || SetSecurityDescriptorDacl(pointer, 1, acl.0, 0) == 0
+                    || SetSecurityDescriptorControl(pointer, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
+                        == 0
+                {
+                    return Err(std::io::Error::last_os_error().to_string());
+                }
             }
-            let status = SetNamedSecurityInfoW(
+            Ok(Self {
+                _acl: acl,
+                descriptor,
+            })
+        }
+        pub(crate) fn get(&self) -> &SECURITY_DESCRIPTOR {
+            &self.descriptor
+        }
+    }
+
+    /// Replaces the folder's access list with a protected one for `owners()`.
+    pub(crate) fn protect(folder: &Path) -> Result<(), String> {
+        let acl = private_acl()?;
+        // SAFETY: the list outlives the call.
+        let status = unsafe {
+            SetNamedSecurityInfoW(
                 wide(folder).as_ptr(),
                 SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                acl,
+                acl.0,
                 std::ptr::null(),
-            );
-            LocalFree(acl.cast());
-            if status != ERROR_SUCCESS {
-                return Err(std::io::Error::from_raw_os_error(status as i32).to_string());
-            }
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(status as i32).to_string());
         }
         Ok(())
     }
 
+    /// Whether only `owners()` can use the opened object: one of them owns
+    /// it, and every allow entry that applies to the object itself names one
+    /// of them. Deny entries only narrow access; inherit-only entries apply
+    /// to children, which are checked on their own. A null list or any other
+    /// entry kind is not private, since its effect isn't evaluated here.
+    pub(crate) fn effective_private(file: &std::fs::File) -> Result<bool, String> {
+        use std::os::windows::io::AsRawHandle as _;
+        let sids = owners()?;
+        let owned = |sid: *mut core::ffi::c_void| {
+            // SAFETY: both are valid SIDs for the duration of the check.
+            sids.iter()
+                .any(|owner| unsafe { EqualSid(owner.as_ptr() as *mut _, sid) } != 0)
+        };
+        let mut owner: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut acl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: the descriptor is freed with `LocalFree`; `owner` and `acl` point into it.
+        unsafe {
+            let status = GetSecurityInfo(
+                file.as_raw_handle() as HANDLE,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                &mut acl,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            );
+            if status != ERROR_SUCCESS {
+                return Err(std::io::Error::from_raw_os_error(status as i32).to_string());
+            }
+            let verdict = (|| {
+                if owner.is_null() || !owned(owner) || acl.is_null() {
+                    return false;
+                }
+                for index in 0..u32::from((*acl).AceCount) {
+                    let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+                    if GetAce(acl, index, &mut ace) == 0 {
+                        return false;
+                    }
+                    let header = &*(ace as *const ACE_HEADER);
+                    match u32::from(header.AceType) {
+                        ACCESS_DENIED_ACE_TYPE => {}
+                        ACCESS_ALLOWED_ACE_TYPE
+                            if header.AceFlags & INHERIT_ONLY_ACE as u8 != 0 => {}
+                        ACCESS_ALLOWED_ACE_TYPE => {
+                            let allowed = &*(ace as *const ACCESS_ALLOWED_ACE);
+                            if !owned(std::ptr::addr_of!(allowed.SidStart) as *mut _) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                true
+            })();
+            LocalFree(descriptor);
+            Ok(verdict)
+        }
+    }
+
     /// Whether the folder's list is protected and holds only full allow
     /// entries that its contents inherit, one for each of `owners()`.
-    pub(super) fn private(folder: &Path) -> Result<bool, String> {
+    pub(crate) fn private(folder: &Path) -> Result<bool, String> {
         let sids = owners()?;
         let mut acl: *mut ACL = std::ptr::null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -282,6 +397,75 @@ mod windows {
             })();
             LocalFree(descriptor);
             Ok(verdict)
+        }
+    }
+
+    /// Test-only: adds an allow-read entry for Everyone, inherited by
+    /// anything a folder holds, to an existing access list.
+    #[cfg(test)]
+    pub(crate) fn grant_everyone_read(path: &Path) {
+        use windows_sys::Win32::Security::Authorization::GRANT_ACCESS;
+        use windows_sys::Win32::Security::WinWorldSid;
+        use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+        let mut sid = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut size = SECURITY_MAX_SID_SIZE;
+        let mut old: *mut ACL = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let mut new: *mut ACL = std::ptr::null_mut();
+        // SAFETY: every buffer is owned here and outlives the calls using it;
+        // the returned descriptor and list are freed with `LocalFree`.
+        unsafe {
+            assert_ne!(
+                CreateWellKnownSid(
+                    WinWorldSid,
+                    std::ptr::null_mut(),
+                    sid.as_mut_ptr().cast(),
+                    &mut size
+                ),
+                0
+            );
+            assert_eq!(
+                GetNamedSecurityInfoW(
+                    wide(path).as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut old,
+                    std::ptr::null_mut(),
+                    &mut descriptor,
+                ),
+                ERROR_SUCCESS
+            );
+            let entry = EXPLICIT_ACCESS_W {
+                grfAccessPermissions: FILE_GENERIC_READ,
+                grfAccessMode: GRANT_ACCESS,
+                grfInheritance: if path.is_dir() {
+                    CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+                } else {
+                    0
+                },
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: std::ptr::null_mut(),
+                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_UNKNOWN,
+                    ptstrName: sid.as_mut_ptr().cast(),
+                },
+            };
+            assert_eq!(SetEntriesInAclW(1, &entry, old, &mut new), ERROR_SUCCESS);
+            let status = SetNamedSecurityInfoW(
+                wide(path).as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                new,
+                std::ptr::null(),
+            );
+            LocalFree(new.cast());
+            LocalFree(descriptor);
+            assert_eq!(status, ERROR_SUCCESS);
         }
     }
 }

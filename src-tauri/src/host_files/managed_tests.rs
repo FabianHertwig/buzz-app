@@ -7,8 +7,13 @@ use tauri::{
 };
 
 /// The saver's disk decision for `incoming` more bytes, without its sources.
-fn managed_capacity(root: &Path, now: u64, incoming: usize) -> Result<(), String> {
-    managed_inventory(root, now).and_then(|(occupied, _)| managed_room(occupied, incoming))
+fn managed_capacity(
+    lock: &ManagedLock,
+    root: &Path,
+    now: u64,
+    incoming: usize,
+) -> Result<(), String> {
+    managed_inventory(lock, root, now).and_then(|(occupied, _)| managed_room(occupied, incoming))
 }
 
 // Capture the actual command future on a test-owned runtime for abort/paused-time
@@ -410,16 +415,16 @@ fn invalid_input_hash_mismatch_and_deadline_leave_no_published_file() {
 #[test]
 fn capacity_counts_unknown_zero_length_and_partial_files_without_eviction() {
     let f = Fixture::new(true, false);
-    let _lock = managed_lock(&f.root()).unwrap();
+    let lock = managed_lock(&f.root()).unwrap();
     for i in 0..ROOT_FILES {
         std::fs::write(f.root().join(format!("unknown-{i}")), []).unwrap();
     }
-    assert!(managed_capacity(&f.root(), 100, 1)
+    assert!(managed_capacity(&lock, &f.root(), 100, 1)
         .unwrap_err()
         .contains("full"));
     assert_eq!(std::fs::read_dir(f.root()).unwrap().count(), ROOT_FILES + 1);
     std::fs::write(f.root().join("overflow"), []).unwrap();
-    assert!(managed_capacity(&f.root(), 100, 1)
+    assert!(managed_capacity(&lock, &f.root(), 100, 1)
         .unwrap_err()
         .contains("too many"));
     for entry in std::fs::read_dir(f.root()).unwrap() {
@@ -431,18 +436,18 @@ fn capacity_counts_unknown_zero_length_and_partial_files_without_eviction() {
     let partial = f.root().join("unknown-partial");
     let file = std::fs::File::create(&partial).unwrap();
     file.set_len(ROOT_BYTES).unwrap();
-    assert!(managed_capacity(&f.root(), 100, 1)
+    assert!(managed_capacity(&lock, &f.root(), 100, 1)
         .unwrap_err()
         .contains("full"));
     assert_eq!(file.metadata().unwrap().len(), ROOT_BYTES);
     file.set_len(ROOT_BYTES - 1).unwrap();
-    assert!(managed_capacity(&f.root(), 100, 1).is_ok());
+    assert!(managed_capacity(&lock, &f.root(), 100, 1).is_ok());
 }
 
 #[test]
 fn expiry_sweeps_only_strict_host_names_at_the_wall_clock_boundary() {
     let f = Fixture::new(true, false);
-    let _lock = managed_lock(&f.root()).unwrap();
+    let lock = managed_lock(&f.root()).unwrap();
     let id = uuid::Uuid::new_v4();
     let expired = f.root().join(format!("100-{id}"));
     let retained = f.root().join(format!("101-{id}"));
@@ -450,13 +455,13 @@ fn expiry_sweeps_only_strict_host_names_at_the_wall_clock_boundary() {
     for path in [&expired, &retained, &unknown] {
         std::fs::write(path, [1]).unwrap();
     }
-    managed_capacity(&f.root(), 99, 1).unwrap();
+    managed_capacity(&lock, &f.root(), 99, 1).unwrap();
     assert!(expired.exists());
-    managed_capacity(&f.root(), 100, 1).unwrap();
+    managed_capacity(&lock, &f.root(), 100, 1).unwrap();
     assert!(!expired.exists());
     assert!(retained.exists());
     assert!(unknown.exists());
-    managed_capacity(&f.root(), 101, 1).unwrap();
+    managed_capacity(&lock, &f.root(), 101, 1).unwrap();
     assert!(!retained.exists());
     assert!(unknown.exists());
 }
@@ -491,13 +496,13 @@ fn links_public_root_and_unexpected_directories_fail_closed() {
     symlink(f.temp.path().join("absent"), &lock_path).unwrap();
     assert!(managed_lock(&f.root()).is_err());
     std::fs::remove_file(&lock_path).unwrap();
-    let _lock = managed_lock(&f.root()).unwrap();
+    let lock = managed_lock(&f.root()).unwrap();
     let path = f.root().join("unexpected");
     std::fs::create_dir(&path).unwrap();
-    assert!(managed_capacity(&f.root(), 100, 1).is_err());
+    assert!(managed_capacity(&lock, &f.root(), 100, 1).is_err());
     std::fs::remove_dir(&path).unwrap();
     symlink(f.temp.path(), &path).unwrap();
-    assert!(managed_capacity(&f.root(), 100, 1).is_err());
+    assert!(managed_capacity(&lock, &f.root(), 100, 1).is_err());
 }
 
 #[test]
@@ -558,12 +563,12 @@ fn timed_out_managed_writer_holds_actual_byte_permit_and_root_lock_through_clean
 fn expired_deletion_failure_stays_counted_and_never_evicts_unknown_files() {
     use std::os::unix::fs::PermissionsExt as _;
     let f = Fixture::new(true, false);
-    let _lock = managed_lock(&f.root()).unwrap();
+    let lock = managed_lock(&f.root()).unwrap();
     for _ in 0..ROOT_FILES {
         std::fs::write(f.root().join(format!("100-{}", uuid::Uuid::new_v4())), [1]).unwrap();
     }
     std::fs::set_permissions(f.root(), std::fs::Permissions::from_mode(0o500)).unwrap();
-    let result = managed_capacity(&f.root(), 100, 1);
+    let result = managed_capacity(&lock, &f.root(), 100, 1);
     let count = std::fs::read_dir(f.root()).unwrap().count();
     std::fs::set_permissions(f.root(), std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(result.err().unwrap().contains("full"));
@@ -770,8 +775,8 @@ fn save_failure_at(boundary: SaveBoundary) {
     let _place = BYTE_WORK
         .try_acquire()
         .expect("actual writer released byte admission");
-    let _lock = managed_lock(&root).expect("actual writer released filesystem ownership");
-    managed_capacity(&root, wall_ms().unwrap(), bytes.len()).unwrap();
+    let lock = managed_lock(&root).expect("actual writer released filesystem ownership");
+    managed_capacity(&lock, &root, wall_ms().unwrap(), bytes.len()).unwrap();
 }
 
 #[test]
@@ -1611,7 +1616,7 @@ fn host_release_refusal_and_restart_retain_until_explicit_sweep_and_prune() {
     assert!(path.exists());
     assert_eq!(registry.0.lock().unwrap().len(), 1);
     let lock = managed_lock(&f.root()).unwrap();
-    managed_capacity(&f.root(), expiry + 1, 1).unwrap();
+    managed_capacity(&lock, &f.root(), expiry + 1, 1).unwrap();
     registry.prune(&f.root()).unwrap();
     drop(lock);
     assert!(!path.exists());
@@ -2057,4 +2062,109 @@ fn host_release_lost_renderer_waiter_is_not_native_command_cancellation() {
             "later identity close does not erase or reassign committed consent"
         );
     });
+}
+
+/// Windows: the handle-relative backend against real NTFS objects.
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use crate::private_folder::windows::{grant_everyone_read, private};
+
+    #[test]
+    fn a_fresh_root_is_created_private_and_reopened_without_changing_its_list() {
+        let _serial = commands();
+        let f = Fixture::new(true, false);
+        f.save(b"first", &digest(b"first")).unwrap();
+        assert!(private(&f.root()).unwrap());
+        // Reopening an existing root never rewrites its list, even a broader one.
+        grant_everyone_read(&f.root());
+        f.save(b"second", &digest(b"second")).unwrap();
+        assert!(!private(&f.root()).unwrap());
+    }
+
+    #[test]
+    fn a_broader_legacy_root_keeps_ordinary_save_read_delete_and_expiry() {
+        let _serial = commands();
+        let f = Fixture::new(true, true);
+        std::fs::create_dir_all(f.root()).unwrap();
+        grant_everyone_read(&f.root());
+        let saved = f.save(b"ordinary", &digest(b"ordinary")).unwrap();
+        let read = f
+            .ipc(
+                "plugin_host_read_file",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "id":"example.bytes", "revision":f.revision, "path":saved["path"]
+                })),
+                Default::default(),
+            )
+            .unwrap();
+        match read {
+            tauri::ipc::InvokeResponseBody::Raw(data) => assert_eq!(data, b"ordinary"),
+            _ => panic!("expected raw read"),
+        }
+        f.ipc(
+            "plugin_host_delete_managed_file",
+            tauri::ipc::InvokeBody::Json(serde_json::json!({
+                "id":"example.bytes","revision":f.revision,"path":saved["path"]
+            })),
+            Default::default(),
+        )
+        .unwrap();
+        assert!(!Path::new(saved["path"].as_str().unwrap()).exists());
+
+        let expired = f.root().join(format!("100-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&expired, [1]).unwrap();
+        let lock = managed_lock(&f.root()).unwrap();
+        managed_capacity(&lock, &f.root(), 100, 1).unwrap();
+        assert!(!expired.exists());
+    }
+
+    #[test]
+    fn a_deleted_file_held_open_elsewhere_stays_counted_until_it_closes() {
+        let f = Fixture::new(true, false);
+        let lock = managed_lock(&f.root()).unwrap();
+        let expired = f.root().join(format!("100-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&expired, vec![1; 1024]).unwrap();
+        let reader = std::fs::File::open(&expired).unwrap();
+        // Expiry requests deletion, but the held name is not yet absent.
+        let (occupied, present) = managed_inventory(&lock, &f.root(), 100).unwrap();
+        assert_eq!(occupied, (1, 1024));
+        assert_eq!(present.unwrap().len(), 1);
+        // Pending deletion is still occupied, not absent or unexpected.
+        let (occupied, present) = managed_inventory(&lock, &f.root(), 100).unwrap();
+        assert_eq!(occupied, (1, 1024));
+        assert_eq!(present.unwrap().len(), 1);
+        drop(reader);
+        let (occupied, present) = managed_inventory(&lock, &f.root(), 100).unwrap();
+        assert_eq!(occupied, (0, 0));
+        assert!(present.unwrap().is_empty());
+        assert!(!expired.exists());
+    }
+
+    #[test]
+    fn a_linked_root_or_child_is_refused_without_touching_its_target() {
+        let _serial = commands();
+        let f = Fixture::new(true, false);
+        // A root that is a link to a folder elsewhere.
+        let elsewhere = f.temp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::create_dir_all(f.root().parent().unwrap()).unwrap();
+        std::os::windows::fs::symlink_dir(&elsewhere, f.root()).unwrap();
+        assert!(f.save(b"linked root", &digest(b"linked root")).is_err());
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        std::fs::remove_dir(f.root()).unwrap();
+
+        // An expired-looking child that links to a file elsewhere.
+        f.save(b"real root", &digest(b"real root")).unwrap();
+        let target = f.temp.path().join("target");
+        std::fs::write(&target, b"outside").unwrap();
+        let link = f.root().join(format!("100-{}", uuid::Uuid::new_v4()));
+        std::os::windows::fs::symlink_file(&target, &link).unwrap();
+        let lock = managed_lock(&f.root()).unwrap();
+        assert!(managed_inventory(&lock, &f.root(), 100).is_err());
+        drop(lock);
+        assert!(f.save(b"refused", &digest(b"refused")).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"outside");
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+    }
 }
