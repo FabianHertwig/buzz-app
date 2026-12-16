@@ -280,6 +280,34 @@ it("keeps the name of a harness server that's turned off in its config, without 
   expect(setMcp).not.toHaveBeenCalled();
 });
 
+function showInSettings(
+  settingsContent: ReactNode,
+  type?: RegisteredAgentType,
+) {
+  const agents = {
+    subscribe: () => () => {},
+    classifier: () => "unavailable",
+    memberships: () => [],
+    configHistory: () => undefined,
+    memoryEditable: () => false,
+    addedTabs: () => [],
+    registerTab: () => {},
+    controlAttention: () => {},
+  } as unknown as Agents;
+  render(
+    <AgentTabs
+      agents={agents}
+      agent={agent}
+      type={type}
+      channels={[]}
+      settingsHost={{}}
+      memories={undefined}
+      showSettings
+      settingsContent={settingsContent}
+    />,
+  );
+}
+
 it("saves an MCP server from the host's Settings rows without submitting the harness form", async () => {
   const save = vi.fn();
   const setMcp = vi.fn(async () => {});
@@ -306,33 +334,14 @@ it("saves an MCP server from the host's Settings rows without submitting the har
       },
     ],
   } as unknown as RegisteredAgentType;
-  const agents = {
-    subscribe: () => () => {},
-    classifier: () => "unavailable",
-    memberships: () => [],
-    configHistory: () => undefined,
-    addedTabs: () => [],
-    registerTab: () => {},
-    controlAttention: () => {},
-  } as unknown as Agents;
-  render(
-    <AgentTabs
-      agents={agents}
+  showInSettings(
+    <AgentMcpServers
+      agents={{ setMcp }}
       agent={agent}
-      type={type}
-      channels={[]}
-      settingsHost={{}}
-      memories={undefined}
-      showSettings
-      settingsContent={
-        <AgentMcpServers
-          agents={{ setMcp }}
-          agent={agent}
-          capability={{ transports: ["stdio"], label: "goose" }}
-          restartAgent={async () => {}}
-        />
-      }
+      capability={{ transports: ["stdio"], label: "goose" }}
+      restartAgent={async () => {}}
     />,
+    type,
   );
   const user = userEvent.setup();
   await user.click(screen.getByRole("button", { name: "Add server" }));
@@ -341,6 +350,63 @@ it("saves an MCP server from the host's Settings rows without submitting the har
   await user.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(setMcp).toHaveBeenCalledOnce());
   expect(save).not.toHaveBeenCalled();
+});
+
+it("guards tab switches only when the saved MCP server has unsaved edits", async () => {
+  const user = userEvent.setup();
+  const server = {
+    name: "reports",
+    enabled: true,
+    slot: "00000000000000a1",
+    transport: "http",
+    url: "https://example.org/mcp",
+    headers: ["Authorization"],
+  };
+  showInSettings(
+    <AgentMcpServers
+      agents={{}}
+      agent={{
+        ...agent,
+        config: { mcpServers: { servers: [server], enabledInherited: [] } },
+      }}
+      capability={{ transports: ["http"], label: "goose" }}
+      restartAgent={async () => {}}
+    />,
+  );
+
+  const settings = screen.getByRole("tab", { name: "Settings" });
+  const memory = screen.getByRole("tab", { name: "Memory" });
+  const editServer = async () => {
+    await user.click(screen.getByRole("button", { name: "reports actions" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Edit" }));
+  };
+
+  await editServer();
+  await user.click(memory);
+  expect(memory).toHaveAttribute("aria-selected", "true");
+  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+
+  await user.click(settings);
+  await editServer();
+  const value = screen.getByLabelText("Value of Authorization");
+  await user.type(value, "replacement");
+  await user.click(memory);
+  expect(await screen.findByRole("alertdialog")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Keep editing" }));
+  await user.clear(value);
+  await user.click(memory);
+  expect(memory).toHaveAttribute("aria-selected", "true");
+
+  await user.click(settings);
+  await editServer();
+  await user.type(screen.getByLabelText("URL"), "/changed");
+  await user.click(memory);
+  expect(await screen.findByRole("alertdialog")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Discard changes" }));
+  expect(memory).toHaveAttribute("aria-selected", "true");
+  await user.click(settings);
+  await editServer();
+  expect(screen.getByLabelText("URL")).toHaveValue(server.url);
 });
 
 const stdio = {

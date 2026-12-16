@@ -60,13 +60,11 @@ const BUZZ_TOOLS = "buzz";
 /** The one server open for editing: a saved one to change, or a new one. */
 type Value = Readonly<{ name: string; value: string }>;
 type Draft = {
-  replacing?: string;
+  original?: McpServer;
   name: string;
   transport: McpTransport;
   target: string;
   args: string;
-  /** The saved args `args` shows, read back as they are while unedited. */
-  savedArgs?: readonly string[];
   keys: string;
   values: Record<string, string>;
 };
@@ -113,7 +111,6 @@ export function AgentMcpServers({
   const [confirm, setConfirm] = useState(false);
   const restart = useRef<HTMLButtonElement>(null);
   const notify = useToastNotification();
-  useAgentSaveState(!!draft, pending || restarting);
   // Each read's results count only while it is the latest of its kind.
   const reads = useRef(0);
   const names = useRef(0);
@@ -202,6 +199,8 @@ export function AgentMcpServers({
         headers: lines(d.keys),
       };
     const words = splitCommand(d.target) ?? [];
+    const savedArgs =
+      d.original?.transport === "stdio" ? d.original.args : undefined;
     return {
       name: d.name.trim(),
       enabled,
@@ -210,8 +209,8 @@ export function AgentMcpServers({
       command: words[0] ?? "",
       args: [
         ...words.slice(1),
-        ...(d.savedArgs && d.args === d.savedArgs.join("\n")
-          ? d.savedArgs
+        ...(savedArgs && d.args === savedArgs.join("\n")
+          ? savedArgs
           : lines(d.args)),
       ],
       env: lines(d.keys),
@@ -222,7 +221,7 @@ export function AgentMcpServers({
     if (!NAME.test(name)) return "Use letters, numbers, - and _ only";
     // Harnesses key names in any case, so `Buzz` takes `buzz`'s.
     if (
-      name.toLowerCase() !== d.replacing?.toLowerCase() &&
+      name.toLowerCase() !== d.original?.name.toLowerCase() &&
       taken.has(name.toLowerCase())
     )
       return "A server already has this name. Choose another.";
@@ -239,7 +238,7 @@ export function AgentMcpServers({
     return undefined;
   };
   const submit = async (d: Draft) => {
-    const old = list.servers.find((s) => s.name === d.replacing);
+    const old = list.servers.find((s) => s.name === d.original?.name);
     const keys = lines(d.keys);
     const typed = keys.filter((k) => d.values[k]);
     const same =
@@ -294,12 +293,11 @@ export function AgentMcpServers({
   const edit = (s?: McpServer): Draft =>
     s
       ? {
-          replacing: s.name,
+          original: s,
           name: s.name,
           transport: s.transport,
           target: s.transport === "stdio" ? quoteWord(s.command) : s.url,
           args: s.transport === "stdio" ? s.args.join("\n") : "",
-          ...(s.transport === "stdio" ? { savedArgs: s.args } : {}),
           keys: keysOf(s).join("\n"),
           values: {},
         }
@@ -311,10 +309,25 @@ export function AgentMcpServers({
           keys: "",
           values: {},
         };
-  const old = draft && list.servers.find((s) => s.name === draft.replacing);
+  const initial = draft?.original && edit(draft.original);
+  const dirty =
+    !!draft &&
+    (!initial ||
+      draft.name !== initial.name ||
+      draft.transport !== initial.transport ||
+      draft.target !== initial.target ||
+      (draft.transport === "stdio" && draft.args !== initial.args) ||
+      draft.keys !== initial.keys ||
+      lines(draft.keys).some(
+        (key) => Object.hasOwn(draft.values, key) && !!draft.values[key],
+      ));
+  useAgentSaveState(dirty, locked);
+
+  const old =
+    draft && list.servers.find((s) => s.name === draft.original?.name);
   const editor = (d: Draft) => (
     <form
-      key={d.replacing ?? "new"}
+      key={d.original?.name ?? "new"}
       className="flex flex-col gap-2 px-3 py-2"
       onSubmit={(event) => {
         event.preventDefault();
@@ -483,7 +496,7 @@ export function AgentMcpServers({
           </div>
         )}
         {list.servers.map((s) => {
-          if (draft?.replacing === s.name) return editor(draft);
+          if (draft?.original?.name === s.name) return editor(draft);
           const conflict =
             inherited.some((i) => i.name === s.name) ||
             configNames.includes(s.name);
@@ -579,7 +592,7 @@ export function AgentMcpServers({
             <span />
           </div>
         ))}
-        {draft && !draft.replacing && editor(draft)}
+        {draft && !draft.original && editor(draft)}
       </SettingsGroup>
       {capability.note && (
         <p className="m-0 mt-2 text-caption text-subtle">{capability.note}</p>
