@@ -2011,7 +2011,12 @@ it("fails a copied conversation's turn when its source is gone, and never starts
   const { pool, claudes } = sessions({ forks });
   for (const text of ["hello", "again"]) {
     const settled = await pool.deliver("fork", text, 10);
-    expect(settled).toMatchObject({ ok: false, error: FORK_LOST });
+    expect(settled).toMatchObject({
+      ok: false,
+      error: FORK_LOST,
+      // Claude's own words stay for the log.
+      cause: expect.stringMatching(/No (conversation|message) found/),
+    });
   }
   expect(forks.size).toBe(1);
   for (const claude of claudes())

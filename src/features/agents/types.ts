@@ -2284,8 +2284,10 @@ export type Agents = {
    * nothing later. The session in `source` is unchanged, and the two go on
    * apart. `target` is a Solo chat without a session that the owner made and
    * alone reads: private, with no one in it but the owner and their own
-   * agents. It is given the folder `source` has, if any: a harness finds a
-   * session by the folder it ran in. Only the session is copied: no
+   * agents, by the community's own record of it. One this device just
+   * started is waited for, briefly, until the community confirms it. It is
+   * given the folder `source` has, if any: a harness finds a session by the
+   * folder it ran in. Only the session is copied: no
    * messages, members, Canvas, files or instructions, and both conversations
    * work in the same folder. The copy is kept on this device until that
    * first turn. Rejects, changing nothing, when `canForkSession` is false,

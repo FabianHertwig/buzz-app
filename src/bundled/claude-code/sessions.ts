@@ -556,7 +556,11 @@ export class AgentSessions {
         return /No conversation found|No message found/.test(
           delivered.error ?? "",
         )
-          ? { ...delivered, error: FORK_LOST }
+          ? {
+              ...delivered,
+              error: FORK_LOST,
+              ...(delivered.error ? { cause: delivered.error } : {}),
+            }
           : delivered;
       // A saved session that no longer loads starts over rather than failing
       // every message in the conversation, shown the conversation so far.

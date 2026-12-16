@@ -1430,7 +1430,9 @@ export class ClaudeRuntime {
     )
       throw new Error("Wait for the active turn to finish first.");
     const saved = this.savedSessions(agent.key).get(from);
-    if (!saved || saved.pending)
+    // One saved while the agent was protected is not its session now: a
+    // turn there starts a new one.
+    if (!saved || saved.pending || saved.protection !== undefined)
       throw new Error("That conversation has no session to copy");
     // Claude Code finds a session by the folder it ran in.
     const { workspace } = this.resolveConfig(agent.config);
@@ -2599,6 +2601,7 @@ export class ClaudeRuntime {
         return reply;
       };
     const saved = this.savedSessions(agent);
+    const forks = localForks(this.storage, agent);
     entry.sessions = new AgentSessions({
       spawn: (id, options) => this.spawn(id, agentEnv(id, options, agent)),
       room: () => this.room(),
@@ -2616,7 +2619,17 @@ export class ClaudeRuntime {
           }
         : {}),
       strictResume: !!this.target,
-      ...(!this.target ? { forks: localForks(this.storage, agent) } : {}),
+      ...(!this.target
+        ? {
+            forks: {
+              ...forks,
+              // A copy is of a session saved without protection, which a
+              // protected agent does not resume either.
+              get: (key: string) =>
+                entry.handle?.protection ? undefined : forks.get(key),
+            },
+          }
+        : {}),
       store: {
         get: (key) => {
           const value = saved.get(key);

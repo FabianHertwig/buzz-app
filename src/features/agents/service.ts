@@ -298,7 +298,12 @@ import {
   type Unfinished,
 } from "./store";
 import { isHuddleRoom } from "../huddle/lifecycle";
-import { flatChannel, privateSoloChat, soloChat } from "./solo-chat";
+import {
+  chatConfirmed,
+  flatChannel,
+  privateSoloChat,
+  soloChat,
+} from "./solo-chat";
 import {
   addWritten,
   agentSender,
@@ -457,6 +462,9 @@ const RETRY_MS = 30_000;
 /** How long a tool call waits for a reloading community; past the 8-second
  * connection deadline, so a failed reload reports its own error. */
 const RELOAD_WAIT_MS = 10_000;
+/** How long a session copy waits for the relay's record of a chat this
+ * device just started; as long as the read that confirms one may take. */
+const CHAT_CONFIRM_MS = 15_000;
 /** How often agents are said to be online; the relay keeps it 180 seconds. */
 const PRESENCE_MS = 60_000;
 /** The most agents one presence event names. */
@@ -5344,6 +5352,19 @@ export class AgentsService extends Service implements Agents {
         .filter((other) => other.owner === agent.owner)
         .map((other) => other.pubkey),
     );
+    // A chat this device just started lists as pending until the relay's
+    // record of it arrives, which alone says who reads it.
+    const waited = new AbortController();
+    const deadline = setTimeout(() => waited.abort(), CHAT_CONFIRM_MS);
+    const confirmed = await chatConfirmed(
+      () => this.relay(key),
+      target.channelId,
+      waited.signal,
+    ).finally(() => clearTimeout(deadline));
+    if (!confirmed)
+      throw new Error(
+        "The new chat is not confirmed by the community yet. Try again.",
+      );
     if (
       !(await privateSoloChat(
         () => this.relay(key),

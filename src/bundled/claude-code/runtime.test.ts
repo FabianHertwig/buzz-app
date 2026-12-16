@@ -4645,6 +4645,109 @@ it("starts another conversation as a copy of a session, cut at the end of a mess
   f.runtime.dispose();
 });
 
+it("copies no session across a change in the agent's protection", async () => {
+  const f = setup([], { nativeHistory: [] });
+  const { root } = threadPair();
+  const protection = {
+    key: "policy",
+    stateKey: "revision",
+    processProtection: { readOnlyPaths: [], hiddenPaths: [] },
+    assertAvailable() {},
+    check: vi.fn<AgentProtection["check"]>().mockResolvedValue(),
+    spawn: async () => {
+      throw new Error("Unused protected runtime");
+    },
+  };
+  const guarded = {
+    agent: { ...f.agent, protection },
+  } as unknown as Partial<Delivery>;
+  const agent = { ...f.agent, config: DEFAULT_CONFIG } as unknown as Agent;
+  const mention = (id: string) =>
+    message(id, "@Claude hi", {
+      tags: [
+        ["h", channel],
+        ["p", self],
+      ],
+    });
+  const turn = async (event: RelayEvent, extra?: Partial<Delivery>) => {
+    const before = f.claudes().length;
+    await f.deliver({ type: "mention", event }, extra);
+    await vi.waitFor(() =>
+      expect(
+        f
+          .claudes()
+          .slice(before)
+          .some((c) => c.prompts.length),
+      ).toBe(true),
+    );
+    const claude = f.claudes().at(-1);
+    claude?.finish();
+    await settled(f);
+    claude?.exit(0);
+    await flush();
+    return claude?.options.args;
+  };
+  f.native.readFile.mockImplementation(async () =>
+    Buffer.from(
+      [root.id, mention("4").id]
+        .flatMap((id, index) => [
+          JSON.stringify({
+            type: "user",
+            uuid: `u${index}`,
+            message: {
+              role: "user",
+              content: `<buzz-event>\n${JSON.stringify({ id })}\n</buzz-event>`,
+            },
+          }),
+          JSON.stringify({
+            type: "assistant",
+            uuid: `a${index}`,
+            message: { role: "assistant", content: "hello" },
+          }),
+        ])
+        .join("\n"),
+    ),
+  );
+  // A session saved while the agent was protected is not its session once
+  // it is not: a turn there would start a new one.
+  await turn(root, guarded);
+  await expect(
+    f.runtime.fork(
+      agent,
+      { channelId: channel, root: root.id },
+      { channelId: channel, root: "5".repeat(64) },
+      root.id,
+    ),
+  ).rejects.toThrow("no session to copy");
+  await expect(
+    f.runtime.fork(
+      { ...agent, protection: { provider: "test", policy: {} } } as Agent,
+      { channelId: channel, root: root.id },
+      { channelId: channel, root: "5".repeat(64) },
+      root.id,
+    ),
+  ).rejects.toThrow("protected agent's session cannot be copied");
+  // Nor does a protected agent start from a copy made before it was.
+  const cleared = () =>
+    f.runtime.sync([
+      { key: self, pubkey: self, config: DEFAULT_CONFIG },
+    ] as Agent[]);
+  const open = mention("4");
+  cleared();
+  await turn(open);
+  for (const id of ["6", "7"])
+    await f.runtime.fork(
+      agent,
+      { channelId: channel, root: open.id },
+      { channelId: channel, root: mention(id).id },
+      open.id,
+    );
+  expect(await turn(mention("6"), guarded)).not.toContain("--fork-session");
+  cleared();
+  expect(await turn(mention("7"))).toContain("--fork-session");
+  f.runtime.dispose();
+});
+
 it("checks for custom headers in the environment the agent's claude starts with", async () => {
   const f = setup([], { env: onGateway });
   const { root } = threadPair();
