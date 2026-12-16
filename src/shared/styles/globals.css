@@ -199,7 +199,6 @@
   }
   .shell-background {
     background-color: var(--bg-app);
-    @apply texture-dots;
   }
   /* Only while a plugin registers a backdrop: its layer paints above the
      shell's own background and below every descendant. */
