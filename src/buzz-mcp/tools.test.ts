@@ -16,7 +16,7 @@ import type { BuzzClient, BuzzEvent, Filter, Memory, Template } from "./client";
 import { respond } from "./rpc";
 import { ATTENTION_TOOLS } from "./attention";
 import { createHash } from "node:crypto";
-import { callTool, memoryVersion, quoted, SHOWN_WORDS, TOOLS } from "./tools";
+import { callTool, memoryVersion, quoted, TOOLS } from "./tools";
 import { callSessionTool, sessionTools } from "./session-tools";
 import { PLUGIN_TOOLS } from "./plugins";
 import { BESTIE_TOOLS } from "./bestie";
@@ -526,16 +526,6 @@ it("tags details for people to open, as written", async () => {
     "The sidebar is fixed.\n\n- Keeps its place while channels load",
   );
   expect(published[0]?.tags.at(-1)).toEqual(["audience", "details"]);
-});
-
-it("states the shown-word caps in the audience description", () => {
-  for (const name of ["send", "reply_in_subthread"]) {
-    const description = JSON.stringify(
-      TOOLS.find((tool) => tool.name === name)?.inputSchema.properties.audience,
-    );
-    expect(description).toContain(`at most ${SHOWN_WORDS.everyone} words`);
-    expect(description).toContain(`at most ${SHOWN_WORDS.details} words`);
-  }
 });
 
 it("refuses an everyone message over 128 words, or a brief over 50, on send but not on edit", async () => {

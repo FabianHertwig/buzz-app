@@ -110,12 +110,15 @@ const workspaceId = {
   ...str,
   description: "Exact ID from workspace_list.",
 } as const;
+/** The words people see before opening a message: a details message's brief,
+ * its first paragraph, and an `everyone` message, which the prompt asks to
+ * keep to a few sentences and this holds to a looser limit. */
+export const SHOWN_WORDS = { details: 50, everyone: 128 } as const;
 // Shared by send and reply_in_subthread.
 const audience = {
   type: "string",
   enum: ["everyone", "details", "agents"],
-  description:
-    "everyone: a short reply for the people here, at most 128 words. details: a longer write-up whose first paragraph, at most 50 words, is shown until opened; send it last. agents: delegating to, asking or answering agents, and low-level progress; people can read it but aren't notified.",
+  description: `everyone: a short reply for the people here, at most ${SHOWN_WORDS.everyone} words. details: a longer write-up whose first paragraph, at most ${SHOWN_WORDS.details} words, is shown until opened; send it last. agents: delegating to, asking or answering agents, and low-level progress; people can read it but aren't notified.`,
 } as const;
 const path = {
   type: "string",
@@ -4630,10 +4633,6 @@ function searchTime(args: Args, key: string) {
   return ms / 1000;
 }
 
-/** The words people see before opening a message: a details message's brief,
- * its first paragraph, and an `everyone` message, which the prompt asks to
- * keep to a few sentences and this holds to a looser limit. */
-export const SHOWN_WORDS = { details: 50, everyone: 128 } as const;
 const words = (text: string) => text.split(/\s+/).filter(Boolean).length;
 
 function checkLength(
