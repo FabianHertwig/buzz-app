@@ -16,9 +16,10 @@ import {
   signed,
 } from "./testing";
 
-const owners: ReturnType<typeof createRelaySession>[] = [];
+const owners = new Set<ReturnType<typeof createRelaySession>>();
 afterEach(() => {
-  for (const owner of owners.splice(0)) owner.dispose();
+  for (const owner of owners) owner.dispose();
+  owners.clear();
 });
 
 /** A session whose saved outbox holds one reaction to a message it has not
@@ -97,13 +98,14 @@ async function setup(
       },
     },
   );
-  owners.push(owner);
+  owners.add(owner);
   const { session } = owner;
   if (config.ensure !== false) session.channels.ensure(channel);
   live.receive([roster(relay, channel, [viewer.pubkey, peer.pubkey], 1)]);
   await flush();
   await session.outbox?.ready();
   return {
+    owner,
     session,
     live,
     wire,
@@ -115,6 +117,64 @@ async function setup(
     reaction,
   };
 }
+
+it("updates a restored write across access changes and a session switch", async () => {
+  let own!: OutgoingEvent;
+  const { owner, session, live, relay, peer, viewer, channel } = await setup(
+    (_, viewer) => {
+      const event = message(viewer, "general", "Saved draft", 1_700_000_300);
+      own = { event, signed: event, delivery: "failed" };
+      return [own];
+    },
+    { ensure: false },
+  );
+  const filters = [{ kinds: [9], "#h": [channel], limit: 20 }];
+  const view = session.observe(filters);
+  const rows = view.snapshot().events;
+  expect(rows.map(({ id }) => id)).toEqual([own.event.id]);
+
+  live.receive([roster(relay, "elsewhere", [peer.pubkey], 2)]);
+  expect(view.snapshot().events).toBe(rows);
+  live.receive([roster(relay, channel, [peer.pubkey], 2)]);
+  expect(view.snapshot().events).toEqual([]);
+  live.receive([roster(relay, channel, [viewer.pubkey, peer.pubkey], 3)]);
+  expect(view.snapshot().events.map(({ id }) => id)).toEqual([own.event.id]);
+
+  owner.dispose();
+  owners.delete(owner);
+  const next = await setup(() => [], { ensure: false });
+  const nextView = next.session.observe(filters);
+  expect(nextView.snapshot().events).toEqual([]);
+  const messageInNextSession = message(next.peer, channel, "New session", 10);
+  next.live.receive([messageInNextSession]);
+  expect(nextView.snapshot().events.map(({ id }) => id)).toEqual([
+    messageInNextSession.id,
+  ]);
+});
+
+it("hides a restored write when a complete channel list closes unknown access", async () => {
+  const { session, wire, relay, viewer, peer, channel } = await setup(
+    (_, writer) => {
+      const event = message(writer, "elsewhere", "Saved draft", 1_700_000_300);
+      return [{ event, signed: event, delivery: "failed" }];
+    },
+    { ensure: false },
+  );
+  const filters = [{ kinds: [9], "#h": ["elsewhere"], limit: 20 }];
+  expect(session.observe(filters).snapshot().events).toHaveLength(1);
+
+  session.channels.ensureList();
+  await flush();
+  wire
+    .next()
+    .respond([
+      roster(relay, channel, [viewer.pubkey, peer.pubkey], 2),
+      metadata(relay, channel, channel),
+    ]);
+  await flush();
+  expect(session.outbox?.snapshot()).toHaveLength(1);
+  expect(session.observe(filters).snapshot().events).toEqual([]);
+});
 
 it("shows a saved reaction once its target arrives, and not before", async () => {
   const { session, live, relay, peer, target, reaction, channel } =

@@ -82,6 +82,12 @@ export type ArtifactCollection = {
    * index and value. Order and cursors follow page(). Optional on older hosts.
    */
   pageMatching?(query: ArtifactMatchingPageQuery): Promise<ArtifactPage>;
+  /**
+   * Check up to 1000 exact values of one index using keys in a single read
+   * transaction. Results follow input order, including duplicates. A later
+   * page() reads separately and can differ. Optional on older hosts.
+   */
+  hasEntries?(index: string, values: readonly string[]): Promise<boolean[]>;
   /** Subscribe before the first read. Each notification requires a fresh read. */
   subscribe(listener: () => void): () => void;
   /**
@@ -131,6 +137,7 @@ export type ArtifactBatch = Readonly<{
 export type HostArtifactCollection = ArtifactCollection & {
   getMany: NonNullable<ArtifactCollection["getMany"]>;
   pageMatching: NonNullable<ArtifactCollection["pageMatching"]>;
+  hasEntries: NonNullable<ArtifactCollection["hasEntries"]>;
   subscribeChanges: NonNullable<ArtifactCollection["subscribeChanges"]>;
   applyBatch(batch: ArtifactBatch, signal?: AbortSignal): Promise<void>;
   checkpoint(): Promise<string | null>;

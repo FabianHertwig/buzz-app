@@ -14,6 +14,10 @@ export type PluginUpdateBatchOutcome =
   | "completed"
   | "cancelled"
   | "unavailable";
+/** A review outcome and, after confirmation, only the package updates Buzz confirmed. */
+export type PluginUpdateBatchResult =
+  | Readonly<{ outcome: "completed"; updatedIds: readonly string[] }>
+  | Readonly<{ outcome: Exclude<PluginUpdateBatchOutcome, "completed"> }>;
 type Plugins = Pick<
   PluginManager,
   "snapshot" | "imports" | "installImport" | "readCurrentConfiguration"
@@ -247,12 +251,12 @@ export function createUrlUpdateBatchRequests(
       offers: readonly UrlPluginUpdateOffer[],
       origin: PluginInstallOrigin,
       lifetime: (end: () => void) => () => void,
-    ): Promise<PluginUpdateBatchOutcome> {
+    ): Promise<PluginUpdateBatchResult> {
       const imports = plugins.imports;
       if (!imports || !listeners.size || plugins.snapshot().busy)
-        return Promise.resolve("unavailable");
+        return Promise.resolve({ outcome: "unavailable" });
       const release = hold();
-      if (!release) return Promise.resolve("unavailable");
+      if (!release) return Promise.resolve({ outcome: "unavailable" });
       const revision = reviewRevision();
       const isCurrent = () => revision === reviewRevision();
       const focused = document.activeElement;
@@ -261,6 +265,7 @@ export function createUrlUpdateBatchRequests(
         focus: focused instanceof HTMLElement ? focused : null,
       };
       return new Promise((resolve) => {
+        const results: Result[] = [];
         let stop: (() => void) | undefined;
         let preparing = true;
         let cancelled = false;
@@ -280,7 +285,16 @@ export function createUrlUpdateBatchRequests(
               console.error("Plugin update review cleanup failed", error);
             }
           }
-          resolve(outcome);
+          resolve(
+            outcome === "completed"
+              ? {
+                  outcome,
+                  updatedIds: results.flatMap(({ row, status }) =>
+                    status === "updated" ? [row.offer.id] : [],
+                  ),
+                }
+              : { outcome },
+          );
         };
         const fail = (error: unknown) => {
           console.error("Plugin update review failed", error);
@@ -346,7 +360,6 @@ export function createUrlUpdateBatchRequests(
             if (!targets.length || chosen.size !== targets.length) return;
             confirmed = true;
             void (async () => {
-              const results: Result[] = [];
               for (const [index, row] of targets.entries()) {
                 show({
                   ...chrome,

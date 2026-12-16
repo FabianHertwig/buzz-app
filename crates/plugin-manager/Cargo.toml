@@ -30,7 +30,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 hex = "0.4"
 sha2 = "0.11"
-dirs = "6"
+dirs = "7"
 tempfile = "3"
 url = "2"
 zeroize = "1.9"
@@ -41,7 +41,7 @@ nostr = { version = "=0.45.10", default-features = false, features = ["std", "os
 # Unused in code: its build metadata (`DEP_TAURI_DEV`) tells build.rs whether
 # this is a `tauri dev` run. The app's own tauri dependency sets its features.
 # Only the app turns on `app`, so standalone builds need no GTK.
-tauri = { version = "=2.13.0", default-features = false, optional = true }
+tauri = { version = "=2.13.1", default-features = false, optional = true }
 
 [features]
 app = ["dep:tauri"]

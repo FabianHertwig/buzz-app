@@ -22,7 +22,13 @@ import type { AppServer, Spawn } from "./rpc";
 import { withServer } from "./transcript";
 
 type Json = Record<string, unknown>;
-type Thread = { id: string; path: string | null; updatedAt: number };
+type Thread = {
+  id: string;
+  path: string | null;
+  updatedAt: number;
+  /** Whether Codex is running a turn on it now, as `thread/list` reports. */
+  status?: { type?: string };
+};
 /** Files read at once, by every agent's read together: the app refuses more
  * than 16 native reads at a time, and Claude's usage reads take 8. */
 const READERS = 4;
@@ -231,7 +237,10 @@ async function list(rpc: AppServer, params: Json, since?: number) {
 }
 
 /** The subagent threads `parent` spawned, and theirs. */
-async function spawned(rpc: AppServer, parent: string): Promise<Thread[]> {
+export async function spawned(
+  rpc: AppServer,
+  parent: string,
+): Promise<Thread[]> {
   const children = await list(rpc, { parentThreadId: parent });
   const nested = await Promise.all(
     children.map((child) => spawned(rpc, child.id)),

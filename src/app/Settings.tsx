@@ -151,12 +151,7 @@ const PluginListEntry = forwardRef<HTMLDivElement, HTMLMotionProps<"div">>(
   function PluginListEntry(props, ref) {
     const present = useIsPresent();
     return (
-      <motion.div
-        {...props}
-        ref={ref}
-        inert={!present}
-        aria-hidden={!present || undefined}
-      />
+      <motion.div {...props} ref={ref} aria-hidden={!present || undefined} />
     );
   },
 );

@@ -345,6 +345,67 @@ export type AgentInstructions = Readonly<{
 }>;
 /** Instructions for one turn, with the plugin that gave them. */
 export type TurnInstructions = Readonly<{ plugin: string; text: string }>;
+/** One instruction block an agent's next turn carries. `text` is what the
+ * owner wrote or a plugin gave; `section` is that text framed as the turn
+ * carries it. */
+export type AgentInstructionBlock = Readonly<
+  { text: string; section: string } & (
+    | {
+        /** The Solo chat's Canvas. An agent-written one ranks below the base
+         * instructions. */
+        kind: "canvas";
+        writer: "owner" | "agent";
+      }
+    /** The agent's own instructions, from its settings. */
+    | { kind: "agent" }
+    /** The `<team>` sections for the teams it is on. */
+    | {
+        kind: "team";
+        teams: readonly Readonly<{ id: string; name: string }>[];
+      }
+    /** Its `core` memory, which it keeps itself. */
+    | { kind: "memory" }
+    /** Standing instructions an active plugin gives every turn
+     * (`addInstructions`), or those a plugin gave this conversation. */
+    | {
+        kind: "plugin" | "conversation";
+        plugin: Readonly<{ id: string; name: string }>;
+      }
+  )
+>;
+/** A base instructions section that is not its default text here. */
+export type AgentInstructionSection = Readonly<{ id: string; title: string }>;
+/** The instruction blocks the owner's agent's next turn in one conversation
+ * carries. `elsewhere`: it builds its turns where it runs, so this device
+ * cannot show them. */
+export type AgentInstructionBlocks =
+  | Readonly<{ place: "elsewhere" }>
+  | Readonly<{
+      place: "here";
+      /** The populated blocks, in the order its prompt carries them. */
+      blocks: readonly AgentInstructionBlock[];
+      /** A Solo chat: its turns carry its Canvas when it has one. */
+      solo: boolean;
+      /** Whether the Canvas could be read: false when a Solo chat's Canvas
+       * did not load in the time a turn waits for it. */
+      canvasKnown: boolean;
+      /** Its `core` memory: null for none (its turns then carry a prompt to
+       * start one, not a block), undefined when it could not be read. */
+      memory: string | null | undefined;
+      /** Its base Buzz instructions here. */
+      base: Readonly<{
+        /** The sections the owner changed (`off: false`) or turned off. */
+        owner: readonly (AgentInstructionSection & { off: boolean })[];
+        /** The sections the plugin that manages this conversation replaced. */
+        plugin?: Readonly<{
+          id: string;
+          name: string;
+          sections: readonly AgentInstructionSection[];
+        }>;
+        /** The full base instructions as its turns here carry them. */
+        text: string;
+      }>;
+    }>;
 /** A plugin's text for one section of the base prompt in a conversation it
  * manages, and whether a prompt built now uses it. */
 export type ConversationSection = Readonly<{
@@ -902,8 +963,10 @@ export type Delivery<Config = unknown> = Readonly<{
   signal: AbortSignal;
   /** Keeps the run counted as working after `run` returns, until `done`
    * settles, for a type that hands its work off and returns early. `done`
-   * resolving `{ ok: false, error }` fails the request; `{ ok: true,
-   * stopped: true }` says the owner's Stop ended its turn. */
+   * resolving `{ ok: false, error }` fails the request, and with
+   * `signedOut: true` says it failed because the harness was signed out
+   * (`AgentType.credentialsRenewed`); `{ ok: true, stopped: true }` says the
+   * owner's Stop ended its turn. */
   workingUntil(done: PromiseLike<unknown>): void;
   /** Optional presentation evidence supplied by the harness, not inferred by the UI. */
   /** `origin` is "buzz" only for a call the harness knows is a Buzz tool. */
@@ -1331,6 +1394,16 @@ export type AgentType<Config = unknown> = {
    * again marked `resumed` if the owner chooses to resume it, to carry on in
    * the conversation's saved session, or in a new one shown the conversation. */
   resumes?: boolean;
+  /** Calls `listener` when the harness can sign in again, such as after a
+   * sign-in finishes (never when credentials go), with which agents that
+   * covers when not all of its agents; returns a function that stops. The
+   * host listens only while turns wait for it: with `resumes`, a mention
+   * turn whose `workingUntil` result says `signedOut` is kept until then, or
+   * until a later turn of the same agent works, and is then offered to the
+   * owner like one closing the app stopped. */
+  credentialsRenewed?(
+    listener: (covers?: (agent: AgentKey) => boolean) => void,
+  ): () => void;
   /** The type can route inference through the agent gateway with
    * `Delivery.gateway`, under this stable harness name (e.g. "pi"). It does
    * only when this build configures an upstream for the harness and the
@@ -1605,6 +1678,7 @@ export type AgentsSnapshot = Readonly<{
    * whose Delete or Remove there is unfinished. */
   running: readonly Agent[];
   /** Running agents that were working when the app last closed or reloaded,
+   * or whose turns failed signed out once their harness can sign in again,
    * until the owner resumes or forgets those turns. */
   interrupted: readonly Agent[];
   /** Interrupted agents this page resumed without asking, as the owner chose
@@ -1991,6 +2065,9 @@ export type Agents = {
   /** Whether a change of harness stopped some of an `interrupted` agent's
    * turns, rather than Buzz closing or reloading. */
   interruptedBySwitch(agent: Agent): boolean;
+  /** Whether some of an `interrupted` agent's turns failed because its
+   * harness was signed out. */
+  interruptedBySignIn?(agent: Agent): boolean;
   /** Reads an `interrupted` agent's mentions from the relay, as Resume reads
    * them. Resume reads them again, so what it finds can differ. */
   readInterrupted(agent: Agent, signal: AbortSignal): Promise<RelayEvent[]>;
@@ -2029,6 +2106,26 @@ export type Agents = {
     agent: AgentKey,
     signal?: AbortSignal,
   ): Promise<string | null | undefined>;
+  /** Set when `instructionBlocks` and `subscribeInstructions` exist. */
+  readonly instructionReads?: true;
+  /** The instruction blocks the owner's agent `pubkey` (local to this
+   * device) carries into its next turn in a conversation: a channel, or a
+   * thread when `root` is set. Reads the Solo chat's Canvas and the agent's
+   * `core` memory on each call. Undefined when `pubkey` is not one of the
+   * owner's agents or is not ready here. Needs `host.agentInstructionReads`
+   * in the manifest, and rejects without it: the blocks hold the agent's
+   * memory, the owner's Canvas and other plugins' instructions. */
+  instructionBlocks?(
+    pubkey: string,
+    place: Readonly<{ channelId: string; root?: string }>,
+  ): Promise<AgentInstructionBlocks | undefined>;
+  /** Calls `listener` when the blocks may have changed: an agent's settings
+   * or teams, or a plugin turning on or off. A Canvas, memory or base
+   * instructions edit, or what a plugin sets for one conversation, may not
+   * call it: read again when the owner opens your view. It stops when your
+   * plugin does. Needs `host.agentInstructionReads`, and throws without
+   * it. */
+  subscribeInstructions?(listener: () => void): () => void;
   /** Where agent types keep what they save for an agent, such as its
    * sessions. Every program that runs this machine's agents shares it, so
    * keep each agent's state under its own `key`, which is its membership's

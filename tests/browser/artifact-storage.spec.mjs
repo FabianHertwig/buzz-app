@@ -721,20 +721,48 @@ test("reads each page's preferences in one bounded request", async ({
         .filter((_, n) => n % 2 === 0)
         .map((id) => ({ id, value: { pinned: true } })),
     });
-    // Two selected entries span 255 preferences. The read must stay cheap
-    // on the first page and when the same page is read again.
-    const spread = window.artifactTest.open("viewer", "relay", "test", {
+    // A repeated ID and an ID with no preference sit between the first and
+    // last selected entries. The full range batch primes direct reads.
+    const definition = {
       name: "spread",
-      project: ({ record }) =>
-        record.id === name(0) || record.id === name(254)
-          ? [{ index: "spread", value: "", order: record.id }]
-          : [],
-    });
+      project: ({ record }) => {
+        const orders = record.local?.orders ?? [];
+        return orders.length
+          ? [
+              ...orders.map((order) => ({ index: "spread", value: "", order })),
+              { index: "member", value: "yes", order: record.id },
+            ]
+          : [];
+      },
+    };
+    const spread = window.artifactTest.open(
+      "viewer",
+      "relay",
+      "test",
+      definition,
+    );
     const many = Array.from({ length: 255 }, (_, n) => name(n));
     await spread.importBatch({
-      records: many.map((id) => ({ id, local: {} })),
-      preferences: many.map((id) => ({ id, value: { seen: id } })),
+      records: many.map((id, n) => ({
+        id,
+        local: {
+          orders: { 0: ["b", "d"], 250: ["c"], 254: ["a"] }[n] ?? [],
+        },
+      })),
+      preferences: many
+        .filter((id) => id !== name(250))
+        .map((id) => ({ id, value: { seen: id } })),
     });
+    const other = window.artifactTest.open(
+      "other",
+      "relay",
+      "test",
+      definition,
+    );
+    await other.importBatch({
+      preferences: [{ id: name(250), value: { seen: "other viewer" } }],
+    });
+    other.close();
     const counts = { requests: 0, transactions: 0, batchedPreferences: 0 };
     const methods = ["get", "getAll", "getAllKeys", "openCursor", "count"];
     const originals = methods.map((method) => IDBObjectStore.prototype[method]);
@@ -761,6 +789,11 @@ test("reads each page's preferences in one bounded request", async ({
       const page = await read();
       return {
         ...counts,
+        copies: new Set(
+          page.entries
+            .filter(({ record }) => record.id === name(0))
+            .map(({ preference }) => preference),
+        ).size,
         rows: page.entries.map(({ record, preference }) => [
           record.id,
           preference ?? null,
@@ -768,7 +801,7 @@ test("reads each page's preferences in one bounded request", async ({
       };
     };
     const query = { index: "archive", value: "false", limit: 20 };
-    const spreadQuery = { index: "spread", value: "", limit: 2 };
+    const spreadQuery = { index: "spread", value: "", limit: 4 };
     try {
       return {
         page: await measure(() => c.page(query)),
@@ -781,6 +814,12 @@ test("reads each page's preferences in one bounded request", async ({
         ),
         spread: await measure(() => spread.page(spreadQuery)),
         spreadRepeated: await measure(() => spread.page(spreadQuery)),
+        spreadMatching: await measure(() =>
+          spread.pageMatching({
+            ...spreadQuery,
+            membership: { index: "member", value: "yes" },
+          }),
+        ),
       };
     } finally {
       for (const [n, method] of methods.entries())
@@ -798,6 +837,7 @@ test("reads each page's preferences in one bounded request", async ({
     transactions: 1,
     requests: 2 + 20 + 1,
     batchedPreferences: 10,
+    copies: 1,
     rows: rows(range(20)),
   });
   expect(result.repeated).toEqual(result.page);
@@ -806,19 +846,30 @@ test("reads each page's preferences in one bounded request", async ({
     transactions: 1,
     requests: 3 + 20 + 1,
     batchedPreferences: 20,
+    copies: 1,
     rows: rows(range(20, 2)),
   });
-  // The batch ends at task-002. The last entry reads its own preference.
+  // The range batch ends at task-003. Read both later IDs directly.
   expect(result.spread).toEqual({
     transactions: 1,
-    requests: 2 + 2 + 1 + 1,
-    batchedPreferences: 3,
-    rows: [name(0), name(254)].map((id) => [id, { seen: id }]),
+    requests: 2 + 4 + 1 + 2,
+    batchedPreferences: 4,
+    copies: 2,
+    rows: [
+      [name(254), { seen: name(254) }],
+      [name(0), { seen: name(0) }],
+      [name(250), null],
+      [name(0), { seen: name(0) }],
+    ],
   });
   // After a full batch, each entry reads its own preference.
   expect(result.spreadRepeated).toEqual({
     ...result.spread,
     batchedPreferences: 0,
+  });
+  expect(result.spreadMatching).toEqual({
+    ...result.spreadRepeated,
+    requests: result.spreadRepeated.requests + 1,
   });
 });
 
@@ -1097,8 +1148,16 @@ test("reuses unchanged stored state and indexes after repeat delivery", async ({
       if (this.name === "entries") writes.push(this.name);
       return remove.apply(this, args);
     };
+    let preferenceReads = 0;
+    const get = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function (...args) {
+      if (this.name === "preferences") preferenceReads++;
+      return get.apply(this, args);
+    };
     try {
       await c.applyBatch(structuredClone(batch));
+      // Unchanged records return before they read a preference.
+      const batchPreferenceReads = preferenceReads;
       await c.preferences.update("task", () => ({ rank: 0, pinned: false }));
       await c.importBatch({
         records: [{ id: "task", local: { title: "discarded retry" } }],
@@ -1108,6 +1167,7 @@ test("reuses unchanged stored state and indexes after repeat delivery", async ({
       return {
         writes,
         projections,
+        batchPreferenceReads,
         before,
         after: await c.get("task"),
         indexed: await c.page({
@@ -1123,10 +1183,12 @@ test("reuses unchanged stored state and indexes after repeat delivery", async ({
     } finally {
       IDBObjectStore.prototype.put = put;
       IDBObjectStore.prototype.delete = remove;
+      IDBObjectStore.prototype.get = get;
     }
   });
   expect(result.writes).toEqual([]);
   expect(result.projections).toBe(0);
+  expect(result.batchPreferenceReads).toBe(0);
   expect(result.after).toEqual(result.before);
   expect(result.indexed.entries).toEqual([result.before]);
   expect(result.imported).toBe(true);
@@ -1782,7 +1844,7 @@ test("aborts page and progress commits when the owner closes", async ({
   expect(result.checkpoint).toBeNull();
 });
 
-test("upgrades across windows and rejects stale writes and refresh completion", async ({
+test("upgrades across windows and rejects stale probes, writes and refresh completion", async ({
   page,
   context,
   storageUrl,
@@ -1826,6 +1888,9 @@ test("upgrades across windows and rejects stale writes and refresh completion", 
   const stale = await other.evaluate(async (refresh) => {
     const error = (e) => e.message;
     return Promise.all([
+      window.collection
+        .hasEntries("pin", ["false"])
+        .then(() => "unexpected", error),
       window.collection.preferences
         .update("task", () => false)
         .then(() => "unexpected", error),
@@ -1836,6 +1901,7 @@ test("upgrades across windows and rejects stale writes and refresh completion", 
   }, refresh);
   expect(result.page.entries[0].preference).toBeNull();
   expect(stale).toEqual([
+    "Artifact collection version changed",
     "Artifact collection version changed",
     "Artifact collection version changed",
   ]);
@@ -2247,6 +2313,104 @@ test("direct reads do not wait for an index-only transaction", async ({
   expect(result.ids.ids).toEqual(["task"]);
   expect(result.error).toBeNull();
   expect(result.checkpoint).toBeNull();
+});
+
+test("probes missing index values with one key-only transaction", async ({
+  page,
+  storageUrl,
+}) => {
+  await open(page, storageUrl);
+  const result = await page.evaluate(async () => {
+    const c = window.artifactTest.open();
+    await c.importBatch({
+      records: [
+        { id: "a", local: {} },
+        { id: "b", local: {} },
+      ],
+      preferences: [{ id: "b", value: { pinned: true } }],
+    });
+    for (const scoped of [
+      window.artifactTest.open("other"),
+      window.artifactTest.open("viewer", "other"),
+      window.artifactTest.open("viewer", "relay", "other"),
+      window.artifactTest.open("viewer", "relay", "test", { name: "other" }),
+    ]) {
+      await scoped.importBatch({
+        records: [{ id: "elsewhere", local: { archived: true } }],
+      });
+    }
+
+    const values = Array.from({ length: 1000 }, (_, i) => `missing-${i}`);
+    const transactions = [];
+    const entryReads = {};
+    const transaction = IDBDatabase.prototype.transaction;
+    const store = IDBObjectStore.prototype;
+    const originalReads = new Map();
+    for (const method of [
+      "getKey",
+      "get",
+      "getAll",
+      "getAllRecords",
+      "openCursor",
+    ]) {
+      const original = store[method];
+      if (!original) continue;
+      originalReads.set(method, original);
+      store[method] = function (...args) {
+        if (this.name === "entries")
+          entryReads[method] = (entryReads[method] ?? 0) + 1;
+        return original.apply(this, args);
+      };
+    }
+    IDBDatabase.prototype.transaction = function (...args) {
+      const tx = transaction.apply(this, args);
+      transactions.push({ mode: tx.mode, stores: [...tx.objectStoreNames] });
+      return tx;
+    };
+    let missing;
+    try {
+      missing = await c.hasEntries("pin", values);
+    } finally {
+      IDBDatabase.prototype.transaction = transaction;
+      for (const [method, original] of originalReads) store[method] = original;
+    }
+
+    const pins = ["true", "tru", "false", "true", "TRUE"];
+    const found = await c.hasEntries("pin", pins);
+    const pages = await Promise.all(
+      pins.map(
+        async (value) =>
+          (await c.page({ index: "pin", value, limit: 1 })).entries.length > 0,
+      ),
+    );
+    const archived = await c.hasEntries("archive", ["true"]);
+    await c.preferences.update("b", () => ({ pinned: false }));
+    return {
+      missing,
+      transactions,
+      entryReads,
+      found,
+      pages,
+      archived,
+      unpinned: await c.hasEntries("pin", ["true"]),
+      empty: await c.hasEntries("pin", []),
+      oversized: await c.hasEntries("pin", [...values, "extra"]).then(
+        () => null,
+        (error) => error.message,
+      ),
+    };
+  });
+  expect(result.missing).toEqual(Array(1000).fill(false));
+  expect(result.transactions).toEqual([
+    { mode: "readonly", stores: ["entries", "metadata"] },
+  ]);
+  expect(result.entryReads).toEqual({ getKey: 1000 });
+  expect(result.found).toEqual(result.pages);
+  expect(result.found).toEqual([true, false, true, true, false]);
+  expect(result.archived).toEqual([false]);
+  expect(result.unpinned).toEqual([false]);
+  expect(result.empty).toEqual([]);
+  expect(result.oversized).toContain("1000 values");
 });
 
 test("reads many IDs in one transaction with the results of single reads", async ({

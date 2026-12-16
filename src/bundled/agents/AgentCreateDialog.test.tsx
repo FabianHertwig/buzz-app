@@ -328,12 +328,14 @@ it("cancels an in-flight Gloopy swap before switching to Emoji", async () => {
     cancel: ReturnType<typeof vi.fn>;
     finished: Promise<void>;
   }[] = [];
-  Element.prototype.animate = vi.fn(() => {
+  Element.prototype.animate = vi.fn((keyframes) => {
     const animation = {
       cancel: vi.fn(),
       finished: new Promise<void>(() => {}),
     };
-    animations.push(animation);
+    // Motion v15 starts WAAPI opacity animations for the backdrop crossfade
+    // synchronously; track only the swap's keyframe-array animations.
+    if (Array.isArray(keyframes)) animations.push(animation);
     return animation as unknown as Animation;
   });
   const { dialog, user } = setup([echo]);

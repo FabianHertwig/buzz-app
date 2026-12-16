@@ -92,8 +92,9 @@ import { PanelSubview } from "../panels/PanelSubview";
 import { AgentSaveButton } from "./AgentSaveButton";
 import { useOpenTranscript } from "./OpenedConversation";
 import { TranscriptPanel } from "./TranscriptPanel";
-import { isBundledOwner } from "../../plugins/provenance";
+import { isBundledOwner, isIssuedOwner } from "../../plugins/provenance";
 import { pluginInstalled } from "../../plugins/installation-status";
+import { pluginCallerLive } from "../../plugins/status";
 import {
   awaitRecommendation,
   candidatesFor,
@@ -170,7 +171,10 @@ import {
 import { pluginSection } from "../agent-harness/sections";
 import type { SectionChoices } from "../agent-harness/sections/choices";
 import { placeOf, replacedBy } from "../agent-harness/sections/compose";
-import type { InstructionSources } from "../agent-harness/instruction-blocks";
+import {
+  type InstructionSources,
+  readInstructionBlocks,
+} from "../agent-harness/instruction-blocks";
 import { worksElsewhere } from "../agent-harness/project";
 import { ownerChoices } from "./prompt-sections";
 // Agents: agents that are plugins from the start. A plugin registers an agent
@@ -350,6 +354,8 @@ import type {
   AgentCommunities,
   AgentCreationRequest,
   AgentInstructions,
+  AgentInstructionBlock,
+  AgentInstructionBlocks,
   AgentReadout,
   Agents,
   AgentsSnapshot,
@@ -805,9 +811,24 @@ export function connectAgent(
   return bindOwn(self, agent, live);
 }
 
+let prepareAgentRestart: (
+  service: AgentsService,
+) => Promise<(() => Promise<void>) | null>;
+/** Restart admission belongs to the host. Cordis exposes service methods
+ * to plugins, including methods omitted from the plugin's TypeScript type. */
+export function agentRestartControls(service: AgentsService) {
+  const runners = runnersOf(service);
+  return {
+    hasPendingWork: () => runners.hasPendingWork(),
+    holdStarts: () => runners.holdStarts(),
+    holdForRestart: () => prepareAgentRestart(service),
+  };
+}
+
 export class AgentsService extends Service implements Agents {
   static {
     bindOwn = (service, agent, live) => service.#connectAgent(agent, live);
+    prepareAgentRestart = (service) => service.#holdForRestart();
   }
   private readonly sessionAdmissions;
   readonly invocationSubthreads = true as const;
@@ -1110,7 +1131,7 @@ export class AgentsService extends Service implements Agents {
   private announcing = new Set<string>();
 
   private readonly protection: AgentProtectionService;
-  private readonly mentionListeners: MentionListeners | undefined;
+  private readonly mentionListeners: MentionListeners;
   constructor(
     ctx: Context,
     private readonly communities: AgentCommunities,
@@ -1133,8 +1154,7 @@ export class AgentsService extends Service implements Agents {
   ) {
     super(ctx, "agents");
     const recovered = agentPageRecovered();
-    if (recovered !== undefined)
-      this.mentionListeners = new MentionListeners(storage, recovered);
+    this.mentionListeners = new MentionListeners(storage, recovered);
     this.sessionAdmissions = createSessionAdmissions(
       ctx,
       executionStorage(storage),
@@ -1248,7 +1268,11 @@ export class AgentsService extends Service implements Agents {
     /** The catch-up progress this program last read or saved. */
     let savedProgress: Checkpoints = {};
     const runners = new AgentRunners({
-      recoveringPage: agentPageRecovered() === true,
+      startupRecovery: this.mentionListeners.restarting
+        ? "restart"
+        : recovered
+          ? "page"
+          : undefined,
       placeMention: (agent, channel, event, signal) =>
         this.mentionPlacements.place(agent.key, channel, event, signal),
       mentionContext: (agent, channel, event) =>
@@ -1499,21 +1523,28 @@ export class AgentsService extends Service implements Agents {
       checkpoints: {
         read: () => (savedProgress = readCheckpoints(this.storage)),
         write: (checkpoints) => {
-          void writeCheckpoints(this.storage, checkpoints, savedProgress).catch(
-            (error) => {
-              console.warn("Agent catch-up progress was not saved", error);
-              // The copy went back to what is saved: the next save compares
-              // with that.
-              savedProgress = readCheckpoints(this.storage);
-            },
+          const saving = writeCheckpoints(
+            this.storage,
+            checkpoints,
+            savedProgress,
           );
           savedProgress = checkpoints;
+          return saving.catch((error) => {
+            // Compare the next write with what survived in storage.
+            savedProgress = readCheckpoints(this.storage);
+            throw error;
+          });
         },
       },
       interrupted: {
         read: () => readInterrupted(this.storage),
         write: (key, turns) => writeInterrupted(this.storage, key, turns),
         changed: () => this.update(true),
+        // A harness signed in again: its agents' turns that failed signed
+        // out are considered for resuming without asking, as at start.
+        renewed: (keys) => {
+          for (const key of keys) this.autoTried.delete(key);
+        },
         resumed: (key) => {
           const agent = this.state.running.find((item) => item.key === key);
           const shown = this.state.resumedAutomatically ?? [];
@@ -3208,6 +3239,7 @@ export class AgentsService extends Service implements Agents {
   }
 
   private readonly messageOutbox = new AgentMessageOutbox({
+    holdWakeClaim: () => runnersOf(this).holdWakeClaim(),
     access: (operation, route, admission) => {
       const access = this.messageAccess(operation, route, admission);
       return access === "unavailable" ? "unknown" : access;
@@ -3501,6 +3533,21 @@ export class AgentsService extends Service implements Agents {
   /** Whether any local agent has a turn working now, of any kind: mentions,
    * watches, timers and plugin wakes. Quitting or restarting stops it. */
   isWorking = () => runnersOf(this).isWorking();
+  /** Reserves an idle restart and saves the relay replay boundary before Quit.
+   * Call the returned release if the restart is canceled or fails. */
+  async #holdForRestart() {
+    const release = await runnersOf(this).holdForRestart();
+    if (!release) return null;
+    try {
+      await this.mentionListeners.prepareRestart();
+    } catch (error) {
+      release();
+      throw error;
+    }
+    let canceled: Promise<void> | undefined;
+    return () =>
+      (canceled ??= this.mentionListeners.cancelRestart().finally(release));
+  }
   /** Whether a local agent is in a call, a Huddle or a phone DM voice call. */
   inVoiceCall = () => runnersOf(this).inVoiceCall();
   subscribeWorking = (listener: () => void) =>
@@ -3514,6 +3561,8 @@ export class AgentsService extends Service implements Agents {
     runnersOf(this).dismissInterrupted(this.interruptedKeys());
     this.update();
   };
+  interruptedBySignIn = (agent: Agent) =>
+    runnersOf(this).interruptedBySignIn(agent.key);
   interruptedBySwitch = (agent: Agent) =>
     runnersOf(this).interruptedBySwitch(agent.key);
   dismissResumedAutomatically = () => {
@@ -5639,15 +5688,101 @@ export class AgentsService extends Service implements Agents {
       ? teamPrompt(this.allTeams(), this.teammates(origin), member.pubkey)
       : "";
   }
-  /** Internal, for the composer's instructions control, and not part of the
-   * plugin API: what the owner's agent `pubkey` reads to build its next turn
-   * in `place`, read from the sources its harness reads. "remote" when it
-   * runs elsewhere, where its prompt is put together; undefined when it is
-   * not the owner's agent or is not ready here. */
+  /** Whether the caller may read agents' instruction blocks: a plugin whose
+   * manifest declares `host.agentInstructionReads`, on the owner the runtime
+   * issued it. A scope without an owner is refused too, since any plugin can
+   * extend its context to drop its own; no host code reads these. A handle
+   * kept after its plugin stopped or reloaded reads nothing. */
+  private readsInstructions() {
+    const owner = this.ctx.pluginOwner;
+    return (
+      isIssuedOwner(owner) &&
+      owner?.agentInstructionReads === true &&
+      pluginCallerLive(this.ctx)
+    );
+  }
+  private refuseInstructionReads() {
+    if (!this.readsInstructions())
+      throw new Error(
+        "Declare host.agentInstructionReads in the plugin manifest to read agent instructions",
+      );
+  }
+  readonly instructionReads = true as const;
+  async instructionBlocks(
+    pubkey: string,
+    place: Readonly<{ channelId: string; root?: string }>,
+  ): Promise<AgentInstructionBlocks | undefined> {
+    this.refuseInstructionReads();
+    const sources = this.instructionSources(pubkey, {
+      channelId: place.channelId,
+      ...(place.root && { root: place.root }),
+    });
+    if (!sources) return undefined;
+    if (sources === "remote") return { place: "elsewhere" };
+    const ctx = this.ctx;
+    const read = await readInstructionBlocks(sources);
+    // A plugin that stopped while the Canvas and memory were read gets none.
+    if (!pluginCallerLive(ctx)) return undefined;
+    const status = this.ctx.pluginStatus as Context["pluginStatus"] | undefined;
+    const plugin = (id: string) => ({ id, name: status?.name?.(id) ?? id });
+    const managing = read.base.plugin;
+    return {
+      place: "here",
+      blocks: read.blocks.map(
+        (block): AgentInstructionBlock =>
+          block.kind === "plugin" || block.kind === "conversation"
+            ? { ...block, plugin: plugin(block.plugin) }
+            : block,
+      ),
+      solo: read.solo,
+      canvasKnown: read.canvasKnown,
+      memory: read.memory,
+      base: {
+        owner: read.base.owner,
+        ...(managing && {
+          plugin: { ...plugin(managing.id), sections: managing.sections },
+        }),
+        text: read.composeBase(),
+      },
+    };
+  }
+  subscribeInstructions(listener: () => void) {
+    this.refuseInstructionReads();
+    const ctx = this.ctx;
+    const status = ctx.pluginStatus as Context["pluginStatus"] | undefined;
+    // A plugin's failure must not fail the change that notified it, such as
+    // a team save or another plugin starting.
+    const notify = () => {
+      if (!pluginCallerLive(ctx)) return;
+      try {
+        listener();
+      } catch (error) {
+        console.error("Agent instructions listener failed", error);
+      }
+    };
+    // Plugin instructions change with plugin activation, not agent state.
+    // The plugin's scope ends both when the plugin stops.
+    const stop = ctx.effect(() => {
+      const stopAgents = this.subscribe(notify);
+      const stopPlugins = status?.subscribe(notify);
+      return () => {
+        stopAgents();
+        stopPlugins?.();
+      };
+    });
+    return () => void stop();
+  }
+  /** Internal, the reader behind `instructionBlocks`: what the owner's agent
+   * `pubkey` reads to build its next turn in `place`, read from the sources
+   * its harness reads. "remote" when it runs elsewhere, where its prompt is
+   * put together; undefined when it is not the owner's agent, is not ready
+   * here, or the caller lacks `host.agentInstructionReads`. Plugins read
+   * `instructionBlocks` instead. */
   instructionSources(
     pubkey: string,
     place: SessionPlace,
   ): InstructionSources | "remote" | undefined {
+    if (!this.readsInstructions()) return undefined;
     const listed = this.find(pubkey);
     if (!listed) return undefined;
     // Hosted and elsewhere agents build their turns where they run.
@@ -9085,7 +9220,7 @@ export class AgentsService extends Service implements Agents {
     this.forgetReload(entry?.binding?.session);
     if (entry?.binding) this.stranded.delete(entry.binding.scope);
     this.bound.delete(origin);
-    this.mentionListeners?.forget(origin);
+    this.mentionListeners.forget(origin);
     this.listings.delete(origin);
     this.edits.delete(origin);
     entry?.stop();
@@ -9143,7 +9278,7 @@ export class AgentsService extends Service implements Agents {
       const mentionStart =
         resumed?.mentionStart ??
         (live &&
-          this.mentionListeners?.recover(
+          this.mentionListeners.recover(
             origin,
             live.viewer,
             live.scope,
@@ -9156,7 +9291,7 @@ export class AgentsService extends Service implements Agents {
           start,
           ...(mentionStart !== undefined && { mentionStart }),
         };
-        this.mentionListeners?.remember(origin, {
+        this.mentionListeners.remember(origin, {
           viewer: live.viewer,
           scope: live.scope,
           start: mentionStart ?? start,

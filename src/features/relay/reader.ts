@@ -6,7 +6,7 @@ import { createRelayProfiler, type RelayProfiler } from "./profiling";
 import type { ReadFilter, RelayEvent } from "./events";
 import type { ReadTransport } from "./transport";
 import { listByteSize } from "./budget";
-import { ReadError } from "./errors";
+import { ReadError, RelayReadTooLarge } from "./errors";
 import type { AgentLibrary } from "../agents/library";
 import { freezeArray } from "../../shared/freeze-array.ts";
 
@@ -71,6 +71,7 @@ const cancelled = () => new DOMException("Relay read cancelled", "AbortError");
 
 /** The most serialized events one read may return. */
 export const RELAY_READ_BYTES = 8 * 1024 * 1024;
+export const RELAY_READ_TIMEOUT_MS = 10_000;
 /** For reads whose result can approach RELAY_READ_BYTES: the native
  * transport's per-request ceiling (src-tauri/src/relay.rs). Ten seconds needs
  * about 800 KB/s for such a result, so a slow relay link would fail the read
@@ -94,7 +95,7 @@ const isCount = (count: number) => Number.isInteger(count) && count >= 1;
 export function createRelayReader(
   transport: ReadTransport | null,
   {
-    timeoutMs = 10_000,
+    timeoutMs = RELAY_READ_TIMEOUT_MS,
     queueMs = READ_QUEUE_MS,
     backgroundReads = BACKGROUND_READS,
     maxPending = 128,
@@ -236,10 +237,7 @@ export function createRelayReader(
         void query
           .then(async (events) => {
             if (listByteSize(events) > RELAY_READ_BYTES)
-              throw new ReadError(
-                "invalid-response",
-                "Relay response exceeds the read budget",
-              );
+              throw new RelayReadTooLarge();
             await verifyThreadWindows(
               job.filters,
               events,

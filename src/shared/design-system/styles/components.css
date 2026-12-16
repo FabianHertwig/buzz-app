@@ -334,6 +334,104 @@
   .buzz-button[data-outline-subtle] {
     --interaction-border: var(--border-standard);
   }
+  /* Inline navigation-row capsule: hollow 1px outline at rest, opaque panel
+     cutout on a selected or active-sibling row (resetting inherited
+     selected-row text roles and avoiding gray on accent), and solid accent
+     with subtle rim and lift when active. */
+  .buzz-button[data-variant="row-control"] {
+    font-weight: var(--type-weight-medium);
+    color: var(--text-subtle);
+    background: transparent;
+    box-shadow: inset 0 0 0 1px var(--border-prominent);
+  }
+  .buzz-button[data-variant="row-control"][aria-current] {
+    --text-standard: var(--text-sidebar-selected);
+    color: var(--text-sidebar-selected);
+    font-weight: var(--type-weight-semibold);
+    background: var(--surface-sidebar-selected);
+    box-shadow:
+      inset 0 0 0 1px var(--border-row-control-active),
+      var(--shadow-xs);
+  }
+  [data-selected]
+    .buzz-button[data-variant="row-control"]:not(
+      [aria-current],
+      [data-disabled]
+    ),
+  [data-row-control-active]
+    .buzz-button[data-variant="row-control"]:not(
+      [aria-current],
+      [data-disabled]
+    ) {
+    --text-standard: var(--text-control-selected);
+    --text-subtle: var(--text-secondary);
+    --text-metadata: var(--text-tertiary);
+    color: var(--text-navigation);
+    background: var(--surface-panel);
+    box-shadow: inset 0 0 0 1px var(--border-prominent);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .buzz-button[data-variant="row-control"]:not(
+        [aria-current],
+        [data-disabled]
+      ):hover {
+      background: var(--surface-panel);
+      color: var(--text-standard);
+      box-shadow: inset 0 0 0 1px var(--border-prominent);
+    }
+    .buzz-button[data-variant="row-control"][aria-current]:not(
+        [data-disabled]
+      ):hover {
+      background: var(--affordance-accent-prominent-hover);
+    }
+    [data-selected]
+      .buzz-button[data-variant="row-control"]:not(
+        [aria-current],
+        [data-disabled]
+      ):hover,
+    [data-row-control-active]
+      .buzz-button[data-variant="row-control"]:not(
+        [aria-current],
+        [data-disabled]
+      ):hover {
+      background: var(--affordance-subtle-hover);
+      color: var(--text-standard);
+      box-shadow: inset 0 0 0 1px var(--border-prominent);
+    }
+  }
+  .buzz-button[data-variant="row-control"]:not(
+    [aria-current],
+    [data-disabled]
+  ):is(:active, [aria-expanded="true"]:not([data-highlight-expanded="false"])) {
+    background: var(--affordance-subtle-pressed);
+    color: var(--text-standard);
+    box-shadow: inset 0 0 0 1px var(--border-prominent);
+  }
+  .buzz-button[data-variant="row-control"][aria-current]:not(
+    [data-disabled]
+  ):is(:active, [aria-expanded="true"]:not([data-highlight-expanded="false"])) {
+    background: var(--affordance-accent-prominent-pressed);
+  }
+  [data-selected]
+    .buzz-button[data-variant="row-control"]:not(
+      [aria-current],
+      [data-disabled]
+    ):is(
+      :active,
+      [aria-expanded="true"]:not([data-highlight-expanded="false"])
+    ),
+  [data-row-control-active]
+    .buzz-button[data-variant="row-control"]:not(
+      [aria-current],
+      [data-disabled]
+    ):is(
+      :active,
+      [aria-expanded="true"]:not([data-highlight-expanded="false"])
+    ) {
+    background: var(--affordance-subtle-pressed);
+    color: var(--text-standard);
+    box-shadow: inset 0 0 0 1px var(--border-prominent);
+  }
 
   /* Only the dashes travel around the overdue outline; its geometry stays still. */
   .buzz-button[data-variant="attention"] {
@@ -910,6 +1008,7 @@
   .buzz-button:is(
     [data-variant="ghost"],
     [data-variant="outline"],
+    [data-variant="row-control"],
     [data-variant="attention"],
     [data-variant="link"]
   )[data-disabled]:is(
@@ -923,6 +1022,10 @@
     [data-loading-appearance="disabled"]
   ),
   .buzz-button[data-variant="outline"][data-disabled]:is(
+    :not([data-loading]),
+    [data-loading-appearance="disabled"]
+  ),
+  .buzz-button[data-variant="row-control"][data-disabled]:is(
     :not([data-loading]),
     [data-loading-appearance="disabled"]
   ) {
@@ -1032,7 +1135,9 @@
   .buzz-preview-card[data-starting-style],
   .buzz-preview-card[data-ending-style] {
     opacity: 0;
-    transform: scale(0.98);
+    @media (prefers-reduced-motion: no-preference) {
+      transform: scale(0.98);
+    }
   }
 
   /* A closing preview still follows its trigger; it must not take the pointer
@@ -1282,6 +1387,10 @@
 
   .panel[data-shape="capsule"] {
     border-radius: var(--radius-pill);
+  }
+
+  .panel[data-clip] {
+    overflow: clip;
   }
 
   /* A flat panel has no edge; its fill separates it from the tint. Sidebar
@@ -2624,7 +2733,9 @@
     background: transparent;
     border-color: transparent;
   }
-  /* A hovered task card is the sidebar's only shaded card until hover leaves. */
+  /* A hovered task card is the sidebar's only shaded card until hover leaves.
+     Unshaded cards are already transparent. Matching only the shaded ones
+     lets WebKit restyle those few cards on hover, not every card. */
   :where(
     .buzz-sidebar-navigation:has(
       .navigation-card
@@ -2633,6 +2744,17 @@
   )
   .navigation-card:is([data-tone="tonal"], [data-tone="inset"]):where(
     :not(:has(> :is(.navigation-card-row, .navigation-card-footer):hover))
+  ):where(
+    :has(> .navigation-card-row [aria-current="page"]),
+    :has(
+      > :is(.navigation-card-row, .navigation-card-footer)
+        :is(
+          :focus-visible,
+          [data-context-menu-present],
+          [aria-expanded="true"][aria-haspopup="menu"]
+        )
+    ),
+    [data-context-menu-present]
   ) {
     background: transparent;
     border-color: transparent;

@@ -389,7 +389,6 @@ function DialogStep({
       className="buzz-dialog-step"
       data-height={height}
       data-body-layout={bodyLayout}
-      inert={!present}
       aria-hidden={!present || undefined}
       initial={away}
       animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }}

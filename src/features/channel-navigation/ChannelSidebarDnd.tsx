@@ -1,5 +1,4 @@
 import {
-  DndContext,
   DragOverlay,
   PointerSensor,
   type CollisionDetection,
@@ -13,6 +12,7 @@ import {
   useSensor,
   useSensors,
 } from "@dnd-kit/core";
+import { DndContext } from "../../shared/DndContext";
 import {
   createContext,
   useContext,
