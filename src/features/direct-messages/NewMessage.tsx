@@ -1082,6 +1082,11 @@ function keepDraft(
     if (session.attachments && uploads.length <= MAX_ATTACHMENT_FILES) {
       const files = keptFiles(keeping, own);
       for (const upload of uploads) files.addUploaded(upload);
+      // A failed save keeps the files only in memory; the outbox stays
+      // their one durable copy.
+      const stored = readView<unknown>(scope, `${own}:files`, []);
+      if (!Array.isArray(stored) || stored.length !== uploads.length)
+        throw new Error("The draft's files could not be kept.");
     }
     if (!writeView(scope, own, saved.draft))
       throw new Error("The draft could not be kept.");

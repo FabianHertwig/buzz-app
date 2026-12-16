@@ -1945,6 +1945,49 @@ it("confirms a photo-only uncertain send after session restart without files or 
   expect(t.publish.mock.calls[1]?.[0]).toEqual(original);
 });
 
+it("keeps a refused photo send held when its files cannot be saved as a draft", async () => {
+  const t = setup();
+  t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
+  const f = attachable(t);
+  await t.user.click(await screen.findByRole("option", { name: "Avery" }));
+  await t.user.type(screen.getByRole("textbox"), "See attached");
+  await f.attach();
+  await waitFor(() => expect(f.files.snapshot()[0]?.status).toBe("ready"));
+  await t.user.click(send());
+  await waitFor(() =>
+    expect(t.records().find((item) => item.recovery)?.delivery).toBe("unknown"),
+  );
+  f.view.unmount();
+  f.owner.dispose();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 60 * 60_000);
+  t.publish.mockRejectedValue(new PublishRejected(OLD_EVENT_NOT_FOUND));
+  const own = `direct-message:draft:${other.pubkey}`;
+  writeView(scope, own, null);
+  writeView(scope, `${own}:files`, null);
+  // Storage has room for the caption but not the files.
+  const setItem = Storage.prototype.setItem;
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+    this: Storage,
+    key: string,
+    value: string,
+  ) {
+    if (key.includes(":files")) throw new Error("Quota exceeded");
+    setItem.call(this, key, value);
+  });
+  attachable(t);
+  expect(
+    await screen.findByRole("button", { name: "Retry send" }),
+  ).toBeInTheDocument();
+  expect(
+    t
+      .records()
+      .find((item) => item.recovery)
+      ?.event.tags.some(([name]) => name === "imeta"),
+  ).toBe(true);
+  expect(readView(scope, own, null)).toBeNull();
+});
+
 it("keeps only the caption of a refused photo send where files cannot be attached", async () => {
   const t = setup();
   t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
