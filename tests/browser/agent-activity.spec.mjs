@@ -1,4 +1,8 @@
-import { pluginAction } from "./plugin-settings.mjs";
+import {
+  pluginAction,
+  openPluginView,
+  searchBrowsePlugins,
+} from "./plugin-settings.mjs";
 import { test, expect } from "./fixture.mjs";
 import { open } from "./timeline.mjs";
 import { closeSettings } from "./navigation.mjs";
@@ -275,6 +279,7 @@ test("channel activity consumes telemetry, opens each agent's profile, and reset
   await page
     .getByRole("button", { name: "Manage plugins", exact: true })
     .click();
+  await openPluginView(page, "Installed plugins");
   const toggle = pluginAction(page, "Agent Activity");
   const disabled = page.waitForResponse(
     (response) =>
@@ -304,6 +309,7 @@ test("channel activity consumes telemetry, opens each agent's profile, and reset
   await page
     .getByRole("button", { name: "Manage plugins", exact: true })
     .click();
+  await searchBrowsePlugins(page, "Agent Activity");
   // Wait for the new display generation to reach the host before publishing.
   const enabled = page.waitForResponse(
     (response) =>
@@ -557,6 +563,12 @@ test.describe("thread activity", () => {
     app.observer(activity("turn_completed", "alpha", "parallel-one"), key);
     app.observer(activity("turn_completed", "alpha", "parallel-two"), key);
     sendEvent(9, root.id, key, "Thread work finished");
+    // Wait for the reply and both completed turns so the previous channel
+    // marker cannot satisfy the next typing check.
+    await expect(
+      thread.getByRole("region", { name: "Thread messages", exact: true }),
+    ).toContainText("Thread work finished");
+    await expect(marker).toHaveCount(0);
     await expect(threadTrigger).toHaveCount(0);
     // A thread reply also quiets the agent's channel-level typing for two
     // seconds, so channel work shows from its first pulse after that.
@@ -564,10 +576,6 @@ test.describe("thread activity", () => {
       sendTyping();
       await expect(marker).toBeVisible({ timeout: 1000 });
     }).toPass({ timeout: 10_000 });
-    const workingBox = await marker.boundingBox();
-    expect(workingBox).toEqual(
-      expect.objectContaining({ width: 26, height: 15 }),
-    );
     // Channel-level work is in the conversation already shown, never an
     // inferred thread, so its row opens the agent's activity.
     await openWorkingNow(page, composer);

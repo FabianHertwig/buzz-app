@@ -274,6 +274,8 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
     variants: [
       "compact (25rem)",
       "default (40rem)",
+      "medium (48rem)",
+      "inline placement",
       "wide (55rem)",
       "expanded (72rem)",
       "motion none",
@@ -509,7 +511,7 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
       "A subtle bordered container for related settings rows or form fields, or a stack of individually bordered cards. SettingsGroupExpand reveals rows in place under a choice.",
     behavior:
       "Presentation only; children retain their labels, state, and interactions. Expanded rows mount when first opened; closed again, they are inert and keep their state.",
-    variants: ["rows", "form", "cards", "expand"],
+    variants: ["rows", "form", "cards", "plain", "expand"],
     status: "proposed",
     collection: "components",
     owner: "Buzz Settings",
@@ -795,7 +797,7 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
       "Show an object’s available context in a non-modal preview on hover or focus.",
     behavior:
       "Base UI Preview Card; optional destination anchor supports pointer and keyboard activation.",
-    variants: ["default", "destination"],
+    variants: ["default", "destination", "media"],
     status: "proposed",
     collection: "components",
     owner: "desktop-new Messages",
@@ -870,6 +872,7 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
       "workspace",
       "navigation",
       "capsule",
+      "pills",
       "segmented",
       "segmented-icons",
       "size: sm (32px) | md (40px default), for segmented filters",
@@ -888,7 +891,7 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
       "Introduce page content with a title and optional subtitle, eyebrow, icon, or actions. Use InlineHeader for groups within the page.",
     behavior:
       "Semantic heading with caller-selected level. Top-aligned by default; align=end bottom-aligns the title and actions. Narrow Settings headers move end-aligned actions below the title.",
-    variants: ["header", "inline", "align=end"],
+    variants: ["header", "inline", "flush inline", "align=end"],
     status: "proposed",
     collection: "components",
     source: "shared/design-system/ui/Header.tsx",
@@ -1067,7 +1070,14 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
       "A label, optional description, leading artwork and trailing detail inside a choice.",
     behavior:
       "Presentational content; the containing control owns selection, interaction and semantics.",
-    variants: ["label", "description", "icon", "avatar", "trailing detail"],
+    variants: [
+      "label",
+      "description",
+      "icon",
+      "avatar",
+      "trailing detail",
+      "responsive",
+    ],
     status: "proposed",
     collection: "components",
     source: "shared/design-system/ui/ChoiceRow.tsx",
