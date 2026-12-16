@@ -1,11 +1,14 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { composerDOMFixture } from "../../features/messages/composer-testing";
 import { deferred } from "../builderlab/test-helpers";
 import type { Agent } from "../../features/agents/service";
+import { createNavigationController } from "../../features/navigation/controller";
+import { createMemoryHistory } from "../../features/navigation/history";
+import type { PageNavigation } from "../../features/navigation/service";
 import {
   chooseDefaultAgent,
   clearDefaultAgent,
@@ -132,34 +135,44 @@ it.each([
     const h = await bestieFixture(native.invoke);
     const Page = h.pages.snapshot()[0]?.component;
     if (!Page) throw new Error("Missing Bestie compatibility page");
-    const resolve = vi.fn(() => true);
-    const navigation = {
-      target: {
+    const controller = createNavigationController(
+      createMemoryHistory({
         version: 1,
         kind: "page",
         pluginId: "buzz.bestie",
         pageId: "bestie",
         route: { version: 1, params },
-      },
-      signal: new AbortController().signal,
-      resolve,
-      passThrough: () => () => {},
+      }),
+    );
+    cleanups.push(controller.dispose);
+    const { entry, attempt } = controller.navigation.snapshot();
+    const navigation: PageNavigation = {
+      entryId: entry.id,
+      openingId: attempt.id,
+      target: entry.target,
+      signal: attempt.signal,
+      resolve: (target) => controller.resolve(attempt, target),
+      passThrough: (passes) => controller.passThrough(entry.id, passes),
+      position: () => undefined,
+      savePosition: () => {},
       forSession: () => navigation,
-    } as unknown as import("../../features/navigation/service").PageNavigation;
+      complete: (result) => controller.complete(attempt, result),
+    };
     render(<Page navigation={navigation} />);
-    await act(async () => {});
     const expected =
       "detail" in params
         ? { detail: { target: params.detail, rootId: params.rootId } }
         : "inline" in params
           ? { inline: params.inline, inlineMessage: params.inlineMessage }
           : { inline: params.threadRootId, inlineMessage: params.messageId };
-    expect(resolve).toHaveBeenCalledWith({
-      version: 1,
-      kind: "conversation",
-      scope: { viewer: h.viewer, communityOrigin: COMMUNITY },
-      channelId: "original-dm",
-      ...expected,
-    });
+    await waitFor(() =>
+      expect(controller.navigation.snapshot().entry.target).toEqual({
+        version: 1,
+        kind: "conversation",
+        scope: { viewer: h.viewer, communityOrigin: COMMUNITY },
+        channelId: "original-dm",
+        ...expected,
+      }),
+    );
   },
 );
