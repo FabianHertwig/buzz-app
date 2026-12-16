@@ -5859,6 +5859,7 @@ function Composer({
                 className={styles.composerCompactSend}
                 hidden={voice.capturing}
               >
+                {!queryPresentation && modelPicker}
                 {sendControl}
               </div>
             )}
