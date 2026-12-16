@@ -191,6 +191,9 @@ export const test = base.extend({
   // Fixed signing keys repeat event IDs, and so where pages split a second.
   fixedKeys: [false, { option: true }],
   channelIds: [channels, { option: true }],
+  // Channels a community leaves out of its roster and metadata, by community:
+  // `{ primary: [id] }` makes `id` a channel only the other community has.
+  unlistedChannels: [{}, { option: true }],
   developmentReact: [false, { option: true, scope: "worker" }],
   builderlabLogin: [false, { option: true, scope: "worker" }],
   // An FI build with no native host: the Builderlab plugin applies, signed out.
@@ -293,6 +296,7 @@ export const test = base.extend({
       historyRowsPerSecond,
       fixedKeys,
       channelIds,
+      unlistedChannels,
       pluginFixtures,
       developmentReact,
       compiledApp,
@@ -579,6 +583,8 @@ export const test = base.extend({
           .map((row) => row.id),
       ]),
     ];
+    const listed = (community) =>
+      rosterIds.filter((id) => !unlistedChannels[community]?.includes(id));
     if (savedSidebar) {
       const key = nip44.v2.utils.getConversationKey(userKey, viewer);
       for (const community of ["primary", "secondary"]) {
@@ -1490,7 +1496,7 @@ export const test = base.extend({
         return [sign(13534, [["member", viewer, "owner"]], "", relayKey)];
       }
       if (filter.kinds?.includes(39001))
-        return rosterIds
+        return listed(community)
           .filter((id) => !filter["#d"] || filter["#d"].includes(id))
           .map((id) =>
             sign(
@@ -1542,7 +1548,7 @@ export const test = base.extend({
           ),
         ];
       if (filter.kinds?.includes(39002))
-        return rosterIds
+        return listed(community)
           .filter(
             (id) =>
               (!filter["#d"] || filter["#d"].includes(id)) &&
@@ -1622,7 +1628,7 @@ export const test = base.extend({
       if (filter.kinds?.includes(39000))
         return [
           ...new Set([
-            ...rosterIds,
+            ...listed(community),
             ...(openSearch ? [OPEN_CHANNEL] : []),
             ...(guestChannelId ? [guestChannelId] : []),
           ]),

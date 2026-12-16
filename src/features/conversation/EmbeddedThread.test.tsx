@@ -3,6 +3,7 @@ import {
   type ConversationInteractions,
 } from "./ConversationHost";
 import { ConversationPresentation } from "./ConversationPresentation";
+import { MessageLinksContext } from "../navigation/MessageLinksContext";
 // @vitest-environment jsdom
 const emptyTyping: never[] = [];
 import "@testing-library/jest-dom/vitest";
@@ -427,6 +428,61 @@ it("the shared conversation host supplies live actions and retires them while it
   view.rerender(mount(true));
   fireEvent.click(screen.getByText("Open profile"));
   expect(screen.getByText("Linked content")).toBeVisible();
+});
+
+it("an embedded conversation places links by the app's community routing", () => {
+  const h = fixture();
+  const other = {
+    version: 1,
+    kind: "conversation",
+    scope: { viewer: "a".repeat(64), communityOrigin: "https://other.test" },
+    channelId: "c",
+  } as const;
+  const links = {
+    // Confirms this community holds the message, as the routing does once
+    // its own read finds it.
+    route: vi.fn((url: string, _scope: unknown, here: () => unknown) => {
+      if (!url.startsWith("buzz:")) return false;
+      here();
+      return true;
+    }),
+    reaches: () => false,
+    elsewhere: vi.fn(() => other),
+  };
+  let captured: ConversationInteractions | undefined;
+  render(
+    <MessageLinksContext value={links}>
+      <ConversationPresentation value>
+        <ConversationHost {...h.props}>
+          {(interactions) => {
+            captured = interactions;
+            return null;
+          }}
+        </ConversationHost>
+      </ConversationPresentation>
+    </MessageLinksContext>,
+  );
+  const id = "e".repeat(64);
+  const url = `buzz://message?channel=c&id=${id}`;
+  expect(captured?.onOpenLink(url)).toBe(true);
+  expect(links.route).toHaveBeenCalledWith(
+    url,
+    { viewer: "a".repeat(64), communityOrigin: "https://fixture.test" },
+    expect.any(Function),
+  );
+  expect(h.props.host.navigation.open).toHaveBeenCalledWith(
+    expect.objectContaining({
+      channelId: "c",
+      messageId: id,
+      scope: {
+        viewer: "a".repeat(64),
+        communityOrigin: "https://fixture.test",
+      },
+    }),
+  );
+  const https = `https://other.test/open/message?channel=c&id=${id}`;
+  expect(captured?.onOpenLink(https)).toBe(true);
+  expect(h.props.host.navigation.open).toHaveBeenLastCalledWith(other);
 });
 
 it("removes the link action from an embedded reader when its panel becomes unavailable", () => {

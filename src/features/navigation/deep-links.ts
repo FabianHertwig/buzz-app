@@ -11,6 +11,7 @@ import { agentCardTarget, parseBuzzLink, settingsTarget } from "./buzz-links";
 import { newMessageTarget } from "../channel-navigation/new-message-route";
 import { entityTarget } from "../repos/routes";
 import type { Navigation, OpenFailure, OpenResult } from "./controller";
+import type { MessageLinkRouting } from "./message-link-community";
 import { parseOpenTarget, type OpenTarget } from "./targets";
 import {
   parseExternalAuthorization,
@@ -47,6 +48,8 @@ export type DeepLinkHost = Readonly<{
     "offer" | "subscribe"
   >;
   authorize?: (request: ExternalAuthorization, viewer: string) => void;
+  /** A message link without a community may belong to another joined one. */
+  messageLinks?: Pick<MessageLinkRouting, "route">;
 }>;
 type Client = Pick<ClientSnapshot, "status" | "viewer" | "selected">;
 
@@ -254,7 +257,15 @@ export function bindDeepLinks(
     const step = deepLinkStep(incoming.url, client);
     if ("open" in step) {
       held = undefined;
-      return host.navigation.open(step.open);
+      const target = step.open;
+      if (
+        target.kind === "conversation" &&
+        host.messageLinks?.route(incoming.url, target.scope, () =>
+          host.navigation.open(target),
+        )
+      )
+        return Promise.resolve({ status: "cancelled" });
+      return host.navigation.open(target);
     }
     if (step.fail === "invalid-target") return reject(client, incoming.launch);
     // Only an unbound link fails here; it stays held for Retry.

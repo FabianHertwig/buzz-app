@@ -1,0 +1,337 @@
+import { finalizeEvent, generateSecretKey } from "nostr-tools";
+import { channels, test, expect } from "./fixture.mjs";
+import { communitySwitcher, selectCommunity } from "./navigation.mjs";
+import { open, settle } from "./timeline.mjs";
+
+// Both fixture communities hold an Alpha with the same channel ID, so a link
+// without a community names a channel each of them lists.
+test.use({
+  historyCounts: { alpha: 3, beta: 0 },
+  video: "on",
+});
+
+/** A message only the secondary community's history holds. */
+function secondaryMessage(app, content, channel = "alpha") {
+  const history = app.histories.get(`secondary/${channel}`);
+  const event = finalizeEvent(
+    {
+      kind: 9,
+      content,
+      created_at: (history.at(-1)?.created_at ?? 1_700_000_000) + 1,
+      tags: [["h", channel]],
+    },
+    generateSecretKey(),
+  );
+  history.push(event);
+  return event;
+}
+
+const composer = (page) =>
+  page.getByRole("textbox", { name: "Message #Alpha", exact: true });
+const linkRow = (page, id) =>
+  page.locator(`[data-channel-timeline] [data-message-id="${id}"]`);
+// The visit on screen, as the browser host keeps it in history.
+const visit = (page) =>
+  page.evaluate(() => ({ href: location.href, length: history.length }));
+
+test("a message link from another joined community opens there, and a miss keeps the chat", async ({
+  page,
+  app,
+}) => {
+  const missing = "f".repeat(64);
+  const elsewhere = secondaryMessage(app, "Only in the secondary community");
+  await open(page, app);
+  await composer(page).fill("Half-written reply");
+  const miss = app.append(
+    "primary",
+    "alpha",
+    `Lost link <buzz://message?channel=alpha&id=${missing}>`,
+  );
+  await expect(linkRow(page, miss.id)).toBeVisible();
+  const before = await visit(page);
+  await linkRow(page, miss.id).getByRole("link").first().click();
+  const notice = page.getByText(
+    "We couldn’t find this message in your communities",
+    { exact: true },
+  );
+  await expect(notice).toBeVisible();
+  // The chat, its draft and its history entry stay as they were.
+  expect(await visit(page)).toEqual(before);
+  await expect(composer(page)).toHaveText("Half-written reply");
+  await expect(communitySwitcher(page, "Primary")).toBeVisible();
+  await expect(page.getByText("This link doesn’t work")).toHaveCount(0);
+  // Dismissed from the keyboard.
+  await page.getByRole("button", { name: "Dismiss notification" }).focus();
+  await page.keyboard.press("Enter");
+  await expect(notice).toHaveCount(0);
+
+  const found = app.append(
+    "primary",
+    "alpha",
+    `See <buzz://message?channel=alpha&id=${elsewhere.id}>`,
+  );
+  await expect(linkRow(page, found.id)).toBeVisible();
+  await linkRow(page, found.id).getByRole("link").first().click();
+  await expect(communitySwitcher(page, "Secondary")).toBeVisible();
+  await expect(
+    page.getByText("Only in the secondary community").first(),
+  ).toBeVisible();
+  await settle(page);
+});
+
+test("a local message link opens in this community without asking another", async ({
+  page,
+  app,
+}) => {
+  await open(page, app);
+  const local = app.histories.get("primary/alpha").at(0);
+  const message = app.append(
+    "primary",
+    "alpha",
+    `Earlier <buzz://message?channel=alpha&id=${local.id}>`,
+  );
+  await linkRow(page, message.id).getByRole("link").first().click();
+  await expect
+    .poll(async () => decodeURIComponent((await visit(page)).href))
+    .toContain(local.id);
+  await expect(communitySwitcher(page, "Primary")).toBeVisible();
+  // Nothing about the link reached the other community.
+  expect(
+    app.report.queries.filter(
+      ({ community, filter }) =>
+        community === "secondary" && JSON.stringify(filter).includes(local.id),
+    ),
+  ).toEqual([]);
+});
+
+/** The native shell's deep-link queue, the boundary the OS fills. Links held
+ * before the page starts are what a cold launch delivers. */
+async function nativeLinks(page, links = []) {
+  await page.addInitScript((links) => {
+    window.isTauri = true;
+    let next = 0;
+    const callbacks = new Map();
+    window.__TAURI_INTERNALS__ = {
+      transformCallback(callback, once = false) {
+        const id = ++next;
+        callbacks.set(id, (value) => {
+          if (once) callbacks.delete(id);
+          callback?.(value);
+        });
+        return id;
+      },
+      unregisterCallback(id) {
+        callbacks.delete(id);
+      },
+      invoke: async (command, args) => {
+        if (command === "deep_link_take") return links.splice(0);
+        if (command === "deep_link_watch") {
+          let index = 0;
+          window.deliverLink = (url) => {
+            links.push(url);
+            callbacks.get(args.onEvent.id)({
+              index: index++,
+              message: { pending: links.length },
+            });
+          };
+          return;
+        }
+        if (command === "plugin_catalog")
+          return {
+            status: "ready",
+            externalPluginsPaused: false,
+            catalog: {
+              profile: "fixture",
+              location: "isolated IPC",
+              plugins: ["channels", "inbox"].map((name) => ({
+                manifest: { id: `buzz.${name}`, name, apiVersion: 1 },
+                source: "bundled",
+                enabled: true,
+                revision: "bundled",
+                previous: null,
+                reloadable: false,
+                error: null,
+              })),
+            },
+          };
+        if (command === "app_agent_state_load") return {};
+        if (command === "app_agent_state_set") return;
+        if (command === "credential_pairing_communities") return;
+        throw new Error(`Unexpected command ${command}`);
+      },
+    };
+  }, links);
+}
+
+test("a deep link opens another community's message when it launches the app and while it runs", async ({
+  page,
+  app,
+}) => {
+  const cold = secondaryMessage(app, "Launched into secondary");
+  const warm = secondaryMessage(app, "Delivered to a running app");
+  await nativeLinks(page, [`buzz://message?channel=alpha&id=${cold.id}`]);
+  await page.goto(app.origin);
+  await expect(communitySwitcher(page, "Secondary")).toBeVisible();
+  await expect(page.getByText("Launched into secondary").first()).toBeVisible();
+  await selectCommunity(page, "Primary");
+  await expect(composer(page)).toBeVisible();
+  await composer(page).fill("Still here");
+  await page.evaluate(
+    (url) => window.deliverLink(url),
+    `buzz://message?channel=alpha&id=${warm.id}`,
+  );
+  await expect(communitySwitcher(page, "Secondary")).toBeVisible();
+  await expect(
+    page.getByText("Delivered to a running app").first(),
+  ).toBeVisible();
+});
+
+test("links in a thread reply and HTTPS links to a joined community open in that community", async ({
+  page,
+  app,
+}) => {
+  const fromReply = secondaryMessage(app, "Linked from a reply");
+  const fromHttps = secondaryMessage(app, "Linked by its address");
+  await open(page, app);
+  const root = app.append("primary", "alpha", "Thread root");
+  const reply = app.append(
+    "primary",
+    "alpha",
+    `Reply <buzz://message?channel=alpha&id=${fromReply.id}>`,
+    true,
+    true,
+    root.id,
+  );
+  await linkRow(page, root.id)
+    .getByRole("button", { name: "Reply", exact: true })
+    .focus();
+  await page.keyboard.press("Enter");
+  const thread = page.getByRole("complementary", { name: "Thread" });
+  await thread
+    .locator(`[data-message-id="${reply.id}"]`)
+    .getByRole("link")
+    .first()
+    .click();
+  await expect(communitySwitcher(page, "Secondary")).toBeVisible();
+  await expect(page.getByText("Linked from a reply").first()).toBeVisible();
+
+  await selectCommunity(page, "Primary");
+  const https = app.append(
+    "primary",
+    "alpha",
+    `See https://secondary.example/open/message?channel=alpha&id=${fromHttps.id}`,
+  );
+  await linkRow(page, https.id).getByRole("link").first().click();
+  await expect(communitySwitcher(page, "Secondary")).toBeVisible();
+  await expect(page.getByText("Linked by its address").first()).toBeVisible();
+});
+
+test.describe("a channel only another community has", () => {
+  const only = "bb112233-4455-4677-8999-aabbccddeeff";
+  test.use({
+    channelIds: [...channels, only],
+    unlistedChannels: { primary: [only] },
+  });
+
+  test("a message link to it opens there, though this community withholds it", async ({
+    page,
+    app,
+  }) => {
+    const target = secondaryMessage(
+      app,
+      "Only Secondary has this channel",
+      only,
+    );
+    await open(page, app);
+    const message = app.append(
+      "primary",
+      "alpha",
+      `[Destination](buzz://message?channel=${only}&id=${target.id})`,
+    );
+    const link = linkRow(page, message.id).getByRole("link").first();
+    await expect(link).toBeVisible();
+    await settle(page);
+    await expect(link).not.toHaveAttribute("aria-disabled", "true");
+    await link.click();
+    await expect(communitySwitcher(page, "Secondary")).toBeVisible();
+    await expect(
+      page.getByText("Only Secondary has this channel").first(),
+    ).toBeVisible();
+  });
+});
+
+/** Holds Secondary's read of `id` until the returned release runs. */
+async function holdSecondaryRead(page, id) {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const held = { reached: false, settled: false };
+  await page.route("**/api/relay/secondary/query", async (route) => {
+    const mine = route.request().postData()?.includes(id);
+    if (mine) {
+      held.reached = true;
+      await gate;
+    }
+    await route.continue().catch(() => {});
+    if (mine) held.settled = true;
+  });
+  return { held, release };
+}
+
+test("a modifier pressed while the link is looked up doesn't cancel it", async ({
+  page,
+  app,
+}) => {
+  const target = secondaryMessage(app, "Secondary keyboard target");
+  await open(page, app);
+  const message = app.append(
+    "primary",
+    "alpha",
+    `[Open message](buzz://message?channel=alpha&id=${target.id})`,
+  );
+  const link = linkRow(page, message.id).getByRole("link").first();
+  await expect(link).toBeVisible();
+  const { held, release } = await holdSecondaryRead(page, target.id);
+  try {
+    await link.press("Enter");
+    await expect.poll(() => held.reached).toBe(true);
+    await page.keyboard.press("Shift");
+  } finally {
+    release();
+  }
+  await expect(communitySwitcher(page, "Secondary")).toBeVisible();
+  await expect(
+    page.getByText("Secondary keyboard target").first(),
+  ).toBeVisible();
+});
+
+test("typing while the link is looked up keeps the chat", async ({
+  page,
+  app,
+}) => {
+  const target = secondaryMessage(app, "Never shown over the draft");
+  await open(page, app);
+  const message = app.append(
+    "primary",
+    "alpha",
+    `[Open message](buzz://message?channel=alpha&id=${target.id})`,
+  );
+  const link = linkRow(page, message.id).getByRole("link").first();
+  await expect(link).toBeVisible();
+  const { held, release } = await holdSecondaryRead(page, target.id);
+  try {
+    await link.press("Enter");
+    await expect.poll(() => held.reached).toBe(true);
+    await composer(page).focus();
+    await page.keyboard.type("Typing on");
+  } finally {
+    release();
+  }
+  await expect(composer(page)).toHaveText("Typing on");
+  // The answer arrives, or its read is dropped, and changes nothing.
+  await expect.poll(() => held.settled).toBe(true);
+  await settle(page);
+  await expect(communitySwitcher(page, "Primary")).toBeVisible();
+  await expect(page.getByText("Never shown over the draft")).toHaveCount(0);
+});

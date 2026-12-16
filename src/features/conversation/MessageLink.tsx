@@ -44,6 +44,7 @@ import {
   isBuzzLink,
 } from "../navigation/buzz-links";
 import { isPrimaryModifiedClick } from "../navigation/use-open-modified-external-links";
+import { MessageLinksContext } from "../navigation/MessageLinksContext";
 import { splitPartition } from "../relay/partition";
 import { safeLinkUrl } from "../relay/message-content";
 import { canonicalDetailsName } from "../relay/channel-details-protocol";
@@ -199,6 +200,16 @@ export function MessageLink({
   const named = referenced ? namedChannel(reference) : undefined;
   const withheld = reference.state === "withheld";
   const withheldChannel = withheld && !!referenced;
+  // A message link's channel withheld here may be another community's.
+  const messageLinks = useContext(MessageLinksContext);
+  const partition = splitPartition(scope ?? session?.scope ?? "");
+  const blocked =
+    withheld &&
+    !(
+      destination?.messageId &&
+      partition &&
+      messageLinks?.reaches(url, partition)
+    );
   // A card focused while the lookup was pending stops being a link once the
   // channel is withheld, and its focused node is replaced: return focus to
   // the link the reader came from.
@@ -333,7 +344,7 @@ export function MessageLink({
     rel: "noopener noreferrer",
     onClick: (event: MouseEvent<HTMLAnchorElement>) => {
       // A withheld link has nowhere to go until its recheck admits it.
-      if (!active || withheld) {
+      if (!active || blocked) {
         event.preventDefault();
         return;
       }
@@ -365,7 +376,7 @@ export function MessageLink({
     },
     onAuxClick: internal
       ? (event: MouseEvent<HTMLAnchorElement>) => {
-          if (!active || withheld) {
+          if (!active || blocked) {
             event.preventDefault();
             return;
           }
@@ -400,7 +411,7 @@ export function MessageLink({
           description ??
           (withheld && !referenced ? previewFailures.withheld : undefined)
         }
-        aria-disabled={withheld || undefined}
+        aria-disabled={blocked || undefined}
         data-link-label={current ?? label ?? ""}
         data-panel-target={panelTarget ? url : undefined}
         title={

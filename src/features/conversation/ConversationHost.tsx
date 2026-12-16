@@ -1,6 +1,7 @@
 import type { Context } from "@deepseek-ai/cordis";
 import {
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -10,6 +11,8 @@ import {
 } from "react";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
 import { buzzLinkTarget } from "../navigation/buzz-links";
+import { MessageLinksContext } from "../navigation/MessageLinksContext";
+import type { OpenTarget } from "../navigation/targets";
 import { PanelView } from "../panels/PanelView";
 import { panelOpening, type PanelOpening } from "../panels/service";
 import type { ThreadPanelProps } from "../messages/ThreadPanel";
@@ -114,22 +117,36 @@ export function ConversationHost({
     [host, panels],
   );
   /** Replacements stay in the opening message's thread, like Channels. */
+  const messageLinks = useContext(MessageLinksContext);
   const open = useCallback(
     (url: string, rootId?: string) => {
       if (!active()) return false;
-      const target = buzzLinkTarget(url, { viewer, communityOrigin: relayUrl });
-      if (target) {
+      const scoped = { viewer, communityOrigin: relayUrl };
+      const visit = (target: OpenTarget | null | undefined) => {
+        if (!target) return false;
         setOverlay(undefined);
         void host.navigation.open(target);
         return true;
-      }
+      };
+      // A message link without a community may be another joined one's.
+      if (
+        messageLinks?.route(
+          url,
+          scoped,
+          () => active() && visit(buzzLinkTarget(url, scoped)),
+        ) ||
+        visit(
+          buzzLinkTarget(url, scoped) ?? messageLinks?.elsewhere(url, viewer),
+        )
+      )
+        return true;
       const next = panelOpening(host.panels, channelId, url, rootId);
       if (!next) return false;
       enter();
       setOverlay(next);
       return true;
     },
-    [active, enter, host, channelId, viewer, relayUrl],
+    [active, enter, host, channelId, viewer, relayUrl, messageLinks],
   );
   const onOpenLink = useCallback<ConversationInteractions["onOpenLink"]>(
     (url, origin) => open(url, origin?.rootId),

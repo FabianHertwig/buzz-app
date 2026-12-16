@@ -9,7 +9,10 @@ import {
 import { test, expect } from "./fixture.mjs";
 import { frames, hoverRow, open, virtuaIdle } from "./timeline.mjs";
 
+// One community: a link without one is always this community's, as
+// message-link-community.spec.mjs covers otherwise.
 test.use({
+  savedCommunities: ["primary"],
   productionBroker: true,
   readState: true,
   threadUnread: true,

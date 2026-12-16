@@ -9,7 +9,10 @@ import {
 import { setPluginEnabled } from "./plugin-settings.mjs";
 import { activate, open } from "./timeline.mjs";
 
+// One community: a link without one is always this community's, as
+// message-link-community.spec.mjs covers otherwise.
 test.use({
+  savedCommunities: ["primary"],
   pluginFixtures: true,
   enabledPlugins: ["fixture.message-link"],
   historyCounts: { alpha: 3, beta: 0 },
@@ -300,17 +303,25 @@ test("changing tabs cancels offers from retained thread and timeline readers", a
   await page.addInitScript(() =>
     localStorage.setItem("buzz-thread-placement.v1", "main"),
   );
-  const { activate } = await links(page, app);
+  const { reply, activate } = await links(page, app);
   const conversation = page
     .locator("[data-main-workspace]")
     .getByRole("tab", { name: "Alpha", exact: true });
+  const thread = page.locator(
+    '[data-main-workspace] [role="tab"][data-tab-value^="thread:"]',
+  );
   // A new thread's tab opens only once its offer settles; this one's tab is
   // open already, so its reader offers the link again.
   await page.evaluate(() => {
     window.fixtureMessageLinks.mode = "decline";
   });
   await activate(4);
+  // The visit before this one opened too: wait for this link's own thread.
+  await expect
+    .poll(async () => (await state(page)).entry.target.messageId)
+    .toBe(reply.id);
   await expect.poll(async () => (await state(page)).status).toBe("opened");
+  await expect(thread).toHaveAttribute("aria-selected", "true");
   await conversation.press("Enter");
   await expect(conversation).toHaveAttribute("aria-selected", "true");
   await page.evaluate(() => {
@@ -342,9 +353,6 @@ test("changing tabs cancels offers from retained thread and timeline readers", a
   await page.evaluate(() => {
     delete window.fixtureMessageLinks.release;
   });
-  const thread = page.locator(
-    '[data-main-workspace] [role="tab"][data-tab-value^="thread:"]',
-  );
   await pauseClock(page);
   try {
     await activate(1);

@@ -29,6 +29,8 @@ import { UpdateNotice } from "../features/updates/UpdateNotice";
 import { UpdateAction } from "../features/updates/UpdateAction";
 import { PluginUpdateAction, PluginUpdates } from "./PluginUpdates";
 import { RejectedLinkNotice } from "../features/navigation/RejectedLinkNotice";
+import { MessageLinkNotice } from "../features/navigation/MessageLinkNotice";
+import { MessageLinksContext } from "../features/navigation/MessageLinksContext";
 import { ExternalAuthorizationDialog } from "../features/agents/ExternalAuthorizationDialog";
 import { MediaMenuDownloadNotice } from "../features/messages/MediaDownloadAction";
 import { ReportMessageProvider } from "../features/messages/ReportMessageDialog";
@@ -225,7 +227,9 @@ function ConnectedApp({ services }: { services: AppServices }) {
           navigation={services.navigation}
         >
           <ReportMessageProvider relay={services.relay}>
-            <ConnectedAppContent services={services} />
+            <MessageLinksContext value={services.messageLinks}>
+              <ConnectedAppContent services={services} />
+            </MessageLinksContext>
           </ReportMessageProvider>
         </PluginUpdates>
       </AgentsContext.Provider>
@@ -1077,6 +1081,7 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
         >
           <UpdateNotice updates={services.updates} />
           <RejectedLinkNotice links={services.rejectedLinks} />
+          <MessageLinkNotice notices={services.linkNotices} />
           <ExternalAuthorizationDialog
             connection={services.externalApps}
             agents={services.agents}

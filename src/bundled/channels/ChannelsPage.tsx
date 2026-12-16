@@ -212,6 +212,7 @@ import { inFieldOutsideComposer } from "./conversation-rows";
 import styles from "./Channels.module.css";
 import { BOARD_MAIN_MIN_REM } from "./panel-split";
 import type { CommunityReader } from "../../features/communities/service";
+import { MessageLinksContext } from "../../features/navigation/MessageLinksContext";
 import { avatarMedia } from "../../shared/avatar-source";
 import {
   type FocusPublisher,
@@ -2900,7 +2901,8 @@ function ChannelWorkspace({
     linkNavigation.current = navigation;
     linkChannel.current = cached ? undefined : current;
   });
-  const openLink = useCallback(
+  const messageLinks = useContext(MessageLinksContext);
+  const openLinkHere = useCallback(
     (
       url: string,
       {
@@ -3073,6 +3075,12 @@ function ChannelWorkspace({
           return true;
         }
       }
+      const elsewhere =
+        navigator && viewer ? messageLinks?.elsewhere(url, viewer) : null;
+      if (elsewhere) {
+        void navigator.open(elsewhere);
+        return true;
+      }
       const { routedThread, channelId: shownId } = linkContext.current;
       const channelId = viewChannel ?? shownId;
       const next = channelId && panelOpening(panels, channelId, url, rootId);
@@ -3116,7 +3124,25 @@ function ChannelWorkspace({
       tabState.leaveVisit,
       tabState.openThreadTab,
       panelTrigger,
+      messageLinks,
     ],
+  );
+  // A message link without a community may belong to another joined one; it
+  // is placed here only once this community is confirmed to hold it.
+  const openLink = useCallback(
+    (url: string, options?: Parameters<typeof openLinkHere>[1]) => {
+      const communityOrigin = splitPartition(scope)?.communityOrigin;
+      return (
+        (mounted.current &&
+          !!viewer &&
+          !!communityOrigin &&
+          !!messageLinks?.route(url, { viewer, communityOrigin }, () =>
+            openLinkHere(url, options),
+          )) ||
+        openLinkHere(url, options)
+      );
+    },
+    [openLinkHere, messageLinks, scope, viewer],
   );
   // An agent's request to show something here opens as a link would.
   useEffect(

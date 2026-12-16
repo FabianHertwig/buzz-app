@@ -1,0 +1,467 @@
+import { afterEach, expect, it, vi } from "vitest";
+import type { RelaySnapshot } from "../relay/service";
+import type { RelaySession } from "../relay/session";
+import {
+  createLinkNotices,
+  createMessageLinkRouting,
+  lookUpLink,
+  type LinkCommunities,
+} from "./message-link-community";
+import type { NavigationScope, OpenTarget } from "./targets";
+
+afterEach(() => vi.useRealTimers());
+
+const viewer = "a".repeat(64);
+const here = "https://here.example";
+const there = "https://there.example";
+const third = "https://third.example";
+const id = "c".repeat(64);
+const link = { channelId: "general", messageId: id };
+const href = `buzz://message?channel=general&id=${id}`;
+
+type Answer = "found" | "absent" | "error" | "hang";
+type Community = {
+  list?: "loading" | "ready";
+  channels?: string[];
+  answer?: Answer;
+  held?: boolean;
+  /** The held session can't be read: its socket is down, or the community
+   * refused this account because its sign-in ended. */
+  session?: "disconnected" | "signed-out";
+  name?: string;
+};
+
+/** Communities whose sessions answer exact reads as told, at the session
+ * boundary. `reads` records every community a read reached. */
+function world(setup: Record<string, Community>) {
+  const reads: string[] = [];
+  const held = new Set<() => void>();
+  const lists = new Map<string, Set<() => void>>();
+  const session = (origin: string): RelaySession => {
+    const community = () => setup[origin] ?? {};
+    return {
+      channels: {
+        list: () => ({
+          status: community().list ?? "ready",
+          channels: (community().channels ?? []).map((channel) => ({
+            id: channel,
+          })),
+        }),
+        window: (channelId: string) => ({ channelId, rows: [] }),
+        subscribeList(listener: () => void) {
+          const set = lists.get(origin) ?? new Set();
+          set.add(listener);
+          lists.set(origin, set);
+          return () => set.delete(listener);
+        },
+      },
+      thread(channelId: string, messageId: string) {
+        reads.push(origin);
+        const answer = community().answer ?? "absent";
+        const snapshot =
+          answer === "found"
+            ? {
+                status: "ready",
+                target: { id: messageId, channelId },
+                targetStatus: "ready",
+                replies: [],
+                canLoadMore: false,
+              }
+            : answer === "absent"
+              ? {
+                  status: "ready",
+                  targetStatus: "unavailable",
+                  replies: [],
+                  canLoadMore: false,
+                }
+              : answer === "error"
+                ? {
+                    status: "error",
+                    targetStatus: "error",
+                    replies: [],
+                    canLoadMore: true,
+                    error: "Relay unavailable",
+                  }
+                : {
+                    status: "loading",
+                    targetStatus: "loading",
+                    replies: [],
+                    canLoadMore: true,
+                  };
+        return {
+          snapshot: () => snapshot,
+          subscribe: () => () => {},
+          refresh: async () => {},
+          dispose() {},
+        };
+      },
+    } as unknown as RelaySession;
+  };
+  const sessions = new Map(
+    Object.keys(setup).map((origin) => [origin, session(origin)]),
+  );
+  const communities: LinkCommunities = {
+    snapshot: () => ({
+      viewer,
+      memberships: Object.entries(setup).map(([origin, { name }]) => ({
+        id: origin,
+        name: name ?? new URL(origin).hostname,
+      })),
+    }),
+    retained: ({ communityOrigin }: NavigationScope) =>
+      setup[communityOrigin]?.held === false
+        ? undefined
+        : ({
+            status:
+              setup[communityOrigin]?.session === "disconnected"
+                ? "disconnected"
+                : setup[communityOrigin]?.session === "signed-out"
+                  ? "error"
+                  : "ready",
+            generation: 1,
+            session: sessions.get(communityOrigin),
+            ...(setup[communityOrigin]?.session === "signed-out" && {
+              denied: true,
+              refusal: "sign-in",
+            }),
+          } as RelaySnapshot),
+    subscribeHeld(listener) {
+      held.add(listener);
+      return () => held.delete(listener);
+    },
+  };
+  return {
+    communities,
+    reads,
+    /** A session's channel list changed. */
+    listed(origin: string) {
+      for (const listener of lists.get(origin) ?? []) listener();
+    },
+    /** A session started or stopped being held. */
+    held() {
+      for (const listener of held) listener();
+    },
+  };
+}
+
+const scope = { viewer, communityOrigin: here };
+const look = (
+  communities: LinkCommunities,
+  timing = { waitMs: 1_000, readMs: 500 },
+) => lookUpLink(communities, scope, link, new AbortController().signal, timing);
+
+it("answers from this community alone when it holds the message", async () => {
+  const t = world({
+    [here]: { channels: ["general"], answer: "found" },
+    [there]: { channels: ["general"], answer: "found" },
+  });
+  await expect(look(t.communities)).resolves.toMatchObject({
+    here: "found",
+    found: [],
+  });
+  expect(t.reads).toEqual([here]);
+});
+
+it("after a local miss, reads only communities that list the channel", async () => {
+  const t = world({
+    [here]: { channels: ["general"], answer: "absent" },
+    [there]: { channels: ["general"], answer: "found" },
+    [third]: { channels: ["random"], answer: "found" },
+  });
+  await expect(look(t.communities)).resolves.toEqual({
+    here: "absent",
+    found: [there],
+    unchecked: [],
+    unheld: [],
+    signIn: [],
+  });
+  expect(t.reads).toEqual([here, there]);
+});
+
+it("waits for a channel list that arrives late at startup", async () => {
+  const setup: Record<string, Community> = {
+    [here]: { channels: [] },
+    [there]: { list: "loading", channels: [], answer: "found" },
+  };
+  const t = world(setup);
+  const lookup = look(t.communities);
+  await Promise.resolve();
+  expect(t.reads).toEqual([]);
+  setup[there] = { list: "ready", channels: ["general"], answer: "found" };
+  t.listed(there);
+  await expect(lookup).resolves.toMatchObject({
+    here: "absent",
+    found: [there],
+    unchecked: [],
+  });
+});
+
+it("reports a timed-out community as unchecked beside a match", async () => {
+  vi.useFakeTimers();
+  const t = world({
+    [here]: { channels: ["general"], answer: "absent" },
+    [there]: { channels: ["general"], answer: "found" },
+    [third]: { channels: ["general"], answer: "hang" },
+  });
+  const lookup = look(t.communities);
+  await vi.advanceTimersByTimeAsync(500);
+  await expect(lookup).resolves.toEqual({
+    here: "absent",
+    found: [there],
+    unchecked: [third],
+    unheld: [],
+    signIn: [],
+  });
+});
+
+it("tells a failed read apart from a verified absence", async () => {
+  const t = world({
+    [here]: { channels: ["general"], answer: "error" },
+    [there]: { channels: ["general"], answer: "absent" },
+  });
+  await expect(look(t.communities)).resolves.toMatchObject({
+    here: "incomplete",
+    found: [],
+    unchecked: [],
+  });
+});
+
+it("names a joined community with no session as unchecked once the wait ends", async () => {
+  vi.useFakeTimers();
+  const t = world({
+    [here]: { channels: ["general"], answer: "absent" },
+    [there]: { held: false },
+  });
+  const lookup = look(t.communities);
+  await vi.advanceTimersByTimeAsync(1_000);
+  await expect(lookup).resolves.toEqual({
+    here: "absent",
+    found: [],
+    unchecked: [there],
+    unheld: [there],
+    signIn: [],
+  });
+  expect(t.reads).toEqual([here]);
+});
+
+function routing(setup: Record<string, Community>) {
+  const t = world(setup);
+  let attempt = 0;
+  const listeners = new Set<() => void>();
+  const navigation = {
+    open: vi.fn(async (_target: OpenTarget) => {
+      attempt++;
+      for (const listener of listeners) listener();
+      return { status: "opened" } as const;
+    }),
+    snapshot: () => ({ attempt: { id: String(attempt) } }),
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  const notices = createLinkNotices();
+  const inputs = new Set<() => void>();
+  const links = createMessageLinkRouting(
+    navigation as never,
+    t.communities,
+    notices,
+    {
+      waitMs: 1_000,
+      readMs: 500,
+      input(listener) {
+        inputs.add(listener);
+        return () => inputs.delete(listener);
+      },
+    },
+  );
+  const local = vi.fn(() => true);
+  /** The person clicks or presses a key. */
+  const interact = () => {
+    for (const listener of [...inputs]) listener();
+  };
+  return { ...t, navigation, notices, links, local, interact };
+}
+
+it("opens a link found only in another community there, with its thread", async () => {
+  const r = routing({
+    [here]: { channels: ["general"], answer: "absent" },
+    [there]: { channels: ["general"], answer: "found" },
+  });
+  const root = "d".repeat(64);
+  expect(r.links.route(`${href}&thread=${root}`, scope, r.local)).toBe(true);
+  await vi.waitFor(() =>
+    expect(r.navigation.open).toHaveBeenCalledWith({
+      version: 1,
+      kind: "conversation",
+      scope: { viewer, communityOrigin: there },
+      channelId: "general",
+      messageId: id,
+      threadRootId: root,
+      messageLink: true,
+    }),
+  );
+  expect(r.local).not.toHaveBeenCalled();
+});
+
+it("leaves the page as it is for a verified miss", async () => {
+  const r = routing({
+    [here]: { channels: ["general"], answer: "absent" },
+    [there]: { channels: ["general"], answer: "absent" },
+  });
+  expect(r.links.route(href, scope, r.local)).toBe(true);
+  await vi.waitFor(() =>
+    expect(r.notices.snapshot()).toMatchObject({ kind: "missing" }),
+  );
+  expect(r.notices.snapshot()?.retry).toBeUndefined();
+  expect(r.navigation.open).not.toHaveBeenCalled();
+  expect(r.local).not.toHaveBeenCalled();
+});
+
+it("offers a choice that tells same-named communities apart", async () => {
+  const r = routing({
+    [here]: { channels: ["general"], answer: "absent", name: "Team" },
+    [there]: { channels: ["general"], answer: "found", name: "Team" },
+    [third]: { channels: ["general"], answer: "found", name: "Other" },
+  });
+  r.links.route(href, scope, r.local);
+  await vi.waitFor(() => expect(r.notices.snapshot()?.kind).toBe("choose"));
+  const choice = r.notices.snapshot();
+  expect(choice?.open.map(({ name }) => name)).toEqual([
+    "Team (there.example)",
+    "Other",
+  ]);
+  expect(r.navigation.open).not.toHaveBeenCalled();
+  choice?.open[1]?.open();
+  expect(r.navigation.open).toHaveBeenCalledWith(
+    expect.objectContaining({ scope: { viewer, communityOrigin: third } }),
+  );
+  expect(r.notices.snapshot()).toBeUndefined();
+});
+
+it("offers Try again while a community couldn't answer, then finds it", async () => {
+  const setup: Record<string, Community> = {
+    [here]: { channels: ["general"], answer: "absent" },
+    [there]: { channels: ["general"], answer: "error" },
+  };
+  const r = routing(setup);
+  r.links.route(href, scope, r.local);
+  await vi.waitFor(() => expect(r.notices.snapshot()?.kind).toBe("unchecked"));
+  setup[there] = { channels: ["general"], answer: "found" };
+  r.notices.snapshot()?.retry?.();
+  await vi.waitFor(() =>
+    expect(r.navigation.open).toHaveBeenCalledWith(
+      expect.objectContaining({ scope: { viewer, communityOrigin: there } }),
+    ),
+  );
+});
+
+it("drops a lookup that a newer navigation overtakes", async () => {
+  vi.useFakeTimers();
+  const r = routing({
+    [here]: { channels: ["general"], answer: "absent" },
+    [there]: { channels: ["general"], answer: "hang" },
+  });
+  r.links.route(href, scope, r.local);
+  await r.navigation.open({ version: 1, kind: "home" } as OpenTarget);
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(r.navigation.open).toHaveBeenCalledOnce();
+  expect(r.notices.snapshot()).toBeUndefined();
+});
+
+it("never presents a link late over what the person did next", async () => {
+  vi.useFakeTimers();
+  const r = routing({
+    [here]: { channels: ["general"], answer: "hang" },
+    [there]: { channels: ["general"], answer: "found" },
+  });
+  r.links.route(href, scope, r.local);
+  r.interact();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(r.local).not.toHaveBeenCalled();
+  expect(r.navigation.open).not.toHaveBeenCalled();
+  expect(r.notices.snapshot()).toBeUndefined();
+});
+
+it("offers Try again when the only other community is disconnected, reading nothing there", async () => {
+  const r = routing({
+    [here]: { channels: ["general"], answer: "absent" },
+    [there]: {
+      channels: ["general"],
+      answer: "found",
+      session: "disconnected",
+    },
+  });
+  expect(r.links.route(href, scope, r.local)).toBe(true);
+  await vi.waitFor(() => expect(r.notices.snapshot()?.kind).toBe("unchecked"));
+  expect(r.notices.snapshot()?.retry).toBeDefined();
+  expect(r.reads).toEqual([here]);
+});
+
+it("names a community beyond background unread that no session holds", async () => {
+  const setup: Record<string, Community> = {
+    [here]: { channels: ["general"], answer: "absent" },
+  };
+  for (let index = 1; index < 24; index++)
+    setup[`https://c${index}.example`] = { channels: ["other"] };
+  setup[there] = { held: false };
+  const r = routing(setup);
+  expect(r.links.route(href, scope, r.local)).toBe(true);
+  await vi.waitFor(() =>
+    expect(r.notices.snapshot()).toMatchObject({
+      kind: "unchecked",
+      unheld: ["there.example"],
+    }),
+  );
+  // Asking again can't reach it; opening it can.
+  expect(r.notices.snapshot()?.retry).toBeUndefined();
+});
+
+it("tells an ended sign-in apart from an absence, reading nothing there", async () => {
+  const r = routing({
+    [here]: { channels: ["general"], answer: "absent" },
+    [there]: { channels: ["general"], answer: "found", session: "signed-out" },
+  });
+  expect(r.links.route(href, scope, r.local)).toBe(true);
+  await vi.waitFor(() =>
+    expect(r.notices.snapshot()).toMatchObject({
+      kind: "unchecked",
+      signIn: ["there.example"],
+    }),
+  );
+  expect(r.reads).toEqual([here]);
+});
+
+it("leaves links that name nothing elsewhere to the caller", () => {
+  const r = routing({
+    [here]: { channels: ["general"] },
+    [there]: { channels: ["random"] },
+  });
+  expect(r.links.route(href, scope, r.local)).toBe(false);
+  expect(r.links.route("buzz://channel/general", scope, r.local)).toBe(false);
+  expect(
+    r.links.route(
+      `${here}/open/message?channel=general&id=${id}`,
+      scope,
+      r.local,
+    ),
+  ).toBe(false);
+  expect(r.reads).toEqual([]);
+});
+
+it("opens an HTTPS link in the joined community it names", () => {
+  const r = routing({ [here]: {}, [there]: {} });
+  expect(
+    r.links.elsewhere(`${there}/open/message?channel=general&id=${id}`, viewer),
+  ).toMatchObject({
+    kind: "conversation",
+    scope: { viewer, communityOrigin: there },
+    messageId: id,
+  });
+  expect(
+    r.links.elsewhere(
+      `https://unjoined.example/open/message?channel=general&id=${id}`,
+      viewer,
+    ),
+  ).toBeNull();
+});

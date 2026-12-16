@@ -321,7 +321,11 @@ if that desktop app is up and running.
   search; Back returns to where you opened it.
   **Copy link** on a message, channel, huddle, or repository copies an
   `https://<community>/open/…` link that opens the destination in Buzz and
-  renders inline inside that community.
+  renders inline inside that community. One for another community you've
+  joined opens there. A `buzz://message` link names no community: if the
+  current one doesn't have the message, Buzz looks in your other joined
+  communities that list its channel and opens it there, asks which one when
+  several do, or tells you it couldn't find it, without leaving the chat.
 - **Web links.** Right-click a link in a message to open or copy it. When a
   plugin offers a panel action, it appears below **Copy link**.
   Some web links, such as GitHub pages and apps, open in a Buzz panel. Turn on

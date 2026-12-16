@@ -7,7 +7,10 @@ import { openPage } from "./navigation.mjs";
 // dialogs over the view they were opened from, addressed by its visit. Only
 // real history events, sheet layout around a composer and the tab workspace
 // prove that. The decision itself and the address are covered by unit tests.
+// One community: a link without one is always this community's, as
+// message-link-community.spec.mjs covers otherwise.
 test.use({
+  savedCommunities: ["primary"],
   productionBroker: true,
   readState: true,
   threadUnread: true,
