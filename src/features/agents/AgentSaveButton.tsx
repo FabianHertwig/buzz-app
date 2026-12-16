@@ -111,6 +111,32 @@ export function useAgentSaveState(
   }, [report, id, dirty, saving, active]);
 }
 
+function fieldsChanged<T extends Record<string, unknown>>(
+  draft: T,
+  initial: T,
+) {
+  const keys = Object.keys(draft);
+  return (
+    keys.length !== Object.keys(initial).length ||
+    keys.some((key) => !Object.is(draft[key], initial[key]))
+  );
+}
+
+/** The first draft opens a row. Clear it on cancel or successful save.
+ * Supply a comparison for nested fields or values hidden by the editor. */
+export function useAgentDraft<T extends Record<string, unknown>>(
+  saving: boolean,
+  changed: (draft: T, initial: T) => boolean = fieldsChanged,
+) {
+  const [edit, setEdit] = useState<{ initial: T; draft: T }>();
+  const setDraft = (draft: T | undefined) =>
+    setEdit(
+      (current) => draft && { initial: current?.initial ?? draft, draft },
+    );
+  useAgentSaveState(!!edit && changed(edit.draft, edit.initial), saving);
+  return [edit?.draft, setDraft] as const;
+}
+
 /** Combines the reports of everything below one AgentSaveState provider. */
 export function useAgentSaveReports() {
   const [draft, setDraft] = useState({ dirty: false, saving: false });

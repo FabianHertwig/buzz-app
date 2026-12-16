@@ -15,7 +15,7 @@ import {
 } from "../../shared/design-system/ui/Menu";
 import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
-import { useAgentSaveState } from "../../features/agents/AgentSaveButton";
+import { useAgentDraft } from "../../features/agents/AgentSaveButton";
 import { SettingsSectionLink } from "../../features/navigation/SettingsSectionLink";
 import {
   awaitingRestart,
@@ -69,7 +69,6 @@ export function AgentEnvironment({ agent, restartAgent, openSettings }: Props) {
   // Names also on the device list, which this agent's values override.
   const [device, setDevice] = useState<readonly string[]>([]);
   const [names, setNames] = useState<string[] | undefined>();
-  const [draft, setDraft] = useState<Draft | undefined>();
   const [restarting, setRestarting] = useState(false);
   const [error, setError] = useState<string | undefined>();
   const [pending, setPending] = useState(false);
@@ -80,9 +79,10 @@ export function AgentEnvironment({ agent, restartAgent, openSettings }: Props) {
   const [confirm, setConfirm] = useState(false);
   const restart = useRef<HTMLButtonElement>(null);
   const notify = useToastNotification();
-  // Leaving the agent with a row open asks first; during a save or a
-  // restart it waits, so a failed restart's error is never lost.
-  useAgentSaveState(!!draft, pending || restarting);
+  // Nothing changes the list while a save or a restart runs: a save during
+  // a restart could miss the process the restart starts.
+  const locked = pending || restarting;
+  const [draft, setDraft] = useAgentDraft<Draft>(locked);
   const fetch = useCallback(() => {
     setError(undefined);
     // Hosts without the native list (test fixtures) answer nothing.
@@ -122,9 +122,6 @@ export function AgentEnvironment({ agent, restartAgent, openSettings }: Props) {
         </Button>
       </div>
     ) : null;
-  // Nothing changes the list while a save or a restart runs: a save during
-  // a restart could miss the process the restart starts.
-  const locked = pending || restarting;
   /** Writes the whole list; a `null` value keeps that row's saved value. */
   const write = async (
     rows: { name: string; value: string | null }[],

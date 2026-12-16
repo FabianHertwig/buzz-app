@@ -8,15 +8,9 @@ import {
   NOT_OWNERS,
   reportMcpFailures,
 } from "../../features/agents/mcp-servers";
-import type { ReactNode } from "react";
-import type {
-  Agent,
-  Agents,
-  AgentType,
-  RegisteredAgentType,
-} from "../../features/agents/service";
+import type { Agent, AgentType } from "../../features/agents/service";
 import { AgentMcpServers } from "./AgentMcpServers";
-import { AgentTabs } from "./AgentTabs";
+import { renderAgentSettings } from "./agent-settings-testing";
 
 const tauri = vi.hoisted(() => ({
   on: false,
@@ -280,72 +274,39 @@ it("keeps the name of a harness server that's turned off in its config, without 
   expect(setMcp).not.toHaveBeenCalled();
 });
 
-function showInSettings(
-  settingsContent: ReactNode,
-  type?: RegisteredAgentType,
-) {
-  const agents = {
-    subscribe: () => () => {},
-    classifier: () => "unavailable",
-    memberships: () => [],
-    configHistory: () => undefined,
-    memoryEditable: () => false,
-    addedTabs: () => [],
-    registerTab: () => {},
-    controlAttention: () => {},
-  } as unknown as Agents;
-  render(
-    <AgentTabs
-      agents={agents}
-      agent={agent}
-      type={type}
-      channels={[]}
-      settingsHost={{}}
-      memories={undefined}
-      showSettings
-      settingsContent={settingsContent}
-    />,
-  );
-}
-
-it("saves an MCP server from the host's Settings rows without submitting the harness form", async () => {
+it("protects a new MCP server once edited and saves it without submitting the harness form", async () => {
   const save = vi.fn();
   const setMcp = vi.fn(async () => {});
-  const type = {
-    tabs: [
-      {
-        id: "settings",
-        title: "Settings",
-        role: "settings",
-        splitSettings: true,
-        // Like a plugin built when the host passed its rows in: it renders
-        // them inside its own form.
-        component: ({ settingsContent }: { settingsContent?: ReactNode }) => (
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              save();
-            }}
-          >
-            {settingsContent}
-            <button type="submit">Save settings</button>
-          </form>
-        ),
-      },
-    ],
-  } as unknown as RegisteredAgentType;
-  showInSettings(
+  renderAgentSettings(
     <AgentMcpServers
       agents={{ setMcp }}
       agent={agent}
       capability={{ transports: ["stdio"], label: "goose" }}
       restartAgent={async () => {}}
     />,
-    type,
+    ({ settingsContent }) => (
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          save();
+        }}
+      >
+        {settingsContent}
+        <button type="submit">Save settings</button>
+      </form>
+    ),
   );
   const user = userEvent.setup();
+  const memory = screen.getByRole("tab", { name: "Memory" });
+  await user.click(screen.getByRole("button", { name: "Add server" }));
+  await user.click(memory);
+  expect(memory).toHaveAttribute("aria-selected", "true");
+  await user.click(screen.getByRole("tab", { name: "Settings" }));
   await user.click(screen.getByRole("button", { name: "Add server" }));
   await user.type(screen.getByLabelText("Server name"), "jambot");
+  await user.click(memory);
+  await user.click(await screen.findByRole("button", { name: "Keep editing" }));
+  expect(screen.getByLabelText("Server name")).toHaveValue("jambot");
   await user.type(screen.getByLabelText("Command"), "/bin/jambot");
   await user.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(setMcp).toHaveBeenCalledOnce());
@@ -362,7 +323,7 @@ it("guards tab switches only when the saved MCP server has unsaved edits", async
     url: "https://example.org/mcp",
     headers: ["Authorization"],
   };
-  showInSettings(
+  renderAgentSettings(
     <AgentMcpServers
       agents={{}}
       agent={{

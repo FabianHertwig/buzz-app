@@ -12,14 +12,9 @@ import type { ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AgentSaveState } from "../../features/agents/AgentSaveButton";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
-import type {
-  Agent,
-  Agents,
-  RegisteredAgentType,
-} from "../../features/agents/service";
 import { awaitingRestart } from "./agent-env";
 import { AgentEnvironment } from "./AgentEnvironment";
-import { AgentTabs } from "./AgentTabs";
+import { renderAgentSettings } from "./agent-settings-testing";
 
 const AGENT = "ab".repeat(32);
 
@@ -281,7 +276,7 @@ it("offers Retry for a list it cannot read, never an empty one", async () => {
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-it("tells the agent's page about an open row, through the save and its reload", async () => {
+it("keeps the agent's page busy through the save and its reload", async () => {
   const user = userEvent.setup();
   const reports: { dirty: boolean; saving: boolean }[] = [];
   let finishSave = () => {};
@@ -308,8 +303,8 @@ it("tells the agent's page about an open row, through the save and its reload", 
   );
   const last = () => reports.at(-1);
   await replaceSaved(user);
-  expect(last()).toEqual({ dirty: true, saving: false });
   await user.type(screen.getByLabelText("Value of SAVED_KEY"), "new");
+  expect(last()).toEqual({ dirty: true, saving: false });
   await user.click(button("Save"));
   expect(last()).toEqual({ dirty: true, saving: true });
   finishSave();
@@ -320,57 +315,34 @@ it("tells the agent's page about an open row, through the save and its reload", 
 });
 
 function renderInTabs(
-  component: (props: { settingsContent?: ReactNode }) => ReactNode = () => null,
+  component?: (props: { settingsContent?: ReactNode }) => ReactNode,
 ) {
-  const agent = {
-    key: AGENT,
-    pubkey: AGENT,
-    name: "Ada",
-    place: "here",
-    type: "test",
-    owner: "c".repeat(64),
-    relay: "wss://example.com",
-    config: {},
-    attention: {},
-    skipped: {},
-    timers: {},
-    attentionEnabled: true,
-  } satisfies Agent;
-  const type = {
-    tabs: [
-      {
-        id: "settings",
-        title: "Settings",
-        role: "settings",
-        splitSettings: true,
-        component,
-      },
-    ],
-  } as unknown as RegisteredAgentType;
-  const agents = {
-    subscribe: () => () => {},
-    classifier: () => "unavailable",
-    memberships: () => [],
-    configHistory: () => undefined,
-    addedTabs: () => [],
-    registerTab: () => {},
-    controlAttention: () => {},
-  } as unknown as Agents;
-  return render(
-    <AgentTabs
-      agents={agents}
-      agent={agent}
-      type={type}
-      channels={[]}
-      settingsHost={{}}
-      memories={undefined}
-      showSettings
-      settingsContent={
-        <AgentEnvironment agent={AGENT} restartAgent={restartAgent} />
-      }
-    />,
+  return renderAgentSettings(
+    <AgentEnvironment agent={AGENT} restartAgent={restartAgent} />,
+    component,
   );
 }
+
+it("lets an untouched or cleared replacement close, but protects a new value", async () => {
+  const user = userEvent.setup();
+  renderInTabs();
+  const memory = screen.getByRole("tab", { name: "Memory" });
+  await replaceSaved(user);
+  await user.click(memory);
+  expect(memory).toHaveAttribute("aria-selected", "true");
+
+  await user.click(screen.getByRole("tab", { name: "Settings" }));
+  await replaceSaved(user);
+  const value = screen.getByLabelText("Value of SAVED_KEY");
+  await user.type(value, "new");
+  await user.click(memory);
+  await user.click(await screen.findByRole("button", { name: "Keep editing" }));
+  expect(value).toHaveValue("new");
+  await user.clear(value);
+  await user.click(memory);
+  expect(memory).toHaveAttribute("aria-selected", "true");
+  expect(calls("agent_env_set")).toHaveLength(0);
+});
 
 it("blocks leaving Settings while the environment variables have unsaved edits", async () => {
   native.invoke
@@ -380,9 +352,14 @@ it("blocks leaving Settings while the environment variables have unsaved edits",
     );
   const user = userEvent.setup();
   renderInTabs();
+  const memory = screen.getByRole("tab", { name: "Memory" });
+  await user.click(await screen.findByRole("button", { name: "Add variable" }));
+  await user.click(memory);
+  expect(memory).toHaveAttribute("aria-selected", "true");
+  await user.click(screen.getByRole("tab", { name: "Settings" }));
   await user.click(await screen.findByRole("button", { name: "Add variable" }));
   await user.type(screen.getByLabelText("Variable name"), "FOO");
-  await user.click(screen.getByRole("tab", { name: "Memory" }));
+  await user.click(memory);
   expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "Keep editing" }));
   expect(screen.getByLabelText("Variable name")).toHaveValue("FOO");
