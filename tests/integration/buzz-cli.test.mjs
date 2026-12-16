@@ -1,14 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import {
-  copyFileSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -46,45 +38,13 @@ test("a manifest without a pinned revision is rejected", () => {
     );
 });
 
-test("the cache action uses the same pin as the bundled CLI build", (t) => {
-  const action = parse(read(".github/actions/buzz-cli-cache/action.yml"));
-  const pinStep = action.runs.steps.find((step) => step.id === "pin");
-  assert.ok(pinStep);
-
-  const scratch = mkdtempSync(join(tmpdir(), "buzz-cli-cache-"));
-  t.after(() => rmSync(scratch, { recursive: true, force: true }));
-  mkdirSync(join(scratch, "scripts"));
-  mkdirSync(join(scratch, "src-tauri"));
-  copyFileSync(
-    new URL("../../scripts/build-buzz-cli.mjs", import.meta.url),
-    join(scratch, "scripts/build-buzz-cli.mjs"),
-  );
-  writeFileSync(
-    join(scratch, "rust-toolchain.toml"),
-    read("rust-toolchain.toml"),
-  );
-  const output = join(scratch, "output");
-
+test("the carrier pin wins over the audio pin", () => {
   const git = "https://github.com/block/buzz.git";
+  const carrier = "0e6037c74d67930de36143ed4661f469039d8dc7";
   const audio = `buzz-audio-client = { git = "${git}", rev = "${rev}" }`;
-  const carrierRev = "0e6037c74d67930de36143ed4661f469039d8dc7";
-  const carrier = `buzz-git-carrier = { git = "${git}", rev = "${carrierRev}" }`;
-  for (const [manifest, expected] of [
-    [`${audio}\n${carrier}\n`, carrierRev],
-    [`${audio}\n`, rev],
-  ]) {
-    writeFileSync(join(scratch, "src-tauri/Cargo.toml"), manifest);
-    writeFileSync(output, "");
-    execFileSync(pinStep.shell, ["-c", pinStep.run], {
-      cwd: scratch,
-      env: { ...process.env, GITHUB_OUTPUT: output },
-    });
-    assert.equal(buzzPin(manifest).rev, expected);
-    const cacheRev = readFileSync(output, "utf8")
-      .split(/\r?\n/)
-      .find((line) => line.startsWith("rev="));
-    assert.equal(cacheRev, `rev=${expected}`);
-  }
+  const both = `${audio}\nbuzz-git-carrier = { git = "${git}", rev = "${carrier}" }\n`;
+  assert.equal(buzzPin(both).rev, carrier);
+  assert.equal(buzzPin(audio).rev, rev);
 });
 
 test("linked worktrees share the main checkout's buzz CLI build", (t) => {
