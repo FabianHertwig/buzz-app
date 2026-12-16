@@ -199,8 +199,19 @@ export function carryHeldDraft(scope: string, from: string, to: string) {
   const held = mentionDraft(stored);
   if (!untouched(held)) {
     const saved = mentionDraft(readView<unknown>(scope, to, ""));
-    if (!writeView(scope, to, untouched(saved) ? stored : append(saved, held)))
-      return false;
+    const empty = untouched(saved);
+    // A file-only draft can have a saved audience or predate tracking.
+    let next = stored;
+    if (
+      !empty ||
+      saved.privateReaders ||
+      readView<unknown[]>(scope, `${to}:files`, [])?.length
+    ) {
+      const merged = empty ? held : append(saved, held);
+      const readers = commonReaders(saved.privateReaders, held.privateReaders);
+      next = readers ? { ...merged, privateReaders: readers } : merged;
+    }
+    if (!writeView(scope, to, next)) return false;
   }
   try {
     clearView(scope, from);
@@ -208,6 +219,19 @@ export function carryHeldDraft(scope: string, from: string, to: string) {
     // Storage that cannot clear keeps the held text; the draft already has it.
   }
   return true;
+}
+
+// Both parts must have been written for a reader. A missing snapshot
+// on either part leaves the combined audience unknown.
+function commonReaders(
+  a: MentionDraft["privateReaders"],
+  b: MentionDraft["privateReaders"],
+) {
+  if (!a || !b) return a || b ? [] : undefined;
+  if (a === "public") return b;
+  if (b === "public") return a;
+  const readers = new Set(b);
+  return a.filter((key) => readers.has(key));
 }
 
 function append(saved: MentionDraft, held: MentionDraft): MentionDraft {

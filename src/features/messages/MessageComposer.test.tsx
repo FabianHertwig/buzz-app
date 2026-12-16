@@ -1077,6 +1077,42 @@ it("carries a held edit not yet saved to the target confirmed in the same render
   expect(tool()).toHaveAttribute("data-held", "false");
 });
 
+it.each(["saved", "held"])(
+  "protects the narrower %s audience when a workspace releases text",
+  async (part) => {
+    const h = mount();
+    const narrow = [first.pubkey];
+    const wide = [...narrow, second.pubkey];
+    const chat = {
+      id: "channel",
+      name: "General",
+      channelType: "stream" as const,
+      visibility: "private" as const,
+      members: part === "saved" ? narrow : wide,
+    };
+    const list = { status: "ready" as const, channels: [chat] };
+    h.retarget({
+      session: {
+        ...h.session,
+        channels: { ...h.session.channels, list: () => list },
+      },
+    });
+    h.holdReplies(false);
+    h.fill("Original");
+    chat.members = part === "held" ? narrow : wide;
+    h.holdReplies(true);
+    h.fill("While held");
+    chat.members = wide;
+    h.holdReplies(false);
+    expect(h.input()).toHaveValue("Original\n\nWhile held");
+    h.submit();
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent(
+      "More people",
+    );
+    expect(h.messages.send).not.toHaveBeenCalled();
+  },
+);
+
 it("keeps held text in its editor until the release can move it", () => {
   const c = mount();
   c.holdReplies(true);

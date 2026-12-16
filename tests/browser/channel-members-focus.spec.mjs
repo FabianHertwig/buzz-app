@@ -2131,7 +2131,7 @@ test("Solo adds an agent with pointer or Enter and retains the search focus", as
     await expect(search).toHaveAccessibleDescription("");
     const add = dialog.getByRole("button", { name: /Add Morgan/ });
     await expect(add).toHaveCount(0);
-    await expect(dialog).toHaveAccessibleDescription("");
+    await expect(dialog).toHaveAccessibleDescription("Design");
     await search.fill("Morgan");
     await expect(add).toBeEnabled();
     await expect(

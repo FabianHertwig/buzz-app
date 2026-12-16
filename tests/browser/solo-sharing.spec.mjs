@@ -554,7 +554,10 @@ test.describe("View only channel share", () => {
         "data-color-mode",
         mode,
       );
-      await expect(input).toBeVisible();
+      // The draft can render from cache before the signed audience arrives.
+      await expect(
+        page.getByRole("button", { name: /^Public chat\. .* Share$/ }),
+      ).toBeVisible();
       await send.click();
       await expect(confirmation).toContainText(
         "full history, Canvas, workspace folders, and agent instructions",

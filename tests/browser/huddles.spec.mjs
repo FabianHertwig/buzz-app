@@ -849,7 +849,11 @@ test("detached regular composer keeps failed drafts, uploads real file bytes and
     const key = `buzz-view.v1:${JSON.stringify([scope, "draft:00000000-0000-4000-8000-000000000002"])}`;
     localStorage.setItem(
       key,
-      JSON.stringify({ text: "Draft from the main panel", recipients: [] }),
+      JSON.stringify({
+        text: "Draft from the main panel",
+        recipients: [],
+        privateReaders: ["ab".repeat(32), "cd".repeat(32)],
+      }),
     );
   });
   await page.goto(`${origin}/tests/fixtures/huddles.html?chrome`);
