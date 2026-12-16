@@ -137,15 +137,14 @@ export function MessageLinkCards({
 
 /** A click on the card's own surface opens it; one on a link, button or
  * other control inside the body, or one that ends a text selection, does
- * not. */
+ * not. Controls around the card, such as a focusable timeline scroller,
+ * don't count. */
 function opensCard(event: MouseEvent<HTMLElement>) {
   const target = event.target as Element;
-  if (
-    target.closest(
-      "a, button, input, select, textarea, summary, [role='button'], [role='link'], [tabindex]",
-    )
-  )
-    return false;
+  const control = target.closest(
+    "a, button, input, select, textarea, summary, [role='button'], [role='link'], [tabindex]",
+  );
+  if (control && event.currentTarget.contains(control)) return false;
   const selection = event.currentTarget.ownerDocument.getSelection();
   return !(
     selection &&

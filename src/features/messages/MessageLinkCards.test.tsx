@@ -141,14 +141,19 @@ it("shows each linked message as a card that opens its link", () => {
     [id(1)]: "Ship **it** at [the docs](https://example.com/docs)",
   });
   const onOpenLink = vi.fn(() => true);
+  // Timelines are focusable scrollers; a control around the card must not
+  // stop its surface from opening it.
   render(
-    <MessageLinkCards
-      urls={[link(1)]}
-      session={session}
-      scope="community"
-      onOpenLink={onOpenLink}
-      renderMessage={markdown(onOpenLink)}
-    />,
+    // biome-ignore lint/a11y/noNoninteractiveTabindex: Stands in for the focusable timeline scroller.
+    <section aria-label="Messages" tabIndex={0}>
+      <MessageLinkCards
+        urls={[link(1)]}
+        session={session}
+        scope="community"
+        onOpenLink={onOpenLink}
+        renderMessage={markdown(onOpenLink)}
+      />
+    </section>,
   );
   const [card] = cards();
   if (!card) throw new Error("no card");
