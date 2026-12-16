@@ -105,8 +105,10 @@ import { createActivityUnread } from "./activity-unread";
 import { bindRelayActivity } from "./activity-binding";
 import {
   createShadowComparer,
+  emptyShadowSummary,
   type ShadowMember,
   type ShadowBadgeGates,
+  type ShadowReportRegistry,
 } from "./activity-shadow";
 import { viewerMember } from "./membership";
 import type { SnapshotRead } from "../agents/agent-config-artifacts";
@@ -321,6 +323,8 @@ export function createRelaySession(
     /** Conversations plugins made quiet for agents, read for this session's
      * viewer and community. */
     quietAgents?: QuietAgentRegistry;
+    /** Host-side registry collecting this session's unread shadow report. */
+    shadowReports?: ShadowReportRegistry;
     /** Notification gates (e.g. Focus) matching `observeCommunityUnread` badge filtering. */
     badgeGates?: ShadowBadgeGates;
   } = {},
@@ -4868,9 +4872,54 @@ export function createRelaySession(
             : {}),
         })
       : undefined;
+  const stopShadowReport =
+    transport && activityMode !== "off" && options.shadowReports
+      ? options.shadowReports.register(
+          relayActivity && shadowComparer
+            ? {
+                snapshot: () => ({
+                  mode: activityMode,
+                  relay: relayActivity.relayStatus,
+                  carryover: relayActivity.isCarried ? "done" : "held",
+                  summary: shadowComparer.snapshot(),
+                }),
+                subscribe: (listener) => {
+                  let lastStatus = relayActivity.relayStatus;
+                  let lastCarried = relayActivity.isCarried;
+                  const stopStore = relayActivity.subscribe(() => {
+                    const nextStatus = relayActivity.relayStatus;
+                    const nextCarried = relayActivity.isCarried;
+                    if (
+                      nextStatus === lastStatus &&
+                      nextCarried === lastCarried
+                    )
+                      return;
+                    lastStatus = nextStatus;
+                    lastCarried = nextCarried;
+                    listener();
+                  });
+                  const stopComparer = shadowComparer.subscribe(listener);
+                  return () => {
+                    stopStore();
+                    stopComparer();
+                  };
+                },
+              }
+            : {
+                snapshot: () => ({
+                  mode: activityMode,
+                  relay: "unsupported",
+                  carryover: "held",
+                  summary: emptyShadowSummary(),
+                }),
+                subscribe: () => () => {},
+              },
+        )
+      : undefined;
   lifetime.signal.addEventListener(
     "abort",
     () => {
+      stopShadowReport?.();
       shadowComparer?.dispose();
       relayBinding?.dispose();
     },

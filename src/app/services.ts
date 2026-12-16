@@ -35,7 +35,7 @@ import {
   resolveCommunity,
 } from "../features/communities/destination";
 import { NotificationsService } from "../features/notifications/service";
-import { UnreadService } from "../features/relay/unread-service";
+import { provideUnread } from "../features/relay/unread-service";
 import {
   bindMessageNotifications,
   notificationAuthorized,
@@ -157,7 +157,7 @@ export function createServices() {
   const settingsCards = new SettingsCardsService(ctx);
   const identityNames = new IdentityNamesService(ctx, localAgents.agents);
   const identity = nativeIdentityEnabled() ? createIdentity() : undefined;
-  const unread = new UnreadService(ctx);
+  const unread = provideUnread(ctx);
   let notificationsRef: NotificationsService | undefined;
   const pendingGateListeners = new Map<
     () => void,
@@ -193,6 +193,7 @@ export function createServices() {
     identity ? verifyNativeStored : undefined,
     identity ? askAgain : undefined,
     unread.quietAgents,
+    unread.shadowReports,
     unreadGates,
   );
   const seen = new SeenService(
