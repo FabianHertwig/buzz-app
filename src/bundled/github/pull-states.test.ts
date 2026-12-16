@@ -1069,7 +1069,9 @@ it("keeps what a timed-out refresh read, and marks what it could not", async () 
 
 /** A pull request as the store's query answers for it with `gh`, at every
  * level: its head and checks, feedback ids, and what the panel reads. */
-type Check = { name: string; status: string; conclusion: string | null };
+type Check =
+  | { name: string; status: string; conclusion: string | null }
+  | { __typename: "StatusContext"; context: string; state: string };
 const full = ({
   comments = ["I1"],
   checks = [
@@ -1097,10 +1099,11 @@ const full = ({
               state: rollupState,
               contexts: {
                 totalCount: total ?? checks.length,
-                nodes: checks.map((check) => ({
-                  __typename: "CheckRun",
-                  ...check,
-                })),
+                nodes: checks.map((check) =>
+                  "__typename" in check
+                    ? check
+                    : { __typename: "CheckRun", ...check },
+                ),
               },
             },
           },
@@ -1232,6 +1235,119 @@ it("tells a check still runs after another failed, and when none does", async ()
     running: true,
   });
   expect(await read(full())).toMatchObject({ settled: true, running: false });
+});
+
+it("marks passive waiting only once active checks finish with complete contexts, and notifies listeners when it changes", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const gate = {
+    __typename: "StatusContext" as const,
+    context: "review-gate",
+    state: "PENDING",
+  };
+  let current = full({
+    rollupState: "PENDING",
+    checks: [{ name: "e2e", status: "IN_PROGRESS", conclusion: null }, gate],
+  });
+  const gh = ghFor(() => ({ r0: current }));
+  const states = createPullStates(gh);
+  const changed = vi.fn();
+  const unwatch = states.watch(pull, changed);
+  try {
+    await vi.waitFor(() => expect(states.get(pull)).toBeDefined());
+    expect(states.get(pull)).toMatchObject({
+      settled: false,
+      running: true,
+      pendingChecks: ["e2e", "review-gate"],
+    });
+    expect(states.get(pull)).not.toHaveProperty("waiting");
+    expect(changed).toHaveBeenCalledTimes(1);
+
+    // Completing active checks while the passive StatusContext stays pending
+    // keeps running: true, switches waiting: true, and notifies watchers.
+    current = full({
+      rollupState: "PENDING",
+      checks: [
+        { name: "e2e", status: "COMPLETED", conclusion: "SUCCESS" },
+        gate,
+      ],
+    });
+    await vi.advanceTimersByTimeAsync(PULL_REFRESH_MS);
+    expect(states.get(pull)).toMatchObject({
+      settled: false,
+      running: true,
+      waiting: true,
+      pendingChecks: ["review-gate"],
+    });
+    expect(changed).toHaveBeenCalledTimes(2);
+
+    // Passive checks alone (0 finished), incomplete context pages, or queued
+    // CheckRuns do not count as waiting; passive WAITING CheckRuns do; once
+    // everything completes, waiting ends.
+    const { state: waitingCheckRun } = await createPullStates(
+      ghFor(() => ({
+        r0: full({
+          rollupState: "PENDING",
+          checks: [
+            { name: "e2e", status: "COMPLETED", conclusion: "SUCCESS" },
+            { name: "deploy", status: "WAITING", conclusion: null },
+          ],
+        }),
+      })),
+    ).read(pull, { maxAge: 0 });
+    expect(waitingCheckRun).toMatchObject({
+      settled: false,
+      running: true,
+      waiting: true,
+      pendingChecks: ["deploy"],
+    });
+
+    for (const notWaiting of [
+      full({ rollupState: "PENDING", checks: [gate] }),
+      full({
+        rollupState: "PENDING",
+        total: 3,
+        checks: [
+          { name: "e2e", status: "COMPLETED", conclusion: "SUCCESS" },
+          gate,
+        ],
+      }),
+      full({
+        rollupState: "PENDING",
+        checks: [
+          { name: "e2e", status: "COMPLETED", conclusion: "SUCCESS" },
+          { name: "lint", status: "QUEUED", conclusion: null },
+          gate,
+        ],
+      }),
+    ]) {
+      const { state } = await createPullStates(
+        ghFor(() => ({ r0: notWaiting })),
+      ).read(pull, { maxAge: 0 });
+      expect(state).toMatchObject({ settled: false, running: true });
+      expect(state).not.toHaveProperty("waiting");
+    }
+
+    const { state: done } = await createPullStates(
+      ghFor(() => ({
+        r0: full({
+          rollupState: "SUCCESS",
+          checks: [
+            { name: "e2e", status: "COMPLETED", conclusion: "SUCCESS" },
+            {
+              __typename: "StatusContext" as const,
+              context: "review-gate",
+              state: "SUCCESS",
+            },
+          ],
+        }),
+      })),
+    ).read(pull, { maxAge: 0 });
+    expect(done).toMatchObject({ settled: true, running: false });
+    expect(done).not.toHaveProperty("waiting");
+    expect(done).not.toHaveProperty("pendingChecks");
+  } finally {
+    unwatch();
+  }
 });
 
 it("reads how far a followed pull request is on its way to merging", async () => {

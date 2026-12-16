@@ -211,3 +211,46 @@ it("gives what the panel shows with details, from the panel's read when it has o
   expect(JSON.parse(String(await call({ url })))).not.toHaveProperty("details");
   unwatch();
 });
+
+it("lists pending check names when checks are still waiting", async () => {
+  const { call } = setup((async () => ({
+    r0: {
+      pullRequest: {
+        ...answer.r0.pullRequest,
+        mergeStateStatus: "BLOCKED",
+        commits: {
+          nodes: [
+            {
+              commit: {
+                statusCheckRollup: {
+                  state: "PENDING",
+                  contexts: {
+                    totalCount: 2,
+                    nodes: [
+                      {
+                        __typename: "CheckRun",
+                        name: "unit",
+                        status: "COMPLETED",
+                        conclusion: "SUCCESS",
+                      },
+                      {
+                        __typename: "StatusContext",
+                        context: "review-gate",
+                        state: "PENDING",
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          ],
+        },
+      },
+    },
+  })) as unknown as GitHubCli);
+  expect(JSON.parse(String(await call({ url })))).toMatchObject({
+    checks: "pending",
+    settled: false,
+    pending: ["review-gate"],
+  });
+});

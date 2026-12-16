@@ -11,9 +11,10 @@ export type PullStateDetails = Readonly<Record<string, unknown>>;
 /** A pull request's state, as `github_pr_state` gives it. */
 export type PullStateReport = Readonly<{
   state: PullState["state"];
-  /** These five come with a read made with `gh`. */
+  /** These six come with a read made with `gh`. */
   checks?: "success" | "failure" | "pending" | "none";
   failed?: readonly string[] | undefined;
+  pending?: readonly string[] | undefined;
   settled?: boolean | undefined;
   conflicts?: boolean | undefined;
   head?: string;
@@ -85,6 +86,9 @@ export function pullStateReport(
       ? {
           checks: state.checks ?? "none",
           failed: state.failed && [...state.failed],
+          ...(state.pendingChecks?.length
+            ? { pending: [...state.pendingChecks] }
+            : {}),
           settled: state.settled,
           conflicts: state.conflicts,
           head: state.head,

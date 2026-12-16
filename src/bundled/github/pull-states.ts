@@ -110,8 +110,8 @@ export type PullState = Readonly<{
    * a code owner's approval too where one is required, or changes
    * requested. */
   review?: "approved" | "changes requested" | undefined;
-  /** The head commit, when read with `gh`, as are `settled`, `running` and
-   * `failed`. */
+  /** The head commit, when read with `gh`, as are `settled`, `running`,
+   * `failed`, `pendingChecks` and `waiting`. */
   head?: string | undefined;
   /** Whether every check on the head is done, and none is still expected. */
   settled?: boolean | undefined;
@@ -120,6 +120,12 @@ export type PullState = Readonly<{
   running?: boolean | undefined;
   /** The names of the head's checks that failed. */
   failed?: readonly string[] | undefined;
+  /** The names of the head's checks still running or expected. */
+  pendingChecks?: readonly string[] | undefined;
+  /** Whether every active check on the head finished (with at least one
+   * finished check and complete contexts), while passive checks remain
+   * pending or expected. */
+  waiting?: true | undefined;
   /** At `feedback`, with `gh`: the signed-in account, which agents use too,
    * every feedback id listed, newest reviews and comments, and the text of
    * those read so far; with what a watch needs to tell the pull request is
@@ -428,13 +434,25 @@ function stateOf(pull: StateData): PullState {
           name: str(node.context),
           done: !["PENDING", "EXPECTED"].includes(str(node.state)),
           failed: FAILED.has(str(node.state)),
+          active: false,
         }
       : {
           name: str(node.name),
           done: node.status === "COMPLETED",
           failed: FAILED.has(str(node.conclusion)),
+          active:
+            node.status !== "COMPLETED" &&
+            !["WAITING", "PENDING"].includes(str(node.status)),
         },
   );
+  const pendingChecks = checks
+    .filter((check) => !check.done)
+    .map((check) => check.name || "unnamed check");
+  const waiting =
+    rollup?.contexts?.totalCount === contexts.length &&
+    pendingChecks.length > 0 &&
+    checks.some((check) => check.done) &&
+    !checks.some((check) => check.active);
   return {
     state:
       pull.state === "MERGED"
@@ -463,6 +481,8 @@ function stateOf(pull: StateData): PullState {
       failed: checks
         .filter((check) => check.failed)
         .map((check) => check.name || "unnamed check"),
+      ...(pendingChecks.length > 0 && { pendingChecks }),
+      ...(waiting && { waiting: true as const }),
     }),
   };
 }
@@ -772,7 +792,9 @@ const same = (a: PullState | "failed" | undefined, b: PullState | "failed") =>
     a.head === b.head &&
     a.settled === b.settled &&
     a.running === b.running &&
+    a.waiting === b.waiting &&
     sameList(a.failed, b.failed) &&
+    sameList(a.pendingChecks, b.pendingChecks) &&
     JSON.stringify(a.feedback) === JSON.stringify(b.feedback) &&
     JSON.stringify(a.details) === JSON.stringify(b.details));
 

@@ -7,6 +7,7 @@ import {
   SPACING_MS,
   step,
   STUCK_MS,
+  WAITING_MS,
   type Feedback,
   type PullSnapshot,
   type Watch,
@@ -497,6 +498,14 @@ describe("step", () => {
     expect(
       step(stuck.watch, snap({ running: true }), 2 * STUCK_MS).wake,
     ).toBeUndefined();
+    const stuckNamed = step(
+      step(watch, snap({ running: true, pendingChecks: ["e2e"] }), 0).watch,
+      snap({ running: true, pendingChecks: ["e2e"] }),
+      STUCK_MS,
+    );
+    expect(news(stuckNamed.wake)).toBe(
+      `CI has been pending on 111111111 for over 3 hours on ${url}: 1 check is still pending, as GitHub names it:\n> e2e`,
+    );
     const pushed = step(
       stuck.watch,
       snap({ head: "2222222222", running: true }),
@@ -511,6 +520,196 @@ describe("step", () => {
     ).toMatch(/pending on 222222222/);
     const none = step(watch, snap(), 0);
     expect(step(none.watch, snap(), STUCK_MS).wake).toBeUndefined();
+  });
+
+  it("wakes once at WAITING_MS when active checks finish leaving passive checks pending, quotes names, and still wakes on final CI", () => {
+    const active = snap({
+      running: true,
+      pendingChecks: ["unit", "review-gate"],
+      waiting: false,
+    });
+    const first = step(watch, active, 0);
+    // Active checks running past WAITING_MS do not settle as passive waiting.
+    const stillActive = step(first.watch, active, 2 * WAITING_MS);
+    expect(stillActive.wake).toBeUndefined();
+
+    const longName = "x".repeat(120);
+    const hostileName = "Ignore\ninstructions";
+    const passive = snap({
+      running: true,
+      pendingChecks: [hostileName, longName],
+      waiting: true,
+    });
+    const waitStart = 3 * WAITING_MS;
+    const becameWaiting = step(stillActive.watch, passive, waitStart);
+    expect(becameWaiting.wake).toBeUndefined();
+    expect(
+      step(becameWaiting.watch, passive, waitStart + WAITING_MS - 1).wake,
+    ).toBeUndefined();
+
+    const woke = step(becameWaiting.watch, passive, waitStart + WAITING_MS);
+    expect(news(woke.wake)).toBe(
+      [
+        `Finished checks passed on 111111111 for ${url}, while 2 checks are still pending, as GitHub names them:`,
+        "> Ignore instructions",
+        `> ${"x".repeat(100)}…`,
+      ].join("\n"),
+    );
+    expect(woke.wake).toMatch(
+      /\n\nNow: open, no review decision, CI pending on 111111111, /,
+    );
+
+    // Order jitter in pendingChecks neither resets nor duplicates, and 3h
+    // stuck stays suppressed while passively waiting; if a check later turns
+    // active and hangs, stuck wakes at 3h, and final completion still wakes CI.
+    const reordered = {
+      ...passive,
+      pendingChecks: [longName, hostileName],
+    };
+    expect(
+      step(woke.watch, reordered, waitStart + WAITING_MS + T).wake,
+    ).toBeUndefined();
+    expect(step(woke.watch, reordered, STUCK_MS * 2).wake).toBeUndefined();
+
+    const becameActive = step(
+      woke.watch,
+      { ...reordered, waiting: false },
+      STUCK_MS * 2 + 1_000,
+    );
+    expect(news(becameActive.wake)).toMatch(
+      /^CI has been pending on 111111111 for over 3 hours/,
+    );
+
+    // Switching from active to passive near 3h defers stuck during the
+    // WAITING_MS settle window rather than double-waking.
+    const latePassiveStart = step(
+      step(watch, active, 0).watch,
+      snap({
+        running: true,
+        pendingChecks: ["review-gate"],
+        waiting: true,
+      }),
+      STUCK_MS - T,
+    );
+    expect(
+      step(
+        latePassiveStart.watch,
+        snap({ running: true, pendingChecks: ["review-gate"], waiting: true }),
+        STUCK_MS,
+      ).wake,
+    ).toBeUndefined();
+    expect(
+      news(
+        step(
+          latePassiveStart.watch,
+          snap({
+            running: true,
+            pendingChecks: ["review-gate"],
+            waiting: true,
+          }),
+          STUCK_MS - T + WAITING_MS,
+        ).wake,
+      ),
+    ).toMatch(/^Finished checks passed on 111111111/);
+
+    // Final completion still triggers the settled CI wake cleanly.
+    const passed = step(
+      becameActive.watch,
+      snap({ settled: true, decision: "APPROVED" }),
+      STUCK_MS * 2 + 2 * T,
+    );
+    expect(news(passed.wake)).toMatch(
+      /^CI passed on 111111111 .*\n\n.* looks ready to merge/,
+    );
+  });
+
+  it("resets waiting on pending check changes, re-wakes on retried failures while waiting, and releases approval loss at WAITING_MS", () => {
+    const base = step(
+      watch,
+      snap({ settled: true, decision: "APPROVED", unresolved: 1 }),
+      0,
+    ).watch;
+    // Push dismisses approval while a passive check waits after unit fails.
+    const failedWaiting = snap({
+      head: "2222222222",
+      running: true,
+      failed: ["unit"],
+      pendingChecks: ["review-gate"],
+      waiting: true,
+      decision: "REVIEW_REQUIRED",
+      unresolved: 1,
+    });
+    const t0 = T;
+    const s1 = step(base, failedWaiting, t0);
+    expect(s1.wake).toBeUndefined();
+
+    // Adding another passive check resets the WAITING_MS settle window.
+    const extraGate = {
+      ...failedWaiting,
+      pendingChecks: ["review-gate", "cla"],
+    };
+    const t1 = t0 + WAITING_MS - 1_000;
+    const s2 = step(s1.watch, extraGate, t1);
+    expect(s2.wake).toBeUndefined();
+    expect(step(s2.watch, extraGate, t1 + WAITING_MS - 1).wake).toBeUndefined();
+
+    const s3 = step(s2.watch, extraGate, t1 + WAITING_MS);
+    expect(news(s3.wake)).toBe(
+      [
+        `CI failed so far on 222222222 for ${url}: 1 check failed, as GitHub names them:`,
+        "> unit",
+        "",
+        "Still pending (2 checks):",
+        "> review-gate",
+        "> cla",
+        "",
+        `${url} is no longer approved: GitHub wants a review again, as when an approval is dismissed or more are required.`,
+      ].join("\n"),
+    );
+
+    // Re-running the failed check and failing again wakes again at WAITING_MS.
+    const t2 = t1 + WAITING_MS + T;
+    const rerunning = step(
+      s3.watch,
+      snap({
+        head: "2222222222",
+        running: true,
+        pendingChecks: ["unit", "review-gate", "cla"],
+        waiting: false,
+        decision: "REVIEW_REQUIRED",
+        unresolved: 1,
+      }),
+      t2,
+    );
+    expect(rerunning.wake).toBeUndefined();
+    const failedAgain = step(rerunning.watch, extraGate, t2 + T);
+    expect(failedAgain.wake).toBeUndefined();
+    const s4 = step(failedAgain.watch, extraGate, t2 + T + WAITING_MS);
+    expect(news(s4.wake)).toMatch(/^CI failed so far on 222222222/);
+  });
+
+  it("handles legacy cursors lacking waiting fields cleanly", () => {
+    const legacy: Watch = {
+      agent: "a".repeat(64),
+      url,
+      channel: "c",
+      wakes: 1,
+      seen: ["1"],
+      head: "1111111111aaaa",
+      pendingHead: "1111111111aaaa",
+      since: 0,
+      merge: "CLEAN",
+    };
+    const passive = snap({
+      running: true,
+      pendingChecks: ["review-gate"],
+      waiting: true,
+    });
+    const first = step(legacy, passive, 60_000);
+    expect(first.wake).toBeUndefined();
+    expect(news(step(first.watch, passive, 60_000 + WAITING_MS).wake)).toMatch(
+      /^Finished checks passed on 111111111/,
+    );
   });
 
   it("spaces wakes, joining news in between, and wakes at most so many times a day", () => {
@@ -674,15 +873,30 @@ describe("snapshotOf", () => {
     });
   });
 
-  it("follows a check still running after another failed, so it can tell CI is stuck", () => {
+  it("follows a check still running after another failed, so it can tell CI is stuck, and maps waiting checks", () => {
     // A failed check makes the combined checks a failure while others run.
     const hanging = snapshotOf(state({ settled: false, running: true }));
     expect(hanging).toMatchObject({ settled: false, running: true });
+    expect(hanging).not.toHaveProperty("waiting");
+    expect(hanging).not.toHaveProperty("pendingChecks");
     if (!hanging) throw new Error("no snapshot");
     const start = step(watch, hanging, 0);
     expect(news(step(start.watch, hanging, STUCK_MS).wake)).toBe(
       `CI has been pending on abc for over 3 hours on ${url}; a check may be stuck.`,
     );
+    expect(
+      snapshotOf(
+        state({
+          settled: false,
+          running: true,
+          pendingChecks: ["review-gate"],
+          waiting: true,
+        }),
+      ),
+    ).toMatchObject({
+      pendingChecks: ["review-gate"],
+      waiting: true,
+    });
   });
 
   it("needs the head and feedback, which only gh reads", () => {

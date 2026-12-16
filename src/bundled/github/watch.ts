@@ -1,10 +1,10 @@
 // Pull request watches for agents: what one GitHub read says about a pull
 // request, and whether that is worth waking the agent that asked. Code decides,
-// not a model: CI finishing on the head commit, or stuck; new feedback; and
-// what nothing else would wake it for on the way to merging: conflicts, losing
-// its approval, a base to catch up with as the last thing in the way,
-// auto-merge turned off, and being ready to merge. Recovering on its own wakes
-// nothing.
+// not a model: CI finishing on the head commit, settling while passive checks
+// remain pending, or stuck; new feedback; and what nothing else would wake it
+// for on the way to merging: conflicts, losing its approval, a base to catch up
+// with as the last thing in the way, auto-merge turned off, and being ready to
+// merge. Recovering on its own wakes nothing.
 //
 // The wake is the plugin's (`ctx.agents.wake`), not a message: the agent is
 // told it is data. So it quotes what GitHub says, check names and comments,
@@ -29,6 +29,10 @@ export type PullSnapshot = Readonly<{
   running: boolean;
   /** The names of the head's checks that failed. */
   failed: readonly string[];
+  /** The names of the head's checks still running or expected. */
+  pendingChecks?: readonly string[] | undefined;
+  /** Whether active checks finished while passive checks remain pending. */
+  waiting?: boolean | undefined;
   /** The feedback listed, by id: what the watch has seen, and new feedback
    * whose text was read. */
   ids: readonly string[];
@@ -83,6 +87,12 @@ export type Watch = Readonly<{
   pendingHead?: string | undefined;
   since?: number | undefined;
   stuck?: string | undefined;
+  /** The head and pending checks that have stayed passively waiting since
+   * `waitingSince`, in ms. */
+  waitingKey?: string | undefined;
+  waitingSince?: number | undefined;
+  /** The head, result and pending checks already reported while waiting. */
+  reportedWaiting?: string | undefined;
   /** New feedback not yet sent, while more may follow. */
   pending?: readonly Feedback[] | undefined;
   /** When feedback last arrived, in ms. */
@@ -101,6 +111,8 @@ export const SPACING_MS = 5 * 60_000;
 /** A watch wakes its agent this many times a day at most. */
 export const DAILY_WAKES = 48;
 const DAY_MS = 24 * 60 * 60_000;
+/** Passive checks staying pending this long after active checks finish wake once. */
+export const WAITING_MS = 15 * 60_000;
 /** Checks pending this long on one head are stuck. */
 export const STUCK_MS = 3 * 60 * 60_000;
 /** Merge states in which GitHub can merge it once nothing else is in the
@@ -171,10 +183,21 @@ export function step(
   // Checks running again on the head it was told about.
   const rechecking = !snapshot.settled && prior.head === snapshot.head;
   const { decision } = snapshot;
-  const rerun =
+  const retried =
     rechecking &&
-    prior.reported === `${snapshot.head}:failed` &&
     (prior.failing ?? []).some((name) => !snapshot.failed.includes(name));
+  const rerun = retried && prior.reported === `${snapshot.head}:failed`;
+  const waitingRerun =
+    retried &&
+    !!prior.reportedWaiting?.startsWith(
+      `[${JSON.stringify(`${snapshot.head}:failed`)},`,
+    );
+  const pendingChecks = snapshot.pendingChecks ?? [];
+  const sortedPending = [...pendingChecks].sort();
+  const waitingKey =
+    !snapshot.settled && snapshot.waiting && pendingChecks.length > 0
+      ? JSON.stringify([snapshot.head, ...sortedPending])
+      : undefined;
   const next: Watch = {
     ...prior,
     // What this read returned, then the newest of the rest.
@@ -186,6 +209,7 @@ export function step(
     arrived: arrived.length ? now : watch.arrived,
     // A failure being run again is told again however it ends.
     reported: rerun ? `${snapshot.head}:rerun` : prior.reported,
+    reportedWaiting: rerun || waitingRerun ? undefined : prior.reportedWaiting,
     head: snapshot.head,
     // Recovering is not news, but going wrong again is.
     conflicted: prior.conflicted && merging.conflicted,
@@ -205,21 +229,32 @@ export function step(
       : pendingHead === prior.pendingHead
         ? prior.since
         : now,
+    waitingKey,
+    waitingSince: !waitingKey
+      ? undefined
+      : waitingKey === prior.waitingKey
+        ? (prior.waitingSince ?? now)
+        : now,
     woken: (prior.woken ?? []).filter((at) => now - at < DAY_MS),
   };
-  // Approval lost is told once checks are not running, so a push that
-  // dismisses stale approvals wakes once, with its CI result; checks pending
-  // long enough to be stuck no longer hold it. Changes requested forget it
-  // unannounced: that review comes as feedback.
-  const unapproved =
-    decision === "REVIEW_REQUIRED" &&
-    (!pendingHead || now - (next.since ?? now) >= STUCK_MS);
   // A failed head that turns green after a rerun is news too.
   const result = `${snapshot.head}:${snapshot.failed.length ? "failed" : "passed"}`;
+  const waitingReport = JSON.stringify([result, ...sortedPending]);
+  const waitingSettled =
+    !!waitingKey && now - (next.waitingSince ?? now) >= WAITING_MS;
+  // Approval lost is told once checks are not running, so a push that
+  // dismisses stale approvals wakes once, with its CI result; checks pending
+  // long enough to settle passive waits or be stuck no longer hold it.
+  // Changes requested forget it unannounced: that review comes as feedback.
+  const unapproved =
+    decision === "REVIEW_REQUIRED" &&
+    (!pendingHead || waitingSettled || now - (next.since ?? now) >= STUCK_MS);
   const news: News = {
     ci: snapshot.settled && result !== next.reported,
+    waiting: waitingSettled && next.reportedWaiting !== waitingReport,
     stuck:
       !!pendingHead &&
+      !waitingKey &&
       next.stuck !== pendingHead &&
       now - (next.since ?? now) >= STUCK_MS,
     conflicted: merging.conflicted && !next.conflicted,
@@ -247,7 +282,8 @@ export function step(
       pending: [],
       arrived: undefined,
       reported: news.ci ? result : next.reported,
-      failing: news.ci ? snapshot.failed : next.failing,
+      reportedWaiting: news.waiting ? waitingReport : next.reportedWaiting,
+      failing: news.ci || news.waiting ? snapshot.failed : next.failing,
       stuck: news.stuck ? pendingHead : next.stuck,
       // What it was told stays told while checks run again.
       conflicted: merging.conflicted || next.conflicted,
@@ -299,6 +335,7 @@ function progress(snapshot: PullSnapshot) {
 
 type News = Readonly<{
   ci: boolean;
+  waiting: boolean;
   stuck: boolean;
   conflicted: boolean;
   unapproved: boolean;
@@ -326,6 +363,22 @@ const quote = (text: string, indent = "") =>
 const onHead = (head: string) =>
   /^[0-9a-f]+$/i.test(head) ? `on ${head.slice(0, 9)} ` : "";
 
+function pushChecks(lines: string[], names: readonly string[]) {
+  for (const name of names.slice(0, CHECKS))
+    lines.push(quote(clip(name.replace(/\s+/g, " "), NAME_CHARS)));
+  if (names.length > CHECKS) lines.push(`and ${names.length - CHECKS} more`);
+}
+
+function stuckText(url: string, sha: string, pendingChecks: readonly string[]) {
+  const head = `CI has been pending ${sha}for over ${STUCK_MS / 3_600_000} hours on ${url}`;
+  if (!pendingChecks.length) return `${head}; a check may be stuck.`;
+  const lines = [
+    `${head}: ${plural(pendingChecks.length, "check is", "checks are")} still pending, as GitHub names ${pendingChecks.length === 1 ? "it" : "them"}:`,
+  ];
+  pushChecks(lines, pendingChecks);
+  return lines.join("\n");
+}
+
 function wakeText(
   url: string,
   snapshot: PullSnapshot,
@@ -334,21 +387,37 @@ function wakeText(
 ) {
   const lines: string[] = [];
   const sha = onHead(snapshot.head);
+  const pendingChecks = snapshot.pendingChecks ?? [];
   if (news.ci) {
     const { failed } = snapshot;
     if (failed.length) {
       lines.push(
         `CI failed ${sha}for ${url}: ${plural(failed.length, "check", "checks")} failed, as GitHub names them:`,
       );
-      for (const name of failed.slice(0, CHECKS))
-        lines.push(quote(clip(name.replace(/\s+/g, " "), NAME_CHARS)));
-      if (failed.length > CHECKS)
-        lines.push(`and ${failed.length - CHECKS} more`);
+      pushChecks(lines, failed);
     } else lines.push(`CI passed ${sha}for ${url}.`);
   }
+  if (news.waiting) {
+    const { failed } = snapshot;
+    if (failed.length) {
+      lines.push(
+        `CI failed so far ${sha}for ${url}: ${plural(failed.length, "check", "checks")} failed, as GitHub names them:`,
+      );
+      pushChecks(lines, failed);
+      lines.push(
+        "",
+        `Still pending (${plural(pendingChecks.length, "check", "checks")}):`,
+      );
+      pushChecks(lines, pendingChecks);
+    } else {
+      lines.push(
+        `Finished checks passed ${sha}for ${url}, while ${plural(pendingChecks.length, "check is", "checks are")} still pending, as GitHub names ${pendingChecks.length === 1 ? "it" : "them"}:`,
+      );
+      pushChecks(lines, pendingChecks);
+    }
+  }
   const merging = [
-    news.stuck &&
-      `CI has been pending ${sha}for over ${STUCK_MS / 3_600_000} hours on ${url}; a check may be stuck.`,
+    news.stuck && stuckText(url, sha, pendingChecks),
     news.conflicted &&
       `Merge conflicts on ${url}: it can't merge cleanly into its base.`,
     news.unapproved &&
@@ -474,6 +543,10 @@ export function snapshotOf(
     settled: !!state.settled,
     running: !!state.running,
     failed: state.failed ?? [],
+    ...(state.pendingChecks?.length
+      ? { pendingChecks: state.pendingChecks }
+      : {}),
+    ...(state.waiting && { waiting: true }),
     ids: seen
       ? feedback.ids.filter((id) => known.has(id) || read.has(id))
       : feedback.ids,
