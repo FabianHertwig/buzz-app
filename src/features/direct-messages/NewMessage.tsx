@@ -1029,20 +1029,22 @@ async function finish(
   }
   // Edited: other text, or files in this session, uploaded or not, that
   // are not the send's.
-  // Saved files count too: another window may have replaced them.
+  // Saved files count too: another window may have replaced them, and then
+  // its selection replaces this session's copy.
   const files = keptFiles(keeping, draftKey);
   const sent = imetaAttachments(current.attachments);
   const saved = readView<unknown>(scope, `${draftKey}:files`, []);
+  const live = sameFiles(files.snapshot(), sent);
+  const replaced = savedChoice(saved, sent) === "other";
   const edited =
     onlyAsSent &&
     (!sameDraft(
       mentionDraft(readView<unknown>(scope, draftKey, null)),
       current.draft,
     ) ||
-      !sameFiles(files.snapshot(), sent) ||
-      (Array.isArray(saved) &&
-        saved.length > 0 &&
-        !sameFiles(savedFiles(saved), sent)));
+      !live ||
+      replaced);
+  if (edited && live && replaced) adoptSaved(keeping, draftKey, saved);
   // Its files leave this session with their saved copy, before the
   // acknowledgement, so a failed one leaves neither to return.
   if (!edited) {
@@ -1082,6 +1084,23 @@ const savedFiles = (saved: unknown) =>
   (Array.isArray(saved) ? saved : []).map((uploaded) => ({
     uploaded: uploaded as UploadedAttachment,
   }));
+/** How saved files relate to a send's: its own, some of its own that a
+ * failed save left (or none), or another selection, which another window
+ * saved. */
+function savedChoice(saved: unknown, sent: readonly UploadedAttachment[]) {
+  const files = savedFiles(saved);
+  if (sameFiles(files, sent) || sameFiles(files, distinct(sent))) return "same";
+  const urls = new Set(sent.map((file) => file.url));
+  return files.every(({ uploaded }) => urls.has(uploaded?.url))
+    ? "partial"
+    : "other";
+}
+/** Drops this session's copy of the files at `key` for the selection
+ * another window saved there, so the next Send uses that selection. */
+function adoptSaved({ session, scope }: Keeping, key: string, saved: unknown) {
+  clearAttachmentDraft(session, `${scope}:${key}`);
+  writeView(scope, `${key}:files`, saved);
+}
 /** Whether two drafts say the same, chat links included. */
 const sameDraft = (a: MentionDraft, b: MentionDraft) =>
   JSON.stringify(mentionDraft(restoreChatLinks(a))) ===
@@ -1161,15 +1180,17 @@ function keepDraft(
   // Saved before anything here adds to them; another window may have
   // replaced them.
   const before = readView<unknown>(scope, `${own}:files`, null);
+  const replaced = savedChoice(before, uploads) === "other";
   if (
     (hasDraftContent(text) && !sameDraft(text, saved.draft)) ||
     (live.length > 0 && !sameFiles(live, uploads)) ||
-    (Array.isArray(before) &&
-      before.length > 0 &&
-      !sameFiles(savedFiles(before), uploads) &&
-      !sameFiles(savedFiles(before), distinct(uploads)))
-  )
+    replaced
+  ) {
+    // This session's copy of the send loses to the selection saved since.
+    if (replaced && live.length > 0 && sameFiles(live, uploads))
+      adoptSaved(keeping, own, before);
     return undefined;
+  }
   const kept: Kept = {};
   const added = !live.length;
   try {
