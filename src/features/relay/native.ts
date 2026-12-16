@@ -66,7 +66,7 @@ import { workflowHost, workflowRunsPath } from "../workflows/http";
 import { WORKFLOW_KINDS } from "../workflows/protocol";
 import { repoGitHost } from "../repos/git";
 
-import { OLD_EVENT_NOT_FOUND, PublishNotSent, PublishRejected } from "./outbox";
+import { confirmOldEvent, PublishNotSent, pastRelayAgeLimit } from "./outbox";
 
 import { readCoordinate, parseReadBlob } from "./read-state-model";
 import {
@@ -1228,24 +1228,8 @@ export async function connectNativeTransport(
         return writer.sign(event, signal);
       },
       async publish(event, signal) {
-        // The relay rejects old events before deduplication. An explicit retry
-        // can confirm the original ID, but must never silently re-date it.
-        if (event.created_at < Math.floor(Date.now() / 1000) - 15 * 60) {
-          const found = await transport.query(
-            [
-              {
-                kinds: [event.kind],
-                ids: [event.id],
-                authors: [event.pubkey],
-                limit: 1,
-                consistency: "strong",
-              },
-            ],
-            signal,
-          );
-          if (found.some((value) => value.id === event.id)) return "";
-          throw new PublishRejected(OLD_EVENT_NOT_FOUND);
-        }
+        if (pastRelayAgeLimit(event))
+          return confirmOldEvent(transport.query, event, signal);
         if (isAdminAddition(event, transport.viewer ?? ""))
           return (
             (await memberAdministrationWriter.publish(event, signal)) ?? ""

@@ -1405,6 +1405,13 @@ it("opens a new message to another person over a failed one, which keeps its dra
       readView(scope, `direct-message:draft:${people[0]?.pubkey}`, null),
     ).text,
   ).toBe("Failed");
+  // Reopened, the failed text stays with its own recipients.
+  cleanup();
+  t.mount();
+  expect(
+    await screen.findByRole("button", { name: "Remove Person 3" }),
+  ).toBeEnabled();
+  expect(screen.getByRole("textbox")).not.toHaveTextContent("Failed");
 });
 
 it("holds a choice made during a send until the send settles, keeping the send's recipients", async () => {

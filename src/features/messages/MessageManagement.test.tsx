@@ -38,6 +38,7 @@ import {
   OLD_EVENT_NOT_FOUND,
   PublishRejected,
   type OutboxStorage,
+  type OutboxRecovery,
   type OutgoingEvent,
 } from "../relay/outbox";
 import { EXPIRED_PIN_RECOVERY, UNSUPPORTED_PIN_RECOVERY } from "../relay/pins";
@@ -1272,12 +1273,19 @@ async function unsent(
   h: Awaited<ReturnType<typeof fixture>>,
   error: Error,
   delivery: "failed" | "unknown",
+  recovery?: OutboxRecovery,
 ) {
   fireEvent.keyDown(await screen.findByRole("menu"), { key: "Escape" });
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   let id = "";
   act(() => {
-    id = h.owner.session.messages.send("room", "Unsent message");
+    id = h.owner.session.messages.send(
+      "room",
+      "Unsent message",
+      [],
+      [],
+      recovery,
+    );
   });
   await waitFor(() => expect(h.publications).toHaveLength(1));
   await act(async () => h.publication(0).result.reject(error));
@@ -1474,101 +1482,115 @@ it.each(["archived", "left"] as const)(
 const tooOld =
   "This event is too old to retry and was not found on the relay. Check the conversation before sending it again.";
 
-it("removes an unconfirmed send whose retry is blocked from this device only, and a relay copy still appears", async () => {
-  let saved: readonly OutgoingEvent[] = [];
-  const viewer = keypair();
-  const storage = {
-    load: () => saved,
-    save(records: readonly OutgoingEvent[]) {
-      saved = records;
-    },
-  };
-  const h = await fixture(
-    true,
-    false,
-    false,
-    false,
-    false,
-    undefined,
-    false,
-    undefined,
-    "member",
-    { viewer, outboxStorage: storage },
-  );
-  const id = await unsent(h, new Error("Connection lost"), "unknown");
-  fireEvent.keyDown(await screen.findByRole("menu"), { key: "Escape" });
-  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-  // The connection returns after the relay's retry window has passed.
-  act(() => h.owner.session.outbox?.retry(id));
-  await waitFor(() => expect(h.publications).toHaveLength(2));
-  await act(async () =>
-    h.publication(1).result.reject(new PublishRejected(tooOld)),
-  );
-  const outgoing = () =>
-    h.owner.session.outbox?.snapshot().find((item) => item.event.id === id);
-  await waitFor(() =>
-    expect(outgoing()).toMatchObject({
-      delivery: "unknown",
-      error: `Retry blocked: ${tooOld}`,
-    }),
-  );
-  await waitFor(() =>
-    expect(saved).toContainEqual(
-      expect.objectContaining({
-        event: expect.objectContaining({ id }),
+it.each([undefined, { key: "direct-message:new", value: "{}" }])(
+  "removes an unconfirmed send whose retry is blocked from this device only, and a relay copy still appears (recovery %j)",
+  async (recovery) => {
+    let saved: readonly OutgoingEvent[] = [];
+    const viewer = keypair();
+    const storage = {
+      load: () => saved,
+      save(records: readonly OutgoingEvent[]) {
+        saved = records;
+      },
+    };
+    const h = await fixture(
+      true,
+      false,
+      false,
+      false,
+      false,
+      undefined,
+      false,
+      undefined,
+      "member",
+      { viewer, outboxStorage: storage },
+    );
+    const id = await unsent(
+      h,
+      new Error("Connection lost"),
+      "unknown",
+      recovery,
+    );
+    fireEvent.keyDown(await screen.findByRole("menu"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    // The connection returns after the relay's retry window has passed.
+    act(() => h.owner.session.outbox?.retry(id));
+    await waitFor(() => expect(h.publications).toHaveLength(2));
+    await act(async () =>
+      h.publication(1).result.reject(new PublishRejected(tooOld)),
+    );
+    const outgoing = () =>
+      h.owner.session.outbox?.snapshot().find((item) => item.event.id === id);
+    await waitFor(() =>
+      expect(outgoing()).toMatchObject({
         delivery: "unknown",
+        error: `Retry blocked: ${tooOld}`,
       }),
-    ),
-  );
-  const row = screen.getByText("Unsent message").parentElement;
-  assert.exists(row);
-  fireEvent.click(within(row).getByRole("button", { name: "Message actions" }));
-  const remove = await screen.findByRole("menuitem", {
-    name: "Remove from this device",
-  });
-  expect(screen.queryByRole("menuitem", { name: "Delete message" })).toBeNull();
-  expect(screen.queryByRole("menuitem", { name: "Edit message" })).toBeNull();
-  fireEvent.click(remove);
-  const confirmation = await screen.findByRole("alertdialog", {
-    name: "Remove message from this device?",
-  });
-  expect(confirmation).toHaveTextContent(
-    "Buzz couldn’t confirm whether this message was delivered. Removing it stops this device from sending it. If it was delivered, it stays in the conversation.",
-  );
-  fireEvent.click(within(confirmation).getByRole("button", { name: "Remove" }));
-  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
-  expect(screen.queryByText("Unsent message")).toBeNull();
-  expect(outgoing()).toBeUndefined();
-  expect(saved.some((item) => item.event.id === id)).toBe(false);
-  // Removal publishes nothing: no NIP-09 deletion and no further retry.
-  expect(h.publications).toHaveLength(2);
-  // The first attempt did reach the relay; its copy is the conversation's.
-  await act(async () => h.relayHas(h.publication(0).event));
-  await waitFor(() =>
+    );
+    await waitFor(() =>
+      expect(saved).toContainEqual(
+        expect.objectContaining({
+          event: expect.objectContaining({ id }),
+          delivery: "unknown",
+        }),
+      ),
+    );
+    const row = screen.getByText("Unsent message").parentElement;
+    assert.exists(row);
+    fireEvent.click(
+      within(row).getByRole("button", { name: "Message actions" }),
+    );
+    const remove = await screen.findByRole("menuitem", {
+      name: "Remove from this device",
+    });
     expect(
-      h.owner.session.channels
-        .window("room")
-        .rows.find((item) => item.id === id),
-    ).toMatchObject({ content: "Unsent message", delivery: undefined }),
-  );
-  cleanup();
-  const restarted = await fixture(
-    true,
-    false,
-    false,
-    false,
-    false,
-    undefined,
-    false,
-    undefined,
-    "member",
-    { viewer, outboxStorage: storage },
-  );
-  await restarted.owner.session.outbox?.ready();
-  expect(restarted.owner.session.outbox?.snapshot()).toEqual([]);
-  expect(screen.queryByText("Unsent message")).toBeNull();
-  expect(restarted.publications).toHaveLength(0);
-});
+      screen.queryByRole("menuitem", { name: "Delete message" }),
+    ).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Edit message" })).toBeNull();
+    fireEvent.click(remove);
+    const confirmation = await screen.findByRole("alertdialog", {
+      name: "Remove message from this device?",
+    });
+    expect(confirmation).toHaveTextContent(
+      "Buzz couldn’t confirm whether this message was delivered. Removing it stops this device from sending it. If it was delivered, it stays in the conversation.",
+    );
+    fireEvent.click(
+      within(confirmation).getByRole("button", { name: "Remove" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(screen.queryByText("Unsent message")).toBeNull();
+    expect(outgoing()).toBeUndefined();
+    expect(saved.some((item) => item.event.id === id)).toBe(false);
+    // Removal publishes nothing: no NIP-09 deletion and no further retry.
+    expect(h.publications).toHaveLength(2);
+    // The first attempt did reach the relay; its copy is the conversation's.
+    await act(async () => h.relayHas(h.publication(0).event));
+    await waitFor(() =>
+      expect(
+        h.owner.session.channels
+          .window("room")
+          .rows.find((item) => item.id === id),
+      ).toMatchObject({ content: "Unsent message", delivery: undefined }),
+    );
+    cleanup();
+    const restarted = await fixture(
+      true,
+      false,
+      false,
+      false,
+      false,
+      undefined,
+      false,
+      undefined,
+      "member",
+      { viewer, outboxStorage: storage },
+    );
+    await restarted.owner.session.outbox?.ready();
+    expect(restarted.owner.session.outbox?.snapshot()).toEqual([]);
+    expect(screen.queryByText("Unsent message")).toBeNull();
+    expect(restarted.publications).toHaveLength(0);
+  },
+);
 
 it("leaves an unconfirmed send whose recovery another surface owns to that surface", async () => {
   const viewer = keypair();

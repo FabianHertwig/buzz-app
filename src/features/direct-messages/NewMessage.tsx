@@ -23,7 +23,11 @@ import {
   useSyncExternalStore,
 } from "react";
 import { attachmentMessage, imetaAttachments } from "../relay/attachments";
-import type { Outbox, OutgoingEvent } from "../relay/outbox";
+import {
+  pastRelayAgeLimit,
+  type Outbox,
+  type OutgoingEvent,
+} from "../relay/outbox";
 import type { RelaySession } from "../relay/session";
 import type { ConversationExtensions } from "../conversation/contracts";
 import { DraftMentionRoster } from "../messages/draft-mention-roster";
@@ -36,7 +40,7 @@ import {
   type AttachmentDraft,
 } from "../messages/attachment-draft";
 import { MessageComposer } from "../messages/MessageComposer";
-import { TOO_OLD_TO_RETRY } from "../messages/delivery";
+import { TOO_OLD_TO_RETRY, tooOldToRetry } from "../messages/delivery";
 import {
   hasDraftContent,
   mentionDraft,
@@ -64,19 +68,11 @@ import type { PageNavigation } from "../navigation/service";
 import styles from "./NewMessage.module.css";
 
 const recoveryKey = "direct-message:new";
-/** The relay refuses an event older than this many seconds. */
-const RELAY_AGE_LIMIT = 15 * 60;
-/** Milliseconds until a held send that is not under way can no longer be
- * confirmed or sent with its id, zero once past; undefined while under way or
- * delivered. */
-function unresolvable(item: OutgoingEvent | undefined) {
-  if (item?.delivery !== "failed" && item?.delivery !== "unknown")
-    return undefined;
-  return Math.max(
-    0,
-    (item.event.created_at + RELAY_AGE_LIMIT) * 1000 - Date.now(),
-  );
-}
+/** An unconfirmed send whose host read it back and refused it as too old and
+ * not on the relay. It can never be confirmed or sent, so it holds nothing. */
+const releasable = (item: OutgoingEvent | undefined) =>
+  item?.recovery?.key === recoveryKey &&
+  tooOldToRetry({ delivery: item.delivery, deliveryError: item.error });
 /** Where the draft to `people` is kept, shown or not. A draft to nobody yet,
  * which only earlier builds saved, keeps the page's former single key. */
 const draftKeyFor = ([first, ...rest]: readonly Recipient[]) =>
@@ -312,7 +308,7 @@ export function NewMessage({
   const retiring = useRef<string | undefined>(undefined);
   const [busy, setBusy] = useState<"uploading" | "sending" | undefined>();
   const [error, setError] = useState("");
-  // A held send released while shown, now the draft it came from.
+  // The held send became the draft it came from.
   const [released, setReleased] = useState(false);
   const [uploadFailed, setUploadFailed] = useState(false);
   const [draftChannel] = useState(() => crypto.randomUUID());
@@ -345,37 +341,38 @@ export function NewMessage({
     pending && session.directMessages.delivery(pending.id) === "failed";
   const locked = !ready || !!busy || (!!pending && !failed);
   const keeping = { session, scope, channel: draftChannel };
-  const heldSend = pending
+  const refused = pending
     ? operations.find((item) => item.event.id === pending?.id)
     : undefined;
-  // A send shown here that outlives the relay's age limit is released then.
+  // A Retry the host refuses as too old and not found releases the send.
+  const releasing = useRef<string>(undefined);
   useEffect(() => {
-    const wait = unresolvable(heldSend);
-    if (!ready || busy || !outbox || !heldSend || wait === undefined) return;
-    const timer = setTimeout(() => {
-      try {
-        const saved = recovered([heldSend], session.viewer);
-        if (!saved) return;
-        void release(
-          { session, scope, channel: draftChannel },
-          outbox,
-          heldSend,
-          saved,
-        ).then(
-          () => {
-            // Only an unconfirmed send held the page; a failed one was editable.
-            if (heldSend.delivery !== "unknown") return;
-            setError("");
-            setReleased(true);
-          },
-          () => {},
-        );
-      } catch {
-        /* Readiness presents invalid recovery. */
-      }
-    }, wait);
-    return () => clearTimeout(timer);
-  }, [ready, busy, outbox, heldSend, session, scope, draftChannel]);
+    if (
+      !ready ||
+      busy ||
+      !outbox ||
+      !pending ||
+      !refused ||
+      !releasable(refused) ||
+      releasing.current === refused.event.id
+    )
+      return;
+    releasing.current = refused.event.id;
+    void release(
+      { session, scope, channel: draftChannel },
+      outbox,
+      refused,
+      pending,
+    ).then(
+      () => {
+        setError("");
+        setReleased(true);
+      },
+      () => {
+        releasing.current = undefined;
+      },
+    );
+  }, [ready, busy, outbox, pending, refused, session, scope, draftChannel]);
   // Attaching saves no text, so files alone get a record of their own, or
   // Drafts & sent would not list the draft.
   const addressed = draftFor.length > 0;
@@ -449,21 +446,50 @@ export function NewMessage({
         let saved =
           recovered(outbox?.snapshot() ?? [], session.viewer) ??
           initialLegacy.current;
-        const item = outbox
-          ?.snapshot()
-          .find((item) => item.event.id === saved?.id);
-        // A send that can no longer be confirmed or resent never holds the
-        // page: it becomes the draft to its recipients.
-        if (saved && outbox && item && unresolvable(item) === 0)
+        const held = () =>
+          outbox?.snapshot().find((item) => item.event.id === saved?.id);
+        // Past the relay's age limit a retry only reads the send back, so
+        // one attempt settles whether it was delivered.
+        const item = held();
+        if (
+          saved &&
+          item?.delivery === "unknown" &&
+          pastRelayAgeLimit(item.event) &&
+          !releasable(item)
+        ) {
+          const confirming = new AbortController();
+          attempt.current = confirming;
+          try {
+            await session.directMessages.delivered(
+              saved.id,
+              saved.channelId,
+              confirming.signal,
+            );
+            await finish(session, scope, saved, draftKeyFor(saved.people));
+            saved = undefined;
+            // The page opens on a new message, never on the one delivered.
+            setRecipients([]);
+            setDraftFor([]);
+          } catch {
+            /* Unanswered, it stays held; refused, it is released below. */
+          } finally {
+            if (attempt.current === confirming) attempt.current = null;
+          }
+          if (!active) return;
+        }
+        // A send that can never be confirmed or sent never holds the page.
+        const refused = held();
+        if (saved && outbox && refused && releasable(refused))
           try {
             await release(
               { session, scope, channel: draftChannel },
               outbox,
-              item,
+              refused,
               saved,
             );
             if (!active) return;
             saved = recovered(outbox.snapshot(), session.viewer);
+            setReleased(true);
           } catch {
             /* It stays held, with Retry. */
           }
@@ -484,9 +510,16 @@ export function NewMessage({
               );
           setRecipients(people);
           setDraftFor(owner);
+          // Only the send's own recipients fall back to its text.
           setRestoredDraft(
             editable
-              ? mentionDraft(readView(scope, draftKeyFor(owner), saved.draft))
+              ? mentionDraft(
+                  readView(
+                    scope,
+                    draftKeyFor(owner),
+                    keyFor(owner) === saved.recipients ? saved.draft : null,
+                  ),
+                )
               : saved.draft,
           );
         }
@@ -713,27 +746,7 @@ export function NewMessage({
         controller.signal,
       );
       controller.signal.throwIfAborted();
-      if (current.workspace) {
-        // Placement can recover through the sidebar without repeating delivery.
-        void session.sidebarPreferences
-          .assign(current.channelId, current.workspace)
-          .catch(() => {});
-      } else if (current.starred) {
-        void session.sidebarPreferences
-          .setStar(current.channelId, true)
-          .catch(() => {});
-      }
-      // Clear disposable views before releasing durable recovery. A failed clear
-      // retains the operation for confirmation-only retry, even across unmount.
-      clearView(
-        scope,
-        draftKey,
-        `${draftKey}:files`,
-        "direct-message:pending",
-        "direct-message:recipients",
-        NEW_MESSAGE_DRAFT_FOR,
-      );
-      await outbox?.acknowledge(current.id);
+      await finish(session, scope, current, draftKey);
       if (controller.signal.aborted) return;
       setLegacy(undefined);
       // The page can stay mounted (Settings open), so never leave the sent
@@ -977,24 +990,68 @@ function moveDraft(keeping: Keeping, from: string, to: string) {
   }
   clearView(scope, from);
 }
-/** Keeps a held send that can no longer be confirmed or resent as the draft
- * to its recipients, unless one is saved there, then removes it from the
- * outbox. Removal never unsends it: if it arrived, its DM still has it. */
+/** Completes a delivered send: files its DM, clears its draft views, then
+ * releases its durable recovery. A failed clear retains the operation for
+ * confirmation-only retry, even across unmount. */
+async function finish(
+  session: RelaySession,
+  scope: string,
+  current: Pending,
+  draftKey: string,
+) {
+  if (current.workspace) {
+    // Placement can recover through the sidebar without repeating delivery.
+    void session.sidebarPreferences
+      .assign(current.channelId, current.workspace)
+      .catch(() => {});
+  } else if (current.starred) {
+    void session.sidebarPreferences
+      .setStar(current.channelId, true)
+      .catch(() => {});
+  }
+  clearView(
+    scope,
+    draftKey,
+    `${draftKey}:files`,
+    "direct-message:pending",
+    "direct-message:recipients",
+    NEW_MESSAGE_DRAFT_FOR,
+  );
+  await session.outbox?.acknowledge(current.id);
+}
+/** Keeps a refused send as the draft to its recipients, unless they have
+ * one, then removes it from the outbox as its owner. Removal never unsends
+ * it: the relay has no copy to undo. When it is no longer this window's to
+ * release, or any step fails, nothing it wrote is left. */
 async function release(
   keeping: Keeping,
   outbox: Outbox,
   item: OutgoingEvent,
   saved: Pick<Pending, "draft" | "attachments"> & { people: Recipient[] },
 ) {
+  const { recovery } = item;
+  const shared = await outbox.recovery(recoveryKey);
+  if (!recovery || shared?.event.id !== item.event.id || !releasable(shared))
+    throw new Error("The message changed in another window.");
   const own = draftKeyFor(saved.people);
-  if (!written(keeping, own)) {
-    if (!writeView(keeping.scope, own, saved.draft))
-      throw new Error("The draft could not be kept.");
-    const files = keptFiles(keeping, own);
-    for (const upload of imetaAttachments(saved.attachments))
-      files.addUploaded(upload);
+  const undo = () => {
+    clearView(keeping.scope, own, `${own}:files`);
+    clearAttachmentDraft(keeping.session, `${keeping.scope}:${own}`);
+  };
+  const kept = !written(keeping, own);
+  try {
+    if (kept) {
+      const files = keptFiles(keeping, own);
+      for (const upload of imetaAttachments(saved.attachments))
+        files.addUploaded(upload);
+      if (!writeView(keeping.scope, own, saved.draft))
+        throw new Error("The draft could not be kept.");
+    }
+    await outbox.dismiss(item.event.id, recovery);
+  } catch (reason) {
+    if (kept) undo();
+    throw reason;
   }
-  if (item.recovery) await outbox.dismiss(item.event.id, item.recovery);
 }
 const empty: readonly never[] = [];
 const emptySnapshot = () => empty;

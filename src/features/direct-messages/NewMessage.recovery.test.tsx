@@ -499,7 +499,7 @@ it("lets a DM with an agent go once its unconfirmed first send is too old to ret
   );
 });
 
-it("frees New message on upgrade from a first send stuck too old to retry, keeping its text as a draft", async () => {
+it("frees New message on upgrade from a first send refused as too old, keeping its draft", async () => {
   const t = setup();
   t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
   const first = t.create();
@@ -512,7 +512,7 @@ it("frees New message on upgrade from a first send stuck too old to retry, keepi
   page.unmount();
   first.dispose();
   // What an install stuck before this fix keeps: an hour-old send whose every
-  // retry was refused as too old, and no saved draft beside it.
+  // retry the host refused as too old and not found, and its saved draft.
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(Date.now() + 60 * 60_000);
   await t.storage.save(
@@ -524,7 +524,6 @@ it("frees New message on upgrade from a first send stuck too old to retry, keepi
           : item,
       ),
   );
-  writeView(scope, `direct-message:draft:${other.pubkey}`, null);
   const owner = t.create();
   const fresh = t.mount(owner, undefined, undefined, { to: [], at: 1 });
   await waitFor(() =>
@@ -540,7 +539,7 @@ it("frees New message on upgrade from a first send stuck too old to retry, keepi
   t.mount(owner, undefined, undefined, { to: [other.pubkey], at: 2 });
   await waitFor(() =>
     expect(screen.getByRole("textbox")).toHaveTextContent(
-      "Durable first message",
+      /^Durable first message$/,
     ),
   );
   expect(screen.getByRole("button", { name: "Remove Avery" })).toBeEnabled();
@@ -550,6 +549,57 @@ it("frees New message on upgrade from a first send stuck too old to retry, keepi
     t.publish.mock.calls[0]?.[0].id,
   );
 });
+
+it.each([true, false])(
+  "settles an hour-old unconfirmed first send on opening by reading it back (on the relay: %s)",
+  async (stored) => {
+    const t = setup();
+    t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
+    const first = t.create();
+    const page = t.mount(first);
+    await t.compose();
+    await t.user.click(send());
+    await waitFor(() =>
+      expect(t.records().find((item) => item.recovery)?.delivery).toBe(
+        "unknown",
+      ),
+    );
+    const original = t.publish.mock.calls[0]?.[0];
+    assert.exists(original);
+    page.unmount();
+    first.dispose();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 60 * 60_000);
+    // Past the age limit the host only reads the event back.
+    if (stored) t.publish.mockResolvedValue();
+    else t.publish.mockRejectedValue(new PublishRejected(OLD_EVENT_NOT_FOUND));
+    t.mount(t.create());
+    await waitFor(() =>
+      expect(t.records().some((item) => item.recovery)).toBe(false),
+    );
+    expect(t.publish).toHaveBeenCalledTimes(2);
+    expect(t.publish.mock.calls[1]?.[0]).toEqual(original);
+    const draft = readView(scope, `direct-message:draft:${other.pubkey}`, null);
+    if (stored) {
+      // Delivered: it is never offered as a draft again.
+      await waitFor(() => expect(screen.getByRole("combobox")).toBeEnabled());
+      expect(
+        screen.queryByRole("button", { name: "Remove Avery" }),
+      ).not.toBeInTheDocument();
+      expect(screen.getByRole("textbox")).toHaveProperty("value", "");
+      expect(draft).toBeNull();
+      expect(t.onStarted).not.toHaveBeenCalled();
+    } else {
+      expect(
+        await screen.findByRole("button", { name: "Remove Avery" }),
+      ).toBeEnabled();
+      expect(screen.getByRole("textbox")).toHaveTextContent(
+        "Durable first message",
+      );
+      expect(screen.getByText(/too old to retry/)).toBeInTheDocument();
+    }
+  },
+);
 
 it("removing a failed operation in Diagnostics unlocks the preserved draft on reopening", async () => {
   const t = setup();

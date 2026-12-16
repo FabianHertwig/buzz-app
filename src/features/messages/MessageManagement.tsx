@@ -26,6 +26,7 @@ import { MenuItem, MenuIcon } from "../../shared/design-system/ui/Menu";
 import { useConversationPresentation } from "../conversation/ConversationPresentation";
 import { useAgentOwnerEvidence } from "../profiles/useAgentOwnerEvidence";
 import type { ChannelMessage } from "../relay/contracts";
+import { tooOldToRetry } from "./delivery";
 import { useListedChannel } from "../relay/listed-channel";
 import { headReadPending } from "../relay/live-recovery";
 import type { RelaySession } from "../relay/session";
@@ -258,7 +259,9 @@ const unsent = (row: ChannelMessage) =>
   row.delivery === "failed" || row.delivery === "unknown";
 
 /** An unconfirmed send may be discarded here only when no caller still owns its
- * recovery: a Solo follow-up's queue releases it once its record is gone. */
+ * recovery: a Solo follow-up's queue releases it once its record is gone. One
+ * refused as too old and not found can never be confirmed, so it is removed
+ * as its owner. */
 const discardable = (
   session: RelaySession,
   row: ChannelMessage,
@@ -268,6 +271,7 @@ const discardable = (
   item.delivery === row.delivery &&
   (row.delivery === "failed" ||
     !item.recovery ||
+    tooOldToRetry(row) ||
     followUpQueue(session).discardable(item));
 
 /** Recovery stays outside virtualized rows; each conversation has one edit destination. */
@@ -895,9 +899,12 @@ function DeleteMessageDialog({
             "This message’s delivery changed. Cancel to see its current status.",
           );
         setDiscarding(true);
-        await (unconfirmed && item?.recovery
+        await (unconfirmed && item?.recovery && !tooOldToRetry(row)
           ? followUpQueue(session).discard(row.id)
-          : session.outbox.dismiss(row.id));
+          : session.outbox.dismiss(
+              row.id,
+              tooOldToRetry(row) ? item?.recovery : undefined,
+            ));
         close();
       } else if (operationId) {
         session.outbox?.retry(operationId);

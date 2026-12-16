@@ -1,7 +1,12 @@
 import { isWorkflowOperation } from "../workflows/protocol";
 import { yieldToHost } from "./yield";
 import { getEventHash, type EventTemplate } from "nostr-tools";
-import { eventDto, type EventData, type RelayEvent } from "./events";
+import {
+  eventDto,
+  type EventData,
+  type ReadFilter,
+  type RelayEvent,
+} from "./events";
 import type { RelayWriter } from "./transport";
 import { ByteLru, byteSize, OUTBOX_INPUT_MAX_BYTES } from "./budget";
 import { createRelayProfiler, type RelayProfiler } from "./profiling";
@@ -323,6 +328,38 @@ export { browserOutboxStorage } from "./outbox-storage";
  * when the event cannot be read back. */
 export const OLD_EVENT_NOT_FOUND =
   "This event is too old to retry and was not found on the relay. Check the conversation before sending it again.";
+/** Whether the relay now refuses `event` as too old: it was signed more than
+ * 15 minutes ago. */
+export const pastRelayAgeLimit = ({
+  created_at,
+}: Pick<EventData, "created_at">) =>
+  created_at < Math.floor(Date.now() / 1000) - 15 * 60;
+/** The relay refuses old events before deduplication, so a host publishes
+ * one past its age limit only by reading the original back: an explicit
+ * retry can confirm it, but must never silently re-date it. */
+export async function confirmOldEvent(
+  query: (
+    filters: readonly ReadFilter[],
+    signal: AbortSignal,
+  ) => Promise<readonly RelayEvent[]>,
+  event: RelayEvent,
+  signal: AbortSignal,
+) {
+  const found = await query(
+    [
+      {
+        kinds: [event.kind],
+        ids: [event.id],
+        authors: [event.pubkey],
+        limit: 1,
+        consistency: "strong",
+      },
+    ],
+    signal,
+  );
+  if (found.some((value) => value.id === event.id)) return "";
+  throw new PublishRejected(OLD_EVENT_NOT_FOUND);
+}
 /** Why a waiting send stopped when an earlier attempt may have landed. */
 export const WAITED_TOO_LONG =
   "This message waited too long for the relay. Retry to check whether it was sent.";
@@ -944,9 +981,7 @@ export function createOutbox(
     // The relay refuses an event older than this. A waiting send's whole wait
     // ends there; past it, a retry is an ordinary send, which the desktop
     // host settles by reading the event back.
-    const tooOld = () =>
-      !!record &&
-      record.event.created_at < Math.floor(Date.now() / 1000) - 15 * 60;
+    const tooOld = () => !!record && pastRelayAgeLimit(record.event);
     const waits = !!record?.waits && !tooOld();
     // A waiting send starts without a slot and takes one to publish.
     if (closed || !attempt || attempt.controller || (!waits && inflight() >= 3))
