@@ -4389,12 +4389,22 @@ it("approval people show names when profiles exist and short keys when they don'
   const transfer = pendingCommand({
     id: "3b7d0a4f-5e3c-4e9a-9c65-4d8f2f3a1c33",
     kind: "community_transfer",
-    intent: { community_host: "c.example", new_owner: owner },
+    intent: {
+      community_id: "c",
+      expected_owner_pubkey: "c".repeat(64),
+      new_owner_pubkey: owner,
+    },
     proposed_by: "c".repeat(64),
   });
   routes.probe = () => probe({ role: "operator", canStaff: true });
+  const digest = "e".repeat(64);
+  const deletion = pendingCommand({
+    id: "6c1e2d3f-7a8b-4c9d-8e0f-1a2b3c4d5e6f",
+    kind: "user_deletion_approve",
+    intent: { request_id: "r", inventory_digest: digest },
+  });
   routes.listCommands = () =>
-    ok({ signers: 2, commands: [pendingCommand(), transfer] });
+    ok({ signers: 2, commands: [pendingCommand(), transfer, deletion] });
   mountWithProfiles(new Map([[member, { name: "Alice" }]]));
   fireEvent.click(await screen.findByRole("tab", { name: "Approvals" }));
   await screen.findByRole("button", { name: "Preview Alice identity" });
@@ -4406,6 +4416,9 @@ it("approval people show names when profiles exist and short keys when they don'
   expect(
     screen.getByRole("button", { name: `Preview ${ownerLabel} identity` }),
   ).toHaveTextContent("new owner");
+  // A digest is not a person: it stays verbatim, with no preview.
+  expect(document.body.textContent).toContain(digest);
+  expect(screen.queryByRole("button", { name: /inventory digest/ })).toBeNull();
   expect(document.body.textContent).not.toContain(owner.slice(0, 10));
   expect(document.body.textContent).not.toContain(member.slice(0, 10));
 });

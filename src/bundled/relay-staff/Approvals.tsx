@@ -235,7 +235,11 @@ function Pending({
             <Person
               key={field}
               pubkey={pubkey}
-              detail={field === "pubkey" ? "target" : field.replace(/_/g, " ")}
+              detail={
+                field === "pubkey"
+                  ? "target"
+                  : field.replace(/_pubkey$/, "").replace(/_/g, " ")
+              }
             />
           ))}
           <Person

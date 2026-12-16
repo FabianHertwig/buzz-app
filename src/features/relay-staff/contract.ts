@@ -351,18 +351,22 @@ export function commandSummary(
         return `Rename "${String(intent.expected_name)}" to "${String(intent.new_name)}" on ${String(intent.community_host)}`;
       break;
   }
-  return JSON.stringify(intent, (_, value) =>
-    isPubkey(value) ? name(value) : value,
+  return JSON.stringify(intent, (field, value) =>
+    isPubkey(field, value) ? name(value) : value,
   );
 }
 
-const isPubkey = (value: unknown): value is string =>
-  typeof value === "string" && /^[0-9a-f]{64}$/i.test(value);
+/** A key field (`pubkey` or `*_pubkey`) holding a hex key. Digests and other
+ * 64-hex values stay verbatim. */
+const isPubkey = (field: string, value: unknown): value is string =>
+  (field === "pubkey" || field.endsWith("_pubkey")) &&
+  typeof value === "string" &&
+  /^[0-9a-f]{64}$/i.test(value);
 
 /** Every person a command's intent names, with the field that names them. */
 export function intentPeople(intent: Record<string, unknown> | null) {
   return Object.entries(intent ?? {}).filter(
-    (entry): entry is [string, string] => isPubkey(entry[1]),
+    (entry): entry is [string, string] => isPubkey(entry[0], entry[1]),
   );
 }
 
