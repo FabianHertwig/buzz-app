@@ -1,13 +1,14 @@
 // Opt-in real Codex acceptance. Disposable workspace, simulated relay, no messages sent.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { access, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { build } from "rolldown";
 import { JSDOM } from "jsdom";
 globalThis.document = new JSDOM("").window.document;
 
+const toolsOnly = process.env.BUZZ_CODEX_TOOLS_ONLY === "1";
 const workspace = await mkdtemp(join(tmpdir(), "buzz-codex-agents-"));
 await build({
   input: {
@@ -26,7 +27,7 @@ await build({
       load: async (id) =>
         id.endsWith("?raw")
           ? `export default ${JSON.stringify(await readFile(id.slice(0, -4), "utf8"))};`
-          : id.includes("?url")
+          : id.includes("?url") || id.endsWith("?inline")
             ? `export default ${JSON.stringify(id.slice(0, id.indexOf("?")))};`
             : null,
     },
@@ -38,6 +39,7 @@ const { ownerReads } = await import(join(workspace, "reads.mjs"));
 const { CoreMemoryCache } = await import(join(workspace, "core.mjs"));
 const children = new Set();
 const notices = [];
+const toolReplies = new Map();
 let servers = 0;
 const sent = [];
 let acceptedSteers = 0;
@@ -56,7 +58,7 @@ const nativeSpawn = async (_id, options = {}) => {
     ],
     {
       // Like the desktop host, expand ~ in a process's working directory.
-      cwd: options.cwd?.replace(/^~(?=\/|$)/, homedir()),
+      cwd: options.cwd?.replace(/^~(?=\/|$)/, homedir()) ?? workspace,
       detached: true,
       env: Object.fromEntries(
         Object.entries(process.env).filter(
@@ -99,6 +101,8 @@ const nativeSpawn = async (_id, options = {}) => {
   return {
     write(data) {
       const wire = JSON.parse(data);
+      if (toolsOnly && wire.id != null && !wire.method)
+        toolReplies.set(wire.id, wire.result);
       if (wire.id != null) requests.set(wire.id, wire.method);
       if (wire.method)
         sent.push({ method: wire.method, threadId: wire.params?.threadId });
@@ -143,8 +147,9 @@ const store = {
   },
 };
 const scope = "local-acceptance";
+// The runtime checks that the same relay connection is still active after reads.
 const relay = {
-  snapshot: () => ({
+  state: {
     status: "ready",
     viewer: owner,
     scope,
@@ -196,7 +201,8 @@ const relay = {
             ]
           : [],
     },
-  }),
+  },
+  snapshot: () => relay.state,
 };
 /** Buzz's Codex home as this harness has it: Codex runs in the user's own
  * home, so there is no thread to copy, and files are read in place. */
@@ -220,6 +226,7 @@ const runtime = new CodexRuntime(
 );
 runtime.sync([{ key: pubkey, pubkey }], scope);
 let id = 0;
+let model = process.env.BUZZ_CODEX_TEST_MODEL;
 const delivery = (content) => {
   const result = {
     trigger: {
@@ -273,7 +280,7 @@ const delivery = (content) => {
     },
     config: {
       workspace,
-      model: process.env.BUZZ_CODEX_TEST_MODEL ?? "gpt-5.6-luna",
+      model,
       effort: "low",
       instructions:
         "Follow the test request exactly. Explicit file gates are acceptance fixtures. Do not delegate. During this acceptance test do not post progress. Post one completed answer per request with buzz.send and final:true.",
@@ -308,15 +315,62 @@ const binding = () => Object.values(JSON.parse([...storage.values()][0]))[0];
 let inspect;
 let communityRuntime;
 try {
-  if (process.env.BUZZ_CODEX_COMMUNITY_ONLY === "1") {
-    inspect = await new AppServer().open(nativeSpawn);
+  if (!model) {
+    inspect = await new AppServer().open(nativeSpawn, workspace);
     const models = await listModels(inspect);
-    const model =
-      process.env.BUZZ_CODEX_TEST_MODEL ??
-      models.find((model) => model.isDefault)?.model;
-    assert(model, "Codex must recommend a model");
+    model = models.find((entry) => entry.isDefault)?.model;
+    assert(
+      model,
+      "Codex did not recommend a model. Set BUZZ_CODEX_TEST_MODEL.",
+    );
     await inspect.close();
     inspect = undefined;
+  }
+  if (toolsOnly) {
+    process.send?.({ model });
+    await runtime.run(
+      delivery(
+        "Use your shell to run exactly: printf TOOL_EVAL_OK > evidence.txt. " +
+          "Use buzz.read to read this thread. Use buzz.mem_set to save TOOL_MEMORY_OK under mem/eval-tool, then buzz.mem_get to read it back. " +
+          "Use buzz.send with path evidence.txt and final:true.",
+      ),
+    );
+    await condition(
+      () =>
+        published.length > 0 && runtime.sessions(pubkey)[0]?.status === "Idle",
+      "final tool eval reply",
+    );
+    assert.equal(
+      await readFile(join(workspace, "evidence.txt"), "utf8"),
+      "TOOL_EVAL_OK",
+    );
+    assert(
+      notices.some(({ params }) => params?.item?.type === "commandExecution"),
+    );
+    for (const tool of ["read", "mem_set", "mem_get", "send"]) {
+      const completed = notices.find(
+        ({ id, method, params }) =>
+          method === "item/tool/call" &&
+          params.namespace === "buzz" &&
+          params.tool === tool &&
+          toolReplies.get(id)?.success,
+      );
+      assert(completed, `Codex did not complete buzz.${tool}`);
+      if (tool === "mem_get")
+        assert(
+          toolReplies
+            .get(completed.id)
+            .contentItems.some(({ text }) => text?.includes("TOOL_MEMORY_OK")),
+          "Buzz memory readback did not return the value written by Codex",
+        );
+    }
+    assert.equal(
+      memories.find(({ slug }) => slug === "mem/eval-tool")?.body,
+      "TOOL_MEMORY_OK",
+    );
+    assert.equal(published.length, 1);
+    assert.equal(published[0].content.trim(), "TOOL_EVAL_OK");
+  } else if (process.env.BUZZ_CODEX_COMMUNITY_ONLY === "1") {
     const token = `COMMUNITY_${crypto.randomUUID().replaceAll("-", "")}`;
     const shared = (text, channel = "test-channel") => {
       const d = delivery(text);
@@ -768,4 +822,5 @@ try {
       process.kill(-child.pid, "SIGKILL");
     } catch {}
   }
+  if (toolsOnly) await rm(workspace, { recursive: true, force: true });
 }
