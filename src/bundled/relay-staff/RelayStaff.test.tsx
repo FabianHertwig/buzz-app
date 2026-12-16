@@ -9,7 +9,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { npubEncode } from "nostr-tools/nip19";
 import userEvent from "@testing-library/user-event";
 import type { Profile } from "../../features/relay/contracts";
@@ -4403,9 +4403,18 @@ it("approval people show names when profiles exist and short keys when they don'
     kind: "user_deletion_approve",
     intent: { request_id: "r", inventory_digest: digest },
   });
+  const communityDeletion = pendingCommand({
+    id: "7d2f3e4a-8b9c-4dae-9f10-2b3c4d5e6f70",
+    kind: "community_deletion_approve",
+    intent: { request_id: "q", inventory_digest: digest },
+  });
   routes.listCommands = () =>
-    ok({ signers: 2, commands: [pendingCommand(), transfer, deletion] });
-  mountWithProfiles(new Map([[member, { name: "Alice" }]]));
+    ok({
+      signers: 2,
+      commands: [pendingCommand(), transfer, deletion, communityDeletion],
+    });
+  const ensured: string[][] = [];
+  mountWithProfiles(new Map([[member, { name: "Alice" }]]), ensured);
   fireEvent.click(await screen.findByRole("tab", { name: "Approvals" }));
   await screen.findByRole("button", { name: "Preview Alice identity" });
   expect(
@@ -4417,13 +4426,23 @@ it("approval people show names when profiles exist and short keys when they don'
     screen.getByRole("button", { name: `Preview ${ownerLabel} identity` }),
   ).toHaveTextContent("new owner");
   // A digest is not a person: it stays verbatim, with no preview.
-  expect(document.body.textContent).toContain(digest);
+  // Both deletion kinds show it; neither looks it up as a profile.
+  expect(document.body.textContent?.split(digest)).toHaveLength(3);
+  expect(ensured.flat()).toContain(owner);
+  expect(ensured.flat()).not.toContain(digest);
   expect(screen.queryByRole("button", { name: /inventory digest/ })).toBeNull();
   expect(document.body.textContent).not.toContain(owner.slice(0, 10));
   expect(document.body.textContent).not.toContain(member.slice(0, 10));
 });
 
 it("hovering an approval person previews their profile and full npub", async () => {
+  // jsdom hides [popover] but has no native top layer. Browser tests own paint.
+  HTMLElement.prototype.showPopover = function () {
+    this.style.display = "block";
+  };
+  onTestFinished(() => {
+    Reflect.deleteProperty(HTMLElement.prototype, "showPopover");
+  });
   const user = userEvent.setup();
   routes.probe = () => probe({ role: "operator", canStaff: true });
   routes.listCommands = () => ok({ signers: 2, commands: [pendingCommand()] });
@@ -4436,19 +4455,9 @@ it("hovering an approval person previews their profile and full npub", async () 
   await user.hover(
     await screen.findByRole("button", { name: "Preview Alice identity" }),
   );
-  // The portaled preview is outside the accessible tree role queries see here.
-  const card = await waitFor(
-    () => {
-      const found = document.querySelector<HTMLElement>(
-        '[role="dialog"][aria-label="Alice identity"]',
-      );
-      expect(found).not.toBeNull();
-      return found as HTMLElement;
-    },
-    { timeout: 3000 },
-  );
+  const card = await screen.findByRole("dialog", { name: "Alice identity" });
   expect(card).toHaveTextContent("alice@x.example");
   expect(card).toHaveTextContent("Hi");
   expect(card).toHaveTextContent(npubEncode(member));
-  expect(card.querySelector('[aria-label="Copy npub"]')).not.toBeNull();
+  expect(within(card).getByRole("button", { name: "Copy npub" })).toBeVisible();
 });
