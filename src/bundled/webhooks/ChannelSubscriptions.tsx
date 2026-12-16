@@ -19,7 +19,8 @@ import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { Select } from "../../shared/design-system/ui/Select";
 import { choices, FilterEditor } from "./FilterEditor";
 import { type GatewayHost, useGateway } from "./gateway";
-import { ownerLabel, useIntegrations } from "./integrations";
+import { IdentityName, OwnerName, RowAvatar } from "./IdentityName";
+import { ownerLabel, useIdentities, useIntegrations } from "./integrations";
 import { summarizePagerDutyFilter } from "./pagerduty-filter";
 import {
   addMember,
@@ -115,8 +116,16 @@ function ChannelSubscriptions({
   ).filter(
     (entry) => !subscribed.has(entry.agent) && !archivedAgents.has(entry.agent),
   );
+  const identity = useIdentities(session, [
+    ...subscriptions.map((entry) => entry.agent),
+    ...(integrations ?? []).map((entry) => entry.owner),
+  ]);
   const describe = (pubkey: string) =>
     integrations?.find((entry) => entry.agent === pubkey);
+  // Only a source profile's name labels an integration, so sources without
+  // one stay apart by their key.
+  const sourceOf = (pubkey: string) =>
+    identity(pubkey, describe(pubkey)?.name, true);
   const current =
     subscriptions.find((entry) => entry.agent === selected) ??
     (selected === ADD ? undefined : subscriptions[0]);
@@ -273,21 +282,27 @@ function ChannelSubscriptions({
           <ul>
             {subscriptions.map((subscription) => {
               const integration = describe(subscription.agent);
+              const source = sourceOf(subscription.agent);
               const active = current?.agent === subscription.agent;
               return (
                 <li key={subscription.agent}>
                   <button
                     type="button"
                     className={styles.row}
+                    data-avatar=""
                     aria-current={active || undefined}
                     disabled={!!busy}
                     onClick={() => setSelected(subscription.agent)}
                   >
-                    <span className={styles.rowName}>
-                      {integration?.name ?? subscription.agent.slice(0, 8)}
-                    </span>
+                    <RowAvatar identity={source} />
+                    <span className={styles.rowName}>{source.name}</span>
                     <span className={styles.hint}>
-                      {ownerLabel(session.viewer, integration?.owner)} ·{" "}
+                      <OwnerName
+                        viewer={session.viewer}
+                        owner={integration?.owner}
+                        identity={identity}
+                      />{" "}
+                      ·{" "}
                       {summarizePagerDutyFilter(subscription.filter) ??
                         "custom expression"}
                     </span>
@@ -358,7 +373,7 @@ function ChannelSubscriptions({
                 groups={choices(
                   available.map((entry) => [
                     entry.agent,
-                    `${entry.name} (${ownerLabel(session.viewer, entry.owner)})`,
+                    `${sourceOf(entry.agent).name} (${ownerLabel(session.viewer, entry.owner, identity)})`,
                   ]),
                 )}
                 onValueChange={setAgent}
@@ -371,12 +386,14 @@ function ChannelSubscriptions({
           </>
         ) : (
           <header className={styles.paneHeader}>
-            <h3 className={styles.paneTitle}>
-              {describe(current.agent)?.name ?? current.agent.slice(0, 8)}
-            </h3>
+            <h3 className={styles.paneTitle}>{sourceOf(current.agent).name}</h3>
             <p className={styles.hint}>
-              {ownerLabel(session.viewer, describe(current.agent)?.owner)} ·
-              source agent {current.agent.slice(0, 8)}
+              <OwnerName
+                viewer={session.viewer}
+                owner={describe(current.agent)?.owner}
+                identity={identity}
+              />{" "}
+              · source agent <IdentityName identity={sourceOf(current.agent)} />
             </p>
           </header>
         )}

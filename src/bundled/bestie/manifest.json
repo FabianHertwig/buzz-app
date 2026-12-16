@@ -3,5 +3,5 @@
   "name": "Bestie",
   "apiVersion": 1,
   "description": "Manage your Bestie’s memory, check-ins and channel access.",
-  "discovery": { "category": "agent-tools" }
+  "discovery": { "category": "agents" }
 }

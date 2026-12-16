@@ -47,6 +47,32 @@ export type PluginManifest = Readonly<{
       }>;
     }>[];
     networkOrigins?: readonly string[];
+    /** Credential slots: the value is never in the manifest. Origins must
+     * also be in `networkOrigins`; empty or absent `methods`/`pathPrefixes`
+     * allow every method and path. An empty scheme sends the raw value. */
+    secrets?: readonly Readonly<{
+      id: string;
+      label: string;
+      origins: readonly string[];
+      /** `authorization` or `x-api-key`, in any case. */
+      header: string;
+      scheme: string;
+      methods?: readonly (
+        | "GET"
+        | "HEAD"
+        | "POST"
+        | "PUT"
+        | "PATCH"
+        | "DELETE"
+      )[];
+      /** Directory prefixes such as `/v1/`, ending in `/`. */
+      pathPrefixes?: readonly string[];
+      /** Lowercase names of the request headers the plugin may set, besides
+       * `accept`, `accept-language`, `content-type` and the `if-*` conditions
+       * other than `if-range`. Range, forwarding, credential and
+       * method- or path-override headers can't be declared. */
+      requestHeaders?: readonly string[];
+    }>[];
     /** Separate authority access; ordinary HTTPS grants never authorize a session. */
     federatedIdentity?: Readonly<{
       authority: string;
@@ -113,6 +139,11 @@ export type PluginManifest = Readonly<{
     /** `deviceSettings.set` may change Buzz's own preferences on this
      * device. Every plugin can read and subscribe to them without it. */
     deviceSettingWrites?: boolean;
+    /** `agents.instructionBlocks` may read the instruction blocks the
+     * owner's local agents carry into their turns: their instructions and
+     * `core` memory, team sections, a Solo chat's Canvas and every active
+     * plugin's instructions. */
+    agentInstructionReads?: boolean;
   }>;
 }>;
 // Module evaluation must be pure. apply owns resources through ctx.effect.
@@ -133,8 +164,11 @@ declare module "@deepseek-ai/cordis" {
       agentHooks?: readonly string[];
       agentExecution?: readonly string[];
       agentPromptSections?: readonly string[];
+      /** The credential slot ids its manifest declares; native still checks. */
+      secretSlots?: readonly string[];
       webhookGateway?: boolean;
       deviceSettingWrites?: boolean;
+      agentInstructionReads?: boolean;
     }>;
   }
 }

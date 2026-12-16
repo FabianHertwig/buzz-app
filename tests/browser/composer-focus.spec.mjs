@@ -1,7 +1,7 @@
 import { openChannelDetails } from "./channel-details.mjs";
 import { test, expect } from "./fixture.mjs";
 import { openPage } from "./navigation.mjs";
-import { open } from "./timeline.mjs";
+import { frames, open } from "./timeline.mjs";
 import { createHash } from "node:crypto";
 
 test.use({ productionBroker: true, dmLabels: true, developmentReact: true });
@@ -286,4 +286,96 @@ test.describe("retained agent focus", () => {
     );
     await expect(input).toHaveJSProperty("value", retained);
   });
+});
+
+// Browser boundary: a click on message text keeps reading focus in history,
+// a click on the message box's empty frame resumes typing, and neither a real
+// drag selection nor an open composition is carried off by a click.
+test("only the message box's frame resumes typing; history keeps its focus", async ({
+  page,
+  app,
+}) => {
+  await open(page, app);
+  const form = page.getByRole("form", {
+    name: "Send a message to Alpha",
+    exact: true,
+  });
+  const input = form.getByRole("textbox");
+  const history = page.getByRole("region", {
+    name: "Channel message history",
+    exact: true,
+  });
+  // The first stretch of message text in the newest row, in page coordinates.
+  const text = await history.evaluate((scroller) => {
+    const rows = [...scroller.querySelectorAll("[data-message-id]")].reverse();
+    for (const row of rows) {
+      const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if ((node.textContent ?? "").trim().length < 4) continue;
+        if (node.parentElement?.closest("button, a, time")) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const box = range.getClientRects()[0];
+        if (box && box.width > 24)
+          return { x: box.left, y: box.top + box.height / 2, width: box.width };
+      }
+    }
+    return null;
+  });
+  expect(text, "history has selectable message text").not.toBeNull();
+  // An empty point in the message box's frame: no control, not the editor.
+  const gap = await form.evaluate((surface) => {
+    const box = surface.getBoundingClientRect();
+    for (let y = box.bottom - 4; y > box.top; y -= 4)
+      for (let x = box.left + 4; x < box.right; x += 8) {
+        const hit = document.elementFromPoint(x, y);
+        if (
+          hit &&
+          surface.contains(hit) &&
+          !hit.closest(
+            'button, a, label, input, textarea, [role="button"], [role="textbox"], [contenteditable="true"]',
+          )
+        )
+          return { x, y };
+      }
+    return null;
+  });
+  expect(gap, "the message box's frame has empty space").not.toBeNull();
+
+  // The click leaves focus where the click put it, out of the message box.
+  await page.mouse.click(text.x + 2, text.y);
+  await frames(page);
+  await expect(input).not.toBeFocused();
+
+  await page.mouse.click(gap.x, gap.y);
+  await expect(input).toBeFocused();
+  await input.evaluate((node) => node.blur());
+
+  await page.mouse.move(text.x + 1, text.y);
+  await page.mouse.down();
+  await page.mouse.move(text.x + text.width - 1, text.y, { steps: 5 });
+  await page.mouse.up();
+  await frames(page);
+  await expect(input).not.toBeFocused();
+  expect(
+    await page.evaluate(() => String(document.getSelection()).length),
+  ).toBeGreaterThan(0);
+
+  // A composition still open (marked text left in an editor) is not carried
+  // into the message box by a frame click; once it commits, the frame resumes.
+  const compose = (type) =>
+    input.evaluate(
+      (node, type) =>
+        node.dispatchEvent(new CompositionEvent(type, { bubbles: true })),
+      type,
+    );
+  await input.click();
+  await compose("compositionstart");
+  await input.evaluate((node) => node.blur());
+  await page.mouse.click(gap.x, gap.y);
+  await frames(page);
+  await expect(input).not.toBeFocused();
+  await compose("compositionend");
+  await page.mouse.click(gap.x, gap.y);
+  await expect(input).toBeFocused();
 });

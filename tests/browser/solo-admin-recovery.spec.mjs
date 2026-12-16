@@ -86,7 +86,7 @@ const published = (app, kind) =>
 test("Retry in the chat grants a quiet owned default without promoting its shared recipient", async ({
   page,
   app,
-}, info) => {
+}) => {
   const createdAt = Math.floor(Date.now() / 1000);
   const [owned, shared] = app.soloAgents;
   app.report.setupReceiverTime = createdAt;
@@ -110,16 +110,13 @@ test("Retry in the chat grants a quiet owned default without promoting its share
   expect(grants[0].event.tags).toContainEqual(["p", owned.pubkey]);
   expect(grants[0].event.tags).not.toContainEqual(["p", shared.pubkey]);
   expect(published(app, 9)[0].event).toEqual(message);
-  await page.screenshot({
-    path: info.outputPath("OWNED_DEFAULT_SHARED_RECIPIENT.png"),
-  });
 });
 
 // Release builds have no Outbox, so an expired setup must finish on its own.
 test("an expired setup no longer blocks the chat's next message", async ({
   page,
   app,
-}, info) => {
+}) => {
   const now = Math.floor(Date.now() / 1000);
   const agent = app.soloAgents[0].pubkey;
   app.report.setupReceiverTime = now;
@@ -155,7 +152,4 @@ test("an expired setup no longer blocks the chat's next message", async ({
   }
   await expect(page.getByText("Couldn’t send this message.")).toHaveCount(1);
   expect(published(app, 9000)).toEqual([]);
-  await page.screenshot({
-    path: info.outputPath("EXPIRED_SETUP_NEXT_MESSAGE.png"),
-  });
 });

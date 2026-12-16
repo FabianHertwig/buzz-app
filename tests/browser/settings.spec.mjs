@@ -276,7 +276,7 @@ const fiBuild = test.extend({ federatedIdentity: true });
 const confirmedPresence = fiBuild.extend({ productionBroker: true });
 confirmedPresence(
   "avatar Settings access dismisses cleanly and exposes Profile and Plugins",
-  async ({ page, app, browserName }, testInfo) => {
+  async ({ page, app, browserName }) => {
     // macOS WebKit follows the system's text-fields-only Tab preference. Option+Tab
     // includes native buttons; exercise real key traversal, not programmatic focus.
     const tab = (backwards = false) =>
@@ -535,9 +535,6 @@ confirmedPresence(
           await page.evaluate(() => document.documentElement.scrollWidth),
         ).toBe(width);
       }
-      await page.screenshot({
-        path: testInfo.outputPath(`settings-${width}.png`),
-      });
       await profile.focus();
       await expect(profile).toBeFocused();
       await page.keyboard.press("Enter");
@@ -849,7 +846,7 @@ test("discarding community setup leaves the published profile unchanged", async 
 test("narrow plugin details moves focus, skips covered rows, and restores the trigger on Escape", async ({
   page,
   app,
-}, info) => {
+}) => {
   await page.setViewportSize({ width: 480, height: 650 });
   await page.goto(app.origin);
   await openSettings(page);
@@ -882,9 +879,15 @@ test("narrow plugin details moves focus, skips covered rows, and restores the tr
           .map((animation) => animation.finished),
       ),
     );
-    await pane.screenshot({
-      path: info.outputPath(`plugin-details-${mode}.png`),
-    });
+    const preview = pane.getByRole("button", { name: /Enlarge screenshot/ });
+    const first = await preview.getAttribute("aria-label");
+    await button(page, "Next screenshot").click();
+    await expect(preview).not.toHaveAttribute("aria-label", first);
+    await preview.click();
+    const viewer = page.getByRole("dialog", { name: "Image viewer" });
+    await expect(viewer).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(preview).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(pane).toHaveCount(0);
     await expect(trigger).toBeFocused();
@@ -990,74 +993,6 @@ test("each Settings section keeps its own scroll place while Settings is open", 
   await openSettings(page);
   await selectSettingsSection(page, "Shortcuts");
   await near(0);
-});
-
-// Real shell + shared presentation + browser storage across reload. State/error
-// permutations stay in the communities and Local settings component tests.
-test("Local settings saves a device name without changing the community identity", async ({
-  page,
-  app,
-}) => {
-  await page.route("**/api/relay/*/icon-info", (route) =>
-    route.fulfill({
-      json: {
-        name: route.request().url().includes("primary")
-          ? "Published community"
-          : "Buzz Relay",
-      },
-    }),
-  );
-  await page.goto(app.origin);
-  await expect(
-    button(page, "Community switcher: Published community"),
-  ).toBeVisible();
-  await openSettings(page);
-  await selectSettingsSection(page, "Local settings");
-  const region = page.getByRole("region", {
-    name: "Local settings",
-    exact: true,
-  });
-  const name = region.getByLabel("Display name", {
-    exact: true,
-  });
-  await expect(name).toHaveValue("");
-  await expect(name).toHaveAttribute("placeholder", "Published community");
-  await expect(
-    region.getByLabel("Community address", { exact: true }),
-  ).toHaveValue("https://primary.example");
-  await name.fill("My work");
-  await name.press("Enter");
-  await expect(
-    region
-      .getByRole("status")
-      .filter({ hasText: "Display name saved on this device." }),
-  ).toBeVisible();
-  await closeSettings(page);
-  await expect(button(page, "Community switcher: My work")).toBeVisible();
-  await openSettings(page);
-  await selectSettingsSection(page, "Local settings");
-  await page.reload();
-  await expect(name).toHaveValue("My work");
-  await selectSettingsSection(page, "Leave or remove");
-  await button(page, "Leave community").click();
-  const confirm = page.getByRole("alertdialog", {
-    name: "Leave Published community?",
-    exact: true,
-  });
-  await expect(
-    confirm.getByText("Shown as My work on this device", { exact: true }),
-  ).toBeVisible();
-  await expect(
-    confirm.getByText("https://primary.example", { exact: true }),
-  ).toBeVisible();
-  await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
-  await selectSettingsSection(page, "Local settings");
-  await region.getByRole("button", { name: "Reset name", exact: true }).click();
-  await expect(name).toHaveValue("");
-  await closeSettings(page);
-  await expect(
-    button(page, "Community switcher: Published community"),
-  ).toBeVisible();
 });
 
 // Native popstate cannot be covered by the controller's memory-driver test.

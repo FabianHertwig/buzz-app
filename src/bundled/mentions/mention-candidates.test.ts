@@ -1,8 +1,11 @@
+import { npubEncode } from "nostr-tools/nip19";
 import { expect, it, vi } from "vitest";
 import {
   directoryChanges,
+  elsewhereMatches,
   mentionCandidates,
   outsideMentionDetail,
+  offeredElsewhere,
 } from "./mention-candidates";
 import {
   mentionAdmission,
@@ -301,6 +304,14 @@ it("offers the owner's agents from other communities in a DM that adds agents", 
     (row) => row.recipient.pubkey === key(7),
   );
   expect(far).toMatchObject({ elsewhere: "other.example", agent: true });
+  // So the chooser loads the owner's agents here for its name rule, and holds
+  // it until they are known, as in a stream; not in the page's fixed DM.
+  const matches = (fixed?: string, query?: string) =>
+    elsewhereMatches(session, "c", false, undefined, elsewhere, fixed, query);
+  expect(matches()).toBe(true);
+  expect(matches(undefined, "far")).toBe(true);
+  expect(matches(undefined, "ada")).toBe(false);
+  expect(matches("c")).toBe(false);
 });
 
 it("offers no other community's agent in Bestie's DM, where a tag adds no one", () => {
@@ -358,4 +369,92 @@ it("matches kind:0's own handle only when no verified profile overrides it", () 
   );
   expect(found.get(key(2))?.aliases).toContain("jdoe");
   expect(found.get(key(4))?.aliases).not.toContain("squat");
+});
+
+it("holds an agent from another community for every name its row has without the directory", () => {
+  const far = key(7);
+  const session = fresh();
+  // Archived here under another name, it still takes its row from the other
+  // community, with the names cached here.
+  Object.assign(session, {
+    profiles: {
+      snapshot: () =>
+        new Map<string, unknown>([
+          ...profiles,
+          [
+            far,
+            {
+              name: "Old",
+              verified: {
+                displayName: "farh",
+                username: "farh",
+                fullName: "Faraday",
+              },
+            },
+          ],
+        ]),
+    },
+    agentChoices: {
+      snapshot: () => ({
+        identities: [...agents, { pubkey: far, name: "Renamed" }],
+      }),
+    },
+    archives: {
+      snapshot: () => ({ status: "ready", archived: [key(5), far] }),
+    },
+  });
+  const row = mentionCandidates(
+    session,
+    "c",
+    false,
+    undefined,
+    undefined,
+    elsewhere,
+  ).find((c) => c.recipient.pubkey === far);
+  expect(row?.elsewhere).toBe("other.example");
+  expect([...(row?.aliases ?? [])].sort()).toEqual(
+    ["Far", "Faraday", "Old", "Renamed", "farh"].sort(),
+  );
+  const matches = (query: string) =>
+    elsewhereMatches(
+      session,
+      "c",
+      false,
+      undefined,
+      elsewhere,
+      undefined,
+      query,
+    );
+  for (const name of row?.aliases ?? []) expect(matches(name)).toBe(true);
+  // Its exact key names only it, as it does for Space.
+  for (const typed of [far, npubEncode(far), `nostr:${npubEncode(far)}`])
+    expect(matches(typed)).toBe(true);
+  for (const typed of ["Ada", key(3), npubEncode(key(3))])
+    expect(matches(typed)).toBe(false);
+});
+
+it("offers an agent from another community named like one of the owner's agents here only for its exact key, after a complete read", () => {
+  const namesake = {
+    pubkey: key(8),
+    name: " helper ",
+    relay: "wss://o.example",
+  };
+  const listed = [...elsewhere, namesake];
+  let complete = true;
+  const session = fresh();
+  Object.assign(session, {
+    agentChoices: { snapshot: () => ({ identities: agents, complete }) },
+  });
+  const offered = (query?: string) =>
+    offeredElsewhere(session, listed, query)?.map((agent) => agent.pubkey);
+  // "Helper" here already has the name.
+  for (const query of [undefined, "", "helper", "Helper", key(7)])
+    expect(offered(query)).toEqual([key(7)]);
+  // A key has no namesakes: it names only its owner.
+  const npub = npubEncode(key(8));
+  for (const typed of [key(8), key(8).toUpperCase(), npub, `nostr:${npub}`])
+    expect(offered(typed)).toEqual([key(7), key(8)]);
+  // A failed or partial read may omit the agent here that has its key.
+  complete = false;
+  expect(offered(key(8))).toEqual([]);
 });

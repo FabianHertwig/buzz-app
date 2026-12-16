@@ -17,12 +17,23 @@ import { transportPartition } from "./partition";
 import { RECOVERY_DELAYS_MS } from "./recovery";
 
 const REPAIR_MS = 60_000;
+const SHORT_RETRY_COUNT = 3;
+// A relay access change can reject every collection's checkpoint at once.
+const FULL_CAPTURE_INTERVAL_MS = 10 * REPAIR_MS;
+const RECENT_COLLECTION_LIMIT = 256;
+type Recovery = {
+  rejectedCheckpoint?: string | undefined;
+  completedAt?: number;
+};
 type Group = {
   key: string;
   scope: string;
   entries: Set<OpenArtifactCollection>;
   lifetime: AbortController;
+  recovery: Recovery;
+  retireUnlessCapturing(): void;
   request(): void;
+  wake(): void;
 };
 
 /** The existing session supplies live traffic. Web Locks transfer sync work between windows. */
@@ -31,6 +42,38 @@ export function provideArtifactStoreSync(
   storage: ArtifactStorageService,
 ) {
   const groups = new Map<string, Group>();
+  // Retain reset decisions when a plugin only opens a handle for one operation.
+  const recentRecovery = new Map<string, Recovery>();
+  const waiting = new Set<Group>();
+  let fullCaptureRunning = false;
+  const nextFullCapture = () => waiting.values().next().value;
+  const wakeNextCapture = () => {
+    if (!fullCaptureRunning) nextFullCapture()?.wake();
+  };
+  const leaveQueue = (group: Group) => {
+    const wasNext = nextFullCapture() === group;
+    waiting.delete(group);
+    if (wasNext) wakeNextCapture();
+  };
+  const retire = (group: Group) => {
+    leaveQueue(group);
+    if (groups.get(group.key) === group) {
+      groups.delete(group.key);
+      const { rejectedCheckpoint, completedAt } = group.recovery;
+      if (
+        rejectedCheckpoint !== undefined ||
+        (completedAt !== undefined &&
+          Date.now() - completedAt < FULL_CAPTURE_INTERVAL_MS)
+      ) {
+        recentRecovery.set(group.key, group.recovery);
+        if (recentRecovery.size > RECENT_COLLECTION_LIMIT) {
+          const oldest = recentRecovery.keys().next().value;
+          if (oldest !== undefined) recentRecovery.delete(oldest);
+        }
+      }
+    }
+    group.lifetime.abort();
+  };
   function ensureGroup(
     viewer: string,
     relay: string,
@@ -42,9 +85,19 @@ export function provideArtifactStoreSync(
     let group = groups.get(key);
     if (!group) {
       const lifetime = new AbortController();
-      group = { key, scope, entries: new Set(), lifetime, request: () => {} };
+      const owned: Group = {
+        key,
+        scope,
+        entries: new Set(),
+        lifetime,
+        recovery: recentRecovery.get(key) ?? {},
+        retireUnlessCapturing: () => retire(owned),
+        request: () => {},
+        wake: () => {},
+      };
+      recentRecovery.delete(key);
+      group = owned;
       groups.set(key, group);
-      const owned = group;
       if (typeof navigator !== "undefined" && navigator.locks) {
         void navigator.locks
           .request(
@@ -68,14 +121,14 @@ export function provideArtifactStoreSync(
       entry.definition.name,
     );
     group.entries.add(entry);
-    group.request();
+    group.wake();
     entry.signal.addEventListener(
       "abort",
       () => {
         group.entries.delete(entry);
         if (!group.entries.size) {
-          group.lifetime.abort();
-          if (groups.get(group.key) === group) groups.delete(group.key);
+          leaveQueue(group);
+          group.retireUnlessCapturing();
         }
       },
       { once: true },
@@ -92,6 +145,7 @@ export function provideArtifactStoreSync(
       if (group.scope !== scope) {
         group.lifetime.abort();
         groups.delete(key);
+        leaveQueue(group);
       }
   };
   const stopScope = ctx.relay.subscribe(refreshScope);
@@ -109,6 +163,36 @@ export function provideArtifactStoreSync(
     let notBefore = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let batch: AbortController | undefined;
+    let capturing = false;
+    let deferredUntil = 0;
+    const admitFullCapture = (rejected: boolean) => {
+      if (!group.entries.size) return;
+      const { completedAt } = group.recovery;
+      if (
+        rejected &&
+        completedAt !== undefined &&
+        Date.now() < completedAt + FULL_CAPTURE_INTERVAL_MS
+      ) {
+        deferredUntil = completedAt + FULL_CAPTURE_INTERVAL_MS;
+        leaveQueue(group);
+        return;
+      }
+      const next = nextFullCapture();
+      if (fullCaptureRunning || (next && next !== group)) {
+        waiting.add(group);
+        return;
+      }
+      fullCaptureRunning = true;
+      waiting.delete(group);
+      return () => {
+        fullCaptureRunning = false;
+        wakeNextCapture();
+      };
+    };
+    const canTryDelta = () =>
+      Date.now() >= deferredUntil &&
+      (!waiting.has(group) ||
+        (!fullCaptureRunning && nextFullCapture() === group));
     const active = () => {
       const now = ctx.relay.snapshot();
       return (
@@ -159,6 +243,10 @@ export function provideArtifactStoreSync(
         schedule(notBefore - Date.now());
         return;
       }
+      if (!dirty.size && !canTryDelta()) {
+        if (Date.now() < deferredUntil) schedule(deferredUntil - Date.now());
+        return;
+      }
       clearTimeout(timer);
       timer = undefined;
       const current = session;
@@ -166,34 +254,66 @@ export function provideArtifactStoreSync(
       if (!reader) return;
       const entry = [...group.entries][0];
       if (!entry || entry.signal.aborted) return;
-      batch = new AbortController();
+      const controller = new AbortController();
+      batch = controller;
       const signal = AbortSignal.any([
         group.lifetime.signal,
-        entry.signal,
-        batch.signal,
+        controller.signal,
       ]);
+      const closeEntry = () => {
+        if (!capturing) controller.abort(entry.signal.reason);
+      };
+      entry.signal.addEventListener("abort", closeEntry, { once: true });
       running = (async () => {
         try {
-          if (requested) {
+          if (requested && canTryDelta()) {
             requested = false;
+            let deferred = false;
             try {
-              await reconcileArtifactDelta(
+              const result = await reconcileArtifactDelta(
                 reader,
                 entry.collection,
                 entry.definition.type,
                 signal,
-                { reportFailure: retry >= 3 },
+                {
+                  get reportFailure() {
+                    return retry >= SHORT_RETRY_COUNT;
+                  },
+                  cursorRetryDelay() {
+                    if (retry >= SHORT_RETRY_COUNT) return;
+                    return RECOVERY_DELAYS_MS[retry++];
+                  },
+                  recovery: {
+                    state: group.recovery,
+                    admit(rejected) {
+                      const releaseTurn = admitFullCapture(rejected);
+                      if (!releaseTurn) return;
+                      capturing = true;
+                      const releaseHandle = entry.retain();
+                      return () => {
+                        releaseHandle();
+                        capturing = false;
+                        releaseTurn();
+                      };
+                    },
+                  },
+                },
               );
+              deferred = result === "deferred";
+              requested ||= deferred;
+              if (result === "full") group.recovery.completedAt = Date.now();
             } catch (error) {
               requested = true;
               throw error;
+            } finally {
+              if (!deferred) leaveQueue(group);
             }
           }
           const ids = [...dirty].slice(
             0,
             ARTIFACT_INCREMENTAL_LIMITS.currentRows,
           );
-          if (ids.length) {
+          if (ids.length && !entry.signal.aborted && !signal.aborted) {
             for (const id of ids) dirty.delete(id);
             try {
               await reconcileArtifactCurrent(
@@ -202,7 +322,7 @@ export function provideArtifactStoreSync(
                 entry.definition.type,
                 ids,
                 signal,
-                { reportFailure: retry >= 3 },
+                { reportFailure: retry >= SHORT_RETRY_COUNT },
               );
             } catch (error) {
               for (const id of ids) {
@@ -221,13 +341,13 @@ export function provideArtifactStoreSync(
           ) {
             group.entries.delete(entry);
             if (!group.entries.size) {
-              group.lifetime.abort();
-              if (groups.get(group.key) === group) groups.delete(group.key);
+              retire(group);
             } else {
               retry = 0;
               requested = true;
             }
           } else if (!signal.aborted) {
+            leaveQueue(group);
             retry++;
             const permanent =
               error instanceof ArtifactIncrementalError &&
@@ -237,20 +357,27 @@ export function provideArtifactStoreSync(
                 "incremental_unsupported_scope",
               ].includes(error.code);
             const delay =
-              !permanent && retry <= 3
+              !permanent && retry <= SHORT_RETRY_COUNT
                 ? (RECOVERY_DELAYS_MS[retry - 1] ?? REPAIR_MS)
                 : REPAIR_MS + Math.floor(Math.random() * 30_000);
             notBefore = Date.now() + delay;
             schedule(delay);
           }
+        } finally {
+          entry.signal.removeEventListener("abort", closeEntry);
         }
       })().finally(() => {
         running = undefined;
         batch = undefined;
-        if (!group.lifetime.signal.aborted && (requested || dirty.size)) pump();
+        if (!group.entries.size) retire(group);
+        else pump();
       });
     }
     group.request = request;
+    group.wake = pump;
+    group.retireUnlessCapturing = () => {
+      if (!capturing) retire(group);
+    };
     const repair = setInterval(request, REPAIR_MS);
     const update = () => {
       const now = ctx.relay.snapshot();
@@ -281,6 +408,7 @@ export function provideArtifactStoreSync(
       if (!ready) {
         batch?.abort();
         requested = true;
+        leaveQueue(group);
       } else if (!connected || changed) {
         retry = 0;
         notBefore = 0;
@@ -307,6 +435,8 @@ export function provideArtifactStoreSync(
       stopLive();
       stopWrites();
       group.request = () => {};
+      group.wake = () => {};
+      leaveQueue(group);
       await running;
     }
   }
@@ -315,5 +445,7 @@ export function provideArtifactStoreSync(
     stopScope();
     for (const group of groups.values()) group.lifetime.abort();
     groups.clear();
+    waiting.clear();
+    recentRecovery.clear();
   });
 }

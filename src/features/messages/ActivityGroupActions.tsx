@@ -12,6 +12,7 @@ import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { InfoIcon, StopIcon, XIcon } from "../../shared/design-system/icons";
 import { AgentsContext, useAgentsSnapshot } from "../agents/react";
+import { useChannelActivitySnapshot } from "../agents/use-channel-agent-activity";
 import { requestWork } from "../agents/request-work";
 import { requestStopRoot, workStop } from "../agents/work-stop";
 import { useWorkStops } from "../agents/use-work-stops";
@@ -21,10 +22,7 @@ import {
 } from "../profiles/target";
 import type { RelaySession } from "../relay/session";
 import type { Profile } from "../relay/contracts";
-import {
-  useActivityHistorySnapshot,
-  type ActivityPresentation,
-} from "./activity-presentation";
+import type { ActivityPresentation } from "./activity-presentation";
 
 const noSubscribe = () => () => {};
 
@@ -73,7 +71,7 @@ export function ActivityGroupActions({
   const stopping = useRef(false);
   const tracking = active || stopping.current;
   const channelId = group.latest.channelId;
-  const snapshot = useActivityHistorySnapshot(
+  const snapshot = useChannelActivitySnapshot(
     tracking ? session.agentActivity : undefined,
     channelId,
   );

@@ -234,9 +234,6 @@ test("Appearance changes and restores both modes, shared keyboard controls, dial
       expect(
         await page.evaluate(() => document.documentElement.scrollWidth),
       ).toBe(width);
-      await page.screenshot({
-        path: testInfo.outputPath(`appearance-${mode}-${width}.png`),
-      });
     }
     // The workspace behind Settings is inert; search from the workspace.
     await closeSettings(page);
@@ -294,7 +291,7 @@ test("Appearance changes and restores both modes, shared keyboard controls, dial
 test("System appearance follows computer changes and keeps the selected choice after reload", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.emulateMedia({ colorScheme: "light" });
   await page.goto(app.origin);
   await settings(page);
@@ -303,7 +300,6 @@ test("System appearance follows computer changes and keeps the selected choice a
   await chooseColorMode(page, "System");
   await expect(system).toHaveText("System");
   await expectMode(page, "light", true);
-  await page.screenshot({ path: testInfo.outputPath("system-light.png") });
   expect(await page.evaluate((key) => localStorage.getItem(key), key)).toBe(
     "system",
   );
@@ -313,7 +309,6 @@ test("System appearance follows computer changes and keeps the selected choice a
   await expectMode(page, "dark", true);
   await reopenedSettings(page);
   await expect(system).toHaveText("System");
-  await page.screenshot({ path: testInfo.outputPath("system-dark.png") });
   await page.emulateMedia({ colorScheme: "light" });
   await expectMode(page, "light", true);
   await chooseColorMode(page, "Dark");
@@ -325,7 +320,7 @@ test("storage denial is visible and retryable; another window updates a live con
   page,
   context,
   app,
-}, testInfo) => {
+}) => {
   await open(page, app);
   const composer = page.getByRole("textbox", {
     name: "Message #Alpha",
@@ -408,7 +403,6 @@ test("storage denial is visible and retryable; another window updates a live con
     expect(app.report.sessions.filter((c) => c === "primary").length).toBe(
       settingsSessions,
     );
-    await page.screenshot({ path: testInfo.outputPath("messages-dark.png") });
     await chooseColorMode(other, "Light");
     await expectMode(page, "light");
     await expect(page.locator("em-emoji-picker #root")).toHaveAttribute(
@@ -417,7 +411,6 @@ test("storage denial is visible and retryable; another window updates a live con
     );
     await emojiSearch.press("Escape");
     await expectAnchor(page, before);
-    await page.screenshot({ path: testInfo.outputPath("messages-light.png") });
   } finally {
     await other.close();
   }

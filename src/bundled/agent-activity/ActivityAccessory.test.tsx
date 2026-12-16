@@ -831,6 +831,31 @@ it.each([false, true])(
   },
 );
 
+// A row of its own, as work under a reply's branch summary is, never rejoins
+// a message as its work ends: the row hands the focus on.
+it.each(["View Blossom profile", "Blossom"])(
+  "hands off focus on the work row's %s control as the work ends",
+  async (control) => {
+    const f = fixture();
+    const onFocusedRemoval = vi.fn();
+    const view = render(
+      <ActivityAccessory {...f.props} onFocusedRemoval={onFocusedRemoval} />,
+    );
+    try {
+      f.send(A, "here", 1, "turn_started", { triggeringEventIds: [root] });
+      const named = screen.getByRole("button", { name: control });
+      act(() => named.focus());
+      f.send(A, "here", 2, "turn_completed");
+      expect(onFocusedRemoval).not.toHaveBeenCalled();
+      await act(async () => vi.runAllTicks());
+      expect(onFocusedRemoval).toHaveBeenCalledOnce();
+    } finally {
+      view.unmount();
+      f.dispose();
+    }
+  },
+);
+
 const settle = () => act(async () => {});
 const openBubble = () =>
   fireEvent.click(
@@ -2665,13 +2690,10 @@ it("shows an agent's running work under the message its thread places it at, onc
   // that joins it.
   const joined = new Set<string>();
   const group = (id: string) => ({
-    avatar: <span>Avatar of {id}</span>,
     join: () => {
       joined.add(id);
       return () => void joined.delete(id);
     },
-    takeAvatarFocus: () => false,
-    holdsAvatar: false,
   });
   const groups = {
     request: group("request"),
@@ -2775,14 +2797,24 @@ it("shows an agent's running work under the message its thread places it at, onc
       "View agent activity: Blossom, Reading file.ts",
     );
     expect(cue()).toBeNull();
+    // A thread may give every row its whole list of later posters. Bubbles
+    // has no place named for the request, so its work still stays there.
+    view.rerender(ui([A, B], "first"));
+    expect(under("request")).toHaveAccessibleName(
+      "View agent activity: Bubbles, working",
+    );
+    expect(under("first")).toHaveAccessibleName(
+      "View agent activity: Blossom, Reading file.ts",
+    );
     // Under Blossom's own message the work is the next row of that message's
-    // group: it joins the group, has no name of its own, and draws the
-    // group's avatar. Bubbles' work, under the request, keeps its name.
+    // group: it joins the group, has no name of its own, and leaves the
+    // group's avatar on the message itself. Bubbles' work, under the request,
+    // keeps its name.
     expect([...joined]).toEqual(["first"]);
     expect(named("first")).toBeNull();
     expect(
-      within(screen.getByTestId("first")).getByText("Avatar of first"),
-    ).toBeVisible();
+      within(screen.getByTestId("first")).queryByText("Avatar of first"),
+    ).toBeNull();
     expect(named("request")).toHaveTextContent("Bubbles");
     // Its next message takes the work with it, and the keyboard focus that
     // was on the work's Stop. The message it left is no longer joined.

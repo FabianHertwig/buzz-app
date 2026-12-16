@@ -18,7 +18,7 @@ test.use({
 test("thread stays beside the channel whenever both panes fit", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await open(page, app);
   await page.getByRole("separator", { name: "Resize sidebar" }).press("Home");
   // A narrow thread covers the channel, removing it from the accessibility
@@ -93,9 +93,6 @@ test("thread stays beside the channel whenever both panes fit", async ({
     await channel
       .getByRole("button", { name: "Send message", exact: true })
       .click({ trial: true });
-    await page.screenshot({
-      path: testInfo.outputPath(`thread-layout-${width}-${scale}-${mode}.png`),
-    });
   }
 
   // At the physical navigation breakpoint the thread still fills the page,
@@ -680,7 +677,7 @@ test.describe("exact history resize ownership", () => {
           .evaluate((el) => {
             const spacer = document.createElement("div");
             spacer.dataset.contraction = "";
-            spacer.style.height = "700px";
+            spacer.style.height = "1200px";
             el.before(spacer);
           });
         await settle(page, history);

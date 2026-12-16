@@ -76,7 +76,7 @@ test.describe("time zone change prompt", () => {
     page,
     context,
     app,
-  }, testInfo) => {
+  }) => {
     const question = {
       name: "This computer’s time zone is America/New York",
     };
@@ -86,9 +86,6 @@ test.describe("time zone change prompt", () => {
     await page.goto(app.origin);
     const prompt = page.getByRole("dialog", question);
     await expect(prompt).toBeVisible();
-    await page.screenshot({
-      path: testInfo.outputPath("time-zone-change-prompt.png"),
-    });
 
     // Settings hides the question, which would cover its Close button.
     await page
@@ -104,9 +101,6 @@ test.describe("time zone change prompt", () => {
     await expect(setting).toHaveText("Ask");
     await setting.scrollIntoViewIfNeeded();
     await expect(prompt).toHaveCount(0);
-    await page.screenshot({
-      path: testInfo.outputPath("time-zone-change-setting.png"),
-    });
     await closeSettings(page);
     await expect(prompt).toBeVisible();
 

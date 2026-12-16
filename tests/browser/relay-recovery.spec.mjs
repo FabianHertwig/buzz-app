@@ -9,7 +9,7 @@ test.use({ productionBroker: true, historyCounts: { alpha: 1, beta: 1 } });
 test("relay reads recover automatically after the network returns", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   let offline = false;
   // This tests reads, not read-state publication. A read-state save that
   // fires after the network returns but before the live socket reattaches is
@@ -109,7 +109,6 @@ test("relay reads recover automatically after the network returns", async ({
   ).toBeVisible();
   // Fully on screen, after its entrance.
   await expect(notice).toBeInViewport({ ratio: 1 });
-  await page.screenshot({ path: testInfo.outputPath("offline.png") });
   // It leaves the composer and Send usable.
   await composer.fill("Draft while offline");
   await page
@@ -130,5 +129,4 @@ test("relay reads recover automatically after the network returns", async ({
     page.getByRole("textbox", { name: "Message #Beta", exact: true }),
   ).toBeVisible();
   await expect(page.getByText("primary beta message 0")).toBeVisible();
-  await page.screenshot({ path: testInfo.outputPath("recovered.png") });
 });

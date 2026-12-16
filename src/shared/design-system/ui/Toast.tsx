@@ -463,6 +463,8 @@ type NotificationArgs = [
     timeout?: number;
     /** Let people reach the action when the source is a modal. */
     reachableOverModal?: boolean;
+    /** Runs when the toast closes without its action. */
+    onDismiss?: (() => void) | undefined;
   },
   /** Milliseconds shown; Infinity holds it until dismissed. */
   duration?: number,
@@ -522,6 +524,13 @@ function notification(
         id: crypto.randomUUID(),
         toasterId,
         duration: duration ?? (action ? (action.timeout ?? 8000) : 4000),
+        ...(action?.onDismiss
+          ? {
+              onDismiss: () => {
+                if (!acted) action.onDismiss?.();
+              },
+            }
+          : {}),
       },
     ),
   );

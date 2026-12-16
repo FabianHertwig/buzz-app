@@ -1,0 +1,16 @@
+language js
+
+// Drag contexts come from shared/DndContext.tsx, which scrolls a list under a
+// held drag itself. dnd-kit's own auto-scroller leaves WebKit painting the
+// list away from where it responds.
+`import { $names } from $source` as $span where {
+  $source <: or {
+    `"@dnd-kit/core"`,
+    `'@dnd-kit/core'`
+  },
+  $names <: contains or {
+    `DndContext`,
+    `DndContext as $_`
+  },
+  register_diagnostic(span=$span, message="Import DndContext from shared/DndContext.tsx, which replaces dnd-kit's auto-scroll.", severity="error")
+}
