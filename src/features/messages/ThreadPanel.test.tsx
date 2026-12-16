@@ -10,7 +10,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { StrictMode } from "react";
+import { StrictMode, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { ThreadPanel, type ThreadPanelProps } from "./ThreadPanel";
@@ -61,7 +61,8 @@ vi.mock("./MessageRow", () => ({
     retry,
     onReply,
     onOpenMediaReview,
-  }: MessageRowProps) => (
+    branchSummary,
+  }: MessageRowProps & { branchSummary?: ReactNode }) => (
     <article data-message-id={row.id} data-scope={scope}>
       <span>{row.content}</span>
       <button type="button" onClick={() => onReply?.(row.id)}>
@@ -70,15 +71,20 @@ vi.mock("./MessageRow", () => ({
       <button type="button" onClick={() => retry?.(row.id)}>
         Retry {row.id}
       </button>
-      {row.attachments.map((attachment) => (
-        <button
-          key={attachment.url}
-          type="button"
-          onClick={() => onOpenMediaReview?.(row.id, attachment, 0)}
-        >
-          Open {row.content}
-        </button>
-      ))}
+      {/* Listed as a row lists its cards; a rail hides a card that draws nothing. */}
+      <div data-message-attachments="">
+        {row.attachments.map((attachment) => (
+          <div key={attachment.url} hidden={attachment.name === "blank"}>
+            <button
+              type="button"
+              onClick={() => onOpenMediaReview?.(row.id, attachment, 0)}
+            >
+              Open {attachment.name ?? row.content}
+            </button>
+          </div>
+        ))}
+      </div>
+      {branchSummary}
     </article>
   ),
 }));
@@ -335,6 +341,42 @@ function messagesHarness(
     },
   };
 }
+it("switches between recent replies and history without replacing the reply composer", () => {
+  const h = messagesHarness();
+  const props: ThreadPanelProps = h.props;
+  h.snapshot.replies = Array.from({ length: 9 }, (_, i) => ({
+    ...row,
+    id: String(i),
+    content: `reply ${i}`,
+    createdAt: 2 + i,
+    threadRootId: row.id,
+  }));
+  h.render();
+  const composer = screen.getByRole("region", { name: "Composer" });
+  const history = screen.getByRole("region", { name: "Thread messages" });
+  props.body = (recent) => (
+    <p>{recent.map((message) => message.content).join(", ")}</p>
+  );
+  h.rerenderProps();
+  act(() => {
+    expect(selectNewestMessage(history)).toBe(false);
+  });
+  expect(screen.queryByRole("region", { name: "Thread messages" })).toBeNull();
+  expect(
+    screen.getByText(
+      "reply 1, reply 2, reply 3, reply 4, reply 5, reply 6, reply 7, reply 8",
+    ),
+  ).toBeVisible();
+  expect(screen.getByRole("region", { name: "Composer" })).toBe(composer);
+  props.body = undefined;
+  h.rerenderProps();
+  const restored = screen.getByRole("region", { name: "Thread messages" });
+  act(() => {
+    expect(selectNewestMessage(restored)).toBe(true);
+  });
+  expect(document.activeElement).toHaveTextContent("reply 8");
+  expect(screen.getByRole("region", { name: "Composer" })).toBe(composer);
+});
 it("allocates only after commit and disposes distinct owned views under StrictMode", () => {
   const h = messagesHarness();
   renderToString(<ThreadPanel {...h.props} />);
@@ -400,6 +442,48 @@ it("allocation failure exposes an effective retry rather than leaving a spinner"
   expect(screen.queryByRole("alert")).toBeNull();
   expect(h.thread).toHaveBeenCalledTimes(2);
   expect(h.view.refresh).toHaveBeenCalledOnce();
+});
+it("offers retry beside the alternate body before the root loads", () => {
+  const h = messagesHarness();
+  const props: ThreadPanelProps = h.props;
+  props.body = () => <p>Outline</p>;
+  h.snapshot.root = undefined;
+  h.snapshot.status = "error";
+  h.snapshot.error = "offline";
+  h.render();
+  expect(screen.getByText("Outline")).toBeVisible();
+  expect(screen.getByRole("alert")).toHaveTextContent("offline");
+  fireEvent.click(screen.getByRole("button", { name: "Retry thread" }));
+  expect(h.view.refresh).toHaveBeenCalledTimes(2);
+  h.snapshot.root = row;
+  h.snapshot.status = "ready";
+  h.snapshot.error = undefined;
+  h.render();
+  expect(screen.queryByRole("button", { name: "Retry thread" })).toBeNull();
+  expect(screen.getByRole("region", { name: "Composer" })).toBeVisible();
+});
+it("recovers an unavailable subthread beside the alternate body", () => {
+  const h = messagesHarness();
+  const props: ThreadPanelProps = h.props;
+  props.body = () => <p>Outline</p>;
+  // With no selected reply the workspace opens at the branch anchor itself.
+  props.subthreadId = props.messageId;
+  props.sourceThreadId = "source";
+  props.threadRootId = "source";
+  h.snapshot.root = undefined;
+  h.snapshot.targetStatus = "unavailable";
+  h.render();
+  expect(screen.getByText("Outline")).toBeVisible();
+  expect(screen.getByText(/isn’t available/i)).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  h.view.refresh.mockImplementationOnce(async () => {
+    h.snapshot.root = { ...row, threadRootId: "source" };
+    h.snapshot.targetStatus = "ready";
+    h.render();
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  expect(screen.getByRole("region", { name: "Composer" })).toBeVisible();
 });
 it("offers error-only retry and no routine history controls", () => {
   const h = messagesHarness();
@@ -3725,6 +3809,89 @@ it("reveals a completed step selected by an exact thread link", async () => {
   ).toBeVisible();
 });
 
+const pageRect = (top: number, height: number) =>
+  new DOMRect(0, top, 400, height);
+
+/** Scrolls a thread showing `replies` to 500, asks for an older page, and
+ * delivers one reply above them that moves the page 300 down. `place` gives
+ * each other row's box, by its message ID, before (`shifted` 0) and after. */
+function pageInOlderReply(
+  h: ReturnType<typeof messagesHarness>,
+  replies: ChannelMessage[],
+  place: (
+    element: HTMLElement,
+    id: string | undefined,
+    shifted: number,
+  ) => DOMRect | undefined,
+) {
+  const olderReply = {
+    ...row,
+    id: "reply-older",
+    content: "older reply",
+    createdAt: 5,
+    createdAtMs: 5_000,
+    threadRootId: row.id,
+    replyParentId: row.id,
+  };
+  let shifted = 0;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      if (this === h.element) return pageRect(0, 600);
+      if (this.tagName === "OL") return pageRect(-400 + shifted, 1200);
+      const id =
+        this.dataset.messageId ??
+        (this.tagName === "LI"
+          ? this.querySelector<HTMLElement>("[data-message-id]")?.dataset
+              .messageId
+          : undefined);
+      if (id === olderReply.id) return pageRect(-700 + shifted, 300);
+      return place(this, id, shifted) ?? pageRect(-500, 80);
+    },
+  );
+  fireEvent.wheel(h.element, { deltaY: -1 });
+  h.scroll(500);
+  expect(h.view.loadMore).toHaveBeenCalledOnce();
+  shifted = 300;
+  h.resize(4300);
+  h.snapshot.replies = [olderReply, ...replies];
+  h.render();
+}
+
+it("anchors older pages on a captionless reply's first card that draws, past a hidden blank one", () => {
+  const h = messagesHarness();
+  const files = {
+    ...row,
+    id: "reply-files",
+    content: "",
+    createdAt: 12,
+    createdAtMs: 12_000,
+    threadRootId: row.id,
+    replyParentId: row.id,
+    attachments: [
+      { url: "https://relay.test/blank", kind: "file" as const, name: "blank" },
+      { url: "https://relay.test/notes", kind: "file" as const, name: "notes" },
+    ],
+  };
+  h.snapshot.direction = "older";
+  h.snapshot.canLoadMore = true;
+  h.snapshot.replies = [files];
+  const section = h.render();
+  expect(
+    within(section).getByRole("button", { name: "Open notes" }),
+  ).toBeVisible();
+
+  pageInOlderReply(h, [files], (element, id, shifted) => {
+    // A hidden card has no box, wherever its row moves.
+    if (element.hidden) return new DOMRect(0, 0, 0, 0);
+    if (element.parentElement?.hasAttribute("data-message-attachments"))
+      return pageRect(140 + shifted, 60);
+    // The older page takes the row's day divider: its card moves less.
+    if (id === files.id) return pageRect(shifted ? 460 : 100, 120);
+    return undefined;
+  });
+  expect(h.element.scrollTop).toBe(800);
+});
+
 it("anchors older pages on a visible top-level reply when an earlier branch is expanded", () => {
   const h = messagesHarness();
   const branchParent = {
@@ -3754,15 +3921,6 @@ it("anchors older pages on a visible top-level reply when an earlier branch is e
     threadRootId: row.id,
     replyParentId: row.id,
   };
-  const olderReply = {
-    ...row,
-    id: "reply-older",
-    content: "older reply",
-    createdAt: 5,
-    createdAtMs: 5_000,
-    threadRootId: row.id,
-    replyParentId: row.id,
-  };
   h.snapshot.direction = "older";
   h.snapshot.canLoadMore = true;
   h.snapshot.replies = [branchParent, branchChild, topLevel];
@@ -3773,38 +3931,20 @@ it("anchors older pages on a visible top-level reply when an earlier branch is e
   );
   expect(within(section).getByText("branch child")).toBeVisible();
 
-  let shifted = 0;
-  const rect = (top: number, height: number) =>
-    new DOMRect(0, top, 400, height);
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
-    function (this: HTMLElement) {
-      if (this === h.element) return rect(0, 600);
-      if (this.tagName === "OL") return rect(-400 + shifted, 1200);
-      const id =
-        this.dataset.messageId ??
-        (this.tagName === "LI"
-          ? this.querySelector<HTMLElement>("[data-message-id]")?.dataset
-              .messageId
-          : undefined);
-      if (id === olderReply.id) return rect(-700 + shifted, 300);
+  pageInOlderReply(
+    h,
+    [branchParent, branchChild, topLevel],
+    (element, id, shifted) => {
       if (id === branchParent.id)
-        return rect(-400 + shifted, this.tagName === "LI" ? 300 : 120);
-      if (id === branchChild.id) return rect(-250 + shifted, 100);
-      if (id === topLevel.id) return rect(100 + shifted, 120);
-      return rect(-500, 80);
+        return pageRect(-400 + shifted, element.tagName === "LI" ? 300 : 120);
+      if (id === branchChild.id) return pageRect(-250 + shifted, 100);
+      if (id === topLevel.id) return pageRect(100 + shifted, 120);
+      return undefined;
     },
   );
-
-  fireEvent.wheel(section, { deltaY: -1 });
-  h.scroll(500);
-  expect(h.view.loadMore).toHaveBeenCalledOnce();
-
-  shifted = 300;
-  h.resize(4300);
-  h.snapshot.replies = [olderReply, branchParent, branchChild, topLevel];
-  h.render();
   expect(h.element.scrollTop).toBe(800);
 });
+
 it.each([
   ["first loads without its parent", true],
   ["first loads with its parent", false],

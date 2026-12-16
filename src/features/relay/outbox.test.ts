@@ -37,7 +37,11 @@ function memoryStorage(): OutboxStorage {
   };
 }
 const owners: ReturnType<typeof createRelaySession>[] = [];
-function setup(storage = memoryStorage(), timeoutMs = 10000) {
+function setup(
+  storage = memoryStorage(),
+  timeoutMs = 10000,
+  backgroundReads?: number,
+) {
   const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
   const query = vi.spyOn(wire.transport, "query");
   const signatures: {
@@ -61,7 +65,11 @@ function setup(storage = memoryStorage(), timeoutMs = 10000) {
   );
   const owner = createRelaySession(
     { ...wire.transport, writer: { sign, publish } },
-    { outboxStorage: storage, deliveryTimeoutMs: timeoutMs },
+    {
+      outboxStorage: storage,
+      deliveryTimeoutMs: timeoutMs,
+      ...(backgroundReads ? { backgroundReads } : {}),
+    },
   );
   owners.push(owner);
   const outbox = owner.session.outbox;
@@ -467,6 +475,28 @@ it("never publishes when durable storage fails and reports that failure on the s
   expect(h.publish).not.toHaveBeenCalled();
   expect(h.sign).not.toHaveBeenCalled();
 });
+it("reports a send as unsaved while its save is pending or failed, until a later save writes it", async () => {
+  let full = true;
+  const h = setup({
+    load: () => [],
+    save: () => {
+      if (full) throw new Error("disk full");
+    },
+  });
+  const failed = h.send();
+  expect(h.outbox.unsaved?.()).toBe(true);
+  await flush();
+  expect(h.outbox.snapshot()[0]).toMatchObject({
+    event: { id: failed },
+    delivery: "failed",
+  });
+  expect(h.outbox.unsaved?.()).toBe(true);
+  // Each save writes every visible record, so the next one saves both.
+  full = false;
+  h.send();
+  await flush();
+  expect(h.outbox.unsaved?.()).toBe(false);
+});
 it("two identical sends in the same second are separate events", () => {
   const h = setup();
   const one = h.send(),
@@ -512,7 +542,7 @@ it("times out a non-cooperating publisher as unknown, then reconciles a relay ob
 });
 it("confirms an accepted send ahead of held author enrichment, but retries in background", async () => {
   vi.useFakeTimers();
-  const h = setup();
+  const h = setup(undefined, undefined, 1);
   const id = h.send();
   await vi.advanceTimersByTimeAsync(0);
   const signature = h.signatures.shift();

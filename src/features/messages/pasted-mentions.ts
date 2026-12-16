@@ -1,6 +1,6 @@
 import type { Node as EditorNode } from "prosemirror-model";
-import { scanMarkdown } from "../relay/message-content";
 import { PROFILE_CACHE_BASE, profileRosterRoom } from "../relay/budget";
+import { scanMarkdown } from "../relay/message-content";
 import { normalizeName } from "../search/person-match";
 import {
   composerMarkdownContext,
@@ -12,6 +12,38 @@ import { mentionAdmission, mentionChannel } from "./mention-admission";
 import { bareHostParts, messageLinkParts } from "./message-link-parts";
 import { pastedHandles } from "./pasted-handles";
 
+const UNMENTIONABLE = new Set([
+  "code",
+  "inlineCode",
+  "link",
+  "linkReference",
+  "image",
+  "imageReference",
+  "definition",
+  "html",
+  "blockquote",
+]);
+
+/** Source spans of Markdown where a handle mentions no one: code, links,
+ * images, raw HTML and quotes. Undefined when the Markdown nests too deeply
+ * to read. */
+export function unmentionableRanges(text: string) {
+  const { tree, tooDeep } = scanMarkdown(text);
+  if (tooDeep) return;
+  const ranges: { start: number; end: number }[] = [];
+  const pending = [tree];
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    if (!UNMENTIONABLE.has(node.type)) {
+      pending.push(...(node.children ?? []));
+      continue;
+    }
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if (start !== undefined && end !== undefined) ranges.push({ start, end });
+  }
+  return ranges;
+}
+
 /** Only standalone handles in pasted prose, never existing chips, links, code,
  * quoted text or a partial handle joined to text outside the paste. */
 export function pastedMentionRanges(
@@ -22,9 +54,9 @@ export function pastedMentionRanges(
   const source = projectComposerDocument(doc);
   if (!source.draft.text.slice(start, end).includes("@")) return [];
   const context = composerMarkdownContext(doc, source);
-  const { tree, tooDeep } = scanMarkdown(context.text);
-  if (tooDeep) return [];
-  const blocked = [...context.protected, ...source.tokens];
+  const unmentionable = unmentionableRanges(context.text);
+  if (!unmentionable) return [];
+  const blocked = [...context.protected, ...source.tokens, ...unmentionable];
   messageLinkParts(context.text, undefined, (start, end) =>
     blocked.push({ start, end }),
   );
@@ -33,29 +65,6 @@ export function pastedMentionRanges(
     if (part.url)
       blocked.push({ start: offset, end: offset + part.text.length });
     offset += part.text.length;
-  }
-  const pending = [tree];
-  while (pending.length) {
-    const node = pending.pop();
-    if (!node) continue;
-    if (
-      [
-        "code",
-        "inlineCode",
-        "link",
-        "linkReference",
-        "image",
-        "imageReference",
-        "definition",
-        "html",
-        "blockquote",
-      ].includes(node.type)
-    ) {
-      const from = node.position?.start.offset;
-      const to = node.position?.end.offset;
-      if (from !== undefined && to !== undefined)
-        blocked.push({ start: from, end: to });
-    } else pending.push(...(node.children ?? []));
   }
   doc.descendants((node, position) => {
     if (node.type.name !== "blockquote") return;

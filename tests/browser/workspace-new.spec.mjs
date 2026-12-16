@@ -9,7 +9,7 @@ test.use({
 test("workspace headings remember their own creation action", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.goto(app.origin);
   await openPage(page, "Messages");
   const work = page.locator('[data-sidebar-section="group:work"]');
@@ -31,11 +31,6 @@ test("workspace headings remember their own creation action", async ({
   await expect(
     page.getByRole("menuitem", { name: "New channel", exact: true }),
   ).toBeVisible();
-  await page.screenshot({
-    path: testInfo.outputPath("workspace-new-options.png"),
-    animations: "disabled",
-    clip: { x: 55, y: 44, width: 470, height: 380 },
-  });
   await page.getByRole("menuitem", { name: "New DM", exact: true }).click();
   await expect(
     page.getByRole("region", { name: "New message", exact: true }),
@@ -54,11 +49,6 @@ test("workspace headings remember their own creation action", async ({
   await remembered.focus();
   await expect(remembered).toBeVisible();
   await page.locator('[data-sidebar-section="group:laptop"]').hover();
-  await page.screenshot({
-    path: testInfo.outputPath("workspace-new-remembered.png"),
-    animations: "disabled",
-    clip: { x: 55, y: 44, width: 267, height: 360 },
-  });
   await remembered.press("Enter");
   await expect(
     page.getByRole("region", { name: "New message", exact: true }),

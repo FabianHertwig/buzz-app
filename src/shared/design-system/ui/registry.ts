@@ -598,6 +598,7 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
       "destructive",
       "outline",
       "outline-subtle: standard border for quiet secondary actions",
+      "row-control (proposed): inline navigation-row capsule — hollow outline at rest, panel cutout on a selected row, solid accent when active",
       "attention (proposed): light dashed danger outline with slow marching ants",
       "glass",
       "glass-ghost (proposed): quiet artwork control with glass hover/open states",

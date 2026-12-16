@@ -54,6 +54,7 @@ vi.mock("../plugins/storage", async (original) => {
         async getCatalog() {
           await catalogGate.value;
           const result = await storage.getCatalog();
+          if (result.status === "unchanged") return result;
           return catalogGate.edit?.(result) ?? result;
         },
       };

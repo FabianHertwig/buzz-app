@@ -24,7 +24,7 @@ test("workspace settings rename preserves filing in ordinary and composed headin
   const sidebar = page.getByRole("navigation", { name: "Subscribed channels" });
   await sidebar.getByRole("button", { name: "Alpha", exact: true }).hover();
   await sidebar.getByRole("button", { name: "Actions for Alpha" }).click();
-  await page.getByRole("menuitem", { name: "Move to…", exact: true }).focus();
+  await page.getByRole("menuitem", { name: "Move to", exact: true }).focus();
   await page.keyboard.press("ArrowRight");
   await page
     .getByRole("menuitem", { name: "Create new…", exact: true })

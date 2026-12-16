@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { DndContext } from "@dnd-kit/core";
 import {
   act,
   cleanup,
@@ -27,6 +26,7 @@ import {
   createRelaySession,
   type RelaySession,
 } from "../../features/relay/session";
+import { DndContext } from "../../shared/DndContext";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import {
   SOLO_CHAT_CAP,
@@ -299,7 +299,7 @@ it("creates and moves through the relay service, then restores in a fresh store"
   (await screen.findByRole("menuitem", { name: "Move to" })).focus();
   await user.keyboard("{ArrowRight}");
   await user.click(
-    await screen.findByRole("menuitem", { name: "New workspace" }),
+    await screen.findByRole("menuitem", { name: "Create new…" }),
   );
   await user.type(screen.getByRole("textbox", { name: "Name" }), "Projects");
   await user.click(screen.getByRole("button", { name: "Create and move" }));
@@ -344,7 +344,7 @@ it("rolls back a rejected move and keeps retry available", async () => {
   );
   (await screen.findByRole("menuitem", { name: "Move to" })).focus();
   await user.keyboard("{ArrowRight}");
-  await user.click(await screen.findByRole("menuitem", { name: "Work" }));
+  await user.click(await screen.findByRole("menuitemradio", { name: "Work" }));
   expect(await screen.findByText("Relay unavailable")).toBeVisible();
   expect(
     projectOf(screen.getByRole("button", { name: "Chats" })),
@@ -433,25 +433,27 @@ it("reports a clipboard failure without claiming success", async () => {
   expect(await screen.findByText("Couldn’t copy the link.")).toBeVisible();
 });
 
-it("only offers Chats as a destination from a project", async () => {
+it("moves a chat into a workspace and removes it, with no home row", async () => {
   const h = fixture();
   const user = userEvent.setup();
   const store = h.store();
   render(h.view(store.queries));
-  const openProjectMenu = async () => {
+  const openMoveTo = async () => {
     await user.click(
       await screen.findByRole("button", { name: "Actions for Planning" }),
     );
     (await screen.findByRole("menuitem", { name: "Move to" })).focus();
     await user.keyboard("{ArrowRight}");
-    await screen.findByRole("menuitem", { name: "New workspace" });
+    await screen.findByRole("menuitem", { name: "Create new…" });
   };
-  await openProjectMenu();
-  expect(screen.queryByRole("menuitem", { name: "Chats" })).toBeNull();
-  await user.click(screen.getByRole("menuitem", { name: "Work" }));
+  await openMoveTo();
+  expect(screen.queryByRole("menuitemradio", { name: "Chats" })).toBeNull();
+  expect(screen.queryByRole("menuitem", { name: /^Remove from/ })).toBeNull();
+  await user.click(screen.getByRole("menuitemradio", { name: "Work" }));
   await waitFor(() => expect(h.saved().assignments.chat).toBe("work"));
-  await openProjectMenu();
-  await user.click(screen.getByRole("menuitem", { name: "Chats" }));
+  await openMoveTo();
+  expect(screen.getByRole("menuitemradio", { name: "Work" })).toBeChecked();
+  await user.click(screen.getByRole("menuitem", { name: "Remove from Work" }));
   await waitFor(() => expect(h.saved().assignments.chat).toBeUndefined());
   store.dispose();
 });
@@ -1138,7 +1140,9 @@ it.each([false, true])(
     );
     (await screen.findByRole("menuitem", { name: "Move to" })).focus();
     await user.keyboard("{ArrowRight}");
-    await user.click(await screen.findByRole("menuitem", { name: "Work" }));
+    await user.click(
+      await screen.findByRole("menuitemradio", { name: "Work" }),
+    );
     await waitFor(() => expect(h.saved().assignments.chat).toBe("work"));
     if (collapsed) {
       expect(heading).toHaveAttribute("aria-expanded", "false");
@@ -1249,7 +1253,7 @@ it("rejects a late personal move through the same owner used by menu selections 
     await user.click(screen.getByRole("button", { name: "Actions for Owned" }));
     (await screen.findByRole("menuitem", { name: "Move to" })).focus();
     await user.keyboard("{ArrowRight}");
-    const target = await screen.findByRole("menuitem", { name: "Work" });
+    const target = await screen.findByRole("menuitemradio", { name: "Work" });
     await act(async () => {
       h.roster([channel]);
       fireEvent.click(target);

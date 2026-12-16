@@ -132,6 +132,7 @@ import {
 import {
   buzzCopyDocument,
   externalLinkMarkdown,
+  externalTableMarkdown,
   composerClipboard,
   hasProtectedClipboardMentions,
   identityLink,
@@ -184,6 +185,14 @@ const arrowDirections: Partial<
   ArrowUp: "up",
   ArrowDown: "down",
 };
+/** An empty inline image, as ProseMirror's own separator, that gives the
+ * browser a caret position before a token that starts a line. */
+function lineStartSeparator() {
+  const separator = document.createElement("img");
+  separator.className = "ProseMirror-separator";
+  separator.alt = "";
+  return separator;
+}
 /** The source offsets of the line edges, between line breaks, around `offset`. */
 function lineBounds(text: string, offset: number) {
   const end = text.indexOf("\n", offset);
@@ -678,6 +687,9 @@ export function EditableInput({
     };
     const maxPendingPastedHandles = 128;
     let separateHistory = false;
+    // A block's source, such as a table, pasted with no marks at all: the
+    // caret's or a replaced selection's would wrap each line in delimiters.
+    let pastingUnmarked = false;
     // WebKit saves the caret as a character count before a system text
     // replacement (smart quotes, autocorrect) and restores it by that count
     // afterwards. Beside an uneditable chip that restore can fail, and WebKit
@@ -1070,16 +1082,28 @@ export function EditableInput({
               }),
             );
           }
-          state.doc.descendants((node, pos) => {
-            if (
-              node.type.name === "token" &&
-              from < to &&
-              from <= pos &&
-              to >= pos + node.nodeSize
-            )
+          state.doc.descendants((node, pos, parent, index) => {
+            if (node.type.name !== "token") return;
+            if (from < to && from <= pos && to >= pos + node.nodeSize)
               ranges.push(
                 Decoration.node(pos, pos + node.nodeSize, {
                   "data-editor-selected": "",
+                }),
+              );
+            // Browsers have no caret position between a line break and an
+            // uneditable node: a caret before a token that starts a line is
+            // drawn and typed into on the line above in WebKit, and after the
+            // token in Chromium. ProseMirror gives a token that ends a line
+            // the same separator.
+            const before = index > 0 ? parent?.child(index - 1) : undefined;
+            if (
+              before?.type === composerSchema.nodes.hard_break ||
+              before?.text?.endsWith("\n")
+            )
+              ranges.push(
+                Decoration.widget(pos, lineStartSeparator, {
+                  side: -1,
+                  key: "line-start-separator",
                 }),
               );
           });
@@ -1238,9 +1262,11 @@ export function EditableInput({
         ? source.position(range.end, -1)
         : editor.state.selection.to;
       const $from = editor.state.doc.resolve(from);
-      const marks = $from.parent.type
-        .allowedMarks(editor.state.storedMarks ?? $from.marks())
-        .filter((mark) => mark.type !== composerSchema.marks.recipient);
+      const marks = pastingUnmarked
+        ? []
+        : $from.parent.type
+            .allowedMarks(editor.state.storedMarks ?? $from.marks())
+            .filter((mark) => mark.type !== composerSchema.marks.recipient);
       text = text.replace(/\r\n?/g, "\n");
       const tr = closeHistory(editor.state.tr);
       if (recipient) {
@@ -1318,6 +1344,14 @@ export function EditableInput({
       text: string,
       onTooLong: (() => void) | undefined = current.current.onPasteTooLong,
     ) => insert(text, undefined, undefined, undefined, true, onTooLong);
+    const pasteUnmarked = (paste: () => boolean) => {
+      pastingUnmarked = true;
+      try {
+        return paste();
+      } finally {
+        pastingUnmarked = false;
+      }
+    };
     /** Without formatting, this app's copy pastes as its Markdown source. Its
      * identity links stay source, so they become recipients as typed ones do. */
     const flattenedSource = (copy: EditorNode) => {
@@ -1327,9 +1361,12 @@ export function EditableInput({
       const single =
         copy.childCount === 1 &&
         copy.firstChild?.type === composerSchema.nodes.paragraph;
-      if (single || !markdown) return markdown;
-      // A blank line keeps neighbouring text out of the block: a lazy line
-      // would join a quote or list, and some lists cannot interrupt prose.
+      return single || !markdown ? markdown : ownBlockSource(markdown);
+    };
+    /** A blank line keeps neighbouring text out of a pasted block's source: a
+     * lazy line would join a quote, list or table, and some lists cannot
+     * interrupt prose. */
+    const ownBlockSource = (markdown: string) => {
       const source = projection();
       const { from, to } = editor.state.selection;
       const before = source.draft.text.slice(0, source.source(from));
@@ -3294,14 +3331,25 @@ export function EditableInput({
             const source = projection(),
               start = source.source(editor.state.selection.from),
               end = source.source(editor.state.selection.to);
-            const externalLinks =
-              !code && prose === undefined
-                ? externalLinkMarkdown(html, hasPlain ? plain : undefined)
-                : undefined;
-            const text = (!code && (prose ?? externalLinks)) || plain || "";
+            const copiedPlain = hasPlain ? plain : undefined;
+            const convertsHtml = !code && prose === undefined;
+            const tableMarkdown =
+              convertsHtml &&
+              externalTableMarkdown(
+                html,
+                copiedPlain,
+                current.current.maxLength,
+              );
+            const table = tableMarkdown
+              ? ownBlockSource(tableMarkdown)
+              : undefined;
+            const external = convertsHtml
+              ? (table ?? externalLinkMarkdown(html, copiedPlain))
+              : undefined;
+            const text = (!code && (prose ?? external)) || plain || "";
             if (!text) return true;
             const fallbackPlain =
-              externalLinks && hasPlain && plain && externalLinks !== plain
+              external && hasPlain && plain && external !== plain
                 ? plain
                 : undefined;
             // A bare URL pasted over selected text links the selection, as other
@@ -3404,11 +3452,13 @@ export function EditableInput({
             const silentTooLong = current.current.onPasteTooLong
               ? () => {}
               : undefined;
-            if (
-              !pasteText(
+            const pasteConverted = () =>
+              pasteText(
                 text,
                 fallbackPlain ? silentTooLong : current.current.onPasteTooLong,
-              ) &&
+              );
+            if (
+              !(table ? pasteUnmarked(pasteConverted) : pasteConverted()) &&
               fallbackPlain
             )
               pasteText(fallbackPlain, current.current.onPasteTooLong);

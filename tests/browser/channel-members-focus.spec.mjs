@@ -2033,7 +2033,7 @@ test("plugin additions retain Search focus unless it was deliberately moved", as
 // Browser layout is required to prove the helper inset and role-label geometry.
 test("member helper aligns with content and Owner stays beside a person's name", async ({
   page,
-}, testInfo) => {
+}) => {
   for (const [mode, width, fontSize] of [
     ["light", 1280, 16],
     ["dark", 390, 20],
@@ -2099,11 +2099,6 @@ test("member helper aligns with content and Owner stays beside a person's name",
       expect(
         await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth),
       ).toBe(true);
-      await dialog.screenshot({
-        path: testInfo.outputPath(
-          `members-${mode}-${visitor ? "visitor" : "owner"}.png`,
-        ),
-      });
     }
   }
 });
@@ -2111,7 +2106,7 @@ test("member helper aligns with content and Owner stays beside a person's name",
 // Browser-only: native focus and rendered add/roster geometry after membership confirmation.
 test("Solo adds an agent with pointer or Enter and retains the search focus", async ({
   page,
-}, testInfo) => {
+}) => {
   for (const [mode, width, keyboard] of [
     ["light", 1280, false],
     ["dark", 390, true],
@@ -2141,9 +2136,6 @@ test("Solo adds an agent with pointer or Enter and retains the search focus", as
       dialog.getByRole("region", { name: "People", exact: true }),
     ).toHaveCount(0);
     await expect(dialog.locator("mark")).toHaveCount(0);
-    await dialog.screenshot({
-      path: testInfo.outputPath(`solo-add-${mode}.png`),
-    });
     if (keyboard) {
       await search.fill("Morgan");
       await search.press("Enter");

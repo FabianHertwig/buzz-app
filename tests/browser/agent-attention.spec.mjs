@@ -3,7 +3,7 @@ import { test, expect } from "./source-fixture.mjs";
 // Real browser focus and scroll geometry are outside jsdom.
 test("The Attention tab fits both themes and sizes and manages existing watches by keyboard", async ({
   page,
-}, testInfo) => {
+}) => {
   await page.goto("/tests/fixtures/agent-attention.html");
   const pane = page.getByRole("region", { name: "Attention", exact: true });
   await expect(pane).toBeVisible();
@@ -29,18 +29,12 @@ test("The Attention tab fits both themes and sizes and manages existing watches 
   await expect(interest.locator(".attention-interest-summary")).toHaveCount(0);
   // A person in the instructions shows by name and opens their profile.
   await interest.locator(".attention-instructions summary").click();
-  await interest.screenshot({
-    path: testInfo.outputPath("interest-profile-link.png"),
-  });
   await interest.getByRole("button", { name: "Sam", exact: true }).click();
   await expect(page.locator("body")).toHaveAttribute(
     "data-opened",
     /^nostr:npub1/,
   );
   await expect(interest).not.toContainText("npub1");
-  await titled.screenshot({
-    path: testInfo.outputPath("interest-summary.png"),
-  });
   await page
     .getByRole("button", {
       name: "Details for Release discussion",
@@ -82,10 +76,6 @@ test("The Attention tab fits both themes and sizes and manages existing watches 
   await page.keyboard.press("Shift+Tab");
   await expect(stamp).toHaveCSS("opacity", "1");
   await page.setViewportSize({ width: 1280, height: 900 });
-  await page.screenshot({
-    path: testInfo.outputPath("watching-recent-events.png"),
-    fullPage: true,
-  });
   await page
     .getByRole("button", { name: "Watch status for Release discussion" })
     .click();
@@ -95,9 +85,6 @@ test("The Attention tab fits both themes and sizes and manages existing watches 
       exact: true,
     }),
   ).toHaveCSS("opacity", "1");
-  await page.screenshot({
-    path: testInfo.outputPath("trigger-status-menu.png"),
-  });
   await page.keyboard.press("Escape");
   for (const theme of ["light", "dark"]) {
     for (const width of [390, 1280]) {
@@ -129,9 +116,6 @@ test("The Attention tab fits both themes and sizes and manages existing watches 
       exact: true,
     }),
   ).toHaveCSS("opacity", "1");
-  await page.screenshot({
-    path: testInfo.outputPath("interest-status-menu.png"),
-  });
   await page
     .getByRole("menu", {
       name: "Interest status for Release planning",
@@ -278,7 +262,7 @@ test.describe("touch delete actions", () => {
   test.use({ hasTouch: true });
   test("keeps watch and Interest deletion available without hover", async ({
     page,
-  }, testInfo) => {
+  }) => {
     await page.goto("/tests/fixtures/agent-attention.html");
     expect(await page.evaluate(() => matchMedia("(hover: none)").matches)).toBe(
       true,
@@ -315,9 +299,6 @@ test.describe("touch delete actions", () => {
     const dialog = page.getByRole("alertdialog");
     await expect(dialog).toBeVisible();
     await expect(dialog).toHaveCSS("opacity", "1");
-    await page.screenshot({
-      path: testInfo.outputPath("delete-interest-confirmation.png"),
-    });
     await dialog.getByRole("button", { name: "Cancel", exact: true }).tap();
     await expect(remaining).toBeVisible();
     await remaining.tap();

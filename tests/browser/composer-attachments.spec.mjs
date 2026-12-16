@@ -167,9 +167,6 @@ test("picker, pane drop and clipboard files use the same attachment draft and ex
     );
     expect(boxes.every((box) => box.top === boxes[0].top)).toBe(true);
     expect(boxes[1].left).toBeGreaterThan(boxes[0].left);
-    await form.screenshot({
-      path: test.info().outputPath("compact-attachments.png"),
-    });
 
     await form.getByRole("button", { name: "Remove dropped.txt" }).click();
     await expect(form.getByText(/Ready$/)).toHaveCount(2);
@@ -288,9 +285,6 @@ test("a sent attachment keeps uploading after navigation and publishes to its or
     expect(
       await page.evaluate(() => window.composerFixture.published()),
     ).toEqual([]);
-    await page.screenshot({
-      path: test.info().outputPath("background-upload-navigated.png"),
-    });
 
     release();
     await expect(
@@ -458,9 +452,6 @@ sourceTest(
           (recipientBox.y + recipientBox.height / 2),
       ),
     ).toBeLessThanOrEqual(2);
-    await page.screenshot({
-      path: test.info().outputPath("attachment-toolbar.png"),
-    });
     await page.evaluate(() =>
       window.mentionFixture.change("disable", "buzz.mentions"),
     );
@@ -785,9 +776,6 @@ test("local previews stay interactive during eager upload and removal collapses 
         }),
       )
       .toBeGreaterThanOrEqual(0);
-    await form.screenshot({
-      path: test.info().outputPath("keyboard-focus-corners.png"),
-    });
     const trigger = form.getByRole("button", { name: "Preview clip.mp4" });
     await expect
       .poll(() => trigger.locator("video").evaluate((el) => el.videoWidth))
@@ -851,9 +839,6 @@ test("local previews stay interactive during eager upload and removal collapses 
         ),
       )
       .toBe(0);
-    await dialog.screenshot({
-      path: test.info().outputPath("attachment-viewer.png"),
-    });
     const video = dialog.locator("video");
     await expect
       .poll(() => video.evaluate((el) => el.readyState))
@@ -1026,9 +1011,6 @@ test("local previews stay interactive during eager upload and removal collapses 
       }
       await retry.click({ trial: true });
       await failedRemove.click({ trial: true });
-      await form.screenshot({
-        path: test.info().outputPath(`upload-failure-${width}.png`),
-      });
       // Error actions must stay clear of the following image, at any UI size.
       expect(
         await failedRemove.evaluate((el) => {
@@ -1044,9 +1026,6 @@ test("local previews stay interactive during eager upload and removal collapses 
       document.documentElement.style.fontSize = "";
     });
     await page.setViewportSize({ width: 1440, height: 950 });
-    await form.screenshot({
-      path: test.info().outputPath("compact-upload-retry.png"),
-    });
     // A second rejection must restore the explanation and leave the draft intact.
     const rejectedRetry = page.waitForResponse(
       (response) =>
