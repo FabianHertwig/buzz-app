@@ -722,7 +722,7 @@ test("reads each page's preferences in one bounded request", async ({
         .map((id) => ({ id, value: { pinned: true } })),
     });
     // A repeated ID and an ID with no preference sit between the first and
-    // last selected entries. The full range batch primes direct reads.
+    // last selected entries. The range batch fills before the last two IDs.
     const definition = {
       name: "spread",
       project: ({ record }) => {
@@ -862,14 +862,274 @@ test("reads each page's preferences in one bounded request", async ({
       [name(0), { seen: name(0) }],
     ],
   });
-  // After a full batch, each entry reads its own preference.
-  expect(result.spreadRepeated).toEqual({
-    ...result.spread,
-    batchedPreferences: 0,
-  });
+  // Each read decides from its own rows, so a repeat costs the same.
+  expect(result.spreadRepeated).toEqual(result.spread);
   expect(result.spreadMatching).toEqual({
-    ...result.spreadRepeated,
-    requests: result.spreadRepeated.requests + 1,
+    ...result.spread,
+    requests: result.spread.requests + 1,
+  });
+});
+
+// Both windows project the same way, so a preference write reindexes alike.
+function installProbeCollection() {
+  const name = (n) => `task-${String(n).padStart(3, "0")}`;
+  const selections = {
+    wide: [0, 1, 2, 280, 290, 450, 550],
+    sparse: [280, 282, 284, 286, 288, 400, 450, 500, 550, 599],
+  };
+  const members = Object.entries(selections).map(([index, numbers]) => [
+    index,
+    new Set(numbers.map(name)),
+  ]);
+  window.probeName = name;
+  window.openProbe = () =>
+    window.artifactTest.open("viewer", "relay", "test", {
+      name: "probe",
+      project: ({ record }) => [
+        { index: "all", value: "", order: record.id },
+        ...members
+          .filter(([, ids]) => ids.has(record.id))
+          .map(([index]) => ({ index, value: "", order: record.id })),
+      ],
+    });
+}
+
+// Past a full value batch, keys show which selected IDs need a read. A page
+// that finds most of its preferences sets the handle's dense hint; a page
+// read under the hint that finds many missing clears it.
+test("reads only the preferences each page selects, decided per page", async ({
+  page,
+  context,
+  storageUrl,
+}) => {
+  await open(page, storageUrl);
+  const other = await context.newPage();
+  await open(other, storageUrl);
+  await page.evaluate(installProbeCollection);
+  await other.evaluate(installProbeCollection);
+  await page.evaluate(async () => {
+    const name = window.probeName;
+    const c = window.openProbe();
+    const ids = Array.from({ length: 600 }, (_, n) => name(n));
+    await c.importBatch({
+      records: ids.map((id) => ({ id, local: {} })),
+      preferences: [...ids.slice(0, 300), name(550), name(580)].map((id) => ({
+        id,
+        value: { seen: id },
+      })),
+    });
+    const counts = new Map();
+    const methods = ["get", "getAll", "getAllKeys", "openCursor", "count"];
+    const originals = methods.map((method) => IDBObjectStore.prototype[method]);
+    for (const [n, method] of methods.entries())
+      IDBObjectStore.prototype[method] = function (...args) {
+        const label = `${this.name}.${method}`;
+        counts.set(label, (counts.get(label) ?? 0) + 1);
+        return originals[n].apply(this, args);
+      };
+    window.measure = async (index, limit) => {
+      counts.clear();
+      const result = await c.page({ index, value: "", limit });
+      const reads = Object.fromEntries(counts);
+      const direct = await c.getMany(
+        result.entries.map(({ record }) => record.id),
+      );
+      return {
+        requests: Object.values(reads).reduce((sum, n) => sum + n, 0),
+        preferences: {
+          getAll: reads["preferences.getAll"] ?? 0,
+          getAllKeys: reads["preferences.getAllKeys"] ?? 0,
+          get: reads["preferences.get"] ?? 0,
+        },
+        rows: result.entries.map(({ record, preference }) => [
+          record.id,
+          preference ?? null,
+        ]),
+        sameAsDirect: JSON.stringify(result.entries) === JSON.stringify(direct),
+      };
+    };
+  });
+  const measured = await page.evaluate(async () => ({
+    wide: await window.measure("wide", 7),
+    sparse: await window.measure("sparse", 10),
+    all: await window.measure("all", 20),
+    sparseAgain: await window.measure("sparse", 10),
+  }));
+  const name = (n) => `task-${String(n).padStart(3, "0")}`;
+  const saved = new Set([
+    ...Array.from({ length: 300 }, (_, n) => n),
+    550,
+    580,
+  ]);
+  const rows = (numbers, changed = {}) =>
+    numbers.map((n) => [
+      name(n),
+      changed[n] ?? (saved.has(n) ? { seen: name(n) } : null),
+    ]);
+  // The first batch ends at task-007 and the key batch is full at task-263.
+  // Every later ID reads directly, including the missing task-450. Six of
+  // seven IDs have a preference, which sets the dense hint.
+  expect(measured.wide).toEqual({
+    requests: 2 + 7 + 1 + 1 + 4,
+    preferences: { getAll: 1, getAllKeys: 1, get: 4 },
+    rows: rows([0, 1, 2, 280, 290, 450, 550]),
+    sameAsDirect: true,
+  });
+  const sparseRows = rows([280, 282, 284, 286, 288, 400, 450, 500, 550, 599]);
+  // Under the hint each ID reads directly. Four of ten miss, which clears it.
+  expect(measured.sparse).toEqual({
+    requests: 2 + 10 + 10,
+    preferences: { getAll: 0, getAllKeys: 0, get: 10 },
+    rows: sparseRows,
+    sameAsDirect: true,
+  });
+  // The first batch ends at task-290. Of the later IDs, only task-550 has a key.
+  const sparse = {
+    requests: 2 + 10 + 1 + 1 + 1,
+    preferences: { getAll: 1, getAllKeys: 1, get: 1 },
+    rows: sparseRows,
+    sameAsDirect: true,
+  };
+  expect(measured.all).toEqual({
+    requests: 2 + 20 + 1,
+    preferences: { getAll: 1, getAllKeys: 0, get: 0 },
+    rows: rows(Array.from({ length: 20 }, (_, n) => n)),
+    sameAsDirect: true,
+  });
+  expect(measured.sparseAgain).toEqual(sparse);
+  await other.evaluate(async () => {
+    const c = window.openProbe();
+    const value = () => ({ seen: "other window" });
+    await c.preferences.update(window.probeName(400), value);
+    await c.preferences.update(window.probeName(550), value);
+  });
+  const afterWrite = await page.evaluate(() => window.measure("sparse", 10));
+  const written = { seen: "other window" };
+  expect(afterWrite).toEqual({
+    requests: 2 + 10 + 1 + 1 + 2,
+    preferences: { getAll: 1, getAllKeys: 1, get: 2 },
+    rows: rows([280, 282, 284, 286, 288, 400, 450, 500, 550, 599], {
+      400: written,
+      550: written,
+    }),
+    sameAsDirect: true,
+  });
+});
+
+// In a dense collection, a page's ID range holds mostly unselected
+// preferences. The hint only picks the reads: every page equals the same page
+// from a new handle and a direct lookup.
+test("reads each ID directly while a handle's pages stay dense", async ({
+  page,
+  storageUrl,
+}) => {
+  await open(page, storageUrl);
+  const result = await page.evaluate(async () => {
+    const name = (n) => `task-${String(n).padStart(3, "0")}`;
+    const openDense = () =>
+      window.artifactTest.open("viewer", "relay", "test", {
+        name: "dense",
+        project: ({ record }) => [
+          ...(record.local?.listed
+            ? [{ index: "listed", value: "", order: record.id }]
+            : []),
+          // One entry listed twice, which gets its own preference copy.
+          ...(record.id === name(10)
+            ? [{ index: "listed", value: "", order: `${record.id}~` }]
+            : []),
+        ],
+      });
+    const c = openDense();
+    const ids = Array.from({ length: 200 }, (_, n) => name(n));
+    await c.importBatch({
+      records: ids.map((id, n) => ({ id, local: { listed: n % 5 === 0 } })),
+      preferences: ids.map((id) => ({ id, value: { seen: id } })),
+    });
+    const listed = (numbers) => ({
+      records: numbers.map((n) => ({
+        id: `${name(n)}-new`,
+        local: { listed: true },
+      })),
+    });
+    const counts = new Map();
+    // Runs once, as the next preference request is queued.
+    let onPreferenceRead;
+    const methods = ["get", "getAll", "getAllKeys"];
+    const originals = methods.map((method) => IDBObjectStore.prototype[method]);
+    for (const [n, method] of methods.entries())
+      IDBObjectStore.prototype[method] = function (...args) {
+        const request = originals[n].apply(this, args);
+        if (this.name !== "preferences") return request;
+        counts.set(method, (counts.get(method) ?? 0) + 1);
+        onPreferenceRead?.();
+        onPreferenceRead = undefined;
+        return request;
+      };
+    const first = { index: "listed", value: "", limit: 20 };
+    const second = { ...first, after: { id: name(90), order: name(90) } };
+    const read = async (query) => {
+      counts.clear();
+      const { entries } = await c.page(query);
+      const preferences = Object.fromEntries(counts);
+      const copies = entries
+        .filter(({ record }) => record.id === name(10))
+        .map(({ preference }) => preference);
+      const fresh = await openDense().page(query);
+      const direct = await c.getMany(entries.map(({ record }) => record.id));
+      const text = JSON.stringify(entries);
+      return {
+        preferences,
+        copies: [copies.length, new Set(copies).size],
+        sameAsFresh: text === JSON.stringify(fresh.entries),
+        sameAsDirect: text === JSON.stringify(direct),
+      };
+    };
+    try {
+      const dense = await read(first);
+      const hinted = await read(first);
+      onPreferenceRead = () =>
+        window.dispatchEvent(
+          new PageTransitionEvent("pageshow", { persisted: true }),
+        );
+      const resetDuring = await read(first);
+      const afterReset = await read(first);
+      await c.importBatch(listed([100]));
+      const mixed = await read(second);
+      await c.importBatch(listed(Array.from({ length: 9 }, (_, n) => n * 5)));
+      const turned = await read(first);
+      const sparse = await read(first);
+      return { dense, hinted, resetDuring, afterReset, mixed, turned, sparse };
+    } finally {
+      for (const [n, method] of methods.entries())
+        IDBObjectStore.prototype[method] = originals[n];
+    }
+  });
+  const same = { sameAsFresh: true, sameAsDirect: true };
+  // Nineteen IDs from task-000 to task-090. The value batch ends at task-019
+  // and the probe finds all 15 later IDs, so the page sets the hint.
+  const ranged = {
+    preferences: { getAll: 1, getAllKeys: 1, get: 15 },
+    copies: [2, 2],
+    ...same,
+  };
+  expect(result).toEqual({
+    dense: ranged,
+    hinted: { preferences: { get: 19 }, copies: [2, 2], ...same },
+    // A reset arrives after this hinted page queued its first read. It clears
+    // the hint, and the page, which chose its reads before it, cannot set the
+    // hint again: the next page reads a range and sets it.
+    resetDuring: { preferences: { get: 19 }, copies: [2, 2], ...same },
+    afterReset: ranged,
+    // One of 20 IDs misses, which keeps the hint.
+    mixed: { preferences: { get: 20 }, copies: [0, 0], ...same },
+    // Nine of 19 IDs miss, which clears the hint.
+    turned: { preferences: { get: 19 }, copies: [2, 2], ...same },
+    // The value batch ends at task-019; six later IDs have a key.
+    sparse: {
+      preferences: { getAll: 1, getAllKeys: 1, get: 6 },
+      copies: [2, 2],
+      ...same,
+    },
   });
 });
 
