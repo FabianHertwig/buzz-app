@@ -103,6 +103,17 @@ it("picks an installed family from a searchable dropdown and applies it", async 
   expect(font.snapshot().family).toBe("JetBrainsMono Nerd Font Mono");
 });
 
+it("leaves out installed families the field would refuse", async () => {
+  setup(async () => ["Menlo", "O'Brien Mono"]);
+  const user = userEvent.setup();
+  await user.click(
+    await screen.findByRole("combobox", { name: "Font family" }),
+  );
+  expect(
+    (await screen.findAllByRole("option")).map((option) => option.textContent),
+  ).toEqual(["Menlo"]);
+});
+
 it("shows a saved family the host does not list in the dropdown", async () => {
   localStorage.setItem(TERMINAL_FONT_KEY, "Unlisted Mono");
   setup(async () => ["Menlo"]);

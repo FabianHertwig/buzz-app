@@ -71,7 +71,10 @@ export function TerminalSettings({
   useEffect(() => {
     let current = true;
     void families().then(
-      (list) => current && setInstalled(list),
+      // Only families the field accepts: one Apply would refuse never shows.
+      (list) =>
+        current &&
+        setInstalled(list.filter((name) => parseFontFamily(name) !== null)),
       () => {},
     );
     return () => {
