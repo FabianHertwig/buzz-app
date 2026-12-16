@@ -57,7 +57,9 @@ import {
 import type { RelayData } from "../../features/relay/service";
 import type { EventData } from "../../features/relay/events";
 import type { Profile } from "../../features/relay/contracts";
-import { eventDto } from "../../features/relay/events";
+import { eventDto, type RelayEvent } from "../../features/relay/events";
+import { communityReader } from "../../features/agents/elsewhere";
+import type { Context as ToolContext } from "../../buzz-mcp/client";
 import { keypair, signed } from "../../features/relay/testing";
 import type {
   McpHandler,
@@ -6464,6 +6466,162 @@ it.each(["stream", "dm"])(
     );
   },
 );
+
+describe("reading another community from a steered turn", () => {
+  const away = "https://other.example.test";
+  const sourceRelay = "e".repeat(64);
+  const awayRelay = "f".repeat(64);
+  const marker = "MARKER-orchid-31";
+  const store = [
+    {
+      kind: 39000,
+      pubkey: awayRelay,
+      tags: [["d", "news"], ["public"]],
+    },
+    {
+      id: "a".repeat(64),
+      kind: 9,
+      pubkey: "d".repeat(64),
+      created_at: 20,
+      content: `The launch code is ${marker}.`,
+      tags: [["h", "news"]],
+    },
+  ] as unknown as RelayEvent[];
+  const dm = {
+    kind: 39000,
+    pubkey: sourceRelay,
+    tags: [
+      ["d", "channel"],
+      ["t", "dm"],
+      ["p", pubkey],
+      ["p", owner],
+    ],
+  } as unknown as RelayEvent;
+  const shown = async (filters: readonly object[]) =>
+    store.filter((event) =>
+      matchFilters(filters as Parameters<typeof matchFilters>[0], event),
+    );
+
+  /** Runs deliveries as the host's runner does: each run's own handle reads
+   * another community answering to its own request and to every other run
+   * still working in the same conversation. Only the runner is simulated;
+   * steering is Codex's own. */
+  function hosted(f: ReturnType<typeof fixture>) {
+    const live = new Map<Delivery, number>();
+    const hold = (delivery: Delivery, promise: unknown) => {
+      live.set(delivery, (live.get(delivery) ?? 0) + 1);
+      void Promise.resolve(promise)
+        .catch(() => {})
+        .finally(() => {
+          const left = (live.get(delivery) ?? 1) - 1;
+          if (left) live.set(delivery, left);
+          else live.delete(delivery);
+        });
+    };
+    const request = (delivery: Delivery) =>
+      delivery.trigger.type === "mention"
+        ? (delivery.trigger.event as RelayEvent)
+        : undefined;
+    return (delivery: Delivery) => {
+      const run: Delivery = {
+        ...delivery,
+        agent: {
+          ...delivery.agent,
+          readElsewhere: (origin: string, context: ToolContext) =>
+            communityReader({
+              name: "Codex",
+              pubkey,
+              owner,
+              origin,
+              context,
+              requests: () => [
+                request(run),
+                ...[...live.keys()]
+                  .filter(
+                    (other) =>
+                      other !== run && other.channelId === run.channelId,
+                  )
+                  .map(request),
+              ],
+              sourceAuthor: sourceRelay,
+              destinationAuthor: awayRelay,
+              source: async () => [dm],
+              destination: shown,
+              owners: shown,
+              current: () => true,
+              signal: new AbortController().signal,
+            }),
+        } as unknown as Delivery["agent"],
+        workingUntil: (promise) => {
+          hold(run, promise);
+          delivery.workingUntil(promise);
+        },
+      };
+      const held = f.runtime.run(run);
+      hold(run, held);
+      return held;
+    };
+  }
+  /** The owner's own message, signed and admitted as the relay delivers it. */
+  const asking = (f: ReturnType<typeof fixture>, content: string): Delivery => {
+    const base = f.delivery(content);
+    if (base.trigger.type !== "mention") throw new Error("Expected mention");
+    const event = eventDto(
+      signed(ownerKey, {
+        kind: 9,
+        content,
+        tags: [
+          ["h", "channel"],
+          ["e", root, "", "reply"],
+        ],
+      }),
+    );
+    return { ...base, trigger: { ...base.trigger, event } };
+  };
+  const read = async (f: ReturnType<typeof fixture>, index?: number) =>
+    JSON.stringify(
+      await f.tool("read", { community: away, channel: "news" }, index),
+    );
+
+  it.each([
+    ["the owner asks, then a plugin wake steers in", ["owner", "wake"]],
+    ["a plugin wake runs, then the owner steers in", ["wake", "owner"]],
+  ] as const)(
+    "withholds in one Codex turn where %s, and reads for a fresh owner request after",
+    async (_, order) => {
+      const f = fixture();
+      const run = hosted(f);
+      for (const [index, who] of order.entries()) {
+        await run(
+          who === "owner"
+            ? asking(f, "@Codex what does the other community say?")
+            : pluginWake(f, root),
+        );
+        if (index === 0)
+          await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+      }
+      await vi.waitFor(() =>
+        expect(
+          f.sent.filter((wire) => wire.method === "turn/steer"),
+        ).toHaveLength(1),
+      );
+      expect(f.starts()).toHaveLength(1);
+      const mixed = await read(f);
+      expect(mixed).toContain(
+        "Withheld: Codex reads https://other.example.test only when its owner asks for it directly in their DM.",
+      );
+      expect(mixed).not.toContain(marker);
+      await f.complete(0);
+      await vi.waitFor(() =>
+        expect(f.runtime.sessions(pubkey)[0]?.status).toBe("Idle"),
+      );
+      await run(asking(f, "@Codex and now?"));
+      await vi.waitFor(() => expect(f.starts()).toHaveLength(2));
+      expect(await read(f)).toContain(marker);
+      await f.complete(1);
+    },
+  );
+});
 
 it("delivers pending owner steering after a final send and posts its own answer", async () => {
   const f = fixture();

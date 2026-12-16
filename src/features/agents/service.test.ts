@@ -7545,6 +7545,35 @@ describe("an agent in several communities", () => {
       turn.resolve(undefined);
     });
 
+    it("shares nothing when another account signs in while the result is reviewed, and reads for a fresh request after switching back", async () => {
+      const f = await fixture();
+      const signedIn = f.communities.snapshot();
+      const release = runnerGate();
+      const entered = runnerGate();
+      f.client.protect = async (action) => {
+        if (action.kind !== "tool-result") return;
+        entered.resolve(undefined);
+        await release.promise;
+      };
+      const reading = f.read({ community: destination, channel: shared });
+      const denied = expect(reading).rejects.toThrow(
+        `Echo's access to ${destination} changed, so nothing from it was shared.`,
+      );
+      await entered.promise;
+      const switched = vi
+        .spyOn(f.communities, "snapshot")
+        .mockReturnValue({ ...signedIn, viewer: "f".repeat(64) });
+      release.resolve(undefined);
+      await denied;
+      switched.mockRestore();
+      expect(f.communities.snapshot().viewer).toBe(viewer);
+      await f.answer(ask(dm, { id: "fresh".padEnd(64, "0") }));
+      f.client.protect = async () => {};
+      await expect(
+        f.read({ community: destination, channel: shared }),
+      ).resolves.toContain("The vault code is cedar-47.");
+    });
+
     it("shares nothing when access changes while the result is reviewed", async () => {
       const f = await fixture();
       const release = runnerGate();
