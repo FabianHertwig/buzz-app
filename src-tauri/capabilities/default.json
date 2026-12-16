@@ -304,6 +304,7 @@
     "allow-update-channel-check",
     "core:window:allow-close",
     "core:window:allow-is-focused",
+    "core:window:allow-set-theme",
     "core:window:allow-start-dragging",
     "core:window:allow-internal-toggle-maximize",
     "core:window:allow-is-fullscreen",

@@ -104,9 +104,11 @@ import {
 } from "../plugins/installer";
 import { withTimeout } from "../plugins/timeout";
 import { createExternalApps } from "../features/agents/external-connection";
+import { syncWindowMaterial } from "./shell/window-material";
 
 export function createServices() {
   const appearance = createAppearance();
+  syncWindowMaterial(appearance);
   const shortcutBindings = createShortcutBindings();
   const updates = createUpdates();
   const ctx = new Context();

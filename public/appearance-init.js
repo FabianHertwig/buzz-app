@@ -86,4 +86,17 @@
     "--buzz-text-scale",
     String(scale),
   );
+  // The Mac app's window is a native blur (tauri.macos.conf.json); the shell
+  // tints it instead of painting solid (startup.css). Reduce transparency keeps
+  // the solid shell, as the native material turns solid too.
+  try {
+    if (
+      window.__TAURI_INTERNALS__ &&
+      /Mac/i.test(navigator.platform) &&
+      !matchMedia("(prefers-reduced-transparency: reduce)").matches
+    )
+      document.documentElement.dataset.windowTranslucent = "";
+  } catch {
+    /* The solid shell remains when the check cannot run. */
+  }
 })();

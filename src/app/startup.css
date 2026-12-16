@@ -64,6 +64,23 @@ html[data-welcome-intro] .buzz-launch picture {
   visibility: hidden;
 }
 
+/* See-through Mac window (public/appearance-init.js sets the flag; the native
+   blur is tauri.macos.conf.json's window effect). The window paints its tint
+   once, the sheet shows it, and sidebar cards take their see-through fill.
+   The conversation card, menus and the composer stay solid. Without the flag
+   every surface keeps its solid value. `html:root` outranks the theme's
+   `:root[data-color-mode]` owners, which the app stylesheet repeats later. */
+html:root[data-window-translucent] {
+  --affordance-count: var(--backdrop-hover-fill);
+  --surface-sheet: transparent;
+  --surface-sheet-card: var(--material-sheet-card);
+  background: var(--material-window);
+}
+html[data-window-translucent] .buzz-launch,
+html[data-window-translucent] .shell-background {
+  background-color: transparent;
+}
+
 /* Startup that can't finish (public/launch-init.js). The app bundle may never
    have loaded, so these use only the tokens above and plain elements. */
 .buzz-startup-failure {

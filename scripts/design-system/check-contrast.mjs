@@ -553,6 +553,100 @@ function audit(mode, map, baseline) {
 for (const [mode, map] of Object.entries(declarationsByMode()))
   audit(mode, map, true);
 
+/**
+ * The see-through Mac window (startup.css, `data-window-translucent`): sidebar
+ * cards are `--material-sheet-card` over `--material-window` over whatever is
+ * behind the window. The native blur sits between, but its strength is the
+ * system's, so measure card text against the two extremes it could pass
+ * through: a black and a white desktop.
+ */
+const TRANSLUCENT_BACKDROPS = ["#000000", "#ffffff"];
+const TRANSLUCENT_CARD_TEXT = [
+  "--text-standard",
+  "--text-strong",
+  "--text-row",
+  "--text-navigation",
+  "--text-metadata",
+];
+/** A `color-mix(in srgb, A n%, B)` of colours and `transparent`, as RGBA. */
+function resolveRgba(map, name, depth = 0) {
+  if (depth > 10) return null;
+  if (name === "transparent") return [0, 0, 0, 0];
+  const value = map.get(name);
+  if (!value) return null;
+  const single = /^var\(\s*(--[\w-]+)\s*\)$/.exec(value);
+  if (single) return resolveRgba(map, single[1], depth + 1);
+  if (/^#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?$/.test(value))
+    return [...channels(value), 1];
+  const mix =
+    /^color-mix\(\s*in srgb,\s*(var\(--[\w-]+\)|transparent)\s+([\d.]+)%\s*,\s*(var\(--[\w-]+\)|transparent)\s*\)$/.exec(
+      value.replace(/\s+/g, " "),
+    );
+  if (!mix) return null;
+  const operand = (token) =>
+    token === "transparent"
+      ? [0, 0, 0, 0]
+      : resolveRgba(map, /--[\w-]+/.exec(token)[0], depth + 1);
+  const a = operand(mix[1]);
+  const b = operand(mix[3]);
+  if (!a || !b) return null;
+  const p = Number(mix[2]) / 100;
+  // srgb color-mix interpolates premultiplied colour.
+  const alpha = a[3] * p + b[3] * (1 - p);
+  if (alpha === 0) return [0, 0, 0, 0];
+  return [
+    ...[0, 1, 2].map((i) => (a[i] * a[3] * p + b[i] * b[3] * (1 - p)) / alpha),
+    alpha,
+  ];
+}
+const over = ([r, g, b, a], under) =>
+  `#${[r, g, b]
+    .map((c, i) =>
+      Math.round(c * a + channels(under)[i] * (1 - a))
+        .toString(16)
+        .padStart(2, "0"),
+    )
+    .join("")}`;
+for (const [mode, map] of Object.entries(declarationsByMode())) {
+  const window = resolveRgba(map, "--material-window");
+  const card = resolveRgba(map, "--material-sheet-card");
+  if (!window || !card) {
+    boundaryFailures.push(
+      `${mode}: unresolved see-through material --material-window or --material-sheet-card`,
+    );
+    continue;
+  }
+  for (const backdrop of TRANSLUCENT_BACKDROPS) {
+    const surface = over(card, over(window, backdrop));
+    for (const textRole of TRANSLUCENT_CARD_TEXT) {
+      const text = resolve(map, textRole);
+      if (!text) {
+        skipped.push(`${mode}: ${textRole} on the see-through card`);
+        continue;
+      }
+      const lc = Math.abs(apcaContrast(text, surface));
+      const target = targetFor(textRole);
+      const wcag = wcagRatio(text, surface);
+      if (lc >= target && wcag >= 4.5) continue;
+      const surfaceRole = `--material-sheet-card over a ${backdrop} desktop`;
+      if (EXCEPTIONS.has(textRole)) continue;
+      if (EXCEPTIONS.has(`${textRole} on ${surfaceRole}`)) {
+        claimedExceptions.add(`${textRole} on ${surfaceRole}`);
+        continue;
+      }
+      failures.push({
+        mode,
+        textRole,
+        text,
+        surfaceRole,
+        surface,
+        lc,
+        target,
+        wcag,
+      });
+    }
+  }
+}
 const approvedAwayFloor = Math.min(...acceptedAwayMeasurements.values());
 const LEVELS = [
   ...new Set(

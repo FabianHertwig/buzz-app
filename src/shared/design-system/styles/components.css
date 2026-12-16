@@ -2938,7 +2938,7 @@
     block-size: 1lh;
     padding-inline: var(--space-1);
     border-radius: var(--radius-row);
-    background: var(--affordance-subtle);
+    background: var(--affordance-count);
     color: var(--text-subtle);
     font-variant-numeric: tabular-nums;
   }

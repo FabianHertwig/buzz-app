@@ -1251,10 +1251,10 @@ pub fn run() {
                 if let Err(error) = window_state::restore(&window.as_ref().window()) {
                     eprintln!("Could not restore Buzz window: {error}");
                 }
-                #[cfg(target_os = "macos")]
-                if let Err(error) = window_state::opaque_background(&window) {
-                    eprintln!("Could not set the Buzz window background: {error}");
-                }
+                // The Mac window has no solid background: its native blur
+                // (tauri.macos.conf.json `windowEffects`) paints from the first
+                // frame, before WebKit does, and turns solid under the system's
+                // reduce-transparency setting.
                 #[cfg(target_os = "macos")]
                 if relaunch::is_recovery_launch() {
                     if let Err(error) = page_recovery::keep_hidden(&window) {

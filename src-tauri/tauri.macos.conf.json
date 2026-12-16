@@ -17,6 +17,10 @@
         "minHeight": 400,
         "backgroundThrottling": "disabled",
         "transparent": true,
+        "windowEffects": {
+          "effects": ["underWindowBackground"],
+          "state": "followsWindowActiveState"
+        },
         "visible": false
       }
     ]

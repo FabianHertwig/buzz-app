@@ -504,6 +504,14 @@ export const ROLE_GROUPS: RoleGroup[] = [
         status: "core",
       },
       {
+        token: "--affordance-count",
+        variable: "--affordance-count",
+        pointsAt:
+          "affordance-subtle; backdrop-hover-fill on the see-through window",
+        use: "Fill of the quiet count badge. Holds on solid and see-through cards.",
+        status: "proposed",
+      },
+      {
         token: "--affordance-reaction-self-own",
         variable: "--affordance-reaction-self-own",
         pointsAt: "affordance-reaction-self",
