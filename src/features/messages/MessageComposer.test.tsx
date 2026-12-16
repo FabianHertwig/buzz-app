@@ -857,10 +857,95 @@ it("keeps a file-only private thread draft’s audience through a remembered men
   h.remount();
   h.submit();
   expect(await screen.findByRole("alertdialog")).toHaveTextContent(
-    "New members",
+    "More people",
   );
   expect(h.messages.reply).not.toHaveBeenCalled();
 });
+
+it("sends past a posting-only addition but asks before sharing a draft after a promotion", async () => {
+  const h = mount();
+  const chat = {
+    id: "channel",
+    name: "General",
+    channelType: "stream" as const,
+    visibility: "private" as const,
+    members: [first.pubkey],
+    readers: [first.pubkey],
+  };
+  const list = { status: "ready" as const, channels: [chat] };
+  let promoted = false;
+  const refreshMembership = vi.fn(async () => {
+    if (promoted) chat.readers = chat.members;
+    return chat;
+  });
+  h.retarget({
+    session: {
+      ...h.session,
+      channels: { ...h.session.channels, list: () => list },
+      channelWrites: { ...h.session.channelWrites, refreshMembership },
+    },
+  });
+  h.fill("Before posting access");
+  chat.members = [...chat.members, second.pubkey];
+  h.submit();
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+  h.fill("Before viewing access");
+  // The strong read sees the promotion before its live update arrives.
+  promoted = true;
+  h.submit();
+  expect(await screen.findByRole("alertdialog")).toHaveTextContent(
+    "can now read",
+  );
+  expect(h.messages.send).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole("button", { name: "Send anyway" }));
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledTimes(2));
+});
+
+it.each(["text", "file", "made public"])(
+  "asks once for a restored private draft without saved readers (%s)",
+  async (kind) => {
+    const h = mount();
+    const list = {
+      status: "ready" as const,
+      channels: [
+        {
+          id: "channel",
+          name: "General",
+          channelType: "stream" as const,
+          visibility: "private" as const,
+          members: [first.pubkey],
+        },
+      ],
+    };
+    if (kind !== "text")
+      writeView("scope", "draft:channel:files", [uploadDescriptor()]);
+    else writeView("scope", "draft:channel", "Older draft");
+    h.retarget({
+      session: {
+        ...h.session,
+        channels: { ...h.session.channels, list: () => list },
+      },
+    });
+    h.remount();
+    if (kind === "text") {
+      expect(h.input()).toHaveValue("Older draft");
+      h.fill("Older draft edited");
+    } else expect(await screen.findByText("notes.txt")).toBeVisible();
+    if (kind === "made public") {
+      Object.assign(list.channels[0] ?? {}, { visibility: "public" });
+      h.remount();
+    }
+    h.submit();
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent(
+      kind === "made public"
+        ? "Everyone in the community"
+        : "original audience",
+    );
+    expect(h.messages.send).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Send anyway" }));
+    await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+  },
+);
 
 it("holds a private draft for newly admitted readers and checks again on confirmation", async () => {
   const h = mount();
@@ -890,7 +975,7 @@ it("holds a private draft for newly admitted readers and checks again on confirm
   h.submit();
   const confirm = () => screen.getByRole("button", { name: "Send anyway" });
   expect(await screen.findByRole("alertdialog")).toHaveTextContent(
-    "New members",
+    "More people",
   );
   chat.members = [...chat.members, "c".repeat(64)];
   fireEvent.click(confirm());
@@ -10675,6 +10760,20 @@ it("starts a workspace's thread composer addressed to its composerDefault, whoev
       [second.pubkey, { name: "Bea", isAgent: true }],
     ]),
   );
+  const chat = {
+    id: "channel",
+    name: "General",
+    visibility: "private" as const,
+    members: [first.pubkey, second.pubkey],
+  };
+  const list = { status: "ready" as const, channels: [chat] };
+  h.retarget({
+    session: {
+      ...h.session,
+      channels: { ...h.session.channels, list: () => list },
+      attachments: { upload: vi.fn(async () => uploadDescriptor()) },
+    },
+  });
   // Outside a workspace, a thread seeds from the viewer's latest reply.
   expect(h.input()).toHaveValue("@Honey ");
   h.setWorkspaceDefault(second.pubkey);
@@ -10703,6 +10802,16 @@ it("starts a workspace's thread composer addressed to its composerDefault, whoev
   h.fill("@Honey thanks");
   h.setWorkspaceDefault(second.pubkey);
   expect(h.input()).toHaveValue("@Honey thanks");
+  h.submit();
+  expect(h.messages.reply).toHaveBeenCalledTimes(2);
+  expect(h.input()).toHaveValue("@Bea ");
+  fireEvent.change(screen.getByLabelText("Choose attachments"), {
+    target: { files: [attachmentFile()] },
+  });
+  chat.members = [...chat.members, "f".repeat(64)];
+  h.submit();
+  expect(screen.getByRole("alertdialog")).toHaveTextContent("More people");
+  expect(h.messages.reply).toHaveBeenCalledTimes(2);
 });
 
 it("tags a workspace's composerDefault only once it is a member with a known name", () => {
@@ -13357,7 +13466,9 @@ it("Enter sends an outside person as a reference and never adds them, even twice
 });
 
 it("reaches each outside person's switch by keyboard: Space toggles it, Enter never does", async () => {
-  const h = mount();
+  const h = mount({ personalConversation: true });
+  const agent = { ...second, name: "Scout" };
+  act(() => h.commands().audience?.only([agent]));
   const list = {
     status: "ready",
     channels: [
@@ -13365,7 +13476,7 @@ it("reaches each outside person's switch by keyboard: Space toggles it, Enter ne
         id: "channel",
         channelType: "stream",
         private: true,
-        members: ["d".repeat(64)],
+        members: ["d".repeat(64), second.pubkey],
       },
     ],
   };
@@ -13379,8 +13490,10 @@ it("reaches each outside person's switch by keyboard: Space toggles it, Enter ne
   act(() => toggle.focus());
   await h.user.keyboard("{Enter}");
   expect(toggle).not.toBeChecked();
+  expect(h.commands().audience?.recipients).toEqual([agent]);
   await h.user.keyboard(" ");
   expect(toggle).toBeChecked();
+  expect(h.commands().audience?.recipients).toEqual([first]);
   expect(toggle).toHaveFocus();
   // Switched on, the chip reads as a mention and the strip warns about history.
   expect(outsideNotice()).toHaveTextContent(
@@ -18446,7 +18559,7 @@ it.each([
       for (const listener of listeners) listener();
     });
     if (mode === "wider") {
-      await screen.findByText(/New members can now read this message/);
+      await screen.findByText(/More people can now read this message/);
       expect(h.messages.send).not.toHaveBeenCalled();
       fireEvent.click(screen.getByRole("button", { name: "Send" }));
       await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());

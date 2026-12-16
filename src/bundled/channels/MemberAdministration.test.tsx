@@ -1327,6 +1327,7 @@ it("disables ownership transfer with its reason for someone without a profile", 
 it("confirms removal and removes only the confirmed roster entry", async () => {
   const t = await setup();
   const membersDialog = screen.getByRole("dialog", { name: "Manage members" });
+  expect(membersDialog).toHaveAccessibleDescription("Design");
   const dialog = await t.choose("Remove from channel");
   expect(dialog).toBe(membersDialog);
   expect(screen.getAllByRole("dialog")).toHaveLength(1);

@@ -68,6 +68,8 @@ export type ChannelSummary = Readonly<{
   ttlSeconds?: number;
   /** Exact members from the relay-signed roster; absent means unknown. */
   members?: readonly string[];
+  /** Signed roster excluding posting-only members. Omitted when all members can read. */
+  readers?: readonly string[];
   /** Members the signed roster marks as owners. Offers lifecycle actions;
    * the relay authorizes each command. */
   owners?: readonly string[];

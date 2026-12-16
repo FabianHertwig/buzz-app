@@ -8,6 +8,20 @@ export type ChatSession = Pick<
   "viewer" | "agentChoices" | "profiles"
 >;
 
+/** A queued follow-up keeps its original destination if the chat is shared.
+ * Its audience is checked separately before release. */
+export function ownNewChat(
+  channel: ChannelSummary,
+  viewer: string | undefined,
+) {
+  return (
+    !!viewer &&
+    channel.channelType === "stream" &&
+    !!channel.labels?.includes(NEW_CHAT_LABEL) &&
+    channel.creator === viewer
+  );
+}
+
 /** Only the creator's private New chat with a known roster of their own
  * agents is flat. Moving the row never changes reply placement or access. */
 export function personalChat(
@@ -15,9 +29,8 @@ export function personalChat(
   session: ChatSession,
 ): boolean {
   return (
-    channel?.channelType === "stream" &&
-    !!channel.labels?.includes(NEW_CHAT_LABEL) &&
-    channel.creator === session.viewer &&
+    !!channel &&
+    ownNewChat(channel, session.viewer) &&
     onlyOwnAgents(channel, session)
   );
 }

@@ -233,6 +233,31 @@ it("uses the newest signed roster for membership and roles", () => {
   expect(state.get(id)?.viewerMembership?.joined).toBe(true);
 });
 
+it("distinguishes posting-only members from readers across a role-only change", () => {
+  const state = new DiscoveryState(viewer.pubkey, relay.pubkey);
+  state.accept(details("member", 10));
+  const other = keypair().pubkey;
+  for (const role of ["writer", "guest"]) {
+    state.accept(
+      signed(relay, {
+        kind: 39002,
+        content: "",
+        created_at: role === "writer" ? 20 : 30,
+        tags: [
+          ["d", id],
+          ["p", viewer.pubkey, "", "owner"],
+          ["p", other, "", role],
+        ],
+      }),
+    );
+    const chat = state.get(id);
+    expect(chat?.members).toEqual([viewer.pubkey, other].sort());
+    expect(chat?.readers ?? chat?.members).toEqual(
+      role === "writer" ? [viewer.pubkey] : chat?.members,
+    );
+  }
+});
+
 it("lists roster owners from the signed role hints", () => {
   const owner = keypair(),
     admin = keypair();

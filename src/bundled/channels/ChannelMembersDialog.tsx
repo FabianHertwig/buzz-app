@@ -2515,7 +2515,7 @@ export function ChannelMembersDialog({
             <span className="min-w-0 break-words">{selectedName}</span>
           </span>
         ) : (
-          description
+          (description ?? (!memberActions && !dm ? channel?.name : undefined))
         )
       }
       closeLabel={selection ? "Back to members" : "Close"}

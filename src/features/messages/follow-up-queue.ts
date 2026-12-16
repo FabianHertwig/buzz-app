@@ -806,7 +806,7 @@ function createQueue(session: RelaySession) {
           throw new Error(
             current === "public"
               ? "Everyone in the community can now read this message. Choose Send to share it."
-              : "New members can now read this message. Choose Send to share it.",
+              : "More people can now read this message. Choose Send to share it.",
           );
         }
         delete entry.warnedReaders;

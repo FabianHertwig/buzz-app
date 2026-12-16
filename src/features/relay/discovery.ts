@@ -28,8 +28,11 @@ export function metadataName(event: RelayEvent): string | undefined {
 
 const noMembers: readonly string[] = Object.freeze([]);
 
-/** Distinct valid member keys of a signed roster, optionally with one role. */
-function rosterKeys(roster: RelayEvent, role?: string): readonly string[] {
+/** Distinct valid member keys of a signed roster, optionally restricted to owners or readers. */
+function rosterKeys(
+  roster: RelayEvent,
+  role?: "owner" | "reader",
+): readonly string[] {
   // biome-ignore lint/plugin: signed roster members stay frozen in production; frozen arrays count as stable
   return Object.freeze(
     [
@@ -38,7 +41,7 @@ function rosterKeys(roster: RelayEvent, role?: string): readonly string[] {
           name === "p" &&
           value &&
           /^[0-9a-f]{64}$/.test(value) &&
-          (!role || hint === role)
+          (role === "reader" ? hint !== "writer" : !role || hint === role)
             ? [value]
             : [],
         ),
@@ -454,6 +457,7 @@ export class DiscoveryState {
       member: boolean;
       members: readonly string[];
       owners: readonly string[];
+      readers?: readonly string[];
       viewerRole: ChannelSummary["viewerRole"];
     }
   >();
@@ -468,6 +472,11 @@ export class DiscoveryState {
         member: entries.length > 0,
         members: rosterKeys(roster),
         owners: rosterKeys(roster, "owner"),
+        ...(roster.tags.some(
+          ([key, , , role]) => key === "p" && role === "writer",
+        )
+          ? { readers: rosterKeys(roster, "reader") }
+          : {}),
         // A contradictory guest entry cannot restore writing through another role.
         viewerRole: entries.some((entry) => entry[3] === "guest")
           ? "guest"
@@ -614,6 +623,7 @@ export class DiscoveryState {
         : {}),
       members: parsed?.members ?? noMembers,
       ...(parsed ? { owners: parsed.owners } : {}),
+      ...(parsed?.readers ? { readers: parsed.readers } : {}),
       ...(this.hidden(id) ? { hidden: true } : {}),
       ...(this.isPrivate(id) ? { private: true } : {}),
       ...(this.autoJoin(id) ? { autoJoin: true } : {}),

@@ -10,14 +10,14 @@ export const unverifiedAudience =
 // Only current metadata can authorize the actual send.
 export function privateDraftReaders(chat: ChannelSummary | undefined) {
   if (chat?.visibility === "private" && chat.channelType !== "dm")
-    return chat.members ?? [];
+    return chat.readers ?? chat.members ?? [];
 }
 
 export function draftAudience(chat: ChannelSummary | undefined) {
   if (!chat || chat.channelType === "dm") return;
   const visibility = currentVisibility(chat);
   if (visibility === "public") return "public" as const;
-  if (visibility === "private") return chat.members;
+  if (visibility === "private") return chat.readers ?? chat.members;
 }
 
 export function widerAudienceThan(

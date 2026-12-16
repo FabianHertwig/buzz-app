@@ -759,6 +759,7 @@ export function createChannelStore(
         old.cached === channel.cached &&
         old.pending === channel.pending &&
         sameKeys(old.members, channel.members) &&
+        sameKeys(old.readers, channel.readers) &&
         sameKeys(old.owners, channel.owners) &&
         sameKeys(old.participants, channel.participants);
       if (!same || list.channels[index] !== old) previewsOnly = false;

@@ -1,7 +1,7 @@
 import { resolveForward, type ResolvedForward } from "./resolve-forward";
 import type { RelaySession } from "../relay/session";
 import type { OutboxRecovery } from "../relay/outbox";
-import { ownSolo } from "../solo/labels";
+import { ownNewChat, ownSolo } from "../solo/labels";
 import { archivedMention } from "./mention-admission";
 import type { FollowUpMessage } from "./follow-up-storage";
 import { signMessageTokens } from "./message-tokens";
@@ -45,7 +45,8 @@ export function followUpMessage(
       if (!channel || channel.archived || channel.readOnly)
         throw new Error("This chat is no longer available for sending.");
       if (
-        !ownSolo(channel, session.viewer) ||
+        (!ownSolo(channel, session.viewer) &&
+          !(message.privateReaders && ownNewChat(channel, session.viewer))) ||
         message.recipients.some(
           (key) =>
             archivedMention(session, key) ||

@@ -1643,6 +1643,19 @@ function Composer({
     };
   }, [flushDraft, recoveryKey]);
 
+  // A restored private draft with content but no snapshot predates audience
+  // tracking. Editing it must not silently adopt the current readers.
+  function originalReaders() {
+    const draft = valueRef.current;
+    if (draft.privateReaders) return draft.privateReaders;
+    const readers = privateDraftReaders(mentionChannel(session, channelId));
+    return readers &&
+      draft === draftAtRevision.current &&
+      (hasDraftContent(draft) || hadFiles.current)
+      ? []
+      : readers;
+  }
+
   const saveDraft = (
     next: MentionDraft,
     source: "action" | "editor" | "prefill" = "action",
@@ -1666,8 +1679,7 @@ function Composer({
       !submission
     ) {
       const readers = hasDraftContent(next, attachments.store.snapshot().length)
-        ? (valueRef.current.privateReaders ??
-          privateDraftReaders(mentionChannel(session, channelId)))
+        ? originalReaders()
         : undefined;
       if (readers) next = { ...next, privateReaders: readers };
       else if (next.privateReaders) {
@@ -1841,7 +1853,7 @@ function Composer({
    * the session has read all its agents, an outside name may be the viewer's
    * agent, so it is named, not a reference: the send reads again. */
   function referenced(pubkey: string) {
-    if (!solo) return false;
+    if (!solo) return personalConversation && outside.muted.includes(pubkey);
     const chat = mentionChannel(session, channelId);
     const agents = pickedAgents(session.agentChoices);
     return (
@@ -2107,27 +2119,32 @@ function Composer({
   );
   const composerFiles = replacing ? scheduledFiles : attachments;
   const sentFiles = composerFiles.items;
-  // A file can be the entire draft. Persist its audience with the caption
-  // on the same empty/nonempty transition, never on upload progress.
-  const syncFileAudience = useEffectEvent(() => {
+  // Record unknown readers on restore, before the chat can become public.
+  // The first attachment also starts a draft when the editor only has a prefill.
+  const missingAudience =
+    value === draftAtRevision.current &&
+    !value.privateReaders &&
+    !!privateDraftReaders(place) &&
+    hasDraftContent(value, attachments.items.length);
+  const syncDraftAudience = useEffectEvent(() => {
     if (
       !submission &&
       !editing.target &&
       !replacingRef.current &&
       !accepted &&
-      !conflict &&
-      !hasDraftContent(valueRef.current)
+      !conflict
     )
       saveDraft(valueRef.current);
   });
   const hasFiles = attachments.items.length > 0;
-  const hadFiles = useRef(false);
+  // Files already here on mount belong to the restored draft.
+  const hadFiles = useRef(hasFiles);
   useLayoutEffect(() => {
-    if (hasFiles !== hadFiles.current) {
+    if (missingAudience || hasFiles !== hadFiles.current) {
+      syncDraftAudience();
       hadFiles.current = hasFiles;
-      syncFileAudience();
     }
-  }, [hasFiles]);
+  }, [hasFiles, missingAudience]);
   // The relay refuses a type only at upload, after the file's chip is shown.
   // Its notice names the files refused while this composer held them, until
   // dismissed. A file that arrives already refused is left to its chip: its
@@ -3772,7 +3789,7 @@ function Composer({
       if (!currentAdmission())
         throw new Error("The session changed. Review its channel and retry.");
     }
-    return { recipients, references };
+    return { recipients, references, invited: missing };
   }
   // Enter can beat the first storage read in a new Solo chat. Hold one
   // attempt until React has committed the result, then use the current
@@ -4129,32 +4146,12 @@ function Composer({
       );
       return;
     }
-    const original = replaced ? undefined : valueRef.current.privateReaders;
-    const readers =
-      original && draftAudience(mentionChannel(session, channelId));
-    if (original) {
-      if (!readers) {
-        setError(unverifiedAudience);
-        return;
-      }
-      if (widerAudienceThan(session, readers, consent?.readers ?? original)) {
-        setWiderAudience({
-          human,
-          at,
-          draft: valueRef.current,
-          files: attachments.store.snapshot(),
-          readers,
-        });
-        return;
-      }
-    }
     const savedRevision = revision.current;
     const retirementCursor = draftRetirementCursor(scope, draftKey);
     let retiredByOwner = false;
     const attempt = new AbortController();
     sendAttempt.current = attempt;
     const captured = valueRef.current;
-    if (broadcast) setAlsoSendToChannel(false);
     const explicit =
       human && ownerProvenance
         ? captured.recipients
@@ -4195,7 +4192,7 @@ function Composer({
     const queueable =
       at === undefined &&
       !!host &&
-      ownSoloConversation &&
+      (ownSoloConversation || personalConversation) &&
       !threadRootId &&
       followUpBehaviorPreference() === "queue";
     // Agents a send added are announced with Undo once its message is out; a
@@ -4203,6 +4200,45 @@ function Composer({
     let releaseAdded = () => {};
     let handedOff = false;
     try {
+      const original = replaced || submission ? undefined : originalReaders();
+      const chat = original && mentionChannel(session, channelId);
+      // A promotion may already be on the relay while its live update is in flight.
+      // Only private rosters with posting-only members need this extra read.
+      if (chat?.readers && chat.visibility === "private") {
+        setSending(true);
+        await session.channelWrites.refreshMembership(
+          channelId,
+          attempt.signal,
+        );
+        attempt.signal.throwIfAborted();
+        if (
+          valueRef.current !== captured ||
+          !sameAttachmentSelection(sendingFiles(), capturedAttachments)
+        )
+          return;
+      }
+      const readers =
+        original && draftAudience(mentionChannel(session, channelId));
+      if (original) {
+        if (!readers) {
+          setError(unverifiedAudience);
+          return;
+        }
+        if (
+          (!consent && !original.length) ||
+          widerAudienceThan(session, readers, consent?.readers ?? original)
+        ) {
+          setWiderAudience({
+            human,
+            at,
+            draft: captured,
+            files: capturedAttachments,
+            readers,
+          });
+          return;
+        }
+      }
+      if (broadcast) setAlsoSendToChannel(false);
       const tokens = draftTokens(captured);
       messageTokenTags(tokens);
       if (command && onCommand) {
@@ -4277,12 +4313,13 @@ function Composer({
       let references: readonly string[] = [];
       // Undo for the agents this send added, offered once the message is out.
       let announceAdded = (_id: string, _root: string) => {};
+      let invited: readonly string[] = [];
       let recipients = capturedRecipients.map((item) => item.pubkey);
       let declinedImports: readonly string[] = [];
       if (soloConversation || ownSoloConversation) {
         admission.current = true;
         setAdmitting(true);
-        ({ recipients, references } = await prepareRecipients(
+        ({ recipients, references, invited } = await prepareRecipients(
           recipients,
           fromPill,
         ));
@@ -4378,6 +4415,7 @@ function Composer({
             releaseAdded = decision.release;
           }
           recipients = recipients.filter((key) => !references.includes(key));
+          invited = recipients.filter((key) => !channel.members?.includes(key));
         }
       }
       attempt.signal.throwIfAborted();
@@ -4451,13 +4489,17 @@ function Composer({
       };
       // Preparation, uploads and queued replies can outlive another
       // membership change. Allow the additions approved by this send.
+      const approvedReaders =
+        readers && readers !== "public"
+          ? [...new Set([...readers, ...invited])]
+          : undefined;
       function checkAudience(sender: ComposerSession) {
-        if (!readers || readers === "public") return;
+        if (!approvedReaders) return;
         const latest = draftAudience(mentionChannel(sender, channelId));
         if (!latest) throw new Error(unverifiedAudience);
         if (
           latest !== readers &&
-          widerAudienceThan(sender, latest, [...readers, ...recipients])
+          widerAudienceThan(sender, latest, approvedReaders)
         )
           throw new Error(
             "The audience changed. Review the draft and send again.",
@@ -4730,9 +4772,7 @@ function Composer({
         checkAudience(host);
         const message = {
           channelId,
-          ...(readers && readers !== "public"
-            ? { privateReaders: [...new Set([...readers, ...recipients])] }
-            : {}),
+          ...(approvedReaders ? { privateReaders: approvedReaders } : {}),
           ...(captured.forward ? { forward: captured.forward } : {}),
           text: content,
           recipients,
@@ -6225,11 +6265,17 @@ function Composer({
       </ComposerDockSlot>
       {presented && widerAudience && widerAudience.draft === value && (
         <AlertDialog
-          title="Send to a wider audience?"
+          title={
+            widerAudience.draft.privateReaders?.length
+              ? "Send to a wider audience?"
+              : "Send to the current audience?"
+          }
           description={
             widerAudience.readers === "public"
               ? "Everyone in the community can now read this message. You started it in a private chat."
-              : "New members can now read this message. You started it before they joined."
+              : !widerAudience.draft.privateReaders?.length
+                ? "This draft’s original audience is unknown. Everyone who can read this chat will see your message."
+                : "More people can now read this message than when you started it."
           }
           initialFocus={cancelAudience}
           finalFocus={() => (permitted.current ? input.current : false)}

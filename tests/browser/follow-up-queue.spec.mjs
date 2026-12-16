@@ -149,7 +149,41 @@ test("Solo queues follow-ups, keeps typing intact, and offers Send now", async (
     .toBeGreaterThanOrEqual(3);
 });
 
-async function startWorkingAgent(page, app) {
+test("a Personal stream keeps a follow-up editable until the first reply finishes", async ({
+  page,
+  app,
+}) => {
+  app.setChannelMetadata(chat, [
+    ["name", "Alpha"],
+    ["t", "stream"],
+    ["t", "buzz.chat"],
+    ["private"],
+    ["P", app.viewer],
+  ]);
+  const { editor, first } = await startWorkingAgent(page, app, true);
+  await editor.fill("Original follow-up");
+  await editor.press("Enter");
+  const queue = page.getByRole("region", { name: "Queued follow-ups" });
+  await expect(queue).toContainText("Original follow-up");
+  await queue.getByRole("button", { name: "Edit queued message" }).click();
+  await page
+    .getByRole("textbox", { name: "Edit message", exact: true })
+    .fill("Edited follow-up");
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect(queue).toContainText("Edited follow-up");
+  const followUps = () =>
+    app.report.publications
+      .filter(
+        ({ event }) => event.kind === 9 && event.content.includes("follow-up"),
+      )
+      .map(({ event }) => event.content);
+  expect(followUps()).toEqual([]);
+  await page.evaluate((id) => window.localAgentFixture.finish(id, true), first);
+  await expect.poll(followUps).toEqual(["Edited follow-up"]);
+  await expect(queue).toHaveCount(0);
+});
+
+async function startWorkingAgent(page, app, personal = false) {
   await page.goto(app.origin);
   await openPage(page, "Messages");
   await page.getByRole("button", { name: "Your profile", exact: true }).click();
@@ -168,13 +202,17 @@ async function startWorkingAgent(page, app) {
   await openPage(page, "Messages");
   await page
     .getByRole("navigation", { name: "Subscribed channels" })
-    .locator(`[data-solo-destination-id="${chat}"]`)
+    .locator(
+      personal
+        ? `[data-sidebar-section="solo"] button[data-channel-id="${chat}"]`
+        : `[data-solo-destination-id="${chat}"]`,
+    )
     .click();
   await expect
     .poll(() => page.evaluate(() => !!window.localAgentFixture))
     .toBe(true);
   const editor = page.getByRole("textbox", {
-    name: "Message your agents",
+    name: personal ? /^Message / : "Message your agents",
     exact: true,
   });
   // Agents-only Solo chats address agents from the composer's pill.
