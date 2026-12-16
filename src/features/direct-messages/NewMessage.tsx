@@ -1029,14 +1029,20 @@ async function finish(
   }
   // Edited: other text, or files in this session, uploaded or not, that
   // are not the send's.
+  // Saved files count too: another window may have replaced them.
   const files = keptFiles(keeping, draftKey);
+  const sent = imetaAttachments(current.attachments);
+  const saved = readView<unknown>(scope, `${draftKey}:files`, []);
   const edited =
     onlyAsSent &&
     (!sameDraft(
       mentionDraft(readView<unknown>(scope, draftKey, null)),
       current.draft,
     ) ||
-      !sameFiles(files.snapshot(), imetaAttachments(current.attachments)));
+      !sameFiles(files.snapshot(), sent) ||
+      (Array.isArray(saved) &&
+        saved.length > 0 &&
+        !sameFiles(savedFiles(saved), sent)));
   // Its files leave this session with their saved copy, before the
   // acknowledgement, so a failed one leaves neither to return.
   if (!edited) {
@@ -1055,22 +1061,27 @@ async function finish(
 const distinct = (uploads: readonly UploadedAttachment[]) => [
   ...new Map(uploads.map((upload) => [upload.url, upload])).values(),
 ];
-/** Whether a draft's files are uploads of `sent`, in order, with the same
- * published names. A file still uploading or failed is not. */
+/** Whether a draft's files are exactly the uploads of `sent`, in order,
+ * repeats included, with the same published names. A file still uploading
+ * or failed is not. */
 function sameFiles(
   files: readonly { uploaded?: UploadedAttachment | undefined }[],
   sent: readonly UploadedAttachment[],
 ) {
-  const expected = distinct(sent);
   return (
-    files.length === expected.length &&
+    files.length === sent.length &&
     files.every(
       ({ uploaded }, index) =>
-        uploaded?.url === expected[index]?.url &&
-        uploaded?.name === expected[index]?.name,
+        uploaded?.url === sent[index]?.url &&
+        uploaded?.name === sent[index]?.name,
     )
   );
 }
+/** Saved files as a draft's files, for `sameFiles`. */
+const savedFiles = (saved: unknown) =>
+  (Array.isArray(saved) ? saved : []).map((uploaded) => ({
+    uploaded: uploaded as UploadedAttachment,
+  }));
 /** Whether two drafts say the same, chat links included. */
 const sameDraft = (a: MentionDraft, b: MentionDraft) =>
   JSON.stringify(mentionDraft(restoreChatLinks(a))) ===
@@ -1147,9 +1158,16 @@ function keepDraft(
   const store = keptFiles(keeping, own);
   const live = store.snapshot();
   const uploads = imetaAttachments(saved.attachments);
+  // Saved before anything here adds to them; another window may have
+  // replaced them.
+  const before = readView<unknown>(scope, `${own}:files`, null);
   if (
     (hasDraftContent(text) && !sameDraft(text, saved.draft)) ||
-    (live.length > 0 && !sameFiles(live, uploads))
+    (live.length > 0 && !sameFiles(live, uploads)) ||
+    (Array.isArray(before) &&
+      before.length > 0 &&
+      !sameFiles(savedFiles(before), uploads) &&
+      !sameFiles(savedFiles(before), distinct(uploads)))
   )
     return undefined;
   const kept: Kept = {};
@@ -1162,18 +1180,19 @@ function keepDraft(
     ) {
       if (added) for (const upload of uploads) store.addUploaded(upload);
       const unique = distinct(uploads);
-      const before = readView<unknown>(scope, `${own}:files`, null);
-      if (JSON.stringify(before) !== JSON.stringify(unique)) {
+      if (
+        JSON.stringify(readView<unknown>(scope, `${own}:files`, null)) !==
+        JSON.stringify(unique)
+      ) {
         if (!writeView(scope, `${own}:files`, unique))
           throw new Error("The draft's files could not be kept.");
-        kept.files = {
-          written: JSON.stringify(
-            readView<unknown>(scope, `${own}:files`, null),
-          ),
-          before,
-          added,
-        };
       }
+      // Adding saves them too, so a change from `before` is this release's.
+      const written = JSON.stringify(
+        readView<unknown>(scope, `${own}:files`, null),
+      );
+      if (written !== JSON.stringify(before))
+        kept.files = { written, before, added };
     }
     if (!hasDraftContent(text)) {
       if (!writeView(scope, own, saved.draft))

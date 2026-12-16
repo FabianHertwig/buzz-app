@@ -2339,6 +2339,81 @@ it("saves a refused send's photo that this session holds but could not save", as
   expect(readView<unknown[]>(scope, `${own}:files`, [])).toHaveLength(1);
 });
 
+/** A photo send to Avery left unconfirmed, its page closed and its session
+ * kept, as `attachable` makes it. */
+async function heldPhoto(t: ReturnType<typeof setup>, picks = 1) {
+  t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
+  const f = attachable(t);
+  await t.user.click(await screen.findByRole("option", { name: "Avery" }));
+  await t.user.type(screen.getByRole("textbox"), "See attached");
+  for (let pick = 0; pick < picks; pick++) await f.attach();
+  await waitFor(() =>
+    expect(
+      f.files.snapshot().filter((file) => file.status === "ready"),
+    ).toHaveLength(picks),
+  );
+  await t.user.click(send());
+  await waitFor(() =>
+    expect(t.records().find((item) => item.recovery)?.delivery).toBe("unknown"),
+  );
+  f.view.unmount();
+  return f;
+}
+
+it("keeps a replacement photo saved in another window when an hour-old send reads back as delivered", async () => {
+  const t = setup();
+  const f = await heldPhoto(t);
+  const own = `direct-message:draft:${other.pubkey}`;
+  const replacement = {
+    ...photo,
+    url: `https://relay.example/media/${"e".repeat(64)}.png`,
+    sha256: "e".repeat(64),
+  };
+  writeView(scope, `${own}:files`, [replacement]);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 60 * 60_000);
+  t.publish.mockResolvedValue();
+  t.mount(f.owner);
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  expect(readView(scope, `${own}:files`, [])).toEqual([replacement]);
+});
+
+it("clears a delivered draft that carried the same photo twice", async () => {
+  const t = setup();
+  const f = await heldPhoto(t, 2);
+  t.publish.mockResolvedValue();
+  t.mount(f.owner);
+  await t.user.click(await screen.findByRole("button", { name: "Retry send" }));
+  await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
+  const own = `direct-message:draft:${other.pubkey}`;
+  expect(readView(scope, own, null)).toBeNull();
+  expect(readView(scope, `${own}:files`, null)).toBeNull();
+});
+
+it("undoes a refused send's photo it kept when the send cannot be removed", async () => {
+  const t = setup();
+  const f = await heldPhoto(t);
+  f.owner.dispose();
+  const own = `direct-message:draft:${other.pubkey}`;
+  writeView(scope, `${own}:files`, null);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 60 * 60_000);
+  t.publish.mockRejectedValue(new PublishRejected(OLD_EVENT_NOT_FOUND));
+  const save = t.storage.save;
+  t.storage.save = async (records, options) => {
+    if (!records.some((item) => item.recovery)) throw new Error("Disk full");
+    return save(records, options);
+  };
+  attachable(t);
+  expect(
+    await screen.findByRole("button", { name: "Retry send" }),
+  ).toBeInTheDocument();
+  expect(t.records().some((item) => item.recovery)).toBe(true);
+  expect(readView(scope, `${own}:files`, null)).toBeNull();
+});
+
 it("keeps only the caption of a refused photo send where files cannot be attached", async () => {
   const t = setup();
   t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
