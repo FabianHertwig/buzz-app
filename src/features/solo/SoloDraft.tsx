@@ -701,7 +701,14 @@ function SoloDraftEditor({
           {
             admins,
             ...(region ? { labels: [region] } : {}),
-            ...(compact ? { description: askSourceDescription(text) } : {}),
+            ...(compact
+              ? {
+                  description: askSourceDescription(
+                    text,
+                    splitPartition(scope)?.communityOrigin,
+                  ),
+                }
+              : {}),
           },
         );
       } catch (reason) {

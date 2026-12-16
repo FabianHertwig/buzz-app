@@ -17,7 +17,8 @@ import { carriesLinkDrag, readLinkDrag } from "../navigation/link-drag";
 import { safeLinkUrl } from "../relay/message-content";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import { askContextTarget, type AskContextTarget } from "./ask-context-target";
-import { parseBuzzLink } from "../navigation/buzz-links";
+import { canonicalBuzzLink, parseBuzzLink } from "../navigation/buzz-links";
+import { splitPartition } from "../relay/partition";
 import { askContextDenied } from "./ask-context-access";
 import { registerAskChannelDrop } from "./ask-channel-drop";
 import styles from "./AskAgentDrag.module.css";
@@ -54,7 +55,12 @@ export function useAskAgentDrag({
   const [dropTarget, setDropTarget] = useState<HTMLButtonElement>();
   const acceptDrop = useCallback(
     (resource: { uri: string; label?: string }) => {
-      const link = parseBuzzLink(resource.uri);
+      const uri =
+        canonicalBuzzLink(
+          resource.uri,
+          splitPartition(session.scope)?.communityOrigin,
+        ) ?? resource.uri;
+      const link = parseBuzzLink(uri);
       if (
         link?.format === "legacy" &&
         askContextDenied(session.channels.get?.(link.channelId), agent)
@@ -62,7 +68,7 @@ export function useAskAgentDrag({
         notify("This agent can’t access this conversation", "error");
         return;
       }
-      onDrop(resource);
+      onDrop({ ...resource, uri });
     },
     [session, agent, notify, onDrop],
   );

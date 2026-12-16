@@ -15,8 +15,11 @@ export type AskSource = Readonly<{
   position?: number | undefined;
 }>;
 
-function sourceLink(link: string): AskSource | undefined {
-  const source = parseBuzzLink(link);
+function sourceLink(
+  link: string,
+  communityOrigin?: string,
+): AskSource | undefined {
+  const source = parseBuzzLink(link, communityOrigin);
   if (source?.format !== "legacy") return;
   const { channelId, messageId, threadRootId } = source;
   return {
@@ -31,12 +34,15 @@ function sourceLink(link: string): AskSource | undefined {
 
 /** Existing about metadata keeps the source with the chat across devices.
  * Only links in the submitted prompt count; removed pills and code do not. */
-export function askSourceDescription(prompt: string): string | undefined {
+export function askSourceDescription(
+  prompt: string,
+  communityOrigin?: string,
+): string | undefined {
   const scan = scanMarkdown(prompt);
   if (scan.tooDeep) return;
   const links = new Set<string>();
   const add = (url: string | undefined) => {
-    const source = url ? sourceLink(url) : undefined;
+    const source = url ? sourceLink(url, communityOrigin) : undefined;
     if (source) links.add(source.link);
   };
   const visit = (node: typeof scan.tree) => {
@@ -53,8 +59,9 @@ export function askSourceDescription(prompt: string): string | undefined {
       return;
     }
     if (node.type === "text") {
-      for (const match of node.value?.matchAll(/buzz:\/\/[^\s<>()[\]`"']+/gi) ??
-        [])
+      for (const match of node.value?.matchAll(
+        /(?:buzz|https):\/\/[^\s<>()[\]`"']+/gi,
+      ) ?? [])
         add(match[0].replace(/[.,;!?]+$/, ""));
     }
     for (const child of node.children ?? []) visit(child);
@@ -75,7 +82,7 @@ export function askSources(
   if (!description?.startsWith(prefix) || !description.endsWith(suffix))
     return [];
   const links = description.slice(prefix.length, -suffix.length).split("\n");
-  const sources = links.map(sourceLink);
+  const sources = links.map((link) => sourceLink(link));
   return sources.every((source) => !!source) ? sources : [];
 }
 

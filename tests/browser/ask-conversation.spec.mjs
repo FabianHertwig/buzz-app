@@ -1182,7 +1182,7 @@ test.describe("inline threads", () => {
   });
 });
 
-test("a source chat reopens and posts an answer only after reviewing its draft", async ({
+test("an HTTPS Copy link chat reopens and posts an answer only after reviewing its draft", async ({
   page,
   app,
 }, testInfo) => {
@@ -1198,13 +1198,26 @@ test("a source chat reopens and posts an answer only after reviewing its draft",
     .locator(`[data-message-id="${root.id}"]`);
   const ask = page.getByRole("button", { name: "Ask an agent", exact: true });
   const panel = page.getByRole("dialog", { name: "Ask an agent", exact: true });
-  await dragAgent(
-    page,
-    ask,
-    row.getByText(/A source worth discussing\. More background/),
-  );
+  await hoverMessage(row);
+  const copyLink = page.getByRole("button", { name: "Copy link", exact: true });
+  await expect(copyLink).toHaveAttribute("draggable", "true");
+  await copyLink.hover();
+  const from = await copyLink.boundingBox();
+  const to = await ask.boundingBox();
+  // Begin the native drag within the toolbar before leaving its hover area.
+  await page.mouse.down();
+  await page.mouse.move(from.x + from.width / 2 + 8, from.y + from.height / 2, {
+    steps: 3,
+  });
+  await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, {
+    steps: 20,
+  });
+  await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2);
+  await page.mouse.up();
   const prompt = panel.getByRole("textbox");
-  await expect(prompt).toContainText("A source worth discussing");
+  await expect
+    .poll(() => prompt.evaluate((element) => element.value))
+    .toContain(root.id);
   await expect(prompt).not.toContainText("More background for the discussion.");
   await prompt.pressSequentially("Explain the tradeoffs");
   await prompt.press("Enter");
@@ -1232,7 +1245,6 @@ test("a source chat reopens and posts an answer only after reviewing its draft",
       event.tags.some(([key, id]) => key === "h" && id === chatId),
   ).event;
   expect(firstMessage.content).toContain(root.id);
-  expect(firstMessage.content).toContain("…");
   expect(firstMessage.content).not.toContain(
     "More background for the discussion.",
   );
