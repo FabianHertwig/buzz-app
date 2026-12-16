@@ -2,10 +2,8 @@ import { test, expect } from "./fixture.mjs";
 import { open } from "./timeline.mjs";
 import { holdReadingFocus, releaseReadingFocus } from "./reading.mjs";
 
-// An opening at a message, from Activity, lands on that message and still
-// marks where unread starts, whether the thread opens in a tab or inline.
-test.describe.configure({ mode: "parallel" });
-
+// The app's default inline placement; thread-unread covers the fixture's
+// default side tab with the same Activity mention.
 test.use({
   productionBroker: true,
   readState: true,
@@ -15,11 +13,12 @@ test.use({
   historyCounts: { alpha: 20, beta: 1 },
   largeSidebar: true,
   pluginFixtures: true,
+  threadPlacement: "inline",
 });
 
 // Opens alpha's broadcast thread at "Broadcast descendant", a mention in a
 // collapsed subthread, from its Activity row.
-async function openMention(page, app, placement) {
+async function openMention(page, app) {
   await page.clock.install();
   await holdReadingFocus(page);
   await open(page, app, { cold: true });
@@ -46,10 +45,7 @@ async function openMention(page, app, placement) {
     .filter({ hasText: "Broadcast descendant" });
   await releaseReadingFocus(page);
   await item.click();
-  const panel =
-    placement === "inline"
-      ? page.getByRole("dialog", { name: "Thread", exact: true })
-      : page.getByRole("complementary", { name: "Thread", exact: true });
+  const panel = page.getByRole("dialog", { name: "Thread", exact: true });
   return {
     unread,
     mention: panel.getByText("Broadcast descendant", { exact: true }),
@@ -57,18 +53,13 @@ async function openMention(page, app, placement) {
   };
 }
 
-for (const placement of ["side", "inline"])
-  test.describe(`${placement} thread`, () => {
-    test.use({ threadPlacement: placement });
-
-    test("an Activity mention opens at the mention with the line marking unread", async ({
-      page,
-      app,
-    }) => {
-      const { mention, line, unread } = await openMention(page, app, placement);
-      await expect(mention).toBeInViewport();
-      await expect(line).toBeAttached();
-      await page.clock.runFor(1000);
-      await expect.poll(unread).toBe(0);
-    });
-  });
+test("an inline Activity mention opens at the mention with the line marking unread", async ({
+  page,
+  app,
+}) => {
+  const { mention, line, unread } = await openMention(page, app);
+  await expect(mention).toBeInViewport();
+  await expect(line).toBeAttached();
+  await page.clock.runFor(1000);
+  await expect.poll(unread).toBe(0);
+});
