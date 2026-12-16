@@ -82,8 +82,8 @@
 .messages {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
-  padding-block: var(--space-4);
+  gap: var(--space-1);
+  padding-block: var(--space-3);
 }
 .received {
   display: flex;
@@ -95,9 +95,6 @@
   flex-direction: column;
   gap: var(--space-2);
   width: 65%;
-  padding: var(--space-3);
-  border-radius: var(--radius-lg);
-  background: var(--surface-message);
   color: var(--text-standard);
 }
 .bubble span:last-child {
@@ -107,26 +104,8 @@
   color: var(--text-message-link);
   opacity: 0.8;
 }
-.bubble[data-own] {
-  align-self: flex-end;
-  width: 55%;
-  background: var(--surface-message-own);
-  color: var(--text-message-own);
-}
-.messageColumn[data-message-density="compact"] .messages {
-  gap: var(--space-1);
-  padding-block: var(--space-3);
-}
-.messageColumn[data-message-density="compact"] .bubble,
-.messageColumn[data-message-density="compact"] .bubble[data-own] {
-  width: 65%;
-  padding: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--text-standard);
-}
-.messageColumn[data-message-density="compact"] .bubble[data-own] {
-  align-self: flex-start;
+/* A second message from the same person continues under the first. */
+.continuation {
   margin-inline-start: calc(var(--space-4) + var(--space-2));
 }
 .composer {

@@ -33,6 +33,7 @@
 }
 .sidebarHeader {
   padding: var(--space-3) var(--space-control-inset) var(--space-6);
+  color: var(--text-strong);
 }
 .navigation {
   display: flex;

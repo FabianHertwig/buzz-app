@@ -1,26 +1,21 @@
 import { Avatar } from "../shared/design-system/ui/Avatar";
-import { MESSAGE_AVATAR } from "../shared/theme/message-density";
-import type {
-  MessageAvatarSize,
-  MessageDensity,
-} from "../shared/theme/service";
+import { MESSAGE_AVATAR } from "../shared/theme/message-avatar-size";
+import type { MessageAvatarSize } from "../shared/theme/service";
 import styles from "./AppearanceAvatarPreview.module.css";
 
 /** A sample message with the person's own picture at the chosen size. */
 export function AppearanceAvatarPreview({
   size,
-  density,
   name,
   picture,
 }: {
   size: MessageAvatarSize;
-  density: MessageDensity;
   name: string;
   picture: string | undefined;
 }) {
   return (
     <figure className={styles.preview} aria-hidden="true">
-      <div className={styles.message} data-message-density={density} inert>
+      <div className={styles.message} inert>
         <span className={styles.avatar}>
           <Avatar
             src={picture}

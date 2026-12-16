@@ -1,18 +1,15 @@
-import type { MessageDensity, MessageWidth } from "../shared/theme/service";
+import type { MessageWidth } from "../shared/theme/service";
 import styles from "./AppearancePreview.module.css";
 
 /** Decorative app sketch using the same semantic colors as the live interface. */
 export function AppearancePreview({
   messageWidth,
-  density,
   embedded = false,
 }: {
   messageWidth: MessageWidth;
-  density: MessageDensity;
   /** Join the preview to the related preference group. */
   embedded?: boolean;
 }) {
-  const effectiveWidth = density === "compact" ? "wide" : messageWidth;
   return (
     <figure
       className={styles.preview}
@@ -41,8 +38,7 @@ export function AppearancePreview({
           </div>
           <div
             className={styles.messageColumn}
-            data-message-width={effectiveWidth}
-            data-message-density={density}
+            data-message-width={messageWidth}
           >
             <div className={styles.messages}>
               <div className={styles.received}>
@@ -53,7 +49,7 @@ export function AppearancePreview({
                   <span className={styles.link} />
                 </div>
               </div>
-              <div className={styles.bubble} data-own>
+              <div className={`${styles.bubble} ${styles.continuation}`}>
                 <span />
                 <span />
               </div>
@@ -66,10 +62,8 @@ export function AppearancePreview({
         </div>
       </div>
       <figcaption className="sr-only">
-        Illustrated preview of your current mode, accent, contrast, and{" "}
-        {density === "compact"
-          ? "Compact flat-list messages use the full conversation width."
-          : `Default bubble messages at ${messageWidth} width.`}
+        Illustrated preview of your current mode, accent, contrast, and messages
+        at {messageWidth} width.
       </figcaption>
     </figure>
   );

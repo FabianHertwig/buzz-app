@@ -55,10 +55,10 @@
   }
   document.documentElement.dataset.colorLevel =
     contrast === "low" ? "touch" : contrast;
-  let messageWidth = "52rem";
+  let messageWidth = "var(--message-measure-narrow)";
   try {
     if (localStorage.getItem("buzz-message-width.v1") === "wide")
-      messageWidth = "78rem";
+      messageWidth = "var(--message-measure-wide)";
   } catch {
     /* Narrow remains usable without storage. */
   }
@@ -66,14 +66,6 @@
     "--buzz-message-width",
     messageWidth,
   );
-  let density = "default";
-  try {
-    if (localStorage.getItem("buzz-message-density.v1") === "compact")
-      density = "compact";
-  } catch {
-    /* Default spacing remains usable without storage. */
-  }
-  document.documentElement.dataset.messageDensity = density;
   let avatarSize = "small";
   try {
     const value = localStorage.getItem("buzz-message-avatar-size.v1");

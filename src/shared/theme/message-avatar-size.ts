@@ -2,13 +2,10 @@ import { useSyncExternalStore } from "react";
 import {
   DEFAULT_MESSAGE_AVATAR_SIZE,
   parseMessageAvatarSize,
-  parseMessageDensity,
   type MessageAvatarSize,
-  type MessageDensity,
 } from "./service";
 
 /** The appearance service and its pre-paint script own these root attributes. */
-const DENSITY = "data-message-density";
 const AVATAR_SIZE = "data-message-avatar-size";
 const listeners = new Set<() => void>();
 let observer: MutationObserver | undefined;
@@ -22,7 +19,7 @@ function subscribe(listener: () => void) {
     });
     observer.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: [DENSITY, AVATAR_SIZE],
+      attributeFilter: [AVATAR_SIZE],
     });
   }
   return () => {
@@ -34,16 +31,8 @@ function subscribe(listener: () => void) {
   };
 }
 
-const appliedDensity = (): MessageDensity =>
-  parseMessageDensity(document.documentElement.getAttribute(DENSITY));
-
 const appliedAvatarSize = (): MessageAvatarSize =>
   parseMessageAvatarSize(document.documentElement.getAttribute(AVATAR_SIZE));
-
-/** The applied density, for layout choices CSS cannot make (row order, alignment). */
-export function useMessageDensity(): MessageDensity {
-  return useSyncExternalStore(subscribe, appliedDensity, () => "default");
-}
 
 /** The shared Avatar size that draws each profile picture size beside a message. */
 export const MESSAGE_AVATAR = {

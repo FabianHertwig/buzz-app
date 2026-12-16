@@ -7,7 +7,6 @@ import {
   type ColorModePreference,
   MESSAGE_AVATAR_SIZES,
   type MessageAvatarSize,
-  type MessageDensity,
   type MessageWidth,
 } from "./service";
 
@@ -70,15 +69,6 @@ export function appearanceSettings(appearance: Appearance) {
         unsaved: now().messageWidthError,
       }),
       write: (value) => appearance.setMessageWidth(value as MessageWidth),
-      live,
-      subscribe,
-    },
-    {
-      key: "conversations.message_density",
-      description: "Message density: compact is a flat list of messages.",
-      schema: { type: "string", enum: ["default", "compact"] },
-      read: () => ({ value: now().density, unsaved: now().densityError }),
-      write: (value) => appearance.setDensity(value as MessageDensity),
       live,
       subscribe,
     },

@@ -117,8 +117,6 @@ it.each([
       accentError: null,
       contrast: "low",
       contrastError: null,
-      density: "default",
-      densityError: null,
       avatarSize: "small",
       avatarSizeError: null,
     });
@@ -464,7 +462,10 @@ it.each([null, "narrow", "wide", "invalid"])(
       localStorage: b.storage,
       document: b.host.document,
     });
-    const measure = saved === "wide" ? "78rem" : "52rem";
+    const measure =
+      saved === "wide"
+        ? "var(--message-measure-wide)"
+        : "var(--message-measure-narrow)";
     expect(b.root.style.setProperty).toHaveBeenCalledWith(
       "--buzz-message-width",
       measure,
@@ -489,7 +490,7 @@ it("applies message width immediately, persists it, and follows storage changes"
   expect(b.values.get(MESSAGE_WIDTH_KEY)).toBe("wide");
   expect(b.root.style.setProperty).toHaveBeenCalledWith(
     "--buzz-message-width",
-    "78rem",
+    "var(--message-measure-wide)",
   );
   app.dispose();
   const restored = createAppearance(b.host);
@@ -516,7 +517,7 @@ it("keeps message width active when saving fails and clears the error on retry",
   expect(app.snapshot().messageWidthError).toContain("could not be saved");
   expect(b.root.style.setProperty).toHaveBeenCalledWith(
     "--buzz-message-width",
-    "78rem",
+    "var(--message-measure-wide)",
   );
   app.setMessageWidth("wide");
   expect(app.snapshot().messageWidthError).toBeNull();
@@ -524,26 +525,20 @@ it("keeps message width active when saving fails and clears the error on retry",
   app.dispose();
 });
 
-it.each([
-  [null, "default"],
-  ["", "default"],
-  ["COMPACT", "default"],
-  ["default", "default"],
-  ["compact", "compact"],
-] as const)(
-  "bootstrap and service agree on stored density %j",
-  (stored, density) => {
+it.each(["compact", "default"])(
+  "ignores a message density stored by an older version (%j)",
+  (stored) => {
     const b = browser();
-    if (stored !== null) b.values.set("buzz-message-density.v1", stored);
+    b.values.set("buzz-message-density.v1", stored);
     runInNewContext(readFileSync("public/appearance-init.js", "utf8"), {
       localStorage: b.storage,
       document: b.host.document,
       matchMedia: b.host.matchMedia,
     });
-    expect(b.root.dataset.messageDensity).toBe(density);
+    expect(b.root.dataset.messageDensity).toBeUndefined();
     const app = createAppearance(b.host);
-    expect(app.snapshot().density).toBe(density);
-    expect(b.root.dataset.messageDensity).toBe(density);
+    expect(b.root.dataset.messageDensity).toBeUndefined();
+    expect(b.values.get("buzz-message-density.v1")).toBe(stored);
     app.dispose();
   },
 );
@@ -590,24 +585,4 @@ it("keeps the profile picture size active on storage failure, retries, and follo
   app.dispose();
   app.setAvatarSize("large");
   expect(b.root.dataset.messageAvatarSize).toBe("small");
-});
-
-it("keeps density active on storage failure, retries, and follows other windows", () => {
-  const b = browser();
-  const app = createAppearance(b.host);
-  b.storage.setItem.mockImplementationOnce(() => {
-    throw new Error("denied");
-  });
-  app.setDensity("compact");
-  expect(b.root.dataset.messageDensity).toBe("compact");
-  expect(app.snapshot().densityError).not.toBeNull();
-  app.setDensity("compact");
-  expect(b.values.get("buzz-message-density.v1")).toBe("compact");
-  expect(app.snapshot().densityError).toBeNull();
-  b.values.set("buzz-message-density.v1", "default");
-  b.change("buzz-message-density.v1");
-  expect(b.root.dataset.messageDensity).toBe("default");
-  app.dispose();
-  app.setDensity("compact");
-  expect(b.root.dataset.messageDensity).toBe("default");
 });

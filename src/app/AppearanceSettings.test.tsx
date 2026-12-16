@@ -486,7 +486,7 @@ it("switches contrast through the shared select and restores it", async () => {
   appearance.dispose();
 });
 
-it("switches message density and restores it", async () => {
+it("offers message width without a density choice", () => {
   const appearance = createAppearance();
   preferenceAppearances.push(appearance);
   render(
@@ -494,30 +494,18 @@ it("switches message density and restores it", async () => {
       <AppearanceSettings appearance={appearance} />
     </ToastProvider>,
   );
-  const user = userEvent.setup();
-  const density = screen.getByRole("combobox", { name: "Message density" });
+  expect(
+    screen.queryByRole("combobox", { name: "Message density" }),
+  ).toBeNull();
+  expect(
+    screen.getByRole("combobox", { name: "Message width" }),
+  ).toBeInTheDocument();
   const preview = screen.getByRole("figure", { name: "Appearance preview" });
-  expect(preview.querySelector("[data-message-density]")).toHaveAttribute(
-    "data-message-density",
-    "default",
-  );
-  expect(density).toHaveTextContent("Default");
-  await user.click(density);
-  await user.click(await screen.findByRole("option", { name: "Compact" }));
-  expect(preview.querySelector("[data-message-density]")).toHaveAttribute(
-    "data-message-density",
-    "compact",
-  );
+  expect(preview.querySelector("[data-message-density]")).toBeNull();
   expect(preview.querySelector("[data-message-width]")).toHaveAttribute(
     "data-message-width",
-    "wide",
+    "narrow",
   );
-  expect(screen.queryByRole("combobox", { name: "Message width" })).toBeNull();
-  expect(document.documentElement.dataset.messageDensity).toBe("compact");
-  expect(localStorage.getItem("buzz-message-density.v1")).toBe("compact");
-  const restored = createAppearance();
-  expect(restored.snapshot().density).toBe("compact");
-  restored.dispose();
 });
 
 it("offers message spelling correction only on Mac WebKit, off until this device opts in", async () => {
@@ -761,7 +749,7 @@ it("changes message width through the shared select and restores the saved choic
   );
   expect(
     document.documentElement.style.getPropertyValue("--buzz-message-width"),
-  ).toBe("78rem");
+  ).toBe("var(--message-measure-wide)");
   expect(localStorage.getItem("buzz-message-width.v1")).toBe("wide");
   view.unmount();
   render(preferencesPage(), { wrapper: ToastProvider });
@@ -770,7 +758,7 @@ it("changes message width through the shared select and restores the saved choic
   await user.click(await screen.findByRole("option", { name: "Narrow" }));
   expect(
     document.documentElement.style.getPropertyValue("--buzz-message-width"),
-  ).toBe("52rem");
+  ).toBe("var(--message-measure-narrow)");
 });
 
 it("offers a choice between usernames and full names only where the community verifies names", async () => {

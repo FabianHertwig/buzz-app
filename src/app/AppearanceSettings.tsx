@@ -172,8 +172,6 @@ export function AppearanceSettings({
     accentError,
     contrast,
     contrastError,
-    density,
-    densityError,
     avatarSize,
     avatarSizeError,
   } = useSyncExternalStore(appearance.subscribe, appearance.snapshot);
@@ -386,59 +384,29 @@ export function AppearanceSettings({
         <InlineHeader title="Conversations" />
         <SettingsGroup>
           <PreferenceRow
-            title="Message density"
-            subtitle="Compact shows conversations as a flat list that fits more messages on screen."
+            title="Message width"
             trailing={
               <Select
                 variant="compact"
-                label="Message density"
-                value={density}
+                label="Message width"
+                value={messageWidth}
                 groups={[
                   {
-                    label: "Density",
+                    label: "Width",
                     options: [
-                      { value: "default", label: "Default" },
-                      { value: "compact", label: "Compact" },
+                      { value: "narrow", label: "Narrow" },
+                      { value: "wide", label: "Wide" },
                     ],
                   },
                 ]}
                 onValueChange={(value) => {
-                  if (value === "default" || value === "compact")
-                    appearance.setDensity(value);
+                  if (value === "narrow" || value === "wide")
+                    appearance.setMessageWidth(value);
                 }}
               />
             }
           />
-          {density === "default" && (
-            <PreferenceRow
-              title="Message width"
-              trailing={
-                <Select
-                  variant="compact"
-                  label="Message width"
-                  value={messageWidth}
-                  groups={[
-                    {
-                      label: "Width",
-                      options: [
-                        { value: "narrow", label: "Narrow" },
-                        { value: "wide", label: "Wide" },
-                      ],
-                    },
-                  ]}
-                  onValueChange={(value) => {
-                    if (value === "narrow" || value === "wide")
-                      appearance.setMessageWidth(value);
-                  }}
-                />
-              }
-            />
-          )}
-          <AppearancePreview
-            messageWidth={messageWidth}
-            density={density}
-            embedded
-          />
+          <AppearancePreview messageWidth={messageWidth} embedded />
         </SettingsGroup>
         <div className="mt-4">
           <SettingsGroup>
@@ -461,7 +429,6 @@ export function AppearanceSettings({
             />
             <AppearanceAvatarPreview
               size={avatarSize}
-              density={density}
               name={ownIdentity.name}
               picture={ownIdentity.picture}
             />
@@ -863,16 +830,6 @@ export function AppearanceSettings({
           >
             <Button size="sm" onClick={() => appearance.setContrast(contrast)}>
               Retry saving vibe level
-            </Button>
-          </ToastNotice>
-        )}
-        {active && densityError && (
-          <ToastNotice
-            title="Message density wasn’t saved"
-            description={densityError}
-          >
-            <Button size="sm" onClick={() => appearance.setDensity(density)}>
-              Retry saving message density
             </Button>
           </ToastNotice>
         )}

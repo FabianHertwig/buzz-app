@@ -36,11 +36,6 @@ export const parseColorModePreference = (
   value: unknown,
 ): ColorModePreference =>
   value === "light" || value === "dark" ? value : "system";
-/** Vertical rhythm of conversation rows; text size stays with the font scale. */
-export type MessageDensity = "default" | "compact";
-export const DENSITY_KEY = "buzz-message-density.v1";
-export const parseMessageDensity = (value: unknown): MessageDensity =>
-  value === "compact" ? "compact" : "default";
 /** How large people's pictures appear beside their messages. */
 export type MessageAvatarSize = "small" | "medium" | "large";
 export const MESSAGE_AVATAR_SIZES: readonly MessageAvatarSize[] = [
@@ -64,8 +59,6 @@ export interface AppearanceSnapshot {
   readonly accentError: string | null;
   readonly contrast: Contrast;
   readonly contrastError: string | null;
-  readonly density: MessageDensity;
-  readonly densityError: string | null;
   readonly avatarSize: MessageAvatarSize;
   readonly avatarSizeError: string | null;
   readonly error: string | null;
@@ -93,8 +86,6 @@ export function createAppearance(
     accentError: null,
     contrast: "low",
     contrastError: null,
-    density: "default",
-    densityError: null,
     avatarSize: DEFAULT_MESSAGE_AVATAR_SIZE,
     avatarSizeError: null,
   };
@@ -129,9 +120,10 @@ export function createAppearance(
     }
     root.style.setProperty(
       "--buzz-message-width",
-      state.messageWidth === "wide" ? "78rem" : "52rem",
+      state.messageWidth === "wide"
+        ? "var(--message-measure-wide)"
+        : "var(--message-measure-narrow)",
     );
-    root.dataset.messageDensity = state.density;
     root.dataset.messageAvatarSize = state.avatarSize;
     root.style.setProperty("--buzz-text-scale", String(state.fontScale));
     // CSS owns the palette; browser chrome derives from the same canvas token.
@@ -245,22 +237,6 @@ export function createAppearance(
     }
     notify();
   };
-  const restoreDensity = () => {
-    try {
-      state = {
-        ...state,
-        density: parseMessageDensity(host?.localStorage.getItem(DENSITY_KEY)),
-        densityError: null,
-      };
-    } catch {
-      state = {
-        ...state,
-        densityError:
-          "Message density could not be restored. Choose a density to try saving it again.",
-      };
-    }
-    notify();
-  };
   const restoreAvatarSize = () => {
     try {
       state = {
@@ -286,7 +262,6 @@ export function createAppearance(
       event.key !== MESSAGE_WIDTH_KEY &&
       event.key !== ACCENT_KEY &&
       event.key !== CONTRAST_KEY &&
-      event.key !== DENSITY_KEY &&
       event.key !== MESSAGE_AVATAR_SIZE_KEY &&
       event.key !== LEGACY_BUBBLE_KEY &&
       event.key !== null
@@ -300,7 +275,6 @@ export function createAppearance(
       if (event.key === null || event.key === MESSAGE_WIDTH_KEY)
         restoreMessageWidth();
       if (event.key === null || event.key === CONTRAST_KEY) restoreContrast();
-      if (event.key === null || event.key === DENSITY_KEY) restoreDensity();
       if (event.key === null || event.key === MESSAGE_AVATAR_SIZE_KEY)
         restoreAvatarSize();
       if (
@@ -315,7 +289,6 @@ export function createAppearance(
       if (event.key === null || event.key === MESSAGE_WIDTH_KEY)
         restoreMessageWidth();
       if (event.key === null || event.key === CONTRAST_KEY) restoreContrast();
-      if (event.key === null || event.key === DENSITY_KEY) restoreDensity();
       if (event.key === null || event.key === MESSAGE_AVATAR_SIZE_KEY)
         restoreAvatarSize();
       if (
@@ -331,7 +304,6 @@ export function createAppearance(
   restoreMessageWidth();
   restoreAccent();
   restoreContrast();
-  restoreDensity();
   restoreAvatarSize();
   host?.addEventListener("storage", onStorage);
   systemScheme?.addEventListener("change", onSystemSchemeChange);
@@ -419,20 +391,6 @@ export function createAppearance(
           "This vibe level is active, but could not be saved on this device. Try again.";
       }
       state = { ...state, contrast, contrastError };
-      notify();
-    },
-    setDensity(value: MessageDensity) {
-      if (disposed) return;
-      const density = parseMessageDensity(value);
-      let densityError: string | null = null;
-      try {
-        if (!host) throw new Error("No browser storage");
-        host.localStorage.setItem(DENSITY_KEY, density);
-      } catch {
-        densityError =
-          "This message density is active, but could not be saved on this device. Try again.";
-      }
-      state = { ...state, density, densityError };
       notify();
     },
     setAvatarSize(value: MessageAvatarSize) {

@@ -30,7 +30,6 @@ it("offers appearance, clock, names and the message and agent preferences, and n
     { key: "appearance.accent", value: "citrus", saved: true },
     { key: "appearance.vibe", value: "low", saved: true },
     { key: "appearance.message_width", value: "narrow", saved: true },
-    { key: "conversations.message_density", value: "default", saved: true },
     {
       key: "conversations.profile_picture_size",
       value: "small",
@@ -92,24 +91,20 @@ it("changes appearance as its own controls do: live, saved and announced", () =>
   ).toBe("1.2");
   expect(set(settings, "appearance.accent", "cobalt").value).toBe("cobalt");
   expect(set(settings, "appearance.vibe", "high").value).toBe("high");
-  expect(set(settings, "conversations.message_density", "compact").value).toBe(
-    "compact",
-  );
-  expect(document.documentElement.dataset.messageDensity).toBe("compact");
   expect(
     set(settings, "conversations.profile_picture_size", "large").value,
   ).toBe("large");
   expect(document.documentElement.dataset.messageAvatarSize).toBe("large");
-  expect(listener).toHaveBeenCalledTimes(6);
+  expect(listener).toHaveBeenCalledTimes(5);
   appearance.dispose();
   // Another window, or the next launch, reads what was saved.
   const next = createAppearance(window);
   expect(
     deviceSettings(next)
       .list()
-      .slice(0, 7)
+      .slice(0, 6)
       .map(({ value }) => value),
-  ).toEqual(["dark", 120, "cobalt", "high", "narrow", "compact", "large"]);
+  ).toEqual(["dark", 120, "cobalt", "high", "narrow", "large"]);
   next.dispose();
 });
 
@@ -248,7 +243,7 @@ it("changes message width, the clock and names through their own setters", () =>
   expect(set(settings, "appearance.message_width", "wide").value).toBe("wide");
   expect(
     document.documentElement.style.getPropertyValue("--buzz-message-width"),
-  ).toBe("78rem");
+  ).toBe("var(--message-measure-wide)");
   expect(set(settings, "clock.hour_cycle", "h23").value).toBe("h23");
   expect(set(settings, "clock.seconds", true).value).toBe(true);
   expect(set(settings, "clock.message_timestamps", "hide-solo").value).toBe(
