@@ -1136,7 +1136,7 @@ dependencies = [
 [[package]]
 name = "buzz-git-carrier"
 version = "0.1.0"
-source = "git+https://github.com/block/buzz.git?rev=248f9a5b123ce546e935a4c4e720743a4b19e0ae#248f9a5b123ce546e935a4c4e720743a4b19e0ae"
+source = "git+https://github.com/block/buzz.git?rev=e251c2a5f45def3390bcf586f91ef9b482e3f2d1#e251c2a5f45def3390bcf586f91ef9b482e3f2d1"
 dependencies = [
  "hex",
  "http-body-util",
