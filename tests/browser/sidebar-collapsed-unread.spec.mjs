@@ -205,24 +205,27 @@ test.describe("rows past the card's window", () => {
     initialSidebarSort: { channels: "alpha" },
   });
 
-  // Rows past the window render as stubs; the collapsed heading still has to
-  // count their unread.
-  test("an unread row past the window still reaches the collapsed heading", async ({
+  // An unread conversation past the card's edge still makes the collapsed
+  // heading bold. Open headings never are, so the open weight is the baseline.
+  test("an unread row past the card's edge bolds the collapsed heading", async ({
     page,
     app,
   }) => {
     await open(page, app);
     const section = page.locator('[data-sidebar-section="channels"]');
-    const zulu = section.locator(
-      '[data-card-stub] button[data-channel-id="zulu"]',
-    );
-    await expect(zulu).toHaveCount(1);
-    const unread = section.locator(
-      "[data-channel-unread]:not([data-channel-muted])",
-    );
-    await expect(unread).toHaveCount(1);
-    await section.locator("summary").click();
+    const summary = section.locator("summary");
+    const title = summary.getByText("Team", { exact: true });
+    const weight = () =>
+      title.evaluate((element) => Number(getComputedStyle(element).fontWeight));
+    await expect(
+      section.locator('button[data-channel-id="filler-00"]'),
+    ).toBeVisible();
+    await expect(
+      section.locator('button[data-channel-id="zulu"]'),
+    ).toBeHidden();
+    const openWeight = await weight();
+    await summary.click();
     await expect(section.locator("details")).not.toHaveAttribute("open", "");
-    await expect(unread).toHaveCount(1);
+    await expect.poll(weight).toBeGreaterThan(openWeight);
   });
 });
