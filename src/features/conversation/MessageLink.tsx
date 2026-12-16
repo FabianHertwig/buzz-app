@@ -203,13 +203,13 @@ export function MessageLink({
   // A message link's channel withheld here may be another community's.
   const messageLinks = useContext(MessageLinksContext);
   const partition = splitPartition(scope ?? session?.scope ?? "");
-  const blocked =
-    withheld &&
-    !(
-      destination?.messageId &&
-      partition &&
-      messageLinks?.reaches(url, partition)
-    );
+  const elsewhere = withheld && !!destination?.messageId && !!messageLinks;
+  const reaches = useSyncExternalStore(
+    elsewhere ? messageLinks.subscribeReach : subscribe,
+    () => elsewhere && !!partition && messageLinks.reaches(url, partition),
+    () => false,
+  );
+  const blocked = withheld && !reaches;
   // A card focused while the lookup was pending stops being a link once the
   // channel is withheld, and its focused node is replaced: return focus to
   // the link the reader came from.

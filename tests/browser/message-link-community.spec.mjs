@@ -335,3 +335,34 @@ test("typing while the link is looked up keeps the chat", async ({
   await expect(communitySwitcher(page, "Primary")).toBeVisible();
   await expect(page.getByText("Never shown over the draft")).toHaveCount(0);
 });
+
+test.describe("a channel another community lists later", () => {
+  const later = "cc112233-4455-4677-8999-aabbccddeeff";
+  test.use({
+    productionBroker: true,
+    channelIds: [...channels, later],
+    unlistedChannels: { primary: [later], secondary: [later] },
+  });
+
+  test("a link already shown becomes usable once that community lists it", async ({
+    page,
+    app,
+  }) => {
+    const target = secondaryMessage(app, "Listed after the link", later);
+    await open(page, app);
+    const message = app.append(
+      "primary",
+      "alpha",
+      `[Destination](buzz://message?channel=${later}&id=${target.id})`,
+    );
+    const link = linkRow(page, message.id).getByRole("link").first();
+    await expect(link).toHaveAttribute("aria-disabled", "true");
+    // Secondary's next roster read lists the channel.
+    app.listChannel("secondary", later);
+    app.relay.disconnect("secondary");
+    await expect(link).not.toHaveAttribute("aria-disabled", "true");
+    await link.press("Enter");
+    await expect(communitySwitcher(page, "Secondary")).toBeVisible();
+    await expect(page.getByText("Listed after the link").first()).toBeVisible();
+  });
+});

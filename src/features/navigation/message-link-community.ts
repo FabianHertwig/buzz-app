@@ -408,6 +408,42 @@ export function createMessageLinkRouting(
 ) {
   let active: AbortController | undefined;
   let shown: { id: number; attempt: string } | undefined;
+  // What `reaches` reads changes with the held sessions and their channel
+  // lists. Its subscribers share one listener per held session.
+  const reachListeners = new Set<() => void>();
+  const listStops = new Map<RelaySession, () => void>();
+  let stopHeld: (() => void) | undefined;
+  const reachChanged = () => {
+    for (const listener of [...reachListeners]) listener();
+  };
+  const followLists = () => {
+    const { viewer, memberships } = communities.snapshot();
+    const held = new Set<RelaySession>();
+    if (viewer)
+      for (const membership of memberships) {
+        const session = usable(
+          communities.retained(scopeOf(viewer, membership.id)),
+        );
+        if (session) held.add(session);
+      }
+    for (const [session, stop] of listStops)
+      if (!held.has(session)) {
+        stop();
+        listStops.delete(session);
+      }
+    for (const session of held)
+      if (!listStops.has(session))
+        listStops.set(
+          session,
+          session.channels.subscribeList(reachChanged, { traffic: false }),
+        );
+  };
+  const stopFollowing = () => {
+    stopHeld?.();
+    stopHeld = undefined;
+    for (const stop of listStops.values()) stop();
+    listStops.clear();
+  };
   const stopNavigation = navigation.subscribe(() => {
     if (shown && navigation.snapshot().attempt.id !== shown.attempt) {
       notices.clear(shown.id);
@@ -509,6 +545,21 @@ export function createMessageLinkRouting(
       const message = communityless(href);
       return !!message && mayBeElsewhere(communities, scope, message);
     },
+    /** Runs `listener` whenever what `reaches` answers may have changed. */
+    subscribeReach(listener: () => void) {
+      reachListeners.add(listener);
+      if (!stopHeld) {
+        stopHeld = communities.subscribeHeld(() => {
+          followLists();
+          reachChanged();
+        });
+        followLists();
+      }
+      return () => {
+        reachListeners.delete(listener);
+        if (!reachListeners.size) stopFollowing();
+      };
+    },
     /** The target of an HTTPS Buzz link on another community the viewer has
      * joined, in that community; null for any other link. */
     elsewhere(href: string, viewer: string): OpenTarget | null {
@@ -534,6 +585,8 @@ export function createMessageLinkRouting(
     dispose() {
       active?.abort();
       stopNavigation();
+      stopFollowing();
+      reachListeners.clear();
     },
   };
 }

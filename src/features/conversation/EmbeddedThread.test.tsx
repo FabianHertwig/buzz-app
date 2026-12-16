@@ -447,6 +447,7 @@ it("an embedded conversation places links by the app's community routing", () =>
       return true;
     }),
     reaches: () => false,
+    subscribeReach: () => () => {},
     elsewhere: vi.fn(() => other),
   };
   let captured: ConversationInteractions | undefined;

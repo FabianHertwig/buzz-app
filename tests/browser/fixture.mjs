@@ -3405,6 +3405,14 @@ export const test = base.extend({
           expect(rosterIds).toContain(id);
           hiddenChannels.add(id);
         },
+        /** Lists a channel `unlistedChannels` left out of `community`, from
+         * that community's next roster read. */
+        listChannel(community, id) {
+          const unlisted = unlistedChannels[community] ?? [];
+          expect(unlisted).toContain(id);
+          unlisted.splice(unlisted.indexOf(id), 1);
+          lifecycleTime++;
+        },
         omitChannel(id) {
           expect(rosterIds).toContain(id);
           rosterIds.splice(rosterIds.indexOf(id), 1);

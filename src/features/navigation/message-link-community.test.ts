@@ -133,6 +133,8 @@ function world(setup: Record<string, Community>) {
   return {
     communities,
     reads,
+    /** Listeners following each session's channel list. */
+    following: (origin: string) => lists.get(origin)?.size ?? 0,
     /** A session's channel list changed. */
     listed(origin: string) {
       for (const listener of lists.get(origin) ?? []) listener();
@@ -430,6 +432,30 @@ it("tells an ended sign-in apart from an absence, reading nothing there", async 
     }),
   );
   expect(r.reads).toEqual([here]);
+});
+
+it("keeps every shown link's reach current through one listener per session", () => {
+  const setup: Record<string, Community> = {
+    [here]: { channels: [] },
+    [there]: { channels: ["random"] },
+  };
+  const r = routing(setup);
+  expect(r.links.reaches(href, scope)).toBe(false);
+  const first = vi.fn();
+  const second = vi.fn();
+  const stopFirst = r.links.subscribeReach(first);
+  const stopSecond = r.links.subscribeReach(second);
+  expect(r.following(there)).toBe(1);
+  setup[there] = { channels: ["general"] };
+  r.listed(there);
+  expect(first).toHaveBeenCalledOnce();
+  expect(second).toHaveBeenCalledOnce();
+  expect(r.links.reaches(href, scope)).toBe(true);
+  stopFirst();
+  expect(r.following(there)).toBe(1);
+  stopSecond();
+  expect(r.following(there)).toBe(0);
+  expect(r.reads).toEqual([]);
 });
 
 it("leaves links that name nothing elsewhere to the caller", () => {
