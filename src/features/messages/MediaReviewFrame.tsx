@@ -101,7 +101,6 @@ export function MediaReviewFrame({
                   size="compact"
                   type="button"
                   aria-label={maximized ? "Restore viewer" : "Maximize viewer"}
-                  aria-pressed={maximized}
                   onClick={() => setMaximized(!maximized)}
                   icon={
                     maximized ? (

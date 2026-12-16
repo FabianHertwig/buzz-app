@@ -40,7 +40,7 @@ it("shows an https image in the fullscreen viewer and closes on request", async 
   await waitFor(() => expect(onClose).toHaveBeenCalled());
 });
 
-it("maximizes the viewer", async () => {
+it("maximizes the viewer and restores it", async () => {
   render(
     <ImageViewer
       src="https://fixture.test/screenshot.png"
@@ -51,9 +51,10 @@ it("maximizes the viewer", async () => {
   await userEvent.click(
     screen.getByRole("button", { name: "Maximize viewer" }),
   );
+  await userEvent.click(screen.getByRole("button", { name: "Restore viewer" }));
   expect(
-    screen.getByRole("button", { name: "Restore viewer" }),
-  ).toHaveAttribute("aria-pressed", "true");
+    screen.getByRole("button", { name: "Maximize viewer" }),
+  ).toBeInTheDocument();
 });
 
 it.each([
