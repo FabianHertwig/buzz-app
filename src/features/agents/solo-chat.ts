@@ -44,10 +44,13 @@ export async function privateSoloChat(
   signal: AbortSignal,
 ) {
   if (!(await soloChat(relay, owner, channelId, signal))) return false;
-  const channels = relay()?.snapshot().session?.channels;
+  const snapshot = relay()?.snapshot();
+  // A community reconnecting shows what it last knew.
+  if (snapshot?.status !== "ready" || snapshot.cached) return false;
+  const { channels } = snapshot.session;
   const channel =
-    channels?.get?.(channelId) ??
-    channels?.list().channels.find(({ id }) => id === channelId);
+    channels.get?.(channelId) ??
+    channels.list().channels.find(({ id }) => id === channelId);
   return (
     channel?.creator === owner &&
     !!channel.private &&
