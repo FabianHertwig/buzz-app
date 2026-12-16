@@ -14,6 +14,7 @@ import type {
   StaffOutcome,
   StaffRequest,
 } from "../../features/relay-staff/contract";
+import { startReceipt } from "../../features/relay-staff/contract";
 import { AWAITING, proposal, useCommands, type Proposal } from "./Approvals";
 import { describe, useRead, useSession, useWrite } from "./session";
 import { absoluteTime, Loaded, time } from "./ui";
@@ -62,6 +63,39 @@ const OUTCOMES: Record<BackfillControlDto["outcome"], string> = {
   failure: "validation failed",
   current_state: "no validation result",
 };
+/**
+ * One settled control as a status line; a failed start is an alert with the
+ * relay's diagnostic.
+ */
+function ControlResult({
+  what,
+  result: { outcome, detail, replayed },
+  children,
+}: {
+  what: string;
+  result: BackfillControlDto;
+  children?: ReactNode;
+}) {
+  const failed = outcome === "failed";
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <p
+        className={
+          failed
+            ? "flex items-center gap-1.5 text-body-sm text-danger"
+            : "text-body-sm"
+        }
+        role={failed ? "alert" : "status"}
+      >
+        {failed && <WarningCircleIcon />} {what}: {OUTCOMES[outcome]}
+        {detail ? ` (${detail})` : ""}
+        {replayed ? ". This repeats an earlier answer." : "."}
+      </p>
+      {children}
+    </div>
+  );
+}
+
 /** Start and Validate run the definition, which another build may lack. */
 const NEEDS_BUILD = new Set<BackfillAction>(["start", "validate"]);
 const NOT_IN_BUILD = "This relay's build does not include this backfill";
@@ -251,23 +285,12 @@ function LastControl({
       </Button>
     </>
   );
-  if (outcome.ok) {
-    const {
-      outcome: result,
-      detail,
-      replayed,
-    } = outcome.value as BackfillControlDto;
+  if (outcome.ok)
     return (
-      <div className="flex flex-wrap items-center gap-2">
-        <p className="text-body-sm" role="status">
-          {what}: {OUTCOMES[result]}
-          {detail ? ` (${detail})` : ""}
-          {replayed ? ". This repeats an earlier answer." : "."}
-        </p>
+      <ControlResult what={what} result={outcome.value as BackfillControlDto}>
         {recovery}
-      </div>
+      </ControlResult>
     );
-  }
   return (
     <div className="flex flex-wrap items-center gap-2">
       <p
@@ -299,7 +322,10 @@ function LastStart({
   if (!outcome || !sent) return null;
   const what = `Start ${startOf(sent)}`;
   if (outcome.ok) {
-    const { status } = outcome.value as CommandDto;
+    const command = outcome.value as CommandDto;
+    const { status } = command;
+    const receipt = startReceipt(command);
+    if (receipt) return <ControlResult what={what} result={receipt} />;
     return (
       <p className="text-body-sm" role="status">
         {what}:{" "}

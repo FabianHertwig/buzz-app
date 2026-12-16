@@ -63,6 +63,7 @@ export function Operators() {
    */
   const write = useWrite<OperatorWrite>("operators", (outcome, change) => {
     if (!outcome.ok) return setError(describe(outcome.failure));
+    setError("");
     const adds =
       change.route === "putOperator" ||
       (change.route === "proposeCommand" &&
@@ -85,6 +86,13 @@ export function Operators() {
    * for an unconfirmed one to be sent again or discarded.
    */
   const busy = write.busy || write.frozen !== null;
+  // An unconfirmed change's failure comes from the held write, not this
+  // view, so its recovery survives leaving Staff and coming back.
+  const { held } = write;
+  const shownError =
+    write.frozen && held?.outcome && !held.outcome.ok
+      ? describe(held.outcome.failure)
+      : error;
   const [removing, setRemoving] = useState<OperatorDto | null>(null);
   const pubkey = typedPublicKey(input);
   const secret = containsSecretKey(input);
@@ -162,13 +170,13 @@ export function Operators() {
               {notice}
             </p>
           )}
-          {error && (
+          {shownError && (
             <div className="flex flex-wrap items-center gap-2">
               <p className="text-body-sm text-danger" role="alert">
-                {error}
+                {shownError}
               </p>
               {/* An unconfirmed change keeps its command ID for the resend. */}
-              {write.frozen && !write.busy && (
+              {write.frozen && (
                 <>
                   <Button size="sm" onClick={() => write.run()}>
                     Send again

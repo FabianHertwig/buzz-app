@@ -6,6 +6,7 @@ import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
 import {
   commandLabel,
   commandSummary,
+  startReceipt,
   unsupported,
   type CommandDto,
   type CommandProposal,
@@ -33,25 +34,37 @@ export const AWAITING =
 
 /**
  * The pending operator commands and the relay's signer mode. `viaCommands`
- * is false only when the relay lacks the command API, so older relays keep
- * the direct roster and backfill routes.
+ * is false when the relay lacks the command API, so older relays keep the
+ * direct roster and backfill routes, and for an operator by owner fallback:
+ * the command API takes only explicit operators, while such an owner may
+ * still edit a one-signer roster directly (to add its first operator).
  */
 export function useCommands() {
-  const { context } = useSession();
-  const [list, reload] = useRead({ route: "listCommands" }, [context]);
-  const viaCommands = !(list.state === "failed" && unsupported(list.failure));
-  return { list, reload, viaCommands };
+  const { context, probe } = useSession();
+  const ownerFallback = probe.source === "owner_fallback";
+  const [list, reload] = useRead(
+    ownerFallback ? null : { route: "listCommands" },
+    [context, ownerFallback],
+  );
+  const viaCommands =
+    !ownerFallback && !(list.state === "failed" && unsupported(list.failure));
+  return { list, reload, viaCommands, ownerFallback };
 }
 
 /** Pending operator commands, each with Approve and Cancel. */
 export function Approvals() {
   const { context, staff, canMutate } = useSession();
-  const { list, reload } = useCommands();
+  const { list, reload, ownerFallback } = useCommands();
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const write = useWrite<Decision>("commands", (outcome, sent) => {
     reload();
     if (!outcome.ok) return setError(describe(outcome.failure));
+    const receipt = startReceipt(outcome.value);
+    if (receipt?.outcome === "failed")
+      return setError(
+        `Approved, but the start failed${receipt.detail ? `: ${receipt.detail}` : "."}`,
+      );
     setNotice(
       sent.route === "approveCommand" ? "Approved and run." : "Cancelled.",
     );
@@ -72,6 +85,14 @@ export function Approvals() {
     write.run({ route, id });
   };
 
+  if (ownerFallback)
+    return (
+      <p className="text-body-sm text-secondary">
+        You are an operator by owner fallback, which the relay doesn't accept
+        for approvals. Add yourself to the staff roster in Staff to propose and
+        approve commands.
+      </p>
+    );
   return (
     <Loaded
       read={list}

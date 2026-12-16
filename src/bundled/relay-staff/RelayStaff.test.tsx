@@ -1786,6 +1786,10 @@ it("an unconfirmed proposal is sent again with the same command id", async () =>
     target: { value: member },
   });
   fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  await screen.findByRole("button", { name: "Send again" });
+  // Leaving Staff and coming back keeps the held change and its recovery.
+  fireEvent.click(screen.getByRole("tab", { name: "Reports" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Staff" }));
   routes.proposeCommand = () => ok(pendingCommand({ status: "executed" }));
   fireEvent.click(await screen.findByRole("button", { name: "Send again" }));
   await waitFor(() => expect(sent("proposeCommand")).toHaveLength(2));
@@ -1794,6 +1798,69 @@ it("an unconfirmed proposal is sent again with the same command id", async () =>
     { route: "proposeCommand" }
   >[];
   expect(b?.requestId).toBe(a?.requestId);
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  expect(screen.getByLabelText("Public key")).toBeEnabled();
+});
+
+it("an owner-fallback operator on a one-signer relay adds the first roster operator directly", async () => {
+  routes.probe = () =>
+    probe({ role: "operator", source: "owner_fallback", canStaff: true });
+  routes.listOperators = () =>
+    ok([
+      {
+        pubkey: signer,
+        effectiveRole: "operator",
+        sources: ["owner_fallback"],
+      },
+    ]);
+  routes.listCommands = () =>
+    fail({ category: "forbidden", status: 403, message: "explicit only" });
+  routes.proposeCommand = () =>
+    fail({ category: "forbidden", status: 403, message: "explicit only" });
+  routes.putOperator = () => ok(null);
+  mount();
+  fireEvent.click(await screen.findByRole("tab", { name: "Staff" }));
+  fireEvent.change(await screen.findByLabelText("Public key"), {
+    target: { value: member },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  await waitFor(() =>
+    expect(sent("putOperator")).toEqual([
+      { route: "putOperator", pubkey: member, role: "moderator" },
+    ]),
+  );
+  expect(sent("proposeCommand")).toHaveLength(0);
+  fireEvent.click(screen.getByRole("tab", { name: "Approvals" }));
+  expect(await screen.findByText(/by owner fallback/)).toBeInTheDocument();
+  expect(sent("listCommands")).toHaveLength(0);
+  expect(screen.queryByRole("button", { name: /^Approve/ })).toBeNull();
+});
+
+it("approving a backfill start whose receipt failed reports the failure", async () => {
+  const theirs = pendingCommand({
+    kind: "backfill_start",
+    intent: { id: "notes" },
+    proposed_by: "c".repeat(64),
+  });
+  routes.probe = () => probe({ role: "operator", canStaff: true });
+  routes.listCommands = () => ok({ signers: 2, commands: [theirs] });
+  routes.approveCommand = () =>
+    ok({
+      ...theirs,
+      status: "executed",
+      receipt: { outcome: "failed", detail: "capture timed out" },
+    });
+  mount();
+  fireEvent.click(await screen.findByRole("tab", { name: "Approvals" }));
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Approve Start backfill notes" }),
+  );
+  expect(
+    await screen.findByText(
+      "Approved, but the start failed: capture timed out",
+    ),
+  ).toBeInTheDocument();
+  expect(screen.queryByText("Approved and run.")).toBeNull();
 });
 
 it("Approvals lists pending commands; only another operator's can be approved", async () => {
@@ -4195,4 +4262,53 @@ it("Send again keeps focus and the last result while its resend is in flight", a
   expect(screen.getByRole("button", { name: "Discard" })).toBeDisabled();
   await resend.release(controlAnswer(first as StaffRequest, "applied"));
   expect(await screen.findByText("Pause notes.v1: done.")).toBeInTheDocument();
+});
+
+it("a start that ran but failed shows the relay's diagnostic, direct or by command", async () => {
+  routes.listBackfills = () =>
+    ok({
+      backfills: [backfillRow({ id: "a", state: "pending", startedAt: null })],
+    });
+  routes.controlBackfill = (request) =>
+    controlAnswer(request, "failed", "capture timed out");
+  const startA = async () => {
+    fireEvent.click(await screen.findByRole("button", { name: "Start a" }));
+    fireEvent.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", {
+        name: "Start",
+      }),
+    );
+  };
+  await openBackfills();
+  await startA();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Start a: the start failed (capture timed out).",
+  );
+  cleanup();
+  calls = [];
+  routes.listCommands = () => ok({ signers: 1, commands: [] });
+  routes.proposeCommand = () =>
+    ok(
+      pendingCommand({
+        kind: "backfill_start",
+        intent: { id: "a" },
+        status: "executed",
+        receipt: {
+          id: "a",
+          action: "start",
+          requestId: "r",
+          outcome: "failed",
+          replayed: false,
+          detail: "capture timed out",
+          backfill: null,
+        },
+      }),
+    );
+  await openBackfills();
+  await startA();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Start a: the start failed (capture timed out).",
+  );
+  expect(sent("controlBackfill")).toHaveLength(0);
+  expect(screen.queryByText(/done/)).toBeNull();
 });

@@ -277,6 +277,19 @@ export type CommandDto = {
   signers_required: number;
 };
 
+/**
+ * An executed `backfill_start`'s receipt: the body the direct start route
+ * answers. Executed is not success; its `outcome` may be `failed`.
+ */
+export function startReceipt(command: CommandDto): BackfillControlDto | null {
+  const receipt = command.receipt as Partial<BackfillControlDto> | null;
+  return command.kind === "backfill_start" &&
+    command.status === "executed" &&
+    typeof receipt?.outcome === "string"
+    ? (receipt as BackfillControlDto)
+    : null;
+}
+
 export type CommandListDto = { signers: 1 | 2; commands: CommandDto[] };
 
 const KIND_LABELS: Record<string, string> = {
