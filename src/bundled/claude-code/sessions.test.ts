@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { fileStore, localStore } from "../../features/agents/state";
+import { fileStore, isAgentKey, localStore } from "../../features/agents/state";
 import {
   backgroundTasks,
   fakeSpawn,
@@ -18,6 +18,7 @@ import {
 import {
   AgentSessions,
   IDLE_MS,
+  localForks,
   localSessions,
   PROCESS_LIMIT,
   FORK_LOST,
@@ -109,6 +110,7 @@ function sessions(
       ? {
           forks: {
             get: (key) => options.forks?.get(key),
+            set: (key, fork) => void options.forks?.set(key, fork),
             delete: (key) => void options.forks?.delete(key),
           },
         }
@@ -1341,6 +1343,31 @@ it("keeps saved sessions per agent in storage", () => {
   expect(one.get("c/root")).toBeUndefined();
 });
 
+it("keeps the conversations that wait to start as a copy per agent, with its saved sessions", async () => {
+  const data = new Map<string, string>();
+  const storage = mapStore(data);
+  const one = localForks(storage, "one");
+  await one.set("c/root", { source: "s1", at: "reply" });
+  await one.set("c/root", { source: "s1", at: "reply", id: "copy" });
+  expect(localForks(storage, "one").get("c/root")).toEqual({
+    source: "s1",
+    at: "reply",
+    id: "copy",
+  });
+  expect(localForks(storage, "two").get("c/root")).toBeUndefined();
+  // Agent state, so it moves with the agent's saved sessions.
+  const [key] = [...data.keys()];
+  expect(key).toBe("buzz.claude-code.sessions.forks.v1:one");
+  expect(isAgentKey(key ?? "")).toBe(true);
+  data.set(key ?? "", JSON.stringify({ "c/root": { source: 1 } }));
+  expect(one.get("c/root")).toBeUndefined();
+  data.set(key ?? "", "not json");
+  expect(one.get("c/root")).toBeUndefined();
+  await one.set("c/root", { source: "s1", at: "reply" });
+  await one.delete("c/root");
+  expect(data.size).toBe(0);
+});
+
 it("reads an agent's sessions from the shared value until it saves its own", async () => {
   const data = new Map<string, string>([
     [
@@ -1942,7 +1969,9 @@ it("settles a failed remote save and permits the next delivery", async () => {
 });
 
 it("starts a conversation as a copy of another session, then resumes the copy", async () => {
-  const forks = new Map([["fork", { source: "saved-a", at: "reply-2" }]]);
+  const forks = new Map<string, SessionFork>([
+    ["fork", { source: "saved-a", at: "reply-2" }],
+  ]);
   const { pool, store, claudes, live } = sessions({
     known: new Set(["saved-a"]),
     forks,
@@ -1976,7 +2005,9 @@ it("starts a conversation as a copy of another session, then resumes the copy", 
 });
 
 it("fails a copied conversation's turn when its source is gone, and never starts it over", async () => {
-  const forks = new Map([["fork", { source: "lost", at: "reply-2" }]]);
+  const forks = new Map<string, SessionFork>([
+    ["fork", { source: "lost", at: "reply-2" }],
+  ]);
   const { pool, claudes } = sessions({ forks });
   for (const text of ["hello", "again"]) {
     const settled = await pool.deliver("fork", text, 10);
@@ -1990,4 +2021,24 @@ it("fails a copied conversation's turn when its source is gone, and never starts
   expect(forks.size).toBe(0);
   expect((await pool.deliver("fork", "fresh", 30)).ok).toBe(true);
   expect(claudes().at(-1)?.options.args).not.toContain("--fork-session");
+});
+
+it("resumes a session saved for a conversation that waits to start as a copy, when it is not the copy", async () => {
+  // As a build that knows nothing of copies leaves, having taken the
+  // conversation's first turn: its session is the conversation's own.
+  const forks = new Map<string, SessionFork>([
+    ["fork", { source: "saved-a", at: "reply-2" }],
+  ]);
+  const { pool, store, claudes } = sessions({
+    known: new Set(["saved-a", "own"]),
+    forks,
+  });
+  store.set("fork", { id: "own", seen: 5, at: 5 });
+  expect((await pool.deliver("fork", "hello", 10)).ok).toBe(true);
+  expect(forks.size).toBe(0);
+  expect(claudes()[0]?.options.args).toEqual(
+    expect.arrayContaining(["--resume", "own"]),
+  );
+  expect(claudes()[0]?.options.args).not.toContain("--fork-session");
+  expect(claudes()[0]?.prompts).toEqual(["hello"]);
 });

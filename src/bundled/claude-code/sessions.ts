@@ -66,8 +66,10 @@ export type SavedSession = Readonly<{
   at: number;
 }>;
 /** A conversation that starts as a copy of another's session: the saved
- * session to copy, and the assistant record's uuid the copy ends at. */
-export type SessionFork = Readonly<{ source: string; at: string }>;
+ * session to copy, the assistant record's uuid the copy ends at, and the id
+ * its latest copy was started with, which may be saved for the conversation
+ * though no turn has begun in it. */
+export type SessionFork = Readonly<{ source: string; at: string; id?: string }>;
 /** What a turn fails with when its conversation's copy cannot be made. */
 export const FORK_LOST =
   "The session this conversation continues can no longer be copied. Start a new session to continue.";
@@ -92,16 +94,19 @@ export type SessionsOptions = Readonly<{
   store: SessionStore;
   /** Conversations waiting to start as a copy of another session. One starts
    * so, on each launch, until a turn has begun in its copy; then it is
-   * deleted, and the conversation resumes its own saved session. */
+   * deleted, and the conversation resumes its own saved session. It is also
+   * deleted once the conversation has a session saved that is not its copy,
+   * as a build that knows nothing of copies leaves: that session resumes. */
   forks?: {
     get(key: string): SessionFork | undefined;
+    set(key: string, fork: SessionFork): void | Promise<void>;
     delete(key: string): void | Promise<void>;
   };
   /** How to start a process with the agent's current settings, for the
    * conversation `key` when given. */
   launch(
     key?: string,
-  ): Promise<Omit<ClaudeLaunch, "resume" | "sessionId" | "forkAt">>;
+  ): Promise<Omit<ClaudeLaunch, "resume" | "sessionId" | "fork">>;
   /** Changes when a setting that a running process fixed has changed, for the
    * conversation `key` when given. */
   fingerprint(key?: string): string;
@@ -546,9 +551,13 @@ export class AgentSessions {
       handed();
       const delivered = await answering;
       // Never started over: that would answer without the history it was
-      // asked to continue from.
+      // asked to continue from. Any other failure says what it is.
       if (!delivered.ok && copied && !live.process.started)
-        return { ...delivered, error: FORK_LOST };
+        return /No conversation found|No message found/.test(
+          delivered.error ?? "",
+        )
+          ? { ...delivered, error: FORK_LOST }
+          : delivered;
       // A saved session that no longer loads starts over rather than failing
       // every message in the conversation, shown the conversation so far.
       if (!delivered.ok && saved && !live.process.started) {
@@ -833,16 +842,9 @@ export class AgentSessions {
     const sections = this.options.sections?.(key);
     const launch = await this.options.launch(key);
     const spawn = this.roomy(wanted);
-    // Until a turn begins in its copy, the conversation has no session of its
-    // own to resume: an id saved for an earlier launch names no session.
-    const fork = key ? this.options.forks?.get(key) : undefined;
+    const fork = key ? await this.copying(key, resume) : undefined;
     const process = fork
-      ? await ClaudeProcess.start(spawn, {
-          ...launch,
-          resume: fork.source,
-          sessionId: this.newId(),
-          forkAt: fork.at,
-        })
+      ? await ClaudeProcess.start(spawn, { ...launch, fork })
       : resume
         ? await ClaudeProcess.start(spawn, { ...launch, resume })
         : await this.fresh(launch, spawn, spawned);
@@ -876,9 +878,26 @@ export class AgentSessions {
       () => !this.disposed && wanted(),
     );
   }
+  /** What the conversation's process starts as a copy of, with the id its
+   * copy takes, while it waits to start as one. Until a turn begins in its
+   * copy, the conversation has no session of its own to resume: the id saved
+   * for an earlier start of the copy names no session. Any other session
+   * saved for it is its own, and resumes instead. */
+  private async copying(key: string, resume: string | undefined) {
+    const forks = this.options.forks;
+    const fork = forks?.get(key);
+    if (!forks || !fork) return undefined;
+    if (resume && resume !== fork.id) {
+      await forks.delete(key);
+      return undefined;
+    }
+    const id = this.newId();
+    await forks.set(key, { ...fork, id });
+    return { source: fork.source, at: fork.at, id };
+  }
   /** A process for a new session: the spare when it fits, else a new one. */
   private async fresh(
-    launch: Omit<ClaudeLaunch, "resume" | "sessionId" | "forkAt">,
+    launch: Omit<ClaudeLaunch, "resume" | "sessionId" | "fork">,
     spawn: Spawn,
     spawned?: (process: ClaudeProcess) => void,
   ) {
@@ -1246,7 +1265,7 @@ export function localSessions(
  * agent, by conversation. Apart from the saved sessions, so a build that
  * knows nothing of copies reads none and starts the conversation new. */
 export function localForks(storage: AgentStore, agent: string) {
-  const key = `buzz.claude-code.session-forks.v1:${agent}`;
+  const key = `buzz.claude-code.sessions.forks.v1:${agent}`;
   const read = (): Record<string, SessionFork> => {
     try {
       const value = JSON.parse(storage.get(key) ?? "{}");
@@ -1267,7 +1286,9 @@ export function localForks(storage: AgentStore, agent: string) {
   return {
     get: (conversation: string) => {
       const fork = read()[conversation];
-      return typeof fork?.source === "string" && typeof fork.at === "string"
+      return typeof fork?.source === "string" &&
+        typeof fork.at === "string" &&
+        (fork.id === undefined || typeof fork.id === "string")
         ? fork
         : undefined;
     },

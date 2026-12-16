@@ -5,15 +5,16 @@ import { isMessageTool } from "../../buzz-mcp/session-tools";
 import { readEventBody } from "../../features/agent-harness/turn-records";
 import {
   postedAs,
+  promptEventIds,
   promptMessage,
   promptSections,
+  sentEventIds,
   STEER,
   type ToolItem,
   type Transcript,
   type TranscriptItem,
   type TranscriptTurn,
 } from "../../features/agents/activity-transcript";
-import { forkPoint } from "./fork";
 import { readProject, type Start } from "./history";
 import { type ClaudeNative, until } from "./native";
 
@@ -333,6 +334,93 @@ export function startedFor(file: string, conversation: Conversation) {
   return false;
 }
 
+/** Where the session file `file` is cut for a copy of it that ends at Buzz
+ * event `event`: the uuid of an assistant record, which Claude Code continues
+ * a copy from (its `--resume-session-at`). It is the last one, of the turn
+ * the event began, steered or was posted in, that leaves no tool call
+ * unanswered. A message asked again belongs to its latest turn that has one,
+ * as the attempt that answered. Undefined when the file names no such event,
+ * or no turn of it has such a record yet. */
+export function forkPoint(file: string, event: string): string | undefined {
+  /** Where the latest earlier turn that has the event is cut. */
+  let cut: string | undefined;
+  /** Where the turn being read is cut, and whether it has the event. */
+  let last: string | undefined;
+  let found = false;
+  /** Its tool calls that have no result yet. */
+  const calls = new Set<string>();
+  for (const line of file.split("\n")) {
+    let entry: Json | undefined;
+    try {
+      entry = object(JSON.parse(line));
+    } catch {
+      continue;
+    }
+    // A compaction's summary is a user record that no one sent: the turn it
+    // was written in goes on after it.
+    if (
+      !entry ||
+      entry.isSidechain ||
+      entry.isMeta ||
+      entry.isCompactSummary ||
+      !str(entry.uuid)
+    )
+      continue;
+    if (entry.type === "attachment") {
+      const attachment = object(entry.attachment);
+      if (
+        attachment?.type === "queued_command" &&
+        names(str(attachment.prompt), event)
+      )
+        found = true;
+      continue;
+    }
+    const message = object(entry.message);
+    if (!message) continue;
+    if (entry.type === "assistant") {
+      for (const block of blocks(message.content))
+        if (block.type === "tool_use") calls.add(str(block.id));
+      if (!calls.size) last = str(entry.uuid);
+      continue;
+    }
+    if (entry.type !== "user") continue;
+    const results = blocks(message.content).filter(
+      (block) => block.type === "tool_result",
+    );
+    if (results.length) {
+      for (const result of results) calls.delete(str(result.tool_use_id));
+      if (
+        results.some(
+          (result) =>
+            !result.is_error &&
+            sentEventIds(text(result.content)).includes(event),
+        )
+      )
+        found = true;
+      continue;
+    }
+    const prompt = text(message.content);
+    const steer = promptSections(prompt).some(({ tag }) => tag === STEER);
+    // A prompt that is no steer opens the next turn, which ends the one before.
+    if (!steer) {
+      if (found && last) cut = last;
+      last = undefined;
+      found = false;
+      calls.clear();
+    }
+    if (names(prompt, event)) found = true;
+  }
+  return (found && last) || cut;
+}
+
+/** Whether a prompt is for `event`, itself or within an older steer. */
+function names(prompt: string, event: string): boolean {
+  const sections = promptSections(prompt);
+  if (promptEventIds(sections).includes(event)) return true;
+  const steer = sections.find(({ tag }) => tag === STEER);
+  return !!steer && promptEventIds(promptSections(steer.body)).includes(event);
+}
+
 /** Whether the index says a session was started for `conversation`. Its
  * fields come from the first line naming any, which `startedFor` checks is
  * the first prompt once the file is read. */
@@ -646,7 +734,7 @@ export async function readForkPoint(
   signal: AbortSignal,
 ) {
   const project = await workspaceProject(native, workspace, signal);
-  if (!project) return undefined;
+  if (!project || !/^[\w-]+$/.test(sessionId)) return undefined;
   try {
     const file = await readSession(
       native,

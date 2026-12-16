@@ -91,6 +91,20 @@ export async function assignConversationFolder(
   return kept;
 }
 
+/** Takes back `folder` from a conversation that was given it and has not
+ * started, so it is as it was before: free to start in the workspace or be
+ * given a folder. */
+export async function releaseConversationFolder(
+  store: AgentStore,
+  scope: string,
+  agent: AgentKey,
+  conversation: string,
+  folder: string,
+): Promise<void> {
+  const key = storageKey(scope, agent, conversation);
+  if ((await store.read(key)) === folder) await store.set(key, null);
+}
+
 /** `folder`, checked to still be a directory without creating it, for a turn
  * to start in. A removed one rejects naming it: the turn never falls back to
  * the agent's workspace. */

@@ -2121,25 +2121,29 @@ export type Agents = {
     action: SessionControlAction,
   ): Promise<void>;
   /** Whether `forkSession` can copy the agent's session in `place`: its
-   * harness copies sessions, it runs in this copy of the app, and it is not
-   * protected. It does not say the conversation has a session yet. */
-  canForkSession(agent: AgentKey, place: SessionPlace): boolean;
+   * harness copies sessions, it runs in this copy of the app and not on an
+   * execution target, it is not protected, and it keeps a session for each
+   * conversation. It does not say the conversation has a session yet.
+   * Feature-detect on older hosts. */
+  canForkSession?(agent: AgentKey, place: SessionPlace): boolean;
   /** Starts another conversation of the owner's local agent from its
    * session in `source`: the agent's first turn in `target` continues a copy
    * of that session, ending with the turn that message `event` (its id)
    * began, steered or was posted in, so it knows what it knew then and
    * nothing later. The session in `source` is unchanged, and the two go on
-   * apart. `target` is the owner's own Solo chat without a session. It is
-   * given the folder `source` has, if any: a harness finds a session by the
-   * folder it ran in. Only the session is copied: no messages, members,
-   * Canvas, files or instructions, and both conversations work in the same
-   * folder. Kept on this device until
-   * that first turn. Rejects when `canForkSession` is false, a turn is
-   * running in `source`, `target` already has a session, or `event` is not
-   * in the session's history on this device, which a harness may delete
-   * after some weeks. It authorizes nothing: the agent reads and posts in
-   * `target` as it would in any conversation it was added to. */
-  forkSession(
+   * apart. `target` is a Solo chat without a session that the owner made and
+   * alone reads: private, with no one in it but the owner and their own
+   * agents. It is given the folder `source` has, if any: a harness finds a
+   * session by the folder it ran in. Only the session is copied: no
+   * messages, members, Canvas, files or instructions, and both conversations
+   * work in the same folder. The copy is kept on this device until that
+   * first turn. Rejects, changing nothing, when `canForkSession` is false,
+   * a turn is running in either conversation, `target` already has a
+   * session, or `event` is not in the session's history on this device,
+   * which a harness may delete after some weeks. It authorizes nothing: the
+   * agent reads and posts in `target` as it would in any conversation it
+   * was added to. Feature-detect on older hosts. */
+  forkSession?(
     agent: AgentKey,
     source: SessionPlace,
     target: SessionPlace,

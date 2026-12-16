@@ -25,3 +25,30 @@ export async function soloChat(
     );
   return channel?.channelType === "solo";
 }
+
+/** Whether a channel is `owner`'s own Solo chat that nobody else reads: one
+ * they created, private, whose relay-confirmed roster holds only them and
+ * their `own` agents. A Solo chat can be shared, so its label alone doesn't
+ * say who reads it. Anything the relay has not confirmed fails. */
+export async function privateSoloChat(
+  relay: () => RelayData | undefined,
+  owner: string,
+  channelId: string,
+  own: ReadonlySet<string>,
+  signal: AbortSignal,
+) {
+  if (!(await soloChat(relay, owner, channelId, signal))) return false;
+  const channels = relay()?.snapshot().session?.channels;
+  const channel =
+    channels?.get?.(channelId) ??
+    channels?.list().channels.find(({ id }) => id === channelId);
+  return (
+    channel?.creator === owner &&
+    !!channel.private &&
+    !channel.pending &&
+    !channel.cached &&
+    !channel.metadataCached &&
+    !channel.archived &&
+    !!channel.members?.every((member) => member === owner || own.has(member))
+  );
+}

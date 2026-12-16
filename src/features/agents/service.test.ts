@@ -6195,7 +6195,7 @@ it.each([false, new Error("Custody unavailable")])(
   },
 );
 
-it("copies a session only into the owner's own Solo chat, and only where the harness can", async () => {
+it("copies a session only into a Solo chat that its owner alone reads", async () => {
   const fork = vi.fn<
     NonNullable<NonNullable<AgentType<Config>["sessionControls"]>["fork"]>
   >(async () => {});
@@ -6215,20 +6215,47 @@ it("copies a session only into the owner's own Solo chat, and only where the har
   // Any other channel could show the copied history to other members.
   await expect(
     f.service.forkSession(bot, source, target, event),
-  ).rejects.toThrow("only to the owner's own Solo chat");
+  ).rejects.toThrow("that its owner alone reads");
   const list = f.session.channels.list();
   const [row] = list.channels;
   if (!row) throw new Error("no channel");
-  const solo = { ...row, id: target.channelId, channelType: "solo" as const };
-  vi.spyOn(f.session.channels, "list").mockReturnValue({
-    ...list,
-    channels: [...list.channels, solo],
-  });
+  const solo = {
+    ...row,
+    id: target.channelId,
+    channelType: "solo" as const,
+    creator: viewer,
+    private: true as const,
+    members: [viewer, bot],
+  };
+  const listed = vi.spyOn(f.session.channels, "list");
+  const lists = (channel: typeof solo) =>
+    listed.mockReturnValue({ ...list, channels: [...list.channels, channel] });
+  // A Solo chat can be shared, or be someone else's: others would read there.
+  for (const shared of [
+    { ...solo, members: [...solo.members, other] },
+    { ...solo, creator: other },
+    { ...solo, private: undefined },
+    { ...solo, members: undefined },
+    { ...solo, pending: true as const },
+  ]) {
+    lists(shared as typeof solo);
+    await expect(
+      f.service.forkSession(bot, source, target, event),
+    ).rejects.toThrow("that its owner alone reads");
+  }
+  lists(solo);
   await expect(
     f.service.forkSession(bot, source, target, "not an id"),
   ).rejects.toThrow("named by its id");
   expect(fork).not.toHaveBeenCalled();
   await f.plugin.agents.assignConversationFolder(bot, source, "/work/tree");
+  // A target the harness refuses is left as it was, with no folder.
+  fork.mockRejectedValueOnce(new Error("Wait for the active turn"));
+  await expect(
+    f.service.forkSession(bot, source, target, event),
+  ).rejects.toThrow("Wait for the active turn");
+  expect(f.service.conversationFolder(bot, target)).toBeUndefined();
+  fork.mockClear();
   await f.service.forkSession(bot, source, target, event);
   // The copy starts in the folder its source ran in.
   expect(f.service.conversationFolder(bot, target)).toBe("/work/tree");
@@ -6238,6 +6265,26 @@ it("copies a session only into the owner's own Solo chat, and only where the har
     target,
     event,
   );
+});
+
+it("offers a session copy only for a harness that copies sessions and keeps one for each conversation", async () => {
+  const controls = { state: () => "idle" as const, run: async () => {} };
+  const fork = async () => {};
+  const source = { channelId: channel };
+  for (const sessionControls of [
+    controls,
+    { ...controls, fork, scope: () => "community" as const },
+  ]) {
+    const f = await setup({ sessionControls });
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    await vi.waitFor(() =>
+      expect(f.service.sessionState(bot, source)).toBe("idle"),
+    );
+    expect(f.service.canForkSession(bot, source)).toBe(false);
+    await expect(
+      f.service.forkSession(bot, source, { channelId: dm }, "e".repeat(64)),
+    ).rejects.toThrow("cannot be copied here");
+  }
 });
 
 it("claims an agent as it comes into view, and releases it as it leaves, without waiting for a tick", async () => {

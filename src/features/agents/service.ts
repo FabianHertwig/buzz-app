@@ -142,6 +142,7 @@ import {
   ALREADY_STARTED,
   conversationFolder as storedFolder,
   conversationKey,
+  releaseConversationFolder as releaseFolder,
 } from "./conversation-folders";
 import {
   conversationInstructions as storedInstructions,
@@ -267,7 +268,7 @@ import {
   type Unfinished,
 } from "./store";
 import { isHuddleRoom } from "../huddle/lifecycle";
-import { soloChat } from "./solo-chat";
+import { privateSoloChat, soloChat } from "./solo-chat";
 import {
   addWritten,
   agentSender,
@@ -4867,8 +4868,13 @@ export class AgentsService extends Service implements Agents {
     const agent = this.agent(key);
     const type = agent && this.types().find((kind) => kind.key === agent.type);
     return (
+      !!agent &&
       !!type?.sessionControls?.fork &&
-      !agent?.protection &&
+      !agent.protection &&
+      // A community session is the agent's only one: it has no other
+      // conversation to copy to.
+      type.sessionControls.scope(agent) !== "community" &&
+      !this.executions.read(key) &&
       this.sessionState(key, place) !== "unavailable"
     );
   }
@@ -4885,17 +4891,30 @@ export class AgentsService extends Service implements Agents {
       throw new Error("This agent's sessions cannot be copied here.");
     if (!/^[0-9a-f]{64}$/.test(event))
       throw new Error("A session is copied up to a message, named by its id");
-    // The copy holds what the agent read where it worked. Only its owner's
-    // own Solo chat takes it, as the owner can already read its sessions.
-    const reads = ownerReads(this.relay(key), pubkeyOf(key));
+    // The copy holds what the agent read where it worked. Only a Solo chat
+    // that its owner alone reads takes it, as the owner can already read its
+    // sessions.
+    const own = new Set(
+      this.state.agents
+        .filter((other) => other.owner === agent.owner)
+        .map((other) => other.pubkey),
+    );
     if (
-      !(await reads?.soloChat(
+      !(await privateSoloChat(
+        () => this.relay(key),
         agent.owner,
         target.channelId,
+        own,
         new AbortController().signal,
       ))
     )
-      throw new Error("A session is copied only to the owner's own Solo chat");
+      throw new Error(
+        "A session is copied only to a Solo chat that its owner alone reads",
+      );
+    if (await this.executions.inspect(key))
+      throw new Error(
+        "A session on an execution target cannot be copied to another conversation",
+      );
     await runnersOf(this).control(key, async () => {
       const current = shown();
       const fork = type.sessionControls?.fork;
@@ -4906,19 +4925,25 @@ export class AgentsService extends Service implements Agents {
       // A harness finds a session by the folder it ran in, so the copy
       // starts where its source did. Refused for a target that began in
       // the workspace or has another folder.
+      let given: (() => Promise<void>) | undefined;
       if (type.conversationFolders) {
         const { scope, conversation } = this.folderPlace(key, from);
         const folder = storedFolder(this.storage, scope, key, conversation);
-        if (folder)
-          await assignFolder(
-            this.storage,
-            scope,
-            key,
-            this.folderPlace(key, to).conversation,
-            folder,
-          );
+        const copy = this.folderPlace(key, to).conversation;
+        if (folder) {
+          const had = storedFolder(this.storage, scope, key, copy);
+          await assignFolder(this.storage, scope, key, copy, folder);
+          if (!had)
+            given = () => releaseFolder(this.storage, scope, key, copy, folder);
+        }
       }
-      await fork(current, from, to, event);
+      try {
+        await fork(current, from, to, event);
+      } catch (error) {
+        // A conversation that got no copy keeps no folder for one.
+        await given?.();
+        throw error;
+      }
     });
   }
 

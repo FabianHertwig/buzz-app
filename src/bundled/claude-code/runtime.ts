@@ -1418,9 +1418,11 @@ export class ClaudeRuntime {
     const forks = localForks(this.storage, agent.key);
     const taken = () =>
       !!this.savedSessions(agent.key).get(to) || !!forks.get(to);
-    if (taken() || this.sessionState(agent, target) !== "idle")
-      throw new Error("That conversation already has a session");
-    if (this.sessionState(agent, source) !== "idle")
+    if (taken()) throw new Error("That conversation already has a session");
+    if (
+      this.sessionState(agent, source) !== "idle" ||
+      this.sessionState(agent, target) !== "idle"
+    )
       throw new Error("Wait for the active turn to finish first.");
     const saved = this.savedSessions(agent.key).get(from);
     if (!saved || saved.pending)

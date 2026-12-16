@@ -22,6 +22,7 @@ import { ClaudeRuntime } from "./runtime";
 import { localSessions } from "./sessions";
 import {
   claudeTurns,
+  forkPoint,
   projectName,
   OVERSIZED_READ_MS,
   readLatestTurns,
@@ -993,6 +994,81 @@ it("merges the agent's other sessions for the thread, oldest turn first", async 
     "earlier",
     "session-1",
   ]);
+});
+
+it("cuts a session at the end of the turn a message began, steered or was posted in", () => {
+  const [A, B, C, SENT] = [
+    "a".repeat(64),
+    "b".repeat(64),
+    "c".repeat(64),
+    "d".repeat(64),
+  ] as const;
+  const asks = (id: string, tag = "buzz-event") =>
+    `<context>\nScope: channel\n</context>\n\n<${tag}>\n${JSON.stringify({ id, content: "hi" })}\n</${tag}>`;
+  const record = (type: string, uuid: string, content: unknown, more = {}) =>
+    JSON.stringify({ type, uuid, message: { role: type, content }, ...more });
+  const call = (uuid: string, id: string) =>
+    record("assistant", uuid, [{ type: "tool_use", id, name: "Bash" }]);
+  const result = (uuid: string, id: string, content = "ok") =>
+    record("user", uuid, [{ type: "tool_result", tool_use_id: id, content }]);
+  const says = (uuid: string, more = {}) =>
+    record("assistant", uuid, [{ type: "text", text: uuid }], more);
+  const session = [
+    record("user", "u1", asks(A)),
+    call("a1", "t1"),
+    result("u2", "t1", `sent ${SENT} · link`),
+    says("side", { isSidechain: true }),
+    says("a2"),
+    record("user", "meta", "<system-reminder>\nnote\n</system-reminder>", {
+      isMeta: true,
+    }),
+    record("user", "u3", asks(B)),
+    says("a3"),
+    JSON.stringify({
+      type: "attachment",
+      uuid: "q1",
+      attachment: {
+        type: "queued_command",
+        prompt: asks(C, "new-message-arrived-while-you-were-working"),
+      },
+    }),
+    says("a4"),
+  ];
+  const point = (lines: string[], event: string) =>
+    forkPoint(lines.join("\n"), event);
+  // The message that began the first turn, and the reply posted in it.
+  expect(point(session, A)).toBe("a2");
+  expect(point(session, SENT)).toBe("a2");
+  // The latest turn, by its opening message and by a steer within it.
+  expect(point(session, B)).toBe("a4");
+  expect(point(session, C)).toBe("a4");
+  expect(point(session, "e".repeat(64))).toBeUndefined();
+  // A turn with no reply yet has nothing to end at.
+  const F = "f".repeat(64);
+  expect(point([...session, record("user", "u4", asks(F))], F)).toBeUndefined();
+  // A message asked again belongs to the attempt that answered: its latest
+  // turn, or the one before while that has no reply.
+  const again = [...session, record("user", "u4", asks(A))];
+  expect(point(again, A)).toBe("a2");
+  expect(point([...again, says("a5")], A)).toBe("a5");
+  // A turn that stopped on a tool call ends before it, so the copy never
+  // holds a call without its result.
+  const stopped = [record("user", "u5", asks(F)), says("a6"), call("a7", "t2")];
+  expect(point([...session, ...stopped], F)).toBe("a6");
+  expect(
+    point([...session, ...stopped, result("u6", "t2"), says("a8")], F),
+  ).toBe("a8");
+  // A compaction's summary is no one's prompt: its turn goes on after it.
+  const compacted = [
+    record("user", "u5", asks(F)),
+    call("a6", "t2"),
+    result("u6", "t2"),
+    record("user", "summary", "This session is being continued…", {
+      isCompactSummary: true,
+    }),
+    says("a7"),
+  ];
+  expect(point([...session, ...compacted], F)).toBe("a7");
 });
 
 it("finds where a saved session is cut for a copy that ends at a message", async () => {

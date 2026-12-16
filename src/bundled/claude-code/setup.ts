@@ -36,8 +36,9 @@ export type Request = (input: HostRequest) => Promise<HostResponse>;
 
 /** Where Anthropic publishes each release with its checksums. */
 const RELEASES = "https://downloads.claude.ai/claude-code-releases";
-/** Sessions pass --system-prompt-snapshot (2.1.267+); model discovery also
- * needs --safe-mode (2.1.169+). */
+/** Sessions pass --system-prompt-snapshot (2.1.267+), and a copied one
+ * --fork-session with --resume-session-at, which 2.1.267 takes; model
+ * discovery also needs --safe-mode (2.1.169+). */
 export const MIN_VERSION = "2.1.267";
 /** The host's platform, as `uname -sm` named it, to the release's. */
 const PLATFORMS: Readonly<Record<string, string>> = {
