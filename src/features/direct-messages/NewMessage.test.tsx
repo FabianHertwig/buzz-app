@@ -8,7 +8,6 @@ import {
   afterEach,
   assert,
   beforeEach,
-  describe,
   expect,
   it,
   onTestFinished,
@@ -188,6 +187,7 @@ function setup({ archived = [] as string[] } = {}) {
     agentLibrary: {
       snapshot: () => agents,
       subscribe: () => () => {},
+      retain: () => () => {},
       refresh: async () => {},
     },
     emoji: {
@@ -894,18 +894,6 @@ it("reveals the highlighted person on every arrow key and when the list reopens"
   );
 });
 
-it("stays out of Back history until a message is written, whoever it addresses", async () => {
-  const t = setup();
-  const passThrough = vi.fn<PageNavigation["passThrough"]>(() => () => {});
-  t.mount({ passThrough } as unknown as PageNavigation);
-  const passes = passThrough.mock.lastCall?.[0];
-  expect(passes?.()).toBe(true);
-  await t.user.click(await screen.findByRole("option", { name: "Person 1" }));
-  expect(passes?.()).toBe(true);
-  await t.user.type(screen.getByRole("textbox"), "Hello");
-  expect(passes?.()).toBe(false);
-});
-
 it("stays in Back history once a message is written, even if it cannot be saved", async () => {
   const draftStorageKey = `buzz-view.v1:${JSON.stringify([scope, `direct-message:draft:${people[0]?.pubkey}`])}`;
   const setItem = Storage.prototype.setItem;
@@ -932,12 +920,15 @@ it("stays in Back history once a message is written, even if it cannot be saved"
   }
 });
 
-it("leaves Back history once its written message is sent", async () => {
+it("joins Back history only once a message is written, and leaves it once sent", async () => {
   const t = setup();
   const passThrough = vi.fn<PageNavigation["passThrough"]>(() => () => {});
   t.mount({ passThrough } as unknown as PageNavigation);
   const passes = passThrough.mock.lastCall?.[0];
+  // Out of Back history until a message is written, whoever it addresses.
+  expect(passes?.()).toBe(true);
   await t.user.click(await screen.findByRole("option", { name: "Person 1" }));
+  expect(passes?.()).toBe(true);
   await t.user.type(screen.getByRole("textbox"), "Hello");
   expect(passes?.()).toBe(false);
   await t.user.click(send());
@@ -1052,6 +1043,70 @@ it("shows selected recipient artwork without opening or sending, and updates it 
   expect(t.directMessages.open).not.toHaveBeenCalled();
   expect(t.messages.send).not.toHaveBeenCalled();
   expect(t.onOpenThread).not.toHaveBeenCalled();
+});
+
+it("shows the profile picture of a person messaged from their profile and of a restored recipient", async () => {
+  const t = setup();
+  const [person] = people;
+  if (!person) throw new Error("No person");
+  const ensure = vi.spyOn(t.session.profiles, "ensure");
+  t.profiles.set(person.pubkey, {
+    name: person.name,
+    picture: "https://media.example/person-1.png",
+  });
+  const picture = (view: ReturnType<typeof t.mount>) =>
+    view.container.querySelector(
+      '[data-new-message-body] [title="Person 1"] img',
+    );
+  const opened = t.mount(undefined, person.pubkey);
+  await waitFor(() =>
+    expect(picture(opened)).toHaveAttribute(
+      "src",
+      "https://media.example/person-1.png",
+    ),
+  );
+  opened.unmount();
+  ensure.mockClear();
+  const restored = t.mount();
+  expect(ensure).toHaveBeenCalledWith([person.pubkey]);
+  expect(picture(restored)).toHaveAttribute(
+    "src",
+    "https://media.example/person-1.png",
+  );
+});
+
+it.each([
+  ["keeps the search photo while only a verified name is loaded", false, true],
+  ["clears the search photo once a loaded profile has none", true, false],
+])("%s", async (_case, described, photo) => {
+  const t = setup();
+  const [person] = people;
+  if (!person) throw new Error("No person");
+  t.directMessages.people.mockResolvedValue({
+    people: [{ ...person, picture: "https://media.example/search.png" }],
+    hasMore: false,
+  });
+  t.profiles.set(person.pubkey, {
+    name: "person1",
+    verified: verifiedAs("person1", "person1", "Person One"),
+  });
+  Object.assign(t.session.profiles, {
+    event: (pubkey: string) =>
+      described && pubkey === person.pubkey ? {} : undefined,
+  });
+  const view = t.mount();
+  await t.user.click(await screen.findByRole("option", { name: /^person1/ }));
+  const artwork = () =>
+    [
+      ...view.container.querySelectorAll(
+        '[data-new-message-body] [title="person1"], button[aria-label="Remove person1"]',
+      ),
+    ].map((avatar) => avatar.querySelector("img")?.getAttribute("src"));
+  expect(artwork()).toEqual(
+    photo
+      ? ["https://media.example/search.png", "https://media.example/search.png"]
+      : [undefined, undefined],
+  );
 });
 
 it("addresses the draft to the person it was opened from, creating the DM only on send", async () => {
@@ -1409,16 +1464,16 @@ it("matches an exact public key without exposing short key substrings", async ()
   }
 });
 
-describe.each([
-  ["a complete", true],
-  ["an incomplete", false],
-])("in %s directory", (_directory, complete) => {
-  const avery = { pubkey: "a".repeat(64), name: "Avery" };
-  it.each([
-    ["hex key", avery.pubkey],
-    ["npub", npubEncode(avery.pubkey)],
-    ["nostr: npub", `nostr:${npubEncode(avery.pubkey)}`],
-  ])("finds the person named by a pasted %s", async (_case, key) => {
+// Key forms are parsed by typedPublicKey (public-key.test.ts); these rows
+// cover each directory mode and each parse branch (hex, nostr:npub).
+const avery = { pubkey: "a".repeat(64), name: "Avery" };
+it.each([
+  ["a complete", "hex key", true, avery.pubkey],
+  ["a complete", "nostr: npub", true, `nostr:${npubEncode(avery.pubkey)}`],
+  ["an incomplete", "nostr: npub", false, `nostr:${npubEncode(avery.pubkey)}`],
+])(
+  "in %s directory, finds the person named by a pasted %s",
+  async (_directory, _case, complete, key) => {
     const t = setup();
     // A complete directory matches typed text locally; an incomplete one
     // sends it to the relay.
@@ -1435,12 +1490,11 @@ describe.each([
     await t.user.paste(key);
     expect(await screen.findByRole("option", { name: "Avery" })).toBeVisible();
     expect(screen.queryByText("No matching people.")).toBeNull();
-  });
-});
+  },
+);
 
 it.each([
   ["hex key", (key: string) => key],
-  ["npub", (key: string) => npubEncode(key)],
   ["nostr: npub", (key: string) => `nostr:${npubEncode(key)}`],
 ])(
   "finds a local agent the directory has no profile for by its pasted %s",

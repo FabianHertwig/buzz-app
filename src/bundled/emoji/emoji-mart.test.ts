@@ -362,3 +362,258 @@ it("previews the hovered emoji by name and shortcode instead of a title hint", a
     dispose();
   }
 });
+
+function stubObservers() {
+  for (const name of ["ResizeObserver", "IntersectionObserver"])
+    vi.stubGlobal(
+      name,
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+}
+
+it("preserves search query across a Unicode-only remount", async () => {
+  stubObservers();
+  const host = document.body.appendChild(document.createElement("div"));
+  let query = "";
+  const searchChange = vi.fn((value: string) => {
+    query = value;
+  });
+  const searchSelection = { current: undefined };
+  const mount = (perLine: number) =>
+    mountEmojiMart({
+      host,
+      autoFocus: false,
+      preview: true,
+      scope: "unicode-only",
+      perLine,
+      emojiSize: 24,
+      emojiButtonSize: 36,
+      search: query,
+      searchSelection,
+      searchChange,
+      entries: [],
+      media: (url) => url,
+      select() {},
+      close() {},
+    });
+  const disposeFirst = mount(8);
+  const firstInput = await vi.waitFor(() => {
+    const el = host
+      .querySelector("em-emoji-picker")
+      ?.shadowRoot?.querySelector<HTMLInputElement>('input[type="search"]');
+    if (!el) throw new Error("Picker has not rendered");
+    return el;
+  });
+  firstInput.value = "grinning";
+  firstInput.dispatchEvent(new Event("input", { bubbles: true }));
+  expect(query).toBe("grinning");
+
+  disposeFirst();
+  expect(query).toBe("grinning");
+  expect(searchChange).not.toHaveBeenLastCalledWith("");
+
+  const disposeSecond = mount(7);
+  try {
+    await vi.waitFor(() => {
+      const el = host
+        .querySelector("em-emoji-picker")
+        ?.shadowRoot?.querySelector<HTMLInputElement>('input[type="search"]');
+      if (el?.value !== "grinning")
+        throw new Error("Restored query has not rendered");
+    });
+  } finally {
+    disposeSecond();
+  }
+});
+
+it("re-observes skin tone, resets keyboard pos, and isolates stale leases on warm reattach", async () => {
+  stubObservers();
+  const hostA = document.body.appendChild(document.createElement("div"));
+  const hostB = document.body.appendChild(document.createElement("div"));
+  const skinToneChangeA = vi.fn();
+  const skinToneChangeB = vi.fn();
+  const selectA = vi.fn();
+  const selectB = vi.fn();
+
+  const disposeA = mountEmojiMart({
+    host: hostA,
+    autoFocus: false,
+    preview: true,
+    scope: "warm-cache-test",
+    perLine: 8,
+    emojiSize: 24,
+    emojiButtonSize: 36,
+    search: "",
+    searchSelection: { current: undefined },
+    searchChange() {},
+    entries: [],
+    media: (url) => url,
+    select: selectA,
+    close() {},
+    skinToneChange: skinToneChangeA,
+  });
+  const firstPicker = await vi.waitFor(() => {
+    const picker = hostA.querySelector("em-emoji-picker");
+    const input = picker?.shadowRoot?.querySelector<HTMLInputElement>(
+      'input[type="search"]',
+    );
+    const source = picker?.shadowRoot?.querySelector<HTMLButtonElement>(
+      ".buzz-skin-tone-source button",
+    );
+    if (!picker || !input || !source)
+      throw new Error("Picker has not rendered");
+    return { picker, input, source };
+  });
+
+  // Advance Mart's keyboard position off [-1, -1] before detaching.
+  firstPicker.input.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+  );
+  await vi.waitFor(() => {
+    const pos = (
+      firstPicker.picker as HTMLElement & {
+        component?: { state?: { pos?: [number, number] } };
+      }
+    ).component?.state?.pos;
+    if (!pos || pos[0] < 0) throw new Error("Keyboard pos did not advance");
+  });
+
+  // Mount B while A is still mounted (active?.() caches A, B reattaches).
+  const disposeB = mountEmojiMart({
+    host: hostB,
+    autoFocus: false,
+    preview: true,
+    scope: "warm-cache-test",
+    perLine: 8,
+    emojiSize: 24,
+    emojiButtonSize: 36,
+    search: "",
+    searchSelection: { current: undefined },
+    searchChange() {},
+    entries: [],
+    media: (url) => url,
+    select: selectB,
+    close() {},
+    skinToneChange: skinToneChangeB,
+  });
+  try {
+    // Reused the exact cached node.
+    expect(hostB.querySelector("em-emoji-picker")).toBe(firstPicker.picker);
+    // Stale cleanup from A must not detach B's active picker.
+    disposeA();
+    expect(hostB.querySelector("em-emoji-picker")).toBe(firstPicker.picker);
+
+    // Keyboard pos was reset to [-1, -1]: Enter on empty query inserts nothing.
+    await vi.waitFor(() => {
+      const pos = (
+        firstPicker.picker as HTMLElement & {
+          component?: { state?: { pos?: [number, number] } };
+        }
+      ).component?.state?.pos;
+      expect(pos).toEqual([-1, -1]);
+    });
+    firstPicker.input.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+    expect(selectB).not.toHaveBeenCalled();
+
+    // Skin-tone observer was reconnected after Mart's setState reset.
+    await vi.waitFor(() =>
+      expect(skinToneChangeB).toHaveBeenLastCalledWith(1, false),
+    );
+    firstPicker.source.setAttribute("aria-selected", "true");
+    await vi.waitFor(() =>
+      expect(skinToneChangeB).toHaveBeenLastCalledWith(1, true),
+    );
+    firstPicker.source.removeAttribute("aria-selected");
+    await vi.waitFor(() =>
+      expect(skinToneChangeB).toHaveBeenLastCalledWith(1, false),
+    );
+  } finally {
+    disposeB();
+  }
+});
+
+it("clears skin-tone prompt overrides and keeps search focus when detached with the tone menu open", async () => {
+  stubObservers();
+  const hostA = document.body.appendChild(document.createElement("div"));
+  const hostB = document.body.appendChild(document.createElement("div"));
+  const skinToneChangeB = vi.fn();
+
+  const disposeA = mountEmojiMart({
+    host: hostA,
+    autoFocus: true,
+    preview: true,
+    scope: "warm-tone-prompt",
+    perLine: 8,
+    emojiSize: 24,
+    emojiButtonSize: 36,
+    search: "",
+    searchSelection: { current: undefined },
+    searchChange() {},
+    entries: [],
+    media: (url) => url,
+    select() {},
+    close() {},
+  });
+  const first = await vi.waitFor(() => {
+    const picker = hostA.querySelector("em-emoji-picker");
+    const menuRoot = picker?.shadowRoot?.querySelector<HTMLElement>("#root");
+    const source = picker?.shadowRoot?.querySelector<HTMLButtonElement>(
+      ".buzz-skin-tone-source button",
+    );
+    const input = picker?.shadowRoot?.querySelector<HTMLInputElement>(
+      'input[type="search"]',
+    );
+    if (!picker || !menuRoot || !source || !input)
+      throw new Error("Picker has not rendered");
+    return { picker, menuRoot, source, input };
+  });
+
+  // Simulate dismissing while a first-pick skin-tone prompt is open.
+  first.menuRoot.style.setProperty("--buzz-tone-1", '"👋"');
+  first.source.click();
+  await vi.waitFor(() => expect(first.source).toHaveAttribute("aria-selected"));
+  disposeA();
+
+  const slotHost = document.createElement("div");
+  slotHost.slot = SKIN_TONE_SLOT;
+  const slotButton = document.createElement("button");
+  slotHost.appendChild(slotButton);
+
+  const disposeB = mountEmojiMart({
+    host: hostB,
+    autoFocus: true,
+    preview: true,
+    scope: "warm-tone-prompt",
+    perLine: 8,
+    emojiSize: 24,
+    emojiButtonSize: 36,
+    search: "",
+    searchSelection: { current: undefined },
+    searchChange() {},
+    entries: [],
+    media: (url) => url,
+    select() {},
+    close() {},
+    skinToneChange: skinToneChangeB,
+  });
+  try {
+    expect(hostB.querySelector("em-emoji-picker")).toBe(first.picker);
+    first.picker.appendChild(slotHost);
+    await vi.waitFor(() => {
+      expect(first.source).not.toHaveAttribute("aria-selected");
+      expect(skinToneChangeB).toHaveBeenLastCalledWith(1, false);
+    });
+    expect(first.menuRoot.style.getPropertyValue("--buzz-tone-1")).toBe("");
+    // Focus must stay on the search input rather than moving to the tone button.
+    expect(first.picker.shadowRoot?.activeElement).toBe(first.input);
+    expect(document.activeElement).not.toBe(slotButton);
+  } finally {
+    disposeB();
+  }
+});

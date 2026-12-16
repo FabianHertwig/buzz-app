@@ -177,9 +177,8 @@ export function startDeviceIndex(relay: RelayData, cap = DEVICE_MESSAGES_CAP) {
     // can be shown or opened.
     const evict = () => {
       if (session.channels.list().status !== "ready") return;
-      const channels = new Set(
-        [...indexed.values()].map(({ channelId }) => channelId),
-      );
+      const channels = new Set<string>();
+      for (const { channelId } of indexed.values()) channels.add(channelId);
       const gone = new Set(
         [...channels].filter(
           (id) => !deviceSearchable(session, id) && lost(session, id),
@@ -223,10 +222,13 @@ export function startDeviceIndex(relay: RelayData, cap = DEVICE_MESSAGES_CAP) {
       }, 1000);
     };
     const stopView = view.subscribe(observed);
-    const stopList = session.channels.subscribeList(() => {
-      evict();
-      relabel();
-    });
+    const stopList = session.channels.subscribeList(
+      () => {
+        evict();
+        relabel();
+      },
+      { traffic: false },
+    );
     const stopProfiles = session.profiles.subscribe(relabel);
     // Deletions made while the live connection was down may never arrive,
     // so a drop keeps only what the view still holds, as the session does.

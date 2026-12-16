@@ -36,7 +36,7 @@ test("PR media plays under the packaged media policy in a narrow GitHub panel", 
   page,
   context,
   app,
-}, testInfo) => {
+}) => {
   const config = JSON.parse(
     await readFile(
       new URL("../../src-tauri/tauri.conf.json", import.meta.url),
@@ -205,7 +205,6 @@ test("PR media plays under the packaged media policy in a narrow GitHub panel", 
     return { actual: element.currentTime, expected: seconds };
   });
   expect(seek.actual).toBeCloseTo(seek.expected, 1);
-  await page.screenshot({ path: testInfo.outputPath("fullscreen.png") });
   await page.getByRole("button", { name: "Close fullscreen viewer" }).click();
   await expect(viewer).toHaveCount(0);
   // Supported file downloads redirect to the objects CDN. Neither engine can
@@ -254,7 +253,6 @@ test("PR media plays under the packaged media policy in a narrow GitHub panel", 
     // Two videos, the table and the expanded image must all be measured.
     expect(overflow).toHaveLength(4);
     expect(overflow.every(({ left, right }) => left && right)).toBe(true);
-    await page.screenshot({ path: testInfo.outputPath(`panel-${width}.png`) });
   }
   const image = panel.getByRole("img", {
     name: "Example attachment",
@@ -272,7 +270,6 @@ test("PR media plays under the packaged media policy in a narrow GitHub panel", 
     "href",
     "https://github.com/user-attachments/files/99/source.zip",
   );
-  await page.screenshot({ path: testInfo.outputPath("html-evidence.png") });
   await panel.getByRole("button", { name: "Open image fullscreen" }).click();
   await expect(
     page

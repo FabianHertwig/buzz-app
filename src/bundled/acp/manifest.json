@@ -5,7 +5,7 @@
   "description": "Run any harness that speaks the Agent Client Protocol in Buzz.",
   "discovery": { "category": "agents" },
   "host": {
-    "processes": [{ "id": "harness", "program": "env" }],
+    "processes": [{ "id": "harness", "program": "harness", "chosen": true }],
     "mcp": true,
     "files": true
   }

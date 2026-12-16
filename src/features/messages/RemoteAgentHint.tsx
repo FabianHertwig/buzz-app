@@ -2,6 +2,8 @@ import { useSyncExternalStore } from "react";
 import { remoteExecutionDetail } from "../agents/execution-location";
 import { Tooltip } from "../../shared/design-system/ui/Tooltip";
 import type { ComposerSession } from "./composer-session";
+import type { RelaySession } from "../relay/session";
+import { useProfileOwner } from "../profiles/useProfileOwner";
 import { CloudIcon } from "../../shared/design-system/icons";
 import iconStyles from "./RemoteAgentHint.module.css";
 import styles from "./Messages.module.css";
@@ -57,5 +59,30 @@ export function RemoteAgentHint(props: RemoteAgentProps) {
         Remote
       </span>
     </Tooltip>
+  ) : null;
+}
+
+/** `· <Owner>’s agent` beside another person's agent; the viewer's own agents
+ * omit it. */
+export function AgentOwnerHint({
+  session,
+  viewer,
+  pubkey,
+  resolveName,
+}: {
+  session: Pick<RelaySession, "profiles"> | undefined;
+  viewer: string | undefined;
+  pubkey: string;
+  resolveName: (pubkey: string, fallback: string) => string;
+}) {
+  const owner = useProfileOwner(session, pubkey);
+  return owner &&
+    owner.id !== viewer &&
+    owner.profile &&
+    !owner.profile.nameIsFallback ? (
+    <span className={styles.authorOwner}>
+      <span aria-hidden="true">· </span>
+      {resolveName(owner.id, owner.profile.name)}’s agent
+    </span>
   ) : null;
 }

@@ -18,7 +18,7 @@ import type { useMentionChoices } from "./use-mention-choices";
 import { mentionCandidates } from "./mention-candidates";
 import { extendsName, normalizeName } from "../../features/search/person-match";
 import type { RelaySession } from "../../features/relay/session";
-import { mentionMatch } from "./mention-ranking";
+import { rankTeams, teamMatches } from "./mention-ranking";
 import { typedPublicKey } from "../../shared/identity/public-key";
 
 const empty = { status: "unavailable", entries: [] } as const;
@@ -159,29 +159,23 @@ export function useTeamMentions(
       roster?.map((person) => person.pubkey) ?? model.channel?.members ?? [],
     );
     const installedIds = new Set(rows?.map((team) => team.value.id));
-    const added = teams
-      .filter((team) => !installedIds.has(team.value.id) && team.ready)
-      .filter(({ value }) =>
-        Number.isFinite(
-          mentionMatch(
-            {
-              label: value.name,
-              aliases: [value.name],
-              recipient: { pubkey: value.id, name: value.name },
-              member: false,
-              agent: true,
-              owned: true,
-              managed: false,
-            },
-            query,
-          ),
+    // Best match first, as the chooser places them; then by name.
+    const added = rankTeams(
+      teams
+        .filter(
+          ({ value, ready }) =>
+            !installedIds.has(value.id) &&
+            ready &&
+            teamMatches(value.name, query),
+        )
+        .sort(
+          (a, b) =>
+            a.value.name.localeCompare(b.value.name) ||
+            a.value.id.localeCompare(b.value.id),
         ),
-      )
-      .sort(
-        (a, b) =>
-          a.value.name.localeCompare(b.value.name) ||
-          a.value.id.localeCompare(b.value.id),
-      )
+      ({ value }) => value.name,
+      query,
+    )
       .slice(0, 20 - (rows?.length ?? 0))
       .map((team) => ({
         ...team,

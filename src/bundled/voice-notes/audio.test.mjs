@@ -9,7 +9,6 @@ import {
   nextVoiceNotePlaybackRate,
   summarizeWaveform,
   VOICE_NOTE_MAX_DURATION_SECONDS,
-  voiceNoteBarHeight,
   voiceNoteDisplayPeaks,
   waveformPeaks,
   WAVEFORM_SUMMARY_RESOLUTION,
@@ -105,13 +104,6 @@ test("waveformPeaks produces normalized accessible-height bars", () => {
   const peaks = waveformPeaks(new Float32Array([0, 0.25, -0.5, 1]), 2);
   assert.deepEqual(peaks, [0.25, 1]);
   assert.deepEqual(waveformPeaks(new Float32Array(), 2), [0.12, 0.12]);
-});
-
-test("voiceNoteBarHeight keeps quiet samples circular", () => {
-  assert.equal(voiceNoteBarHeight(0), 3);
-  assert.equal(voiceNoteBarHeight(0.12), 3);
-  assert.equal(voiceNoteBarHeight(0.16), 3);
-  assert.equal(voiceNoteBarHeight(1), 20);
 });
 
 test("summarizeWaveform bounds retained data regardless of clip length", () => {

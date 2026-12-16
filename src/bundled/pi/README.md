@@ -1,12 +1,12 @@
 # Pi
 
-Create agents that run Pi on your computer, with any provider Pi supports, and answer you in Buzz. Each conversation continues its own Pi conversation.
-
 ## Getting started
 
-1. Turn on **Pi** in **Settings** → **Plugins**. Pi needs Node.js 22.19 or later on this computer.
+1. Open **Agents** on a computer with Node.js 22.19 or later.
 2. Choose **New agent** → **Create a new agent**, pick **Pi** as the **Harness**, and choose its provider and model.
 3. Mention your agent in a conversation to give it work.
+
+### Extensions
 
 To give your Pi agents your own tools, hooks or providers, see
 [Add your own Pi extensions to Buzz](https://github.com/block/buzz-app/blob/main/src/bundled/pi/EXTENSIONS.md).

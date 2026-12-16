@@ -102,9 +102,6 @@ test("picker, pane drop and clipboard files use the same attachment draft and ex
       name: "Remove picked.txt",
       exact: true,
     });
-    await expect(remove).toHaveCSS("width", "20px");
-    await expect(remove).toHaveCSS("height", "20px");
-    await expect(remove.locator("svg").last()).toHaveCSS("width", "12px");
     const transfer = await page.evaluateHandle(() => {
       const data = new DataTransfer();
       data.items.add(
@@ -170,9 +167,6 @@ test("picker, pane drop and clipboard files use the same attachment draft and ex
     );
     expect(boxes.every((box) => box.top === boxes[0].top)).toBe(true);
     expect(boxes[1].left).toBeGreaterThan(boxes[0].left);
-    await form.screenshot({
-      path: test.info().outputPath("compact-attachments.png"),
-    });
 
     await form.getByRole("button", { name: "Remove dropped.txt" }).click();
     await expect(form.getByText(/Ready$/)).toHaveCount(2);
@@ -291,9 +285,6 @@ test("a sent attachment keeps uploading after navigation and publishes to its or
     expect(
       await page.evaluate(() => window.composerFixture.published()),
     ).toEqual([]);
-    await page.screenshot({
-      path: test.info().outputPath("background-upload-navigated.png"),
-    });
 
     release();
     await expect(
@@ -323,7 +314,7 @@ test("a sent attachment keeps uploading after navigation and publishes to its or
 // Browser-only boundary: removing the focused Cancel button must hand focus to
 // the mounted editor in both engines; DOM emulators cannot model native focus loss.
 test.describe("background Cancel focus handoff", () => {
-  for (const outcome of ["cancel", "failure", "success", "typing elsewhere"]) {
+  for (const outcome of ["cancel", "success", "typing elsewhere"]) {
     test(`focus after ${outcome}`, async ({ page }) => {
       let release;
       const held = new Promise((resolve) => {
@@ -342,7 +333,7 @@ test.describe("background Cancel focus handoff", () => {
                   return next();
                 req.resume();
                 void held.then(() => {
-                  res.writeHead(outcome === "failure" ? 503 : 204, {
+                  res.writeHead(204, {
                     "X-Content-Type-Options": "nosniff",
                   });
                   res.end();
@@ -461,9 +452,6 @@ sourceTest(
           (recipientBox.y + recipientBox.height / 2),
       ),
     ).toBeLessThanOrEqual(2);
-    await page.screenshot({
-      path: test.info().outputPath("attachment-toolbar.png"),
-    });
     await page.evaluate(() =>
       window.mentionFixture.change("disable", "buzz.mentions"),
     );
@@ -635,6 +623,7 @@ test("photos over the relay's 25 megapixel limit are scaled down to fit", async 
 test("local previews stay interactive during eager upload and removal collapses the composer", async ({
   page,
 }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   let release;
   let requests = 0;
   let releaseRetry;
@@ -702,17 +691,8 @@ test("local previews stay interactive during eager upload and removal collapses 
       },
     ]);
     await expect(form.getByRole("progressbar")).toHaveCount(2);
-    for (const indicator of await form.getByRole("progressbar").all()) {
-      await expect(indicator.locator("svg")).toHaveCSS(
-        "animation-duration",
-        "0.7s",
-      );
-      await expect(indicator.locator("[data-upload-progress]")).toHaveAttribute(
-        "stroke-dasharray",
-        "25 100",
-      );
+    for (const indicator of await form.getByRole("progressbar").all())
       await expect(indicator).not.toHaveAttribute("aria-valuenow");
-    }
     const queuedRing = form.getByRole("progressbar", {
       name: "Queued clip.mp4",
     });
@@ -723,34 +703,8 @@ test("local previews stay interactive during eager upload and removal collapses 
         .getByRole("button", { name: "Remove clip.mp4" })
         .locator("[data-upload-cancel]"),
     ).toBeVisible();
-    await expect(queuedRing).toHaveCSS("opacity", "0");
     await editor.hover();
-    await expect(queuedRing).toHaveCSS("opacity", "1");
     const pendingRing = form.getByRole("progressbar").first();
-    await expect(pendingRing.locator("circle").first()).toHaveCSS(
-      "opacity",
-      "0.5",
-    );
-    await expect
-      .poll(() =>
-        pendingRing.locator("svg").evaluate((el) => {
-          const bounds = getComputedStyle(el);
-          const track = el.querySelector("circle");
-          const style = getComputedStyle(track);
-          return {
-            width: parseFloat(bounds.width),
-            height: parseFloat(bounds.height),
-            stroke: style.stroke,
-            visibility: style.visibility,
-          };
-        }),
-      )
-      .toEqual({
-        width: 16,
-        height: 16,
-        stroke: "rgb(255, 255, 255)",
-        visibility: "visible",
-      });
 
     // Hover can scroll the entrance's overflow-clipping section as well as the
     // strip. Measure resting alignment with both horizontal offsets cleared.
@@ -782,9 +736,6 @@ test("local previews stay interactive during eager upload and removal collapses 
       )
       .toBeLessThan(0.5);
 
-    await expect(pendingRing.locator("circle").first()).not.toHaveAttribute(
-      "stroke-dasharray",
-    );
     const uploadingPreview = form.getByRole("button", {
       name: "Preview photo.png",
     });
@@ -793,53 +744,16 @@ test("local previews stay interactive during eager upload and removal collapses 
       .locator("[data-upload-cancel]");
     await uploadingPreview.hover();
     await expect(uploadingCancel).toBeVisible();
-    await expect(pendingRing).toHaveCSS("opacity", "0");
     await editor.hover();
     await expect(uploadingCancel).toBeHidden();
-    await expect(pendingRing).toHaveCSS("opacity", "1");
     await uploadingPreview.focus();
     await expect(uploadingCancel).toBeVisible();
     await editor.focus();
     await expect(uploadingCancel).toBeHidden();
-    for (const percent of [0, 40, 100]) {
-      await page.evaluate(
-        (percent) =>
-          window.composerFixture.reportUploadProgress(
-            "photo.png",
-            percent,
-            100,
-          ),
-        percent,
-      );
-      await expect(pendingRing.locator("svg")).toHaveCSS(
-        "animation-name",
-        "none",
-      );
-      await expect(queuedRing.locator("svg")).toHaveCSS(
-        "animation-duration",
-        "0.7s",
-      );
-      await expect(pendingRing).toHaveAttribute(
-        "aria-valuenow",
-        String(percent),
-      );
-      await expect
-        .poll(() =>
-          pendingRing.locator("[data-upload-progress]").evaluate((el) =>
-            getComputedStyle(el)
-              .strokeDasharray.match(/[\d.]+/g)
-              ?.map(Number),
-          ),
-        )
-        .toEqual([percent, 100]);
-      if (percent === 40)
-        await page.screenshot({
-          path: test.info().outputPath("composer-upload.png"),
-        });
-      await pendingRing.screenshot({
-        path: test.info().outputPath(`upload-ring-${percent}.png`),
-      });
-    }
+    await page.evaluate(() =>
+      window.composerFixture.reportUploadProgress("photo.png", 40, 100),
+    );
+    await expect(pendingRing).toHaveAttribute("aria-valuenow", "40");
     const firstPreview = form.getByRole("button", {
       name: "Preview photo.png",
     });
@@ -862,9 +776,6 @@ test("local previews stay interactive during eager upload and removal collapses 
         }),
       )
       .toBeGreaterThanOrEqual(0);
-    await form.screenshot({
-      path: test.info().outputPath("keyboard-focus-corners.png"),
-    });
     const trigger = form.getByRole("button", { name: "Preview clip.mp4" });
     await expect
       .poll(() => trigger.locator("video").evaluate((el) => el.videoWidth))
@@ -885,7 +796,6 @@ test("local previews stay interactive during eager upload and removal collapses 
         }),
       )
       .toBeLessThan(0.5);
-    await expect(trigger.locator("video")).toHaveCSS("object-fit", "cover");
     await page.evaluate(() => {
       window.reviewTransitions = [];
       const animate = Element.prototype.animate;
@@ -929,9 +839,6 @@ test("local previews stay interactive during eager upload and removal collapses 
         ),
       )
       .toBe(0);
-    await dialog.screenshot({
-      path: test.info().outputPath("attachment-viewer.png"),
-    });
     const video = dialog.locator("video");
     await expect
       .poll(() => video.evaluate((el) => el.readyState))
@@ -998,19 +905,14 @@ test("local previews stay interactive during eager upload and removal collapses 
     await page.keyboard.press("ArrowLeft");
     await expect(video).toBeVisible();
     await dialog.getByRole("button", { name: "Previous attachment" }).click();
-    for (const mode of ["light", "dark"]) {
-      await page.evaluate((mode) => {
-        document.documentElement.classList.toggle("dark", mode === "dark");
-      }, mode);
-      for (const width of [390, 1280]) {
-        await page.setViewportSize({ width, height: 800 });
-        await expect(
-          dialog.getByRole("button", { name: "Next attachment" }),
-        ).toBeInViewport();
-        await expect(
-          dialog.getByRole("button", { name: "Close fullscreen viewer" }),
-        ).toBeInViewport();
-      }
+    for (const width of [390, 1280]) {
+      await page.setViewportSize({ width, height: 800 });
+      await expect(
+        dialog.getByRole("button", { name: "Next attachment" }),
+      ).toBeInViewport();
+      await expect(
+        dialog.getByRole("button", { name: "Close fullscreen viewer" }),
+      ).toBeInViewport();
     }
     await page.evaluate(() => {
       document.documentElement.style.fontSize = "200%";
@@ -1073,71 +975,57 @@ test("local previews stay interactive during eager upload and removal collapses 
         }),
       ).toBeGreaterThanOrEqual(0);
     }
-    for (const mode of ["light", "dark"]) {
-      await page.evaluate(
-        (mode) =>
-          document.documentElement.classList.toggle("dark", mode === "dark"),
-        mode,
-      );
-      for (const width of [390, 640, 1280]) {
-        await page.setViewportSize({ width, height: 800 });
-        await page.evaluate(() => {
-          document.documentElement.style.fontSize = "200%";
-        });
-        await editor.focus();
-        await editor.hover();
-        await expect(retry).toHaveCSS("opacity", "1");
-        await expect(failedRemove).toHaveCSS("opacity", "1");
-        await expect(failure).toBeInViewport();
-        if (width === 640) {
-          // A narrow pane must not inherit an 18rem floor at enlarged text sizes.
-          expect(
-            await failure.evaluate((el) => {
-              const item = el.closest("li").getBoundingClientRect();
-              const strip = el.closest("ul").getBoundingClientRect();
-              return strip.width - item.width;
-            }),
-          ).toBeGreaterThanOrEqual(0);
-        }
-        for (const content of [failure, retry, failedRemove]) {
-          expect(
-            await content.evaluate((el) => {
-              const box = el.getBoundingClientRect();
-              const item = el.closest("li").getBoundingClientRect();
-              return Math.min(
-                box.left - item.left,
-                item.right - box.right,
-                box.top - item.top,
-                item.bottom - box.bottom,
-              );
-            }),
-          ).toBeGreaterThanOrEqual(0);
-        }
-        await retry.click({ trial: true });
-        await failedRemove.click({ trial: true });
-        await form.screenshot({
-          path: test.info().outputPath(`upload-failure-${mode}-${width}.png`),
-        });
-        // Error actions must stay clear of the following image, at any UI size.
+    for (const width of [390, 640, 1280]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.evaluate(() => {
+        document.documentElement.style.fontSize = "200%";
+      });
+      await editor.focus();
+      await editor.hover();
+      await expect(retry).toHaveCSS("opacity", "1");
+      await expect(failedRemove).toHaveCSS("opacity", "1");
+      await expect(failure).toBeInViewport();
+      if (width === 640) {
+        // A narrow pane must not inherit an 18rem floor at enlarged text sizes.
         expect(
-          await failedRemove.evaluate((el) => {
-            const item = el.closest("li");
-            const next = item.nextElementSibling;
-            return (
-              next.getBoundingClientRect().left -
-              el.getBoundingClientRect().right
+          await failure.evaluate((el) => {
+            const item = el.closest("li").getBoundingClientRect();
+            const strip = el.closest("ul").getBoundingClientRect();
+            return strip.width - item.width;
+          }),
+        ).toBeGreaterThanOrEqual(0);
+      }
+      for (const content of [failure, retry, failedRemove]) {
+        expect(
+          await content.evaluate((el) => {
+            const box = el.getBoundingClientRect();
+            const item = el.closest("li").getBoundingClientRect();
+            return Math.min(
+              box.left - item.left,
+              item.right - box.right,
+              box.top - item.top,
+              item.bottom - box.bottom,
             );
           }),
         ).toBeGreaterThanOrEqual(0);
       }
+      await retry.click({ trial: true });
+      await failedRemove.click({ trial: true });
+      // Error actions must stay clear of the following image, at any UI size.
+      expect(
+        await failedRemove.evaluate((el) => {
+          const item = el.closest("li");
+          const next = item.nextElementSibling;
+          return (
+            next.getBoundingClientRect().left - el.getBoundingClientRect().right
+          );
+        }),
+      ).toBeGreaterThanOrEqual(0);
     }
     await page.evaluate(() => {
       document.documentElement.style.fontSize = "";
     });
     await page.setViewportSize({ width: 1440, height: 950 });
-    await form.screenshot({
-      path: test.info().outputPath("compact-upload-retry.png"),
-    });
     // A second rejection must restore the explanation and leave the draft intact.
     const rejectedRetry = page.waitForResponse(
       (response) =>

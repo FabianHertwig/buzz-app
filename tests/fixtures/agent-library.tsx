@@ -1,3 +1,5 @@
+// The app loads its styles first, so they set the order of the CSS layers.
+import "../../src/shared/styles/globals.css";
 import { finalizeEvent, generateSecretKey } from "nostr-tools";
 import type { RelayEvent } from "../../src/features/relay/events";
 import {
@@ -20,8 +22,6 @@ import { AgentSaveButton } from "../../src/features/agents/AgentSaveButton";
 import { CreationReview } from "../../src/bundled/agents/CreationReview";
 import { UpdateReview } from "../../src/bundled/agents/UpdateReview";
 import { AgentsPage } from "../../src/bundled/agents/AgentsPage";
-import { AgentDetails } from "../../src/bundled/agents/AgentDetails";
-import { createAgentMemories } from "../../src/features/agents/memory";
 import type {
   Agent,
   Agents,
@@ -45,7 +45,6 @@ import type { CodexRuntime } from "../../src/bundled/codex/runtime";
 import type { Spawn } from "../../src/bundled/codex/rpc";
 import type { CodexSetup } from "../../src/bundled/codex/setup";
 import type { RolloutFiles } from "../../src/bundled/codex/transcript";
-import "../../src/shared/styles/globals.css";
 
 const harness = new URLSearchParams(location.search).get("harness");
 const settingsSync = new URLSearchParams(location.search).has("settingsSync");
@@ -63,7 +62,6 @@ const inheritedModel = new URLSearchParams(location.search).get(
 );
 const saveFooter = new URLSearchParams(location.search).has("saveFooter");
 const instructions = new URLSearchParams(location.search).get("instructions");
-const memoryLabel = new URLSearchParams(location.search).get("memoryLabel");
 
 function Settings({ agent, save }: AgentViewProps<{ instructions?: string }>) {
   const form = useId();
@@ -422,7 +420,6 @@ const proposingSettings = new URLSearchParams(location.search).has(
   "proposeSettings",
 );
 const reviewing = new URLSearchParams(location.search).has("review");
-const changing = new URLSearchParams(location.search).has("change");
 const types = thinkingTypes[thinkingHarness ?? ""]
   ? [thinkingTypes[thinkingHarness ?? ""]]
   : harness
@@ -432,33 +429,15 @@ const types = thinkingTypes[thinkingHarness ?? ""]
           { ...type, title: "Alternative" },
           { ...other, title: "Claude Code", icon: ClaudeLogoIcon },
         ]
-      : changing
-        ? [type, other]
-        : [type];
-if (changing || proposingSettings) {
+      : [type];
+if (proposingSettings) {
   snapshot.agents = snapshot.agents.map((agent) => ({
     ...agent,
     relay: "wss://relay.example",
   }));
   snapshot.running = snapshot.agents;
 }
-let updates: readonly AgentUpdateRequest[] = changing
-  ? [
-      {
-        id: "change",
-        requester: "a".repeat(64),
-        requesterName: "Parent",
-        owner: "f".repeat(64),
-        community: "https://relay.example",
-        agent: "1".repeat(64),
-        agentName: "Ada",
-        agentType: type.key,
-        name: "Ada Reviewer",
-        type: other.key,
-        instructions: "Review pull requests before they merge.",
-      },
-    ]
-  : [];
+let updates: readonly AgentUpdateRequest[] = [];
 const changed: NewAgent[] = [];
 const failFirstApproval = new URLSearchParams(location.search).has("fail");
 let approvalAttempts = 0;
@@ -571,6 +550,7 @@ const agents = {
   addedTabs: () => [],
   registerTab: () => {},
   controlAttention: () => {},
+  memoryEditable: () => false,
   joinable: () => (teamImport ? joining : []),
   join: async (key: string) => {
     joined.push(key);
@@ -774,52 +754,10 @@ const relay = {
 } as unknown as RelayData;
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing fixture root");
-const memoryOwner =
-  memoryLabel === null
-    ? undefined
-    : createAgentMemories(
-        async () => ({
-          entries: [
-            {
-              slug: "core",
-              body: "Keep replies concise.",
-              eventId: "b".repeat(64),
-              createdAt: 1_700_000_000,
-            },
-            {
-              slug: memoryLabel,
-              body: `# Saved detail\n\n${"A long body remains readable. ".repeat(30)}`,
-              eventId: "c".repeat(64),
-              createdAt: 1_700_000_000,
-            },
-          ],
-          partial: false,
-        }),
-        "f".repeat(64),
-        () => true,
-      );
-const memoryAgent = snapshot.agents[0];
-if (memoryOwner && !memoryAgent) throw new Error("Missing memory agent");
 createRoot(root).render(
-  <div
-    className="h-screen"
-    style={memoryOwner ? { maxWidth: "28rem" } : undefined}
-  >
-    {memoryOwner && memoryAgent ? (
-      <AgentDetails
-        agents={agents}
-        agent={{ ...memoryAgent, relay: "wss://current.example" }}
-        type={type}
-        types={types}
-        channels={[]}
-        memories={memoryOwner.capability}
-        onRemoved={() => {}}
-        messageAction={() => null}
-      />
-    ) : (
-      <AgentsPage agents={agents} relay={relay} />
-    )}
+  <div className="h-screen">
+    <AgentsPage agents={agents} relay={relay} />
     {reviewing && <CreationReview agents={agents} />}
-    {(changing || proposingSettings) && <UpdateReview agents={agents} />}
+    {proposingSettings && <UpdateReview agents={agents} />}
   </div>,
 );

@@ -44,9 +44,6 @@ it("requests permission only through the explicit Settings button and updates st
   const h = setup("default");
   await act(() => h.dock.refresh());
   expect(h.permission.mock.calls).toEqual([[false]]);
-  expect(
-    screen.getByText(/plugin can replace it with its own attention count/),
-  ).toBeInTheDocument();
   let resolve!: (permission: IndicatorPermission) => void;
   h.permission.mockImplementationOnce(
     () =>
@@ -187,4 +184,22 @@ it("shows a Dock write error and retries through the existing permission check",
     .click(screen.getByRole("button", { name: "Check Dock permission" }));
   expect(set).toHaveBeenLastCalledWith("•");
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
+it("keeps the dot choice across restarts", async () => {
+  localStorage.clear();
+  const h = setup("enabled");
+  await act(() => h.dock.refresh());
+  await userEvent.setup().click(
+    screen.getByRole("switch", {
+      name: "Show a dot for other unread messages",
+    }),
+  );
+  expect(h.dock.snapshot().unreadDot).toBe(false);
+  const restarted = createUnreadIndicator({
+    permission: async () => "enabled",
+    set: async () => {},
+  });
+  cleanups.push(restarted.dispose);
+  expect(restarted.snapshot().unreadDot).toBe(false);
 });

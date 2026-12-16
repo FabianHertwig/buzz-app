@@ -21,12 +21,23 @@ afterEach(() => {
   for (const owner of owners.splice(0)) owner.dispose();
   localStorage.clear();
   vi.resetAllMocks();
+  vi.unstubAllGlobals();
 });
 
 /** A protected community whose transport was handed back before NIP-FI
  * admission, as native discovery and local-key restore do: the relay's
  * refusal arrives later, on the live socket. */
 async function refusedLive(refusal: string) {
+  // HTTP reads still reach the relay while its live socket is refused. With
+  // no answer, the visibility read fails and raises its own alert.
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url === "https://relay.test/query") return Response.json([]);
+      throw new Error(`Unexpected request: ${url}`);
+    }),
+  );
   let connects = 0;
   vi.mocked(invoke).mockImplementation((command) => {
     if (command !== "relay_socket_connect") return Promise.resolve();
@@ -105,7 +116,14 @@ it.each([
   await tryAgainReconnects(h);
 });
 
-it.each(["adapter-refused", "grant-refused", "invalid-response"])(
+it.each([
+  "adapter-refused",
+  "grant-refused",
+  "invalid-response",
+  "sign-in-again",
+  "invalid-dpop-proof",
+  "fresh-authentication-required",
+])(
   "explains a %s issuer refusal and offers Try again, not sign-in",
   async (refusal) => {
     const h = await refusedLive(refusal);

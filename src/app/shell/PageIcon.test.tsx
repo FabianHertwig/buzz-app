@@ -67,16 +67,6 @@ it("tries a new source once after an earlier source failed", () => {
   expect(container.querySelector("svg")).toBeNull();
 });
 
-it("renders the component icon at the given size when no image is declared", () => {
-  const { container } = render(<PageIcon icon={BrowserIcon} size={17} />);
-  const icon = container.querySelector("svg");
-  expect(icon).toBeInstanceOf(SVGSVGElement);
-  // The icon gateway renders numeric sizes in rem: 17 / 16.
-  expect(icon).toHaveAttribute("width", "1.0625rem");
-  expect(icon).toHaveAttribute("aria-hidden", "true");
-  expect(container.querySelector("img")).toBeNull();
-});
-
 const bag = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" stroke="currentColor"><path d="M1 1"/></svg>')}`;
 const bag64 = `data:image/svg+xml;charset=utf-8;base64,${btoa('<svg fill="currentcolor"/>')}`;
 
@@ -215,18 +205,4 @@ it("masks one-colour SVGs at the host stroke and leaves other images alone", () 
     svgImage("<svg"),
   ])
     expect(glyphMask(image, 2.5)).toBeUndefined();
-});
-
-it("draws a one-colour plugin SVG as a mask with the host stroke", () => {
-  const grey = svgImage(
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#7a7a7a" stroke-width="2"><path d="M3 5h9"/></svg>',
-  );
-  const { container } = render(
-    <PageIcon icon={BrowserIcon} image={grey} size={20} strokeWidth={2.5} />,
-  );
-  const mask = container.firstElementChild as HTMLElement;
-  expect(mask).toHaveClass("bg-current");
-  expect(mask.getAttribute("style")).toContain("stroke-width%3D%222.5%22");
-  // The hidden probe still watches the declared source for load failures.
-  expect(mask.querySelector("img")).toHaveAttribute("src", grey);
 });

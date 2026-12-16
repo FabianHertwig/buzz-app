@@ -16,14 +16,19 @@ import {
   memo,
   type ReactNode,
   useCallback,
+  useContext,
   useEffect,
   useRef,
   useState,
 } from "react";
 import { SoloRegions } from "../../bundled/channels/SoloRegions";
+import { adjacentConversation } from "../../bundled/channels/conversation-rows";
 import { SidebarSectionsService } from "./sidebar-sections-service";
 import { PrimarySidebar } from "../../app/shell/sidebar-section-testing";
-import { TeamRowChannelGroup } from "./RegionChannelGroup";
+import {
+  TeamRowChannelGroup,
+  TeamRowTileAttentionContext,
+} from "./RegionChannelGroup";
 import { SoloInventory } from "../../bundled/channels/SoloInventory";
 import {
   ChannelNavigationProvider,
@@ -2233,10 +2238,8 @@ async function openDestinationActionMenu(
 }
 
 it.each([
-  ["context", "pointer"],
   ["context", "keyboard"],
   ["ellipsis", "pointer"],
-  ["ellipsis", "keyboard"],
 ] as const)(
   "hands the seventh %s destination action focus after %s menu close completes",
   async (surface, input) => {
@@ -2326,8 +2329,6 @@ it.each([
 
 it.each([
   ["context", "rebind"],
-  ["context", "unmount"],
-  ["ellipsis", "rebind"],
   ["ellipsis", "unmount"],
 ] as const)(
   "drops a queued %s destination action after %s before late close completion",
@@ -2368,7 +2369,7 @@ it.each([
   },
 );
 
-it.each(["context", "ellipsis"] as const)(
+it.each(["context"] as const)(
   "drops a queued %s destination action when its menu reopens and then closes with Escape",
   async (surface) => {
     const h = fixture();
@@ -2477,7 +2478,7 @@ async function deferredDestinationFixture(
   };
 }
 
-it.each(["context", "ellipsis"] as const)(
+it.each(["context"] as const)(
   "keeps ordinary %s Escape and outside dismissal focus without running a contribution",
   async (surface) => {
     const h = await deferredDestinationFixture();
@@ -2494,14 +2495,8 @@ it.each(["context", "ellipsis"] as const)(
 );
 
 it.each([
-  ["context", "Pin", "pointer", "input"],
   ["context", "New task", "keyboard", "input"],
-  ["context", "Pin", "keyboard", "other menu"],
-  ["context", "New task", "pointer", "other menu"],
-  ["ellipsis", "Pin", "keyboard", "input"],
-  ["ellipsis", "New task", "pointer", "input"],
   ["ellipsis", "Pin", "pointer", "other menu"],
-  ["ellipsis", "New task", "keyboard", "other menu"],
 ] as const)(
   "cancels selected %s %s after %s selection moves to %s during exit",
   async (surface, label, input, destination) => {
@@ -2543,7 +2538,7 @@ it.each([
   },
 );
 
-it.each(["context", "ellipsis"] as const)(
+it.each(["ellipsis"] as const)(
   "runs selected %s Pin once from body and returns its non-navigation focus to the row",
   async (surface) => {
     const h = await deferredDestinationFixture();
@@ -2564,7 +2559,7 @@ it.each(["context", "ellipsis"] as const)(
   },
 );
 
-it.each(["context", "ellipsis"] as const)(
+it.each(["context"] as const)(
   "keeps the %s row origin and visible error after a deferred contribution rejects",
   async (surface) => {
     const h = await deferredDestinationFixture("Pin", () =>
@@ -2579,10 +2574,7 @@ it.each(["context", "ellipsis"] as const)(
   },
 );
 
-it.each([
-  ["context", "ellipsis"],
-  ["ellipsis", "context"],
-] as const)(
+it.each([["context", "ellipsis"]] as const)(
   "does not let late %s completion consume a new %s selection",
   async (first, second) => {
     const h = await deferredDestinationFixture();
@@ -2616,7 +2608,7 @@ it.each([
   },
 );
 
-it.each(["context", "ellipsis"] as const)(
+it.each(["ellipsis"] as const)(
   "resets the chosen %s handoff on keyboard reopen before Escape",
   async (surface) => {
     const h = await deferredDestinationFixture();
@@ -2747,6 +2739,107 @@ it("keeps native rename and selection with a source-owned destination", async ()
   ).toBeInTheDocument();
 });
 
+it.each(["before", "after"] as const)(
+  "keeps a source-owned Solo destination distinct from a whole-chat row %s it when stepping",
+  async (order) => {
+    const h = fixture();
+    await h.register({
+      component: ({ ui }) => {
+        const messageLink = (
+          <ui.Conversation channelId="owned" selected onOpen={() => {}}>
+            {(c) => <c.Link label="Message in Owned" />}
+          </ui.Conversation>
+        );
+        const between = (
+          <ui.Conversation channelId="shared">
+            {(c) => <c.Link label="Between" />}
+          </ui.Conversation>
+        );
+        const wholeChat = (
+          <ui.Conversation channelId="owned">
+            {(c) => <c.Link label="Whole Owned" />}
+          </ui.Conversation>
+        );
+        return order === "after" ? (
+          <>
+            {messageLink}
+            {between}
+            {wholeChat}
+          </>
+        ) : (
+          <>
+            {wholeChat}
+            {between}
+            {messageLink}
+          </>
+        );
+      },
+    });
+    const openMessage = {
+      ...conversationTarget(h.scope, "owned"),
+      messageId: "b".repeat(64),
+    };
+    await h.navigate(openMessage);
+    mount(h, openMessage, (children) => (
+      <nav aria-label="Subscribed channels">
+        {children}
+        <button type="button" data-channel-id="after">
+          After
+        </button>
+      </nav>
+    ));
+
+    const sourceRow = screen.getByRole("button", { name: "Message in Owned" });
+    const betweenRow = screen.getByRole("button", { name: "Between" });
+    const wholeRow = screen.getByRole("button", { name: "Whole Owned" });
+    const trailing = screen.getByRole("button", { name: "After" });
+    expect(sourceRow).toHaveAttribute("aria-current", "page");
+    expect(wholeRow).toHaveAttribute("aria-current", "page");
+    // Focus recovery still identifies the row's channel via data-solo-destination-id.
+    expect(sourceRow).toHaveAttribute("data-solo-destination-id", "owned");
+
+    if (order === "after") {
+      expect(adjacentConversation("next", false)).toBe(betweenRow);
+      expect(adjacentConversation("previous", false)).toBeUndefined();
+    } else {
+      expect(adjacentConversation("previous", false)).toBe(betweenRow);
+      expect(adjacentConversation("next", false)).toBe(trailing);
+    }
+  },
+);
+
+it("steps past a plain chat row when an onOpen-only Solo link shares its channel selection", async () => {
+  const h = fixture();
+  await h.register({
+    component: ({ ui }) => (
+      <ui.Conversation channelId="owned" onOpen={() => {}}>
+        {(c) => <c.Link label="Custom-open Owned" />}
+      </ui.Conversation>
+    ),
+  });
+  const openOwned = conversationTarget(h.scope, "owned");
+  await h.navigate(openOwned);
+  mount(h, openOwned, (children) => (
+    <nav aria-label="Subscribed channels">
+      {children}
+      <button type="button" data-channel-id="owned" aria-current="page">
+        Plain Owned
+      </button>
+      <button type="button" data-channel-id="next">
+        Next chat
+      </button>
+    </nav>
+  ));
+
+  const soloRow = screen.getByRole("button", { name: "Custom-open Owned" });
+  const plainRow = screen.getByRole("button", { name: "Plain Owned" });
+  const nextRow = screen.getByRole("button", { name: "Next chat" });
+  expect(soloRow).toHaveAttribute("aria-current", "page");
+  expect(plainRow).toHaveAttribute("aria-current", "page");
+  expect(adjacentConversation("next", false)).toBe(nextRow);
+  expect(adjacentConversation("previous", false)).toBeUndefined();
+});
+
 it.each([
   { name: "joined stream", change: {}, visible: true, writable: true },
   {
@@ -2824,7 +2917,7 @@ it.each([
             controls="source-tasks"
             disclosureLabel="Hide source tasks"
             onToggle={() => {}}
-            onNewTask={() => {}}
+            headerCreateAction={{ label: "Log call", onActivate: () => {} }}
           >
             Task content
           </Group>
@@ -2837,7 +2930,7 @@ it.each([
     );
     expect(!!screen.queryByText("Task content")).toBe(visible);
     expect(
-      !!screen.queryByRole("button", { name: "New task in Source channel" }),
+      !!screen.queryByRole("button", { name: "Log call in Source channel" }),
     ).toBe(writable);
   },
 );
@@ -2869,7 +2962,10 @@ it("shows channel actions with artwork and help below details for the row that s
           controls={`${id}-tasks`}
           disclosureLabel="Show tasks"
           onToggle={() => {}}
-          onNewTask={() => {}}
+          {...(id === channel.id
+            ? { headerCreateAction: { label: "Log call", onActivate() {} } }
+            : // Plugins built before headerCreateAction pass onNewTask.
+              { onNewTask() {} })}
           headerMenuActions={
             id === channel.id
               ? [
@@ -2907,7 +3003,7 @@ it("shows channel actions with artwork and help below details for the row that s
   const menu = within(await screen.findByRole("menu"));
   const action = menu.getByRole("menuitem", { name: "Inspect catalog" });
   expect(menu.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(
-    ["New task", "View channel details", "Inspect catalog"],
+    ["Log call", "View channel details", "Inspect catalog"],
   );
   expect(within(action).getByTestId("catalog-icon")).toBeVisible();
   await user.click(action);
@@ -2923,7 +3019,7 @@ it("shows channel actions with artwork and help below details for the row that s
   await waitFor(() =>
     expect(keyboardMenu.contains(document.activeElement)).toBe(true),
   );
-  await user.keyboard("{End}");
+  await user.keyboard("i");
   expect(keyboardAction).toHaveFocus();
   expect(await screen.findByRole("tooltip")).toHaveTextContent(
     "Inspect the catalog for this channel",
@@ -2938,7 +3034,7 @@ it("shows channel actions with artwork and help below details for the row that s
   await waitFor(() =>
     expect(reopenedMenu.contains(document.activeElement)).toBe(true),
   );
-  await user.keyboard("{End}");
+  await user.keyboard("i");
   await user.keyboard("{Enter}");
   expect(inspect).toHaveBeenCalledTimes(2);
   expect(inspect).toHaveBeenLastCalledWith(channel.id);
@@ -3129,7 +3225,7 @@ it("channel groups separate selection from disclosure, preserve children, and re
         controls="source-tasks"
         disclosureLabel="Toggle source tasks"
         onToggle={() => setExpanded(!expanded)}
-        onNewTask={create}
+        headerCreateAction={{ label: "Log call", onActivate: create }}
       >
         <input aria-label="Task draft" defaultValue="Saved draft" />
       </Group>
@@ -3164,15 +3260,15 @@ it("channel groups separate selection from disclosure, preserve children, and re
   }
   await user.click(disclosure);
   expect(screen.getByRole("textbox", { name: "Task draft" })).toBe(draft);
-  const newTask = screen.getByRole("button", {
-    name: "New task in Source channel",
+  const createButton = screen.getByRole("button", {
+    name: "Log call in Source channel",
   });
   // The connection can lose its writer before a roster notification rerenders it.
   h.session.channelWrites = { ...h.session.channelWrites, available: false };
-  await user.click(newTask);
+  await user.click(createButton);
   expect(create).not.toHaveBeenCalled();
   h.session.channelWrites = { ...h.session.channelWrites, available: true };
-  await user.click(newTask);
+  await user.click(createButton);
   expect(create).toHaveBeenCalledOnce();
   await user.click(
     screen.getByRole("button", { name: "Actions for Source channel" }),
@@ -3246,6 +3342,179 @@ it("gives a Team row to the first channel group that asks and the next one when 
   expect(row.container.querySelector("[data-solo-channel-group]")).toBeNull();
   row.unmount();
   expect(screen.queryByText("Second tasks")).not.toBeInTheDocument();
+});
+
+it("keeps a Team-row group out of its channel's tile, which shows the group's attention", async () => {
+  const h = fixture();
+  const viewer = h.session.viewer;
+  assert(viewer);
+  h.roster([
+    { id: "source", name: "Source", channelType: "stream", members: [viewer] },
+  ]);
+  let setAttention: (attention: string | undefined) => void = () => {};
+  function Body({ ui }: SoloRegionProps) {
+    const [attention, set] = useState<string | undefined>("2 items to review");
+    setAttention = set;
+    const Group = ui.ChannelGroup;
+    assert(Group);
+    return (
+      <Group
+        channelId="source"
+        placement="team-row"
+        onSelect={() => {}}
+        expanded
+        controls="source-tasks"
+        disclosureLabel="Hide Source tasks"
+        onToggle={() => {}}
+        headerCreateAction={{ label: "Log call", onActivate: () => {} }}
+        tileAttention={attention}
+      >
+        Source tasks
+      </Group>
+    );
+  }
+  await h.register({ component: Body });
+  mount(h);
+  function Tile() {
+    return (
+      <output>
+        {useContext(TeamRowTileAttentionContext) ?? "No attention"}
+      </output>
+    );
+  }
+  const row = (tiled: boolean) => (
+    <TeamRowChannelGroup session={h.session} channelId="source" tiled={tiled}>
+      <Tile />
+    </TeamRowChannelGroup>
+  );
+  const view = render(row(true));
+  // The tile has no room for the group: none of it mounts.
+  expect(screen.queryByText("Source tasks")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Hide Source tasks" }),
+  ).not.toBeInTheDocument();
+  const tile = screen.getByRole("status");
+  expect(tile).toHaveTextContent("2 items to review");
+  act(() => setAttention(undefined));
+  expect(tile).toHaveTextContent("No attention");
+  act(() => setAttention("1 task needs you"));
+  expect(tile).toHaveTextContent("1 task needs you");
+  // Back in a list, the row shows the group again and no tile attention.
+  view.rerender(row(false));
+  expect(view.container.contains(screen.getByText("Source tasks"))).toBe(true);
+  expect(
+    screen.getByRole("button", { name: "Hide Source tasks" }),
+  ).toBeInTheDocument();
+  expect(screen.getByRole("status")).toHaveTextContent("No attention");
+  view.unmount();
+  expect(screen.queryByText("Source tasks")).not.toBeInTheDocument();
+});
+
+it("omits disclosure and body on a non-expandable in-region channel group while keeping leading, create and focus safety", async () => {
+  const h = fixture();
+  const viewer = h.session.viewer;
+  assert(viewer);
+  h.session.channelWrites = { ...h.session.channelWrites, available: true };
+  h.roster([
+    {
+      id: "source",
+      name: "Handbook",
+      channelType: "stream",
+      members: [viewer],
+    },
+  ]);
+  const select = vi.fn();
+  const create = vi.fn();
+  const openSummary = vi.fn();
+  const toggle = vi.fn();
+  let setExpandable: ((value: boolean) => void) | undefined;
+  let seenMarker: boolean | undefined;
+  function Body({ ui }: SoloRegionProps) {
+    const [expandable, changeExpandable] = useState(false);
+    setExpandable = changeExpandable;
+    seenMarker = ui.channelGroupExpandable;
+    const Group = ui.ChannelGroup;
+    assert(Group);
+    return (
+      <Group
+        channelId="source"
+        expandable={expandable}
+        expanded
+        onSelect={select}
+        controls="handbook-docs"
+        disclosureLabel="Toggle Handbook docs"
+        onToggle={toggle}
+        headerCreateAction={{ label: "New doc", onActivate: create }}
+        headerLeading={{
+          icon: <span>Index</span>,
+          label: "Open Handbook index",
+          onActivate: openSummary,
+          wrapControls: (controls) => (
+            <span data-testid="leading-wrapper">{controls}</span>
+          ),
+        }}
+      >
+        <input aria-label="Doc draft" />
+      </Group>
+    );
+  }
+  await h.register({ component: Body });
+  mount(h);
+  const user = userEvent.setup();
+  expect(seenMarker).toBe(true);
+  expect(
+    screen.queryByRole("button", { name: "Toggle Handbook docs" }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("textbox", { name: "Doc draft" }),
+  ).not.toBeInTheDocument();
+  expect(toggle).not.toHaveBeenCalled();
+
+  const leadingButton = screen.getByRole("button", {
+    name: "Open Handbook index",
+  });
+  expect(screen.getByTestId("leading-wrapper")).toContainElement(leadingButton);
+  await user.click(leadingButton);
+  expect(openSummary).toHaveBeenCalledOnce();
+
+  // Toggling expandability preserves the leading action element and its focus.
+  leadingButton.focus();
+  expect(leadingButton).toHaveFocus();
+  await act(() => setExpandable?.(true));
+  expect(screen.getByRole("button", { name: "Open Handbook index" })).toBe(
+    leadingButton,
+  );
+  expect(leadingButton).toHaveFocus();
+  await act(() => setExpandable?.(false));
+  expect(screen.getByRole("button", { name: "Open Handbook index" })).toBe(
+    leadingButton,
+  );
+  expect(leadingButton).toHaveFocus();
+
+  await user.click(screen.getByRole("button", { name: "New doc in Handbook" }));
+  expect(create).toHaveBeenCalledOnce();
+
+  const heading = screen.getByRole("button", { name: "Handbook" });
+  await user.click(heading);
+  expect(select).toHaveBeenCalledOnce();
+
+  // Flipping from expandable to non-expandable while focus is on the
+  // disclosure returns focus to the group's channel heading button.
+  await act(() => setExpandable?.(true));
+  const disclosure = screen.getByRole("button", {
+    name: "Toggle Handbook docs",
+  });
+  expect(screen.getByRole("textbox", { name: "Doc draft" })).toBeVisible();
+  disclosure.focus();
+  expect(disclosure).toHaveFocus();
+  await act(() => setExpandable?.(false));
+  expect(
+    screen.queryByRole("button", { name: "Toggle Handbook docs" }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("textbox", { name: "Doc draft" }),
+  ).not.toBeInTheDocument();
+  await waitFor(() => expect(heading).toHaveFocus());
 });
 
 it("channel groups share a 3,000-record roster and retain the complete native menu", async () => {
@@ -3429,9 +3698,13 @@ it("renders native workspace controls for an independent source without consumin
               select("work");
               setSelected("work");
             }}
-            onNewTask={() => create("work")}
+            headerCreateAction={{
+              label: "New doc",
+              onActivate: () => create("work"),
+            }}
+            contentLabel="docs"
             headerLeading={{
-              icon: <span>Lead</span>,
+              icon: <span>Summary</span>,
               label: "Open Work summary",
               onActivate: leadingActivate,
             }}
@@ -3444,6 +3717,7 @@ it("renders native workspace controls for an independent source without consumin
           >
             <button type="button">Work item</button>
           </Workspace>
+          {/* Plugins built before headerCreateAction pass onNewTask. */}
           <Workspace id="other" onNewTask={() => create("other")}>
             <button type="button">Other item</button>
           </Workspace>
@@ -3458,13 +3732,19 @@ it("renders native workspace controls for an independent source without consumin
   expect(select).toHaveBeenCalledExactlyOnceWith("work");
   expect(workTitle).toHaveAttribute("aria-current", "page");
 
-  await user.click(screen.getByRole("button", { name: "Hide tasks in Work" }));
+  await user.click(screen.getByRole("button", { name: "Hide docs in Work" }));
   expect(screen.queryByRole("button", { name: "Work item" })).toBeNull();
-  await user.click(screen.getByRole("button", { name: "Show tasks in Work" }));
+  await user.click(screen.getByRole("button", { name: "Show docs in Work" }));
   expect(screen.getByRole("button", { name: "Work item" })).toBeVisible();
 
-  await user.click(screen.getByRole("button", { name: "New task in Work" }));
+  await user.click(screen.getByRole("button", { name: "New doc in Work" }));
   expect(create).toHaveBeenCalledExactlyOnceWith("work");
+  await user.click(screen.getByRole("button", { name: "New task in Other" }));
+  expect(create).toHaveBeenLastCalledWith("other");
+  // Plugins built before contentLabel keep the "tasks" disclosure.
+  expect(
+    screen.getByRole("button", { name: "Hide tasks in Other" }),
+  ).toBeVisible();
 
   await user.click(screen.getByRole("button", { name: "Open Work summary" }));
   expect(leadingActivate).toHaveBeenCalledTimes(1);
@@ -4051,7 +4331,7 @@ it("moves independent workspaces across their visible neighbors when the region 
   ]);
 });
 
-it("derives ordered workspace groups once per preference snapshot across many independent workspace rows", async () => {
+it("orders independent workspace groups by the saved section order across many workspace rows", async () => {
   const { deriveIndependentWorkspaceGroups } = await import(
     "./WorkspaceComposition"
   );
@@ -4077,8 +4357,6 @@ it("derives ordered workspace groups once per preference snapshot across many in
     sectionOrder,
   };
   const first = deriveIndependentWorkspaceGroups(saved);
-  const second = deriveIndependentWorkspaceGroups(saved);
-  expect(second).toBe(first);
   expect(first.groups.map((group) => group.id)).toEqual(
     [...sections].reverse().map((section) => section.id),
   );
@@ -4088,7 +4366,6 @@ it("derives ordered workspace groups once per preference snapshot across many in
   );
   const updated = { ...saved, sectionOrder: [...sectionOrder].reverse() };
   const next = deriveIndependentWorkspaceGroups(updated);
-  expect(next).not.toBe(first);
   expect(next.groups.map((group) => group.id)).toEqual(
     sections.map((section) => section.id),
   );

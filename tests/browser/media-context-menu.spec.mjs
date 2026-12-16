@@ -11,7 +11,7 @@ for (const kind of ["image", "video"]) {
   test(`${kind} menu copies, downloads and opens the gallery`, async ({
     page,
     app,
-  }, testInfo) => {
+  }) => {
     const filename = kind === "image" ? "still.png" : "sample.mp4";
     const path = fileURLToPath(
       new URL(
@@ -196,9 +196,6 @@ for (const kind of ["image", "video"]) {
       const bounds = await menu.boundingBox();
       expect(bounds.x).toBeGreaterThanOrEqual(0);
       expect(bounds.x + bounds.width).toBeLessThanOrEqual(width);
-      await page.screenshot({
-        path: testInfo.outputPath(`${kind}-${mode}.png`),
-      });
       await menu.getByRole("menuitem", { name: `Copy ${kind} URL` }).click();
       await expect(menu).toHaveCount(0);
     }

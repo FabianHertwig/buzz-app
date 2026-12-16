@@ -89,6 +89,8 @@ const categories = Object.freeze([
   { key: "agent", label: "Solo chat completions" },
   { key: OWN_AGENT_MESSAGES, label: "Messages from your agents" },
 ]);
+const builtIn = (category: string) =>
+  categories.some(({ key }) => key === category);
 const FRESH_MS = 120_000;
 export type NotificationSnapshot = Readonly<{
   viewer: string | undefined;
@@ -101,6 +103,8 @@ export type NotificationSnapshot = Readonly<{
   platform: string;
   systemManaged: boolean;
   opensSettings: boolean;
+  /** An alert was dropped because the system denies notifications. */
+  reminder: boolean;
   developmentPaused: boolean;
 }>;
 
@@ -158,6 +162,7 @@ export class NotificationsService extends Service implements Notifications {
       platform: platform.label,
       systemManaged: platform.systemManaged ?? false,
       opensSettings: !!platform.openSettings,
+      reminder: false,
       developmentPaused: import.meta.env.VITE_BUZZ_NOTIFICATIONS_PAUSED === "1",
     });
     ctx.effect(() => {
@@ -400,6 +405,7 @@ export class NotificationsService extends Service implements Notifications {
     }
     return this.permissionRequest ?? Promise.resolve();
   }
+  dismissReminder = () => this.publish({ reminder: false });
   /** Returning to Buzz focuses its window, and that focus re-reads the status. */
   openSettings() {
     void this.platform.openSettings?.().catch(this.reportError);
@@ -588,9 +594,7 @@ export class NotificationsService extends Service implements Notifications {
       "scope" in target && target.scope
         ? target.scope.communityOrigin
         : "local";
-    const source = categories.some((item) => item.key === category)
-      ? "message"
-      : category;
+    const source = builtIn(category) ? "message" : category;
     const key = JSON.stringify([scope, source, input.sourceKey]);
     const now = Date.now();
     this.revalidate();
@@ -657,8 +661,15 @@ export class NotificationsService extends Service implements Notifications {
         // Not yet asked holds the alert for an Allow, and so does a request
         // in flight: macOS reports its unanswered prompt as denied. An alert
         // never asks by itself.
-        if (permission !== "default" && !this.permissionRequest)
+        if (permission !== "default" && !this.permissionRequest) {
           this.pending.delete(item);
+          if (
+            permission === "denied" &&
+            !this.state.reminder &&
+            this.preferences.claimReminder()
+          )
+            this.publish({ reminder: true });
+        }
         return;
       }
       if (item.eligible() !== true) {
@@ -686,7 +697,14 @@ export class NotificationsService extends Service implements Notifications {
             // owns current membership/channel access; admission's
             // selected-session gate must not turn a still-valid prior
             // notification into a dead click.
-            void this.navigation.open(item.target).catch(this.reportError);
+            // A message alert opens ready to reply; plugin targets keep
+            // their destination's default focus.
+            void this.navigation
+              .open(
+                item.target,
+                builtIn(item.category) ? { focus: "composer" } : undefined,
+              )
+              .catch(this.reportError);
           },
           (error) => {
             // Native failure can arrive before `show` resolves. Cancellation is

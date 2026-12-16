@@ -11,6 +11,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createAgentLibrary } from "../agents/library";
 import type { ChannelMessage } from "../relay/contracts";
@@ -41,7 +42,8 @@ vi.mock("./MessageRow", () => ({
     repliedAgents,
     stoppedRequest,
     recordedActivity,
-  }: MessageRowProps) => (
+    branchSummary,
+  }: MessageRowProps & { branchSummary?: ReactNode }) => (
     <article
       data-message-id={row.id}
       data-request={recordedActivity?.requestId}
@@ -58,6 +60,7 @@ vi.mock("./MessageRow", () => ({
       <button type="button" onClick={() => onReply?.(row.id)}>
         Reply to {row.content}
       </button>
+      {branchSummary}
     </article>
   ),
 }));
@@ -838,4 +841,65 @@ it("does not steal focus moved after removal but before queued recovery", async 
   send.focus();
   await act(async () => {});
   expect(send).toHaveFocus();
+});
+
+it("marks only stacked continuations with data-reply-continuation so trailing non-bubble replies keep their spine", () => {
+  const h = setup("first");
+  const agent = "b".repeat(64);
+  const reply = (
+    id: string,
+    extra: Partial<ChannelMessage> = {},
+  ): ChannelMessage => ({
+    ...row(id, "parent"),
+    threadRootId: "root",
+    ...extra,
+  });
+
+  // Same-author public continuation stacks onto the first reply; a trailing
+  // agents-audience reply or relayed reply keeps its own spine target.
+  h.update([
+    row("parent", "root"),
+    reply("first", { createdAt: 10 }),
+    reply("stacked", { createdAt: 11 }),
+    reply("trailing-agent", {
+      authorId: agent,
+      audience: "agents",
+      createdAt: 12,
+    }),
+    reply("trailing-relayed", {
+      createdAt: 13,
+      relayedFrom: {
+        agent,
+        channelId: "other",
+        verified: true,
+        notice: "Relayed",
+      },
+    }),
+  ]);
+  const item = (text: string) => {
+    const li = screen.getByText(text).closest("li");
+    if (!li) throw new Error(`Missing list item for ${text}`);
+    return li;
+  };
+  expect(item("first")).not.toHaveAttribute("data-reply-continuation");
+  expect(item("stacked")).toHaveAttribute("data-reply-continuation", "true");
+  expect(item("trailing-agent")).not.toHaveAttribute("data-reply-continuation");
+  expect(item("trailing-relayed")).not.toHaveAttribute(
+    "data-reply-continuation",
+  );
+
+  // A trailing collapsed activity group (multiple agents-audience steps) also
+  // stays non-continuation so the branch spine connects down to it.
+  h.update([
+    row("parent", "root"),
+    reply("first", { createdAt: 10 }),
+    reply("step-1", { authorId: agent, audience: "agents", createdAt: 11 }),
+    reply("step-2", { authorId: agent, audience: "agents", createdAt: 12 }),
+  ]);
+  const groupButton = screen.getByRole("button", {
+    name: /^Show activity history:/,
+  });
+  expect(groupButton.closest("li")).not.toHaveAttribute(
+    "data-reply-continuation",
+  );
 });

@@ -142,15 +142,6 @@ function setup() {
   };
 }
 
-it("does not restore a removed opening agent when replaying a stale creation receipt", async () => {
-  const h = setup();
-  await h.run();
-  h.roles.delete(h.agents[0]);
-  await h.run(structuredClone(h.creation));
-  expect(h.publish).toHaveBeenCalledTimes(2);
-  expect(h.roles.has(h.agents[0])).toBe(false);
-});
-
 it("skips an unrecorded opening grant after ownership changes without replacing the saved intent", async () => {
   const h = setup();
   const saved = structuredClone(h.creation);

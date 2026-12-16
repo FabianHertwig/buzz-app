@@ -134,6 +134,20 @@ export type Attribute = (
   saved: unknown,
 ) => Promise<GatewayBinding | undefined>;
 
+type Metadata = {
+  models: readonly ClaudeModel[];
+  model: string | undefined;
+  effort: string | undefined;
+};
+type Discovery = {
+  fingerprint: string;
+  result: Promise<Metadata>;
+  process?: ClaudeProcess | undefined;
+  /** Settings changed while it read, so its process was stopped. */
+  superseded?: boolean;
+};
+/** How many times a lookup starts over when settings keep changing under it. */
+const LOOKUPS = 3;
 /** A process `shutdown` can stop and wait for. */
 type Stoppable = Readonly<{ kill(): unknown; exited: Promise<unknown> }>;
 
@@ -157,17 +171,7 @@ export class AgentSessions {
   /** Conversations whose next message the runtime is still preparing. */
   private readonly arriving = new Map<string, number>();
   private readonly opening = new Map<string, Promise<Live | Settled>>();
-  private discovery:
-    | {
-        fingerprint: string;
-        result: Promise<{
-          models: readonly ClaudeModel[];
-          model: string | undefined;
-          effort: string | undefined;
-        }>;
-        process?: ClaudeProcess | undefined;
-      }
-    | undefined;
+  private discovery: Discovery | undefined;
   private disposed = false;
   /** Every process this pool may have started for the agent, from the moment
    * it asked for one until it exits: `shutdown` stops and waits for them all,
@@ -255,10 +259,28 @@ export class AgentSessions {
     };
   }
 
-  /** Read defaults without assigning the shared spare to this agent. */
-  async metadata() {
+  /** Read defaults without assigning the shared spare to this agent. A
+   * lookup that settings changed under reads again with the new ones: its
+   * stopped process answers nothing, which would read as no models at all. */
+  async metadata(): Promise<Metadata> {
+    for (let attempt = 1; ; attempt++) {
+      const discovery = await this.lookup();
+      if (!discovery)
+        return { models: [], model: undefined, effort: undefined };
+      if ("metadata" in discovery) return discovery.metadata;
+      const again = () =>
+        !this.disposed && !!discovery.superseded && attempt < LOOKUPS;
+      try {
+        const metadata = await discovery.result;
+        if (!again()) return metadata;
+      } catch (error) {
+        if (!again()) throw error;
+      }
+    }
+  }
+  private async lookup() {
     const fingerprint = this.options.fingerprint();
-    const read = async (process: ClaudeProcess) => {
+    const read = async (process: ClaudeProcess): Promise<Metadata> => {
       const [models, model, effort] = await Promise.all([
         process.models(),
         process.readModel(),
@@ -271,16 +293,16 @@ export class AgentSessions {
         const metadata = await read(live.process);
         const discovered =
           this.discovery?.fingerprint === fingerprint
-            ? await this.discovery.result
+            ? await this.discovery.result.catch(() => undefined)
             : undefined;
-        return { ...metadata, model: metadata.model ?? discovered?.model };
+        return {
+          metadata: { ...metadata, model: metadata.model ?? discovered?.model },
+        } as const;
       }
-    if (this.disposed)
-      return { models: [], model: undefined, effort: undefined };
-    if (this.discovery?.fingerprint === fingerprint)
-      return this.discovery.result;
+    if (this.disposed) return undefined;
+    if (this.discovery?.fingerprint === fingerprint) return this.discovery;
     this.clearDiscovery();
-    const discovery: NonNullable<AgentSessions["discovery"]> = {
+    const discovery: Discovery = {
       fingerprint,
       result: Promise.resolve().then(async () => {
         const launch = await this.options.launch();
@@ -300,7 +322,10 @@ export class AgentSessions {
         try {
           if (this.disposed || this.discovery !== discovery)
             throw new Error("Claude was stopped");
-          return await read(process);
+          const metadata = await read(process);
+          if (this.disposed || this.discovery !== discovery)
+            throw new Error("Claude was stopped");
+          return metadata;
         } finally {
           await process.kill();
           discovery.process = undefined;
@@ -311,9 +336,10 @@ export class AgentSessions {
     void discovery.result.catch(() => {
       if (this.discovery === discovery) this.discovery = undefined;
     });
-    return discovery.result;
+    return discovery;
   }
   private clearDiscovery() {
+    if (this.discovery) this.discovery.superseded = true;
     void this.discovery?.process?.kill();
     this.discovery = undefined;
   }
@@ -390,6 +416,7 @@ export class AgentSessions {
     }: DeliveryOptions,
     handed: () => void,
   ): Promise<Settled> {
+    let readmitted = 0;
     for (;;) {
       if (this.disposed)
         return { ok: false, error: "Claude was stopped", undelivered: true };
@@ -425,6 +452,15 @@ export class AgentSessions {
         try {
           await admit();
         } catch (error) {
+          // Settings that changed during the check stopped the process it
+          // read. A process that keeps dying on its own settles here instead.
+          if (
+            readmitted++ < LOOKUPS &&
+            (this.live.get(key) !== live ||
+              !live.process.running ||
+              this.stale(key, live, true))
+          )
+            continue;
           return { ok: false, error: message(error), undelivered: true };
         }
       if (attribute && !live.process.busy)

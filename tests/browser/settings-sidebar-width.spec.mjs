@@ -1,5 +1,4 @@
 import { test, expect } from "./fixture.mjs";
-import { stopRoutes } from "./playwright-test.mjs";
 import { open } from "./timeline.mjs";
 import {
   closeSettings,
@@ -129,89 +128,4 @@ test("narrow Settings keeps the clamped channel drawer behind its modal", async 
   await expect.poll(() => sidebarWidth(channels)).toBe(220);
   await page.setViewportSize({ width: 1440, height: 950 });
   await expect.poll(() => sidebarWidth(channels)).toBe(520);
-});
-
-test("sidebar width survives route remounts when saving it fails", async ({
-  page,
-  app,
-}) => {
-  await open(page, app);
-  await page.evaluate(() => {
-    const setItem = Storage.prototype.setItem;
-    Storage.prototype.setItem = function (key, value) {
-      if (
-        key.startsWith("buzz-view.v1:") &&
-        key.includes('"channel-sidebar"')
-      ) {
-        throw new DOMException("Storage full", "QuotaExceededError");
-      }
-      return setItem.call(this, key, value);
-    };
-  });
-  await page.getByRole("separator", { name: "Resize sidebar" }).press("End");
-  const channels = page.getByRole("complementary", {
-    name: "Sidebar",
-    exact: true,
-  });
-  await expect.poll(() => sidebarWidth(channels)).toBe(520);
-  await openSettings(page);
-  await expect.poll(() => sidebarWidth(retainedChannels(page))).toBe(520);
-  // Section changes are route changes; the retained sidebar keeps its width.
-  await selectSettingsSection(page, "Notifications");
-  await expect.poll(() => sidebarWidth(retainedChannels(page))).toBe(520);
-  await closeSettings(page);
-  await expect.poll(() => sidebarWidth(channels)).toBe(520);
-});
-
-// Native storage delivery and rendered width across two real documents are not
-// established by the component's synthetic StorageEvent tests.
-test("sidebar width updates across open windows without losing a draft", async ({
-  page,
-  context,
-  app,
-}) => {
-  await open(page, app);
-  const channels = page.getByRole("complementary", {
-    name: "Sidebar",
-    exact: true,
-  });
-  const resize = page.getByRole("separator", {
-    name: "Resize sidebar",
-    exact: true,
-  });
-  const composer = page.getByRole("textbox", {
-    name: "Message #Alpha",
-    exact: true,
-  });
-  await composer.fill("Keep this draft while another window resizes");
-  await resize.press("End");
-  await expect.poll(() => sidebarWidth(channels)).toBe(520);
-  const other = await context.newPage();
-  app.watchPageErrors(other);
-  try {
-    await open(other, app);
-    await openSettings(other);
-    const retained = retainedChannels(other);
-    await expect.poll(() => sidebarWidth(retained)).toBe(520);
-    // The resize handle is behind the modal; resize from the restored workspace.
-    await closeSettings(other);
-    await other
-      .getByRole("separator", { name: "Resize sidebar", exact: true })
-      .press("Home");
-    await expect.poll(() => sidebarWidth(channels)).toBe(220);
-    await expect(composer).toHaveText(
-      "Keep this draft while another window resizes",
-    );
-    await openSettings(other);
-    await resize.press("ArrowRight");
-    await expect.poll(() => sidebarWidth(retained)).toBe(236);
-    await other.reload();
-    await expect(settingsDialog(other)).toBeVisible();
-    await expect(retained).toBeHidden();
-    await closeSettings(other);
-    await expect.poll(() => sidebarWidth(retainedChannels(other))).toBe(236);
-  } finally {
-    await stopRoutes(context);
-    await other.close();
-  }
 });

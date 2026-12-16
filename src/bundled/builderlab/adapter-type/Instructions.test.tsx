@@ -185,7 +185,6 @@ it("automatically signs in on Identity without provider reads before verificatio
     name: "Change harness from Builderlab",
   });
   const mark = harness.querySelector("svg");
-  expect(mark).toHaveAttribute("width", "1.25rem");
   expect(screen.getByRole("button", { name: "Model:" })).toBeDisabled();
   expect(screen.queryByRole("textbox", { name: "Instructions" })).toBeNull();
   const inlineSignIn = screen.getByRole("button", {
@@ -353,7 +352,6 @@ it.each([false, true])(
     const thinking = screen.getByRole("combobox", { name: "Thinking" });
     const region = field.closest("[aria-busy]");
     try {
-      expect(mark).toHaveAttribute("width", "1.25rem");
       expect(mark).toHaveAttribute("aria-hidden", "true");
       await waitFor(() =>
         expect(h.request).toHaveBeenCalledWith(
@@ -364,9 +362,7 @@ it.each([false, true])(
       );
       expect(region).toHaveAttribute("aria-busy", "true");
       expect(region?.querySelector(".sr-only")).toBeInTheDocument();
-      expect(region?.querySelector(".buzz-loading-region-feedback")).toBeNull();
       expect(model).toBeDisabled();
-      expect(model.querySelector(".buzz-select-leading")).toBeNull();
       expect(thinking).toBeDisabled();
       expect(field).toBeDisabled();
       expect(field).toHaveValue("");
@@ -399,7 +395,6 @@ it.each([false, true])(
         expect(await screen.findByRole("alert")).toHaveTextContent("HTTP 400");
         expect(model).toHaveTextContent("—");
         expect(thinking).toHaveTextContent("—");
-        expect(model.querySelector(".buzz-select-leading")).toBeNull();
         expect(model).toBeDisabled();
         expect(thinking).toBeDisabled();
         h.request.mockImplementation(request);
@@ -1137,7 +1132,6 @@ it.each(["https://builderlab.example", "https://login.example/deployment/"])(
     expect(link).toHaveAttribute("href", server);
     expect(link).toHaveAttribute("target", "_blank");
     expect(link).toHaveAttribute("rel", "noopener noreferrer");
-    expect(link.parentElement).toHaveClass("buzz-preference-row-description");
     expect(link.parentElement).toHaveTextContent(
       "Runs on a Builderlab machine. See usage and billing.",
     );

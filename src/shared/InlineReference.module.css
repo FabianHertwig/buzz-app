@@ -73,6 +73,13 @@ html[data-keyboard-navigation] .link:focus-visible {
   white-space: nowrap;
 }
 
+/* An atomic box, so the first letter follows it directly: WebKit breaks a
+   nowrap line after an inline-block or SVG when an inline closes before the
+   next letter. */
+.lead > [role="img"] {
+  display: inline-block;
+}
+
 /* With an avatar, the pill's leading inset matches its block padding, so the
    avatar sits concentric with the pill's rounded end (chips.css). */
 [data-mention-kind][data-mention-avatar].link {

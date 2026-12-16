@@ -137,7 +137,7 @@ it("falls back to exact table source when their combined cells exceed the reader
 });
 
 it("keeps oversized and deeply nested input as literal source without Markdown parsing", () => {
-  for (const markdown of ["x".repeat(200_000), `${"> ".repeat(1000)}nested`]) {
+  for (const markdown of ["x".repeat(524_289), `${"> ".repeat(1000)}nested`]) {
     const draft = documentEditorDraft(markdown);
     expect(draft.text).toBe(markdown);
     expect(draft.document).toBeUndefined();

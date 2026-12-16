@@ -509,16 +509,12 @@ test("Close all retires mixed active and inactive content visits", async ({
       JSON.stringify({ version: 2, enabled: { "fixture.notes": false } }),
     ),
   );
-  const { openThread, address } = await start(page, app);
+  const { tabs, openThread, address } = await start(page, app);
   const channelVisit = (await address()).entry.id;
   await openThread(0);
   await openThread(1);
   await openGitHub(page, app);
-  const channel = page.getByRole("button", {
-    name: "Manage members of Alpha",
-    exact: true,
-  });
-  await channel.click({ button: "right" });
+  await tabs.first().click({ button: "right" });
   await page
     .getByRole("menuitem", { name: "Close all tabs", exact: true })
     .click();

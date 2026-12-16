@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   adopt,
   approve,
@@ -9,6 +9,7 @@ import {
   digest,
   launch,
   problems,
+  shownValue,
   UNCONFIRMED,
   withPreset,
   type Config,
@@ -26,6 +27,20 @@ describe("problems", () => {
   it("accepts a complete launch", () => {
     expect(problems(base)).toEqual([]);
     expect(problems({ ...base, command: "/opt/My Harness/acp" })).toEqual([]);
+    for (const command of [
+      "C:\\Program Files\\Harness\\acp.exe",
+      "C:/Program Files/Harness/acp.exe",
+      "\\\\server\\share\\My Harness\\acp.cmd",
+    ])
+      expect(problems({ ...base, command })).toEqual([]);
+    for (const workspace of [
+      "C:\\work",
+      "D:/work",
+      "\\\\server\\share",
+      "~\\work",
+      "~",
+    ])
+      expect(problems({ ...base, workspace })).toEqual([]);
   });
 
   it.each([
@@ -34,8 +49,20 @@ describe("problems", () => {
     ["-i", "can't start with `-`"],
     ["FOO=bar", "can't contain `=`"],
     ["npx foo-acp", "Put arguments under Arguments"],
+    ["~\\bin\\acp.exe", "can't start with `~/` or `~\\`"],
+    ["~/bin/acp", "can't start with `~/` or `~\\`"],
+    ["C:tool.exe", "Use a program name or its full path"],
+    ['"C:\\Program Files\\Harness\\acp.exe"', "Remove the quotes"],
+    ['"C:\\Tools\\acp.exe"', "Remove the quotes"],
+    ["'C:\\Tools\\acp.exe'", "Remove the quotes"],
   ])("rejects the command %j", (command, message) => {
     expect(problems({ ...base, command })[0]).toContain(message);
+  });
+
+  it("rejects `PATH` set twice in different cases", () => {
+    expect(problems({ ...base, env: { PATH: "/a", Path: "/b" } })).toContain(
+      "`PATH` is set more than once.",
+    );
   });
 
   it.each([
@@ -49,14 +76,46 @@ describe("problems", () => {
     );
   });
 
-  it.each(["relative/folder", "./here", "~user/x"])(
-    "rejects the workspace %j",
-    (workspace) => {
-      expect(problems({ ...base, workspace })).toContain(
-        "The workspace must be an absolute path or start with `~/`.",
+  it.each([
+    "relative/folder",
+    "./here",
+    "~user/x",
+    "work\\here",
+    "C:work",
+    "\\\\server",
+    "\\\\server\\",
+  ])("rejects the workspace %j", (workspace) => {
+    expect(problems({ ...base, workspace })).toContain(
+      "The workspace must be an absolute path or start with `~/`.",
+    );
+  });
+
+  it("rejects a colon in a bare command on Windows only", () => {
+    const bad = "Use a program name or its full path.";
+    expect(problems({ ...base, command: "foo:bar" })).not.toContain(bad);
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+    try {
+      for (const command of ["foo:bar", "tool.exe:stream"])
+        expect(problems({ ...base, command })).toContain(bad);
+      expect(problems({ ...base, command: "C:\\Tools\\x.exe" })).not.toContain(
+        bad,
       );
-    },
-  );
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("rejects a workspace with no drive on Windows only", () => {
+    const bad = "The workspace must be an absolute path or start with `~/`.";
+    expect(problems({ ...base, workspace: "/work" })).not.toContain(bad);
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+    try {
+      expect(problems({ ...base, workspace: "/work" })).toContain(bad);
+      expect(problems({ ...base, workspace: "C:\\work" })).not.toContain(bad);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
 
   it.each([["acp", ""], ["a\nb"]])("rejects the args %j", (...args) => {
     expect(problems({ ...base, args })).toContain(
@@ -194,5 +253,13 @@ describe("carry and adopt", () => {
     });
     expect(await launch(adopted)).toEqual({ error: UNCONFIRMED });
     expect("launch" in (await launch(await approve(adopted)))).toBe(true);
+  });
+});
+
+describe("shownValue", () => {
+  it("shows PATH however Windows spells it, and nothing else", () => {
+    expect(shownValue("PATH", "/opt/bin")).toBe("/opt/bin");
+    expect(shownValue("Path", "C:\\bin")).toBe("C:\\bin");
+    expect(shownValue("API_KEY", "secret")).toBeUndefined();
   });
 });

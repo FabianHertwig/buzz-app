@@ -16,7 +16,9 @@ import {
 } from "../../features/agents/activity-transcript";
 import { type AgentKey, pubkeyOf } from "../../features/agents/membership";
 import { withLatest } from "../../features/agents/TranscriptPanel";
-import { ownerReads } from "../../features/agents/reads";
+import { ownerReads, readyAgentReads } from "../../features/agents/reads";
+import { eventDto } from "../../features/relay/events";
+import { keypair, signed } from "../../features/relay/testing";
 import { fileStore, localStore } from "../../features/agents/state";
 import {
   PROMPTS_BUDGET,
@@ -61,6 +63,7 @@ import {
   TOP_LEVEL_PROMPT,
 } from "../../buzz-mcp/prompt";
 import { ClaudeRuntime, config, DEFAULT_CONFIG, modelName } from "./runtime";
+import { formatClaudeTurnError } from "./turn-errors";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
 import {
   AgentSessions,
@@ -163,6 +166,8 @@ function setup(
     nativeTail?: string;
     /** Each Claude process's own settings env. */
     env?: Record<string, string>;
+    /** The agent's reads once its community is ready. */
+    readyReads?: ConstructorParameters<typeof ClaudeRuntime>[13];
     /** The agent's route for a session control. */
     gatewayRoute?: ConstructorParameters<typeof ClaudeRuntime>[14];
     resolveDirectory?: Host["resolveDirectory"];
@@ -365,7 +370,7 @@ function setup(
     undefined,
     undefined,
     undefined,
-    undefined,
+    options.readyReads,
     options.gatewayRoute,
   );
   const published: { kind: number; content: string; tags: string[][] }[] = [];
@@ -1145,50 +1150,6 @@ it("tells a turn a reload stopped to carry on where it left off", async () => {
   expect(prompt).toContain(RESUMED_PROMPT);
 });
 
-it("ends a turn's prompt with the notes plugins left for it in its channel", async () => {
-  const mention = message("2", "@Claude go on", {
-    tags: [
-      ["h", channel],
-      ["p", self],
-    ],
-  });
-  const { deliver, claudes, agent } = setup([mention]);
-  const notes = vi.fn((at: string) =>
-    at === channel ? ["(I interrupted your reply)"] : [],
-  );
-  await deliver({ type: "mention", event: mention }, {
-    agent: { ...agent, notes },
-  } as unknown as Partial<Delivery>);
-  await flush(10);
-  const prompt =
-    claudes().find((process) => process.prompts.length)?.prompts[0] ?? "";
-  expect(prompt).toMatch(/\n\n\(I interrupted your reply\)\n\n<attention>/);
-  expect(notes).toHaveBeenCalledOnce();
-  expect(notes).toHaveBeenCalledWith(channel, mention.id);
-});
-
-it("ends every turn's prompt with plugins' instructions, before the attention note", async () => {
-  const mention = message("2", "@Claude go on", {
-    tags: [
-      ["h", channel],
-      ["p", self],
-    ],
-  });
-  const { deliver, claudes, agent } = setup([mention]);
-  Object.assign(agent, {
-    instructions: () => [
-      { plugin: "acme.dibs", text: "Run dibs_check before a fix." },
-    ],
-  });
-  await deliver({ type: "mention", event: mention });
-  await flush(10);
-  const prompt =
-    claudes().find((process) => process.prompts.length)?.prompts[0] ?? "";
-  expect(prompt).toMatch(
-    /\n\n<plugin-instructions plugin="acme\.dibs">\nRun dibs_check before a fix\.\n<\/plugin-instructions>\n\n<attention>/,
-  );
-});
-
 it("ends a turn's prompt with its conversation's instructions, after plugins'", async () => {
   const mention = message("2", "@Claude go on", {
     tags: [
@@ -1329,6 +1290,7 @@ it("hands a turn the notes plugins left while it was being prepared", async () =
   const prompt =
     claudes().find((process) => process.prompts.length)?.prompts[0] ?? "";
   expect(prompt).toMatch(/\n\n\(I interrupted your reply\)\n\n<attention>/);
+  expect(notes).toHaveBeenCalledWith(channel, "d".repeat(64));
   expect(pending).toEqual({
     [channel]: [],
     elsewhere: ["(not for this turn)"],
@@ -1365,14 +1327,26 @@ it("discovers models and effort without a turn or retaining a per-agent spare", 
     expect(await runtime.models(self)).toEqual({
       current: "opus",
       models: [
-        { id: "opus", label: "Opus 5.5", efforts: EFFORTS, effort: "high" },
+        {
+          id: "opus",
+          label: "Opus 5.5",
+          resolvedModel: "claude-opus-5-5",
+          efforts: EFFORTS,
+          effort: "high",
+        },
         {
           id: "haiku",
           label: "Haiku 5.5",
+          resolvedModel: "claude-haiku-5-5",
           efforts: [EFFORTS[0], EFFORTS[2]],
           effort: "high",
         },
-        { id: "legacy", label: "Legacy 1", efforts: [] },
+        {
+          id: "legacy",
+          label: "Legacy 1",
+          resolvedModel: "claude-legacy-1",
+          efforts: [],
+        },
       ],
     });
     expect(claudes().filter((process) => !process.killed)).toHaveLength(1);
@@ -1477,7 +1451,7 @@ it("refuses a synced effort its model lacks, but lets a busy turn take a steer",
   expect(prompts()).toBe(2);
   runtime.dispose();
 });
-it("keeps steering a busy turn's effort through a follow-up without a pick", async () => {
+it("steers follow-ups into a busy turn, with or without their own effort", async () => {
   const root = message("2", "@Claude hi", {
     tags: [
       ["h", channel],
@@ -1513,45 +1487,9 @@ it("keeps steering a busy turn's effort through a follow-up without a pick", asy
   await run(reply("3"));
   await flush(10);
   expect(prompts()).toBe(2);
-  await run(reply("4"), "high");
+  await run(reply("4"), "low");
   await flush(10);
   expect(prompts()).toBe(3);
-  expect(claudes()).toHaveLength(1);
-  runtime.dispose();
-});
-it("steers a follow-up's own effort into a busy turn", async () => {
-  const root = message("2", "@Claude hi", {
-    tags: [
-      ["h", channel],
-      ["p", self],
-    ],
-  });
-  const reply = message("3", "@Claude lower", {
-    tags: [
-      ["h", channel],
-      ["e", root.id, "", "reply"],
-      ["p", self],
-    ],
-  });
-  const { runtime, claudes, agent } = setup([root, reply], { hold: true });
-  const run = (event: typeof root, effort: string) =>
-    runtime.run({
-      trigger: { type: "mention", event },
-      channelId: channel,
-      agent,
-      config: DEFAULT_CONFIG,
-      effort,
-      signal: new AbortController().signal,
-      workingUntil: () => {},
-    } as unknown as Delivery);
-  const prompts = () =>
-    claudes().reduce((sum, process) => sum + process.prompts.length, 0);
-  await run(root, "high");
-  await flush(10);
-  expect(prompts()).toBe(1);
-  await run(reply, "low");
-  await flush(10);
-  expect(prompts()).toBe(2);
   expect(claudes()).toHaveLength(1);
   runtime.dispose();
 });
@@ -1674,6 +1612,32 @@ it("refuses a watch's standalone turn on a synced effort its model lacks", async
   expect(prompt).not.toHaveBeenCalled();
   await expect(turn()).resolves.toMatchObject({ ok: true });
   expect(claudes().some((process) => process.prompts.length)).toBe(true);
+  runtime.dispose();
+});
+it("checks a watch's synced effort against a model synced during the check", async () => {
+  let start!: () => void;
+  const starting = new Promise<void>((resolve) => {
+    start = resolve;
+  });
+  const { runtime, claudes, agent } = setup([], { starting });
+  const haiku = { ...DEFAULT_CONFIG, model: "haiku", effort: "medium" };
+  const opus = { ...haiku, model: "opus" };
+  runtime.sync([{ key: self, pubkey: self, config: haiku } as Agent]);
+  const prompt = vi.fn(() => "check the build");
+  const turn = runtime.runOnce({
+    delivery: { agent, config: haiku, synced: { effort: "medium" } },
+    key: "watch",
+    signal: new AbortController().signal,
+    prompt,
+  } as unknown as Parameters<typeof runtime.runOnce>[0]);
+  // The lookup's process is starting when the owner picks another model.
+  await flush(10);
+  runtime.sync([{ key: self, pubkey: self, config: opus } as Agent]);
+  start();
+  await expect(turn).resolves.toMatchObject({ ok: true });
+  expect(prompt).toHaveBeenCalled();
+  const ran = claudes().find((process) => process.prompts.length);
+  expect(ran?.models).toEqual([expect.stringContaining("opus")]);
   runtime.dispose();
 });
 it("puts the agent's teams in its system prompt, resuming idle sessions when they change", async () => {
@@ -2638,6 +2602,14 @@ it("says so in the thread when a turn fails", async () => {
     ],
   });
   const { runtime, deliver, published, claudes, workingUntil } = setup();
+  // As the plugin words credential failures, for the person's own setup.
+  const settings = "buzz://settings?section=agents";
+  runtime.explain = (error) =>
+    formatClaudeTurnError(error, {
+      settings,
+      recovery: { mode: "own-setup", savedKey: false },
+      refusedByBuzz: () => false,
+    });
   runtime.sync([{ key: self, pubkey: self, config: DEFAULT_CONFIG } as Agent]);
   await flush(10);
   const [spare] = claudes();
@@ -2653,17 +2625,18 @@ it("says so in the thread when a turn fails", async () => {
   void Promise.resolve(done).then(() => (settled = true));
   await flush(10);
   expect(settled).toBe(false);
-  spare.exit(1, "Error: Invalid API key\n");
+  // A sign-in that ran out, which setup's check of it does not notice.
+  const expired =
+    "Failed to authenticate: OAuth session expired and could not be refreshed";
+  spare.exit(1, `${expired}\n`);
   await flush(10);
   expect(settled).toBe(true);
-  await expect(done).resolves.toMatchObject({
-    ok: false,
-    error: "Error: Invalid API key",
-  });
+  await expect(done).resolves.toMatchObject({ ok: false, error: expired });
   const report = published.find((event) => event.kind === 9);
-  expect(report?.content).toBe(
-    "⚠️ I couldn't finish that: Error: Invalid API key",
-  );
+  // Where to fix it, then Claude's words, once.
+  expect(report?.content).toContain(`[Settings](${settings})`);
+  expect(report?.content).toMatch(/\n\nClaude said:\n> .*$/);
+  expect(report?.content.split(expired)).toHaveLength(2);
   expect(report?.tags).toEqual([
     ["h", channel],
     ["e", mention.id, "", "reply"],
@@ -3251,30 +3224,6 @@ it("records a one-off turn's session as the agent's, for its usage", async () =>
   expect(prompts.sessions().map(({ id }) => id)).not.toContain(session);
   expect(runtime.sessionPlaces(self, "~/.buzz")).toEqual([
     { place: "~/.buzz", saved: [], standalone: [session] },
-  ]);
-});
-
-it("tells which timer a one-off turn's session was started for, and no other session's", async () => {
-  const { deliver, claudes, runtime } = setup();
-  runtime.usageOn = () => true;
-  await deliver(timer("daily", "ops"));
-  await flush(10);
-  const claude = claudes().find((process) => process.prompts.length);
-  const args = claude?.options.args ?? [];
-  const session = args[args.indexOf("--session-id") + 1] ?? "";
-  const usage = (id: string) => ({
-    id,
-    revision: id,
-    gaps: [],
-    startedAt: 1,
-    lastAt: 2,
-    observations: [],
-  });
-  await expect(
-    runtime.withWakes(self, [usage(session), usage("a conversation's")]),
-  ).resolves.toEqual([
-    { ...usage(session), wake: "timer/daily", revision: expect.any(String) },
-    usage("a conversation's"),
   ]);
 });
 
@@ -6851,4 +6800,56 @@ it("starts the next turn in a new process when the agent's MCP list changes", as
     ["00000000000000A1"],
     undefined,
   ]);
+});
+
+it("runs a workflow turn on a session signed in as the agent itself", async () => {
+  const signer = keypair();
+  let open!: () => void;
+  const ready = new Promise<void>((resolve) => (open = resolve));
+  const own = {
+    snapshot: () => ({
+      status: "ready",
+      session: { ...f.session, workflowAuthority: signer.pubkey },
+      viewer: self,
+      origin: "https://agent.example",
+      scope: `https://agent.example:${self}`,
+    }),
+    subscribe: () => () => {},
+  } as unknown as RelayData;
+  const f = setup([], {
+    readyReads: async (
+      agent: Readonly<{ owner: string; pubkey: string }>,
+      signal: AbortSignal,
+      channelId?: string,
+    ) => {
+      await ready;
+      return readyAgentReads(
+        own,
+        { ...agent, relay: "wss://agent.example" },
+        signal,
+        channelId,
+      );
+    },
+  });
+  const event = eventDto(
+    signed(signer, {
+      kind: 9,
+      content: "@Claude workflow",
+      tags: [
+        ["h", channel],
+        ["p", self],
+        ["buzz:workflow", "true"],
+        ["buzz:workflow-owner", alice],
+        ["buzz:workflow-mention", self],
+      ],
+    }),
+  ) as RelayEvent;
+  const turn = f.deliver({ type: "mention", event });
+  await flush(10);
+  // No turn starts until the agent's own session is ready.
+  expect(f.claudes().some((process) => process.prompts.length)).toBe(false);
+  open();
+  await turn;
+  await flush(10);
+  expect(f.claudes().some((process) => process.prompts.length)).toBe(true);
 });

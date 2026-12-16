@@ -142,14 +142,10 @@ it("shows CommonMark soft breaks as spaces in rich mode", () => {
   ).toBe("First Second");
 });
 
-it("omits Spoiler from the document formatting controls", () => {
-  mount();
-  expect(screen.queryByRole("button", { name: "Spoiler" })).toBeNull();
-});
-
 it("ignores document spoiler commands while retaining literal pipe source", () => {
   const value = "Keep ||literal|| source";
   const h = mount({}, { initialValue: value });
+  expect(screen.queryByRole("button", { name: "Spoiler" })).toBeNull();
   const input = screen.getByRole("textbox", {
     name: "Document body",
   }) as ComposerInputElement;
@@ -204,8 +200,8 @@ it.each([15999, 16001])(
 );
 
 it("caps rich edits at the decoder ceiling while preserving the source budget", () => {
-  const body = "x".repeat(99_990);
-  const h = mount({ maxLength: 120_000 }, { initialValue: `**${body}**` });
+  const body = "x".repeat(262_134);
+  const h = mount({ maxLength: 300_000 }, { initialValue: `**${body}**` });
   const input = screen.getByRole("textbox", {
     name: "Document body",
   }) as ComposerInputElement;
@@ -220,11 +216,31 @@ it("caps rich edits at the decoder ceiling while preserving the source budget", 
   expect(h.change).toHaveBeenLastCalledWith(accepted);
   act(() => input.insertText("!"));
   expect(h.change).toHaveBeenCalledTimes(1);
-  h.rerender({ maxLength: 120_000, source: true });
+  h.rerender({ maxLength: 300_000, source: true });
   const source = screen.getByRole("textbox", { name: "Markdown" });
   expect(source).toHaveValue(accepted);
   fireEvent.change(source, { target: { value: `${accepted}\n\nRaw source` } });
   expect(h.change).toHaveBeenLastCalledWith(`${accepted}\n\nRaw source`);
+});
+
+it("lists every whole paragraph or line a document selection touches", () => {
+  const h = mount({}, { initialValue: "Alpha one\\\nBeta two\n\nGamma" });
+  const input = screen.getByRole("textbox", {
+    name: "Document body",
+  }) as ComposerInputElement;
+  act(() => {
+    input.focus();
+    input.setSelectionRange(3, 21);
+    input.toggleFormat("bullet_list");
+  });
+  expect(h.change).toHaveBeenLastCalledWith("- Alpha one\n- Beta two\n- Gamma");
+  act(() => {
+    input.setSelectionRange(12, 13);
+    input.toggleFormat("bullet_list");
+  });
+  expect(h.change).toHaveBeenLastCalledWith(
+    "- Alpha one\n\nBeta two\n\n- Gamma",
+  );
 });
 
 it("keeps quoted paragraphs when editing outside their quote", () => {

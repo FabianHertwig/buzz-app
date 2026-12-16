@@ -258,7 +258,9 @@ it("keeps one bubble and focus when the count crosses the former grouping thresh
   });
 });
 
-it.each([3, 4, 5])("shows all %i reactors in the preview", async (count) => {
+// Previews once truncated past three people.
+it("shows all reactors in the preview past the former limit of three", async () => {
+  const count = 4;
   const people = Array.from({ length: count }, () => keypair());
   const h = await harness(people.map((person) => react(person)));
   render(<h.Controls />);

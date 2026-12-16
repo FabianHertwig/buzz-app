@@ -5,7 +5,7 @@ test.use({ historyCounts: { alpha: 1, beta: 0 } });
 test("completion menu stays reachable in the production channel layout", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.goto(app.origin);
   await openPage(page, "Messages");
   const input = page.getByRole("textbox", {
@@ -32,9 +32,6 @@ test("completion menu stays reachable in the production channel layout", async (
         }),
       )
       .toBe(true);
-    await page.screenshot({
-      path: testInfo.outputPath(`completion-${width}x${height}.png`),
-    });
     await option.click();
     await expect(input).toBeFocused();
     await expect(input).not.toHaveJSProperty("value", ":sm");

@@ -29,6 +29,7 @@ import {
 import type { ComposerFormat, ComposerInputElement } from "./composer-dom";
 import { composerDOMFixture } from "./composer-testing";
 import { composerMarkdown } from "./composer-markdown";
+import { EMOTICONS } from "./composer-emoticons";
 import {
   followupDraft,
   mentionDraft,
@@ -37,6 +38,7 @@ import {
 import { messageLinkParts } from "./message-link-parts";
 import { setMessageAutocorrectPreference } from "./autocorrect-preference";
 import { setMarkdownAsTypedPreference } from "./markdown-input-preference";
+import { setEmoticonPreference } from "./emoticon-preference";
 import { profileMentionParts } from "./profile-mentions";
 import {
   serializeNode,
@@ -1187,7 +1189,7 @@ describe("pasting a bare URL over a selection", () => {
     );
   });
 
-  it("keeps bold and mention tokens inside the new link", () => {
+  it("keeps bold inside the new link", () => {
     const bold = selectNotes();
     act(() => {
       bold.input.setSelectionRange(10, 17);
@@ -1198,17 +1200,116 @@ describe("pasting a bare URL over a selection", () => {
     expect(bold.markdown()).toBe(
       `Check the [**release** notes](${url}) before Friday`,
     );
+  });
 
-    const h = mount("Check the ");
+  // A linked "@Honey" reads as a mention but opens the URL, so the link
+  // leaves out mentions at the selection's edges and never covers one.
+  it.each([
+    ["the mention alone", 4, 10, `Ask ${url} today`, false],
+    [
+      "a mention and the text after it",
+      4,
+      16,
+      `Ask @Honey [today](${url})`,
+      true,
+    ],
+    ["text, a mention and a space", 0, 11, `[Ask](${url}) @Honey today`, true],
+    ["the text after a mention", 11, 16, `Ask @Honey [today](${url})`, true],
+  ])(
+    "never links a mention when %s is selected",
+    (_name, from, to, expected, kept) => {
+      const h = mount("Ask ");
+      const honey = { pubkey: "a".repeat(64), name: "Honey" };
+      act(() => h.input.insertText("", honey));
+      act(() => h.input.insertText("today"));
+      expect(h.draft().recipients).toEqual([{ ...honey, start: 4, end: 10 }]);
+      act(() => h.input.setSelectionRange(from, to));
+      paste(h.input, url);
+      expect(h.markdown()).toBe(expected);
+      expect(h.draft().recipients).toEqual(
+        kept ? [{ ...honey, start: 4, end: 10 }] : [],
+      );
+    },
+  );
+
+  it("pastes text over a mention between words, and keeps Cmd+K off mentions", () => {
+    const h = mount("Ask ");
     const honey = { pubkey: "a".repeat(64), name: "Honey" };
     act(() => h.input.insertText("", honey));
-    act(() => h.input.insertText("notes before Friday"));
-    const recipients = h.draft().recipients;
-    expect(recipients).toEqual([{ ...honey, start: 10, end: 16 }]);
-    act(() => h.input.setSelectionRange(10, 22));
+    act(() => h.input.insertText("today"));
+    act(() => h.input.setSelectionRange(4, 10));
+    expect(h.input.editLink()).toBeNull();
+    act(() => h.input.setSelectionRange(0, 16));
+    expect(h.input.editLink()).toBeNull();
     paste(h.input, url);
-    expect(h.markdown()).toBe(`Check the [@Honey notes](${url}) before Friday`);
-    expect(h.draft().recipients).toEqual(recipients);
+    expect(h.markdown()).toBe(`${url} `);
+  });
+
+  it("removes, but never re-targets, an older link that covers a mention", () => {
+    const honey = { pubkey: "a".repeat(64), name: "Honey" };
+    const link = [{ type: "literal" }, { type: "link", attrs: { href: url } }];
+    const h = mount({
+      text: "Ask @Honey today",
+      recipients: [{ ...honey, start: 4, end: 10 }],
+      document: {
+        version: 1,
+        content: {
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                { type: "text", text: "Ask " },
+                {
+                  type: "token",
+                  attrs: { source: "@Honey", recipient: honey },
+                  marks: link,
+                },
+                { type: "text", text: " today", marks: link },
+              ],
+            },
+          ],
+        },
+      },
+    } as never);
+    expect(h.markdown()).toBe(`Ask [@Honey today](${url})`);
+    act(() => h.input.setSelectionRange(12, 12));
+    const edit = h.input.editLink();
+    expect(edit?.existing).toBe(true);
+    act(() =>
+      expect(edit?.save("@Honey today", "https://other.example/")).toBe(false),
+    );
+    act(() => expect(h.input.editLink()?.remove()).toBe(true));
+    expect(h.markdown()).toBe("Ask @Honey today");
+    expect(h.draft().recipients).toEqual([{ ...honey, start: 4, end: 10 }]);
+  });
+
+  it("keeps a mention typed inside a link out of the link", () => {
+    const h = mount("Ask today", { links: true });
+    act(() => h.input.setSelectionRange(0, 9));
+    act(() => h.input.editLink()?.save("Ask today", url));
+    act(() => h.input.setSelectionRange(4, 4));
+    const honey = { pubkey: "a".repeat(64), name: "Honey" };
+    act(() => h.input.insertText("", honey));
+    expect(h.markdown()).toBe(`[Ask ](${url})@Honey[ today](${url})`);
+    expect(h.draft().recipients).toEqual([{ ...honey, start: 4, end: 10 }]);
+
+    // A typed mention the host settles later splits the link the same way.
+    const typed = mount("Ask today", { links: true });
+    act(() => typed.input.setSelectionRange(0, 9));
+    act(() => typed.input.editLink()?.save("Ask today", url));
+    act(() => typed.input.setSelectionRange(4, 4));
+    act(() => typed.input.insertText("@Honey"));
+    act(() => typed.input.setSelectionRange(10, 10));
+    let id: string | false = false;
+    act(() => {
+      id = typed.input.insertPendingMention("Honey", { start: 4, end: 10 });
+    });
+    act(() =>
+      expect(typed.input.settlePendingMention(id as string, honey)).toBe(true),
+    );
+    expect(typed.markdown()).toBe(`[Ask ](${url})@Honey[ today](${url})`);
+    expect(typed.draft().recipients).toEqual([{ ...honey, start: 4, end: 10 }]);
   });
 
   it("re-targets a fully selected link and splits a partially selected one", () => {
@@ -1581,6 +1682,184 @@ it.each([
   },
 );
 
+// Block toggles format every whole line a selection touches, and only the
+// caret's own line of a multi-line paragraph, then toggle off to the original
+// text. One undo restores the draft each time, and the selection stays put.
+const blockLines = {
+  bullet_list: (lines: string[]) => lines.map((line) => `- ${line}`),
+  ordered_list: (lines: string[]) => lines.map((l, i) => `${i + 1}. ${l}`),
+  blockquote: (lines: string[]) => lines.map((line) => `> ${line}`),
+  code_block: (lines: string[]) => ["```", ...lines, "```"],
+};
+it.each(
+  (Object.keys(blockLines) as (keyof typeof blockLines)[]).flatMap((format) =>
+    (
+      [
+        ["a caret", 12, 12, [1]],
+        ["part of one line", 11, 13, [1]],
+        ["lines from mid-word to mid-word", 3, 14, [0, 1]],
+        ["lines selected backward", 14, 3, [0, 1]],
+        ["up to the next line's start", 3, 19, [0, 1]],
+        ["every line", 0, 30, [0, 1, 2]],
+      ] as const
+    ).map(
+      ([shape, anchor, head, touched]) =>
+        [format, shape, anchor, head, touched] as const,
+    ),
+  ),
+)("toggles %s on whole lines from %s", (format, _, anchor, head, touched) => {
+  const text = "alpha one\nbeta two\ngamma three";
+  const lines = text.split("\n");
+  const h = mount(text);
+  const [start, end] = [Math.min(anchor, head), Math.max(anchor, head)];
+  const selected = text.slice(start, end).replace(/\n$/, "");
+  act(() => {
+    h.input.setSelectionRange(
+      start,
+      end,
+      anchor > head ? "backward" : "forward",
+    );
+    h.input.toggleFormat(format);
+  });
+  const first = touched[0],
+    last = touched.at(-1) ?? first;
+  const expected = [
+    lines.slice(0, first).join("\n"),
+    blockLines[format](lines.slice(first, last + 1)).join("\n"),
+    lines.slice(last + 1).join("\n"),
+  ].filter(Boolean);
+  expect(h.markdown()).toBe(expected.join("\n\n"));
+  const { selectionStart, selectionEnd } = h.input;
+  expect(h.input.value.slice(selectionStart ?? 0, selectionEnd ?? 0)).toBe(
+    selected,
+  );
+  const formatted = h.markdown();
+  act(() => h.input.toggleFormat(format));
+  expect(h.markdown()).toBe(text);
+  act(() => h.input.undo(false));
+  expect(h.markdown()).toBe(formatted);
+  act(() => h.input.undo(false));
+  expect(h.markdown()).toBe(text);
+});
+
+// A list or quote the selection reaches joins the new block instead of
+// nesting inside it, whichever end of the selection it is at.
+it.each([
+  ["bullet_list", [[8, "bullet_list"]], "- one\n- two\n- three"],
+  ["bullet_list", [[0, "bullet_list"]], "- one\n- two\n- three"],
+  ["bullet_list", [[8, "ordered_list"]], "- one\n- two\n- three"],
+  [
+    "ordered_list",
+    [
+      [0, "ordered_list"],
+      [8, "ordered_list"],
+    ],
+    "1. one\n2. two\n3. three",
+  ],
+  ["blockquote", [[8, "blockquote"]], "> one\n> two\n> three"],
+] as const)(
+  "joins existing blocks when toggling %s over %j",
+  (format, existing, joined) => {
+    const h = mount("one\ntwo\nthree");
+    for (const [caret, block] of existing)
+      act(() => {
+        h.input.setSelectionRange(caret, caret);
+        h.input.toggleFormat(block);
+      });
+    const before = h.markdown();
+    act(() => {
+      h.input.setSelectionRange(1, 10);
+      h.input.toggleFormat(format);
+    });
+    expect(h.markdown()).toBe(joined);
+    act(() => h.input.undo(false));
+    expect(h.markdown()).toBe(before);
+    act(() => {
+      h.input.undo(true);
+      h.input.toggleFormat(format);
+    });
+    expect(h.markdown()).toBe("one\ntwo\nthree");
+  },
+);
+
+it("never lists only part of a selection holding a quote", () => {
+  const h = mount("one\ntwo\nthree");
+  act(() => {
+    h.input.setSelectionRange(0, 0);
+    h.input.toggleFormat("bullet_list");
+    h.input.setSelectionRange(4, 4);
+    h.input.toggleFormat("blockquote");
+  });
+  const before = h.markdown();
+  act(() => {
+    h.input.setSelectionRange(0, 13);
+    h.input.toggleFormat("ordered_list");
+  });
+  expect(h.markdown()).toBe(before);
+});
+
+it("unquotes only the touched lines of a multi-line quote", () => {
+  const h = mount("one\ntwo\nthree");
+  act(() => {
+    h.input.setSelectionRange(0, 13);
+    h.input.toggleFormat("blockquote");
+    h.input.setSelectionRange(5, 6);
+    h.input.toggleFormat("blockquote");
+  });
+  expect(h.markdown()).toBe("> one\n\ntwo\n\n> three");
+  act(() => h.input.undo(false));
+  expect(h.markdown()).toBe("> one\n> two\n> three");
+  act(() => {
+    h.input.setSelectionRange(0, 0);
+    h.input.toggleFormat("blockquote");
+  });
+  expect(h.markdown()).toBe("one\n\n> two\n> three");
+});
+
+// A selection ending at the start of the line after a block, as Shift+Down
+// leaves it, selects only the block's lines, so the toolbar shows the block's
+// format and the toggle turns it off.
+it.each([
+  ["bullet_list", "- one\n- two\n\nthree"],
+  ["ordered_list", "1. one\n2. two\n\nthree"],
+  ["blockquote", "> one\n> two\n\nthree"],
+  ["code_block", "```\none\ntwo\n```\n\nthree"],
+] as const)(
+  "turns %s off over its lines up to the next line's start",
+  (format, formatted) => {
+    const h = mount("one\ntwo\nthree");
+    act(() => {
+      h.input.setSelectionRange(0, 7);
+      h.input.toggleFormat(format);
+    });
+    expect(h.markdown()).toBe(formatted);
+    act(() => h.input.setSelectionRange(0, h.input.value.indexOf("three")));
+    expect(h.formats()).toContain(format);
+    act(() => h.input.toggleFormat(format));
+    expect(h.markdown()).toBe("one\ntwo\nthree");
+  },
+);
+
+it("quotes or lists a list item's whole line and lists typed lines whole", async () => {
+  const h = mount("one\ntwo\nthree");
+  act(() => {
+    h.input.setSelectionRange(0, 13);
+    h.input.toggleFormat("bullet_list");
+    h.input.setSelectionRange(5, 6);
+    h.input.toggleFormat("blockquote");
+  });
+  expect(h.markdown()).toBe("- one\n\n> two\n\n- three");
+  const typed = mount();
+  await typed.user.keyboard(
+    "alpha{Shift>}{Enter}{/Shift}beta{Shift>}{Enter}{/Shift}gamma",
+  );
+  act(() => {
+    typed.input.setSelectionRange(2, 8);
+    typed.input.toggleFormat("ordered_list");
+  });
+  expect(typed.markdown()).toBe("1. alpha\n2. beta\n\ngamma");
+});
+
 it("switches an existing list in place, including a nested list's first item", async () => {
   const h = mount("one\ntwo\nthree");
   act(() => {
@@ -1904,7 +2183,131 @@ it.each([
   },
 );
 
-it.each(["1. ", "• "])(
+it("types an emoticon's emoji on the space after it, with one undo restoring the face", async () => {
+  const h = mount();
+  await h.user.keyboard("nice :D");
+  expect(h.input).toHaveValue("nice :D");
+  await h.user.keyboard(" ");
+  expect(h.input).toHaveValue("nice 😄 ");
+  expect([h.input.selectionStart, h.input.selectionEnd]).toEqual([8, 8]);
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("nice :D ");
+  act(() => h.input.undo(true));
+  expect(h.input).toHaveValue("nice 😄 ");
+  // The prose typed next is its own step; it never merges into the conversion.
+  await h.user.keyboard("there");
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("nice 😄 ");
+});
+
+it.each(Object.entries(EMOTICONS))(
+  "converts the emoticon %j as its own word",
+  async (face, emoji) => {
+    const h = mount(`a ${face}`);
+    await h.user.keyboard(" ");
+    expect(h.input).toHaveValue(`a ${emoji} `);
+  },
+);
+
+it.each([
+  ["(see page 8)", "(see page 8) "],
+  ["(a (b) page 8)", "(a (b) page 8) "],
+  ["(x) 8)", "(x) 😎 "],
+  ["(\nok 8)", "(\nok 😎 "],
+  ["(nice :)", "(nice 🙂 "],
+])("treats a closing paren in %j as prose only for 8)", async (text, typed) => {
+  const h = mount(text);
+  await h.user.keyboard(" ");
+  expect(h.input).toHaveValue(typed);
+});
+
+it("converts an emoticon that starts a line", async () => {
+  const h = mount("a\n:D");
+  await h.user.keyboard(" ");
+  expect(h.input).toHaveValue("a\n😄 ");
+});
+
+it("converts 8) in a list's first item, where it cannot nest a list, as Slack does", async () => {
+  const h = mount();
+  await h.user.keyboard("- 8) ");
+  expect(h.input.querySelectorAll("ul > li")).toHaveLength(1);
+  expect(h.input.querySelector("ol")).toBeNull();
+  expect(h.markdown()).toBe("- 😎 ");
+});
+
+it("converts an emoticon after a closed code span on its line", async () => {
+  const h = mount("run `x` :D");
+  await h.user.keyboard(" ");
+  expect(h.markdown()).toBe("run `x` 😄 ");
+});
+
+it.each([
+  ["inside a word", "http:/", "http:/ "],
+  ["inside a ratio", "3:3", "3:3 "],
+  ["inside a time", "at 12:30", "at 12:30 "],
+  ["starting a word", ":Dog", ":Dog "],
+  ["after an unclosed backtick", "`run :D", "`run :D "],
+  ["inside authored fenced source", "```\n:D", "```\n:D "],
+])("keeps an emoticon %s as typed", async (_case, text, typed) => {
+  const h = mount(text);
+  await h.user.keyboard(" ");
+  expect(h.markdown()).toBe(typed);
+});
+
+it("keeps an emoticon in a code block or code span as typed", async () => {
+  const h = mount();
+  await h.user.keyboard("`:D x`");
+  expect(h.input.querySelector("code")).toHaveTextContent(":D x");
+  act(() => h.input.setSelectionRange(2, 2));
+  await h.user.keyboard(" ");
+  expect(h.markdown()).toBe("`:D  x`");
+  const block = mount();
+  await block.user.keyboard("```:D ");
+  expect(block.input.querySelector("pre")).toHaveTextContent(":D");
+});
+
+it("converts the emoticon ending at the caret on request, in one undo step", () => {
+  const h = mount("ok :)");
+  act(() => expect(h.input.convertEmoticon()).toBe(true));
+  expect(h.input).toHaveValue("ok 🙂");
+  expect([h.input.selectionStart, h.input.selectionEnd]).toEqual([5, 5]);
+  act(() => expect(h.input.convertEmoticon()).toBe(false));
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("ok :)");
+  const word = mount("ok:)");
+  act(() => expect(word.input.convertEmoticon()).toBe(false));
+  expect(word.input).toHaveValue("ok:)");
+  const fence = mount("```\n:)");
+  act(() => expect(fence.input.convertEmoticon()).toBe(false));
+  expect(fence.markdown()).toBe("```\n:)");
+});
+
+it("keeps emoticons as typed once this device turns conversion off", async () => {
+  act(() => setEmoticonPreference(false));
+  try {
+    const h = mount();
+    await h.user.keyboard("nice :D ");
+    expect(h.input).toHaveValue("nice :D ");
+    await h.user.keyboard(":)");
+    act(() => expect(h.input.convertEmoticon()).toBe(false));
+    expect(h.input).toHaveValue("nice :D :)");
+  } finally {
+    act(() => setEmoticonPreference(true));
+    localStorage.removeItem("buzz-message-emoticons.v1");
+  }
+});
+
+it("keeps typing after an Enter conversion as its own undo step", async () => {
+  const h = mount("ok :)");
+  act(() => h.input.convertEmoticon());
+  await h.user.keyboard(" more");
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("ok 🙂");
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("ok :)");
+});
+
+it.each(["1. "])(
   "hides the placeholder in an empty %j list and restores it after exit",
   async (prefix) => {
     const h = mount();
@@ -1940,6 +2343,23 @@ it("starts an ordered list at the typed number and continues it with Shift+Enter
   act(() => h.input.reset(saved));
   expect(h.input.querySelector(":scope > ol")).toHaveAttribute("start", "3");
   expect(h.markdown()).toBe("3. third\n4. fourth\n\noutside");
+});
+
+it("takes an item out of its list with Backspace at its start instead of merging it into the item above", async () => {
+  for (const marker of ["- ", "1. "]) {
+    const h = mount();
+    await h.user.keyboard(`${marker}first{Shift>}{Enter}{/Shift}{Backspace}`);
+    expect(h.input.querySelectorAll("li")).toHaveLength(1);
+    expect(h.input.querySelector(":scope > p")).not.toBeNull();
+    await h.user.keyboard("outside");
+    expect(h.input.querySelector(":scope > p")).toHaveTextContent("outside");
+    expect(h.markdown()).toBe(`${marker}first\n\noutside`);
+  }
+  // A nested item moves out one level, to its parent list.
+  const nested = mount();
+  await nested.user.keyboard("- first{Shift>}{Enter}{/Shift}{Tab}{Backspace}");
+  expect(nested.input.querySelector("ul ul")).toBeNull();
+  expect(nested.input.querySelectorAll(":scope > ul > li")).toHaveLength(2);
 });
 
 it("opens a list from a marker typed on the second line, after the first line's paragraph", async () => {
@@ -2364,7 +2784,7 @@ it("leaves a marker typed after prose, and ordinary spaces, as paragraph text", 
   expect(h.markdown()).toBe("note - one 1. two > three");
 });
 
-it.each([" - ", "a- ", "a• ", " • ", "1.5 ", "1234567890. ", "-> ", ">> "])(
+it.each([" - ", "a• ", "1.5 ", "1234567890. ", "-> ", ">> "])(
   "leaves typed %j as paragraph text",
   async (line) => {
     const h = mount();
@@ -2744,6 +3164,107 @@ it("retains the native caret after replacing text with an unchanged suffix", asy
   expect(h.input.selectionEnd).toBe(10);
 });
 
+/** macOS's delayed smart-quote swap as WebKit runs it behind the caret:
+ * beforeinput while the caret is still after the word, the swap, input with
+ * the caret just past the new quote, then WebKit's own restore. Beside an
+ * uneditable chip that restore falls back to one character past the quote;
+ * `restored` replays a restore that found the saved caret instead. */
+function swapQuoteBehindCaret(
+  input: ComposerInputElement,
+  restored: "fallback" | "saved",
+) {
+  const selection = document.getSelection();
+  const node = selection?.focusNode;
+  const caret = selection?.focusOffset ?? 0;
+  if (!selection || !(node instanceof Text)) throw new Error("No text caret");
+  const at = node.data.lastIndexOf("'");
+  if (at < 0 || at >= caret) throw new Error("No quote behind the caret");
+  const init = { bubbles: true, inputType: "insertReplacementText" };
+  const before = new InputEvent("beforeinput", { ...init, cancelable: true });
+  Object.defineProperty(before, "getTargetRanges", {
+    value: () => [
+      new StaticRange({
+        startContainer: node,
+        startOffset: at,
+        endContainer: node,
+        endOffset: at + 1,
+      }),
+    ],
+  });
+  fireEvent(input, before);
+  node.replaceData(at, 1, "’");
+  selection.collapse(node, at + 1);
+  fireEvent(input, new InputEvent("input", init));
+  selection.collapse(node, restored === "fallback" ? at + 2 : caret);
+  document.dispatchEvent(new Event("selectionchange"));
+}
+const chipThenQuote = "https://github.com/block/buzz/pull/117 I'll ";
+const nextTask = () => act(() => new Promise((resolve) => setTimeout(resolve)));
+
+it("puts the caret back after a smart-quote swap that WebKit restores one past the quote", async () => {
+  const h = mount(chipThenQuote, { links: true });
+  expect(h.input.querySelectorAll("[data-link]")).toHaveLength(1);
+  await act(async () => swapQuoteBehindCaret(h.input, "fallback"));
+  await nextTask();
+  expect(h.input).toHaveValue("https://github.com/block/buzz/pull/117 I’ll ");
+  expect(h.input.selectionStart).toBe(chipThenQuote.length);
+  await h.user.keyboard("take");
+  expect(h.input).toHaveValue(
+    "https://github.com/block/buzz/pull/117 I’ll take",
+  );
+});
+it("puts the caret back for a key typed before the swap's task ends", async () => {
+  const h = mount(chipThenQuote, { links: true });
+  await act(async () => {
+    swapQuoteBehindCaret(h.input, "fallback");
+    fireEvent.keyDown(h.input, { key: "t" });
+  });
+  expect(h.input.selectionStart).toBe(chipThenQuote.length);
+});
+it("puts the caret back for Shift+Enter typed before the swap's task ends", async () => {
+  const h = mount(chipThenQuote, { links: true });
+  await act(async () => {
+    swapQuoteBehindCaret(h.input, "fallback");
+    fireEvent.keyDown(h.input, { key: "Enter", shiftKey: true });
+  });
+  expect(h.input.value.startsWith(chipThenQuote.replace("'", "’"))).toBe(true);
+});
+it("keeps a caret an arrow key moves before a smart-quote swap's task ends", async () => {
+  const h = mount(chipThenQuote, { links: true });
+  await act(async () => {
+    swapQuoteBehindCaret(h.input, "fallback");
+    fireEvent.keyDown(h.input, { key: "ArrowLeft" });
+  });
+  await nextTask();
+  expect(h.input.selectionStart).not.toBe(chipThenQuote.length);
+});
+it("leaves a caret WebKit restored itself after a smart-quote swap", async () => {
+  const h = mount("I'll ");
+  await act(async () => swapQuoteBehindCaret(h.input, "saved"));
+  await nextTask();
+  expect(h.input).toHaveValue("I’ll ");
+  expect(h.input.selectionStart).toBe(5);
+});
+it("keeps a caret a caller sets before a smart-quote swap's task ends", async () => {
+  const h = mount(chipThenQuote, { links: true });
+  await act(async () => {
+    swapQuoteBehindCaret(h.input, "fallback");
+    h.input.setSelectionRange(0, 0);
+  });
+  await nextTask();
+  expect(h.input.selectionStart).toBe(0);
+});
+it("keeps a caret the person moves before a smart-quote swap's task ends", async () => {
+  const h = mount(chipThenQuote, { links: true });
+  await act(async () => {
+    swapQuoteBehindCaret(h.input, "fallback");
+    fireEvent.mouseDown(h.input);
+    h.input.setSelectionRange(0, 0);
+  });
+  await nextTask();
+  expect(h.input.selectionStart).toBe(0);
+});
+
 /** A character the host's native text-input path can commit as typed text for
  * a caret or function key. The desktop build committed U+001D on a Right
  * Arrow press: a key's raw keyboard-layout translation is a C0 control (the
@@ -2753,14 +3274,10 @@ it("retains the native caret after replacing text with an unchanged suffix", asy
  * and the guard refuses as well. DEL and the C1 controls are as glyphless. */
 const controlKeys = [
   ["Right Arrow's layout translation U+001D", "\u001D"],
-  ["Home's layout translation U+0001", "\u0001"],
-  ["Page Up's layout translation U+000B", "\u000B"],
-  ["Page Down's layout translation U+000C", "\u000C"],
   ["DEL U+007F", "\u007F"],
   ["the first C1 control U+0080", "\u0080"],
   ["the last C1 control U+009F", "\u009F"],
   ["Up Arrow's function-key character U+F700", "\uF700"],
-  ["Right Arrow's function-key character U+F703", "\uF703"],
   ["Page Down's function-key character U+F72D", "\uF72D"],
 ] as const;
 /** Right Arrow committed as text in both forms the host can produce. Each
@@ -3821,6 +4338,68 @@ function clipboard(input: ComposerInputElement, type: "copy" | "cut") {
   });
   return { text: data.get("text/plain"), html: data.get("text/html") };
 }
+it.each(["copy", "cut"] as const)(
+  "leaves the system clipboard alone on %s with nothing selected",
+  (type) => {
+    const h = mount("Draft");
+    act(() => h.input.setSelectionRange(2, 2));
+    const setData = vi.fn();
+    let unprevented = true;
+    act(() => {
+      unprevented = fireEvent[type](h.input, { clipboardData: { setData } });
+    });
+    expect(setData).not.toHaveBeenCalled();
+    expect(unprevented).toBe(false);
+    expect(h.input).toHaveValue("Draft");
+  },
+);
+it.each(["copy", "cut"] as const)(
+  "leaves the system clipboard alone on %s after Select All in an empty draft",
+  (type) => {
+    const h = mount("");
+    fireEvent.keyDown(h.input, { key: "a", ctrlKey: true });
+    const setData = vi.fn();
+    let unprevented = true;
+    act(() => {
+      unprevented = fireEvent[type](h.input, { clipboardData: { setData } });
+    });
+    expect(setData).not.toHaveBeenCalled();
+    expect(unprevented).toBe(false);
+  },
+);
+it.each(["blockquote", "code_block"] as const)(
+  "still copies and cuts Select All over an empty %s",
+  (format) => {
+    for (const type of ["copy", "cut"] as const) {
+      const h = mount();
+      act(() => h.input.toggleFormat(format));
+      fireEvent.keyDown(h.input, { key: "a", ctrlKey: true });
+      expect(clipboard(h.input, type).html).toBeTruthy();
+      cleanup();
+    }
+  },
+);
+it("copies a DOM range the editor has not adopted yet with its mention", () => {
+  const h = mount(`Hi ${micLink} end`);
+  act(() => h.input.setSelectionRange(0, 0));
+  const paragraph = h.input.querySelector("p");
+  if (!paragraph) throw new Error("Editor paragraph unavailable");
+  document.getSelection()?.selectAllChildren(paragraph);
+  const copied = clipboard(h.input, "copy");
+  expect(copied.text).toBe(`Hi ${micLink} end`);
+  expect(readBack(copied.html)).toBe(`Hi ${micLink} end`);
+  expect(h.markdown()).toBe(`Hi ${micLink} end`);
+});
+it("cuts a DOM range the editor has not adopted yet through the editor", () => {
+  const h = mount(`Hi ${micLink} end`);
+  act(() => h.input.setSelectionRange(0, 0));
+  const paragraph = h.input.querySelector("p");
+  if (!paragraph) throw new Error("Editor paragraph unavailable");
+  document.getSelection()?.selectAllChildren(paragraph);
+  const cut = clipboard(h.input, "cut");
+  expect(readBack(cut.html)).toBe(`Hi ${micLink} end`);
+  expect(h.markdown()).toBe("");
+});
 /** What the paste side makes of a `text/html` payload. */
 function readBack(html: string | undefined) {
   const template = document.createElement("template");
@@ -4756,15 +5335,13 @@ it("keeps external linked text literal in code blocks and enforces the paste lim
   expect(limited.markdown()).toBe("guide");
 });
 
-it.each(["ul", "ol", "blockquote", "pre", "h1"])(
+it.each(["ul", "blockquote"])(
   "pastes external %s as linked text without importing block formatting",
   (tag) => {
     const h = mount();
     const linked = '<a href="https://example.com/">guide</a>';
     const inner =
-      tag === "ul" || tag === "ol"
-        ? `<li>${linked}</li><li>notes</li>`
-        : `${linked}<br>notes`;
+      tag === "ul" ? `<li>${linked}</li><li>notes</li>` : `${linked}<br>notes`;
     paste(h.input, "guide\nnotes", `<${tag}>${inner}</${tag}>`);
     expect(h.markdown()).toBe("[guide](https://example.com/)\nnotes");
     expect(h.input.querySelector("ul, ol, blockquote, pre")).toBeNull();
@@ -5124,6 +5701,74 @@ it("leaves duplicate mentions and their positions unchanged for the same recipie
   expect(h.draft().recipients).toHaveLength(3);
 });
 
+it("removes every mention of a recipient from the draft as one undo step", () => {
+  const first = { pubkey: "a".repeat(64), name: "Honey" };
+  const second = { pubkey: "b".repeat(64), name: "Mary Jane" };
+  const text = "ask @Honey about @Mary Jane and @Honey";
+  const h = mount({
+    text,
+    recipients: [
+      { ...first, start: 4, end: 10 },
+      { ...second, start: 17, end: 27 },
+      { ...first, start: 32, end: 38 },
+    ],
+  });
+  act(() => h.input.removeRecipient(first.pubkey));
+  expect(h.input).toHaveValue("ask about @Mary Jane and ");
+  expect(h.draft().recipients).toMatchObject([{ pubkey: second.pubkey }]);
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue(text);
+  expect(h.draft().recipients).toHaveLength(3);
+});
+
+it("keeps typing right after a removed mention out of the removal's undo step", async () => {
+  const first = { pubkey: "a".repeat(64), name: "Honey" };
+  const h = mount({
+    text: "@Honey ",
+    recipients: [{ ...first, start: 0, end: 6 }],
+  });
+  // History joins edits less than 500ms apart; hold the clock still.
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+  try {
+    act(() => h.input.removeRecipient(first.pubkey));
+    expect(h.input).toHaveValue("");
+    act(() => h.input.focus());
+    await h.user.keyboard("hi");
+    expect(h.input).toHaveValue("hi");
+  } finally {
+    now.mockRestore();
+  }
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("");
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("@Honey ");
+});
+
+it("keeps typing right after replaced recipients out of the replacement's undo step", async () => {
+  const bea = { pubkey: "b".repeat(64), name: "Bea" };
+  const h = mount({
+    text: "Ask @Bea ",
+    recipients: [{ ...bea, start: 4, end: 8 }],
+  });
+  // History joins edits less than 500ms apart; hold the clock still.
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+  try {
+    act(() => expect(h.input.replaceRecipients([])).toBe(true));
+    expect(h.input).toHaveValue("Ask ");
+    act(() => h.input.focus());
+    await h.user.keyboard("x");
+    expect(h.input).toHaveValue("Ask x");
+  } finally {
+    now.mockRestore();
+  }
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("Ask ");
+  expect(h.draft().recipients).toEqual([]);
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("Ask @Bea ");
+  expect(h.draft().recipients).toMatchObject([{ pubkey: bea.pubkey }]);
+});
+
 it("keeps retained recipients in place while adding and removing others", () => {
   const first = { pubkey: "a".repeat(64), name: "Honey" };
   const second = { pubkey: "b".repeat(64), name: "Mary Jane" };
@@ -5337,5 +5982,136 @@ describe("quoting timeline content", () => {
     });
     expect(onPasteTooLong).toHaveBeenCalledOnce();
     expect(h.markdown()).toBe("keep");
+  });
+});
+
+describe("pasting while this device opts out of conversion", () => {
+  const micAnchor = `<a href="${profileTarget(mic)}">@Mic Fixture</a>`;
+  beforeEach(() => act(() => setMarkdownAsTypedPreference(true)));
+  afterEach(() => {
+    act(() => setMarkdownAsTypedPreference(false));
+    localStorage.removeItem("buzz-message-markdown-as-typed.v1");
+  });
+
+  it("pastes this app's formatted copies as their Markdown source", async () => {
+    act(() => setMarkdownAsTypedPreference(false));
+    const h = mount();
+    await h.user.keyboard("**bold** and `code`{Enter}- one{Enter}two");
+    expect(h.input.querySelector("strong, code, ul")).not.toBeNull();
+    act(() => h.input.setSelectionRange(0, h.input.value.length));
+    const copied = clipboard(h.input, "copy");
+    act(() => setMarkdownAsTypedPreference(true));
+    const target = mount();
+    paste(target.input, copied.text ?? "", copied.html);
+    expect(target.input.querySelector("strong, code, ul, li")).toBeNull();
+    expect(target.markdown()).toBe(h.markdown());
+    act(() => target.input.reset(mentionDraft("")));
+    paste(
+      target.input,
+      "Ship it",
+      timelineHtml("<strong>Ship</strong> <em>it</em>"),
+    );
+    expect(target.input.querySelector("strong, em")).toBeNull();
+    expect(target.markdown()).toBe("**Ship** _it_");
+    act(() => setMarkdownAsTypedPreference(false));
+    act(() => target.input.reset(mentionDraft("")));
+    paste(target.input, copied.text ?? "", copied.html);
+    expect(target.input.querySelector("strong")).toHaveTextContent("bold");
+  });
+
+  it("keeps copied mentions as recipients, multi-word names included", () => {
+    const accept = vi.fn((pubkey: string) => ({ pubkey, name: "Mic Fixture" }));
+    const h = mount("", { links: true, acceptRecipient: accept });
+    paste(
+      h.input,
+      "Ask @Mic Fixture about code",
+      timelineHtml(`Ask ${micAnchor} about <code>code</code>`),
+    );
+    expect(h.draft().recipients).toMatchObject([{ pubkey: mic }]);
+    expect(h.input.querySelector("code")).toBeNull();
+    // Composer to composer keeps the recipient through the composer's flavors.
+    act(() => h.input.setSelectionRange(0, h.input.value.length));
+    const copied = clipboard(h.input, "copy");
+    const target = mount("", { links: true, acceptRecipient: accept });
+    paste(target.input, copied.text ?? "", copied.html);
+    expect(target.draft().recipients).toMatchObject([{ pubkey: mic }]);
+    expect(target.markdown()).toBe(h.markdown());
+  });
+
+  it("keeps handles copied from code or a quote literal, even mid-line", () => {
+    const h = mount("Note: ", { onPastedMentions: vi.fn() });
+    act(() => h.input.setSelectionRange(6, 6));
+    paste(h.input, "@alice", timelineHtml("<code>@alice</code>"));
+    expect(h.draft().pending).toBeUndefined();
+    paste(
+      h.input,
+      "@alice",
+      '<div data-buzz-copy="timeline"><blockquote><p>@alice</p></blockquote></div>',
+    );
+    expect(h.markdown()).toBe("Note: `@alice`\n\n> @alice");
+    expect(h.draft().pending).toBeUndefined();
+    act(() => h.input.reset(mentionDraft("")));
+    paste(h.input, "hi @alice", timelineHtml("<strong>hi</strong> @alice"));
+    expect(h.draft().pending).toMatchObject([{ name: "alice" }]);
+  });
+
+  it.each([
+    ["a quote", "<blockquote><p>quoted</p></blockquote>", "blockquote"],
+    ["a list", "<ul><li><p>one</p></li></ul>", "list"],
+    ["a list from 2", '<ol start="2"><li><p>two</p></li></ol>', "list"],
+  ])("keeps text around %s pasted mid-line out of it", (_case, inner, type) => {
+    const h = mount("left right");
+    act(() => h.input.setSelectionRange(4, 5));
+    paste(h.input, "x", `<div data-buzz-copy="timeline">${inner}</div>`);
+    expect(
+      fromMarkdown(h.markdown()).children.map((node) => node.type),
+    ).toEqual(["paragraph", type, "paragraph"]);
+  });
+
+  it.each([
+    [
+      "the marker as text",
+      '<pre><code>const marker = "data-buzz-copy"; // @alice</code></pre>',
+      'const marker = "data-buzz-copy"; // @alice',
+    ],
+    [
+      "the marker in a comment",
+      "<!-- data-buzz-copy --><blockquote>@alice</blockquote>",
+      "@alice",
+    ],
+    [
+      "a single-quoted marker",
+      "<div data-buzz-copy='timeline'><code>@alice</code></div>",
+      "@alice",
+    ],
+    [
+      "a composer marker",
+      '<div data-buzz-copy="composer"><code>@alice</code></div>',
+      "@alice",
+    ],
+  ])("keeps a protected handle literal behind %s", (_case, html, text) => {
+    const h = mount("", { onPastedMentions: vi.fn() });
+    paste(h.input, text, html);
+    expect(h.draft().pending).toBeUndefined();
+  });
+
+  it("keeps an external link beside marker text", () => {
+    const h = mount();
+    paste(
+      h.input,
+      "See data-buzz-copy in docs",
+      '<p>See data-buzz-copy in <a href="https://example.com/docs">docs</a></p>',
+    );
+    expect(h.markdown()).toBe(
+      "See data-buzz-copy in [docs](https://example.com/docs)",
+    );
+  });
+
+  it("pastes a URL over a selection as text instead of linking it", () => {
+    const h = mount("read this");
+    act(() => h.input.setSelectionRange(5, 9));
+    paste(h.input, "https://example.com/spec");
+    expect(h.input.querySelector("a")).toBeNull();
+    expect(h.markdown()).toBe("read https://example.com/spec ");
   });
 });

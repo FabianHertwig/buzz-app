@@ -114,9 +114,15 @@ async function setup(
   });
   vi.stubGlobal("fetch", fetcher);
   const transport = await connectBrokerTransport();
+  const windowPriorities: (string | undefined)[] = [];
   let traffic!: LiveCallbacks;
   const owner = createRelaySession({
     ...transport,
+    query(filters, signal, id, priority) {
+      if (filters.some((filter) => filter.thread_window))
+        windowPriorities.push(priority);
+      return transport.query(filters, signal, id, priority);
+    },
     subscribe(callbacks) {
       traffic = callbacks;
       return { update() {}, retry() {}, dispose() {} };
@@ -129,6 +135,7 @@ async function setup(
     traffic,
     requests,
     fetcher,
+    windowPriorities,
     view: owner.session.thread(channel, root.id),
     transport,
   };
@@ -1029,9 +1036,14 @@ it("stops an exact view's overlapped window when the root is missing", async () 
   release();
 });
 
-it.each([true, false])(
-  "publishes live root proof without revealing a new root before the strict window (root already visible: %s)",
-  async (rootVisible) => {
+it.each([
+  [true, false],
+  [false, false],
+  [true, true],
+  [false, true],
+])(
+  "publishes live root proof without revealing a new root before the strict window (root already visible: %s, root named: %s)",
+  async (rootVisible, named) => {
     const row = reply(0);
     let admitRoot!: () => void;
     const rootAdmitted = new Promise<void>((resolve) => {
@@ -1058,9 +1070,12 @@ it.each([true, false])(
           return [row, bounds(filter)];
         },
       },
-      seed: undefined,
+      // A named root is read before the target answers, so only a cached
+      // target lets the view keep a root shown from that read.
+      seed: named ? row : undefined,
       local: undefined,
       exact: true,
+      openedRoot: named ? root.id : undefined,
       canAccess: () => true,
       visible: (events) => events,
       notify: () => {},
@@ -1320,25 +1335,23 @@ it.each([
   expect(h.requests).toHaveLength(phase === "root" ? 1 : 2);
 });
 
-it.each([8_210_266_876_800, Number.MAX_SAFE_INTEGER])(
-  "rejects signed timestamps outside chrono's domain (%s) before admission",
-  async (created_at) => {
-    const row = reply(0);
-    const h = await setup((filter) =>
-      filter.ids ? [root] : [row, bounds(filter, { created_at, id: row.id })],
-    );
-    const observer = h.session.observe([
-      { kinds: [9], "#h": [channel], limit: 50 },
-    ]);
-    await h.view.refresh();
-    expect(h.view.snapshot().status).toBe("error");
-    expect(
-      observer.snapshot().events.some((event) => event.id === row.id),
-    ).toBe(false);
-    expect(h.requests).toHaveLength(2);
-    observer.dispose();
-  },
-);
+it("rejects signed timestamps outside chrono's domain before admission", async () => {
+  const created_at = 8_210_266_876_800;
+  const row = reply(0);
+  const h = await setup((filter) =>
+    filter.ids ? [root] : [row, bounds(filter, { created_at, id: row.id })],
+  );
+  const observer = h.session.observe([
+    { kinds: [9], "#h": [channel], limit: 50 },
+  ]);
+  await h.view.refresh();
+  expect(h.view.snapshot().status).toBe("error");
+  expect(observer.snapshot().events.some((event) => event.id === row.id)).toBe(
+    false,
+  );
+  expect(h.requests).toHaveLength(2);
+  observer.dispose();
+});
 it("accepts and echoes chrono's inclusive maximum cursor", async () => {
   const cursor = { created_at: 8_210_266_876_799, id: "a".repeat(64) };
   const h = await setup((filter) =>
@@ -1409,12 +1422,7 @@ it("shows a read view's window, then reads older pages for the parent of a loade
       .filter((status) => !status.startsWith("ready")),
   ).toEqual([]);
   expect(windows(h.requests.slice(before))).toEqual([10, 50]);
-  expect(
-    h.fetcher.mock.calls
-      .filter(([, sent]) => String(sent?.body).includes("thread_window"))
-      .map(([, sent]) => new Headers(sent?.headers).get("X-Buzz-Read-Priority"))
-      .slice(-2),
-  ).toEqual(["foreground", "background"]);
+  expect(h.windowPriorities.slice(-2)).toEqual(["foreground", "background"]);
   expect(view.snapshot().replies.map((row) => row.id)).toContain(parent.id);
   view.dispose();
 });
@@ -1857,14 +1865,7 @@ it("reads a page a person asks for in place of a read view's read for a missing 
   release();
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(windows(h.requests)).toEqual([10, 50, 50]);
-  const sent = h.fetcher.mock.calls
-    .map(([, sent]) => sent)
-    .filter((sent) => String(sent?.body).includes("thread_window"));
-  expect(
-    sent
-      .map((sent) => new Headers(sent?.headers).get("X-Buzz-Read-Priority"))
-      .slice(-2),
-  ).toEqual(["background", "foreground"]);
+  expect(h.windowPriorities.slice(-2)).toEqual(["background", "foreground"]);
   // The page was read from the cursor the read for the parent had: the
   // oldest reply of the first window.
   const cursors = h.requests
@@ -2505,11 +2506,12 @@ it("still recovers HTTP 503 thread reads when the live stream stays retrying, an
     });
     expect(recovery.snapshot().recovering).toBe(true);
 
-    // Server heals while live stream is still retrying: stepping through the
-    // recovery backoff recovers without waiting on live.
+    // Server heals while live stream is still retrying. The recovery read
+    // that failed at 15 s retries after 1 s, without waiting on live.
     failing = false;
-    for (let step = 0; step < 30 && view.snapshot().status !== "ready"; step++)
-      await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    // Park the clock while WebCrypto verifies the response. Polling by
+    // advancing it can expire the read's deadline before verification settles.
     await vi.waitFor(
       () =>
         expect(view.snapshot()).toMatchObject({

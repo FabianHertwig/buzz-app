@@ -60,6 +60,7 @@ async function harness(
     authority: async () => ({
       relayAuthor: getPublicKey(key),
       artifactSupport: true,
+      ...options.authority,
     }),
     upstreamFetch: async (url, init) => {
       upstream.push(String(url));
@@ -213,6 +214,81 @@ test("presence busy skips cross the real broker as null while cooldown keeps its
   } finally {
     traffic?.dispose();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    await h.close();
+  }
+});
+
+test("an advertised release window and send_later limits cross the real broker with followOwn", async () => {
+  const relaySelf = "a".repeat(64);
+  const scheduledLimits = {
+    accepting: true,
+    maxAhead: 120 * 86_400,
+    maxPending: 100,
+    window: 900,
+    textRetention: 604_800,
+    statusRetention: 2_592_000,
+    // Within what one complete read can return, so it crosses unchanged.
+    maxContentLen: 32_768,
+    maxLimit: 200,
+    relaySelf,
+  };
+  const h = await harness(0, undefined, {
+    authority: { liveLag: 3660, scheduledSends: scheduledLimits },
+  });
+  const nativeFetch = globalThis.fetch;
+  let traffic;
+  try {
+    vi.stubGlobal("fetch", (input, init) =>
+      nativeFetch(input, {
+        ...init,
+        headers: {
+          ...init?.headers,
+          ...(init?.method === "POST" ? { Origin: h.base } : {}),
+        },
+      }),
+    );
+    const transport = await connectBrokerTransport(h.base);
+    expect(transport.liveLag).toBe(3660);
+    expect(transport.scheduledSends?.limits).toEqual(scheduledLimits);
+    expect(
+      await transport.scheduledSends?.readLimits?.(
+        new AbortController().signal,
+      ),
+    ).toEqual(scheduledLimits);
+    const started = Math.floor(Date.now() / 1000);
+    traffic = transport.subscribe({
+      receive: () => {},
+      state: () => {},
+      established: () => {},
+      denied: () => {},
+    });
+    traffic.update(["a"]);
+    await until(() => h.requests.some((r) => r.filter?.since !== undefined));
+    const since = h.requests.find((r) => r.filter?.since !== undefined).filter
+      .since;
+    expect(since).toBeLessThanOrEqual(started - 3660 + 1);
+    expect(since).toBeGreaterThanOrEqual(started - 3660 - 5);
+
+    // followOwn crosses the SSE stream via /stream-own-sync.
+    let eosed = false;
+    const stop = traffic.followOwn(
+      [
+        { kinds: [30360], authors: [transport.viewer], limit: 0 },
+        { kinds: [30361], "#p": [transport.viewer], limit: 0 },
+      ],
+      {
+        event: () => {},
+        eose: () => {
+          eosed = true;
+        },
+        closed: () => {},
+      },
+    );
+    await until(() => eosed);
+    stop();
+  } finally {
+    traffic?.dispose();
     vi.unstubAllGlobals();
     await h.close();
   }
