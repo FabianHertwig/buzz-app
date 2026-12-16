@@ -34,6 +34,9 @@ export function snapshotMessage(
     const { edited: _edited, ...unedited } = row;
     return {
       ...snapshot,
+      // Pin legacy ownership so media from the new note stays the sender's.
+      attachmentUrls:
+        snapshot.attachmentUrls ?? row.attachments.map(({ url }) => url),
       mentionLabels: displayedMentionLabels(
         {
           ...unedited,
@@ -108,9 +111,7 @@ export function forwardQuote(snapshot: ForwardSnapshot): string {
     .join("\n")}`;
 }
 export function forwardBody(snapshot: ForwardSnapshot, note: string): string {
-  return [literal(note.trim()), forwardQuote(snapshot)]
-    .filter(Boolean)
-    .join("\n\n");
+  return [note.trim(), forwardQuote(snapshot)].filter(Boolean).join("\n\n");
 }
 export function forwardTag(snapshot: ForwardSnapshot): string[] {
   return [FORWARD_TAG, "1", JSON.stringify(snapshot)];

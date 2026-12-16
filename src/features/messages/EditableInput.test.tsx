@@ -5744,6 +5744,31 @@ it("keeps typing right after a removed mention out of the removal's undo step", 
   expect(h.input).toHaveValue("@Honey ");
 });
 
+it("keeps typing right after replaced recipients out of the replacement's undo step", async () => {
+  const bea = { pubkey: "b".repeat(64), name: "Bea" };
+  const h = mount({
+    text: "Ask @Bea ",
+    recipients: [{ ...bea, start: 4, end: 8 }],
+  });
+  // History joins edits less than 500ms apart; hold the clock still.
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+  try {
+    act(() => expect(h.input.replaceRecipients([])).toBe(true));
+    expect(h.input).toHaveValue("Ask ");
+    act(() => h.input.focus());
+    await h.user.keyboard("x");
+    expect(h.input).toHaveValue("Ask x");
+  } finally {
+    now.mockRestore();
+  }
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("Ask ");
+  expect(h.draft().recipients).toEqual([]);
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("Ask @Bea ");
+  expect(h.draft().recipients).toMatchObject([{ pubkey: bea.pubkey }]);
+});
+
 it("keeps retained recipients in place while adding and removing others", () => {
   const first = { pubkey: "a".repeat(64), name: "Honey" };
   const second = { pubkey: "b".repeat(64), name: "Mary Jane" };

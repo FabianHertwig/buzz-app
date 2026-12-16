@@ -33,7 +33,7 @@ test("generated author package exposes shared messages, captured-read Undo, host
       join(dir, "consumer.ts"),
       `
 import { createElement } from "react";
-import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
+import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRowMenuGroup, SidebarRowMenuItem, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
 export const manifest: PluginManifest = {
   id: "example.plugin", name: "Example", apiVersion: 1,
   host: {
@@ -387,12 +387,30 @@ export function apply(ctx: Context) {
   void badCount;
   const hostRows: SidebarRows | undefined = ctx.reflect.get("sidebarRows");
   const supportsSortModifiers: true | undefined = hostRows?.sortModifiers;
-  void supportsSortModifiers;
+  const supportsMenuGroups: true | undefined = hostRows?.menuGroups;
+  void [supportsSortModifiers, supportsMenuGroups];
+  const exportGroup: readonly SidebarRowMenuGroup[] = [
+    { id: "example.export", label: "Export" },
+    { id: "formats", label: "Formats" },
+  ];
+  const exportItem: SidebarRowMenuItem = {
+    id: "text",
+    label: "Text file",
+    icon: createElement("svg"),
+    group: exportGroup,
+    onSelect: () => {},
+  };
+  // @ts-expect-error Row menu groups use a path array, not a bare object.
+  const bareGroup: SidebarRowMenuItem = { ...exportItem, group: { id: "export", label: "Export" } };
+  // @ts-expect-error Row menu groups use group objects, not a bare string.
+  const stringGroup: SidebarRowMenuItem = { ...exportItem, group: "export" };
+  void [bareGroup, stringGroup];
   const decoration: SidebarRowContribution = {
     version: 1, id: "details",
     render: (row, Default) => row.kind === "dm" ? createElement("div", { title: row.label }, Default) : Default,
     sortModes: [{ id: "reverse", label: "Reverse", compare: (a, b) => b.label.localeCompare(a.label) }],
     sortModifiers: [{ id: "active", label: "Active first", defaultEnabled: false, compare: (a, b) => Number(b.selected) - Number(a.selected) }],
+    menuItems: () => [exportItem],
   };
   hostRows?.register(decoration);
   // @ts-expect-error Host row contribution versions are explicit.
@@ -602,10 +620,16 @@ export function apply(ctx: Context) {
       join(dir, "plugin-status-consumer.ts"),
       `
 import type {
+  ActivePane,
+  CommandId,
+  Commands,
   Context,
+  KeymapScopeHandler,
   PluginInstallationArtifactHash,
   PluginInstaller,
   PluginUpdateBatchOutcome,
+  UiContext,
+  UiContextSnapshot,
   UrlPluginUpdateOffer,
 } from "@buzz/author";
 type OptionalArtifactHash = {} extends Pick<
@@ -660,6 +684,19 @@ export function observePlugin(ctx: Context) {
     isActive: () => true,
     subscribe: () => () => {},
   };
+  const commands: Commands = ctx.commands;
+  const cmdId: CommandId = "search.global";
+  const ran: boolean = commands.run(cmdId);
+  const canRun: boolean = commands.canRun(cmdId);
+  const ids: readonly CommandId[] = commands.ids();
+  const uiContext: UiContext = ctx.uiContext;
+  const uiSnap: UiContextSnapshot = uiContext.snapshot();
+  const pane: ActivePane = uiSnap.activePane;
+  const stopUi: () => void = uiContext.subscribe(() => {});
+  const scopeHandler: KeymapScopeHandler = (event) => event.key === "j";
+  const popScope: () => void = ctx.shortcuts.pushScope(scopeHandler);
+  stopUi();
+  popScope();
   void [
     active,
     settled,
@@ -668,6 +705,10 @@ export function observePlugin(ctx: Context) {
     availableHash,
     absentHash,
     unavailableHash,
+    ran,
+    canRun,
+    ids,
+    pane,
   ];
   // @ts-expect-error A revision is a string, not a generation number.
   ctx.pluginStatus.isActive(id, 1);

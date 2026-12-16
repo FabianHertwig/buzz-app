@@ -164,7 +164,7 @@ async function snapshotRetry(page) {
 
 appTest(
   "keeps the first unread boundary stable through reading and live appends",
-  async ({ page, app }, testInfo) => {
+  async ({ page, app }) => {
     await holdReadingFocus(page);
     const releaseSnapshot = await unavailableSnapshot(page, app);
     await open(page, app);
@@ -219,12 +219,6 @@ appTest(
     await reachEdge(page, -1);
     await settle(page);
     await page.mouse.move(0, 0);
-    const beforePath = testInfo.outputPath("boundary-before.png");
-    await history(page).screenshot({ path: beforePath });
-    await testInfo.attach("boundary-before.png", {
-      path: beforePath,
-      contentType: "image/png",
-    });
     const boundaryId = app.histories.get("primary/alpha")[0].id;
     await history(page)
       .locator(`[data-message-id="${boundaryId}"] p`)
@@ -297,12 +291,6 @@ appTest(
       boundaryRow.locator("xpath=..").locator("[data-day]"),
     ).toHaveCount(1);
     await expect(boundaryRow).toHaveAttribute("data-stack-next", "true");
-    const boundaryPath = testInfo.outputPath("t001-boundary.png");
-    await history(page).screenshot({ path: boundaryPath });
-    await testInfo.attach("t001-boundary.png", {
-      path: boundaryPath,
-      contentType: "image/png",
-    });
     const entryMessageBounds = await history(page)
       .locator(`[data-message-id="${boundaryId}"] [data-bubble]`)
       .boundingBox();
@@ -348,12 +336,6 @@ appTest(
     await expect(
       history(page).getByRole("group", { name: "Message actions" }).first(),
     ).toHaveCSS("opacity", "0");
-    const afterPath = testInfo.outputPath("boundary-after.png");
-    await history(page).screenshot({ path: afterPath });
-    await testInfo.attach("boundary-after.png", {
-      path: afterPath,
-      contentType: "image/png",
-    });
 
     const targetId = await messageAfter(separator(page));
     expect(targetId).toBe(boundaryId);
@@ -421,12 +403,6 @@ appTest(
       labelBounds.y + labelBounds.height,
       "the boundary label clears the first unread message bubble",
     ).toBeLessThanOrEqual(messageBounds.y);
-    const revisitPath = testInfo.outputPath("boundary-revisit-grouped.png");
-    await history(page).screenshot({ path: revisitPath });
-    await testInfo.attach("boundary-revisit-grouped.png", {
-      path: revisitPath,
-      contentType: "image/png",
-    });
 
     await reachEdge(page, 1);
     await upper(page);
@@ -474,12 +450,6 @@ appTest(
     expect(bounds.y + bounds.height).toBeLessThanOrEqual(
       viewport.y + viewport.height,
     );
-    const narrowPath = testInfo.outputPath("boundary-narrow-dark.png");
-    await history(page).screenshot({ path: narrowPath });
-    await testInfo.attach("boundary-narrow-dark.png", {
-      path: narrowPath,
-      contentType: "image/png",
-    });
 
     await page.evaluate(() => {
       document.documentElement.dataset.colorMode = "light";

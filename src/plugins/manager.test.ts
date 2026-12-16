@@ -10,8 +10,12 @@ import {
 import { PagesService } from "../features/pages/service";
 import type { PluginStorage } from "./storage";
 import type { StorageResult } from "./types";
+import { pluginInstalled } from "./installation-status";
 
-const ready = (enabled = true, paused = false): StorageResult => ({
+const ready = (
+  enabled = true,
+  paused = false,
+): Extract<StorageResult, { status: "ready" }> => ({
   status: "ready",
   externalPluginsPaused: paused,
   catalog: {
@@ -157,8 +161,14 @@ it("keeps startup unsettled while a failed catalog read retries, but not in reco
   expect(pages.snapshot()).toHaveLength(0);
   expect(root.pluginStatus.settled?.()).toBe(true);
 });
-it("activates and observes CLI changes without any React subscribers", async () => {
-  const { plugins, pages, installation } = harness();
+it("activates and observes CLI changes without any React subscribers, polling an unchanged catalog by its key", async () => {
+  const { plugins, pages, installation } = harness({
+    getCatalog: vi.fn(async (_inUse?: readonly string[], known?: string) =>
+      known === "one"
+        ? { status: "unchanged" as const }
+        : { ...ready(), key: "one" },
+    ),
+  });
   expect(plugins.startup()).toBe("loading");
   await vi.advanceTimersByTimeAsync(0);
   expect(plugins.startup()).toBe("ready");
@@ -166,9 +176,14 @@ it("activates and observes CLI changes without any React subscribers", async () 
   const snapshot = plugins.snapshot();
   await vi.advanceTimersByTimeAsync(1000);
   expect(plugins.snapshot()).toBe(snapshot);
-  vi.mocked(installation.getCatalog).mockResolvedValue(ready(false));
+  expect(installation.getCatalog).toHaveBeenLastCalledWith(undefined, "one");
+  vi.mocked(installation.getCatalog).mockResolvedValue({
+    ...ready(false),
+    key: "two",
+  });
   await vi.advanceTimersByTimeAsync(1000);
   expect(pages.snapshot()).toHaveLength(0);
+  expect(plugins.snapshot().configuration).toEqual(ready(false));
 });
 it("publishes the managed policy beside the catalog and follows its changes without activating anything", async () => {
   const entry = {
@@ -279,6 +294,31 @@ it("deletes a plugin only once what it protects has been released", async () => 
   stop();
   await plugins.change("remove", "example");
   expect(release).toHaveBeenCalledTimes(2);
+});
+
+it("distinguishes a disabled installation from a confirmed uninstall", async () => {
+  const enabled = { ...ready(true, true), externalPluginsPaused: false };
+  const { plugins, root, installation } = harness({
+    getCatalog: vi.fn(async () => enabled),
+    changePlugin: vi.fn(async () => ready(false, true)),
+  });
+  expect(pluginInstalled(root, "example")).toBeUndefined();
+  await vi.advanceTimersByTimeAsync(0);
+  await plugins.change("disable", "example");
+  expect(pluginInstalled(root, "example")).toBe(true);
+
+  vi.mocked(installation.changePlugin).mockRejectedValueOnce(
+    new Error("Write failed"),
+  );
+  expect(await plugins.change("remove", "example")).toBe(false);
+  expect(pluginInstalled(root, "example")).toBe(true);
+
+  vi.mocked(installation.changePlugin).mockResolvedValueOnce({
+    ...enabled,
+    catalog: { ...enabled.catalog, plugins: [] },
+  });
+  expect(await plugins.change("remove", "example")).toBe(true);
+  expect(pluginInstalled(root, "example")).toBe(false);
 });
 
 it("holds other plugin edits until a delete's release and delete finish", async () => {

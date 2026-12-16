@@ -73,9 +73,6 @@ test("avatar strips drag without selecting, then still accept clicks and keyboar
     const afterKeyboard = await labels();
     await choice.click();
     await expect.poll(labels).not.toEqual(afterKeyboard);
-    await page.screenshot({
-      path: `test-results/avatar-drag-${editing ? "edit" : "create"}.png`,
-    });
   }
 });
 

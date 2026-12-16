@@ -220,7 +220,7 @@ it("keeps message history stable while an agent starts and stops typing", () => 
   expect(renders).toBeGreaterThan(afterTrim);
 });
 
-it("only updates mounted activity rows in the channel that received a tool step", () => {
+it("updates live steps in the right channel without rebuilding message history", () => {
   const live = fixture();
   let generation: number | null = null;
   const activity = createAgentActivity(
@@ -267,12 +267,22 @@ it("only updates mounted activity rows in the channel that received a tool step"
     );
   };
   try {
-    receive("turn_started", "channel");
+    receive("turn_started", "channel", { triggeringEventIds: [root] });
     receive("turn_started", "other");
     live.update([
       { pubkey: agent, channelId: "channel" },
       { pubkey: agent, channelId: "other" },
     ]);
+    const rows = [
+      message(root, "person"),
+      message("update", agent, { audience: "agents", replyParentId: root }),
+    ];
+    const agents = new Set([agent]);
+    const history = renderHook(() =>
+      useActivityPresentation(rows, session.agentActivity, agents),
+    );
+    const working = history.result.current;
+    expect(working.groups[0]?.working).toBe(true);
     const here = mountRow("channel");
     const there = mountRow("other");
     expect(here.result.current).toBe(true);
@@ -296,6 +306,13 @@ it("only updates mounted activity rows in the channel that received a tool step"
     );
     expect(here.renders()).toBeGreaterThan(hereBefore);
     expect(there.renders()).toBe(thereBefore);
+    history.rerender();
+    expect(history.result.current).toBe(working);
+    act(() => receive("turn_completed", "channel", { outcome: "failed" }));
+    expect(history.result.current.groups[0]?.working).toBe(false);
+    expect(history.result.current.groups[0]?.outcomes).toMatchObject([
+      { agent, state: "error" },
+    ]);
   } finally {
     act(() => activity.dispose());
   }

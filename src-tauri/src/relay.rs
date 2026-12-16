@@ -693,9 +693,24 @@ fn cancellable_read(method: &str, path: &str) -> bool {
 }
 
 /// The upload registry's semantics: a cancel may overtake its read IPC.
+/// The renderer does not queue reads, so the limit sits far above any burst of
+/// reads or overtaking cancels; it only stops a misbehaving page growing the maps.
 fn read_cancels() -> &'static Uploads {
     static CANCELS: OnceLock<Uploads> = OnceLock::new();
-    CANCELS.get_or_init(Uploads::default)
+    CANCELS.get_or_init(|| Uploads::with_limit(4096))
+}
+
+/// Reads belong to the page that started them.
+pub(crate) fn cancel_reads() {
+    read_cancels().cancel_all();
+}
+
+/// Releases a registered read however it ends, including when its future is dropped.
+struct ReadEntry<'a>(&'a str);
+impl Drop for ReadEntry<'_> {
+    fn drop(&mut self) {
+        read_cancels().finish(self.0);
+    }
 }
 
 /// The relay narrows `kind` to `u16`, so 94472 would alias 28936 there:
@@ -791,14 +806,13 @@ async fn cancellable(
     else {
         return Ok(cancelled_read());
     };
+    let _entry = ReadEntry(id);
     // Dropping the request future closes its connection.
-    let result = tokio::select! {
+    tokio::select! {
         biased;
         _ = cancelled => Ok(cancelled_read()),
         result = request => result,
-    };
-    read_cancels().finish(id);
-    result
+    }
 }
 
 #[tauri::command]
@@ -1155,12 +1169,27 @@ struct UploadState {
     active: HashMap<String, oneshot::Sender<()>>,
     pending: HashMap<String, Instant>,
 }
-#[derive(Default)]
-pub(crate) struct Uploads(std::sync::Mutex<UploadState>);
+pub(crate) struct Uploads {
+    state: std::sync::Mutex<UploadState>,
+    limit: usize,
+}
+
+impl Default for Uploads {
+    fn default() -> Self {
+        Self::with_limit(64)
+    }
+}
 
 impl Uploads {
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            state: Default::default(),
+            limit,
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, UploadState> {
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -1174,7 +1203,7 @@ impl Uploads {
         if uploads.active.contains_key(id) {
             return Err("Upload is already in progress".into());
         }
-        if uploads.active.len() >= 64 {
+        if uploads.active.len() >= self.limit {
             return Err("Uploads are busy".into());
         }
         let (sender, receiver) = oneshot::channel();
@@ -1196,7 +1225,7 @@ impl Uploads {
             uploads.pending.insert(id.into(), now);
             return;
         }
-        if uploads.pending.len() >= 64 {
+        if uploads.pending.len() >= self.limit {
             // With independent IPC calls we cannot distinguish an old cancel
             // from one that overtook its upload. Retire an arbitrary old pending
             // ID so a new cancellation still has a bounded chance to win.
@@ -1307,7 +1336,11 @@ pub(crate) async fn relay_upload<R: tauri::Runtime>(
             Some(fi.inner()),
             url,
             spool,
-            (header("x-buzz-content-type"), header("x-buzz-preparation")),
+            (
+                header("x-buzz-content-type"),
+                header("x-buzz-preparation"),
+                header("x-buzz-upload-usage"),
+            ),
             progress,
             &mut cancelled,
         )
@@ -1324,7 +1357,7 @@ async fn process_spool(
     fi: Option<&FederatedIdentity>,
     url: Url,
     spool: upload_spool::Spool,
-    (kind, preparation): (Option<&str>, Option<&str>),
+    (kind, preparation, usage): (Option<&str>, Option<&str>, Option<&str>),
     progress: Option<UploadProgress>,
     cancelled: &mut oneshot::Receiver<()>,
 ) -> Result<RelayResponse> {
@@ -1366,7 +1399,7 @@ async fn process_spool(
             .map_err(|_| "Upload hashing could not complete")??
     };
     tokio::select! {
-        result = upload_file(host, fi, url, kind, path, hash, progress) => result,
+        result = upload_file(host, fi, url, (kind, usage), path, hash, progress) => result,
         _ = &mut *cancelled => Err("Upload cancelled".into()),
     }
 }
@@ -1440,7 +1473,7 @@ async fn upload_file(
     host: &IdentityHost,
     fi: Option<&FederatedIdentity>,
     url: Url,
-    kind: Option<&str>,
+    (kind, usage): (Option<&str>, Option<&str>),
     path: std::path::PathBuf,
     (size, hash): (usize, String),
     progress: Option<UploadProgress>,
@@ -1455,7 +1488,7 @@ async fn upload_file(
                 assertion: assertion.as_ref(),
             },
             url,
-            kind,
+            (kind, usage),
             path,
             (size, hash),
             progress,
@@ -1469,11 +1502,23 @@ async fn upload_file(
     result
 }
 
+/// Tags for the upload's auth event. A known usage tells the relay which
+/// variant to build before its first request (block/buzz
+/// docs/nips/NIP-B7-labels.md); the allowlist mirrors `UPLOAD_USAGES` in
+/// src/features/relay/attachment-limits.ts.
+fn upload_tags(hash: &str, usage: Option<&str>) -> Vec<Vec<String>> {
+    let mut tags = vec![vec!["x".into(), hash.into()]];
+    if let Some(usage) = usage.filter(|usage| matches!(*usage, "emoji" | "attachment" | "avatar")) {
+        tags.push(vec!["usage".into(), usage.into()]);
+    }
+    tags
+}
+
 async fn upload_file_authorized(
     host: &IdentityHost,
     authorization: AuthorizationContext<'_>,
     url: Url,
-    kind: Option<&str>,
+    (kind, usage): (Option<&str>, Option<&str>),
     path: std::path::PathBuf,
     (size, hash): (usize, String),
     progress: Option<UploadProgress>,
@@ -1483,14 +1528,8 @@ async fn upload_file_authorized(
         .filter(|kind| valid_type(kind))
         .unwrap_or("application/octet-stream");
     let file = std::fs::File::open(path).map_err(upload_spool::storage_error)?;
-    let auth = blossom_auth(
-        host,
-        &url,
-        "upload",
-        "Upload attachment",
-        vec![vec!["x".into(), hash.clone()]],
-    )
-    .await?;
+    let tags = upload_tags(&hash, usage);
+    let auth = blossom_auth(host, &url, "upload", "Upload attachment", tags).await?;
     let mut request = client()?.put(url);
     if let Some(header) = authorization.assertion.and_then(Authorization::header) {
         request = request.header(HEADER, header);

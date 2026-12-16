@@ -18,7 +18,7 @@ test.beforeEach(async ({ page }) => {
 });
 const github = "https://github.com/block/buzz/pull/1";
 const ordinary = "https://example.test/external-link";
-const unsupported = "https://github.com/block/buzz/blob/main/README.md";
+const unsupported = "https://github.com/block/buzz/tree/main/docs";
 // Presentation plugins may shorten a raw URL label; the destination remains the contract.
 const link = (page, url) =>
   page.locator(`[data-channel-timeline] a[href=${JSON.stringify(url)}]`);
@@ -125,7 +125,7 @@ test("GitHub API errors offer prominent external opening before retry", async ({
   page,
   context,
   app,
-}, testInfo) => {
+}) => {
   const target = github;
   const detailsUrl = "https://api.github.com/repos/block/buzz/pulls/1";
   // Permit only this injected response's engine console reports by exact URL:
@@ -178,9 +178,6 @@ test("GitHub API errors offer prominent external opening before retry", async ({
   for (const mode of ["light", "dark"]) {
     await page.emulateMedia({ colorScheme: mode });
     await expect(page.locator("html")).toHaveAttribute("data-color-mode", mode);
-    await panel.screenshot({
-      path: testInfo.outputPath(`github-error-${mode}.png`),
-    });
   }
   expect(await popup(page, external)).toBe(target);
   await expect(alert).toBeVisible();
@@ -202,9 +199,6 @@ test("GitHub API errors offer prominent external opening before retry", async ({
     expect(box.x).toBeGreaterThanOrEqual(alertBox.x);
     expect(box.x + box.width).toBeLessThanOrEqual(alertBox.x + alertBox.width);
   }
-  await panel.screenshot({
-    path: testInfo.outputPath("github-error-narrow-200.png"),
-  });
   recover = true;
   await retry.click();
   await expect(
@@ -222,7 +216,7 @@ test("message link context menus open a pull request in the browser or GitHub pa
   page,
   context,
   app,
-}, testInfo) => {
+}) => {
   const target = `${github}?view=all`;
   const comment = `${github}#issuecomment-42`;
   for (const destination of [github, ordinary]) {
@@ -262,9 +256,6 @@ test("message link context menus open a pull request in the browser or GitHub pa
   });
   await page.emulateMedia({ colorScheme: "dark" });
   await expect(page.locator("html")).toHaveAttribute("data-color-mode", "dark");
-  await page.screenshot({
-    path: testInfo.outputPath("link-before-menu-dark.png"),
-  });
   await anchor.click({ button: "right" });
   const menu = page.getByRole("menu");
   const external = menu.getByRole("menuitem", {
@@ -281,12 +272,6 @@ test("message link context menus open a pull request in the browser or GitHub pa
   for (const mode of ["light", "dark"]) {
     await page.emulateMedia({ colorScheme: mode });
     await expect(page.locator("html")).toHaveAttribute("data-color-mode", mode);
-    await menu.screenshot({
-      path: testInfo.outputPath(`link-menu-${mode}.png`),
-    });
-    await page.screenshot({
-      path: testInfo.outputPath(`link-menu-context-${mode}.png`),
-    });
   }
   expect(await popup(page, external)).toBe(target);
   await expect(menu).toHaveCount(0);
@@ -566,7 +551,7 @@ test.describe("thread composer links", () => {
 test("PR Last updated remains relative in the built pane beside its checklist", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   const now = new Date("2026-10-02T00:00:00Z");
   await page.clock.setFixedTime(now);
   const updatedAt = new Date(now.getTime() - 180_000).toISOString();
@@ -624,9 +609,6 @@ test("PR Last updated remains relative in the built pane beside its checklist", 
   for (const mode of ["light", "dark"]) {
     await page.emulateMedia({ colorScheme: mode });
     await expect(page.locator("html")).toHaveAttribute("data-color-mode", mode);
-    await panel.screenshot({
-      path: testInfo.outputPath(`github-updated-${mode}.png`),
-    });
   }
   await page.setViewportSize({ width: 900, height: 950 });
   await page.evaluate(() => {
@@ -643,7 +625,4 @@ test("PR Last updated remains relative in the built pane beside its checklist", 
   await expect
     .poll(() => facts.evaluate((node) => node.scrollWidth <= node.clientWidth))
     .toBe(true);
-  await panel.screenshot({
-    path: testInfo.outputPath("github-updated-enlarged.png"),
-  });
 });

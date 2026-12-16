@@ -3745,7 +3745,22 @@ async fn upload(
     let path = directory.path().join("source");
     std::fs::write(&path, bytes).unwrap();
     let hash = upload_spool::hash_file(&path)?;
-    upload_file(host, None, url, kind, path, hash, progress).await
+    upload_file(host, None, url, (kind, None), path, hash, progress).await
+}
+
+#[test]
+fn upload_auth_signs_only_a_known_usage() {
+    assert_eq!(
+        upload_tags("hash", Some("avatar")),
+        [vec!["x", "hash"], vec!["usage", "avatar"]]
+    );
+    for rejected in [None, Some("banner"), Some("Attachment"), Some("")] {
+        assert_eq!(
+            upload_tags("hash", rejected),
+            [vec!["x", "hash"]],
+            "{rejected:?}"
+        );
+    }
 }
 
 fn upload_descriptor(bytes: &[u8]) -> serde_json::Value {
@@ -4588,7 +4603,7 @@ async fn spool_processing_cleans_after_upstream_and_conversion_failures() {
             None,
             url,
             spool,
-            (None, preparation),
+            (None, preparation, None),
             None,
             &mut cancel,
         )
@@ -4618,7 +4633,7 @@ async fn cancelled_spool_processing_never_starts_upstream_and_cleans() {
         None,
         Url::parse("https://relay.test/upload").unwrap(),
         spool,
-        (None, None),
+        (None, None, None),
         None,
         &mut cancel
     )
@@ -4703,7 +4718,7 @@ async fn converted_spool_streams_signed_output_then_removes_both_files() {
         None,
         url,
         spool,
-        (None, Some("video:avi")),
+        (None, Some("video:avi"), None),
         None,
         &mut cancel,
     )
@@ -4752,7 +4767,15 @@ async fn running_upstream_cancellation_closes_request_and_cleans_spool() {
         socket.read(&mut block).unwrap()
     });
     let host = IdentityHost::fixture();
-    let work = process_spool(&host, None, url, spool, (None, None), None, &mut cancel);
+    let work = process_spool(
+        &host,
+        None,
+        url,
+        spool,
+        (None, None, None),
+        None,
+        &mut cancel,
+    );
     tokio::pin!(work);
     tokio::select! {
         _ = ready => uploads.cancel("running"),
@@ -5157,7 +5180,7 @@ mod federated_header {
             &community.host,
             Some(&community.fi),
             community.origin.join("/upload").unwrap(),
-            Some("image/png"),
+            (Some("image/png"), None),
             path,
             hash,
             None,
@@ -5210,7 +5233,7 @@ mod federated_header {
             &community.host,
             Some(&community.fi),
             community.origin.join("/upload").unwrap(),
-            Some("image/png"),
+            (Some("image/png"), None),
             path,
             hash,
             None,
@@ -5397,6 +5420,74 @@ async fn finished_native_reads_release_their_cancel_slot() {
             Err(error) => assert_eq!(error.to_string(), "relay down"),
         }
     }
+}
+
+#[tokio::test]
+async fn native_reads_beyond_the_upload_limit_run_together_and_cancel() {
+    // A disposed reader can cancel a whole burst before native registers it.
+    let overtaken: Vec<String> = (0..65)
+        .map(|read| format!("{read:08}-6666-4666-8666-666666666666"))
+        .collect();
+    for id in &overtaken {
+        relay_http_cancel(id.clone()).unwrap();
+    }
+    for id in &overtaken {
+        let response = cancellable(Some(id), "POST", "/query", async {
+            unreachable!("an already cancelled read must not be sent")
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.status, CANCELLED_READ);
+    }
+
+    // The renderer no longer queues reads, so a burst exceeds the 64 upload slots.
+    let ids: Vec<String> = (0..65)
+        .map(|read| format!("{read:08}-5555-4555-8555-555555555555"))
+        .collect();
+    let reads: Vec<_> = ids
+        .iter()
+        .cloned()
+        .map(|id| {
+            tokio::spawn(async move {
+                cancellable(Some(&id), "POST", "/query", std::future::pending()).await
+            })
+        })
+        .collect();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ids
+            .iter()
+            .all(|id| read_cancels().lock().active.contains_key(id))
+        {
+            assert!(
+                reads.iter().all(|read| !read.is_finished()),
+                "a read failed to register"
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all reads registered");
+    for id in &ids {
+        relay_http_cancel(id.clone()).unwrap();
+    }
+    for read in reads {
+        assert_eq!(read.await.unwrap().unwrap().status, CANCELLED_READ);
+    }
+
+    // A read whose future is dropped, as on IPC teardown, releases its entry.
+    let dropped = "77777777-7777-4777-8777-777777777777";
+    let read = tokio::spawn(cancellable(
+        Some(dropped),
+        "POST",
+        "/query",
+        std::future::pending(),
+    ));
+    while !read_cancels().lock().active.contains_key(dropped) {
+        tokio::task::yield_now().await;
+    }
+    read.abort();
+    let _ = read.await;
+    assert!(!read_cancels().lock().active.contains_key(dropped));
 }
 
 #[test]

@@ -86,6 +86,20 @@ export function transferAttachmentDraft(
 
 const drafts = new WeakMap<ComposerSession, Map<string, AttachmentDraft>>();
 
+/** Each session's drafts holding a file that an app restart would lose. A
+ * saved draft counts while it holds a file not yet uploaded, or uploaded files
+ * whose save failed, since a composer can reopen it after navigation. A draft
+ * with no saved place (a scheduled edit, or no host) counts only while a
+ * composer shows it and it holds a file not yet uploaded: closing it discards
+ * the draft. A replaced session's drafts no composer can reopen, so they drop
+ * with it. */
+const unsaved = new WeakMap<ComposerSession, Set<AttachmentDraft>>();
+
+/** Whether a draft in `session` holds a file only in memory. */
+export function hasUnsavedAttachment(session?: ComposerSession) {
+  return !!session && !!unsaved.get(session)?.size;
+}
+
 /** Files held for a composer `key`, without creating its draft. */
 export function attachmentDraftCount(session: ComposerSession, key: string) {
   return drafts.get(session)?.get(key)?.snapshot().length ?? 0;
@@ -146,6 +160,21 @@ function restoreFiles([scope, key]: SavedFiles) {
 /** Tab-local files survive navigation. With `saved`, uploaded files also
  * survive reload; local bytes still upload in this tab only. Delivery remains
  * outbox-owned. A new chat's draft uploads before its channel exists. */
+function trackUnsaved(
+  session: ComposerSession,
+  store: AttachmentDraft,
+  atRisk: boolean,
+) {
+  let stores = unsaved.get(session);
+  if (!stores) {
+    if (!atRisk) return;
+    stores = new Set();
+    unsaved.set(session, stores);
+  }
+  if (atRisk) stores.add(store);
+  else stores.delete(store);
+}
+
 export function attachmentDraft(
   session: ComposerSession,
   key: string,
@@ -171,23 +200,32 @@ export function attachmentDraft(
     items.flatMap((item) => (item.uploaded ? [item.uploaded] : []));
   // Save only this store's changes, so a stale window cannot rewrite a clear.
   let savedFiles = JSON.stringify(uploadedFiles());
+  /** Whether storage holds `savedFiles`; a failed write leaves them only here. */
+  let persisted = true;
   const save = () => {
     if (!saved) return;
     const files = uploadedFiles();
     const revision = JSON.stringify(files);
     if (revision === savedFiles) return;
     savedFiles = revision;
+    persisted = !files.length;
     try {
-      if (files.length) writeView(...saved, files);
+      if (files.length) persisted = writeView(...saved, files);
       else clearView(...saved);
     } catch {
       /* Storage unavailable; the files remain in this tab. */
     }
   };
+  /** Whether a restart now would lose a file this draft holds. */
+  const atRisk = () => {
+    const local = items.some((item) => !item.uploaded);
+    return saved ? local || !persisted : local && listeners.size > 0;
+  };
   let count = items.length;
   const emit = () => {
     for (const listener of listeners) listener();
     save();
+    trackUnsaved(session, store, atRisk());
     if (items.length === count) return;
     count = items.length;
     for (const listener of countListeners.get(session) ?? []) listener();
@@ -358,10 +396,11 @@ export function attachmentDraft(
       owners.set(key, store);
       listeners.add(listener);
       if (listeners.size === 1) store.resume();
+      trackUnsaved(session, store, atRisk());
       return () => {
         listeners.delete(listener);
         if (!listeners.size) {
-          cancelActive(false);
+          cancelActive(false); // its emit drops a closed unsaved-place draft
           if (!items.length && owners.get(key) === store) owners.delete(key);
         }
       };

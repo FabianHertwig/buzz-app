@@ -184,6 +184,90 @@ test("replacement sessions are isolated from retained state and old callbacks", 
   expect(mounted.result.current.selected).toBe("late-old-tab");
 });
 
+test("cached Settings intent hydrates without carrying old callbacks or unrelated panels", () => {
+  const first = {
+    scope: "https://example.org:viewer",
+    viewer: "viewer",
+  } as RelaySession;
+  const second = { ...first } as RelaySession;
+  const h = renderHook(
+    ({ session, cached }) =>
+      useChannelTabState(session, "alpha", "messages", undefined, cached),
+    { initialProps: { session: first, cached: true } },
+  );
+  act(() => {
+    h.result.current.setSettings({ channelId: "alpha" });
+    h.result.current.openThreadTab("alpha", "reply", "root");
+    h.result.current.select("settings");
+  });
+  const oldSettings = h.result.current.setSettings;
+  const oldOpening = h.result.current.settings;
+  h.rerender({ session: second, cached: false });
+  expect(h.result.current).toMatchObject({
+    settings: { channelId: "alpha" },
+    selected: "settings",
+    paneOpen: true,
+    tabs: [],
+    entries: [],
+  });
+  expect(h.result.current.settings?.id).not.toBe(oldOpening?.id);
+  act(() => oldSettings(undefined));
+  expect(h.result.current.settings?.channelId).toBe("alpha");
+  act(() => h.result.current.setSettings(undefined));
+  expect(h.result.current.settings).toBeUndefined();
+});
+
+test("Settings behind a hidden cached pane stay hidden through hydration", () => {
+  const first = {
+    scope: "https://example.org:viewer",
+    viewer: "viewer",
+  } as RelaySession;
+  const h = renderHook(
+    ({ session, cached }) =>
+      useChannelTabState(session, "alpha", "messages", undefined, cached),
+    { initialProps: { session: first, cached: true } },
+  );
+  act(() => {
+    h.result.current.setSettings({ channelId: "alpha" });
+    h.result.current.openThreadTab("alpha", "reply", "root");
+    h.result.current.setPaneOpen(false);
+  });
+  h.rerender({ session: { ...first } as RelaySession, cached: false });
+  expect(h.result.current.settings?.channelId).toBe("alpha");
+  expect(h.result.current.getSelection().paneShown).toBe(false);
+  act(() => h.result.current.setPaneOpen(true));
+  expect(h.result.current.getSelection()).toMatchObject({
+    paneShown: true,
+    sideShown: "settings",
+  });
+});
+
+test.each(["account", "community", "live reset"])(
+  "Settings do not hydrate across %s",
+  (change) => {
+    const first = {
+      scope: "https://example.org:viewer",
+      viewer: "viewer",
+    } as RelaySession;
+    const h = renderHook(
+      ({ session, cached }) =>
+        useChannelTabState(session, "alpha", "messages", undefined, cached),
+      { initialProps: { session: first, cached: change !== "live reset" } },
+    );
+    act(() => h.result.current.setSettings({ channelId: "alpha" }));
+    const second = {
+      ...first,
+      ...(change === "account"
+        ? { viewer: "other" }
+        : change === "community"
+          ? { scope: "https://other.example.org:viewer" }
+          : {}),
+    } as RelaySession;
+    h.rerender({ session: second, cached: false });
+    expect(h.result.current.settings).toBeUndefined();
+  },
+);
+
 test("closing and reopening settings starts a fresh view while hiding the pane retains it", () => {
   const session = {} as RelaySession;
   const mounted = renderHook(() => useChannelTabState(session, "alpha"));

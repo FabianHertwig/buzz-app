@@ -114,9 +114,15 @@ async function setup(
   });
   vi.stubGlobal("fetch", fetcher);
   const transport = await connectBrokerTransport();
+  const windowPriorities: (string | undefined)[] = [];
   let traffic!: LiveCallbacks;
   const owner = createRelaySession({
     ...transport,
+    query(filters, signal, id, priority) {
+      if (filters.some((filter) => filter.thread_window))
+        windowPriorities.push(priority);
+      return transport.query(filters, signal, id, priority);
+    },
     subscribe(callbacks) {
       traffic = callbacks;
       return { update() {}, retry() {}, dispose() {} };
@@ -129,6 +135,7 @@ async function setup(
     traffic,
     requests,
     fetcher,
+    windowPriorities,
     view: owner.session.thread(channel, root.id),
     transport,
   };
@@ -1415,12 +1422,7 @@ it("shows a read view's window, then reads older pages for the parent of a loade
       .filter((status) => !status.startsWith("ready")),
   ).toEqual([]);
   expect(windows(h.requests.slice(before))).toEqual([10, 50]);
-  expect(
-    h.fetcher.mock.calls
-      .filter(([, sent]) => String(sent?.body).includes("thread_window"))
-      .map(([, sent]) => new Headers(sent?.headers).get("X-Buzz-Read-Priority"))
-      .slice(-2),
-  ).toEqual(["foreground", "background"]);
+  expect(h.windowPriorities.slice(-2)).toEqual(["foreground", "background"]);
   expect(view.snapshot().replies.map((row) => row.id)).toContain(parent.id);
   view.dispose();
 });
@@ -1863,14 +1865,7 @@ it("reads a page a person asks for in place of a read view's read for a missing 
   release();
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(windows(h.requests)).toEqual([10, 50, 50]);
-  const sent = h.fetcher.mock.calls
-    .map(([, sent]) => sent)
-    .filter((sent) => String(sent?.body).includes("thread_window"));
-  expect(
-    sent
-      .map((sent) => new Headers(sent?.headers).get("X-Buzz-Read-Priority"))
-      .slice(-2),
-  ).toEqual(["background", "foreground"]);
+  expect(h.windowPriorities.slice(-2)).toEqual(["background", "foreground"]);
   // The page was read from the cursor the read for the parent had: the
   // oldest reply of the first window.
   const cursors = h.requests
@@ -2511,11 +2506,12 @@ it("still recovers HTTP 503 thread reads when the live stream stays retrying, an
     });
     expect(recovery.snapshot().recovering).toBe(true);
 
-    // Server heals while live stream is still retrying: stepping through the
-    // recovery backoff recovers without waiting on live.
+    // Server heals while live stream is still retrying. The recovery read
+    // that failed at 15 s retries after 1 s, without waiting on live.
     failing = false;
-    for (let step = 0; step < 30 && view.snapshot().status !== "ready"; step++)
-      await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    // Park the clock while WebCrypto verifies the response. Polling by
+    // advancing it can expire the read's deadline before verification settles.
     await vi.waitFor(
       () =>
         expect(view.snapshot()).toMatchObject({

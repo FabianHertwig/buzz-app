@@ -68,7 +68,7 @@ test("real Settings keys respect dialogs and modifiers, focus Settings, and pres
 test("zoom keys scale text, icons and spacing together and persist/reset", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await open(page, app);
   const modifier = await mod(page);
   const composer = page.getByRole("textbox", {
@@ -154,9 +154,6 @@ test("zoom keys scale text, icons and spacing together and persist/reset", async
   expect(await font(composer)).toBeCloseTo(base.composer * 2, 1);
   expect(await font(message)).toBeCloseTo(base.message * 2, 1);
   await expect(composer).toBeInViewport();
-  await page.screenshot({
-    path: testInfo.outputPath("interface-200-percent.png"),
-  });
   await page.keyboard.press(`${modifier}+0`);
   await scale(page, 1);
   await expectGeometry(1);

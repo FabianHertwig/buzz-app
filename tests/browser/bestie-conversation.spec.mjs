@@ -6,7 +6,7 @@ import { clickRow } from "./timeline.mjs";
 // dragging a thread between panes, focus, and responsive/text-size treatment.
 test("Bestie uses the conversation split workspace and retains both drafts", async ({
   page,
-}, testInfo) => {
+}) => {
   await page.goto("/tests/fixtures/bestie-conversation.html");
   const composer = page.getByRole("textbox", { name: "Message Bestie" });
   await composer.fill("Main draft");
@@ -35,15 +35,6 @@ test("Bestie uses the conversation split workspace and retains both drafts", asy
         return box ? Math.round(box.x + box.width) : 0;
       })
       .toBe(width);
-    if (
-      process.env.BESTIE_SHOTS &&
-      testInfo.project.name === "chromium" &&
-      (width === 1440 || width === 480)
-    ) {
-      await page.screenshot({
-        path: `${process.env.BESTIE_SHOTS}/final-${width}-thread.png`,
-      });
-    }
     if (width === 1440) {
       const chatBox = await composer.boundingBox(),
         threadBox = await thread.boundingBox();
@@ -159,7 +150,7 @@ test("Bestie profile tabs restore with history and explicit Close retires their 
 
 test("Bestie stays within a block host with multiline history at narrow widths", async ({
   page,
-}, testInfo) => {
+}) => {
   await page.setViewportSize({ width: 480, height: 950 });
   await page.goto("/tests/fixtures/bestie-conversation.html?long");
   const composer = page.getByRole("textbox", { name: "Message Bestie" });
@@ -192,10 +183,6 @@ test("Bestie stays within a block host with multiline history at narrow widths",
   await expect(
     page.getByRole("textbox", { name: "Reply to thread" }),
   ).toBeInViewport({ ratio: 1 });
-  if (process.env.BESTIE_SHOTS && testInfo.project.name === "chromium")
-    await page.screenshot({
-      path: `${process.env.BESTIE_SHOTS}/p2-block-host-long-thread-settled.png`,
-    });
 });
 
 test("the agent tabs API and Bestie operate on the same workspace", async ({
