@@ -43,6 +43,7 @@ import {
 } from "../../features/relay/channel-details-protocol";
 import { Switch } from "../../shared/design-system/ui/Switch";
 import { DEFAULT_TEMPORARY_CHANNEL_TTL_SECONDS } from "../../features/relay/channel-writes";
+import { newChannelsPrivatePreference } from "../../features/channels/new-channel-privacy-preference";
 import styles from "./CreateChannelDialog.module.css";
 
 export type CreateChannelInput = ChannelCreationInput;
@@ -108,7 +109,9 @@ function OpenCreateChannelDialog({
   const [temporaryTtl, setTemporaryTtl] = useState(
     DEFAULT_TEMPORARY_CHANNEL_TTL_SECONDS,
   );
-  const [privateChannel, setPrivateChannel] = useState(false);
+  // Read once per opening: changing the setting mid-edit never flips a draft.
+  const [startPrivate] = useState(newChannelsPrivatePreference);
+  const [privateChannel, setPrivateChannel] = useState(startPrivate);
   const created = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -261,7 +264,7 @@ function OpenCreateChannelDialog({
     setDescription("");
     setLifetime("ongoing");
     setTemporaryTtl(DEFAULT_TEMPORARY_CHANNEL_TTL_SECONDS);
-    setPrivateChannel(false);
+    setPrivateChannel(startPrivate);
     setPrivacyChoice(undefined);
     setConfirmDiscard(false);
     setError("");
@@ -269,7 +272,7 @@ function OpenCreateChannelDialog({
     setStarred(initialStarred);
     setTemplateId(undefined);
     setShareWorkspaceInstructions(true);
-  }, [open, initialGroup, initialStarred]);
+  }, [open, initialGroup, initialStarred, startPrivate]);
 
   const normalizedName = canonicalDetailsName(name);
   const errors = detailsDraftErrors({
@@ -285,7 +288,7 @@ function OpenCreateChannelDialog({
   const dirty =
     name !== "" ||
     description !== "" ||
-    privateChannel ||
+    privateChannel !== startPrivate ||
     lifetime !== "ongoing" ||
     groupId !== initialGroup ||
     !shareWorkspaceInstructions ||

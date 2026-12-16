@@ -475,9 +475,9 @@ it("resolves user overrides at match time for plugin and host bindings", async (
     runtime.reconcile([plugin("a")]);
     await vi.waitFor(() => expect(service.snapshot()).toHaveLength(1));
     // No override: the registered default applies.
-    b.key();
+    b.key("K");
     expect(calls).toEqual(["a:one"]);
-    overrides.set("a/action", [{ key: "p", mod: true, shift: true }]);
+    overrides.set("a/action", [{ key: "P", mod: true, shift: true }]);
     expect(b.key().defaultPrevented).toBe(false);
     expect(b.key("p", { shiftKey: true }).defaultPrevented).toBe(true);
     expect(calls).toEqual(["a:one", "a:one"]);
@@ -492,20 +492,36 @@ it("resolves user overrides at match time for plugin and host bindings", async (
     expect(calls.at(-1)).toBe("a:two");
     expect(service.snapshot()[0]?.binding).toEqual([{ key: "k", mod: true }]);
     // A host binding's overridden chord is the reserved one.
+    const defaultRun = vi.fn();
+    const removeDefault = service.registerHost({
+      ...shortcut(defaultRun),
+      id: "default-action",
+      binding: { key: "p", mod: true, shift: true },
+    });
     const hostRun = vi.fn();
     const remove = service.registerHost({
       ...shortcut(hostRun),
       id: "host-action",
-      binding: { key: "h", mod: true },
+      binding: [
+        { key: "H", mod: true },
+        { key: "\u001d", mod: true },
+      ],
     });
     overrides.set("host-action", [{ key: "p", mod: true, shift: true }]);
     b.key("p", { shiftKey: true });
     expect(hostRun).toHaveBeenCalledTimes(1);
+    expect(defaultRun).not.toHaveBeenCalled();
     expect(calls).toHaveLength(3);
     expect(b.key("h").defaultPrevented).toBe(false);
+    expect(b.key("ArrowRight").defaultPrevented).toBe(false);
     overrides.delete("host-action");
     b.key("h");
-    expect(hostRun).toHaveBeenCalledTimes(2);
+    b.key("ArrowRight");
+    expect(hostRun).toHaveBeenCalledTimes(3);
+    b.key("p", { shiftKey: true });
+    expect(defaultRun).toHaveBeenCalledOnce();
+    expect(calls).toHaveLength(3);
+    removeDefault();
     b.key("p", { shiftKey: true });
     expect(calls).toHaveLength(4);
     remove();
@@ -786,7 +802,8 @@ it("keeps open modals, password fields and recovery chords from keymap scopes", 
       ctx.shortcuts.pushScope(scope);
     },
   }));
-  const service = new ShortcutsService(root, b.host);
+  const bindings = createShortcutBindings(window);
+  const service = new ShortcutsService(root, b.host, bindings);
   service.registerHost({
     id: "app-reload",
     title: "Reload Buzz",
@@ -826,10 +843,16 @@ it("keeps open modals, password fields and recovery chords from keymap scopes", 
     // Recovery chords always reach Buzz.
     expect(b.key("r").defaultPrevented).toBe(true);
     expect(reload).toHaveBeenCalledOnce();
-
+    bindings.set("app-reload", { key: "L", mod: true });
+    expect(b.key("l").defaultPrevented).toBe(true);
+    expect(reload).toHaveBeenCalledTimes(2);
     expect(scope).not.toHaveBeenCalled();
+    b.key("r");
+    expect(scope).toHaveBeenCalledOnce();
     expect(b.key("j", plain).defaultPrevented).toBe(true);
   } finally {
+    bindings.reset();
+    bindings.dispose();
     await root.fiber.dispose();
   }
 });

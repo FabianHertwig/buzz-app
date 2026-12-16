@@ -17,7 +17,7 @@ async function createWorkspace(page, id, name) {
   await page
     .locator(`[data-solo-destination-id="${id}"]`)
     .click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Move to…", exact: true }).hover();
+  await page.getByRole("menuitem", { name: "Move to", exact: true }).hover();
   await page
     .getByRole("menuitem", { name: "Create new…", exact: true })
     .click();

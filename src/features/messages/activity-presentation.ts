@@ -3,6 +3,7 @@ import { isStableArray } from "../../shared/freeze-array.ts";
 import type { ChannelMessage } from "../relay/contracts";
 import { useChannelActivitySubscription } from "../agents/use-channel-agent-activity";
 import type { RelaySession } from "../relay/session";
+import { sameRequestState } from "../agents/request-activity";
 import { requestWork, isSettledWork } from "../agents/request-work";
 import { continuesMessageGroup } from "./message-grouping";
 import { activityRuns } from "./activity-groups";
@@ -506,24 +507,17 @@ export function useActivityHistorySnapshot(
   activity: Activity | undefined,
   channelId: string | undefined,
 ) {
-  const subscribe = useChannelActivitySubscription(activity, channelId);
+  const subscribe = useChannelActivitySubscription(
+    activity,
+    channelId,
+    "requests",
+  );
   const read = useMemo(() => {
     let previous: Snapshot | undefined;
     return () => {
-      const next =
-        channelId === undefined ? undefined : activity?.snapshot(channelId);
-      if (
-        next !== previous &&
-        (!next ||
-          !previous ||
-          previous.records !== next.records ||
-          previous.turns !== next.turns ||
-          (previous.local !== next.local &&
-            (previous.local?.length || next.local?.length)) ||
-          previous.status !== next.status ||
-          previous.trimmed !== next.trimmed ||
-          !!previous.turnsTrimmed !== !!next.turnsTrimmed)
-      )
+      if (!activity || channelId === undefined) return undefined;
+      const next = activity.snapshot(channelId);
+      if (!previous || !sameRequestState(previous, next, channelId))
         previous = next;
       return previous;
     };

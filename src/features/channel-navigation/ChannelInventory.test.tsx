@@ -1538,11 +1538,15 @@ it("offers DMs a Move conversation menu and relocates them into a saved group", 
     await screen.findByRole("button", { name: "Alice" });
     const row = screen.getByRole("button", { name: "Alice" });
     fireEvent.keyDown(row, { key: "ContextMenu" });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
+    // The home section has no row: nothing is filled and nothing to remove.
     expect(
-      await screen.findByRole("menuitemradio", { name: "Direct messages" }),
-    ).toBeChecked();
-    await screen.findByRole("menuitemradio", { name: "Work" });
+      await screen.findByRole("menuitemradio", { name: "Work" }),
+    ).not.toBeChecked();
+    expect(
+      screen.queryByRole("menuitemradio", { name: "Direct messages" }),
+    ).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /^Remove from/ })).toBeNull();
     fireEvent.click(screen.getByRole("menuitemradio", { name: "Work" }));
     await waitFor(() =>
       expect(write).toHaveBeenCalledWith(
@@ -1561,13 +1565,11 @@ it("offers DMs a Move conversation menu and relocates them into a saved group", 
     fireEvent.keyDown(screen.getByRole("button", { name: "Alice" }), {
       key: "ContextMenu",
     });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
     expect(
       await screen.findByRole("menuitemradio", { name: "Work" }),
     ).toBeChecked();
-    fireEvent.click(
-      screen.getByRole("menuitemradio", { name: "Direct messages" }),
-    );
+    fireEvent.click(screen.getByRole("menuitem", { name: "Remove from Work" }));
     await waitFor(() => {
       expect(
         document.querySelector('[data-sidebar-section="dms"]'),
@@ -1628,7 +1630,7 @@ it("lists forums under Channels and moves them into a saved group", async () => 
       document.querySelector('[data-sidebar-section="forums"]'),
     ).not.toContainElement(row);
     fireEvent.keyDown(row, { key: "ContextMenu" });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
     fireEvent.click(await screen.findByRole("menuitemradio", { name: "Work" }));
     await waitFor(() =>
       expect(write).toHaveBeenCalledWith(
@@ -1640,6 +1642,175 @@ it("lists forums under Channels and moves them into a saved group", async () => 
       expect(
         document.querySelector('[data-sidebar-section="group:work"]'),
       ).toContainElement(screen.getByRole("button", { name: "ideas" })),
+    );
+  } finally {
+    preferences.dispose();
+  }
+});
+
+it("files a chat from Move to in sidebar order, with Favorites as its own place", async () => {
+  let saved: SidebarPreferences = {
+    sections: [
+      { id: "alpha-ws", name: "Alpha", order: 0 },
+      { id: "zulu-ws", name: "Zulu", order: 1 },
+    ],
+    // The sidebar shows Zulu above Alpha, so the menu does too.
+    sectionOrder: ["starred", "group:zulu-ws", "group:alpha-ws"],
+    assignments: { beta: "zulu-ws" },
+    starred: [],
+    muted: [],
+  };
+  const write = vi.fn(
+    async (intent: { channelId?: string; sectionId?: string }) => {
+      const { [intent.channelId ?? ""]: _, ...rest } = saved.assignments;
+      saved = {
+        ...saved,
+        assignments: intent.sectionId
+          ? { ...rest, [intent.channelId ?? ""]: intent.sectionId }
+          : rest,
+      };
+      return { sections: saved.sections, assignments: saved.assignments };
+    },
+  );
+  const star = vi.fn(
+    async ({ channelId, starred }: { channelId: string; starred: boolean }) => {
+      const others = saved.starred.filter((id) => id !== channelId);
+      saved = { ...saved, starred: starred ? [...others, channelId] : others };
+      return saved.starred;
+    },
+  );
+  const preferences = createSidebarPreferencesStore({
+    read: async () => saved,
+    available: true,
+    write,
+    writeStar: star,
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries);
+  const user = userEvent.setup();
+  const openMoveTo = async () => {
+    fireEvent.keyDown(await screen.findByRole("button", { name: "beta" }), {
+      key: "ContextMenu",
+    });
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
+    return screen.findByRole("menu", { name: "Move beta to workspace" });
+  };
+  const choices = (menu: HTMLElement) =>
+    within(menu)
+      .getAllByRole("menuitemradio")
+      .map((item) => item.textContent);
+  try {
+    render(h.view("alpha"));
+    let menu = await openMoveTo();
+    expect(choices(menu)).toEqual(["Favorites", "Zulu", "Alpha"]);
+    expect(
+      within(menu).getByRole("menuitemradio", { name: "Zulu" }),
+    ).toBeChecked();
+    // Choosing where it already is changes nothing.
+    fireEvent.click(within(menu).getByRole("menuitemradio", { name: "Zulu" }));
+    expect(write).not.toHaveBeenCalled();
+    expect(star).not.toHaveBeenCalled();
+    await user.keyboard("{Escape}{Escape}");
+
+    menu = await openMoveTo();
+    fireEvent.click(
+      within(menu).getByRole("menuitemradio", { name: "Favorites" }),
+    );
+    await waitFor(() => expect(saved.starred).toEqual(["beta"]));
+
+    // A favorite shows only in Favorites: no workspace is filled, and the one
+    // way out is Remove from Favorites.
+    menu = await openMoveTo();
+    expect(
+      within(menu).getByRole("menuitemradio", { name: "Favorites" }),
+    ).toBeChecked();
+    expect(
+      within(menu).getByRole("menuitemradio", { name: "Zulu" }),
+    ).not.toBeChecked();
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .filter((item) => item.textContent?.startsWith("Remove from"))
+        .map((item) => item.textContent),
+    ).toEqual(["Remove from Favorites"]);
+
+    // Picking the workspace it was in underneath moves it back there.
+    fireEvent.click(within(menu).getByRole("menuitemradio", { name: "Zulu" }));
+    await waitFor(() => expect(saved.starred).toEqual([]));
+    expect(saved.assignments).toEqual({ beta: "zulu-ws" });
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-sidebar-section="group:zulu-ws"]'),
+      ).toContainElement(screen.getByRole("button", { name: "beta" })),
+    );
+
+    menu = await openMoveTo();
+    fireEvent.click(
+      within(menu).getByRole("menuitemradio", { name: "Favorites" }),
+    );
+    await waitFor(() => expect(saved.starred).toEqual(["beta"]));
+    menu = await openMoveTo();
+    fireEvent.click(
+      within(menu).getByRole("menuitem", { name: "Remove from Favorites" }),
+    );
+    await waitFor(() => expect(saved.starred).toEqual([]));
+    // Leaving Favorites returns the chat to the workspace it came from.
+    expect(saved.assignments).toEqual({ beta: "zulu-ws" });
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-sidebar-section="group:zulu-ws"]'),
+      ).toContainElement(screen.getByRole("button", { name: "beta" })),
+    );
+  } finally {
+    preferences.dispose();
+  }
+});
+
+it("sends a favorite home from Remove from Favorites when its workspace is gone", async () => {
+  let saved: SidebarPreferences = {
+    sections: [{ id: "work", name: "Work", order: 0 }],
+    assignments: { beta: "deleted" },
+    starred: ["beta"],
+    muted: [],
+  };
+  const write = vi.fn(async () => ({
+    sections: saved.sections,
+    assignments: {},
+  }));
+  const star = vi.fn(
+    async ({ channelId, starred }: { channelId: string; starred: boolean }) => {
+      const others = saved.starred.filter((id) => id !== channelId);
+      saved = { ...saved, starred: starred ? [...others, channelId] : others };
+      return saved.starred;
+    },
+  );
+  const preferences = createSidebarPreferencesStore({
+    read: async () => saved,
+    available: true,
+    write,
+    writeStar: star,
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries);
+  const user = userEvent.setup();
+  try {
+    render(h.view("alpha"));
+    fireEvent.keyDown(await screen.findByRole("button", { name: "beta" }), {
+      key: "ContextMenu",
+    });
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Remove from Favorites" }),
+    );
+    await waitFor(() => expect(saved.starred).toEqual([]));
+    expect(write).not.toHaveBeenCalledWith(
+      expect.objectContaining({ sectionId: expect.anything() }),
+      expect.anything(),
+    );
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-sidebar-section="starred"]'),
+      ).not.toContainElement(screen.queryByRole("button", { name: "beta" })),
     );
   } finally {
     preferences.dispose();
@@ -2051,7 +2222,7 @@ it("rejects a deferred header Create section after its navigation origin retires
     ),
   );
   await user.click(screen.getByRole("button", { name: "Channel actions" }));
-  await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+  await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
   const create = await screen.findByRole("menuitem", { name: "Create new…" });
   // Hold only the deferred handoff after the menu is ready, not a timing delay.
   const frames: FrameRequestCallback[] = [];
@@ -2139,7 +2310,7 @@ it("offers only Copy link for a not-joined preview, keeping sidebar actions for 
   expect(
     screen.getByRole("menuitem", { name: "View channel details" }),
   ).toBeVisible();
-  expect(screen.queryByRole("menuitem", { name: "Move to…" })).toBeNull();
+  expect(screen.queryByRole("menuitem", { name: "Move to" })).toBeNull();
   expect(screen.queryByRole("menuitem", { name: "Mute" })).toBeNull();
   expect(screen.queryByRole("menuitem", { name: /^Mark as/ })).toBeNull();
   await user.keyboard("{Escape}");
@@ -2147,7 +2318,7 @@ it("offers only Copy link for a not-joined preview, keeping sidebar actions for 
   mounted.rerender(header({ ...preview, viewerRole: "guest" }));
   await user.click(screen.getByRole("button", { name: "Channel actions" }));
   expect(
-    await screen.findByRole("menuitem", { name: "Move to…" }),
+    await screen.findByRole("menuitem", { name: "Move to" }),
   ).toBeVisible();
   expect(screen.getByRole("menuitem", { name: "Mute" })).toBeVisible();
   expect(
@@ -2187,7 +2358,7 @@ it("gates all creation entry points while uncertain creation reconciles, preserv
     render(h.view("alpha"));
     const row = await screen.findByRole("button", { name: "beta" });
     fireEvent.keyDown(row, { key: "ContextMenu" });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
     expect(
       await screen.findByRole("menuitem", { name: "Create new…" }),
     ).toHaveAttribute("aria-disabled", "true");
@@ -4609,7 +4780,7 @@ it("restores saved scroll and completes focus recovery when the Team source thro
     const user = userEvent.setup();
     row.focus();
     fireEvent.keyDown(row, { key: "ContextMenu" });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "Create new…" }),
     );
@@ -4905,7 +5076,7 @@ it("keeps create-and-move focus pending until the new group slot commits", async
     const row = await screen.findByRole("button", { name: "beta" });
     row.focus();
     fireEvent.keyDown(row, { key: "ContextMenu" });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "Create new…" }),
     );
@@ -5749,7 +5920,7 @@ it("keeps a channel just moved into an Active card shown and focused until focus
     render(h.view("gamma"));
     const row = await screen.findByRole("button", { name: "alpha" });
     fireEvent.keyDown(row, { key: "ContextMenu" });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
     fireEvent.click(
       await screen.findByRole("menuitemradio", { name: "Laptop" }),
     );

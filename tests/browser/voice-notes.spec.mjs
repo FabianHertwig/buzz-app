@@ -110,9 +110,6 @@ async function record(page, { stopWith = "keyboard" } = {}) {
     .poll(() => page.evaluate(() => window.voiceMic.context.currentTime))
     .toBeGreaterThan(0.6); // Real audio frames, not a timer-only fake.
   await expect(page.getByRole("textbox")).toBeVisible();
-  await page.screenshot({
-    path: test.info().outputPath("voice-recording.png"),
-  });
   await expect(
     page.getByRole("button", { name: "Stop recording", exact: true }),
   ).toBeFocused();
@@ -151,7 +148,6 @@ test("record, preview, send and play the chat card with speed and seeking", {
     "src",
     /^\/api\/relay\/media\?/,
   );
-  await page.screenshot({ path: test.info().outputPath("voice-cards.png") });
   await composer
     .getByRole("button", { name: "Play voice note", exact: true })
     .click();
@@ -330,9 +326,6 @@ test("install FFmpeg and retry the recorded note", {
   await record(page, { stopWith: "pointer" });
   const install = page.getByRole("button", { name: /^Install for / });
   await expect(install).toBeVisible();
-  await page.locator("[data-voice-draft]").screenshot({
-    path: test.info().outputPath("install-ffmpeg.png"),
-  });
   await install.click();
   await expect(page.getByText("Installation interrupted.")).toBeVisible();
   const retry = page.getByRole("button", { name: /^Try again for / });
@@ -585,7 +578,6 @@ test("a draft's link card leads its attachments, each in the small slot", async 
   expect(chipBox.y).toBe(cardBox.y);
   expect(chipBox.height).toBe(cardBox.height);
   expect(chipBox.width).toBe(cardBox.width);
-  await page.screenshot({ path: test.info().outputPath("draft-rail.png") });
 });
 
 test("link cards that draw after a draft's attachments leave the rail at its start", async ({

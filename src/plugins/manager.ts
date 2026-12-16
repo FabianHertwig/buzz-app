@@ -217,27 +217,42 @@ export function createPluginManager(
         : [];
     return [...builtInPlugins, ...optional];
   }
-  async function getCatalog() {
+  /** The host key of the read `configuration` came from: while it holds, an
+   * idle read is answered `unchanged`, with no catalog to send or compare. */
+  let catalogKey: string | undefined;
+  async function getCatalog(known?: string) {
     if (catalogPending)
       throw new Error("Plugin catalog read is still in progress");
     catalogPending = true;
     try {
-      return await storage.getCatalog();
+      return await storage.getCatalog(inUse?.(), known);
     } finally {
       catalogPending = false;
     }
+  }
+  async function readCatalog(): Promise<StorageResult> {
+    const next = await getCatalog();
+    if (next.status === "unchanged") throw new Error("No plugin catalog read");
+    const { key: _, ...result } = next;
+    return result;
   }
   async function refresh() {
     const before = changes;
     try {
       if (busy || catalogPending) return;
       const next = await withTimeout(
-        getCatalog(),
+        getCatalog(catalogKey),
         "Plugin storage did not respond within 10 seconds",
       );
-      if (!closed && before === changes) accept(next);
+      if (!closed && before === changes && next.status !== "unchanged") {
+        const { key, ...result } = next;
+        accept(result);
+        catalogKey = key;
+      }
     } catch (reason) {
       if (!closed && before === changes) {
+        // The next read compares the whole catalog again, and clears the error.
+        catalogKey = undefined;
         if (configuration.status === "ready") {
           refreshError = String(reason);
           publish();
@@ -296,6 +311,7 @@ export function createPluginManager(
       if (!closed) {
         error = null;
         accept(next);
+        catalogKey = undefined;
       }
       return !closed;
     } catch (reason) {
@@ -311,6 +327,7 @@ export function createPluginManager(
   }
   // Set by agents: what each plugin protects, released before it's deleted.
   let protection: RemovalProtection | undefined;
+  let inUse: (() => readonly string[]) | undefined;
   const change = async (action: ManagementAction, id: string) => {
     if (action === "remove" && protection && !busy && !closed) {
       // Holds busy so no other edit starts between the release and the delete;
@@ -351,7 +368,7 @@ export function createPluginManager(
       if (busy || closed || catalogPending) return;
       const before = changes;
       const next = await withTimeout(
-        getCatalog(),
+        readCatalog(),
         "Plugin storage did not respond within 10 seconds",
       ).catch(() => undefined);
       if (!closed && before === changes) return next;
@@ -385,6 +402,14 @@ export function createPluginManager(
         if (protection === guard) protection = undefined;
       };
     },
+    /** Names the plugins with running work, which an update with no review leaves
+     * until it ends, since replacing a plugin stops its work. */
+    holdUpdates(read: () => readonly string[]) {
+      inUse = read;
+      return () => {
+        if (inUse === read) inUse = undefined;
+      };
+    },
     requests,
     reload: (id: string) => update(() => storage.reloadPlugin(id), 120_000),
     retryPlugin: (id: string) => {
@@ -396,9 +421,9 @@ export function createPluginManager(
       runtime.reconcile(desired, id);
       return true;
     },
-    retry: () => update(getCatalog),
+    retry: () => update(readCatalog),
     // The native fetch gives up after 30 seconds.
-    refreshManaged: () => update(storage.refreshManaged ?? getCatalog, 45_000),
+    refreshManaged: () => update(storage.refreshManaged ?? readCatalog, 45_000),
     recover: () => update(storage.recoverSettings),
     dismissError: () => {
       error = null;

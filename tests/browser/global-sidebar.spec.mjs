@@ -21,7 +21,7 @@ test.use({
 test("a replacement sidebar unmounts Messages and returning restores its view", async ({
   page,
   app,
-}, info) => {
+}) => {
   await page.addInitScript(() => {
     localStorage.setItem(
       "buzzodz.plugins.v1",
@@ -60,9 +60,6 @@ test("a replacement sidebar unmounts Messages and returning restores its view", 
   await expect
     .poll(() => list.evaluate((element) => element.scrollTop))
     .toBe(180);
-  await page.screenshot({
-    path: info.outputPath("messages-before-replacement.png"),
-  });
   await openPage(page, "Sidebar playground");
   await expect(
     page.getByRole("button", { name: "Fixture sidebar action" }),
@@ -88,9 +85,6 @@ test("a replacement sidebar unmounts Messages and returning restores its view", 
     .toBe(true);
   expect(await original.evaluate((element) => element.isConnected)).toBe(false);
   await expect(page.locator("[data-channel-id]")).toHaveCount(0);
-  await page.screenshot({
-    path: info.outputPath("page-sidebar-replacement.png"),
-  });
   // The retired rail was the way back; Messages is no longer a listed page.
   await openPage(page, "Messages");
   await expect(list).toBeVisible();
@@ -98,7 +92,6 @@ test("a replacement sidebar unmounts Messages and returning restores its view", 
     .poll(() => list.evaluate((element) => element.scrollTop))
     .toBe(180);
   await expect(work.locator("details").first()).not.toHaveAttribute("open");
-  await page.screenshot({ path: info.outputPath("messages-after-return.png") });
   const workOptions = await openSortMenu(page, "Work");
   await expectViewOption(workOptions, "A–Z");
   await closeMenus(page);

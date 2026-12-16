@@ -104,8 +104,14 @@ function setup(checkpoint: string | null = old) {
     reader,
     page,
     controller,
-    delta: () =>
-      reconcileArtifactDelta(reader, host, "test.task", controller.signal),
+    delta: (options?: Parameters<typeof reconcileArtifactDelta>[4]) =>
+      reconcileArtifactDelta(
+        reader,
+        host,
+        "test.task",
+        controller.signal,
+        options,
+      ),
     current: (ids: string[]) =>
       reconcileArtifactCurrent(
         reader,
@@ -140,6 +146,56 @@ it("saves delta progress only after all pages commit", async () => {
     h.controller.signal,
   );
 });
+it.each(["exhausted", "aborted"])(
+  "preserves saved progress when cursor retry is %s",
+  async (outcome) => {
+    vi.useFakeTimers();
+    try {
+      const h = setup();
+      const busy = new ArtifactIncrementalError(
+        "incremental_unavailable",
+        "Capture busy",
+        undefined,
+        503,
+      );
+      h.reader.delta.mockResolvedValueOnce({
+        ...h.page,
+        changes: [{ type: "upsert", artifactId: id, event }],
+        nextCursor: "second",
+        checkpoint: null,
+      });
+      h.reader.delta.mockRejectedValue(busy);
+      const result = h.delta({ cursorRetryDelay: () => 1_000 }).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(999);
+      expect(h.reader.delta).toHaveBeenCalledTimes(2);
+      if (outcome === "aborted") {
+        const reason = new DOMException("Collection closed", "AbortError");
+        h.controller.abort(reason);
+        expect(await result).toBe(reason);
+        await vi.advanceTimersByTimeAsync(7_500);
+      } else {
+        await vi.advanceTimersByTimeAsync(7_500);
+        expect(await result).toBe(busy);
+      }
+      expect(h.reader.delta.mock.calls.map(([, position]) => position)).toEqual(
+        [
+          { checkpoint: "old" },
+          { cursor: "second" },
+          ...(outcome === "exhausted"
+            ? [{ cursor: "second" }, { cursor: "second" }]
+            : []),
+        ],
+      );
+      expect(h.rows.get(id)?.record.current?.id).toBe(event.id);
+      expect(h.collection.completeRefresh).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
 it("continues an incremental pass through the relay request validator", async () => {
   const h = setup();
   const request = vi.fn(

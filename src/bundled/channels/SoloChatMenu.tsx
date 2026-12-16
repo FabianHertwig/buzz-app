@@ -3,7 +3,7 @@ import {
   conversionLabel,
 } from "../../features/solo/conversion";
 import { useSoloNavigation } from "../../features/channel-navigation/solo-navigation-react";
-import { useSyncExternalStore, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { canConvertToChannel } from "../../features/solo/ConvertToChannel";
 import { canShareConversation } from "../../features/solo/share";
 import { canEditLifetime } from "../../features/solo/Lifetime";
@@ -14,12 +14,8 @@ import {
   MenuIcon,
   MenuItem,
   MenuSeparator,
-  MenuSubmenu,
-  MenuSubmenuPopup,
-  MenuSubmenuTrigger,
 } from "../../shared/design-system/ui/Menu";
 import {
-  FolderSimpleIcon,
   HashArrowInIcon,
   GearIcon,
   PencilSimpleIcon,
@@ -30,6 +26,7 @@ import { useChannelNavigation } from "../../features/channel-navigation/ChannelN
 import { ChannelCopyLinkMenuItem } from "./ChannelCopyLinkMenuItem";
 import { ChannelLifecycleMenu } from "./ChannelLifecycleMenu";
 import { ChannelReadMenuItem } from "./ChannelReadMenuItem";
+import { MoveToSubmenu } from "./MoveToSubmenu";
 
 /** The one action list for a Solo chat. Its hosts own the dialogs it opens. */
 export function SoloChatMenuItems({
@@ -38,6 +35,7 @@ export function SoloChatMenuItems({
   onShare,
   onConvert,
   onMove,
+  onStar,
   onNewWorkspace,
   onSettings,
   onRename,
@@ -54,6 +52,7 @@ export function SoloChatMenuItems({
   /** Absent where no host can finish a conversion. */
   onConvert?: (() => void) | undefined;
   onMove?(projectId?: string): void;
+  onStar?(starred: boolean): void;
   onNewWorkspace?(): void;
   onSettings(): void;
   /** Absent where the chat can't be renamed in place. */
@@ -66,15 +65,6 @@ export function SoloChatMenuItems({
 }) {
   const handoff = useChannelNavigation();
   const regions = useSoloNavigation(session);
-  const preferences = session.sidebarPreferences;
-  const snapshot = useSyncExternalStore(
-    preferences.subscribe,
-    preferences.snapshot,
-    preferences.snapshot,
-  );
-  const groups = snapshot.data?.sections ?? [];
-  const assigned = snapshot.data?.assignments?.[channel.id];
-  const grouped = groups.some((group) => group.id === assigned);
   // Archived chats keep only what still applies, including Unarchive.
 
   const active = !channel.archived;
@@ -123,24 +113,16 @@ export function SoloChatMenuItems({
       {active &&
         !regions.managed.has(channel.id) &&
         onMove &&
+        onStar &&
         onNewWorkspace && (
-          <MenuSubmenu>
-            <MenuSubmenuTrigger disabled={!preferences.writable}>
-              <MenuIcon>
-                <FolderSimpleIcon size={14} />
-              </MenuIcon>
-              Move to
-            </MenuSubmenuTrigger>
-            <MenuSubmenuPopup aria-label="Workspace">
-              {grouped && <MenuItem onClick={() => onMove()}>Chats</MenuItem>}
-              {groups.map((group) => (
-                <MenuItem key={group.id} onClick={() => onMove(group.id)}>
-                  {group.name}
-                </MenuItem>
-              ))}
-              <MenuItem onClick={onNewWorkspace}>New workspace</MenuItem>
-            </MenuSubmenuPopup>
-          </MenuSubmenu>
+          <MoveToSubmenu
+            session={session}
+            channelId={channel.id}
+            channelName={channel.name}
+            onStar={onStar}
+            onAssign={onMove}
+            onCreate={onNewWorkspace}
+          />
         )}
       {active && children}
       <MenuSeparator />

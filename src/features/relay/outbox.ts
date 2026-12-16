@@ -84,6 +84,9 @@ export interface Outbox {
   /** Outstanding operations only. Confirmed events live in the session's retained data. */
   snapshot(): readonly OutgoingEvent[];
   subscribe(listener: () => void): () => void;
+  /** Whether an operation exists only in memory: a save is still pending, or
+   * the latest save, or loading storage, failed while operations remain. */
+  unsaved?(): boolean;
   /** Capture fresh send intent synchronously; returned work runs once after
    * receipt/verified echo, never history hydration. It cannot affect delivery. */
   observeSend(listener: SendObserver): () => void;
@@ -564,6 +567,10 @@ export function createOutbox(
   let storageError: string | undefined;
   let hydrated = false;
   let durable = Promise.resolve();
+  // Each save writes every visible record, so a later success also saves the
+  // operations an earlier failure left only in memory.
+  let savesPending = 0;
+  let saveFailed = false;
   const ownership = new Map<string, Promise<void>>();
   function locked<T>(id: string, run: () => Promise<T>): Promise<T> {
     if (storage.lock) return storage.lock(id, run);
@@ -678,6 +685,7 @@ export function createOutbox(
     retired?: ReadonlySet<string>,
   ) => {
     const queued = profiling.start("outbox.queue", id);
+    savesPending++;
     const work = durable
       .catch(() => {})
       .then(() => ready)
@@ -714,7 +722,9 @@ export function createOutbox(
             else if (retired?.size)
               await storage.save(records, { retired: [...retired] });
             else await storage.save(records);
+            saveFailed = false;
           } catch (error) {
+            saveFailed = true;
             if (retired?.size) await forgetRemoved(retired).catch(() => {});
             throw error;
           }
@@ -753,6 +763,10 @@ export function createOutbox(
           }
         });
       });
+    const settled = () => {
+      savesPending--;
+    };
+    void work.then(settled, settled);
     durable = work;
     return work;
   };
@@ -1428,6 +1442,12 @@ export function createOutbox(
         retired,
       );
     });
+    // Count the send from now: its save starts only once storage is ready.
+    savesPending++;
+    const counted = () => {
+      savesPending--;
+    };
+    void intent.then(counted, counted);
     void intent.catch(() => {
       if (deferred) deliveryWork.delete(event.id);
     });
@@ -1478,12 +1498,15 @@ export function createOutbox(
       await run();
     });
   }
+  const unsaved = () =>
+    savesPending > 0 || ((saveFailed || !!storageError) && snapshot.length > 0);
   const outbox: Outbox = Object.freeze({
     get turnFolderFallback() {
       return folderFallback?.available() ? (true as const) : undefined;
     },
     snapshot: () => finalSnapshot ?? snapshot,
     subscribe: (listener: () => void) => subscribe(listeners, listener),
+    unsaved,
     observeSend: (listener: SendObserver) => {
       sendListeners.add(listener);
       return () => {

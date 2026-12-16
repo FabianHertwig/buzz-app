@@ -443,7 +443,7 @@
   details:not([open])
   .sectionTitle {
   color: var(--text-navigation-unread);
-  font-weight: var(--type-weight-semibold);
+  font-weight: var(--type-weight-unread);
 }
 .contributionFeedback {
   margin: 0;
@@ -896,7 +896,7 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
 }
 .channelMenuLabel[data-ordinary] {
   color: var(--text-navigation-unread);
-  font-weight: var(--type-weight-semibold);
+  font-weight: var(--type-weight-unread);
 }
 .channelMenuIndicators {
   display: flex;

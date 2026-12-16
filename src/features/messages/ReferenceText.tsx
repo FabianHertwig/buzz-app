@@ -23,7 +23,7 @@ const handleHolders = new WeakMap<
   ReadonlyMap<string, Profile>,
   ReadonlyMap<string, number>
 >();
-function holdersOf(profiles: ReadonlyMap<string, Profile>) {
+export function holdersOf(profiles: ReadonlyMap<string, Profile>) {
   let holders = handleHolders.get(profiles);
   if (!holders) {
     const counts = new Map<string, number>();

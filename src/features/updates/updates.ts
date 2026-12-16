@@ -5,6 +5,9 @@ export type UpdateChannel = { id: string; label: string };
 export type UpdateChannelConfig = {
   channels: UpdateChannel[];
   default: string;
+  /** The channels whose ready updates install without a click, as the
+   * person launching Buzz listed them. */
+  automatic?: string[];
 };
 const CHANNEL_KEY = "buzz-update-channel.v1";
 
@@ -27,7 +30,22 @@ export type UpdateStatus =
     }
   | { state: "error"; message: string };
 
-export type InstallStep = "checking" | "downloading" | "installing";
+// "restarting": an unattended install finished and waits for idle agents.
+export type InstallStep =
+  | "checking"
+  | "downloading"
+  | "installing"
+  | "restarting";
+
+/** How an unattended install holds local agents. Each refuses with null when
+ * a guard asks to wait; otherwise its release gives the hold back. */
+export type AgentAdmission = {
+  /** Holds queued work from starting during the install. */
+  install: () => (() => void) | null;
+  /** Refuses new work until Buzz quits. Call the release if the restart
+   * does not happen. */
+  restart: () => Promise<(() => unknown) | null>;
+};
 
 /** A check run while an update waits; the waiting update stays installable. */
 export type RefreshStatus =
@@ -60,7 +78,20 @@ export type UpdatePlatform = {
     allowOlder?: boolean,
   ): Promise<UpdateHandle | BlockedUpdate | null>;
   relaunch(): Promise<void>;
+  /** Holds the restart of an unattended install: false while a terminal
+   * session is open; otherwise no new one starts until the restart or
+   * `releaseRestart`. */
+  reserveRestart?(): Promise<boolean>;
+  releaseRestart?(): Promise<void>;
+  /** Whether `install` ends Buzz itself, as the Windows installer does, so
+   * an unattended install must hold what a restart holds before it starts. */
+  installExits?: boolean;
 };
+
+/** The agent hold an unattended install takes: the full restart hold where
+ * the installer ends Buzz itself, otherwise a hold on queued starts. */
+const admitInstall = (platform: UpdatePlatform, admit: AgentAdmission) =>
+  platform.installExits ? admit.restart() : Promise.resolve(admit.install());
 
 export const BACKGROUND_UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 // Native request deadlines, so a stalled server cannot pin a check or download.
@@ -77,6 +108,7 @@ const CHECK_BLOCKED_STATES = new Set<UpdateStatus["state"]>([
 
 const tauriPlatform: UpdatePlatform = {
   desktop: isTauri(),
+  installExits: /Win/.test(navigator.platform),
   channels: () => invoke("update_channels"),
   check: async (channel, allowOlder) => {
     if (channel) {
@@ -100,6 +132,8 @@ const tauriPlatform: UpdatePlatform = {
   // Exits as Quit does, which stops local agents without asking, then opens
   // Buzz again.
   relaunch: () => invoke("update_restart"),
+  reserveRestart: () => invoke("update_reserve_restart"),
+  releaseRestart: () => invoke("update_release_restart"),
 };
 
 /** SemVer precedence, ignoring build metadata; positive when `a` is newer. */
@@ -154,6 +188,7 @@ export function createUpdates(
     selected: "",
     error: null as string | null,
   };
+  let automaticChannels: readonly string[] = [];
   let revision = 0;
   let disposed = false;
   let update: UpdateHandle | null = null;
@@ -266,21 +301,120 @@ export function createUpdates(
     }
   };
 
+  /** The update an install action may take: the one `shown` names, while it
+   * is still on screen and no install runs. */
+  const installTarget = (shown: UpdateStatus) =>
+    !disposed && !installInFlight && shown === status && shown.state === "ready"
+      ? update
+      : null;
+
+  const failInstall = (err: unknown) => {
+    noticeRecovery = true;
+    const message = toErrorMessage(err);
+    // The updater replaces the app where it runs, which a macOS disk image or
+    // translocated copy refuses as a read-only file system (EROFS).
+    setStatus({
+      state: "error",
+      message:
+        /Mac/.test(navigator.platform) && message.includes("os error 30")
+          ? MOVE_TO_APPLICATIONS
+          : message,
+    });
+  };
+
+  const superseded = (current: UpdateHandle) => disposed || update !== current;
+
+  /** The version an unattended install put in place, until Buzz restarts. */
+  let installed: string | null = null;
+  const awaitingRestart = () => installed !== null && !disposed;
+
+  /** Restarts into the installed update. Terminals stay open to the person
+   * while it waits, so each try reserves them again and then has `admit`
+   * recheck every guard after that await and hold agents for the restart. A
+   * refusal releases both and keeps the install waiting; a failed restart
+   * leaves the installed update for the next launch. */
+  const restartInstalled = async (admit: AgentAdmission) => {
+    if (!awaitingRestart()) return;
+    let reserved = false;
+    let release: (() => unknown) | null = null;
+    try {
+      reserved = (await platform.reserveRestart?.()) === true;
+      release = reserved ? await admit.restart() : null;
+      if (!release || !awaitingRestart()) return;
+      installed = null;
+      await platform.relaunch();
+      // Buzz quits holding both.
+      reserved = false;
+      release = null;
+    } catch (err) {
+      installInFlight = false;
+      failInstall(err);
+    } finally {
+      await Promise.resolve(release?.()).catch(() => {});
+      if (reserved) await platform.releaseRestart?.().catch(() => {});
+    }
+  };
+
+  /** Installs the ready update with no one watching. Unlike a click, it
+   * installs the downloaded release without looking for a newer one, so a
+   * refusal costs no feed request: the hourly check replaces a stale one. It
+   * holds the restart against terminals first; then `admit.install` holds
+   * agents' starts or refuses. A refusal leaves the update ready and releases both.
+   * After the install both holds go back until `restartInstalled` takes
+   * them again, so work queued during the install, or a terminal opened
+   * after it, defers the restart without a second install. Where the
+   * installer ends Buzz itself, `admit.restart` takes the full restart hold
+   * instead, since no restart step follows. */
+  const installUnattended = async (
+    shown: UpdateStatus,
+    admit: AgentAdmission,
+  ) => {
+    const current = installTarget(shown);
+    if (!current || current.isOlder) return;
+    installInFlight = true;
+    let reserved = false;
+    let release: (() => unknown) | null = null;
+    try {
+      reserved = (await platform.reserveRestart?.()) === true;
+      if (!reserved || superseded(current)) return;
+      release = await admitInstall(platform, admit);
+      if (!release || superseded(current)) return;
+      revision++;
+      manualResultRequested = false;
+      setStatus({
+        state: "installing",
+        version: current.version,
+        isOlder: false,
+        step: "installing",
+      });
+      await current.install();
+      update = null;
+      installed = current.version;
+      setStatus({
+        state: "installing",
+        version: current.version,
+        isOlder: false,
+        step: "restarting",
+      });
+    } catch (err) {
+      failInstall(err);
+    } finally {
+      await Promise.resolve(release?.()).catch(() => {});
+      if (!installed) installInFlight = false;
+      if (reserved) await platform.releaseRestart?.().catch(() => {});
+      if (disposed) await closeUpdate();
+    }
+    await restartInstalled(admit);
+  };
+
   /** `proceed` has the last word, right before the install: false puts the
    * update back to ready. */
   const installAndRelaunch = async (
     shown: UpdateStatus,
     proceed?: () => boolean,
   ) => {
-    const current = update;
-    if (
-      disposed ||
-      installInFlight ||
-      !current ||
-      shown !== status ||
-      shown.state !== "ready"
-    )
-      return;
+    const current = installTarget(shown);
+    if (!current || shown.state !== "ready") return;
     installInFlight = true;
     // Retire checks that started before the click, and claim a replacement
     // download so its release is not fetched twice.
@@ -359,17 +493,7 @@ export function createUpdates(
       update = null;
       await platform.relaunch();
     } catch (err) {
-      noticeRecovery = true;
-      const message = toErrorMessage(err);
-      // The updater replaces the app where it runs, which a macOS disk image or
-      // translocated copy refuses as a read-only file system (EROFS).
-      setStatus({
-        state: "error",
-        message:
-          /Mac/.test(navigator.platform) && message.includes("os error 30")
-            ? MOVE_TO_APPLICATIONS
-            : message,
-      });
+      failInstall(err);
     } finally {
       installInFlight = false;
       // Release a claimed replacement this install did not use.
@@ -432,6 +556,7 @@ export function createUpdates(
         if (disposed) return false;
         channelsLoaded = true;
         if (config) {
+          automaticChannels = config.automatic ?? [];
           channelState = {
             channels: config.channels,
             selected: "",
@@ -531,6 +656,9 @@ export function createUpdates(
     snapshot: () => status,
     refreshSnapshot: () => refresh,
     channelSnapshot: () => channelState,
+    /** Whether the selected channel's ready updates install without a click. */
+    installsAutomatically: () =>
+      !channelState.error && automaticChannels.includes(channelState.selected),
     selectChannel(id: string) {
       if (disposed || downloadInFlight || installInFlight) return;
       if (!channelState.channels.some((channel) => channel.id === id))
@@ -587,6 +715,8 @@ export function createUpdates(
     replacing: () =>
       status.state === "ready" && replacement?.revision === revision,
     installAndRelaunch,
+    installUnattended,
+    restartInstalled,
     dispose() {
       disposed = true;
       revision++;

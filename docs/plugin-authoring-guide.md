@@ -58,6 +58,19 @@ export function apply(ctx) {
 - **State:** React state resets on reload. The module is evaluated once per revision per app session. Use the `seen` service to remember a one-time experience. A tour or other introduction that opens on its own is declared to the `tours` service in `apply`, then asks it for a turn before opening.
 - **Errors:** an invalid `register` call fails activation, and the error shows in Settings and `plugin_status`. Pages and panels render in error boundaries, but loops and global side effects aren't contained.
 
+## Artifact index presence
+
+Check for `collection.hasEntries` before calling it on an `ArtifactCollection`.
+Pass one index and up to 1,000 exact string values. The method returns one
+boolean per input value in the same order, including duplicates. The host reads
+index keys in one local transaction. Each result applies to the plugin's open
+collection in the current viewer and relay scope. A later `page()` reads the
+current index again, so its result can differ.
+
+On older hosts, keep the existing page reads. If you only need presence, use
+`collection.page({ index, value, limit: 1 })` for each value and check whether
+the page has any entries.
+
 ## Local agent action evidence
 
 `session.agentActivity.snapshot(channelId).local` may include
@@ -530,7 +543,7 @@ if (ctx.conversation.summaryAccessories)
 
 On hosts with `session.messages.setThreadTitle`, a plugin can show the viewer's
 own top-level message as one title line for everyone, as
-[NIP-TT](nips/NIP-TT.md#claims-in-edits) describes, and undo that:
+[NIP-TT](https://github.com/block/buzz/blob/main/docs/nips/NIP-TT.md#claims-in-edits) describes, and undo that:
 
 ```ts
 const { setThreadTitle, threadTitleAttachments } =
@@ -840,6 +853,64 @@ Declare in `manifest.json` the commands, processes, network origins and files yo
 - `files: true` enables `ctx.host.readFile` and `ctx.host.resolveDirectory`.
 - `webhookGateway: true` enables `ctx.host.webhookGateway` (desktop only). `relay` is one of the user's communities, by its `wss://` or `https://` origin; `ctx.host` refuses any other before a request, but the native command doesn't, so an unsandboxed plugin can reach the gateway another relay names. The host discovers the community’s gateway with `discover(relay)` and signs calls as the user. `createIntegration(relay, body)` returns the gateway-assigned ID and delivery URL. `putIntegration(relay, integrationId, body)` updates an existing webhook's settings. `putIntegrationSecret(relay, integrationId, body)` sets or rotates its provider signing secret, with the gateway's `operation_id`, next `revision` and `secret`. `listIntegrations(relay, after?)` lists the user’s webhooks. `deleteIntegration(relay, integrationId)` deletes one. Each call rejects on a non-2xx answer, a 2xx that isn't a JSON object, a redirect, a sign-in or proxy page, or a local failure. A rejection carries `status`, the gateway's error `code` and, for a `stale_revision` conflict, the gateway's `current` revision. A write was refused only when `status` is a 4xx and `code` is set. Any other rejection, with or without a `status`, may have been applied, so retry it with the same `operation_id` and revision. A delete has no `operation_id` and a repeat delete returns 404, so after an uncertain delete, a 404 or the webhook's absence from `listIntegrations` means it's gone. The grant names a well-behaved plugin, not proof: an unsandboxed plugin can call the host command with another plugin's id.
 
+`host.secrets` declares credential slots, each with an `id`, a `label` and the request policy it's for. Your plugin asks the user to enter a value in Buzz's own form, and users can also save one in your plugin's details in Settings; your plugin never receives or sets one. Buzz adds a saved value to the requests that name its slot:
+
+```json
+"host": {
+  "networkOrigins": ["https://api.example.com"],
+  "secrets": [{
+    "id": "api", "label": "API key", "origins": ["https://api.example.com"],
+    "header": "Authorization", "scheme": "Bearer",
+    "methods": ["GET", "POST"], "pathPrefixes": ["/v1/"],
+    "requestHeaders": ["x-example-version"]
+  }]
+}
+```
+
+```ts
+const items = await ctx.host.request({ url: "https://api.example.com/v1/items", secretSlot: "api" });
+```
+
+- The request must match the slot exactly: origin, method and directory, written plainly. Dot segments, doubled slashes, encoded separators, semicolons in the path (plain or encoded), path bytes that aren't UTF-8, fullwidth and other look-alike punctuation, and fragments are refused. Buzz checks the URL as written; it can't know how a server rewrites paths.
+- It can set `Accept`, `Accept-Language`, `Content-Type`, `If-Match`, `If-None-Match`, `If-Modified-Since` and `If-Unmodified-Since`, plus the headers the slot lists in `requestHeaders`, in lowercase, up to 16. Any other header is refused. A slot can't list the credential headers, `Host`, `Cookie`, `Range`, `If-Range`, `Accept-Encoding`, connection headers, or headers a server or proxy may read as another method, path or client: `X-HTTP-Method-Override`, `X-Method-Override`, `X-Original-*`, `X-Rewrite-*`, `Forwarded`, `X-Forwarded-*`, `Via` and `X-Real-IP`. Changing the list is a policy change, so saved values are forgotten.
+- Buzz sends it once: no redirects, retries or request without the credential. `requestOnce` works the same way, with its usual POST and `callId`.
+- Only uncompressed UTF-8 text responses up to 16 MiB come back (`text/*`, JSON, XML or form data, declaring no charset, UTF-8 or US-ASCII). Buzz removes `Set-Cookie` and credential headers and replaces echoes of the value with `[REDACTED]`: the value itself, percent- or JSON-escaped or as HTML character references, and its base64, alone, inside a longer encoded text such as `user:<value>`, or line-wrapped. Inside a longer text, up to two of the value's bytes at each end stay encoded. It doesn't recognize double escaping, case changes or any other encoding. Other answers are discarded. This is a finite check for a server you trust, not a way to hide the value from it.
+- A value is 16 to 512 visible ASCII characters. The response shows where a value was replaced, so a server that echoes text back lets a plugin confirm a guess. Ask users for long random keys, never a short or guessable one.
+- A request already sent keeps the value it was sent with, and Buzz replaces that value's echoes, even if the saved value changes meanwhile. Any plugin change before its answer comes back discards the answer.
+- An error ending in "outcome unknown" means the request may have reached the server. Don't send it again unless repeating it is safe. For `requestOnce`, a refusal before dispatch leaves a fresh call ID usable. After dispatch that ID stays spent even if the credential is cleared.
+
+On desktop, `ctx.host.secrets` offers:
+
+- `await ctx.host.secrets.status(slot)` returns `"saved"`, `"missing"` or `"unreadable"` for one of your declared slots. `"saved"` means stored, not that it works. A failure rejects; it never reports `"missing"`.
+- `ctx.host.secrets.entryButton(slot, { label, disabled?, onResult })` returns a host button to render, such as **Connect**. Only the user's own click, Enter or Space on it opens Buzz's form for that slot, one at a time; a held key never opens another. Making or rendering it opens nothing. Once the form closes, `onResult` gets `{ outcome: "saved" }`, `{ outcome: "cancelled" }` or `{ outcome: "error", error }`, once, while your plugin and that button still stand for the slot. `"saved"` means stored, not that the provider accepts it. An error is never a cancellation and may follow a save, so check `status` rather than assume either. The callback only reports: it can't open another form, and Buzz doesn't wait for what you start from it. Check what you need before rendering it, not after a click.
+- `await ctx.host.secrets.clear(slot)` deletes that slot's saved value, for an explicit Disconnect. In this copy of Buzz it stops your plugin's pending credential requests. A request already sent finishes with "outcome unknown". It doesn't revoke anything at the provider.
+- `await ctx.host.secrets.openSettings(slot)` opens your plugin's details at that slot. The user chooses whether to set it. Offer it for recovery, such as an unreadable credential.
+
+Older Buzz versions lack `entryButton` and `clear`, so check for them, and offer Settings instead:
+
+```ts
+const secrets = ctx.host.secrets;
+const ui = ctx.reflect.get("ui");
+return typeof secrets?.entryButton === "function"
+  ? secrets.entryButton("api", {
+      label: "Connect",
+      disabled: connecting,
+      onResult(result) {
+        if (result.outcome === "saved") void connect().catch(showError);
+        else if (result.outcome === "error") showError(result.error);
+      },
+    })
+  : React.createElement(
+      ui?.Button ?? "button",
+      { onClick: () => void secrets?.openSettings("api").catch(showError) },
+      "Open Settings",
+    );
+```
+
+Settings never reports a result: the user may or may not set it there.
+
+All of them refuse an undeclared slot and work only while your plugin is running. Other plugins run in the same window, so this keeps honest plugins apart; it doesn't hide which slots exist. Buzz's native commands aren't limited this way: plugin code that calls them directly can check, open, clear or reset any plugin's credentials and make requests with them inside their slots' policies. Those commands never return or accept a value, but on Windows and Linux a plugin that starts a process can read saved values straight from the OS credential store, as any program running as the user can; on macOS the Keychain asks the user first.
+
 Other grants (`mcp`, `managedFiles`, `publicImages`, `publicPages`, `agentHooks`, `agentPromptSections`, `deviceSettingWrites`) are in the types. A host that doesn't know a `host` field refuses the whole manifest.
 
 ## Inline embeds on desktop
@@ -1081,6 +1152,17 @@ ctx.conversation.registerLinkPreview({
     ),
 });
 ```
+
+An attachment renderer with `rail: true` can add `sizes(attachment)` by the
+same rules, for a file whose card is the thing itself, such as a document
+worth reading in place. It has only what the message says about the file,
+its URL, name, type and size, since its content hasn't loaded. A large file
+card goes in the message's large rail, ahead of its large link cards. The
+composer's row has no large slot: a draft's card that can be small draws
+small there, and one that can only be large is replaced by the host's
+fallback. A host that honours `sizes` sets `conversation.attachmentSizes`.
+An older one ignores it and passes `size: "small"`, so return `small: true`
+as well, or register only on hosts with the marker.
 
 ## Sidebar cards
 

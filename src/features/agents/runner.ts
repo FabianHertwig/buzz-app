@@ -275,6 +275,10 @@ const CATCH_UP_RETRY_BASE_MAX_MS = 240_000;
  * seconds that read stays behind now, for events the relay stores late. */
 const CATCH_UP_POLL_MS = 30_000;
 const CATCH_UP_POLL_LAG = 10;
+/** How often a checkpoint that only moved up to now, with nothing heard, is
+ * saved. Heard events save at once, so a restart replays at most this much
+ * more of a quiet stream, and what it heard there stays deduped. */
+const CHECKPOINT_ADVANCE_SAVE_MS = 60_000;
 
 /** Classifier calls in flight per agent. */
 const CLASSIFY_LIMIT = 32;
@@ -470,6 +474,12 @@ const summary = (
  * when the job starts, and the watches are recompiled only when its attention
  * changes. */
 type Runner = {
+  /** Whether recovery began before this agent's harness was available. */
+  recoveringHarness: boolean;
+  /** When a harness delayed during restart could first hear live events. */
+  recoveredHarnessAt?: number;
+  /** Highest timestamp received before the harness could hear the relay. */
+  missedLiveThrough?: number;
   /** Its membership's key. */
   readonly key: AgentKey;
   /** The agent there, as custody signs and reads in that community. */
@@ -573,6 +583,8 @@ type Runner = {
     watches: readonly CompiledWatch[];
   };
 };
+/** Whether a runner has a job in a lane or a turn still working. */
+const hasWork = (runner: Runner) => runner.busy.size > 0 || runner.working > 0;
 
 /** The session's live connection: `since` is when it last connected, and is
  * absent while it is down; `epoch` counts its connects; `start` is when its
@@ -580,6 +592,8 @@ type Runner = {
 export type Connection = {
   epoch: number;
   start: number;
+  /** The prior document's listener boundary, only for mention catch-up. */
+  mentionStart?: number;
   since?: number | undefined;
 };
 /** An agent's community while it is live: one object for as long as its
@@ -604,19 +618,15 @@ type Pass = {
   failedAt?: number;
 };
 
-/** Since when live events have covered `stream`, or undefined when they do
- * not: it names one channel, whose route is live, and live hears all of its
- * kinds. A tick moves only such a stream's checkpoint, once it was read up to
- * then; any other is read again, or an event live never heard could be
- * passed over. */
-const coveredSince = (stream: Stream, live: ReadonlyMap<string, number>) =>
+const liveCovers = (stream: Stream): stream is Stream & { channel: string } =>
   stream.channel !== undefined &&
-  stream.kinds.every((kind) => CHANNEL_KINDS.includes(kind))
-    ? live.get(stream.channel)
-    : undefined;
+  stream.kinds.every((kind) => CHANNEL_KINDS.includes(kind));
+/** Since when a stream's live route has covered it. A tick advances only a
+ * checkpoint read up to that time, so the stream never skips the gap. */
+const coveredSince = (stream: Stream, live: ReadonlyMap<string, number>) =>
+  liveCovers(stream) ? live.get(stream.channel) : undefined;
 
-/** How much of its last window each stream reads again: one live does not
- * cover could still get an event the relay stores late. */
+/** Streams without continuous live coverage can still receive late events. */
 const overlapOf = (live: ReadonlyMap<string, number>) => (stream: Stream) =>
   coveredSince(stream, live) === undefined ? POLL_OVERLAP : 0;
 
@@ -659,6 +669,7 @@ export type RunnerMember = Readonly<{
 /** What the runner needs of its host. Each agent it names is a membership,
  * by its key. */
 export type RunnerHost = RunnerHandleHost & {
+  startupRecovery?: "page" | "restart" | undefined;
   /** Session controls refresh when this copy gains or loses native custody. */
   ownershipChanged?(): void;
   /** A failed watch read set or cleared its retry status. */
@@ -669,6 +680,15 @@ export type RunnerHost = RunnerHandleHost & {
   /** Whether the agent's community is reloading in place: it starts nothing
    * new until ready, but keeps custody and its turn meanwhile. */
   reloading?(key: AgentKey): boolean;
+  /** Whether discovery has decided the agent's membership of `channel`. */
+  known?(agent: Agent, channel: string): boolean;
+  /** Whether the agent's live socket is connected and proven: after a sleep
+   * it may still look connected until it answers a probe. */
+  online?(agent: Agent): boolean;
+  /** Resolves once the agent's live socket answers a fresh probe or
+   * reconnects, and the agent's membership of `channel` is known; rejects
+   * when `signal` aborts. */
+  recheck?(agent: Agent, channel: string, signal: AbortSignal): Promise<void>;
   /** The membership's saved Attention, even while it is disconnected. */
   savedAttention(key: AgentKey): Agent["attention"];
   /** Whether the agent's own read of DMs its owner cannot read is due: false
@@ -725,8 +745,8 @@ export type RunnerHost = RunnerHandleHost & {
   /** Catch-up progress, as saved. */
   checkpoints: {
     read(): Readonly<Record<string, Checkpoint>>;
-    /** Throws when storage refuses it. */
-    write(checkpoints: Readonly<Record<string, Checkpoint>>): void;
+    /** Rejects when storage refuses it. */
+    write(checkpoints: Readonly<Record<string, Checkpoint>>): Promise<void>;
   };
   /** Mention turns working when the page went away, as saved. */
   interrupted: {
@@ -912,9 +932,16 @@ export class AgentRunners {
    * keeps as what is saved and compares with the next: the first change after
    * that copies it, and the rest change the copy. */
   private checkpointsShared = true;
+  /** `checkpoints` as last saved, which a restart starts from. */
+  private savedCheckpoints: Readonly<Record<string, Checkpoint>>;
   private batchingCheckpoints = false;
   private heardCheckpointDirty = false;
   private checkpointFlushQueued = false;
+  private readonly checkpointWrites = new Set<Promise<void>>();
+  private checkpointsSavedAt = 0;
+  /** Recent positions of live-covered watches, kept in memory until a restart
+   * needs to replay a late event from before their normal checkpoints. */
+  private readonly restartCoverage = new Map<string, Checkpoint>();
   /** By agent, its catch-up running or last run. */
   private passes = new Map<string, Pass>();
   /** By community, for its connect, when each channel's route was first seen
@@ -936,6 +963,8 @@ export class AgentRunners {
   /** Whether startup is over for Attention: plugins have finished starting,
    * or Attention has been shown, since this copy started. */
   private settled = false;
+  /** Recovery in progress while the initial plugins load. */
+  private startupRecovery: RunnerHost["startupRecovery"];
   /** Whether Attention is still waiting for startup, so neither its checkpoints
    * nor the live events it would hear can be decided yet. */
   private starting() {
@@ -982,15 +1011,100 @@ export class AgentRunners {
    * community. */
   private readonly custodyLosses = new Map<string, number>();
   private workingNow = false;
+  private startHolds = 0;
+  private restartHeld = false;
+  private pendingWakeClaims = 0;
   private readonly workingListeners = new Set<() => void>();
   constructor(private readonly host: RunnerHost) {
-    this.checkpoints = host.checkpoints.read();
+    this.startupRecovery = host.startupRecovery;
+    this.checkpoints = this.savedCheckpoints = host.checkpoints.read();
     this.turns = this.left = this.stopped = host.interrupted.read();
   }
 
   /** Whether any agent has a job in a lane or a turn still working. */
   isWorking() {
     return this.workingNow;
+  }
+  /** Work already admitted, including live jobs waiting behind catch-up. */
+  hasPendingWork() {
+    return (
+      this.pendingWakeClaims > 0 ||
+      [...this.runners.values()].some(
+        (runner) =>
+          hasWork(runner) ||
+          runner.classifying > 0 ||
+          runner.later.length > 0 ||
+          runner.waiting.size > 0 ||
+          runner.queues.mention.length > 0 ||
+          runner.queues.watch.length > 0,
+      )
+    );
+  }
+  /** An admitted wake can leave a durable claim even before its turn queues. */
+  holdWakeClaim() {
+    if (this.restartHeld) return null;
+    this.pendingWakeClaims++;
+    return () => {
+      this.pendingWakeClaims--;
+    };
+  }
+  /** Pauses starts during an install while new work can still queue. */
+  holdStarts() {
+    this.startHolds++;
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      if (--this.startHolds > 0) return;
+      for (const runner of this.runners.values()) void this.drain(runner);
+    };
+  }
+  /** Freezes relay progress and refuses new wakes until Quit or release. */
+  async holdForRestart() {
+    if (this.restartHeld || this.hasPendingWork()) return null;
+    this.restartHeld = true;
+    const releaseStarts = this.holdStarts();
+    for (const pass of this.passes.values()) pass.controller.abort();
+    this.passes.clear();
+    let held = true;
+    const release = () => {
+      if (!held) return;
+      held = false;
+      this.restartHeld = false;
+      // Repair the gap before the live routes can advance the checkpoints.
+      this.liveSince = new WeakMap();
+      for (const runner of this.runners.values()) this.admit(runner);
+      this.catchUp(false);
+      if (this.heardCheckpointDirty) this.saveCheckpoints();
+      releaseStarts();
+    };
+    try {
+      // The storage baseline can include optimistic changes from these writes.
+      for (const result of await Promise.allSettled(this.checkpointWrites)) {
+        if (result.status === "rejected") throw result.reason;
+      }
+      for (const [key, { read: _, ...recent }] of this.restartCoverage) {
+        const checkpoint = this.checkpoints[key];
+        if (
+          checkpoint &&
+          !checkpoint.hidden &&
+          recent.through < checkpoint.through
+        )
+          this.changeCheckpoints()[key] = recent;
+      }
+      await this.writeCheckpoints();
+    } catch (error) {
+      release();
+      throw error;
+    }
+    return release;
+  }
+  /** The plugins whose agent types have a job in a lane or a turn working. */
+  workingPlugins() {
+    const plugins = new Set<string>();
+    for (const runner of this.runners.values())
+      if (runner.type && hasWork(runner)) plugins.add(runner.type.pluginId);
+    return plugins;
   }
   /** Whether an agent holds a voice seat, opening or live. */
   inVoiceCall() {
@@ -1001,9 +1115,7 @@ export class AgentRunners {
     return () => void this.workingListeners.delete(listener);
   }
   private noteWorking() {
-    const working = [...this.runners.values()].some(
-      (runner) => runner.busy.size > 0 || runner.working > 0,
-    );
+    const working = [...this.runners.values()].some(hasWork);
     if (working === this.workingNow) return;
     this.workingNow = working;
     for (const listener of this.workingListeners) listener();
@@ -1155,6 +1267,11 @@ export class AgentRunners {
         if (!this.host.ready(identity.key)) runner.changed = true;
         this.endRuns(runner);
         runner.type = type;
+        if (type?.run && runner.recoveringHarness) {
+          if (this.startupRecovery === "restart")
+            runner.recoveredHarnessAt = seconds();
+          runner.recoveringHarness = false;
+        }
         void this.drain(runner);
       }
     }
@@ -1231,11 +1348,13 @@ export class AgentRunners {
       return { status: "dropped", reason: "delivered" };
     // Even when a watch already woke it for this message: like a tag, the
     // mention is owed a reply, which a watch turn never is.
-    const queued = this.enqueue(runner, {
-      trigger: { type: "mention", event },
-      channelId,
-      ...(note ? { note } : {}),
-    });
+    const queued =
+      !this.restartHeld &&
+      this.enqueue(runner, {
+        trigger: { type: "mention", event },
+        channelId,
+        ...(note ? { note } : {}),
+      });
     // Refused: a later try may still deliver it.
     if (!queued) {
       runner.mentioned.delete(event.id);
@@ -1275,7 +1394,10 @@ export class AgentRunners {
     const runner = this.runners.get(key);
     if (!runner || !this.runs(key) || !this.host.ready(key))
       throw new Error("This copy of Buzz does not run that agent");
-    if (!this.enqueue(runner, { trigger, channelId: trigger.channel }))
+    if (
+      this.restartHeld ||
+      !this.enqueue(runner, { trigger, channelId: trigger.channel })
+    )
       throw new Error("The agent is busy and could not take this wake");
   }
   wakeGuarded(
@@ -1377,7 +1499,11 @@ export class AgentRunners {
       for (const signal of signals)
         signal.addEventListener("abort", cancel, { once: true });
       if (!current()) return;
-      if (this.enqueue(runner, job, options.durable ? "defer" : "drop")) return;
+      if (
+        !this.restartHeld &&
+        this.enqueue(runner, job, options.durable ? "defer" : "drop")
+      )
+        return;
       if (options.durable) finish({ status: "pending" });
       else drop();
     });
@@ -1394,6 +1520,8 @@ export class AgentRunners {
     const runner = this.runners.get(key);
     if (!runner || !this.runs(key) || !this.host.ready(key))
       throw new Error("This copy of Buzz does not run that agent");
+    if (this.restartHeld)
+      throw new Error("The agent is busy and could not take this wake");
     const job = {
       trigger,
       matched: {
@@ -1700,6 +1828,7 @@ export class AgentRunners {
       scope,
       worked: new Set(),
       type,
+      recoveringHarness: !!this.startupRecovery && !type?.run,
       protectionRevision: protectionRevision ?? 0,
       controller: new AbortController(),
       turns: new AbortController(),
@@ -1792,7 +1921,19 @@ export class AgentRunners {
     this.batchCheckpoints(() => {
       for (const runner of this.runners.values()) {
         const agent = this.host.ready(runner.key);
-        if (!agent || !heard(agent) || !runner.type?.run) continue;
+        if (!agent || !heard(agent)) continue;
+        if (!runner.type?.run) {
+          if (this.startupRecovery === "restart" && runner.recoveringHarness) {
+            for (const event of batch.events) {
+              if (!batch.replay || event.created_at >= since)
+                runner.missedLiveThrough = Math.max(
+                  runner.missedLiveThrough ?? 0,
+                  event.created_at,
+                );
+            }
+          }
+          continue;
+        }
         // An earlier slice may have filled the queue before a rate window
         // opened. Give that work room before filling it with this slice.
         if (
@@ -1806,7 +1947,7 @@ export class AgentRunners {
         let overflow = 0;
         for (const event of batch.events) {
           if (batch.replay && event.created_at < since) continue;
-          if (!batch.replay) {
+          if (!batch.replay && !this.restartHeld) {
             this.hear(runner, agent, event, batch.channelId);
             continue;
           }
@@ -1818,13 +1959,13 @@ export class AgentRunners {
           }
           this.markSeen(runner, event.id, channel);
           if (this.isOwn(agent, event)) continue;
-          // A replay waits for room rather than take the drops a burst of
-          // live traffic would.
+          // While restarting, keep live events here too. Relay catch-up must
+          // still find them if Quit wins before the backlog can run.
           runner.backlog.push({
             event,
             ...(batch.channelId ? { channelId: batch.channelId } : {}),
             addressable: this.host.unattended(agent, event, true),
-            replay: true,
+            ...(batch.replay && { replay: true }),
           });
         }
         if (overflow)
@@ -1946,6 +2087,7 @@ export class AgentRunners {
    * every job each makes; the rest wait for a later tick. Each is matched
    * against the agent's attention as it is when it is delivered. */
   private admit(runner: Runner) {
+    if (this.restartHeld) return;
     const agent = this.host.ready(runner.key);
     if (!agent || !runner.type?.run) return;
     // First the live events held back while their watch caught up.
@@ -2042,12 +2184,37 @@ export class AgentRunners {
     else this.saveCheckpoints();
   }
   /** Adds `event` to what the stream heard past its checkpoint, unless it is
-   * not past it; returns whether it did. */
+   * not past it; returns whether the checkpoints need saving for it. */
   private heardIn(key: string, event: RelayEvent) {
+    const recent = this.restartCoverage.get(key);
+    if (recent && undelivered(recent, event))
+      this.restartCoverage.set(key, heardAfter(recent, event));
     const checkpoint = this.checkpoints[key];
-    if (!checkpoint || !undelivered(checkpoint, event)) return false;
+    if (!checkpoint) return false;
+    // Live late, behind a `through` not saved yet: saving moves the saved one
+    // past it, so a restart does not give it again.
+    if (!undelivered(checkpoint, event)) {
+      const saved = this.savedCheckpoints[key];
+      return !!saved && undelivered(saved, event);
+    }
     this.changeCheckpoints()[key] = heardAfter(checkpoint, event);
     return true;
+  }
+  private noteRestartCoverage(
+    key: string,
+    read: number | undefined,
+    positions: readonly Pick<RelayEvent, "id" | "created_at">[] = [],
+  ) {
+    const recent = this.restartCoverage.get(key);
+    if (!recent) return;
+    const boundary =
+      read === undefined
+        ? recent
+        : { through: Math.max(recent.through, read - POLL_OVERLAP), read };
+    this.restartCoverage.set(
+      key,
+      heardOf(boundary, [...(recent.heard ?? []), ...positions]),
+    );
   }
   /** The checkpoints, to change a stream's in place: one copy for all the
    * changes made before the next save, not one for each. */
@@ -2103,8 +2270,10 @@ export class AgentRunners {
    * still before the connect or before its route came back, is read again,
    * up to a little before now. */
   catchUp(tick: boolean) {
+    if (this.restartHeld) return;
     const now = seconds();
     let changed = false;
+    let advanced = false;
     const observed = new Set<LiveCommunity>();
     /** The community's live channels, each with when it was first seen live. */
     const liveOf = (community: LiveCommunity) => {
@@ -2136,6 +2305,12 @@ export class AgentRunners {
       this.setCheckpoint(key, checkpoint);
       changed = true;
     };
+    // Only `through` moves up to now: saved with the next change, or by
+    // CHECKPOINT_ADVANCE_SAVE_MS.
+    const advance = (key: string, checkpoint: Checkpoint) => {
+      this.setCheckpoint(key, checkpoint);
+      advanced = true;
+    };
     // Until plugins finish starting or Attention is shown, every checkpoint
     // stays put, so the first catch-up still reads what the app missed while
     // closed, and live events stay held. After that, no plugin showing
@@ -2143,6 +2318,8 @@ export class AgentRunners {
     // is not read yet waits the same way, alone.
     const shown = this.host.attentionShown();
     const held = this.starting();
+    if (this.startupRecovery && this.host.pluginsSettled())
+      this.startupRecovery = undefined;
     for (const runner of this.runners.values()) {
       this.resumeTurns(runner);
       const agent = this.host.agent(runner.key);
@@ -2177,18 +2354,34 @@ export class AgentRunners {
         held || (!!agent?.attentionPending && !stream.mentions);
       for (const stream of streams.filter((stream) => !waits(stream))) {
         const checkpoint = this.checkpoints[stream.key];
+        // During recovery a harness can load after Attention. Keep progress
+        // for interrupted delivery until the harness can read again.
+        if (
+          checkpoint &&
+          runner.recoveringHarness &&
+          (this.startupRecovery === "restart" ||
+            (this.startupRecovery === "page" && stream.mentions))
+        )
+          continue;
         // Mentions are answered with Attention off or not shown.
         const hidden = !shown && !stream.mentions;
-        if (!(stream.mentions ? runner.type?.run : on) || !stream.enabled) {
-          // Saved too, so one turned on after a restart starts from about
-          // when this copy last saw it off, or from when Attention is shown.
+        const enabled =
+          (stream.mentions ? runner.type?.run : on) && stream.enabled;
+        if (!enabled) {
+          // Saved too, within CHECKPOINT_ADVANCE_SAVE_MS, so one turned on
+          // after a restart starts from at most that long before this copy
+          // last saw it off, or from when Attention is shown.
           this.quiet.add(stream.key);
           this.started.delete(stream.key);
+          this.restartCoverage.delete(stream.key);
           if (
             (checkpoint?.through ?? 0) < now ||
             (hidden && !checkpoint?.hidden)
           )
-            move(stream.key, { through: now, ...(hidden && { hidden: true }) });
+            (checkpoint && !checkpoint.hidden === !hidden ? advance : move)(
+              stream.key,
+              { through: now, ...(hidden && { hidden: true }) },
+            );
         } else if (
           this.quiet.delete(stream.key) ||
           !checkpoint ||
@@ -2198,6 +2391,7 @@ export class AgentRunners {
           // now: an earlier `since` does not replay older events.
           move(stream.key, { through: now });
           this.started.set(stream.key, now);
+          this.restartCoverage.delete(stream.key);
         }
         // Until its channel's metadata is known, a read returns none of its
         // events: it waits, with its checkpoint where it was.
@@ -2215,6 +2409,21 @@ export class AgentRunners {
           )
         )
           reading.push(stream);
+        if (
+          enabled &&
+          !hidden &&
+          liveCovers(stream) &&
+          !this.restartCoverage.has(stream.key)
+        ) {
+          const saved = this.checkpoints[stream.key];
+          if (saved)
+            this.restartCoverage.set(
+              stream.key,
+              this.started.get(stream.key) === now
+                ? { through: now - 1 }
+                : saved,
+            );
+        }
       }
       const since = community?.connection.since;
       // Seen on every call, so a route that drops and comes back between
@@ -2245,6 +2454,20 @@ export class AgentRunners {
           catching([]);
           continue;
         }
+        const listeningSince = Math.max(
+          since,
+          runner.recoveredHarnessAt ?? since,
+        );
+        const recoveryDue = Math.max(
+          listeningSince,
+          runner.missedLiveThrough ?? listeningSince,
+        );
+        // A frame heard before registration can be dated later than it. Keep
+        // reading that gap without moving the checkpoint beyond this clock.
+        const recoveryRead = Math.max(
+          listeningSince,
+          Math.min(now, recoveryDue),
+        );
         const attention = mentions ? undefined : agent.attention;
         if (
           pass &&
@@ -2257,7 +2480,7 @@ export class AgentRunners {
           const channels = live ?? new Map<string, number>();
           // Read up to the connect, and to when live began to cover it.
           const due = (stream: Stream) =>
-            Math.max(since, coveredSince(stream, channels) ?? since);
+            Math.max(recoveryDue, coveredSince(stream, channels) ?? since);
           // How far it was read: one read with an overlap keeps its
           // checkpoint behind that.
           const through = (stream: Stream) => {
@@ -2270,8 +2493,10 @@ export class AgentRunners {
           if (tick)
             for (const stream of streams.filter(ticks)) {
               const checkpoint = this.checkpoints[stream.key];
-              if (checkpoint && !checkpoint.upper && checkpoint.through < now)
-                move(stream.key, { through: now });
+              if (checkpoint && !checkpoint.upper && checkpoint.through < now) {
+                this.noteRestartCoverage(stream.key, now);
+                advance(stream.key, { through: now });
+              }
             }
           const behind = streams.filter(
             (stream) => through(stream) < due(stream),
@@ -2300,7 +2525,12 @@ export class AgentRunners {
             (stream) =>
               Math.max(
                 now - CATCH_UP_POLL_LAG,
-                behind.includes(stream) ? due(stream) : since,
+                behind.includes(stream)
+                  ? Math.max(
+                      recoveryRead,
+                      coveredSince(stream, channels) ?? since,
+                    )
+                  : recoveryRead,
               ),
             overlapOf(channels),
           );
@@ -2325,8 +2555,8 @@ export class AgentRunners {
           // otherwise keep it from being read.
           (stream) =>
             coveredSince(stream, channels) === undefined
-              ? Math.max(since, now - CATCH_UP_POLL_LAG)
-              : since,
+              ? Math.max(recoveryRead, now - CATCH_UP_POLL_LAG)
+              : recoveryRead,
           overlapOf(channels),
         );
       }
@@ -2343,7 +2573,12 @@ export class AgentRunners {
       for (const key of read) this.heldPending.delete(key);
       this.releaseHeld((agent) => read.includes(agent.key));
     }
-    if (changed) this.saveCheckpoints();
+    if (
+      changed ||
+      (advanced &&
+        Date.now() - this.checkpointsSavedAt >= CHECKPOINT_ADVANCE_SAVE_MS)
+    )
+      this.saveCheckpoints();
   }
   /** Once the owner chose to resume them, gives the agent again the mention
    * turns the app left it working on, when its community is connected: each
@@ -2764,7 +2999,13 @@ export class AgentRunners {
                 skipped,
                 signal,
               );
+              signal.throwIfAborted();
               if (!taken) return;
+              this.noteRestartCoverage(
+                stream.key,
+                undefined,
+                events.slice(index, index + taken),
+              );
               skipped = false;
               index += taken;
               progress(
@@ -2777,6 +3018,7 @@ export class AgentRunners {
                 ),
               );
             }
+            this.noteRestartCoverage(stream.key, window.upper, window.read);
             progress(
               stream.key,
               finished(
@@ -2856,6 +3098,14 @@ export class AgentRunners {
     const watches = new Map<string, WatchTrigger[]>();
     let taken = 0;
     let bytes = 0;
+    const { start, mentionStart } = pass.community.connection;
+    // A watch can lag behind the owner's mention stream when WebKit exits.
+    const mentionCheckpoint =
+      mentionStart !== undefined &&
+      slug !== MENTIONS &&
+      slug !== PRIVATE_MENTIONS
+        ? this.checkpoints[streamKey(runner.key, MENTIONS)]
+        : undefined;
     for (const event of events) {
       const channel = channelOf(event);
       // Seen once its first watches have it; the rest still get it.
@@ -2881,8 +3131,11 @@ export class AgentRunners {
         };
       }
       const answerable =
-        event.created_at >= pass.community.connection.start &&
-        event.created_at >= seconds() - MISSED_MENTION_MAX_AGE;
+        event.created_at >= (mentionStart ?? start) &&
+        event.created_at >= seconds() - MISSED_MENTION_MAX_AGE &&
+        (!mentionCheckpoint ||
+          !addressedTo(event, agent.pubkey) ||
+          undelivered(mentionCheckpoint, event));
       const triggers = heard.triggers.filter((trigger) =>
         trigger.type === "watch"
           ? !fanning?.done.has(trigger.slug) && this.missed(runner, trigger)
@@ -3003,6 +3256,18 @@ export class AgentRunners {
     slug: string,
     skipped: boolean,
   ) {
+    // The mention pass can still be behind a watch that admitted its turn.
+    if (mentions.length && slug !== MENTIONS && slug !== PRIVATE_MENTIONS) {
+      const key = streamKey(runner.key, MENTIONS);
+      let changed = false;
+      for (const { trigger } of mentions)
+        if (
+          trigger.type === "mention" &&
+          addressedTo(trigger.event, agent.pubkey)
+        )
+          changed = this.heardIn(key, trigger.event) || changed;
+      if (changed) this.saveCheckpoints();
+    }
     for (const { trigger, channel } of mentions)
       this.enqueue(runner, {
         trigger,
@@ -3055,6 +3320,17 @@ export class AgentRunners {
    * starts from the last saved one again, which `seen` dedupes until a
    * restart, and each stream's saved `heard` after one. */
   private saveCheckpoints() {
+    if (this.restartHeld) return;
+    this.checkpointsSavedAt = Date.now();
+    const write = this.writeCheckpoints();
+    this.checkpointWrites.add(write);
+    void write
+      .catch((error) =>
+        console.warn("Agent catch-up progress was not saved", error),
+      )
+      .finally(() => this.checkpointWrites.delete(write));
+  }
+  private async writeCheckpoints() {
     this.heardCheckpointDirty = false;
     const keys = new Set([
       ...this.host.records().flatMap((record) =>
@@ -3075,13 +3351,12 @@ export class AgentRunners {
       this.checkpoints = Object.fromEntries(
         Object.entries(this.checkpoints).filter(([key]) => keys.has(key)),
       );
+      for (const key of this.restartCoverage.keys())
+        if (!keys.has(key)) this.restartCoverage.delete(key);
     }
     this.checkpointsShared = true;
-    try {
-      this.host.checkpoints.write(this.checkpoints);
-    } catch (error) {
-      console.warn("Agent catch-up progress was not saved", error);
-    }
+    this.savedCheckpoints = this.checkpoints;
+    await this.host.checkpoints.write(this.checkpoints);
   }
   /** Matches the held events of a community's agents again, as its rosters
    * change: one now confirmed wakes the watches it matches, or none. They go
@@ -4075,8 +4350,12 @@ export class AgentRunners {
       },
       // A resumed mention must not reuse its resume marker on retry.
       addressed(trigger) && !job.guardedWake
-        ? () =>
-            void this.enqueue(runner, {
+        ? () => {
+            if (this.restartHeld)
+              throw new Error(
+                "The agent is busy and could not retry this request",
+              );
+            this.enqueue(runner, {
               trigger:
                 trigger.type === "mention"
                   ? { type: "mention", event: trigger.event }
@@ -4086,7 +4365,8 @@ export class AgentRunners {
               ...(job.nativePlacement ? { nativePlacement: true } : {}),
               ...(job.note ? { note: job.note } : {}),
               ...(job.placed ? { placed: job.placed } : {}),
-            })
+            });
+          }
         : undefined,
       trigger.type === "mention"
         ? { author: trigger.event.pubkey, text: trigger.event.content }
@@ -4171,6 +4451,7 @@ export class AgentRunners {
         continue;
       runner.activityClaimed = true;
       for (const queued of runner.queues.mention) this.showWork(runner, queued);
+      if (this.startHolds > 0) break;
       const next = this.next(runner, agent);
       if (!next) break;
       // Taking a job made room: held and backlogged work may go in now.
@@ -4199,6 +4480,9 @@ export class AgentRunners {
       const [queued] = watch.splice(index, 1) as [Job];
       return { lane: lane(queued), job: this.current(runner, agent, queued) };
     }
+    // A timer waits until the socket is proven after a sleep: it fired in the
+    // seconds of a wake before the network was back.
+    if (this.host.online?.(agent) === false) return undefined;
     // A due timer, of an Interest with nothing running or waiting.
     const timer = this.dueTimer(
       runner,
@@ -4673,7 +4957,15 @@ export class AgentRunners {
       if (anchor) {
         if (!delivery.current()) return;
         if (anchor.root) {
-          if (!(await this.rootInChannel(agent, anchor.channel, anchor.root))) {
+          if (
+            !(await this.wakeRoot(
+              agent,
+              anchor.channel,
+              anchor.root,
+              signal,
+              delivery.current,
+            ))
+          ) {
             rootRefused = true;
             throw new Error("The delivery root is not in its channel");
           }
@@ -5175,6 +5467,39 @@ export class AgentRunners {
 
   private rootInChannel(member: Membership, channel: string, root: string) {
     return rootInChannel(this.host, member, channel, root);
+  }
+  /** Whether a wake's thread root is in its channel: the first read a wake
+   * makes, and the likeliest to fail when a timer fires in the seconds a
+   * sleeping machine wakes before its network is back. A read the network cut
+   * off is tried once more after the live socket proves itself; the original
+   * error stands if it never does in the turn's time. */
+  private async wakeRoot(
+    agent: Agent,
+    channel: string,
+    root: string,
+    signal: AbortSignal,
+    current: () => boolean,
+  ) {
+    try {
+      return await this.rootInChannel(agent, channel, root);
+    } catch (error) {
+      if (!this.host.recheck || !message(error).startsWith("Agent read failed"))
+        throw error;
+      // A wake no longer current reads nothing more; its caller drops it.
+      // An in-place reload only hides its binding, and membership discovery
+      // hasn't decided yet is pending: both wait for the recheck.
+      if (
+        !current() &&
+        !this.host.reloading?.(agent.key) &&
+        this.host.known?.(agent, channel) !== false
+      )
+        return true;
+      await this.host.recheck(agent, channel, signal).catch(() => {
+        throw error;
+      });
+      if (!current()) return true;
+      return this.rootInChannel(agent, channel, root);
+    }
   }
 
   private require() {

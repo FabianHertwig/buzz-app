@@ -23,7 +23,7 @@ appTest.use({
 // Real menu hit targets and encrypted preference readback survive a full reload.
 appTest(
   "plugins decorate live rows and persist a custom section sort",
-  async ({ page, app }, testInfo) => {
+  async ({ page, app }) => {
     await page.goto(app.origin);
     await openPage(page, "Messages");
     const section = page.locator('[data-sidebar-section="forums"]');
@@ -37,9 +37,6 @@ appTest(
         )
         .toEqual(ids);
     await expectOrder(["alpha", "beta", "gamma"]);
-    await page.screenshot({
-      path: testInfo.outputPath("sidebar-rows-before.png"),
-    });
     await openSettings(page);
     await selectSettingsSection(page, "Manage plugins");
     await setPluginEnabled(page, "Host row fixture", true);
@@ -55,9 +52,6 @@ appTest(
       options.getByRole("menuitemcheckbox", { name: "Beta first" }),
     ).toBeVisible();
     await animationsSettled(options, { subtree: true });
-    await page.screenshot({
-      path: testInfo.outputPath("sidebar-rows-sort-menu.png"),
-    });
     const saved = page.waitForResponse("**/sidebar-sort");
     await options.getByRole("menuitemradio", { name: "Reverse name" }).click();
     const response = await saved;
@@ -71,9 +65,6 @@ appTest(
     await expect(betaFirst).toHaveAttribute("aria-checked", "true");
     await expectOrder(["beta", "gamma", "alpha"]);
     await animationsSettled(options, { subtree: true });
-    await page.screenshot({
-      path: testInfo.outputPath("sidebar-rows-sort-menu-stacked.png"),
-    });
     await closeMenus(page);
     await page.reload();
     await expectOrder(["beta", "gamma", "alpha"]);
@@ -106,9 +97,6 @@ appTest(
       if ((await toggle.getAttribute("aria-label"))?.startsWith("Show"))
         await toggle.click();
       await expect(beta).toBeVisible();
-      await page.screenshot({
-        path: testInfo.outputPath(`sidebar-rows-after-${width}-${mode}.png`),
-      });
     }
     await openSettings(page);
     await selectSettingsSection(page, "Manage plugins");
@@ -126,7 +114,7 @@ appTest.describe("ordinary Solo rows", () => {
   // its menu hit target and keyboard focus, rather than a substitute component.
   appTest(
     "decorates the complete Solo entry without replacing its host interactions",
-    async ({ page, app }, info) => {
+    async ({ page, app }) => {
       await page.goto(app.origin);
       await openPage(page, "Messages");
       const row = page.locator('[data-solo-destination-id="beta"]');
@@ -180,9 +168,6 @@ appTest.describe("ordinary Solo rows", () => {
         await expect(row).toBeVisible();
         await row.click({ button: "right" });
         await expect(actions).toBeVisible();
-        await page.screenshot({
-          path: info.outputPath(`solo-plugin-row-${width}-${mode}.png`),
-        });
         await page.keyboard.press("Escape");
         await expect(row).toBeFocused();
       }

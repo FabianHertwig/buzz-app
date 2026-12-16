@@ -13,6 +13,7 @@ import type { ContributionReader } from "../../features/conversation/contracts";
 import { shareableChat } from "./ShareButton";
 import { ShareIcon } from "../../shared/design-system/icons";
 import { SoloChatMenuItems } from "./SoloChatMenu";
+import { MoveToSubmenu } from "./MoveToSubmenu";
 import { SoloChatName } from "./SoloChatName";
 import { ChannelMembersDialog } from "./ChannelMembersDialog";
 import { ConvertToChannel } from "../../features/solo/ConvertToChannel";
@@ -118,18 +119,13 @@ import {
   ContextMenuRoot,
   ContextMenuTrigger,
   createMenuHandle,
-  MenuGroup,
-  MenuGroupLabel,
   MenuIcon,
   MenuItem,
   MenuPopup,
-  MenuRadioGroup,
-  MenuRadioItem,
   MenuRoot,
   MenuSubmenu,
   MenuSubmenuPopup,
   MenuSubmenuTrigger,
-  MenuSeparator,
 } from "../../shared/design-system/ui/Menu";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import { useChannelRowMenu } from "./useChannelRowMenu";
@@ -145,9 +141,6 @@ import { clientMetrics } from "../../features/developer/client-metrics";
 import {
   BellIcon,
   BellSlashIcon,
-  ChatCircleIcon,
-  FolderSimpleIcon,
-  MinusIcon,
   PlusIcon,
   XIcon,
 } from "../../shared/design-system/icons";
@@ -181,7 +174,6 @@ import {
   sidebarSections,
   contributedSidebarSectionKey,
   sidebarPlacement,
-  sidebarSectionTitle,
   sidebarDropRowKinds,
   orderContributedSidebarSections,
   placeContributedSidebarCards,
@@ -1697,13 +1689,27 @@ export function ChannelInventory({
     setActingOn(undefined);
   }, [current?.id]);
   const focusChannelPlacement = (channelId: string) => {
+    const key = channelSectionKey(channelId);
+    // Solo chats show here only as favorites; elsewhere Solo owns their rows.
     if (
+      key === "starred" ||
       queries.channels.list().channels.find(({ id }) => id === channelId)
         ?.channelType !== "solo"
     )
-      sidebar.toggle(channelSectionKey(channelId), true);
+      sidebar.toggle(key, true);
     setRowFocus(channelId);
   };
+  /** Keeps a moved row in its new section, past that section's filter, and
+   * focuses it until focus leaves the row or the save fails. */
+  const holdPlacement = (channelId: string, saving: Promise<unknown>) => {
+    setMoved({ channelId, key: channelSectionKey(channelId) });
+    focusChannelPlacement(channelId);
+    void saving.catch(() =>
+      setMoved((last) => (last?.channelId === channelId ? undefined : last)),
+    );
+  };
+  const placementHandoff = useRef(holdPlacement);
+  placementHandoff.current = holdPlacement;
   const moveChannel = (
     channelId: string,
     operation: () => Promise<unknown>,
@@ -1715,11 +1721,9 @@ export function ChannelInventory({
       surface.focus();
     } else {
       closeRowMenu();
-      setMoved({ channelId, key: channelSectionKey(channelId) });
-      focusChannelPlacement(channelId);
+      holdPlacement(channelId, saving);
     }
     void saving.catch(() => {
-      setMoved((last) => (last?.channelId === channelId ? undefined : last));
       // The session exposes retry even after page/menu unmount. Restore a row
       // focus lost to rollback, but never steal focus from another control.
       if (
@@ -2020,127 +2024,39 @@ export function ChannelInventory({
         </SoloChatMenuItems>,
       );
     }
-    if (preferences.starWritable && !regions.managed.has(channel.id)) {
-      const currentSectionId = sectionKey.startsWith("group:")
-        ? sectionKey.slice("group:".length)
-        : undefined;
-      const starred = sectionKey === "starred";
-      const home = homeFor(channel);
+    if (preferences.starWritable && !regions.managed.has(channel.id))
       actions.push(
-        <MenuSubmenu key="move-channel">
-          <MenuSubmenuTrigger>
-            <MenuIcon>
-              <FolderSimpleIcon size={14} />
-            </MenuIcon>
-            Move to…
-          </MenuSubmenuTrigger>
-          <MenuSubmenuPopup
-            aria-label={`Move ${channel.name} to workspace`}
-            // The root restores by channel identity after relocation;
-            // a nested popup must not refocus its retired trigger.
-            finalFocus={false}
-          >
-            <MenuGroup>
-              <MenuGroupLabel>Move to…</MenuGroupLabel>
-            </MenuGroup>
-            <MenuRadioGroup
-              value={
-                starred
-                  ? "starred"
-                  : currentSectionId
-                    ? `group:${currentSectionId}`
-                    : home
-              }
-              onValueChange={(destination) => {
-                if (destination === "starred")
-                  void setChannelStar(channel.id, !starred, surface);
-                else {
-                  const groupId = destination.startsWith("group:")
-                    ? destination.slice("group:".length)
-                    : undefined;
-                  void assignGroup(
-                    channel.id,
-                    groupId === currentSectionId ? undefined : groupId,
-                    surface,
-                  );
-                }
-              }}
-            >
-              <MenuRadioItem value="starred" closeOnClick={false}>
-                <MenuIcon>★</MenuIcon>
-                Favorites
-              </MenuRadioItem>
-              {preferences.data?.sections.map((group) => (
-                <MenuRadioItem
-                  key={group.id}
-                  disabled={!placementWritable}
-                  value={`group:${group.id}`}
-                  closeOnClick={false}
-                >
-                  <MenuIcon>
-                    {group.icon ? (
-                      <SidebarGroupIcon icon={group.icon} session={queries} />
-                    ) : (
-                      <FolderSimpleIcon size={14} />
-                    )}
-                  </MenuIcon>
-                  {group.name}
-                </MenuRadioItem>
-              ))}
-              <MenuRadioItem
-                value={home}
-                closeOnClick={false}
-                disabled={!placementWritable}
-              >
-                <MenuIcon>
-                  <ChatCircleIcon size={14} />
-                </MenuIcon>
-                {sidebarSectionTitle(home)}
-              </MenuRadioItem>
-            </MenuRadioGroup>
-            <MenuSeparator />
-            <MenuItem
-              disabled={!preferences.sectionCreationWritable}
-              onClick={() => {
-                if (surface) {
-                  surface.close(() => false);
-                  requestAnimationFrame(() => {
-                    if (
-                      mounted.current &&
-                      !surface.signal?.aborted &&
-                      queries.sidebarPreferences.sectionCreationWritable &&
-                      relay.snapshot().session === queries
-                    )
-                      setCreatingFor({ channel, surface });
-                  });
-                } else pendingCreate.current = channel;
-              }}
-            >
-              <MenuIcon>
-                <PlusIcon size={14} />
-              </MenuIcon>
-              Create new…
-            </MenuItem>
-            {(starred || currentSectionId) && (
-              <MenuItem
-                closeOnClick={false}
-                disabled={!starred && !placementWritable}
-                onClick={() => {
-                  if (starred) void setChannelStar(channel.id, false, surface);
-                  else void assignGroup(channel.id, undefined, surface);
-                }}
-              >
-                <MenuIcon>
-                  <MinusIcon size={14} />
-                </MenuIcon>
-                Remove from{" "}
-                {sections.find((section) => section.key === sectionKey)?.title}
-              </MenuItem>
-            )}
-          </MenuSubmenuPopup>
-        </MenuSubmenu>,
+        <MoveToSubmenu
+          key="move-channel"
+          session={queries}
+          channelId={channel.id}
+          channelName={channel.name}
+          // The root restores by channel identity after relocation;
+          // a nested popup must not refocus its retired trigger.
+          finalFocus={false}
+          closeOnClick={false}
+          onStar={(starred) =>
+            void setChannelStar(channel.id, starred, surface)
+          }
+          onAssign={(sectionId) =>
+            void assignGroup(channel.id, sectionId, surface)
+          }
+          onCreate={() => {
+            if (surface) {
+              surface.close(() => false);
+              requestAnimationFrame(() => {
+                if (
+                  mounted.current &&
+                  !surface.signal?.aborted &&
+                  queries.sidebarPreferences.sectionCreationWritable &&
+                  relay.snapshot().session === queries
+                )
+                  setCreatingFor({ channel, surface });
+              });
+            } else pendingCreate.current = channel;
+          }}
+        />,
       );
-    }
     const muteable =
       queries.sidebarPreferences.muteWritable && !!preferences.data;
     const readable = queries.unread.sync().capability === "frontier-sync";
@@ -2484,6 +2400,8 @@ export function ChannelInventory({
         if (currentRowMenu.current) recoveryFocus.current = channelId;
         setRowFocus(channelId);
       },
+      focusPlacement: (channelId: string, saving: Promise<unknown>) =>
+        placementHandoff.current(channelId, saving),
       closeMenu: closeRowMenu,
     };
     muteRecovery.current = callbacks;

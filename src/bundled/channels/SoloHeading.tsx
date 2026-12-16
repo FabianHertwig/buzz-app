@@ -199,6 +199,10 @@ export function SoloToolbar({
                 if (!prepareSoloMove(session, channel.id))
                   onMove(preferences.assign(channel.id, projectId));
               }}
+              onStar={(starred) => {
+                if (!prepareSoloMove(session, channel.id))
+                  onMove(preferences.setStar(channel.id, starred));
+              }}
               onNewWorkspace={() => setCreatingWorkspace(true)}
               onSettings={() =>
                 setSettingsOpen({

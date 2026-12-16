@@ -27,7 +27,7 @@ import {
   MenuIcon,
 } from "../../shared/design-system/ui/Menu";
 import {
-  FolderSimpleIcon,
+  Cube3dSphereIcon,
   PlusIcon,
   UserCircleIcon,
   UsersIcon,
@@ -206,7 +206,7 @@ function ReadyNewMenu({
             onClick={() => startDialog("section")}
           >
             <MenuIcon>
-              <FolderSimpleIcon size={16} />
+              <Cube3dSphereIcon size={16} />
             </MenuIcon>
             {newSection}
           </MenuItem>

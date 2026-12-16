@@ -29,7 +29,7 @@ test.describe("section sort persistence", () => {
   test("section sort applies immediately, rolls back on failure, and persists retry independently", async ({
     page,
     app,
-  }, testInfo) => {
+  }) => {
     await page.addInitScript(() =>
       localStorage.setItem("buzz-appearance.v1", "dark"),
     );
@@ -69,10 +69,6 @@ test.describe("section sort persistence", () => {
       await sortChoices(page, "Public");
       await expect(channels.locator("details")).toHaveAttribute("open", "");
     }
-    await page.screenshot({
-      path: testInfo.outputPath("sidebar-sort-alpha.png"),
-      clip: { x: 0, y: 0, width: 540, height: 460 },
-    });
     await openSort();
     const menu = popup;
     await expect(
@@ -168,10 +164,6 @@ test.describe("section sort persistence", () => {
       menu.getByRole("menuitemradio", { name: "Recent" }),
     ).toHaveAttribute("aria-checked", "true");
     await expect(popup).toHaveCSS("opacity", "1");
-    await page.screenshot({
-      path: testInfo.outputPath("sidebar-sort-menu.png"),
-      clip: { x: 0, y: 0, width: 540, height: 460 },
-    });
     const box = await popup.boundingBox(),
       viewport = page.viewportSize();
     expect(box.x).toBeGreaterThanOrEqual(0);
@@ -354,7 +346,7 @@ test.describe("cold sidebar presentation", () => {
   test("reveals saved placement and Recent together without blocking the conversation", async ({
     page,
     app,
-  }, testInfo) => {
+  }) => {
     let releasePreferences, releaseActivity;
     const preferences = new Promise((resolve) => {
       releasePreferences = resolve;
@@ -406,10 +398,6 @@ test.describe("cold sidebar presentation", () => {
       await expect(
         page.getByRole("textbox", { name: "Message #Alpha", exact: true }),
       ).toBeVisible();
-      await page.screenshot({
-        path: testInfo.outputPath("sidebar-cold-loading.png"),
-        clip: { x: 0, y: 0, width: 540, height: 460 },
-      });
       releasePreferences();
       await ordering;
       await expect(sidebar.locator("[data-channel-id]")).toHaveCount(0);
@@ -429,10 +417,6 @@ test.describe("cold sidebar presentation", () => {
         ),
       ).toBeVisible();
       await expect(sidebar.getByRole("status")).toHaveCount(0);
-      await page.screenshot({
-        path: testInfo.outputPath("sidebar-cold-revealed.png"),
-        clip: { x: 0, y: 0, width: 540, height: 460 },
-      });
     } finally {
       releasePreferences();
       releaseActivity();

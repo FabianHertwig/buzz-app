@@ -367,7 +367,7 @@ async function nativeImports(
 test("scrolling a long update review keeps its heading readable", async ({
   page,
   app,
-}, info) => {
+}) => {
   await page.setViewportSize({ width: 1230, height: 820 });
   await page.clock.install();
   await nativeImports(
@@ -415,18 +415,12 @@ test("scrolling a long update review keeps its heading readable", async ({
   await settleDialogMotion(review);
   const heading = review.locator(".buzz-dialog-heading");
   const before = await heading.screenshot();
-  await review.screenshot({
-    path: info.outputPath("update-review-before.png"),
-  });
   await review.hover();
   await page.mouse.wheel(0, 210);
   await expect
     .poll(() => review.evaluate((node) => node.scrollTop))
     .toBeGreaterThan(100);
   const after = await heading.screenshot();
-  await review.screenshot({
-    path: info.outputPath("update-review-scrolled.png"),
-  });
   expect(after.equals(before)).toBe(true);
   const material = review.locator(
     ".buzz-dialog-header > .buzz-dialog-bar-material",
@@ -612,9 +606,6 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
   const sourceDialog = page.getByRole("dialog");
   await expect(sourceDialog).toHaveCSS("opacity", "1");
   await animationsSettled(sourceDialog);
-  await sourceDialog.screenshot({
-    path: info.outputPath("plugin-source.png"),
-  });
   await button(page, "Browse plugin folder").click();
   const skippedFolders = page.getByRole("region", {
     name: "Skipped folders",
@@ -755,12 +746,8 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
       .toBe(true);
   }
   await page.emulateMedia({ colorScheme: "light" });
-  await page.screenshot({ path: info.outputPath("updatable-row-light.png") });
   await page.setViewportSize({ width: 480, height: 850 });
   await page.emulateMedia({ colorScheme: "dark" });
-  await page.screenshot({
-    path: info.outputPath("updatable-row-dark-narrow.png"),
-  });
   await page.setViewportSize({ width: 1440, height: 950 });
 
   await button(page, "View Example two details").click();
@@ -799,9 +786,6 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
   ).toBeVisible();
   await expect.poll(actionPositions).toEqual(settledActions);
   await expect(button(page, "Update Example two")).toBeVisible();
-  await updatingPane.screenshot({
-    path: info.outputPath("primary-update-pane.png"),
-  });
   await button(page, "More plugin actions").click();
   await expect(page.getByRole("menuitem")).toHaveText([
     "Review access",
@@ -923,15 +907,9 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
         }),
       )
       .toBe(true);
-    await pane.screenshot({
-      path: info.outputPath(`plugin-actions-${theme}-${width}.png`),
-    });
     await button(page, "More plugin actions").click();
     const menu = page.getByRole("menu", { name: "Plugin actions" });
     await expect(menu).toBeInViewport();
-    await menu.screenshot({
-      path: info.outputPath(`plugin-menu-${theme}-${width}.png`),
-    });
     await menu
       .getByRole("menuitem", { name: "Roll back", exact: true })
       .click();
@@ -991,9 +969,6 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
   await expect(
     deletion.getByRole("button", { name: "Cancel", exact: true }),
   ).toBeFocused();
-  await deletion.screenshot({
-    path: info.outputPath("plugin-delete-confirmation.png"),
-  });
   await deletion.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(button(page, "More plugin actions")).toBeFocused();
   await button(page, "Close plugin details").click();
@@ -1051,9 +1026,6 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
   await expect(
     page.getByRole("dialog", { name: "Already installed" }),
   ).toBeVisible();
-  await page.getByRole("dialog").screenshot({
-    path: info.outputPath("installed-open-dialog.png"),
-  });
   await button(page, "Open in Buzz").click();
   await expectOnlySettings(page);
   await expect(pane).toBeVisible();
@@ -1364,9 +1336,6 @@ test("Add keeps a rejected install reachable and retries the same preview", asyn
   await expect(
     access.getByRole("region", { name: "Plugin safety" }),
   ).toContainText("Plugins aren’t sandboxed");
-  await dialog.screenshot({
-    path: info.outputPath("computer-access-expanded.png"),
-  });
   await computer.click();
   await expect(
     access.getByRole("region", { name: "Plugin safety" }),
@@ -1490,9 +1459,6 @@ test("Add keeps a rejected install reachable and retries the same preview", asyn
     await page.setViewportSize({ width, height: 700 });
     await page.emulateMedia({ colorScheme: mode });
     await expect(page.locator("html")).toHaveAttribute("data-color-mode", mode);
-    await dialog.screenshot({
-      path: info.outputPath(`plugin-preview-${mode}.png`),
-    });
   }
   await page.evaluate(() => {
     window.importInstallError =
@@ -1522,9 +1488,6 @@ test("Add keeps a rejected install reachable and retries the same preview", asyn
     await page.emulateMedia({ colorScheme: mode });
     await expect(page.locator("html")).toHaveAttribute("data-color-mode", mode);
     await expect(back).toBeInViewport({ ratio: 1 });
-    await dialog.screenshot({
-      path: info.outputPath(`plugin-install-error-${mode}.png`),
-    });
   }
   await back.press("Enter");
   await expect(
@@ -2284,7 +2247,7 @@ test("a failed update check stays on its Settings row, and Check again clears it
 test("one top-bar click opens a review after a concurrent update check", async ({
   page,
   app,
-}, info) => {
+}) => {
   const repository = "https://github.com/example-org/personal-plugins.git";
   // A long name must not push the top bar's other controls off screen.
   const name = "Notes for meeting transcripts and shared research";
@@ -2340,7 +2303,6 @@ test("one top-bar click opens a review after a concurrent update check", async (
   await expect(update).toHaveText(`Update ${name}`);
   // The update waits in the top bar instead of covering the page.
   await expect(page.locator("[data-sonner-toast]")).toHaveCount(0);
-  await update.screenshot({ path: info.outputPath("top-bar-before.png") });
 
   await openSettings(page);
   await selectSettingsSection(page, "Manage plugins");
@@ -2372,9 +2334,6 @@ test("one top-bar click opens a review after a concurrent update check", async (
     const preparing = button(page, `Preparing ${name} update`);
     await expect(preparing).toBeDisabled();
     await expect(preparing).toBeFocused();
-    await preparing.screenshot({
-      path: info.outputPath("top-bar-preparing.png"),
-    });
   } finally {
     await page.evaluate(() => window.releaseGitCheck());
   }
@@ -2402,13 +2361,12 @@ test("one top-bar click opens a review after a concurrent update check", async (
     "data-color-mode",
     "light",
   );
-  await review.screenshot({ path: info.outputPath("top-bar-review.png") });
 });
 
 test("plugin updates share the top bar with a ready Buzz update", async ({
   page,
   app,
-}, info) => {
+}) => {
   const repository = "https://github.com/example-org/personal-plugins.git";
   const plugin = (id, name, path) => ({
     manifest: { id, name, apiVersion: 1, updates: { defaultEnabled: true } },
@@ -2455,9 +2413,6 @@ test("plugin updates share the top bar with a ready Buzz update", async ({
     await expect(plugins).toBeInViewport({ ratio: 1 });
     await expect(buzz).toHaveText("Update to 1.2.3");
     await expect(plugins).toHaveText("Update 2 plugins");
-    await page.screenshot({
-      path: info.outputPath(`top-bar-both-${width}.png`),
-    });
   }
 
   await plugins.click();
@@ -2468,7 +2423,6 @@ test("plugin updates share the top bar with a ready Buzz update", async ({
     "Manage plugins",
   ]);
   await animationsSettled(menu);
-  await page.screenshot({ path: info.outputPath("top-bar-menu.png") });
   await menu.getByRole("menuitem", { name: "Update Tasks" }).click();
   const review = page.getByRole("dialog", {
     name: "Update Tasks",
@@ -2503,15 +2457,9 @@ test("plugin updates share the top bar with a ready Buzz update", async ({
     resting.x + resting.width,
     0,
   );
-  await page.screenshot({
-    path: info.outputPath("top-bar-dismiss-hover-480.png"),
-  });
   await page.setViewportSize({ width: 1440, height: 800 });
   await plugins.hover();
   await expect(dismiss).toBeInViewport({ ratio: 1 });
-  await page.screenshot({
-    path: info.outputPath("top-bar-dismiss-hover-1440.png"),
-  });
   await dismiss.click();
   await expect(plugins).toHaveCount(0);
   await expect(buzz).toBeVisible();
@@ -2527,7 +2475,7 @@ test("plugin updates share the top bar with a ready Buzz update", async ({
 test("a policy's automatic install is noted once and labelled in Settings", async ({
   page,
   app,
-}, info) => {
+}) => {
   await page.addInitScript(
     ({ policy, plugin }) => {
       window.managedPolicy = policy;
@@ -2578,9 +2526,6 @@ test("a policy's automatic install is noted once and labelled in Settings", asyn
       exact: true,
     });
     await expect(notice).toBeVisible();
-    await page.screenshot({
-      path: info.outputPath(`automatic-notice-${mode}.png`),
-    });
     const toast = page.locator("[data-sonner-toast]").filter({ has: notice });
     await expect(toast).toHaveAttribute("data-mounted", "true");
     await animationsSettled(toast, { subtree: true });
@@ -2592,18 +2537,12 @@ test("a policy's automatic install is noted once and labelled in Settings", asyn
     const label = "Managed by Example Org · updates automatically";
     const row = button(page, "View Artifact details");
     await expect(row.getByText(label, { exact: true })).toBeVisible();
-    await page.screenshot({
-      path: info.outputPath(`automatic-managed-row-${mode}.png`),
-    });
     await row.click();
     const details = page.getByRole("complementary", {
       name: "Artifact details",
     });
     await expect(details.getByText(label, { exact: true })).toBeVisible();
     await animationsSettled(details, { subtree: true });
-    await page.screenshot({
-      path: info.outputPath(`automatic-managed-details-${mode}.png`),
-    });
     await closeSettings(page);
   }
 });
@@ -3616,7 +3555,7 @@ const recordedTest = test.extend({ video: "on" });
 // With no distributor opt-in, a different revision still offers the policy pin.
 recordedTest(
   "an advisory policy still governs installed updates by default",
-  async ({ page, app }, info) => {
+  async ({ page, app }) => {
     await page.addInitScript(
       ({ manifest, url }) => {
         window.installedPlugins = [
@@ -3640,9 +3579,6 @@ recordedTest(
     await expect(button(page, "Review update example.artifact")).toBeVisible();
     await button(page, "View Artifact details").click();
     await expect(button(page, "Review update")).toBeVisible();
-    await settingsDialog(page).screenshot({
-      path: info.outputPath("advisory-pinned-update.png"),
-    });
   },
 );
 
@@ -3655,7 +3591,7 @@ const installOnlyTest = recordedTest.extend({
 installOnlyTest.describe("install-only recommendations", () => {
   installOnlyTest(
     "a bootstrap retains consent and reappears after removal",
-    async ({ page, app }, info) => {
+    async ({ page, app }) => {
       await nativeImports(page, artifactPlugin, { warnings: [] });
       await recommendArtifact(page);
       await servesArtifact(page);
@@ -3712,9 +3648,6 @@ installOnlyTest.describe("install-only recommendations", () => {
       ).toBeVisible();
       await page.keyboard.press("Escape");
       await openSettings(page);
-      await settingsDialog(page).screenshot({
-        path: info.outputPath("bootstrap-offered-after-removal.png"),
-      });
     },
   );
 
@@ -3745,7 +3678,7 @@ installOnlyTest.describe("install-only recommendations", () => {
   ]) {
     installOnlyTest(
       `an installed ${label} keeps its updates without a competing bootstrap`,
-      async ({ page, app }, info) => {
+      async ({ page, app }) => {
         await page.addInitScript(
           ({ manifest, revision, enabled, updateSource, url, sha256 }) => {
             window.installedPlugins = [
@@ -3808,9 +3741,6 @@ installOnlyTest.describe("install-only recommendations", () => {
         if ("url" in updateSource)
           await expect(updates).toContainText(`SHA-256: ${revision}`);
         else await expect(button(page, "Check for updates")).toBeVisible();
-        await settingsDialog(page).screenshot({
-          path: info.outputPath("installed-with-unrelated-managed-update.png"),
-        });
         // The independent update notice can sit above Settings' close button.
         await activate(button(settingsDialog(page), "Close Settings"));
         await expect(settingsDialog(page)).toHaveCount(0);

@@ -22,7 +22,7 @@ async function openMove(page, row, channelName = "Beta") {
   await row.focus();
   await page.keyboard.press("Shift+F10");
   const parent = page.getByRole("menuitem", {
-    name: "Move to…",
+    name: "Move to",
     exact: true,
   });
   await expect(parent).toBeVisible();
@@ -122,7 +122,7 @@ test("an existing unified layout remains writable during a legacy read failure",
   await open(page, app);
   await openMove(page, rowIn(page, "group:work"));
   await page
-    .getByRole("menuitemradio", { name: "Public", exact: true })
+    .getByRole("menuitem", { name: "Remove from Work", exact: true })
     .click();
   await saved(page, app, 1);
   let rejected = 0;
@@ -179,7 +179,7 @@ test("a failed first legacy read keeps verified preferences and disables only wo
   await expect(rowIn(page, "group:work")).toBeVisible();
   const move = await openMove(page, rowIn(page, "group:work"));
   await expect(
-    move.getByRole("menuitemradio", { name: "Public", exact: true }),
+    move.getByRole("menuitem", { name: "Remove from Work", exact: true }),
   ).toBeDisabled();
   await move
     .getByRole("menuitemradio", { name: "Favorites", exact: true })
@@ -200,7 +200,7 @@ test("a failed first legacy read keeps verified preferences and disables only wo
   await expect(page.getByText("Some workspaces couldn’t load")).toHaveCount(0);
   await openMove(page, rowIn(page, "group:work"));
   await page
-    .getByRole("menuitemradio", { name: "Public", exact: true })
+    .getByRole("menuitem", { name: "Remove from Work", exact: true })
     .click();
   await saved(page, app, 3);
   await expect(rowIn(page, "forums")).toBeVisible();
@@ -218,12 +218,12 @@ test("row menu moves and removes a channel optimistically, retaining keyboard na
   await beta.click({ button: "right" });
   const actions = page.getByRole("menu", { name: "Actions for Beta" });
   await expect(
-    actions.getByRole("menuitem", { name: "Move to…", exact: true }),
+    actions.getByRole("menuitem", { name: "Move to", exact: true }),
   ).toBeVisible();
   await expect(
     actions.getByRole("menuitem", { name: "Mute", exact: true }),
   ).toBeVisible();
-  await page.getByRole("menuitem", { name: "Move to…", exact: true }).focus();
+  await page.getByRole("menuitem", { name: "Move to", exact: true }).focus();
   await page.keyboard.press("ArrowRight");
   const menu = page.getByRole("menu", {
     name: "Move Beta to workspace",
@@ -235,7 +235,7 @@ test("row menu moves and removes a channel optimistically, retaining keyboard na
   ).toBeFocused();
   await page.keyboard.press("ArrowLeft");
   await expect(
-    page.getByRole("menuitem", { name: "Move to…", exact: true }),
+    page.getByRole("menuitem", { name: "Move to", exact: true }),
   ).toBeFocused();
   await expect(menu).toHaveCount(0);
   await page.keyboard.press("ArrowRight");
@@ -259,10 +259,6 @@ test("row menu moves and removes a channel optimistically, retaining keyboard na
   await expect(menu.getByRole("menuitemradio", { name: "Work" })).toBeFocused();
   await page.keyboard.press("ArrowDown");
   await expect(
-    menu.getByRole("menuitemradio", { name: "Public", exact: true }),
-  ).toBeFocused();
-  await page.keyboard.press("ArrowDown");
-  await expect(
     menu.getByRole("menuitem", { name: "Create new…" }),
   ).toBeFocused();
   await page.keyboard.press("ArrowDown");
@@ -284,13 +280,15 @@ test("row menu moves and removes a channel optimistically, retaining keyboard na
   await page.reload();
   await expect(beta).toBeVisible();
 
-  // Clicking the checked group is the same remove intent, including rollback.
+  // Remove from rolls back a failed save and keeps retry available.
   await openMove(page, beta);
-  const selected = menu.getByRole("menuitemradio", {
-    name: "Work",
+  await expect(
+    menu.getByRole("menuitemradio", { name: "Work", exact: true }),
+  ).toHaveAttribute("aria-checked", "true");
+  const selected = menu.getByRole("menuitem", {
+    name: "Remove from Work",
     exact: true,
   });
-  await expect(selected).toHaveAttribute("aria-checked", "true");
   const held = gate(),
     started = gate();
   await page.route("**/sidebar-assignment", async (route) => {
@@ -616,10 +614,10 @@ test("a rejected drag into collapsed Starred rolls back and retries the same mov
   await expect(beta).toHaveCount(0);
 });
 
-test("optimistic Star moves close the menu before the write, roll back with visible retry, and remove to Channels after reload", async ({
+test("optimistic Star moves close the menu before the write, roll back with visible retry, and return to their workspace after reload", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.addInitScript(() =>
     localStorage.setItem("buzz-appearance.v1", "dark"),
   );
@@ -639,18 +637,14 @@ test("optimistic Star moves close the menu before the write, roll back with visi
   expect(bounds.y).toBeGreaterThanOrEqual(0);
   expect(bounds.x + bounds.width).toBeLessThanOrEqual(viewport.width);
   expect(bounds.y + bounds.height).toBeLessThanOrEqual(viewport.height);
-  await page.screenshot({
-    path: testInfo.outputPath("move-channel-menu.png"),
-    clip: { x: 10, y: 50, width: 470, height: 470 },
-  });
   await page.keyboard.press("ArrowLeft");
   await expect(
-    page.getByRole("menuitem", { name: "Move to…", exact: true }),
+    page.getByRole("menuitem", { name: "Move to", exact: true }),
   ).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(beta).toBeFocused();
   await page.keyboard.press("ContextMenu");
-  await page.getByRole("menuitem", { name: "Move to…", exact: true }).focus();
+  await page.getByRole("menuitem", { name: "Move to", exact: true }).focus();
   await page.keyboard.press("ArrowRight");
   const held = gate(),
     started = gate();
@@ -693,44 +687,30 @@ test("optimistic Star moves close the menu before the write, roll back with visi
   await expect(error).toHaveCount(0);
   await saved(page, app, 1);
   await openMove(page, starred);
+  // Leaving Favorites returns Beta to the workspace it was filed in.
   await menu
     .getByRole("menuitem", { name: "Remove from Favorites", exact: true })
     .click();
-  await expect(rowIn(page, "forums")).toBeFocused();
-  await saved(page, app, 3);
-  expect(
-    app.report.sidebarPublications.slice(1).map(({ coordinate }) => coordinate),
-  ).toEqual(["channel-workspaces", "channel-stars"]);
-  await page.reload();
-  await expect(
-    page.locator('[data-sidebar-section="starred"] [data-channel-id="alpha"]'),
-  ).toBeVisible();
-  await expect(rowIn(page, "forums")).toBeVisible();
-  await expect(beta).toHaveCount(0);
-  await openMove(page, rowIn(page, "forums"));
-  await menu
-    .getByRole("menuitemradio", { name: "Favorites", exact: true })
-    .click();
-  await expect(starred).toBeFocused();
-  await saved(page, app, 4);
-  await openMove(page, starred);
-  await menu.getByRole("menuitemradio", { name: "Work", exact: true }).click();
   await expect(beta).toBeFocused();
-  await saved(page, app, 6);
-  expect(app.report.sidebarPublications.at(-2)).toMatchObject({
-    coordinate: "channel-workspaces",
-    blob: { assignments: { beta: "work" } },
-  });
+  // Beta is still filed in Work, so only the star changes.
+  await saved(page, app, 2);
   expect(app.report.sidebarPublications.at(-1)).toMatchObject({
     coordinate: "channel-stars",
     blob: { channels: { beta: { starred: false } } },
   });
+  await page.reload();
+  await expect(
+    page.locator('[data-sidebar-section="starred"] [data-channel-id="alpha"]'),
+  ).toBeVisible();
+  await expect(beta).toBeVisible();
+  await expect(starred).toHaveCount(0);
   await openMove(page, beta);
   await menu
     .getByRole("menuitemradio", { name: "Favorites", exact: true })
     .click();
   await expect(starred).toBeFocused();
-  await saved(page, app, 7);
+  await saved(page, app, 3);
+  // Choosing the place a chat already is changes nothing.
   await openMove(page, starred);
   const selected = menu.getByRole("menuitemradio", {
     name: "Favorites",
@@ -739,24 +719,9 @@ test("optimistic Star moves close the menu before the write, roll back with visi
   await expect(selected).toHaveAttribute("aria-checked", "true");
   await selected.focus();
   await page.keyboard.press("Enter");
-  await expect(rowIn(page, "forums")).toBeFocused();
-  await expect(menu).toHaveCount(0);
-  await expect(starred).toHaveCount(0);
-  await saved(page, app, 9);
-  expect(app.report.sidebarPublications.at(-2)).toMatchObject({
-    coordinate: "channel-workspaces",
-    blob: { assignments: {} },
-  });
-  expect(app.report.sidebarPublications.at(-1)).toMatchObject({
-    coordinate: "channel-stars",
-    blob: { channels: { beta: { starred: false } } },
-  });
-  await page.reload();
-  await expect(rowIn(page, "forums")).toBeVisible();
-  await expect(sidebar(page).locator('[data-channel-id="beta"]')).toHaveCount(
-    1,
-  );
-  await expect(beta).toHaveCount(0); // Never restore the remembered Work assignment.
+  await page.keyboard.press("Escape");
+  await expect(starred).toBeVisible();
+  expect(app.report.sidebarPublications).toHaveLength(3);
 });
 
 // Native keyboard activation and focus after disclosure/roster changes need a browser.
@@ -828,7 +793,7 @@ test("dismissing a failed move restores keyboard focus to its placement or a sur
 test("Create new supports cancel, moves before publication, and retries the same section after partial failure", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.addInitScript(() =>
     localStorage.setItem("buzz-appearance.v1", "dark"),
   );
@@ -870,7 +835,6 @@ test("Create new supports cancel, moves before publication, and retries the same
   await page.getByRole("menuitem", { name: "Create new…" }).click();
   await expect(field).toBeFocused();
   await field.fill("Launch");
-  await dialog.screenshot({ path: testInfo.outputPath("create-section.png") });
   const held = gate(),
     started = gate();
   await page.route("**/sidebar-assignment", async (route) => {
@@ -931,9 +895,6 @@ test("Create new supports cancel, moves before publication, and retries the same
   await expect(sidebar(page).locator('[data-channel-id="beta"]')).toHaveCount(
     1,
   );
-  await sidebar(page).screenshot({
-    path: testInfo.outputPath("created-section-reloaded.png"),
-  });
 
   // A saved workspace row can create another workspace directly. Its
   // optimistic move appears while the modal waits for confirmation.
