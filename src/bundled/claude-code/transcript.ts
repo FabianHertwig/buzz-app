@@ -347,8 +347,10 @@ export function forkPoint(file: string, event: string): string | undefined {
   /** Where the turn being read is cut, and whether it has the event. */
   let last: string | undefined;
   let found = false;
-  /** Its tool calls that have no result yet. */
+  /** Its tool calls that have no result yet, and those that post a message:
+   * only their results say what was posted. */
   const calls = new Set<string>();
+  const sends = new Set<string>();
   for (const line of file.split("\n")) {
     let entry: Json | undefined;
     try {
@@ -378,8 +380,16 @@ export function forkPoint(file: string, event: string): string | undefined {
     const message = object(entry.message);
     if (!message) continue;
     if (entry.type === "assistant") {
-      for (const block of blocks(message.content))
-        if (block.type === "tool_use") calls.add(str(block.id));
+      for (const block of blocks(message.content)) {
+        if (block.type !== "tool_use") continue;
+        calls.add(str(block.id));
+        const name = str(block.name);
+        if (
+          name.startsWith("mcp__buzz__") &&
+          isMessageTool(name.slice("mcp__buzz__".length))
+        )
+          sends.add(str(block.id));
+      }
       if (!calls.size) last = str(entry.uuid);
       continue;
     }
@@ -393,6 +403,7 @@ export function forkPoint(file: string, event: string): string | undefined {
         results.some(
           (result) =>
             !result.is_error &&
+            sends.has(str(result.tool_use_id)) &&
             sentEventIds(text(result.content)).includes(event),
         )
       )
@@ -407,6 +418,7 @@ export function forkPoint(file: string, event: string): string | undefined {
       last = undefined;
       found = false;
       calls.clear();
+      sends.clear();
     }
     if (names(prompt, event)) found = true;
   }

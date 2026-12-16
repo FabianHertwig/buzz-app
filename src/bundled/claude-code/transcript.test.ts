@@ -1007,15 +1007,15 @@ it("cuts a session at the end of the turn a message began, steered or was posted
     `<context>\nScope: channel\n</context>\n\n<${tag}>\n${JSON.stringify({ id, content: "hi" })}\n</${tag}>`;
   const record = (type: string, uuid: string, content: unknown, more = {}) =>
     JSON.stringify({ type, uuid, message: { role: type, content }, ...more });
-  const call = (uuid: string, id: string) =>
-    record("assistant", uuid, [{ type: "tool_use", id, name: "Bash" }]);
+  const call = (uuid: string, id: string, name = "Bash") =>
+    record("assistant", uuid, [{ type: "tool_use", id, name }]);
   const result = (uuid: string, id: string, content = "ok") =>
     record("user", uuid, [{ type: "tool_result", tool_use_id: id, content }]);
   const says = (uuid: string, more = {}) =>
     record("assistant", uuid, [{ type: "text", text: uuid }], more);
   const session = [
     record("user", "u1", asks(A)),
-    call("a1", "t1"),
+    call("a1", "t1", "mcp__buzz__send"),
     result("u2", "t1", `sent ${SENT} · link`),
     says("side", { isSidechain: true }),
     says("a2"),
@@ -1069,6 +1069,15 @@ it("cuts a session at the end of the turn a message began, steered or was posted
     says("a7"),
   ];
   expect(point([...session, ...compacted], F)).toBe("a7");
+  // Only Buzz's own tools say what was posted: the same words read from a
+  // file in a later turn do not move the cut there.
+  const read = [call("a9", "t3"), result("u7", "t3", `sent ${SENT} · link`)];
+  expect(
+    point(
+      [...session, record("user", "u6", asks(F)), ...read, says("a10")],
+      SENT,
+    ),
+  ).toBe("a2");
 });
 
 it("finds where a saved session is cut for a copy that ends at a message", async () => {
