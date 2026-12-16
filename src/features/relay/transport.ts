@@ -99,10 +99,12 @@ import {
 } from "./live";
 import { subscribeBrokerTraffic } from "./broker-live";
 import {
+  confirmOldEvent,
   KEPT_PREFIXES,
   NIP01_PREFIX,
   PublishNotSent,
   PublishRejected,
+  pastRelayAgeLimit,
 } from "./outbox";
 import { httpReadError, ReadError } from "./errors";
 import { ARTIFACT_KIND } from "../agents/agent-config-artifacts";
@@ -768,6 +770,8 @@ export async function connectBrokerTransport(
     "X-Buzz-Live-ID": traffic?.identity?.() ?? "",
   });
   const publish = async (event: RelayEvent, signal: AbortSignal) => {
+    if (pastRelayAgeLimit(event))
+      return confirmOldEvent(transport.query, event, signal);
     if (session.memberAdministration === true && isAdminAddition(event, viewer))
       return routeWriter("member-administration").publish(event, signal);
     const result = await fetch(`${endpoint}/publish`, {
@@ -841,7 +845,7 @@ export async function connectBrokerTransport(
     },
   });
   const scheduledSends = parseScheduledSendLimits(session.scheduledSends);
-  return {
+  const transport: ReadTransport = {
     profiling,
     verifyStored: (values) => parseEvents(values, verify),
     ...(Number.isSafeInteger(session.liveLag)
@@ -1722,6 +1726,7 @@ export async function connectBrokerTransport(
         );
       }),
   };
+  return transport;
 }
 
 const signedAdmissions = createHostAdmission();

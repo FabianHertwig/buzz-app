@@ -11,7 +11,7 @@ import { soloAdminSetup } from "../../features/relay/solo-admins";
 import { migrationSource } from "../../features/relay/migration";
 import { refusedPinCommand, type PinSource } from "../../features/relay/pins";
 import { RefusedPin } from "../../features/messages/RefusedPin";
-import { tooOldToRetry } from "../../features/messages/delivery";
+import { refusedNewMessage } from "../../features/direct-messages/refused-new-message";
 
 /** A batch names everyone its Retry re-adds. */
 function additionLabel(tags: readonly (readonly string[])[]) {
@@ -170,16 +170,12 @@ export function OutboxStatus({
                         (item.delivery === "accepted" ||
                           item.delivery === "seen");
                       if (shareReceipt) await outbox.acknowledge(item.event.id);
-                      // One refused as too old and not found can never be
-                      // confirmed, so it is removed as its owner.
+                      // A new DM's first send refused as too old and not
+                      // found can never be confirmed, so it is removed as its
+                      // owner.
                       await outbox.dismiss(
                         item.event.id,
-                        tooOldToRetry({
-                          delivery: item.delivery,
-                          deliveryError: item.error,
-                        })
-                          ? item.recovery
-                          : undefined,
+                        refusedNewMessage(item) ? item.recovery : undefined,
                       );
                       setError(undefined);
                     } catch (reason) {

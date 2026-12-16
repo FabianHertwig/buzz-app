@@ -65,6 +65,7 @@ composerDOMFixture();
 const owners: ReturnType<typeof createRelaySession>[] = [];
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   for (const owner of owners.splice(0)) owner.dispose();
 });
@@ -1482,6 +1483,47 @@ it.each(["archived", "left"] as const)(
 const tooOld =
   "This event is too old to retry and was not found on the relay. Check the conversation before sending it again.";
 
+it("leaves an unconfirmed send another owner recovers to that owner, even when too old to retry", async () => {
+  const h = await fixture(
+    true,
+    false,
+    false,
+    false,
+    false,
+    undefined,
+    false,
+    undefined,
+    "member",
+    { viewer: keypair() },
+  );
+  const id = await unsent(h, new Error("Connection lost"), "unknown", {
+    key: "agent-share:example",
+    value: "{}",
+  });
+  fireEvent.keyDown(await screen.findByRole("menu"), { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 16 * 60_000);
+  act(() => h.owner.session.outbox?.retry(id));
+  await waitFor(() => expect(h.publications).toHaveLength(2));
+  await act(async () =>
+    h.publication(1).result.reject(new PublishRejected(tooOld)),
+  );
+  await waitFor(() =>
+    expect(
+      h.owner.session.outbox?.snapshot().find((item) => item.event.id === id)
+        ?.error,
+    ).toBe(`Retry blocked: ${tooOld}`),
+  );
+  const row = screen.getByText("Unsent message").parentElement;
+  assert.exists(row);
+  fireEvent.click(within(row).getByRole("button", { name: "Message actions" }));
+  await screen.findByRole("menu");
+  expect(
+    screen.queryByRole("menuitem", { name: "Remove from this device" }),
+  ).toBeNull();
+});
+
 it.each([undefined, { key: "direct-message:new", value: "{}" }])(
   "removes an unconfirmed send whose retry is blocked from this device only, and a relay copy still appears (recovery %j)",
   async (recovery) => {
@@ -1514,6 +1556,8 @@ it.each([undefined, { key: "direct-message:new", value: "{}" }])(
     fireEvent.keyDown(await screen.findByRole("menu"), { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     // The connection returns after the relay's retry window has passed.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 16 * 60_000);
     act(() => h.owner.session.outbox?.retry(id));
     await waitFor(() => expect(h.publications).toHaveLength(2));
     await act(async () =>

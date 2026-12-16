@@ -601,6 +601,72 @@ it.each([true, false])(
   },
 );
 
+/** An hour-old first send to Avery whose retries the host refused as too old
+ * and not found, as a stuck install keeps it. */
+async function stuck(t: ReturnType<typeof setup>) {
+  t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
+  const first = t.create();
+  const page = t.mount(first);
+  await t.compose();
+  await t.user.click(send());
+  await waitFor(() =>
+    expect(t.records().find((item) => item.recovery)?.delivery).toBe("unknown"),
+  );
+  page.unmount();
+  first.dispose();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 60 * 60_000);
+  await t.storage.save(
+    t
+      .records()
+      .map((item) =>
+        item.recovery
+          ? { ...item, error: `Retry blocked: ${OLD_EVENT_NOT_FOUND}` }
+          : item,
+      ),
+  );
+}
+
+it("leaves a refused send another window already completed, without bringing its text back", async () => {
+  const t = setup();
+  await stuck(t);
+  // Another window completed it and cleared its views since this one loaded.
+  for (const key of [
+    `direct-message:draft:${other.pubkey}`,
+    "direct-message:recipients",
+    "direct-message:draft-for",
+  ])
+    writeView(scope, key, null);
+  const load = t.storage.load;
+  t.storage.load = (options) => (options?.readOnly ? [] : load(options));
+  t.mount(t.create());
+  await waitFor(() => expect(screen.getByRole("combobox")).toBeEnabled());
+  expect(
+    screen.queryByRole("button", { name: "Remove Avery" }),
+  ).not.toBeInTheDocument();
+  expect(screen.getByRole("textbox")).toHaveProperty("value", "");
+  expect(
+    readView(scope, `direct-message:draft:${other.pubkey}`, null),
+  ).toBeNull();
+});
+
+it("undoes the draft it kept when the refused send cannot be removed", async () => {
+  const t = setup();
+  await stuck(t);
+  writeView(scope, `direct-message:draft:${other.pubkey}`, null);
+  t.storage.save = async () => {
+    throw new Error("Disk full");
+  };
+  t.mount(t.create());
+  expect(
+    await screen.findByRole("button", { name: "Retry send" }),
+  ).toBeInTheDocument();
+  expect(t.records().some((item) => item.recovery)).toBe(true);
+  expect(
+    readView(scope, `direct-message:draft:${other.pubkey}`, null),
+  ).toBeNull();
+});
+
 it("removing a failed operation in Diagnostics unlocks the preserved draft on reopening", async () => {
   const t = setup();
   t.publish.mockRejectedValueOnce(new PublishRejected("Not sent"));
@@ -1815,6 +1881,38 @@ it("confirms a photo-only uncertain send after session restart without files or 
   await t.user.click(retry);
   await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
   expect(t.publish.mock.calls[1]?.[0]).toEqual(original);
+});
+
+it("keeps only the caption of a refused photo send where files cannot be attached", async () => {
+  const t = setup();
+  t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
+  const f = attachable(t);
+  await t.user.click(await screen.findByRole("option", { name: "Avery" }));
+  await t.user.type(screen.getByRole("textbox"), "See attached");
+  await f.attach();
+  await waitFor(() => expect(f.files.snapshot()[0]?.status).toBe("ready"));
+  await t.user.click(send());
+  await waitFor(() =>
+    expect(t.records().find((item) => item.recovery)?.delivery).toBe("unknown"),
+  );
+  f.view.unmount();
+  f.owner.dispose();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 60 * 60_000);
+  t.publish.mockRejectedValue(new PublishRejected(OLD_EVENT_NOT_FOUND));
+  // The outbox holds the message's only copy.
+  const own = `direct-message:draft:${other.pubkey}`;
+  writeView(scope, own, null);
+  writeView(scope, `${own}:files`, null);
+  // This session has no attachment service.
+  t.mount(t.create());
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  expect(
+    await screen.findByRole("button", { name: "Remove Avery" }),
+  ).toBeEnabled();
+  expect(screen.getByRole("textbox")).toHaveTextContent("See attached");
 });
 
 it("drops files on the recipient header into the new DM composer", async () => {

@@ -178,7 +178,14 @@ export interface Outbox {
     hold?: (id: string) => Promise<void>,
   ): void;
   /** owner: the recovery its caller owns and releases with an unconfirmed send. */
-  dismiss(id: string, owner?: OutboxRecovery): Promise<void>;
+  /** `prepare`, with an owner, runs under the removal's lock once the stored
+   * entry is verified as still `owner`'s, and a throw keeps the entry. When
+   * the entry is already gone, neither runs. */
+  dismiss(
+    id: string,
+    owner?: OutboxRecovery,
+    prepare?: (stored: OutgoingEvent) => void,
+  ): Promise<void>;
   /** Durable explicit dismissal, with delivery evidence at removal. */
   observeDismiss(listener: (item: OutgoingEvent) => void): () => void;
 }
@@ -1502,7 +1509,7 @@ export function createOutbox(
   async function withRecovery(
     id: string,
     recovery: OutboxRecovery,
-    run: () => Promise<unknown>,
+    run: (stored: OutgoingEvent) => Promise<unknown>,
     dismissAbsent = false,
   ): Promise<void> {
     await outbox.ready();
@@ -1530,7 +1537,7 @@ export function createOutbox(
           "This operation was removed or changed in another window. Retry the message to continue.",
         );
       }
-      await run();
+      await run(shared);
     });
   }
   const unsaved = () =>
@@ -1841,7 +1848,11 @@ export function createOutbox(
         dismissListeners.delete(listener);
       };
     },
-    dismiss(id: string, owner?: OutboxRecovery) {
+    dismiss(
+      id: string,
+      owner?: OutboxRecovery,
+      prepare?: (stored: OutgoingEvent) => void,
+    ) {
       const pending = dismissing.get(id);
       if (pending) return pending;
       if (closed) return Promise.resolve();
@@ -1869,7 +1880,17 @@ export function createOutbox(
       );
       const remove = () => persist(id, "dismiss");
       const work = (
-        owner ? withRecovery(id, owner, remove, true) : locked(id, remove)
+        owner
+          ? withRecovery(
+              id,
+              owner,
+              async (stored) => {
+                prepare?.(stored);
+                await remove();
+              },
+              true,
+            )
+          : locked(id, remove)
       )
         .then(() => {
           admissionGates.delete(id);

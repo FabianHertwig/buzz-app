@@ -1,5 +1,5 @@
 import type { ChannelMessage } from "../relay/contracts";
-import { OLD_EVENT_NOT_FOUND } from "../relay/outbox";
+import { OLD_EVENT_NOT_FOUND, pastRelayAgeLimit } from "../relay/outbox";
 
 export const DELIVERY_GRACE_MS = 10_000;
 export function deliveryFeedback(
@@ -26,10 +26,14 @@ export const TOO_OLD_TO_RETRY =
 /** This device refused to resend a message the relay would refuse as too
  * old and could not find, so every later Retry is refused the same way. The
  * relay's own timestamp refusal is left retryable: it also covers a message
- * signed by a clock running ahead, which the relay accepts later. */
+ * signed by a clock running ahead, which the relay accepts later. Only a
+ * message past the age limit counts, so relay text can never claim it. */
 export function tooOldToRetry(
-  row: Pick<ChannelMessage, "delivery" | "deliveryError">,
+  row: Pick<ChannelMessage, "delivery" | "deliveryError" | "createdAt">,
 ) {
   if (row.delivery !== "failed" && row.delivery !== "unknown") return false;
-  return row.deliveryError?.includes(OLD_EVENT_NOT_FOUND) ?? false;
+  return (
+    pastRelayAgeLimit({ created_at: row.createdAt }) &&
+    (row.deliveryError?.includes(OLD_EVENT_NOT_FOUND) ?? false)
+  );
 }

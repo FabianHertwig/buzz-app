@@ -32,13 +32,22 @@ it("distinguishes rejection from delayed confirmation", () => {
 });
 
 it("calls only this device's not-found refusal too old to retry", () => {
-  const unknown = { delivery: "unknown" as const };
+  const unknown = { delivery: "unknown" as const, createdAt: 100 };
   expect(
     tooOldToRetry({
       ...unknown,
       deliveryError: `Retry blocked: ${OLD_EVENT_NOT_FOUND}`,
     }),
   ).toBe(true);
+  // A relay quoting those words about a message within the age limit is
+  // not this device's refusal.
+  expect(
+    tooOldToRetry({
+      ...unknown,
+      createdAt: Math.floor(Date.now() / 1000),
+      deliveryError: `Retry blocked: blocked: ${OLD_EVENT_NOT_FOUND}`,
+    }),
+  ).toBe(false);
   // The relay refuses a clock running ahead the same way, and accepts the
   // same event later, so its refusal never removes Retry.
   expect(

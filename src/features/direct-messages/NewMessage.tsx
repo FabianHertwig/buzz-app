@@ -37,10 +37,15 @@ import {
   clearAttachmentDraft,
   subscribeAttachmentDraftCounts,
   transferAttachmentDraft,
+  MAX_ATTACHMENT_FILES,
   type AttachmentDraft,
 } from "../messages/attachment-draft";
 import { MessageComposer } from "../messages/MessageComposer";
-import { TOO_OLD_TO_RETRY, tooOldToRetry } from "../messages/delivery";
+import { TOO_OLD_TO_RETRY } from "../messages/delivery";
+import {
+  NEW_MESSAGE_RECOVERY as recoveryKey,
+  refusedNewMessage as releasable,
+} from "./refused-new-message";
 import {
   hasDraftContent,
   mentionDraft,
@@ -67,12 +72,6 @@ import { usePassThroughUntilDrafted } from "../messages/draft-visit";
 import type { PageNavigation } from "../navigation/service";
 import styles from "./NewMessage.module.css";
 
-const recoveryKey = "direct-message:new";
-/** An unconfirmed send whose host read it back and refused it as too old and
- * not on the relay. It can never be confirmed or sent, so it holds nothing. */
-const releasable = (item: OutgoingEvent | undefined) =>
-  item?.recovery?.key === recoveryKey &&
-  tooOldToRetry({ delivery: item.delivery, deliveryError: item.error });
 /** Where the draft to `people` is kept, shown or not. A draft to nobody yet,
  * which only earlier builds saved, keeps the page's former single key. */
 const draftKeyFor = ([first, ...rest]: readonly Recipient[]) =>
@@ -364,9 +363,9 @@ export function NewMessage({
       refused,
       pending,
     ).then(
-      () => {
+      (removed) => {
         setError("");
-        setReleased(true);
+        setReleased(removed);
       },
       () => {
         releasing.current = undefined;
@@ -479,20 +478,20 @@ export function NewMessage({
         }
         // A send that can never be confirmed or sent never holds the page.
         const refused = held();
-        if (saved && outbox && refused && releasable(refused))
+        if (saved && outbox && refused && releasable(refused)) {
           try {
             await release(
               { session, scope, channel: draftChannel },
               outbox,
               refused,
               saved,
-            );
-            if (!active) return;
-            saved = recovered(outbox.snapshot(), session.viewer);
-            setReleased(true);
+            ).then(setReleased);
           } catch {
-            /* It stays held, with Retry. */
+            /* It stays held with Retry, unless another window took it. */
           }
+          if (!active) return;
+          saved = recovered(outbox.snapshot(), session.viewer);
+        }
         if (saved) {
           const editable =
             session.directMessages.delivery(saved.id) === "failed";
@@ -1009,6 +1008,7 @@ async function finish(
       .setStar(current.channelId, true)
       .catch(() => {});
   }
+  clearAttachmentDraft(session, `${scope}:${draftKey}`);
   clearView(
     scope,
     draftKey,
@@ -1019,39 +1019,50 @@ async function finish(
   );
   await session.outbox?.acknowledge(current.id);
 }
-/** Keeps a refused send as the draft to its recipients, unless they have
- * one, then removes it from the outbox as its owner. Removal never unsends
- * it: the relay has no copy to undo. When it is no longer this window's to
- * release, or any step fails, nothing it wrote is left. */
+/** Whether this window removed it: keeps a refused send as the draft to its recipients, unless they have
+ * one, and removes it from the outbox as its owner, both under the outbox's
+ * lock once the stored entry is verified as still this refused send. Removal
+ * never unsends it: the relay has no copy to undo. When removal fails, what
+ * it wrote is undone unless the draft has changed since. Files that this
+ * session cannot attach are left out, so the text is kept alone. */
 async function release(
   keeping: Keeping,
   outbox: Outbox,
   item: OutgoingEvent,
   saved: Pick<Pending, "draft" | "attachments"> & { people: Recipient[] },
 ) {
+  const { scope, session } = keeping;
   const { recovery } = item;
-  const shared = await outbox.recovery(recoveryKey);
-  if (!recovery || shared?.event.id !== item.event.id || !releasable(shared))
-    throw new Error("The message changed in another window.");
+  if (!recovery) throw new Error("The message has no recovery to release.");
   const own = draftKeyFor(saved.people);
-  const undo = () => {
-    clearView(keeping.scope, own, `${own}:files`);
-    clearAttachmentDraft(keeping.session, `${keeping.scope}:${own}`);
-  };
-  const kept = !written(keeping, own);
+  const uploads = imetaAttachments(saved.attachments);
+  let removed = false;
+  let kept = false;
+  let wrote: string | undefined;
   try {
-    if (kept) {
-      const files = keptFiles(keeping, own);
-      for (const upload of imetaAttachments(saved.attachments))
-        files.addUploaded(upload);
-      if (!writeView(keeping.scope, own, saved.draft))
+    await outbox.dismiss(item.event.id, recovery, (stored) => {
+      removed = true;
+      if (!releasable(stored))
+        throw new Error("The message changed in another window.");
+      if (written(keeping, own)) return;
+      kept = true;
+      if (session.attachments && uploads.length <= MAX_ATTACHMENT_FILES) {
+        const files = keptFiles(keeping, own);
+        for (const upload of uploads) files.addUploaded(upload);
+      }
+      if (!writeView(scope, own, saved.draft))
         throw new Error("The draft could not be kept.");
-    }
-    await outbox.dismiss(item.event.id, recovery);
+      wrote = JSON.stringify(readView<unknown>(scope, own, null));
+    });
   } catch (reason) {
-    if (kept) undo();
+    const now = readView<unknown>(scope, own, null);
+    if (kept && (now === null || JSON.stringify(now) === wrote)) {
+      clearView(scope, own, `${own}:files`);
+      clearAttachmentDraft(session, `${scope}:${own}`);
+    }
     throw reason;
   }
+  return removed;
 }
 const empty: readonly never[] = [];
 const emptySnapshot = () => empty;

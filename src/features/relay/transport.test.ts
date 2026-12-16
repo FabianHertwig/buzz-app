@@ -14,6 +14,7 @@ import {
 import {
   authRefusal,
   isRelayRefusal,
+  OLD_EVENT_NOT_FOUND,
   PublishNotSent,
   PublishRejected,
   relayRefusal,
@@ -303,7 +304,12 @@ it.each([
 it("carries the relay's refusal text through both publish transports", async () => {
   const error = 'invalid: an open channel named "Launch" already exists';
   const shown = 'An open channel named "Launch" already exists';
-  const event = signed(key, { kind: 9, content: "hello", tags: [["h", "c"]] });
+  const event = signed(key, {
+    kind: 9,
+    content: "hello",
+    tags: [["h", "c"]],
+    created_at: Math.floor(Date.now() / 1000),
+  });
   const publishes = async (
     transport: Awaited<ReturnType<typeof connectSignedTransport>>,
   ) => {
@@ -477,7 +483,12 @@ it.each([
 ])(
   "keeps publication quota reporting bounded and separate from delivery evidence: %s, sent=%s",
   async (error, sent, message) => {
-    const event = signed(key, { kind: 9000, content: "", tags: [["h", "c"]] });
+    const event = signed(key, {
+      kind: 9000,
+      content: "",
+      tags: [["h", "c"]],
+      created_at: Math.floor(Date.now() / 1000),
+    });
     const fetcher = vi.fn(async (url: string) =>
       url.endsWith("/session")
         ? Response.json({
@@ -502,7 +513,12 @@ it.each([
   },
 );
 it("the broker advertises and supplies writes through the same connection", async () => {
-  const event = signed(key, { kind: 9, content: "hello", tags: [["h", "c"]] });
+  const event = signed(key, {
+    kind: 9,
+    content: "hello",
+    tags: [["h", "c"]],
+    created_at: Math.floor(Date.now() / 1000),
+  });
   const fetcher = vi.fn(async (url: string) => {
     if (url.endsWith("/session"))
       return Response.json({
@@ -512,6 +528,7 @@ it("the broker advertises and supplies writes through the same connection", asyn
         writeKinds: [9],
       });
     if (url.endsWith("/sign")) return Response.json(event);
+    if (url.endsWith("/query")) return Response.json([]);
     return Response.json({ accepted: true, event_id: event.id });
   });
   vi.stubGlobal("fetch", fetcher);
@@ -525,19 +542,32 @@ it("the broker advertises and supplies writes through the same connection", asyn
     new AbortController().signal,
   );
   await transport.writer.publish(signedEvent, new AbortController().signal);
+  // Past the relay's age limit it reads the event back rather than resend
+  // what the relay would refuse as too old.
+  const old = signed(key, { kind: 9, content: "old", tags: [["h", "c"]] });
+  await expect(
+    transport.writer.publish(old, new AbortController().signal),
+  ).rejects.toThrow(OLD_EVENT_NOT_FOUND);
   expect(fetcher.mock.calls.map((call) => call[0])).toEqual([
     "/api/relay/session",
     "/api/relay/sign",
     "/api/relay/publish",
+    "/api/relay/query",
   ]);
 });
 
 it("saves the viewer's config artifacts when the broker admits kind 45010", async () => {
-  const artifact = signed(key, { kind: 45010, content: "{}", tags: [] });
+  const artifact = signed(key, {
+    kind: 45010,
+    content: "{}",
+    tags: [],
+    created_at: Math.floor(Date.now() / 1000),
+  });
   const other = signed(keypair(), {
     kind: 45010,
     content: "{}",
     tags: [],
+    created_at: Math.floor(Date.now() / 1000),
   });
   let returned = artifact,
     refuse = false;
