@@ -1,21 +1,15 @@
-/* The start page: the composer rests a little above the middle of an
-   otherwise empty page. The space above is a share of the page, not of the
-   leftover room, so the composer's top edge stays put while a draft grows
-   downward. On a short page that space gives way first. */
+/* The start page: who the chat is with sits at the top, as on New message,
+   and the composer rests at the bottom where a started chat's composer sits. */
 .start {
   flex: 1 0 auto;
   display: flex;
   flex-direction: column;
 }
-/* To and its suggestions sit in the space above the composer and grow
-   upward into it, so the composer never moves as they change. */
+/* To and its suggestions take the room above the composer, so the composer
+   never moves as they change. */
 .above {
-  /* Local value: no token expresses "just above the middle". */
-  flex: 0 1 45%;
+  flex: 1 1 auto;
   min-height: 0;
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
 }
 
 /* Notes under the composer share its edges. */
@@ -24,11 +18,11 @@
   margin: 0 auto var(--space-3);
 }
 
-/* Who the chat is with: a row resting on the composer, sharing its edges,
-   with its text set in from them as the composer's notices are. */
+/* Who the chat is with: a row sharing the composer's edges, with its text
+   set in from them as the composer's notices are. */
 .to {
   width: min(calc(100% - 2 * var(--space-4)), var(--buzz-message-width, 52rem));
-  margin: 0 auto var(--space-2);
+  margin: 0 auto var(--space-4);
   padding-inline: var(--space-3);
 }
 
@@ -36,5 +30,5 @@
    when narrow: one tap adds them to To. */
 .suggestions {
   gap: var(--space-2);
-  margin-top: var(--space-2);
+  margin-top: var(--space-3);
 }

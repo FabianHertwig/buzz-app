@@ -1,5 +1,6 @@
 import { Virtualizer } from "virtua";
 import { Popover } from "@base-ui/react/popover";
+import { AnimatePresence } from "motion/react";
 import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useAgentChoices } from "../agents/use-choices";
 import { agentUnavailable } from "../agents/choices";
@@ -39,7 +40,7 @@ import {
 } from "../profiles/useVerifiedNames";
 import type { VerifiedProfile } from "../relay/verified-profile";
 import { peopleRelationships } from "../profiles/relationships";
-import { useChipRemoval } from "./useChipRemoval";
+import { ChipExit } from "./ChipExit";
 import styles from "./NewMessage.module.css";
 import { avatarMedia } from "../../shared/avatar-source";
 
@@ -127,7 +128,6 @@ export function RecipientPicker({
   const field = useRef<HTMLFieldSetElement>(null);
   const anchor = useRef<HTMLDivElement>(null);
   const popup = useRef<HTMLDivElement>(null);
-  const controls = useRef(new Map<string, HTMLButtonElement>());
   const selection = useRef(selected);
   selection.current = selected;
   const id = useId();
@@ -140,7 +140,6 @@ export function RecipientPicker({
     settled: !directory.loading,
   });
   const agents = useAgentChoices(session, true, true);
-  const removal = useChipRemoval();
   const atLimit = !!selectedChannel || selected.length >= maxRecipients;
   const needle = query.trim().toLowerCase();
   const typed = pickerText("dm", needle);
@@ -472,14 +471,12 @@ export function RecipientPicker({
     if (maxRecipients === 1 && selection.current.length >= maxRecipients)
       setOpen(false);
   }
-  function remove(pubkey: string, point?: { x: number; y: number }) {
+  function remove(pubkey: string) {
     if (
       disabled ||
       !selection.current.some((person) => person.pubkey === pubkey)
     )
       return;
-    const control = controls.current.get(pubkey);
-    if (control) removal.play(control, point);
     selection.current = selection.current.filter(
       (person) => person.pubkey !== pubkey,
     );
@@ -566,48 +563,42 @@ export function RecipientPicker({
               </span>
             </Button>
           )}
-          {labels.map((person) => (
-            <RecipientChip
-              key={person.pubkey}
-              name={person.name}
-              picture={avatarMedia(person.picture, session.media)}
-              agent={person.isAgent}
-              action="remove"
-              label={`Remove ${label(person)}`}
-              disabled={disabled}
-              detail={
-                (discriminator(person) ||
-                  agentUnavailable(session, person.pubkey)) && (
-                  <span className={styles.agent}>
-                    {[
-                      discriminator(person),
-                      agentUnavailable(session, person.pubkey)
-                        ? "Unavailable"
-                        : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" ")}
-                  </span>
-                )
-              }
-              buttonRef={(element) => {
-                if (element) controls.current.set(person.pubkey, element);
-                else controls.current.delete(person.pubkey);
-              }}
-              onPointerDown={(event) => {
-                if (event.button === 0) event.preventDefault();
-              }}
-              onClick={(event) => {
-                event.stopPropagation();
-                remove(
-                  person.pubkey,
-                  event.detail > 0
-                    ? { x: event.clientX, y: event.clientY }
-                    : undefined,
-                );
-              }}
-            />
-          ))}
+          <AnimatePresence initial={false}>
+            {labels.map((person) => (
+              <ChipExit key={person.pubkey}>
+                <RecipientChip
+                  name={person.name}
+                  picture={avatarMedia(person.picture, session.media)}
+                  agent={person.isAgent}
+                  action="remove"
+                  label={`Remove ${label(person)}`}
+                  disabled={disabled}
+                  detail={
+                    (discriminator(person) ||
+                      agentUnavailable(session, person.pubkey)) && (
+                      <span className={styles.agent}>
+                        {[
+                          discriminator(person),
+                          agentUnavailable(session, person.pubkey)
+                            ? "Unavailable"
+                            : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" ")}
+                      </span>
+                    )
+                  }
+                  onPointerDown={(event) => {
+                    if (event.button === 0) event.preventDefault();
+                  }}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    remove(person.pubkey);
+                  }}
+                />
+              </ChipExit>
+            ))}
+          </AnimatePresence>
           <input
             id={id}
             ref={input}
@@ -872,7 +863,6 @@ export function RecipientPicker({
           </Popover.Positioner>
         </Popover.Portal>
       </fieldset>
-      {removal.layer}
     </Popover.Root>
   );
 }
