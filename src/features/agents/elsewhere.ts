@@ -27,7 +27,7 @@ const readers = (roster: EventData | undefined) =>
     .map(([, key]) => key);
 
 /** What the message says itself, apart from the lines it quotes. */
-const ownText = (event: RelayEvent) =>
+const ownText = (event: EventData) =>
   event.content
     .split("\n")
     .filter((line) => !line.trimStart().startsWith(">"))
@@ -39,7 +39,7 @@ const ownText = (event: RelayEvent) =>
  * wake, a workflow, another agent's relayed or delegated message, or a quote
  * alone. */
 function ownerAsked(
-  request: RelayEvent | undefined,
+  request: EventData | undefined,
   owner: string,
   context: Context,
 ) {
@@ -71,7 +71,7 @@ export async function communityReader(
     owner: string;
     origin: string;
     context: Context;
-    requests(): readonly (RelayEvent | undefined)[];
+    requests(): readonly (EventData | undefined)[];
     sourceAuthor: string | undefined;
     destinationAuthor: string | undefined;
     source: MemberReads;

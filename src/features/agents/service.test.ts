@@ -7216,6 +7216,8 @@ describe("an agent in several communities", () => {
       f.native.query.mockImplementation(relayQuery);
       vi.mocked(f.second.session.read).mockImplementation(ownerQuery);
       const reviewed: unknown[] = [];
+      /** What the runtime says the run's turn answers besides its request. */
+      const turn: (RelayEvent | undefined)[] = [];
       let client!: BuzzClient;
       /** Delivers `next` and reads from the run it starts from then on. */
       const answer = async (next: RelayEvent) => {
@@ -7229,9 +7231,11 @@ describe("an agent in several communities", () => {
           .slice(runs)
           .find(([delivery]) => delivery.trigger.type === "mention")?.[0].agent;
         if (!agent) throw new Error("Expected a run");
+        turn.length = 0;
         client = appClient(agent, {
           read: vi.fn(),
           memories: async () => ({ entries: [], partial: false }),
+          turnRequests: () => turn,
         });
         client.protect = async (action) => {
           reviewed.push(action.content);
@@ -7255,6 +7259,7 @@ describe("an agent in several communities", () => {
         answer,
         read,
         reviewed,
+        turn,
         destinationReads,
       };
     }
@@ -7543,6 +7548,25 @@ describe("an agent in several communities", () => {
       release.resolve(undefined);
       await denied;
       turn.resolve(undefined);
+    });
+
+    it("withholds while the runtime's turn answers more than its owner's request, and reads for a fresh request after", async () => {
+      const f = await fixture();
+      const stranger = ask(dm, {
+        id: "other".padEnd(64, "0"),
+        pubkey: "9".repeat(64),
+      });
+      for (const steered of [undefined, stranger]) {
+        f.turn.splice(0, f.turn.length, steered);
+        await expect(
+          f.read({ community: destination, channel: shared }),
+        ).rejects.toThrow("only when its owner asks for it directly");
+      }
+      expect(f.destinationReads()).toEqual([]);
+      await f.answer(ask(dm, { id: "fresh".padEnd(64, "0") }));
+      await expect(
+        f.read({ community: destination, channel: shared }),
+      ).resolves.toContain("The vault code is cedar-47.");
     });
 
     it("shares nothing when another account signs in while the result is reviewed, and reads for a fresh request after switching back", async () => {

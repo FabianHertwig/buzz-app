@@ -4101,6 +4101,14 @@ export class CodexRuntime {
           });
         },
         relayAuthor: this.reads(agent.key)?.relayAuthor?.(),
+        // The turn answers every request steered into it until it ends, even
+        // once a final send answered them; a wake or watch is nobody's ask.
+        ...(active && {
+          turnRequests: () =>
+            active.requests.map((taken) =>
+              taken.wake || taken.unaddressed ? undefined : taken.event,
+            ),
+        }),
         signingAuthority: relayKeyOf(this.reads(agent.key)),
         searchFrom: this.reads(agent.key)?.searchFrom?.(),
         read: (path) =>

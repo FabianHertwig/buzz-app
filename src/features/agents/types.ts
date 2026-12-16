@@ -66,7 +66,7 @@ import type { Contribution } from "../../plugins/contributions";
 import type { SyncState } from "./team-migration";
 import type { Communities } from "../communities/service";
 import type { ChannelSummary } from "../relay/contracts";
-import type { RelayEvent } from "../relay/events";
+import type { EventData, RelayEvent } from "../relay/events";
 import type { RelaySession } from "../relay/session";
 import type { ModelRouter, TurnPick } from "./model-routes";
 import type { channelTabs } from "../../bundled/channels/useChannelTabState";
@@ -545,8 +545,14 @@ export type AgentHandle = Readonly<{
   /** Its community's verified-profile authority now, undefined while the
    * community advertises none or is not connected. */
   verifiedProfileAuthority?(): VerifiedProfileAuthority | undefined;
-  /** On a run's handle only: as `BuzzClient.elsewhere`. */
-  readElsewhere?(origin: string, context: Context): Promise<CommunityReader>;
+  /** On a run's handle only: as `BuzzClient.elsewhere`. `turn` gives the
+   * requests the runtime's current turn answers until it ends, steered ones
+   * included; each must be its owner's own for anything to be read. */
+  readElsewhere?(
+    origin: string,
+    context: Context,
+    turn?: () => readonly (EventData | undefined)[],
+  ): Promise<CommunityReader>;
   /** Installed local types and owner-reviewed creation requests. */
   agentTypes?(): readonly Readonly<{ key: string; title: string }>[];
   createAgent?(

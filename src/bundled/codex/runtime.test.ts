@@ -6502,11 +6502,11 @@ describe("reading another community from a steered turn", () => {
       matchFilters(filters as Parameters<typeof matchFilters>[0], event),
     );
 
-  /** Runs deliveries as the host's runner does: each run's own handle reads
-   * another community answering to its own request and to every other run
-   * still working in the same conversation. Only the runner is simulated;
-   * steering is Codex's own. */
-  function hosted(f: ReturnType<typeof fixture>) {
+  /** Runs deliveries as the host's runner and run handle do: each run's own
+   * handle reads another community answering to its own request, every other
+   * run still working in the same conversation, and the requests the turn
+   * says it answers. Only the runner is simulated; steering is Codex's own. */
+  function hosted(f: ReturnType<typeof fixture>, destination = shown) {
     const live = new Map<Delivery, number>();
     const hold = (delivery: Delivery, promise: unknown) => {
       live.set(delivery, (live.get(delivery) ?? 0) + 1);
@@ -6527,7 +6527,11 @@ describe("reading another community from a steered turn", () => {
         ...delivery,
         agent: {
           ...delivery.agent,
-          readElsewhere: (origin: string, context: ToolContext) =>
+          readElsewhere: (
+            origin: string,
+            context: ToolContext,
+            turn?: () => readonly (EventData | undefined)[],
+          ) =>
             communityReader({
               name: "Codex",
               pubkey,
@@ -6542,11 +6546,12 @@ describe("reading another community from a steered turn", () => {
                       other !== run && other.channelId === run.channelId,
                   )
                   .map(request),
+                ...(turn?.() ?? []),
               ],
               sourceAuthor: sourceRelay,
               destinationAuthor: awayRelay,
               source: async () => [dm],
-              destination: shown,
+              destination,
               owners: shown,
               current: () => true,
               signal: new AbortController().signal,
@@ -6582,6 +6587,86 @@ describe("reading another community from a steered turn", () => {
     JSON.stringify(
       await f.tool("read", { community: away, channel: "news" }, index),
     );
+
+  /** Starts one Codex turn of the owner's request and a plugin wake, in
+   * `order`, the second steered into the first. */
+  async function mixed(
+    f: ReturnType<typeof fixture>,
+    order: readonly ("owner" | "wake")[],
+  ) {
+    const run = hosted(f);
+    for (const [index, who] of order.entries()) {
+      await run(
+        who === "owner"
+          ? asking(f, "@Codex what does the other community say?")
+          : pluginWake(f, root),
+      );
+      if (index === 0)
+        await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+    }
+    await vi.waitFor(() =>
+      expect(
+        f.sent.filter((wire) => wire.method === "turn/steer"),
+      ).toHaveLength(1),
+    );
+    expect(f.starts()).toHaveLength(1);
+    return run;
+  }
+  const withheld =
+    "Withheld: Codex reads https://other.example.test only when its owner asks for it directly in their DM.";
+  const stillMixed =
+    "Withheld: another message in this conversation means it isn't only Codex's owner asking, so nothing from https://other.example.test was shared.";
+
+  it.each([
+    ["the owner asks, then a plugin wake steers in", ["owner", "wake"]],
+    ["a plugin wake runs, then the owner steers in", ["wake", "owner"]],
+  ] as const)(
+    "keeps withholding in one Codex turn where %s after a final send answered both, until the turn ends",
+    async (_, order) => {
+      const f = fixture();
+      const run = await mixed(f, order);
+      await f.tool("send", { audience: "everyone", text: "ok", final: true });
+      await vi.waitFor(() => expect(f.workingUntil.mock.calls).toHaveLength(2));
+      await Promise.all(f.workingUntil.mock.calls.map(([until]) => until));
+      const after = await read(f);
+      expect(after).toContain(withheld);
+      expect(after).not.toContain(marker);
+      await f.complete(0, "");
+      await vi.waitFor(() =>
+        expect(f.runtime.sessions(pubkey)[0]?.status).toBe("Idle"),
+      );
+      await run(asking(f, "@Codex and now?"));
+      await vi.waitFor(() => expect(f.starts()).toHaveLength(2));
+      expect(await read(f)).toContain(marker);
+      await f.complete(1);
+    },
+  );
+
+  it("drops a read when a plugin wake steers into the turn while it reads", async () => {
+    const f = fixture();
+    const reading = deferred<void>();
+    const entered = deferred<void>();
+    const run = hosted(f, async (filters) => {
+      entered.resolve();
+      await reading.promise;
+      return shown(filters);
+    });
+    await run(asking(f, "@Codex what does the other community say?"));
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+    const answer = read(f);
+    await entered.promise;
+    await run(pluginWake(f, root));
+    await vi.waitFor(() =>
+      expect(
+        f.sent.filter((wire) => wire.method === "turn/steer"),
+      ).toHaveLength(1),
+    );
+    reading.resolve();
+    const result = await answer;
+    expect(result).toContain(stillMixed);
+    expect(result).not.toContain(marker);
+    await f.complete(0);
+  });
 
   it.each([
     ["the owner asks, then a plugin wake steers in", ["owner", "wake"]],

@@ -3813,7 +3813,7 @@ export class AgentsService extends Service implements Agents {
     origin: string,
     context: ToolContext,
     signal: AbortSignal,
-    requests: () => readonly (RelayEvent | undefined)[],
+    requests: () => readonly (EventData | undefined)[],
   ) {
     const native = this.native;
     const destination = originOf(origin);

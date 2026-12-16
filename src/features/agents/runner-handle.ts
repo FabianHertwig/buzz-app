@@ -9,7 +9,7 @@ import type { ProtectionAction } from "../agent-protection/service";
 import type { ArtifactSummaryFilter } from "../relay/artifact-summaries";
 import { agentAudience } from "../relay/audience";
 import type { ChannelSummary } from "../relay/contracts";
-import type { RelayEvent } from "../relay/events";
+import type { EventData, RelayEvent } from "../relay/events";
 import type { VerifiedProfileAuthority } from "../relay/verified-profile";
 import { verifiedSubthreadReplyAnchors } from "../relay/subthread";
 import { threadReference } from "../relay/thread-reference";
@@ -74,7 +74,7 @@ export type RunnerHandleHost = {
     origin: string,
     context: Context,
     signal: AbortSignal,
-    requests: () => readonly (RelayEvent | undefined)[],
+    requests: () => readonly (EventData | undefined)[],
   ): Promise<CommunityReader>;
   /** A running agent, in any community. */
   agent(key: AgentKey): Agent | undefined;
@@ -584,15 +584,16 @@ export function createRunnerHandle(
         )) ?? false,
       verifiedProfileAuthority: () => host.verifiedProfileAuthority?.(agent),
       ...(readElsewhere && {
-        readElsewhere: (origin: string, context: Context) => {
+        readElsewhere: (
+          origin: string,
+          context: Context,
+          turn?: () => readonly (EventData | undefined)[],
+        ) => {
           lifetime.throwIfAborted();
-          return readElsewhere(
-            agent,
-            origin,
-            context,
-            lifetime,
-            requests ?? (() => [undefined]),
-          );
+          return readElsewhere(agent, origin, context, lifetime, () => [
+            ...(requests?.() ?? [undefined]),
+            ...(turn?.() ?? []),
+          ]);
         },
       }),
       agentTypes: () => host.agentTypes(),

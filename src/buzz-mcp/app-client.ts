@@ -14,6 +14,7 @@ import type {
 import { nativeToolClient } from "../features/agents/tool-operation";
 import { prepareAttachment } from "../features/messages/prepare-attachment";
 import { imageType } from "../features/relay/attachment-limits";
+import type { EventData } from "../features/relay/events";
 import type {
   AgentAttention,
   AgentHandle,
@@ -77,6 +78,9 @@ export function appClient(
     nativeCall?: () => void;
     /** The calling session's context size, as `BuzzClient.contextTokens`. */
     contextTokens?: () => number | undefined;
+    /** The requests the calling turn answers until it ends, as
+     * `AgentHandle.readElsewhere` takes them. */
+    turnRequests?: () => readonly (EventData | undefined)[];
   }>,
 ): BuzzClient {
   const check = () => {
@@ -270,7 +274,11 @@ export function appClient(
     ...(readElsewhere && {
       elsewhere: async (origin: string, context: Context) => {
         check();
-        const reader = await readElsewhere(origin, context);
+        const reader = await readElsewhere(
+          origin,
+          context,
+          options.turnRequests,
+        );
         check();
         return {
           communityOrigin: reader.communityOrigin,
