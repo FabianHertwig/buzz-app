@@ -1086,6 +1086,8 @@ function ThreadMessages({
   const positionedLatestRequest = useRef<AbortSignal | undefined>(undefined);
   const shown = useRef(active);
   const readingSettled = useRef(false);
+  // Reading waits for the opening's line: a read before it would move it.
+  const lineDecided = useRef(false);
   const [initialPositioned, setInitialPositioned] = useState(false);
   const follow = useRef(true);
   // Where a placed unread line, or an older page the reader asked for, and the
@@ -1333,8 +1335,10 @@ function ThreadMessages({
     targetAnchor.current = selectedOffset();
     setInitialPositioned(true);
     captureResizePosition();
-    readingSettled.current = true;
-    readingPositioned(scroller.current);
+    if (lineDecided.current) {
+      readingSettled.current = true;
+      readingPositioned(scroller.current);
+    }
     navigation?.complete({ status: "opened" });
   }, [captureResizePosition, navigation, selectedOffset]);
   const bumpIntent = useCallback(() => {
@@ -1468,6 +1472,7 @@ function ThreadMessages({
       shown: boundary.id === undefined ? boundary.shown : boundary.id,
     });
   const unreadBoundary = boundary.id;
+  lineDecided.current = unreadBoundary !== undefined;
   const shownBoundary =
     unreadBoundary === undefined ? boundary.shown : unreadBoundary;
   // The line stays with a reply that moved under its late parent.
@@ -1509,10 +1514,8 @@ function ThreadMessages({
       return;
     }
     if (
-      revealSelected ||
       returning ||
-      (latestRequest && positionedLatestRequest.current === latestRequest) ||
-      (snapshot.status === "ready" && snapshot.root?.id !== openedRootId)
+      (latestRequest && positionedLatestRequest.current === latestRequest)
     ) {
       setBoundary({ ...boundary, id: null });
       return;
@@ -1584,8 +1587,10 @@ function ThreadMessages({
       (row) => row && session.unread.attention(channelId, row.id).unread,
     ).length;
     const unreadOlder = (threadUnread?.observedCount ?? 0) > loadedUnread;
+    // A link may name only a reply: the thread's read is its loaded root's.
+    const threadRoot = snapshot.root?.id ?? openedRootId;
     const readThrough =
-      since ?? session.unread.threadReadThrough(channelId, openedRootId);
+      since ?? session.unread.threadReadThrough(channelId, threadRoot);
     if (
       known &&
       (snapshot.canLoadMore || snapshot.limited) &&
@@ -1597,7 +1602,7 @@ function ThreadMessages({
       if (snapshot.canLoadMore)
         void view.loadMore(
           () =>
-            since ?? session.unread.threadReadThrough(channelId, openedRootId),
+            since ?? session.unread.threadReadThrough(channelId, threadRoot),
         );
       // Past the page limit the first unread reply stays unknown; the one
       // the opener showed is still revealed.
@@ -1609,7 +1614,7 @@ function ThreadMessages({
     }
     const revealed =
       shown ??
-      ((rootTarget || !navigation) &&
+      ((rootTarget || (!navigation && !revealSelected)) &&
         since !== undefined &&
         first &&
         nested(first));
@@ -1636,7 +1641,10 @@ function ThreadMessages({
   const [inlineReveal, setInlineReveal] = useState<AbortSignal>();
   // biome-ignore lint/correctness/useExhaustiveDependencies: each reveal request needs its own signal.
   useEffect(() => {
-    if (!revealSelected) return;
+    if (!revealSelected) {
+      setInlineReveal(undefined);
+      return;
+    }
     const request = new AbortController();
     setInlineReveal(request.signal);
     return () => request.abort();
@@ -2408,6 +2416,7 @@ function ThreadMessages({
     if (
       !positioned.current ||
       readingSettled.current ||
+      unreadBoundary === undefined ||
       routePending ||
       (navigation && !rootTarget && revealed.current !== navigation.signal)
     )

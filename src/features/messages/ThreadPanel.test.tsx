@@ -1571,7 +1571,7 @@ it("keeps a place the reader chose after a failed read when it recovers", () => 
   expect(screen.queryByRole("separator", { name: "New messages" })).toBeNull();
   expect(h.element.scrollTop).toBe(4000 - 600);
 });
-it("opens a read thread at its latest reply, and an explicit target at itself, without a line", () => {
+it("opens a read thread at its latest reply without a line, and an explicit target at itself with its line above", async () => {
   const h = messagesHarness(ordinaryNavigation());
   const { reply } = unreadReplies(h);
   h.snapshot.direction = "older";
@@ -1599,8 +1599,81 @@ it("opens a read thread at its latest reply, and an explicit target at itself, w
   exact.snapshot.target = target;
   exact.snapshot.targetStatus = "ready";
   exact.render();
-  expect(exact.view.loadMore).not.toHaveBeenCalled();
-  expect(screen.queryByRole("separator", { name: "New messages" })).toBeNull();
+  // Its line is decided as an ordinary opening's: older pages may hold the
+  // first unread reply.
+  expect(exact.view.loadMore).toHaveBeenCalledOnce();
+  exact.snapshot.canLoadMore = false;
+  exact.render();
+  const line = screen.getByRole("separator", { name: "New messages" });
+  const row = (id: string) =>
+    exact.element.querySelector(`[data-message-id="${id}"]`) as Node;
+  expect(
+    line.compareDocumentPosition(row("first unread")) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  // The target is the opening's place; the line only orients.
+  await waitFor(() =>
+    expect(
+      vi
+        .mocked(HTMLElement.prototype.scrollIntoView)
+        .mock.contexts.some((context) => context === row(target.id)),
+    ).toBe(true),
+  );
+});
+it("reads an explicit target only once its line is decided", async () => {
+  vi.useFakeTimers();
+  const h = messagesHarness();
+  const { reply, unread } = unreadReplies(h);
+  const target = reply("target", 3);
+  unread.add("first unread").add(target.id);
+  Object.assign(h.props as ThreadPanelProps, {
+    messageId: target.id,
+    revealSelected: true,
+  });
+  const observe = vi.fn(async () => {});
+  const catchUp = vi.fn(async () => {});
+  h.props.session = {
+    ...h.session,
+    unread: {
+      ...h.session.unread,
+      sync: () =>
+        ({ capability: "frontier-sync" }) as ReturnType<
+          RelaySession["unread"]["sync"]
+        >,
+      reading: () => ({ view() {}, observe, catchUp, dispose() {} }),
+      leave() {},
+    },
+  };
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue([
+    new DOMRect(0, 0, 500, 500),
+  ] as unknown as DOMRectList);
+  h.snapshot.direction = "older";
+  h.snapshot.canLoadMore = true;
+  h.snapshot.replies = [target];
+  h.snapshot.target = target;
+  h.snapshot.targetStatus = "ready";
+  h.render();
+  screen.getByRole("button", { name: "Close thread" }).focus();
+  expect(h.view.loadMore).toHaveBeenCalledOnce();
+  // The target is in view well past dwell while the older page loads.
+  await act(() => vi.advanceTimersToNextFrame());
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(observe).not.toHaveBeenCalled();
+  expect(catchUp).not.toHaveBeenCalled();
+
+  h.snapshot.canLoadMore = false;
+  h.snapshot.replies = [reply("first unread", 2), target];
+  h.render();
+  expect(
+    screen.getByRole("separator", { name: "New messages" }),
+  ).toBeInTheDocument();
+  await act(() => vi.advanceTimersToNextFrame());
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(observe.mock.calls.length + catchUp.mock.calls.length).toBeGreaterThan(
+    0,
+  );
 });
 it("pages past a read frontier for a reply marked unread older than the loaded replies", () => {
   const h = messagesHarness(ordinaryNavigation());
@@ -1627,6 +1700,49 @@ it("pages past a read frontier for a reply marked unread older than the loaded r
       h.element.querySelector(`[data-message-id="${marked.id}"]`) as Node,
     ) & Node.DOCUMENT_POSITION_FOLLOWING,
   ).toBeTruthy();
+});
+it("starts a retained reader at a requested read time's line after it revealed a reply", async () => {
+  const h = messagesHarness();
+  const { reply, asOf } = unreadReplies(h);
+  const top = reply("top", 2);
+  const later = reply("later", 5);
+  asOf.set(2, new Set([later.id]));
+  const props = h.props as ThreadPanelProps;
+  const root = props.messageId;
+  Object.assign(props, {
+    messageId: top.id,
+    retainThread: true,
+    revealSelected: true,
+    revealRequest: 1,
+  });
+  h.snapshot.direction = "older";
+  h.snapshot.replies = [top, later];
+  h.snapshot.target = top;
+  h.snapshot.targetStatus = "ready";
+  h.render();
+  await waitFor(() =>
+    expect(
+      vi
+        .mocked(HTMLElement.prototype.scrollIntoView)
+        .mock.contexts.some(
+          (context) => (context as HTMLElement).dataset.messageId === top.id,
+        ),
+    ).toBe(true),
+  );
+
+  // The same retained reader, reopened at its root as of a read time.
+  h.element.scrollTop = 1200;
+  Object.assign(props, {
+    messageId: root,
+    revealSelected: false,
+    unreadRequest: { readThrough: 2 },
+  });
+  h.rerenderProps();
+  await waitFor(() =>
+    expect(h.view.retarget).toHaveBeenCalledWith(root, expect.any(AbortSignal)),
+  );
+  await screen.findByRole("separator", { name: "New messages" });
+  await waitFor(() => expect(h.element.scrollTop).toBe(300));
 });
 it("places a requested read time's line above the first branch unread as of that time, after the opener's read, and again for each request", () => {
   // Page tabs open without navigation.
