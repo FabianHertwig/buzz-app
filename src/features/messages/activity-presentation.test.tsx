@@ -213,7 +213,34 @@ it("keeps message history stable while an agent starts and stops typing", () => 
   live.update([], { typing: [] });
   expect(renders).toBe(initial);
 
-  live.update([], { trimmed: 1 });
+  const work = {
+    agent,
+    scope: "scope",
+    channelId: "channel",
+    messageId: "request",
+    threadRootId: root,
+    startedAt: 1,
+    state: "working" as const,
+  };
+  live.update([], { local: [work] });
+  const working = renders;
+  live.update([], {
+    local: [{ ...work, step: { tool: "Read", target: "a.txt" } }],
+  });
+  live.update([], {
+    local: [
+      {
+        ...work,
+        step: { tool: "Edit", target: "b.txt" },
+        lastAction: { turnId: "t", sequence: 2, occurredAt: 2 },
+      },
+    ],
+  });
+  expect(renders).toBe(working);
+  live.update([], { local: [{ ...work, state: "error" as const }] });
+  expect(renders).toBeGreaterThan(working);
+
+  live.update([], { local: [], trimmed: 1 });
   expect(renders).toBeGreaterThan(initial);
   const afterTrim = renders;
   live.update([], { turnsTrimmed: true });

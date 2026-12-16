@@ -501,6 +501,28 @@ export function activityPresentation(
     bubbleAnchors,
   };
 }
+// Progress on a running local request. Only the activity bubble shows it, and
+// the bubble follows the activity itself, so a new step or action must not
+// rebuild every row's presentation.
+const progress = new Set(["step", "lastAction"]);
+function sameWork(a: Snapshot["local"], b: Snapshot["local"]) {
+  if (a === b) return true;
+  if ((a?.length ?? 0) !== (b?.length ?? 0)) return false;
+  return (a ?? []).every((entry, index) => {
+    const other = b?.[index] as Record<string, unknown> | undefined;
+    const keys = Object.keys(entry).filter((key) => !progress.has(key));
+    return (
+      entry === other ||
+      (!!other &&
+        keys.length ===
+          Object.keys(other).filter((key) => !progress.has(key)).length &&
+        keys.every((key) =>
+          Object.is((entry as Record<string, unknown>)[key], other[key]),
+        ))
+    );
+  });
+}
+
 /** Live typing belongs to the indicators. History groups only use request evidence. */
 export function useActivityHistorySnapshot(
   activity: Activity | undefined,
@@ -518,8 +540,7 @@ export function useActivityHistorySnapshot(
           !previous ||
           previous.records !== next.records ||
           previous.turns !== next.turns ||
-          (previous.local !== next.local &&
-            (previous.local?.length || next.local?.length)) ||
+          !sameWork(previous.local, next.local) ||
           previous.status !== next.status ||
           previous.trimmed !== next.trimmed ||
           !!previous.turnsTrimmed !== !!next.turnsTrimmed)
