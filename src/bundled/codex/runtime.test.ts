@@ -2284,6 +2284,68 @@ it("rechecks the managed release after a pending app-server launch", async () =>
     replacement.runtime.dispose();
   }
 });
+it.each(["turn", "compact"])(
+  "resumes on the replacement after the former release refuses a saved thread during %s",
+  async (action) => {
+    vi.stubGlobal("RTCPeerConnection", class {});
+    const f = fixture();
+    const other = second(f);
+    const former = fixture();
+    const replacement = fixture();
+    const seed = f.delivery("save the thread");
+    const agent = { ...seed.agent, config: seed.config } as unknown as Agent;
+    const seat = new AbortController();
+    const place = { channelId: "channel", root };
+    let connection: Awaited<ReturnType<typeof join>> | undefined;
+    former.threadIds.prefix = "former";
+    f.huddleChannels.add("room");
+    try {
+      await f.runtime.run(seed);
+      await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+      await f.complete(0);
+      await vi.waitFor(() =>
+        expect(f.runtime.sessionState(agent, place)).toBe("idle"),
+      );
+      f.spawn.mockImplementationOnce(former.spawn);
+      f.exits.resolve(0);
+      connection = await join(f, other.delivery("other agent"), {
+        signal: seat.signal,
+      });
+      former.failures.set("thread/resume", "permission denied");
+      if (action === "compact") {
+        await expect(
+          f.runtime.session(agent, place, "compact"),
+        ).rejects.toThrow("permission denied");
+      } else {
+        await f.runtime.run(f.delivery("refused retry"));
+        await expect(
+          f.workingUntil.mock.calls.at(-1)?.[0],
+        ).resolves.toMatchObject({
+          ok: false,
+          error: expect.stringContaining("permission denied"),
+        });
+      }
+      former.failures.delete("thread/resume");
+      f.launcher.runsOutdatedRelease.mockImplementation(
+        async (process) => process === former.process,
+      );
+      f.spawn.mockImplementationOnce(replacement.spawn);
+      await f.runtime.run(f.delivery("resume the saved thread"));
+      await vi.waitFor(() => expect(replacement.starts()).toHaveLength(1));
+      expect(replacement.starts()[0]?.params).toMatchObject({
+        threadId: "thread-1",
+      });
+      expect(former.process.end).not.toHaveBeenCalled();
+      await replacement.complete(0);
+    } finally {
+      seat.abort();
+      await connection?.close();
+      f.runtime.dispose();
+      former.runtime.dispose();
+      replacement.runtime.dispose();
+    }
+  },
+);
 it.each(["release", "environment"] as const)(
   "retires an agent during a pending %s read without admitting its turn",
   async (pendingRead) => {
@@ -14565,6 +14627,51 @@ it.each(["channel", "community"])(
   },
 );
 
+it.each(["channel", "community"] as const)(
+  "cancels a typed request during app-server startup to open a %s Huddle",
+  async (scope) => {
+    vi.stubGlobal("RTCPeerConnection", class {});
+    const f = fixture();
+    const d = f.delivery("typed work");
+    const { config } = scoped(d, scope);
+    const channelId = scope === "community" ? "room" : "channel";
+    const initialized = deferred<void>();
+    const seat = new AbortController();
+    let opening: ReturnType<typeof join> | undefined;
+    f.huddleChannels.add(channelId);
+    f.held.set("initialize", initialized.promise);
+    try {
+      await f.runtime.run({ ...d, config });
+      await vi.waitFor(() =>
+        expect(f.sent.some((wire) => wire.method === "initialize")).toBe(true),
+      );
+      opening = join(f, d, {
+        config,
+        conversation: { channelId },
+        signal: seat.signal,
+      });
+      void opening.catch(() => {});
+      const receipt = f.workingUntil.mock.calls.at(-1)?.[0];
+      const settled = vi.fn();
+      void receipt?.then(settled, settled);
+      await vi.waitFor(() =>
+        expect(settled).toHaveBeenCalledWith({ ok: true, stopped: true }),
+      );
+      initialized.resolve();
+      const joined = vi.fn();
+      void opening.then(joined, () => {});
+      await vi.waitFor(() => expect(joined).toHaveBeenCalledOnce());
+      expect(f.starts()).toHaveLength(0);
+      await (await opening).close();
+    } finally {
+      seat.abort();
+      initialized.resolve();
+      f.runtime.dispose();
+      await opening?.catch(() => {});
+    }
+  },
+);
+
 it("opens a Huddle after canceling a wake during saved-thread handoff", async () => {
   vi.stubGlobal("RTCPeerConnection", class {});
   const f = fixture();
@@ -14712,17 +14819,13 @@ it("interrupts queued community text before attaching Huddle audio", async () =>
     expect(f.starts()).toHaveLength(1);
     cleanup.resolve();
 
-    await vi.waitFor(() =>
-      expect(
-        f.sent
-          .filter((wire) => wire.method === "turn/interrupt")
-          .map(({ params }) => params),
-      ).toEqual([
-        { threadId: "thread-1", turnId: "turn-1" },
-        { threadId: "thread-1", turnId: "turn-2" },
-      ]),
-    );
     const connection = await opening;
+    expect(f.starts()).toHaveLength(1);
+    expect(
+      f.sent
+        .filter((wire) => wire.method === "turn/interrupt")
+        .map(({ params }) => params),
+    ).toEqual([{ threadId: "thread-1", turnId: "turn-1" }]);
     expect(openVoice).toHaveBeenCalledTimes(opened + 1);
     await connection.close();
   } finally {

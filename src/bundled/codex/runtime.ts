@@ -540,6 +540,26 @@ function releaseThread(rpc: AppServer, threadId: string) {
     .releaseThread(threadId)
     .finally(() => startups.get(rpc)?.delete(threadId));
 }
+async function resumeThread<T>(
+  server: Server,
+  threadId: string,
+  params: object,
+) {
+  const threads = server.resumableThreads;
+  const alreadyOwned = threads?.has(threadId);
+  threads?.add(threadId);
+  try {
+    return await server.rpc.request<T>("thread/resume", {
+      ...params,
+      threadId,
+      excludeTurns: true,
+    });
+  } catch (error) {
+    // A lost response can still leave a loaded thread on this process.
+    if (error instanceof Refused && !alreadyOwned) threads?.delete(threadId);
+    throw error;
+  }
+}
 const failedOf = (thread: Startup) =>
   Object.fromEntries(
     [...thread.servers]
@@ -1262,12 +1282,7 @@ export class CodexRuntime {
           }
           signal.throwIfAborted();
           bridge?.bind(thread.threadId);
-          server.resumableThreads?.add(thread.threadId);
-          await rpc.request("thread/resume", {
-            ...params,
-            threadId: thread.threadId,
-            excludeTurns: true,
-          });
+          await resumeThread(server, thread.threadId, params);
           signal.throwIfAborted();
           await this.compact(rpc, signal, thread.threadId, agent.key, key);
           this.status(agent.key, key, "Idle", notice);
@@ -1281,7 +1296,8 @@ export class CodexRuntime {
           throw error;
         } finally {
           await bridge?.close();
-          await releaseThread(rpc, thread.threadId).catch(() => undefined);
+          if (server.resumableThreads?.has(thread.threadId) !== false)
+            await releaseThread(rpc, thread.threadId).catch(() => undefined);
         }
       } finally {
         release();
@@ -2522,14 +2538,20 @@ export class CodexRuntime {
       // Previously queued work can take the native lane before voice.
       const failed = new AbortController();
       let interrupted = Promise.resolve();
-      let interrupting: Active | undefined;
+      let interrupting: Request | undefined;
       const interrupt = () => {
         if (seat.signal.aborted) return;
         const entry = this.entries.get(agent.key);
-        const active = entry?.lanes.get(key)?.active;
-        if (entry && active && !active.finished && active !== interrupting) {
-          interrupting = active;
-          interrupted = this.interruptForVoice(entry, key, active);
+        const lane = entry?.lanes.get(key);
+        const active = lane?.active;
+        const request =
+          active && !active.finished ? active.reply : lane?.admission?.request;
+        if (entry && request && request !== interrupting) {
+          interrupting = request;
+          interrupted =
+            active && !active.finished
+              ? this.interruptForVoice(entry, key, active)
+              : this.interrupt(entry, key, request);
           void interrupted.catch((error) => failed.abort(error));
         }
       };
@@ -2593,8 +2615,12 @@ export class CodexRuntime {
     lane.voiceOpening = true;
     try {
       const active = lane.active;
-      if (active && !finishPreemption)
-        await this.interruptForVoice(entry, key, active);
+      if (!finishPreemption) {
+        if (active && !active.finished)
+          await this.interruptForVoice(entry, key, active);
+        else if (lane.admission)
+          await this.interrupt(entry, key, lane.admission.request);
+      }
     } catch (error) {
       delete lane.voiceOpening;
       if (
@@ -4002,6 +4028,9 @@ export class CodexRuntime {
         const admission = new AbortController();
         current.admission = { request, abort: admission };
         try {
+          // A waiting Huddle can preempt before there is a native turn.
+          this.announce(true);
+          if (admission.signal.aborted) return;
           // Its model route chooses as the turn begins; messages behind it
           // steer in on that choice.
           if (request.route) {
@@ -4879,11 +4908,7 @@ export class CodexRuntime {
           dynamicTools: dynamicTools(added),
         });
       const resume = (threadId: string) =>
-        rpc.request<Started>("thread/resume", {
-          ...params,
-          threadId,
-          excludeTurns: true,
-        });
+        resumeThread<Started>(server, threadId, params);
       if (this.target && existing && !resuming)
         throw Object.assign(
           new Error(
@@ -4900,7 +4925,6 @@ export class CodexRuntime {
         const { threadId } = existing;
         await this.confirmThreadReleased(server, threadId, signal);
         signal.throwIfAborted();
-        server.resumableThreads?.add(threadId);
         const missing = (error: unknown) => {
           if (message(error) !== `no rollout found for thread id ${threadId}`)
             throw error;
