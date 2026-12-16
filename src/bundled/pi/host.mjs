@@ -928,7 +928,7 @@ export async function mcpExtension(servers, cwd, connect = connectMcp) {
     }
   });
   const skipped = Object.entries(failed).map(([n, why]) => `${n} (${why})`);
-  const text = `MCP server tools are named \`${MCP_PREFIX}<server>__<tool>\`; find them with \`tool_search\`.${
+  const text = `Find MCP server tools with \`tool_search\`.${
     skipped.length
       ? ` These MCP servers failed to start, so their tools are unavailable: ${skipped.join(", ")}. Tell the person if they need them.`
       : ""
@@ -948,7 +948,7 @@ export async function mcpExtension(servers, cwd, connect = connectMcp) {
 const PREFIX = "buzz_";
 /** The prompt section of the agent's `core` memory. */
 const CORE = "core-memory";
-const TOOL_NAMES = `The Buzz tools are named \`${PREFIX}<name>\`: where your instructions name a Buzz tool such as \`send\` or \`read\`, call \`${PREFIX}send\` or \`${PREFIX}read\`. The unprefixed \`read\`, \`write\`, \`edit\` and \`bash\` work on files in the workspace.`;
+const TOOL_NAMES = `Prefix Buzz tool names with \`${PREFIX}\` (for example, \`${PREFIX}read\` for Buzz and \`read\` for files).`;
 
 /** A membership key: an agent's pubkey, alone or with its community's
  * percent-encoded host. Mirrors `AGENT_KEY` in features/agents/membership.ts,
