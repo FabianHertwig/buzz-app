@@ -355,6 +355,8 @@ if that desktop app is up and running.
   emoji when you press Space or Enter. ⌘Z brings back what you typed.
   Emoticons in code and links stay as typed. Turn this off in
   **Settings → Appearance → Convert emoticons to emoji**.
+  Clicking the empty space around the message box or its toolbar puts you back
+  in it so you can keep typing; ⌘L (Ctrl+L) does the same from anywhere.
 - **Schedule send.** Where the community supports it, the clock button beside
   the formatting button posts the message later, even if your devices are off
   then. It suggests in an hour, this time tomorrow or this time next week, or
@@ -620,6 +622,13 @@ if that desktop app is up and running.
   a day, one from someone who can no longer direct the agent, and one it
   already resumed this way that was interrupted again. Turning it on does not
   answer a question Buzz is already asking.
+- When a Claude Code agent's request fails because Claude is signed out,
+  Buzz keeps it and asks whether to resume it, the same way, once Claude
+  works again: you sign in again in Buzz or the Claude CLI, save an API key,
+  or the agent's next request works. With that setting on it resumes it by
+  itself. If you quit Buzz first, it is treated like any request the app
+  stopped when you open Buzz again, so with that setting on Buzz tries it
+  once, even if you are still signed out.
 - **Settings → Agent setup → Base instructions** shows the instructions Buzz
   gives agents on this device. Open a section to read it. For editable
   sections, use **Save** or **Cancel**. **Options** lets you disable or enable

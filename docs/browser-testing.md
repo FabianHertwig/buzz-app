@@ -117,7 +117,5 @@ standard runners. Measurements remain serial. To reproduce a denser functional
 run locally, use
 `BUZZ_BROWSER_WORKERS=4 bin/pnpm test:browser:ci --project chromium --no-deps`
 (or `--project webkit`).
-`CI required` fails if any of them fails, is skipped or is cancelled. An
-integration test checks that the shards cover every functional test exactly
-once, so update it with the matrix. For slow-test runs, see
-[performance](performance.md).
+`CI required` fails if any of them fails, is skipped or is cancelled. For
+slow-test runs, see [performance](performance.md).

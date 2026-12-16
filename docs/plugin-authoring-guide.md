@@ -1179,6 +1179,37 @@ dragged files like every other row. Draw anything else your own way with host
 tokens. A card is as tall as its body up to a limit, and a taller body
 scrolls inside the card.
 
+When `sidebarSections.cardMenuActions === true`, the body also gets
+`setMenuActions(actions)`. Each action describes an item (`id`, `label`,
+`onSelect`), and Buzz draws it as one of its own items in the card header's
+More actions menu, in list order, after Move up and Move down; the menu shows
+even on a card that can't move. Ids start with a lowercase letter or digit,
+then use lowercase letters, digits, `.`, `_` and `-`, and must be unique. An
+open menu shows each new list at once. Call it from an effect, and clear the
+items with `[]` in that effect's cleanup so they leave with the component
+that set them:
+
+```tsx
+useEffect(() => {
+  setMenuActions?.([
+    { id: "edit-filter", label: "Edit filter…", onSelect: () => setEditing(true) },
+  ]);
+  return () => setMenuActions?.([]);
+}, [setMenuActions]);
+```
+
+`setMenuActions` keeps its identity for the body's lifetime, and setting
+items doesn't render the body again, so an effect that passes fresh callbacks
+on every render doesn't loop. While the body is suspended to Buzz's own
+boundary its items are hidden. A body that wraps its loading parts in its own
+`Suspense` should clear the items there, so a command never acts on content
+that is no longer shown. Invalid items throw and fail the card into its
+Retry frame, wherever the call comes from. Buzz closes the menu before
+`onSelect` runs and reports a failure in the card's header. Use it for
+card-level commands such as editing a filter or refreshing, and keep header
+`actions` for the one or two you want a click away. A card without a header
+gets no `setMenuActions`.
+
 `header: false` draws no title row, so the body is the whole card. Such a
 card can't be collapsed and takes no `actions`; its `title` still names it to
 assistive technology and in the drag preview, and it is dragged by its body;

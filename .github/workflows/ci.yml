@@ -293,9 +293,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup
-      # hooks.test.mjs exercises the pinned rustfmt pre-commit hook.
-      - name: Install pinned Rust toolchain for hook tests
-        run: ./bin/rustup toolchain install
       # Rust-backed CLI/lock integration tests stay in `native` where
       # buzzodz-plugins is already built. Every other integration file runs here
       # in parallel with Rust instead of extending native's critical path.

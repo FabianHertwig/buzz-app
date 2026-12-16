@@ -122,6 +122,7 @@ export type {
 export type {
   SidebarCardBodyProps,
   SidebarCardContribution,
+  SidebarCardMenuAction,
   SidebarCardRowProps,
   SidebarSectionAction,
   SidebarSectionContribution,
