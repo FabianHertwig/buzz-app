@@ -2216,6 +2216,31 @@ it("keeps a photo that replaced the one a refused send carried", async () => {
   expect(readView(scope, `${own}:files`, [])).toEqual([replacement]);
 });
 
+it("leaves a newer photo-only draft when keeping a refused send's text fails", async () => {
+  const t = setup();
+  await stuck(t);
+  // Only a photo is saved for Avery now, and the text cannot be saved.
+  const own = `direct-message:draft:${other.pubkey}`;
+  writeView(scope, own, null);
+  writeView(scope, `${own}:files`, [photo]);
+  const setItem = Storage.prototype.setItem;
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+    this: Storage,
+    key: string,
+    value: string,
+  ) {
+    if (key.endsWith(`${JSON.stringify(own)}]`))
+      throw new Error("Quota exceeded");
+    setItem.call(this, key, value);
+  });
+  t.mount(t.create());
+  expect(
+    await screen.findByRole("button", { name: "Retry send" }),
+  ).toBeInTheDocument();
+  expect(t.records().some((item) => item.recovery)).toBe(true);
+  expect(readView(scope, `${own}:files`, [])).toEqual([photo]);
+});
+
 it("keeps only the caption of a refused photo send where files cannot be attached", async () => {
   const t = setup();
   t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
