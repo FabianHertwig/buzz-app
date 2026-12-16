@@ -158,6 +158,29 @@ export function createServices() {
   const identityNames = new IdentityNamesService(ctx, localAgents.agents);
   const identity = nativeIdentityEnabled() ? createIdentity() : undefined;
   const unread = new UnreadService(ctx);
+  let notificationsRef: NotificationsService | undefined;
+  const pendingGateListeners = new Map<
+    () => void,
+    (stop: () => void) => void
+  >();
+  const unreadGates: UnreadGates = {
+    allows: (target) =>
+      notificationsRef ? notificationsRef.gated(target) : true,
+    subscribe: (listener) => {
+      if (notificationsRef) return notificationsRef.subscribeGates(listener);
+      let stopBound: (() => void) | undefined;
+      let cancelled = false;
+      pendingGateListeners.set(listener, (stop) => {
+        if (cancelled) stop();
+        else stopBound = stop;
+      });
+      return () => {
+        cancelled = true;
+        pendingGateListeners.delete(listener);
+        stopBound?.();
+      };
+    },
+  };
   const communities = createCommunities(
     ctx,
     import.meta.env.VITE_BUZZ_LIVE === "1",
@@ -170,6 +193,7 @@ export function createServices() {
     identity ? verifyNativeStored : undefined,
     identity ? askAgain : undefined,
     unread.quietAgents,
+    unreadGates,
   );
   const seen = new SeenService(
     ctx,
@@ -261,6 +285,10 @@ export function createServices() {
     undefined,
     (target) => notificationAuthorized(communities, target),
   );
+  notificationsRef = notifications;
+  for (const [listener, bind] of pendingGateListeners)
+    bind(notifications.subscribeGates(listener));
+  pendingGateListeners.clear();
   ctx.effect(() =>
     bindMessageNotifications(notifications, communities, localActivity.reader),
   );
@@ -485,10 +513,6 @@ export function createServices() {
         : undefined;
     }),
   );
-  const unreadGates: UnreadGates = {
-    allows: (target) => notifications.gated(target),
-    subscribe: notifications.subscribeGates,
-  };
   if (notifications.indicator.available)
     ctx.effect(() =>
       bindUnreadIndicator(

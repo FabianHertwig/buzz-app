@@ -8666,3 +8666,227 @@ it("marking a reply unread follows its thread, for good, unless agents coordinat
   await flush();
   expect(unread.following("room", agents.id)).toBe(false);
 });
+
+it("shadowState matches capability.snapshot() and capability.activity() across channel and thread states without issuing relay lookups", async () => {
+  const viewer = keypair();
+  const peer = keypair();
+  let journal: ReadJournal | undefined;
+  const readerRead = vi.fn(async () => []);
+  const channels = {
+    list: () => ({
+      channels: [
+        {
+          id: "room",
+          name: "room",
+          channelType: "stream" as const,
+          members: [viewer.pubkey, peer.pubkey],
+        },
+      ],
+    }),
+    byId: (id: string) =>
+      id === "room"
+        ? {
+            id: "room",
+            name: "room",
+            channelType: "stream" as const,
+            members: [viewer.pubkey, peer.pubkey],
+          }
+        : undefined,
+    subscribeList: () => () => {},
+  };
+  const reads = createReadState({
+    viewer: viewer.pubkey,
+    reader: { read: async () => [] },
+    host: {
+      decode: async () => [],
+      sign: async () => {
+        throw new Error("Not signed here");
+      },
+      publish: async () => {},
+    },
+    lock: async (_signal, work) => work(),
+    storage: {
+      capture: async () => journal,
+      close() {},
+      async update(change) {
+        journal = readJournal(change(journal), viewer.pubkey);
+        return journal;
+      },
+    },
+    floor: () => 0,
+    now: () => 100,
+    debounceMs: 60_000,
+  });
+  const unread = createUnread({
+    viewer: viewer.pubkey,
+    reader: { read: readerRead } as never,
+    reads,
+    channels: channels as never,
+  });
+  try {
+    await reads.ready;
+    // Unobserved channel with no marks returns undefined without touching reader.
+    expect(unread.shadowState("room")).toBeUndefined();
+    expect(readerRead).not.toHaveBeenCalled();
+
+    const ownRoot = message(viewer, "room", "my root", 10);
+    const reply = message(peer, "room", "reply to me", 11, [
+      ["e", ownRoot.id, "", "root"],
+    ]);
+    const mention = message(peer, "room", "ping", 12, [["p", viewer.pubkey]]);
+    const plain = message(peer, "room", "plain", 13);
+    unread.accept([ownRoot, reply, mention, plain]);
+
+    const assertParity = () => {
+      const shadow = unread.shadowState("room");
+      const snap = unread.capability.snapshot({
+        kind: "channel",
+        channelId: "room",
+      });
+      const act = unread.capability.activity("room");
+      expect(shadow).toBeDefined();
+      expect(shadow?.snapshot.observedCount).toBe(snap.observedCount);
+      expect(shadow?.snapshot.attentionCount).toBe(snap.attentionCount);
+      expect(shadow?.snapshot.coverage).toBe(snap.coverage);
+      expect(shadow?.snapshot.manual).toBe(snap.manual);
+      expect(shadow?.snapshot.row).toEqual(snap.row);
+      const actThreads = new Set(
+        (act.items ?? [])
+          .filter((item) => item.unreadCount > 0 || !!item.marked)
+          .map((item) => item.rootId),
+      );
+      const shadowThreads = new Set(
+        [...(shadow?.threads.entries() ?? [])]
+          .filter(([, info]) => info.unread)
+          .map(([id]) => id),
+      );
+      expect(shadowThreads).toEqual(actThreads);
+    };
+
+    // 1. Unread channel with mention + unread reply in viewer's thread.
+    assertParity();
+    expect(readerRead).not.toHaveBeenCalled();
+
+    // 2. Caught up to all messages (all read).
+    await reads.read("room", 13, () => true);
+    await reads.read(`thread:${ownRoot.id}`, 11, () => true);
+    assertParity();
+
+    // 3. Device-marked read message.
+    await unread.capability.markUnreadLocal({
+      kind: "message",
+      channelId: "room",
+      messageId: plain.id,
+    });
+    assertParity();
+
+    // 4. Manual channel unread mark.
+    await unread.capability.clearUnreadLocal({
+      kind: "message",
+      channelId: "room",
+      messageId: plain.id,
+    });
+    await unread.capability.markUnreadLocal({
+      kind: "channel",
+      channelId: "room",
+    });
+    assertParity();
+
+    // 5. Device mark on an ALREADY-UNREAD ordinary message (must keep row.markedCount === 1
+    // so muted-stream rowUnread parity with compute() holds).
+    await unread.capability.clearUnreadLocal({
+      kind: "channel",
+      channelId: "room",
+    });
+    const freshUnread = message(peer, "room", "fresh unread", 20);
+    unread.accept([freshUnread]);
+    await unread.capability.markUnreadLocal({
+      kind: "message",
+      channelId: "room",
+      messageId: freshUnread.id,
+    });
+    assertParity();
+    expect(unread.shadowState("room")?.snapshot.row?.markedCount).toBe(1);
+  } finally {
+    unread.dispose();
+  }
+});
+
+it("subscribeShadowDirty invalidates only cached channels whose messages cross the read floor", async () => {
+  const viewer = keypair();
+  const peer = keypair();
+  let floor = 0;
+  let journal: ReadJournal | undefined;
+  const reads = createReadState({
+    viewer: viewer.pubkey,
+    reader: { read: async () => [] },
+    host: {
+      decode: async () => [],
+      sign: async () => {
+        throw new Error("Not signed here");
+      },
+      publish: async () => {},
+    },
+    lock: async (_signal, work) => work(),
+    storage: {
+      capture: async () => journal,
+      close() {},
+      async update(change) {
+        journal = readJournal(change(journal), viewer.pubkey);
+        return journal;
+      },
+    },
+    floor: () => floor,
+    now: () => 100,
+    debounceMs: 60_000,
+  });
+  const channels = {
+    list: () => ({
+      status: "ready" as const,
+      channels: ["room-a", "room-b", "room-c"].map((id) => ({
+        id,
+        channelType: "stream" as const,
+        members: [viewer.pubkey],
+      })),
+    }),
+    subscribeList: () => () => {},
+  };
+  const unread = createUnread({
+    viewer: viewer.pubkey,
+    reader: { read: async () => [] } as never,
+    reads,
+    channels: channels as never,
+  });
+  try {
+    await reads.ready;
+    unread.accept([
+      message(peer, "room-a", "in a", 10),
+      message(peer, "room-b", "in b", 15),
+      message(peer, "room-c", "in c", 30),
+    ]);
+    const dirtySets: (ReadonlySet<string> | undefined)[] = [];
+    const stop = unread.subscribeShadowDirty((ids) => dirtySets.push(ids));
+    // Warm shadowState for all three channels so their floor bounds are recorded.
+    expect(unread.shadowState("room-a")?.snapshot.observedCount).toBe(1);
+    expect(unread.shadowState("room-b")?.snapshot.observedCount).toBe(1);
+    expect(unread.shadowState("room-c")?.snapshot.observedCount).toBe(1);
+
+    // Raise retention floor past room-b's post (15) while reading room-a; room-c (30) stays unaffected.
+    floor = 20;
+    await reads.read("room-a", 20, () => true);
+
+    const dirtyChannels = new Set<string>();
+    for (const set of dirtySets) {
+      expect(set).toBeDefined();
+      for (const id of set ?? []) dirtyChannels.add(id);
+    }
+    expect(dirtyChannels.has("room-a")).toBe(true);
+    expect(dirtyChannels.has("room-b")).toBe(true);
+    expect(dirtyChannels.has("room-c")).toBe(false);
+    expect(unread.shadowState("room-b")?.snapshot.observedCount).toBe(0);
+    expect(unread.shadowState("room-c")?.snapshot.observedCount).toBe(1);
+    stop();
+  } finally {
+    unread.dispose();
+  }
+});
