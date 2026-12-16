@@ -33,28 +33,30 @@ export const AWAITING =
   "Proposed. It runs once a second operator approves it in Approvals.";
 
 /**
- * The pending operator commands and the relay's signer mode. `viaCommands`
- * is false when the relay lacks the command API, so older relays keep the
- * direct roster and backfill routes, and for an operator by owner fallback:
- * the command API takes only explicit operators, while such an owner may
- * still edit a one-signer roster directly (to add its first operator).
+ * The pending operator commands and the relay's signer mode. The command list
+ * itself decides the write path, since the probe alone can't: `viaCommands`
+ * is false when the relay lacks the command API (older relays keep the direct
+ * roster and backfill routes), and when it refuses an owner-fallback operator
+ * with no stored grant, who may still edit a one-signer roster directly (to
+ * add its first operator). An owner-fallback operator who also holds a grant
+ * gets the list and uses commands like any other operator.
  */
 export function useCommands() {
   const { context, probe } = useSession();
-  const ownerFallback = probe.source === "owner_fallback";
-  const [list, reload] = useRead(
-    ownerFallback ? null : { route: "listCommands" },
-    [context, ownerFallback],
-  );
+  const [list, reload] = useRead({ route: "listCommands" }, [context]);
+  const refused =
+    list.state === "failed" &&
+    probe.source === "owner_fallback" &&
+    list.failure.status === 403;
   const viaCommands =
-    !ownerFallback && !(list.state === "failed" && unsupported(list.failure));
-  return { list, reload, viaCommands, ownerFallback };
+    !refused && !(list.state === "failed" && unsupported(list.failure));
+  return { list, reload, viaCommands, refused };
 }
 
 /** Pending operator commands, each with Approve and Cancel. */
 export function Approvals() {
   const { context, staff, canMutate } = useSession();
-  const { list, reload, ownerFallback } = useCommands();
+  const { list, reload, refused } = useCommands();
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const write = useWrite<Decision>("commands", (outcome, sent) => {
@@ -85,12 +87,12 @@ export function Approvals() {
     write.run({ route, id });
   };
 
-  if (ownerFallback)
+  if (refused)
     return (
       <p className="text-body-sm text-secondary">
         You are an operator by owner fallback, which the relay doesn't accept
-        for approvals. Add yourself to the staff roster in Staff to propose and
-        approve commands.
+        for approvals. Another operator on the roster can propose and approve
+        commands.
       </p>
     );
   return (

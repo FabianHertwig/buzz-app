@@ -1823,17 +1823,60 @@ it("an owner-fallback operator on a one-signer relay adds the first roster opera
   fireEvent.change(await screen.findByLabelText("Public key"), {
     target: { value: member },
   });
+  fireEvent.click(screen.getByRole("combobox", { name: "Role" }));
+  // The Select commits a choice on pointer release, not on a bare click.
+  const option = await screen.findByRole("option", { name: "operator" });
+  fireEvent.pointerDown(option);
+  fireEvent.mouseDown(option);
+  fireEvent.pointerUp(option);
+  fireEvent.mouseUp(option);
+  fireEvent.click(option);
+  await waitFor(() =>
+    expect(screen.getByRole("combobox", { name: "Role" })).toHaveTextContent(
+      "operator",
+    ),
+  );
   fireEvent.click(screen.getByRole("button", { name: "Add" }));
   await waitFor(() =>
     expect(sent("putOperator")).toEqual([
-      { route: "putOperator", pubkey: member, role: "moderator" },
+      { route: "putOperator", pubkey: member, role: "operator" },
     ]),
   );
   expect(sent("proposeCommand")).toHaveLength(0);
   fireEvent.click(screen.getByRole("tab", { name: "Approvals" }));
   expect(await screen.findByText(/by owner fallback/)).toBeInTheDocument();
-  expect(sent("listCommands")).toHaveLength(0);
+  expect(screen.queryByText(/add yourself/i)).toBeNull();
   expect(screen.queryByRole("button", { name: /^Approve/ })).toBeNull();
+});
+
+it("an owner-fallback operator with a stored grant proposes commands and sees Approvals", async () => {
+  const theirs = pendingCommand({ proposed_by: "c".repeat(64) });
+  routes.probe = () =>
+    probe({ role: "operator", source: "owner_fallback", canStaff: true });
+  routes.listOperators = () =>
+    ok([
+      {
+        pubkey: signer,
+        effectiveRole: "operator",
+        sources: ["owner_fallback", "db"],
+      },
+    ]);
+  routes.listCommands = () => ok({ signers: 2, commands: [theirs] });
+  routes.proposeCommand = () => ok(pendingCommand());
+  mount();
+  fireEvent.click(await screen.findByRole("tab", { name: "Staff" }));
+  fireEvent.change(await screen.findByLabelText("Public key"), {
+    target: { value: member },
+  });
+  await waitFor(() => expect(sent("listCommands").length).toBeGreaterThan(0));
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  await waitFor(() => expect(sent("proposeCommand")).toHaveLength(1));
+  expect(sent("putOperator")).toHaveLength(0);
+  fireEvent.click(screen.getByRole("tab", { name: "Approvals" }));
+  expect(
+    await screen.findByRole("button", { name: /^Approve/ }),
+  ).toBeInTheDocument();
+  expect(screen.queryByText(/by owner fallback/)).toBeNull();
 });
 
 it("approving a backfill start whose receipt failed reports the failure", async () => {
