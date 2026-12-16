@@ -743,6 +743,90 @@ it("sends a thread title only as one top-level line or attachments, quiet for ag
   expect(client.upload).not.toHaveBeenCalled();
 });
 
+it("also sends a reply to the channel only where the composer offers it", async () => {
+  const channel = (id: string, ...types: string[]) =>
+    event({
+      kind: 39000,
+      tags: [["d", id], ...types.map((type) => ["t", type])],
+    });
+  const forumPost = "6".repeat(64);
+  const dmMessage = "7".repeat(64);
+  const quietRoot = "8".repeat(64);
+  const soloMessage = "9".repeat(64);
+  const { client, published } = fake([
+    ...community,
+    channel("chan", "stream"),
+    channel("forum", "forum"),
+    channel("dm", "dm"),
+    channel("solo-chat", "stream", "buzz.solo"),
+    event({ id: forumPost, tags: [["h", "forum"]] }),
+    event({ id: dmMessage, tags: [["h", "dm"]] }),
+    event({ id: soloMessage, tags: [["h", "solo-chat"]] }),
+    event({
+      id: quietRoot,
+      tags: [
+        ["h", "chan"],
+        ["audience", "agents"],
+      ],
+    }),
+  ]);
+  const context = { channel: "chan", root };
+  const reply = { audience: "everyone", text: "Shipped" };
+  await callTool(client, context, "send", { ...reply, broadcast: true });
+  // A reply to a message inside the thread goes to its root.
+  await callTool(client, context, "send", {
+    ...reply,
+    audience: "details",
+    reply: nested,
+    broadcast: true,
+  });
+  await callTool(client, context, "send", {
+    ...reply,
+    reply: forumPost,
+    broadcast: true,
+  });
+  await callTool(client, context, "send", { ...reply, broadcast: false });
+  expect(published.map((posted) => posted.tags)).toEqual([
+    [
+      ["h", "chan"],
+      ["e", root, "", "reply"],
+      ["broadcast", "1"],
+    ],
+    [
+      ["h", "chan"],
+      ["e", root, "", "reply"],
+      ["audience", "details"],
+      ["broadcast", "1"],
+    ],
+    [
+      ["h", "forum"],
+      ["e", forumPost, "", "reply"],
+      ["broadcast", "1"],
+    ],
+    [
+      ["h", "chan"],
+      ["e", root, "", "reply"],
+    ],
+  ]);
+  published.length = 0;
+  for (const [at, args] of [
+    [context, { channel: "chan" }],
+    [context, { audience: "agents" }],
+    [context, { reply: dmMessage }],
+    [context, { reply: soloMessage }],
+    [context, { reply: quietRoot }],
+    [{ channel: "chan", root: nested }, {}],
+    [{ channel: "chan", root: nested, sourceRoot: root }, {}],
+  ] as const)
+    await expect(
+      callTool(client, at, "send", { ...reply, ...args, broadcast: true }),
+    ).rejects.toThrow("can also be sent to the channel");
+  await expect(
+    callTool(client, context, "send", { ...reply, broadcast: "yes" }),
+  ).rejects.toThrow("broadcast must be true or false.");
+  expect(published).toEqual([]);
+});
+
 it("makes the agent's own top-level message a thread title, or full again, in an edit", async () => {
   const mine = "3".repeat(64);
   const { client, published } = fake([

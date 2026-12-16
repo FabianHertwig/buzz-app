@@ -146,10 +146,10 @@ export function turnPrompt(input: TurnInput) {
       : input.topLevel
         ? `IMPORTANT: ${input.channelLevel ? (input.wake ? CHANNEL_LEVEL_PROMPT : TOP_LEVEL_MENTION_PROMPT) : TOP_LEVEL_PROMPT} Pass the channel explicitly to \`send\` when handling multiple requests.`
         : shared
-          ? `IMPORTANT: For ordinary replies in this turn, pass \`reply: "${root}"\` to \`send\` so the conversation stays threaded. Do NOT reply into any other (older) thread. If the human explicitly asks for a channel-root, top-level, or broadcast post, pass \`channel\` explicitly and leave out \`reply\`.`
+          ? `IMPORTANT: For ordinary replies in this turn, pass \`reply: "${root}"\` to \`send\` so the conversation stays threaded. Do NOT reply into any other (older) thread. If the human explicitly asks for a channel-root or top-level post, pass \`channel\` explicitly and leave out \`reply\`. If they ask to also send a reply to the channel, keep \`reply\` and pass \`broadcast: true\`.`
           : thread
-            ? "IMPORTANT: `send` replies in this thread by default, so the conversation stays threaded. If the human explicitly asks for a channel-root, top-level, or broadcast post, pass `channel`. If the requested destination is ambiguous, ask before sending."
-            : "IMPORTANT: This is a new top-level message. `send` replies in its thread by default — the triggering message is the thread root. Do NOT reply into any other (older) thread. If the human explicitly asks for a channel-root, top-level, or broadcast post, pass `channel`.";
+            ? "IMPORTANT: `send` replies in this thread by default, so the conversation stays threaded. If the human explicitly asks for a channel-root or top-level post, pass `channel`. If they ask to also send a reply to the channel, reply here and pass `broadcast: true`. If the requested destination is ambiguous, ask before sending."
+            : "IMPORTANT: This is a new top-level message. `send` replies in its thread by default — the triggering message is the thread root. Do NOT reply into any other (older) thread. If the human explicitly asks for a channel-root or top-level post, pass `channel`. If they ask to also send a reply to the channel, reply in its thread and pass `broadcast: true`.";
   const fetch = input.topLevel
     ? "Use `read` for recent messages if needed."
     : shared

@@ -20,7 +20,7 @@ import {
   canonicalDetailsName,
   detailsDraftErrors,
 } from "../features/relay/channel-details-protocol";
-import { detailsBrief } from "../features/relay/audience";
+import { detailsBrief, messageAudience } from "../features/relay/audience";
 import {
   lifecycleChannelId,
   lifecycleTemplate,
@@ -141,6 +141,13 @@ const threadTitle = {
   type: "boolean",
   description:
     "Show the message as a thread title: one compact line whose thread holds the content, what people call a compact or minimized row. Use it only when the person you work for explicitly asked for a compact row, in this request or in a standing instruction they gave you; never on your own judgment. A sent one must be one line of text (or attachments) at the channel's top level, with audience everyone or agents; an agents title starts a quiet thread, such as one for delegated work, that never counts as unread. On edit, true makes your own top-level message a thread title and false shows it in full again; without text, the edit keeps the current text and attachments.",
+} as const;
+// NIP-CW's broadcast flag: one reply that shows in its thread and in the
+// channel, as the composer's Also send to channel box sends it.
+const channelBroadcast = {
+  type: "boolean",
+  description:
+    "Also send this reply to the channel, as the Also send to channel box does: one message that shows in the thread and in the channel. Use it only when the person you work for explicitly asked for that, in this request or in a standing instruction they gave you; never on your own judgment. Only for a reply in a thread itself, not a subthread, in a stream or forum, with audience everyone or details, when the thread's root has no audience. Deleting the reply removes it from both.",
 } as const;
 /** The channel types a channel list can ask for, as NIP-CL names them. */
 const CHANNEL_TYPES = ["stream", "forum", "dm", "workflow", "system"];
@@ -282,6 +289,7 @@ export const TOOLS: readonly Tool[] = [
       request,
       final,
       title: threadTitle,
+      broadcast: channelBroadcast,
     },
     ["audience"],
   ),
@@ -887,10 +895,18 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       );
     const audienceTags = [...audienceOf(args), ...requestOf(args)];
     const thread = reply ? await tools.threadTags(reply, channel) : [];
+    const broadcast = await broadcastOf(tools, args, channel, thread);
     // The thread a reply joins: its reply link, which names the routed
     // subthread rather than the physical root.
     const joined = thread.find(([, , , marker]) => marker === "reply")?.[1];
-    return post(tools, channel, args, thread, audienceTags, joined);
+    return post(
+      tools,
+      channel,
+      args,
+      thread,
+      [...audienceTags, ...broadcast],
+      joined,
+    );
   },
 
   async reply_in_subthread(tools, args) {
@@ -2316,6 +2332,45 @@ function threadTitleOf(args: Args): boolean | undefined {
   if (typeof claim !== "boolean")
     throw new Error("title must be true or false.");
   return claim;
+}
+
+/** The broadcast tag that also shows a `send` reply in the channel. It is
+ * refused where the composer offers no Also send to channel box: anything but
+ * a reply in a stream or forum thread itself, for people, under a root with no
+ * audience. Unlike the composer, it doesn't check for a huddle. Left out, or
+ * false, it adds none. */
+async function broadcastOf(
+  tools: Tools,
+  args: Args,
+  channel: string,
+  thread: readonly string[][],
+): Promise<string[][]> {
+  const { broadcast } = args;
+  if (broadcast === undefined || broadcast === false) return [];
+  if (broadcast !== true) throw new Error("broadcast must be true or false.");
+  const refused = () =>
+    new Error(
+      "Only a reply in a thread itself, not a subthread, can also be sent to the channel: in a stream or forum, with audience everyone or details, when the thread's root has no audience. Nothing was posted.",
+    );
+  // A reply in the thread itself has one link, to its root; a subthread
+  // reply also names its parent.
+  const [link, ...more] = thread;
+  const root = more.length ? undefined : link?.[1];
+  if (!root || args.audience === "agents") throw refused();
+  const metadata = await tools.metadata(channel);
+  const type = metadata && tag(metadata, "t");
+  // A Solo chat is a labeled stream that keeps every message at the top
+  // level, and the composer offers it no box.
+  if (
+    (type !== "stream" && type !== "forum") ||
+    soloChannelMetadata(metadata as RelayEvent)
+  )
+    throw refused();
+  // A failed read keeps its own error, so an outage isn't taken for a
+  // refusal.
+  const head = await tools.event(root);
+  if (threadReference(head) || messageAudience(head)) throw refused();
+  return [["broadcast", "1"]];
 }
 
 /** The tags for a message's required audience. */
