@@ -7,10 +7,15 @@
   display: flex;
   flex-direction: column;
 }
-.start::before {
-  content: "";
+/* To and its suggestions sit in the space above the composer and grow
+   upward into it, so the composer never moves as they change. */
+.above {
   /* Local value: no token expresses "just above the middle". */
   flex: 0 1 45%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
 }
 
 /* Notes under the composer share its edges. */
@@ -27,10 +32,9 @@
   padding-inline: var(--space-3);
 }
 
-/* Recent agents, then recent people: one tap adds them to To. */
+/* Recent agents, then recent people, on one line that scrolls sideways
+   when narrow: one tap adds them to To. */
 .suggestions {
-  display: flex;
-  flex-wrap: wrap;
   gap: var(--space-2);
   margin-top: var(--space-2);
 }

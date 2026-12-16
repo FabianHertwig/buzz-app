@@ -14,6 +14,7 @@ import { SoloDraftView } from "../solo/SoloPresentation";
 import styles from "./NewChat.module.css";
 import { DraftSlot } from "../solo/draft-slot";
 import { CHAT_LABEL } from "./labels";
+import { ScrollRow } from "../../shared/design-system/ui/ScrollRow";
 import { useRecentContacts } from "./recent-contacts";
 import { Button } from "../../shared/design-system/ui/Button";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
@@ -179,8 +180,13 @@ function NewChatEditor({
         : []),
     [to, defaultAgent, agent],
   );
+  // Focus opens in To while it is empty, in the composer once it has someone.
+  const [startsInTo] = useState(() => people.length === 0);
+  const toRow = useRef<HTMLDivElement>(null);
+  const [toNudge, setToNudge] = useState(false);
   const changeTo = (next: Recipient[]) => {
     if (busy) return;
+    if (next.length) setToNudge(false);
     setTo(next);
     writeView(scope, toKey, next.map(recipientView));
   };
@@ -213,10 +219,6 @@ function NewChatEditor({
         .filter((person) => person.isAgent)
         .map(({ pubkey, name }) => ({ pubkey, name })),
     [people],
-  );
-  const toAgents = useMemo(
-    () => toAgentRecipients.map((person) => person.pubkey),
-    [toAgentRecipients],
   );
   const recent = useRecentContacts(
     session,
@@ -410,58 +412,95 @@ function NewChatEditor({
       header={<h2 className="sr-only">New chat</h2>}
     >
       <div data-new-chat-start="" className={styles.start}>
-        <div className={styles.to}>
-          <RecipientPicker
-            session={session}
-            scope={scope}
-            selected={[...people]}
-            labels={labels}
-            disabled={busy}
-            appearance="inline"
-            placeholders={{
-              empty: "Add people or agents…",
-              more: "Add another…",
-            }}
-            onChange={changeTo}
-            initiallyOpen={false}
-            onComplete={() =>
-              prompt.current
-                ?.querySelector<HTMLElement>(
-                  'textarea, [contenteditable="true"]',
-                )
-                ?.focus()
-            }
-            onTyped={setToTyped}
-          />
-          {!busy && suggestions.length > 0 && (
-            <ul
-              aria-label="Suggested"
-              className={`${styles.suggestions} text-body-sm`}
-            >
-              {suggestions.map((person) => (
-                <li key={person.pubkey}>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline-subtle"
-                    aria-label={`Add ${person.name}${person.isAgent ? ", Agent" : ""}`}
-                    onClick={() => changeTo([...people, recipientView(person)])}
-                  >
-                    <Avatar
-                      alt=""
-                      size="tiny"
-                      fallback={person.name}
-                      src={avatarMedia(person.picture, session.media)}
-                      shape={person.isAgent ? "squircle" : "circle"}
-                    />
-                    {person.name}
-                  </Button>
-                </li>
-              ))}
-            </ul>
-          )}
+        <div className={styles.above}>
+          <div className={styles.to} ref={toRow}>
+            <RecipientPicker
+              session={session}
+              scope={scope}
+              selected={[...people]}
+              labels={labels}
+              disabled={busy}
+              appearance="inline"
+              placeholders={{
+                empty: "Add people or agents…",
+                more: "Add another…",
+              }}
+              onChange={changeTo}
+              initiallyOpen={startsInTo}
+              searchOnly
+              onComplete={() =>
+                prompt.current
+                  ?.querySelector<HTMLElement>(
+                    'textarea, [contenteditable="true"]',
+                  )
+                  ?.focus()
+              }
+              onTyped={setToTyped}
+            />
+            {!busy && suggestions.length > 0 && (
+              <ScrollRow
+                as="ul"
+                aria-label="Suggested people and agents"
+                className={styles.suggestions}
+              >
+                {suggestions.map((person) => (
+                  <li key={person.pubkey}>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline-subtle"
+                      aria-label={`Add ${person.name}${person.isAgent ? ", Agent" : ""}`}
+                      onClick={() =>
+                        changeTo([...people, recipientView(person)])
+                      }
+                    >
+                      <Avatar
+                        alt=""
+                        size="small"
+                        fallback={person.name}
+                        src={avatarMedia(person.picture, session.media)}
+                        shape={person.isAgent ? "squircle" : "circle"}
+                      />
+                      {person.name}
+                    </Button>
+                  </li>
+                ))}
+              </ScrollRow>
+            )}
+            {toNudge && (
+              <p role="status" className="mt-1 text-body-sm text-danger">
+                Add someone to start the chat.
+              </p>
+            )}
+          </div>
         </div>
-        <div data-new-chat-prompt="" ref={prompt}>
+        <div
+          data-new-chat-prompt=""
+          ref={prompt}
+          onKeyDownCapture={(event) => {
+            // Nobody to send to: Send stays off, and Enter points to To.
+            if (
+              event.key !== "Enter" ||
+              event.shiftKey ||
+              event.nativeEvent.isComposing ||
+              people.length ||
+              busy
+            )
+              return;
+            const field = event.target as HTMLElement;
+            if (!field.closest('textarea, [contenteditable="true"]')) return;
+            if (
+              !(
+                field.textContent ?? (field as HTMLTextAreaElement).value
+              )?.trim()
+            )
+              return;
+            event.preventDefault();
+            event.stopPropagation();
+            setToNudge(true);
+            toRow.current?.querySelector<HTMLInputElement>("input")?.focus();
+          }}
+        >
           <MessageComposer
             evidenceOwner={hostComposerProvenance}
             key={restored}
@@ -476,7 +515,7 @@ function NewChatEditor({
             textTagsOnly
             agentRoute
             routeFollows={toAgentRecipients}
-            modelAgents={toAgents}
+            autoFocus={!startsInTo}
             trailingTool={
               session.sidebarPreferences ? (
                 <WorkspaceControl
@@ -498,7 +537,7 @@ function NewChatEditor({
             submission={{
               draftKey: composerKey,
               locked: busy,
-              disabled: busy || !available || toTyped,
+              disabled: busy || !available || toTyped || !people.length,
               attachments: true,
               models: true,
               onDraftChange: draftEdited,
