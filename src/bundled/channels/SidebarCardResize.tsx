@@ -1,5 +1,7 @@
 import {
+  createContext,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -9,6 +11,11 @@ import {
   type FocusEvent,
   type ReactNode,
 } from "react";
+import { flushSync } from "react-dom";
+
+const SidebarCardWindowContext = createContext<number | undefined>(undefined);
+/** Row cap for a clipped vertical sidebar card when idle; undefined means render full rows. */
+export const useSidebarCardWindow = () => useContext(SidebarCardWindowContext);
 import { readView, subscribeView, writeView } from "../../shared/view-state";
 import { EducationHint } from "../../shared/design-system/ui/EducationHint";
 import { NavigationItem } from "../../shared/design-system/ui/NavigationItem";
@@ -30,7 +37,7 @@ const never = () => () => {};
 const sizesKey = "sidebar:card-sizes";
 /** Conversations a card shows until its grip is dragged, and after full is
  * toggled off. */
-const DEFAULT_SIZE = 7;
+export const DEFAULT_SIZE = 7;
 /** The saved size of a card opened full. */
 const ALL = Number.MAX_SAFE_INTEGER;
 /** Where a community stood on the tour, kept once known: "earlier" (from the
@@ -82,12 +89,16 @@ export function answerShownCommunities() {
  * that sidebar, where the tour hasn't been answered. Solo was already trimmed
  * there, so it keeps the default.
  */
+const tourStartKeys = [tourStartKey, sizesKey] as const;
+
 export function useSidebarCardSize(scope: string, card: string) {
   const seen = useSeen();
-  const saved = useSyncExternalStore(
-    (change) => subscribeView(scope, change),
-    () => savedSizes(scope)[card],
+  const subscribeSizes = useCallback(
+    (change: () => void) => subscribeView(scope, change, sizesKey),
+    [scope],
   );
+  const getSaved = useCallback(() => savedSizes(scope)[card], [scope, card]);
+  const saved = useSyncExternalStore(subscribeSizes, getSaved, getSaved);
   // Someone who used the earlier sidebar: the tour is still due, or they
   // answered it. A new account has neither.
   const earlierPerson = useSyncExternalStore(
@@ -96,8 +107,11 @@ export function useSidebarCardSize(scope: string, card: string) {
       seen?.has(sidebarTourKey) === false ||
       seen?.has(fromEarlierSidebarKey) === true,
   );
-  const start = useSyncExternalStore(
-    (change) => subscribeView(scope, change),
+  const subscribeStart = useCallback(
+    (change: () => void) => subscribeView(scope, change, tourStartKeys),
+    [scope],
+  );
+  const getStart = useCallback(
     () =>
       tourStart(scope) ??
       (!earlierPerson
@@ -105,7 +119,9 @@ export function useSidebarCardSize(scope: string, card: string) {
         : Object.keys(savedSizes(scope)).length === 0
           ? "earlier"
           : "sized"),
+    [scope, earlierPerson],
   );
+  const start = useSyncExternalStore(subscribeStart, getStart, getStart);
   // Keep where the community stood the first time it shows, so sizing a card
   // later doesn't change it.
   useEffect(() => {
@@ -170,6 +186,7 @@ export function SidebarCardResize({
   tidy,
   onSeeMore,
   away = false,
+  windowable = false,
   children,
 }: {
   label: string;
@@ -189,14 +206,23 @@ export function SidebarCardResize({
    * card holds its place, and what it shows, until they come back.
    */
   away?: boolean;
+  /** True for vertical row lists where offscreen clipped rows can be stubbed. */
+  windowable?: boolean;
   children: ReactNode;
 }) {
   const list = useRef<HTMLDivElement>(null);
   // While the rows are away the card keeps the height it had, and nothing
   // re-measures the empty rows.
   const [heldHeight, setHeldHeight] = useState(0);
+  const [expandedForResize, setExpandedForResize] = useState(false);
+  const gripHovered = useRef(false);
+  const gripFocused = useRef(false);
   const isAway = useRef(away);
   isAway.current = away;
+  const windowLimit =
+    windowable && !away && !expandedForResize && size !== ALL
+      ? Math.max(size ?? DEFAULT_SIZE, DEFAULT_SIZE)
+      : undefined;
   const handle = useRef<HTMLHRElement>(null);
   const stop = useRef<() => void>(undefined);
   // This card, as the owner of space held at the end of the sidebar's list.
@@ -258,7 +284,7 @@ export function SidebarCardResize({
     const rows = list.current;
     (
       handle.current ??
-      [...(rows?.querySelectorAll<HTMLElement>("[data-card-row]") ?? [])]
+      (rows ? cardRows(rows) : [])
         .filter((row) => !row.inert && row.getClientRects().length)
         .at(-1)
         ?.querySelector<HTMLElement>("button") ??
@@ -269,18 +295,27 @@ export function SidebarCardResize({
   }, [action]);
   const apply = useCallback(
     (rows: HTMLElement, size: number | undefined, glide = false) => {
+      // A hidden window (on another Space, or minimized) draws nothing and
+      // holds its transitions until it shows again, so a change made while
+      // it was away would glide in front of the person as it comes back.
+      // It lands at once instead.
+      const unseen = document.visibilityState === "hidden";
+      if (unseen) rows.style.transition = "none";
       // A glide that leaves the open conversation past the edge pins it once
       // the edge lands, then settles again.
-      const next = clip(rows, size, glide, () => {
+      const next = clip(rows, size, glide && !unseen, () => {
         if (rows.isConnected && !stop.current) apply(rows, saved.current);
       });
+      if (unseen) {
+        void rows.offsetHeight;
+        rows.style.removeProperty("transition");
+      }
       // What the default would hide, after tiles round up to fill a line.
+      const totalRows = cardRows(rows).length;
       const ends = stops(rows);
-      setTrims(ends.length - shownAt(ends, DEFAULT_SIZE));
+      setTrims(totalRows - shownAt(ends, DEFAULT_SIZE));
       // Unclipped, as before the card is laid out, every row shows.
-      committed.current = rows.style.maxHeight
-        ? next
-        : rows.querySelectorAll("[data-card-row]").length;
+      committed.current = rows.style.maxHeight ? next : totalRows;
       setShown(next);
       const past = waitingPastEdge(rows);
       setWaiting((previous) =>
@@ -344,16 +379,16 @@ export function SidebarCardResize({
           watching.delete(row);
         }
       for (const row of now)
-        if (!watching.has(row)) {
+        if (!watching.has(row) && !row.hasAttribute("data-card-stub")) {
           sized.observe(row);
           watching.add(row);
         }
     };
     const update = () => {
       if (isAway.current) return;
-      const current = rows.querySelectorAll("[data-card-row]");
-      track(current);
-      setCount(current.length);
+      // A hidden row is still watched, so showing it again re-measures.
+      track(rows.querySelectorAll("[data-card-row]"));
+      setCount(cardRows(rows).length);
       if (!stop.current) apply(rows, saved.current);
     };
     // Observers settle at most once a frame: resizing the sidebar reports a
@@ -361,6 +396,10 @@ export function SidebarCardResize({
     let frame: number | undefined;
     let pending = false;
     const schedule = () => {
+      // A hidden window draws no frames until it shows again, so what changed
+      // while it was away (unread read elsewhere, rows sorting) would only
+      // land, and glide, as it comes back. Settle now instead.
+      if (document.visibilityState === "hidden") return settleNow();
       if (pending) return;
       pending = true;
       frame = requestAnimationFrame(() => {
@@ -368,6 +407,17 @@ export function SidebarCardResize({
         update();
       });
     };
+    const settleNow = () => {
+      if (pending && frame !== undefined) cancelAnimationFrame(frame);
+      pending = false;
+      update();
+    };
+    // A frame still waiting as the window hides would only draw once it
+    // shows again.
+    const hiding = () => {
+      if (pending && document.visibilityState === "hidden") settleNow();
+    };
+    document.addEventListener("visibilitychange", hiding);
     // A row, or a row's needs-you marker, arriving or leaving.
     const matters = (node: Node) =>
       node instanceof Element &&
@@ -400,6 +450,7 @@ export function SidebarCardResize({
     update();
     return () => {
       if (pending && frame !== undefined) cancelAnimationFrame(frame);
+      document.removeEventListener("visibilitychange", hiding);
       added.disconnect();
       sized?.disconnect();
     };
@@ -414,7 +465,11 @@ export function SidebarCardResize({
           data-card-rows=""
           style={away ? { height: heldHeight } : undefined}
         >
-          {away ? null : children}
+          {away ? null : (
+            <SidebarCardWindowContext.Provider value={windowLimit}>
+              {children}
+            </SidebarCardWindowContext.Provider>
+          )}
         </div>
         {/* Outside the clipped rows, so it follows the edge as the card
             resizes and always ends the card while some don't show. Unreads
@@ -436,11 +491,7 @@ export function SidebarCardResize({
                   if (!rows) return;
                   // Open just far enough to show the lowest one.
                   const next = waiting.lowest + 1;
-                  onResize(
-                    next >= rows.querySelectorAll("[data-card-row]").length
-                      ? ALL
-                      : next,
-                  );
+                  onResize(next >= cardRows(rows).length ? ALL : next);
                   // From the keyboard, keep focus on the card as the row goes.
                   if (event.detail === 0) handle.current?.focus();
                 }}
@@ -490,6 +541,24 @@ export function SidebarCardResize({
             data-more={shown < count ? "" : undefined}
             aria-keyshortcuts="Enter"
             tabIndex={0}
+            onPointerEnter={() => {
+              gripHovered.current = true;
+              if (windowLimit !== undefined) setExpandedForResize(true);
+            }}
+            onPointerLeave={() => {
+              gripHovered.current = false;
+              if (!stop.current && !gripFocused.current)
+                setExpandedForResize(false);
+            }}
+            onFocus={() => {
+              gripFocused.current = true;
+              if (windowLimit !== undefined) setExpandedForResize(true);
+            }}
+            onBlur={() => {
+              gripFocused.current = false;
+              if (!stop.current && !gripHovered.current)
+                setExpandedForResize(false);
+            }}
             onDoubleClick={toggle}
             onKeyDown={(event) => {
               const rows = list.current;
@@ -501,6 +570,8 @@ export function SidebarCardResize({
               }
               if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
               event.preventDefault();
+              if (windowLimit !== undefined)
+                flushSync(() => setExpandedForResize(true));
               // Step one whole row (or tile line) from the size the card last
               // committed to, so presses during the glide each count and the
               // glide heads on from wherever the edge is. A pinned row doesn't
@@ -527,6 +598,8 @@ export function SidebarCardResize({
               const rows = list.current;
               if (event.button !== 0 || stop.current || !rows) return;
               event.preventDefault();
+              if (windowLimit !== undefined)
+                flushSync(() => setExpandedForResize(true));
               const { pointerId, clientY: startY } = event;
               // The drag moves the edge of the shown rows; a pinned row goes back
               // to its place until the card settles.
@@ -645,6 +718,8 @@ export function SidebarCardResize({
                 document.body.style.removeProperty("user-select");
                 surface.style.removeProperty("pointer-events");
                 grip.style.removeProperty("pointer-events");
+                if (!gripHovered.current && !gripFocused.current)
+                  setExpandedForResize(false);
               };
               window.addEventListener("pointermove", move);
               window.addEventListener("pointerup", finish);
@@ -711,13 +786,53 @@ function clip(
   landed?: () => void,
 ): number {
   unpin(list);
-  const ends = stops(list);
-  const total = ends.length;
-  const laidOut = (ends.at(-1) ?? 0) > 0;
-  const shown = shownAt(ends, size ?? DEFAULT_SIZE);
+  const rows = cardRows(list);
+  const total = rows.length;
+  const wanted = Math.min(size ?? DEFAULT_SIZE, total);
+  let shown: number;
+  let laidOut: boolean;
+  let end = 0;
+  let ends: number[] | undefined;
+  let listTop: number | undefined;
+  if (wanted >= total) {
+    // Full/unclipped card needs no per-row geometry reads at all.
+    shown = total;
+    laidOut = true;
+  } else if (
+    wanted > 0 &&
+    !rows.some((row) => row.hasAttribute("data-card-leaving"))
+  ) {
+    // Fast path for vertical lists (and exact tile-row boundaries): when no
+    // rows are exiting (AnimatePresence mode="popLayout" keeps leaving rows at
+    // their old tops while survivors reflow underneath), if the row right after
+    // `wanted` starts strictly below `rows[wanted - 1]`, `wanted` already ends
+    // a line and no rows past it need measuring.
+    listTop = list.getBoundingClientRect().top - list.scrollTop;
+    const lastRow = rows[wanted - 1];
+    const nextRow = rows[wanted];
+    const lastTop = lastRow
+      ? lastRow.getBoundingClientRect().top - listTop - slideOffset(lastRow)
+      : 0;
+    const nextTop = nextRow
+      ? nextRow.getBoundingClientRect().top - listTop - slideOffset(nextRow)
+      : 0;
+    if (nextTop > lastTop + 1) {
+      end = Math.round(nextTop);
+      laidOut = end > 0;
+      shown = wanted;
+    } else {
+      ends = stops(list);
+      laidOut = (ends.at(-1) ?? 0) > 0;
+      shown = shownAt(ends, size ?? DEFAULT_SIZE);
+      end = ends[shown - 1] ?? 0;
+    }
+  } else {
+    ends = stops(list);
+    laidOut = (ends.at(-1) ?? 0) > 0;
+    shown = wanted > 0 ? shownAt(ends, size ?? DEFAULT_SIZE) : wanted;
+    end = shown > 0 ? (ends[shown - 1] ?? 0) : 0;
+  }
   const clipped = shown < total;
-  const end = ends[shown - 1] ?? 0;
-  const rows = [...list.querySelectorAll<HTMLElement>("[data-card-row]")];
   // The open conversation never hides past the edge: it shows as one more row
   // (or tile line) under the last one, until another is opened. A row held in
   // view, one just moved here, takes that place first while it is held.
@@ -728,8 +843,13 @@ function clip(
     );
     return index >= shown ? index : -1;
   };
-  const held = past(HELD);
-  const open = held >= 0 ? held : past('[aria-current="page"]');
+  const held = clipped && laidOut ? past(HELD) : -1;
+  const open =
+    clipped && laidOut
+      ? held >= 0
+        ? held
+        : past('[aria-current="page"]')
+      : -1;
   const outside = clipped && laidOut && open >= 0 ? rows[open] : undefined;
   // Pinned while the edge still glides, every row past it would hide at once
   // and leave the card blank until it lands. It stays in its place until then,
@@ -757,10 +877,37 @@ function clip(
     }
   }
   const pinned = gliding.has(list) ? undefined : outside;
+  if (!!pinned !== list.hasAttribute("data-card-has-pinned"))
+    list.toggleAttribute("data-card-has-pinned", !!pinned);
   let room = 0;
   if (outside) {
-    const top = list.getBoundingClientRect().top - list.scrollTop;
-    room = (ends[open] ?? 0) - (outside.getBoundingClientRect().top - top);
+    const top = listTop ?? list.getBoundingClientRect().top - list.scrollTop;
+    // Where it lands, not where a slide has it now (a reorder's slide holds
+    // still while the window is hidden, and the card settles then).
+    const outsideTop =
+      outside.getBoundingClientRect().top - top - slideOffset(outside);
+    let openEnd: number;
+    if (ends) {
+      let nonStubIndex = 0;
+      for (let i = 0; i < open; i++) {
+        if (!rows[i]?.hasAttribute("data-card-stub")) nonStubIndex++;
+      }
+      openEnd = ends[nonStubIndex] ?? 0;
+    } else {
+      let nextLine = list.scrollHeight;
+      for (let i = open + 1; i < rows.length; i++) {
+        const afterRow = rows[i];
+        if (!afterRow || afterRow.hasAttribute("data-card-stub")) continue;
+        const afterTop =
+          afterRow.getBoundingClientRect().top - top - slideOffset(afterRow);
+        if (afterTop > outsideTop + 1) {
+          nextLine = afterTop;
+          break;
+        }
+      }
+      openEnd = Math.round(nextLine);
+    }
+    room = openEnd - outsideTop;
   }
   if (pinned) {
     // Writes only what changed: style and attribute writes wake the unread cue.
@@ -792,6 +939,7 @@ function clip(
 function unpin(list: HTMLElement) {
   const pinned = list.querySelector<HTMLElement>("[data-card-pinned]");
   pinned?.removeAttribute("data-card-pinned");
+  list.removeAttribute("data-card-has-pinned");
   return !!pinned;
 }
 
@@ -888,6 +1036,16 @@ function setMaxHeight(list: HTMLElement, value: string) {
 }
 
 const watched = "[data-card-row], [data-channel-needs-you]";
+/**
+ * The rows a card counts and measures. In icons, a row a contribution hides
+ * keeps its wrapper empty and takes no cell (ChannelSidebarRows.module.css),
+ * so it has no geometry and takes no slot. A list keeps every row.
+ */
+const COUNTED =
+  '[data-card-row]:not([data-card-display="icons"] [data-card-row]:empty)';
+function cardRows(list: HTMLElement) {
+  return [...list.querySelectorAll<HTMLElement>(COUNTED)];
+}
 /** A conversation the sidebar holds in view past the card's edge. */
 const HELD = "[data-card-held]";
 
@@ -901,22 +1059,20 @@ const none: Waiting = { count: 0, lowest: -1 };
 function waitingPastEdge(list: HTMLElement): Waiting {
   const seen = new Set<string>();
   let lowest = -1;
-  list
-    .querySelectorAll<HTMLElement>("[data-card-row]")
-    .forEach((row, index) => {
-      // A conversation on its way out no longer waits on you.
-      if (
-        !row.hasAttribute("data-card-clipped") ||
-        row.hasAttribute("data-card-leaving")
-      )
-        return;
-      const button = row.querySelector<HTMLElement>(
-        "button[data-channel-id], button[data-solo-channel-id]",
-      );
-      if (!button || !needsYou(button)) return;
-      seen.add(button.dataset.channelId ?? button.dataset.soloChannelId ?? "");
-      lowest = index;
-    });
+  cardRows(list).forEach((row, index) => {
+    // A conversation on its way out no longer waits on you.
+    if (
+      !row.hasAttribute("data-card-clipped") ||
+      row.hasAttribute("data-card-leaving")
+    )
+      return;
+    const button = row.querySelector<HTMLElement>(
+      "button[data-channel-id], button[data-solo-channel-id]",
+    );
+    if (!button || !needsYou(button)) return;
+    seen.add(button.dataset.channelId ?? button.dataset.soloChannelId ?? "");
+    lowest = index;
+  });
   return seen.size ? { count: seen.size, lowest } : none;
 }
 
@@ -928,13 +1084,35 @@ function stops(list: HTMLElement) {
   const top = list.getBoundingClientRect().top - list.scrollTop;
   // A row sliding to a new place counts where it lands, not where the slide
   // has it now, so a live reorder never changes how many rows show.
-  const tops = [...list.querySelectorAll<HTMLElement>("[data-card-row]")].map(
-    (row) => row.getBoundingClientRect().top - top - slideOffset(row),
-  );
-  return tops.map((own, index) => {
-    const next = tops.find((other, later) => later > index && other > own + 1);
-    return Math.round(next ?? list.scrollHeight);
-  });
+  const tops = cardRows(list)
+    .filter((row) => !row.hasAttribute("data-card-stub"))
+    .map((row) => row.getBoundingClientRect().top - top - slideOffset(row));
+  const scrollHeight = list.scrollHeight;
+  let monotonic = true;
+  for (let i = 1; i < tops.length; i++) {
+    if ((tops[i] ?? 0) < (tops[i - 1] ?? 0)) {
+      monotonic = false;
+      break;
+    }
+  }
+  if (!monotonic) {
+    return tops.map((own, index) => {
+      const next = tops.find(
+        (other, later) => later > index && other > own + 1,
+      );
+      return Math.round(next ?? scrollHeight);
+    });
+  }
+  const result = new Array<number>(tops.length);
+  // Single O(N) backward pass for monotonic tops (all normal lists & tile grids).
+  let groupEnd = scrollHeight;
+  for (let i = tops.length - 1; i >= 0; i--) {
+    const own = tops[i] ?? 0;
+    if (i < tops.length - 1 && (tops[i + 1] ?? 0) > own + 1)
+      groupEnd = tops[i + 1] ?? scrollHeight;
+    result[i] = Math.round(groupEnd);
+  }
+  return result;
 }
 
 /** How far a sliding row's transform has it from its place. */

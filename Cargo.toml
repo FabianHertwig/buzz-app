@@ -20,3 +20,15 @@ opt-level = 3
 # Cargo.lock no longer uses the patch.
 [patch.crates-io]
 crypto_box = { path = "vendor/crypto_box" }
+
+# Line tables keep file:line in panic backtraces and crash symbolication, but
+# full DWARF bloats target/ badly (27G on a clean dev build). Line tables only
+# on workspace crates brings that to 18G; dropping dependency debuginfo entirely
+# brings it to 11G, and dependency internals are not something lldb sessions
+# step through. For one debugging session that needs full debuginfo, build with
+# RUSTFLAGS="-C debuginfo=2".
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

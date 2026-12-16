@@ -69,7 +69,7 @@ type FakeView = {
   dispose: ReturnType<typeof vi.fn>;
 };
 
-function harness() {
+function harness({ dmParticipants = [friend] } = {}) {
   let list: {
     status: string;
     channels: import("../relay/contracts").ChannelSummary[];
@@ -83,7 +83,12 @@ function harness() {
         channelType: "solo",
         members: [viewer, scout],
       },
-      { id: "dm", name: "DM", channelType: "dm", participants: [friend] },
+      {
+        id: "dm",
+        name: "DM",
+        channelType: "dm",
+        participants: dmParticipants,
+      },
       { id: "room", name: "Huddle", channelType: "stream", huddle: true },
     ],
   };
@@ -164,7 +169,7 @@ function harness() {
     profiles: {
       snapshot: () => profiles,
       subscribe: () => () => {},
-      ensure: vi.fn(async () => {}),
+      ensure: vi.fn(async (_keys: readonly string[]) => {}),
     },
     names: {
       snapshot: () => 0,
@@ -316,6 +321,17 @@ it("lists drafts first and opens a thread draft from its preview at its root", a
   expect(screen.getByText("No drafts match “missing”.")).toBeInTheDocument();
   fireEvent.change(screen.getByRole("searchbox"), { target: { value: "" } });
   expect(screen.getByText("Finish launch reply")).toBeInTheDocument();
+  // A draft's full time follows the clock preference like the rest of the page.
+  const fullTime = () =>
+    screen
+      .getByRole("list", { name: "Drafts" })
+      .querySelector("time")
+      ?.getAttribute("title");
+  act(() => setClockPreference({ hourCycle: "h12" }));
+  expect(fullTime()).toMatch(/AM|PM/);
+  act(() => setClockPreference({ hourCycle: "h23" }));
+  expect(fullTime()).not.toMatch(/AM|PM/);
+  act(() => setClockPreference({ hourCycle: "system" }));
 });
 
 it("continues a new message's draft, which has no channel yet, on New message", async () => {
@@ -345,6 +361,49 @@ it("continues a new message's draft, which has no channel yet, on New message", 
       }),
     ),
   );
+});
+
+it("reads everyone in a selected DM thread, whose link sorts all their names", async () => {
+  const people = [friend, ..."123".split("").map((digit) => digit.repeat(64))];
+  saved(`draft:dm:thread:${root}`, { text: "Group reply" });
+  const h = harness({ dmParticipants: people });
+  const Page = h.page.component;
+  render(<Page />);
+  const requested = () =>
+    new Set(h.session.profiles.ensure.mock.calls.flatMap(([keys]) => keys));
+  const row = screen.getByRole("button", {
+    name: /Continue draft in .*thread/,
+  });
+  // A thread's row names the people in it, not everyone in the DM.
+  expect(people.filter((key) => requested().has(key))).toEqual([]);
+  fireEvent.click(row);
+  await waitFor(() =>
+    expect(people.filter((key) => requested().has(key))).toEqual(
+      people.slice(1),
+    ),
+  );
+});
+
+it("reads only its row's people for a selected DM draft outside a thread", async () => {
+  const people = [friend, ..."1234".split("").map((digit) => digit.repeat(64))];
+  saved("draft:dm", "Group note");
+  const h = harness({ dmParticipants: people });
+  const Page = h.page.component;
+  render(<Page />);
+  const requested = () => {
+    const keys = new Set(
+      h.session.profiles.ensure.mock.calls.flatMap(([keys]) => keys),
+    );
+    return people.filter((key) => keys.has(key));
+  };
+  // Its row's activity names four people; those without a profile are read.
+  await waitFor(() => expect(requested()).toEqual(people.slice(1, 4)));
+  fireEvent.click(
+    screen.getByRole("button", { name: /Continue draft.*Group note/ }),
+  );
+  await screen.findByRole("region", { name: /^Draft for / });
+  // Only a DM thread's link sorts everyone's names: the fifth stays unread.
+  expect(requested()).toEqual(people.slice(1, 4));
 });
 
 it("clears only the chosen draft from the keyboard, without opening it", async () => {
@@ -680,6 +739,36 @@ it("keeps each conversation's status tied to a complete read of it while views r
   expect(pill(second())).toBeNull();
   act(() => h.replies(replies));
   expect(within(second()).getByText("You’re last")).toBeInTheDocument();
+});
+
+it("keeps a row's status detail current as its latest reply ages", () => {
+  vi.useFakeTimers({
+    now: NOW,
+    toFake: ["Date", "setInterval", "clearInterval"],
+  });
+  const h = harness();
+  const t = NOW / 1000;
+  h.emit([
+    event({ content: "Thread reply", created_at: t - 300, tags: inThread }),
+  ]);
+  h.replies([
+    event({
+      id: "3".repeat(64),
+      pubkey: friend,
+      created_at: t - 100,
+      content: "Reply 1",
+      tags: inThread,
+    }),
+  ]);
+  render(<h.page.component />);
+  fireEvent.click(screen.getByRole("tab", { name: "Sent" }));
+  const row = () =>
+    screen.getByRole("button", { name: /View message in .*: Thread reply/ });
+  expect(row()).toHaveAccessibleName(/latest from Sam Okafor, 1 minute ago$/);
+  // Only the detail changes; the pill still reads "1 after you".
+  act(() => vi.advanceTimersByTime(120_000));
+  expect(within(row()).getByText("1 after you")).toBeInTheDocument();
+  expect(row()).toHaveAccessibleName(/latest from Sam Okafor, 3 minutes ago$/);
 });
 
 it("doesn't count a relay-signed reply in your name as someone else's", () => {

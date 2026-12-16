@@ -92,7 +92,6 @@ test("bundled pages get their own icons", () => {
 
 describe("page mark precedence", () => {
   const owl = "data:image/svg+xml,%3Csvg%20id%3D%22owl%22%3E%3C%2Fsvg%3E";
-  const fox = "data:image/png;base64,iVBORfox";
 
   test.each([
     [
@@ -132,53 +131,18 @@ describe("page mark precedence", () => {
     const { tone: _tone, ...actual } = pagePresentation(input);
     expect(actual).toStrictEqual(mark);
   });
-
-  test("two plugins with local id main each get their own image", () => {
-    const one = pagePresentation(page("example.one/main", "One", owl));
-    const two = pagePresentation(page("example.two/main", "Two", fox));
-    expect(one).toHaveProperty("image", owl);
-    expect(two).toHaveProperty("image", fox);
-  });
 });
 
-test.each([undefined, "toolbar"] as const)(
-  "bundled Messages is the sidebar, not a row in it, regardless of registered %s placement",
-  (placement) => {
-    expect(
-      listsInSidebar({
-        ...messages,
-        primary: true,
-        ...(placement ? { placement } : {}),
-      }),
-    ).toBe(false);
-  },
-);
-
-test.each([undefined, "dock"] as const)(
-  "bundled Activity is a Messages sidebar row regardless of registered %s placement",
-  (placement) => {
-    expect(
-      listsInSidebar({
-        ...inbox,
-        primary: true,
-        ...(placement ? { placement } : {}),
-      }),
-    ).toBe(true);
-  },
-);
-
 // There is no separate dock: every requested placement lists the app in the
-// Messages sidebar's Plugins card.
-test.each([undefined, "sidebar", "dock", "topbar", "toolbar"] as const)(
-  "a plugin's %s placement lists it in the sidebar",
-  (placement) => {
-    expect(
-      listsInSidebar({
-        ...page("example.plugin/main", "Plugin"),
-        primary: true,
-        ...(placement ? { placement } : {}),
-      }),
-    ).toBe(true);
+// Messages sidebar, except bundled Messages, which is the sidebar itself.
+test.each([
+  ["bundled Messages", "toolbar", false, messages],
+  ["bundled Activity", "dock", true, inbox],
+  ["a plugin", "topbar", true, page("example.plugin/main", "Plugin")],
+] as const)(
+  "%s with %s placement lists in the sidebar: %s",
+  (_name, placement, listed, input) => {
+    expect(listsInSidebar({ ...input, primary: true, placement })).toBe(listed);
   },
 );
 

@@ -630,4 +630,8 @@ it("restores a saved sound name this build lacks with alerts on and the default 
   expect(
     screen.getByRole("combobox", { name: "Direct messages" }),
   ).toHaveTextContent(DEFAULT_SOUND);
+  // Saved before Messages from your agents existed: it starts on.
+  expect(
+    screen.getByRole("switch", { name: "Messages from your agents" }),
+  ).toBeChecked();
 });

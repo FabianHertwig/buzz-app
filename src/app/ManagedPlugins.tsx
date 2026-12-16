@@ -329,7 +329,7 @@ export function ManagedPluginReview({
   recheck?: (() => string | undefined) | undefined;
   /** Marks the install as confirmed until the returned function runs. */
   confirm?: (() => () => void) | undefined;
-  returnFocus: () => HTMLElement | null;
+  returnFocus: () => HTMLElement | false | null;
   /** Reports whether the install added the plugin or replaced one present as it started. */
   onInstalled?: (outcome: "installed" | "updated") => void;
   /** Shows the installed plugin a refusal names. */

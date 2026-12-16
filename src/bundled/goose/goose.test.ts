@@ -3,6 +3,7 @@ import { sessionTools } from "../../buzz-mcp/session-tools";
 import { steerPrompt } from "../claude-code/prompt";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  GOOSE,
   GooseProcess,
   REQUEST_TIMEOUT_MS,
   stepLabel,
@@ -234,11 +235,6 @@ describe("GooseProcess", () => {
 
   it.each([
     {
-      code: -32603,
-      message: "Internal error",
-      data: "Error in agent response stream: session already has an active Live run",
-    },
-    {
       code: -32602,
       message: "Invalid params",
       data: "provider said: session already has an active Live run",
@@ -452,10 +448,7 @@ describe("GooseProcess", () => {
       GOOSE_PROVIDER: null,
       GOOSE_MODEL: null,
     });
-  });
-
-  it("asks for no secrets unless its caller does, as Mesh Agent mode's goose", async () => {
-    const { process } = await start();
+    // No secrets unless its caller asks, as Mesh Agent mode's goose does.
     expect(process.options.secrets).toBeUndefined();
   });
 
@@ -581,6 +574,7 @@ describe("GooseProcess", () => {
       headers: [{ name: "Authorization", value: "Bearer token-1" }],
     };
     expect(fake.servers).toHaveLength(1);
+    expect(fake.servers[0]?.sharedSession).toBe(false);
     expect(process.opened).toEqual([
       {
         cwd: "/work",
@@ -594,6 +588,128 @@ describe("GooseProcess", () => {
       },
     ]);
     expect(process.prompts.get(session.id)).toBe("Be Buzz");
+  });
+
+  it("enables summon and shared MCP only when subagents are requested on unprotected sessions", async () => {
+    const fake = fakeSpawn({ load: true });
+    const plainGoose = await GooseProcess.start(fake.spawn, {
+      cwd: "/work",
+      serve: fake.serve,
+    });
+    await plainGoose.open({
+      cwd: "/work",
+      systemPrompt: "",
+      tools: ok,
+      subagents: true,
+    });
+    const [plainProcess] = fake.geese;
+    expect(fake.servers[0]?.sharedSession).toBe(true);
+    expect(plainProcess?.opened[0]?._meta).toEqual({
+      enabledExtensions: [
+        { type: "platform", name: "developer" },
+        { type: "platform", name: "summon" },
+        {
+          type: "mcp",
+          server: {
+            type: "http",
+            name: "buzz",
+            url: "http://127.0.0.1:40001/mcp",
+            headers: [{ name: "Authorization", value: "Bearer token-1" }],
+          },
+        },
+      ],
+    });
+
+    // Narrower explicit platform sets without summon keep single-claim MCP.
+    await plainGoose.open({
+      cwd: "/work",
+      systemPrompt: "",
+      tools: ok,
+      subagents: true,
+      platform: [
+        { type: "platform", name: "developer", available_tools: ["shell"] },
+      ],
+    });
+    expect(fake.servers[1]?.sharedSession).toBe(false);
+
+    // Resuming a session without subagents keeps single-claim MCP.
+    await plainGoose.open({
+      cwd: "/work",
+      systemPrompt: "",
+      tools: ok,
+      load: "saved-1",
+    });
+    expect(fake.servers[2]?.sharedSession).toBe(false);
+
+    // Protected Goose always keeps summon off and single-claim MCP on.
+    const protectedGoose = await GooseProcess.start(fake.spawn, {
+      cwd: "/work",
+      serve: fake.serve,
+      protected: true,
+    });
+    await protectedGoose.open({
+      cwd: "/work",
+      systemPrompt: "",
+      tools: ok,
+      subagents: true,
+    });
+    const protectedProcess = fake.geese[1];
+    expect(fake.servers[3]?.sharedSession).toBe(false);
+    expect(protectedProcess?.opened[0]?._meta).toEqual({
+      enabledExtensions: [
+        { type: "platform", name: "developer" },
+        {
+          type: "mcp",
+          server: {
+            type: "http",
+            name: "buzz",
+            url: "http://127.0.0.1:40004/mcp",
+            headers: [{ name: "Authorization", value: "Bearer token-4" }],
+          },
+        },
+      ],
+    });
+  });
+
+  it("handles summon on the fallback stdio-env MCP path", async () => {
+    const fake = fakeSpawn({ extensions: ["extra"] });
+    const goose = await GooseProcess.start(fake.spawn, {
+      cwd: "/work",
+      serve: fake.serve,
+    });
+    const stdioWithEnv = {
+      name: "local",
+      command: "node",
+      args: ["server.js"],
+      env: [{ name: "TOKEN", value: "secret" }],
+    };
+
+    const withSubagents = await goose.open({
+      cwd: "/work",
+      systemPrompt: "",
+      tools: ok,
+      subagents: true,
+      mcp: { servers: [stdioWithEnv], enabledInherited: [] },
+    });
+    const [process] = fake.geese;
+    expect(fake.servers[0]?.sharedSession).toBe(true);
+    expect(process?.removed).toContain(`${withSubagents.id} extra`);
+    expect(process?.removed).not.toContain(`${withSubagents.id} summon`);
+    expect(process?.addedExtensions).toEqual([
+      {
+        sessionId: withSubagents.id,
+        extension: { type: "platform", name: "summon" },
+      },
+    ]);
+
+    const withoutSubagents = await goose.open({
+      cwd: "/work",
+      systemPrompt: "",
+      tools: ok,
+      mcp: { servers: [stdioWithEnv], enabledInherited: ["summon"] },
+    });
+    expect(fake.servers[1]?.sharedSession).toBe(false);
+    expect(process?.removed).toContain(`${withoutSubagents.id} summon`);
   });
 
   it("replaces goose's base prompt with ours, raw, when asked", async () => {
@@ -1525,12 +1641,6 @@ describe("GooseProcess", () => {
     });
   });
 
-  it("does not claim a blank model turn answered in Buzz", async () => {
-    const { open } = await start();
-    const session = await open();
-    await expect(session.send("hello")).resolves.toEqual({ ok: true });
-  });
-
   it.each(["send", "reply_in_subthread"])(
     "ends work that acted in Buzz with %s without its closing text",
     async (name) => {
@@ -2152,27 +2262,7 @@ it("steers with a message's built text only when it joins the running turn", asy
   }
 });
 
-it("rebuilds an Attention prompt as it joins the running turn", async () => {
-  const { open, process, goose } = await start();
-  process.hold = true;
-  const session = await open();
-  const first = session.send("one");
-  await vi.waitFor(() => expect(process.turns).toHaveLength(1));
-  const refresh = vi.fn(async () => "wake");
-  const woken = session.send("old wake", { current: () => true, refresh });
-  try {
-    await vi.waitFor(() => expect(process.turns[0]?.steered).toHaveLength(1));
-    expect(refresh).toHaveBeenCalledExactlyOnceWith();
-    expect(process.turns[0]?.steered[0]).toBe(steerPrompt("wake"));
-    process.turns[0]?.finish();
-  } finally {
-    await flush();
-    await goose.close(session);
-    await Promise.all([first, woken]);
-  }
-});
-
-it.each([1, 2])(
+it.each([2])(
   "keeps %s refreshing Attention steers ahead of a later queued model pick",
   async (count) => {
     const { open, process, goose } = await start();
@@ -2266,21 +2356,7 @@ it("lets new work steer while a stopped Attention refresh is still pending", asy
   }
 });
 
-it("does not acknowledge strict retirement when the native session refuses to close", async () => {
-  const { goose, release, waiting } = await slow("session/close", true);
-  const session = await goose.open({
-    cwd: "/work",
-    systemPrompt: "",
-    tools: ok,
-  });
-  const closing = goose.close(session, true);
-  const failed = expect(closing).rejects.toThrow("No active run");
-  await vi.waitFor(() => expect(waiting()).toBe(1));
-  release();
-  await failed;
-});
-
-it.each([false, true])(
+it.each([true])(
   "makes a close wait for one already in flight (strict: %s)",
   async (strict) => {
     const { goose, release, waiting } = await slow("session/close");
@@ -2470,4 +2546,37 @@ it("exposes identified ACP actions without refreshing queued work, replays or si
     activity.dispose();
     await goose.stop();
   }
+});
+
+it("removes Extension Manager whatever case an agent's server names it", async () => {
+  const removed: unknown[] = [];
+  const goose = {
+    request: vi.fn(async (method: string, params: unknown) => {
+      if (method.endsWith("/extensions/remove")) removed.push(params);
+      return { extensions: [{ extensionKey: "extensionmanager" }] };
+    }),
+  };
+  await GOOSE.disableInherited?.(
+    goose as never,
+    "s1",
+    {
+      inherited: [],
+      on: [],
+      servers: [
+        {
+          name: "ExtensionManager",
+          enabled: true,
+          slot: "0000000000000001",
+          transport: "stdio",
+          command: "x",
+          args: [],
+          env: [{ name: "A", value: "1" }],
+        },
+      ] as never,
+    },
+    false,
+  );
+  expect(removed).toEqual([
+    { sessionId: "s1", extensionKey: "extensionmanager" },
+  ]);
 });

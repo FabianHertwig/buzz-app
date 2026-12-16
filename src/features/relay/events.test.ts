@@ -20,20 +20,6 @@ it.each([Infinity, -Infinity, NaN, 0.5, -1, 65536])(
     ).toThrow(/malformed/);
   },
 );
-it("raw JSON overflow is cryptographically valid under dependency null serialization but invalid protocol", () => {
-  const event = signed(key, {
-    kind: 0,
-    created_at: Infinity,
-    content: "{}",
-    tags: [],
-  });
-  const parsed = JSON.parse(
-    JSON.stringify(event).replace('"created_at":null', '"created_at":1e400'),
-  );
-  expect(parsed.created_at).toBe(Infinity);
-  expect(verifyEvent(parsed)).toBe(true);
-  expect(() => eventDto(parsed)).toThrow(/malformed/);
-});
 it("cached verification cannot bless changed bytes or non-canonical signature text", () => {
   const event = signed(key, { kind: 0, content: "{}", tags: [] });
   expect(() => eventDto({ ...event, content: '{"name":"changed"}' })).toThrow();

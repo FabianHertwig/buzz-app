@@ -6,10 +6,6 @@ import {
 } from "../../features/relay/sidebar-preferences";
 import { defaultSidebarSort } from "../../features/relay/sidebar-sort";
 
-export function isChannelSectionKey(key: string) {
-  return key === "channels" || key.startsWith("group:");
-}
-
 export type SidebarRowKind = "channel" | "dm" | "solo" | "forum";
 
 const anyRow: readonly SidebarRowKind[] = ["solo", "channel", "forum", "dm"];

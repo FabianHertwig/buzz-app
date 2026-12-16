@@ -42,6 +42,8 @@ export type HuddleAction =
   | "send"
   | "older"
   | "retry"
+  | "openThread"
+  | "closeThread"
   | "retryMessage"
   | "discardMessage";
 export type HuddleWindowAction = HuddleAction | "closed";
@@ -420,6 +422,9 @@ export function createHuddleWindow(
             void discussion?.send(text);
           else if (action === "older") discussion?.older();
           else if (action === "retry") discussion?.retry();
+          else if (action === "openThread" && text)
+            discussion?.openThread(text);
+          else if (action === "closeThread") discussion?.closeThread();
           else if (
             (action === "retryMessage" || action === "discardMessage") &&
             text

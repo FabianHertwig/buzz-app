@@ -20,6 +20,7 @@ import {
   createPluginInstallerService,
 } from "../plugins/installer";
 import { createPluginManager } from "../plugins/manager";
+import { bundledOwner } from "../plugins/provenance";
 import { PLUGIN_REQUEST_REVIEWER } from "../plugins/review-access";
 import * as feature from "./plugin-request-feature";
 
@@ -41,6 +42,23 @@ const browser = {
 };
 const agentKey = keypair();
 const reason = "Open the staging site you linked";
+
+/** The conversation service as a plugin sees it: bundled or not. */
+async function conversationFor(ctx: Context, bundled: boolean) {
+  const owner = { id: "example.reader", revision: "1" };
+  let conversation: Context["conversation"] | undefined;
+  await ctx
+    .extend({ pluginOwner: bundled ? bundledOwner(owner) : owner })
+    .plugin({
+      inject: ["conversation"],
+      apply: (scope: Context) => {
+        conversation = scope.conversation;
+      },
+    })
+    .await();
+  if (!conversation) throw new Error("No conversation");
+  return conversation;
+}
 
 async function mount() {
   const ctx = new Context();
@@ -72,7 +90,7 @@ async function mount() {
       openPlugins: async () => ({ status: "opened" }),
     }),
   });
-  const service = new ConversationService(ctx);
+  new ConversationService(ctx);
   cleanups.push(async () => {
     await plugins.dispose();
     await ctx.fiber.dispose();
@@ -103,7 +121,7 @@ async function mount() {
   render(
     <MessageRow
       row={row}
-      extensions={service}
+      extensions={await conversationFor(ctx, true)}
       day={false}
       retry={undefined}
       profile={undefined}
@@ -111,7 +129,7 @@ async function mount() {
       onOpenLink={() => false}
     />,
   );
-  return { plugins, agent, requestId, installRequests };
+  return { ctx, plugins, agent, requestId, installRequests };
 }
 
 it("draws the request in its message and applies the change the owner confirms there", async () => {
@@ -149,4 +167,23 @@ it("draws the request in its message and applies the change the owner confirms t
   expect(installRequests.snapshot()).toBeDefined();
   installRequests.settle(installRequests.snapshot()?.id ?? 0, "cancelled");
   await waiting;
+});
+
+it("keeps the request card, which holds the plugin manager, out of what other plugins read", async () => {
+  const { ctx } = await mount();
+  await screen.findByRole("region", { name: "Plugin request: Browser" });
+  const ids = async (bundled: boolean) =>
+    (await conversationFor(ctx, bundled)).messages
+      .snapshot()
+      .map((entry) => entry.id);
+  expect(await ids(false)).not.toContain("plugin-request");
+  // Nor through the service unwrapped from its caller's context.
+  const wrapped = await conversationFor(ctx, false);
+  const unwrapped = Reflect.get(
+    wrapped,
+    Symbol.for("cordis.original"),
+  ) as typeof wrapped;
+  expect(unwrapped.messages.snapshot().map((entry) => entry.id)).not.toContain(
+    "plugin-request",
+  );
 });

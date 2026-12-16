@@ -5,8 +5,8 @@ import { apply, PROTECTION_UNAVAILABLE } from "./index";
 
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true }));
 
-function registered() {
-  vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+function registered(platform = "MacIntel") {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
   let type: AgentType | undefined;
   apply({
     pluginOwner: { id: "buzz.acp", revision: "r1" },
@@ -42,3 +42,10 @@ it("registers without protection support, saying why a protected agent doesn't r
   expect(type?.retire).toBeTypeOf("function");
   expect(type?.protectionUnavailable).toBe(PROTECTION_UNAVAILABLE);
 });
+
+it.each(["MacIntel", "Linux x86_64", "Win32"])(
+  "registers on %s",
+  (platform) => {
+    expect(registered(platform)?.title).toBe("ACP agent");
+  },
+);

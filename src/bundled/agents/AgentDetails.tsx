@@ -82,6 +82,7 @@ import type { HistoryPresentation } from "../../features/agents/history-presenta
 import { AgentConfigHistoryRow } from "../../features/agents/AgentConfigHistoryRow";
 import { useAgentSettingsHost } from "./AgentSettingsHost";
 import { AgentEnvironment } from "./AgentEnvironment";
+import { AgentMcpServers } from "./AgentMcpServers";
 
 /** The bundled harnesses that start an agent with its own variables. */
 const OWN_ENV_TYPES = new Set([
@@ -108,6 +109,7 @@ export function AgentDetails({
   memoryLinks,
   onRemoved,
   messageAction,
+  notice,
   conversation,
   initialActivity,
   initialTranscript,
@@ -129,6 +131,10 @@ export function AgentDetails({
   memoryLinks?: MemoryLinks | undefined;
   onRemoved(): void;
   messageAction: (variant: "glass" | "subtle") => ReactNode;
+  /** Status text under the name, such as an archive notice. It stays
+   * mounted while the name is edited, with `hidden` set, so editing does not
+   * reread it; it renders nothing when there is nothing to say. */
+  notice?: ((hidden: boolean) => ReactNode) | undefined;
   conversation?: AgentConversation | undefined;
   initialActivity?: boolean;
   initialTranscript?: TranscriptRequest | undefined;
@@ -404,6 +410,7 @@ export function AgentDetails({
                 </div>
               )}
             </motion.div>
+            {notice?.(editingName)}
             <div className={hero.actions}>
               {!editingName && messageAction(backdrop ? "glass" : "subtle")}
               <ProfileActions
@@ -644,6 +651,16 @@ export function AgentDetails({
                       {copyError}
                     </p>
                   )}
+                  {agent.place === "here" &&
+                    !agent.protection &&
+                    type?.mcpServers && (
+                      <AgentMcpServers
+                        agents={agents}
+                        agent={agent}
+                        capability={type.mcpServers}
+                        restartAgent={() => agents.restartAgent(agent.pubkey)}
+                      />
+                    )}
                   {agent.place === "here" &&
                     !agent.protection &&
                     type &&

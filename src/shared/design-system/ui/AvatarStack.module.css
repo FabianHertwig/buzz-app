@@ -6,6 +6,12 @@
   isolation: isolate;
   padding-inline-end: var(--space-1);
 }
+.root[data-fit] {
+  flex-shrink: 1;
+  min-inline-size: 0;
+  justify-content: flex-end;
+  overflow: clip;
+}
 .item {
   position: relative;
   display: inline-flex;

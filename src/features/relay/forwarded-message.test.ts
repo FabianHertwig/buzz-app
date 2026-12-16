@@ -10,6 +10,7 @@ import {
   forwardBody,
   forwardTag,
   readForward,
+  snapshotAttachments,
   snapshotMessage,
 } from "./forwarded-message";
 
@@ -66,7 +67,8 @@ function setup(
 it("publishes a standalone destination snapshot with attachment refs and no copied notifications", async () => {
   const { messages, row, outbox, writer } = setup();
   await outbox.ready();
-  messages.forward("destination", row, "Original Author", "Please read");
+  const note = "Please read (v1.2)! https://team-chat.example.org/a-b";
+  messages.forward("destination", row, "Original Author", note);
   await vi.waitFor(() => expect(writer.publish).toHaveBeenCalledOnce());
   const event = eventDto(writer.publish.mock.calls[0]?.[0]);
   expect(event.pubkey).toBe(forwarder.pubkey);
@@ -83,11 +85,41 @@ it("publishes a standalone destination snapshot with attachment refs and no copi
     content: "Read **this**",
     createdAt: 100,
   });
-  expect(received?.forward?.note).toBe("Please read");
+  expect(received?.forward?.note).toBe(note);
   expect(received?.attachments).toHaveLength(1);
   expect(received?.content).toContain("> Read **this**");
   expect(received?.mentions).toEqual([]);
 });
+it.each([
+  "```",
+  "[1]: https://example.org/other.png",
+  "[Other.exe](https://example.org/file)",
+])("isolates the copied image and filename from note %s", (note) => {
+  const image = "https://example.org/diagram.png";
+  const file = "https://example.org/file";
+  const snapshot = {
+    ...snapshotMessage(setup().row, "Author"),
+    content: `@A![diagram][1]da\n@M[Report.pdf](${file})ic\n\n[1]: ${image}`,
+    attachmentUrls: [image, file],
+  };
+  const [received] = foldMessages("destination", recipient.pubkey, [
+    message(forwarder, "destination", forwardBody(snapshot, note), 101, [
+      forwardTag(snapshot),
+      ["imeta", `url ${file}`, "m application/pdf"],
+    ]),
+  ]);
+  assert.exists(received);
+  expect(snapshotAttachments(received)).toMatchObject([
+    { url: file, name: "Report.pdf" },
+    { url: image },
+  ]);
+  expect(received.attachments).toHaveLength(2);
+  expect(received.attachmentSeams).toEqual([
+    received.content.indexOf("@Ada") + 2,
+    received.content.indexOf("@Mic") + 2,
+  ]);
+});
+
 it("copies current edits and attachments and flattens a subsequent forward", async () => {
   const edit = eventDto(
     signed(author, {
@@ -186,36 +218,58 @@ it("falls back to ordinary content for mismatched, unsupported or malformed meta
     expect(readForward(changed)).toBeUndefined();
 });
 
-it.each(["diagram.png", "diagram.svg", "image?id=123"])(
-  "preserves Markdown-only media %s as destination attachment references",
-  async (file) => {
-    const source = eventDto(
-      message(
-        author,
-        "private-source",
-        `See diagram\n\n![diagram](https://example.org/${file})`,
-        100,
-      ),
-    );
-    const { messages, row, outbox, writer } = setup([source]);
-    expect(row.attachments).toHaveLength(1);
-    await outbox.ready();
-    messages.forward("destination", row, "Author", "");
-    await vi.waitFor(() => expect(writer.publish).toHaveBeenCalledOnce());
-    const forwarded = eventDto(writer.publish.mock.calls[0]?.[0]);
-    const received = foldMessages("destination", recipient.pubkey, [
-      forwarded,
-    ])[0];
-    expect(received?.attachments).toMatchObject([
-      { url: `https://example.org/${file}`, kind: "image" },
-    ]);
-    expect(received?.forward?.snapshot.content).toContain(
-      `![diagram](https://example.org/${file})`,
-    );
-    // External Markdown media must not be promoted to relay-local upload tags.
-    expect(forwarded.tags.some(([name]) => name === "imeta")).toBe(false);
-  },
-);
+it("drops verification a forwarded copy claims for its labels", () => {
+  const snapshot = {
+    id: "a".repeat(64),
+    channelId: "source",
+    authorId: "b".repeat(64),
+    authorName: "Author",
+    createdAt: 100,
+    content: "@Kai Rivers",
+    mentionLabels: [{ id: "c".repeat(64), names: ["Kai Rivers"] }],
+    emoji: [],
+  };
+  const claimed = {
+    ...snapshot,
+    mentionLabels: [{ ...snapshot.mentionLabels[0], verified: ["kai"] }],
+  };
+  expect(
+    readForward({
+      ...eventDto(message(author, "copy", "", 100)),
+      tags: [["buzz:forward", "1", JSON.stringify(claimed)]],
+      content: forwardBody(snapshot, ""),
+    })?.snapshot.mentionLabels,
+  ).toEqual(snapshot.mentionLabels);
+});
+
+it("preserves extensionless Markdown-only media as destination attachment references", async () => {
+  const file = "image?id=123";
+  const source = eventDto(
+    message(
+      author,
+      "private-source",
+      `See diagram\n\n![diagram](https://example.org/${file})`,
+      100,
+    ),
+  );
+  const { messages, row, outbox, writer } = setup([source]);
+  expect(row.attachments).toHaveLength(1);
+  await outbox.ready();
+  messages.forward("destination", row, "Author", "");
+  await vi.waitFor(() => expect(writer.publish).toHaveBeenCalledOnce());
+  const forwarded = eventDto(writer.publish.mock.calls[0]?.[0]);
+  const received = foldMessages("destination", recipient.pubkey, [
+    forwarded,
+  ])[0];
+  expect(received?.attachments).toMatchObject([
+    { url: `https://example.org/${file}`, kind: "image" },
+  ]);
+  expect(received?.forward?.snapshot.content).toContain(
+    `![diagram](https://example.org/${file})`,
+  );
+  // External Markdown media must not be promoted to relay-local upload tags.
+  expect(forwarded.tags.some(([name]) => name === "imeta")).toBe(false);
+});
 
 it("refuses local Markdown media without an admitted upload reference instead of sending broken images", () => {
   const source = eventDto(
@@ -360,25 +414,35 @@ it("keeps a forwarded verified handle ahead of a namesake through a second forwa
   ).toEqual(frozen.mentionLabels);
 });
 
-it("preflights inaccessible local emoji and oversized content without publishing", () => {
-  const source = eventDto(
-    message(author, "private-source", ":wave:", 100, [
-      ["emoji", "wave", `https://relay.example/media/${"a".repeat(64)}.png`],
-    ]),
-  );
-  const { messages, row, outbox } = setup([source]);
-  expect(messages.forwardProblem("destination", row, "Author", "")).toMatch(
-    /attachment/,
-  );
-  expect(
-    messages.forwardProblem(
-      "destination",
-      { ...row, emoji: [], content: "界".repeat(12000) },
-      "Author",
-      "",
+it("forwards relay-hosted custom emoji as emoji, while the same hash as a Markdown image still needs its upload record", async () => {
+  const url = `https://relay.example/media/${"a".repeat(64)}.gif`;
+  const emoji = setup([
+    eventDto(
+      message(author, "private-source", "Cheers :party:", 100, [
+        ["emoji", "party", url],
+      ]),
     ),
-  ).toMatch(/too long/);
-  expect(outbox.snapshot()).toEqual([]);
+  ]);
+  expect(
+    emoji.messages.forwardProblem("destination", emoji.row, "Author", ""),
+  ).toBe(undefined);
+  await emoji.outbox.ready();
+  emoji.messages.forward("destination", emoji.row, "Author", "");
+  await vi.waitFor(() => expect(emoji.writer.publish).toHaveBeenCalledOnce());
+  const event = eventDto(emoji.writer.publish.mock.calls[0]?.[0]);
+  expect(event.tags).toContainEqual(["emoji", "party", url]);
+  // Emoji never become upload records on the forward.
+  expect(event.tags.some(([name]) => name === "imeta")).toBe(false);
+  const image = setup([
+    eventDto(
+      message(author, "private-source", `![x](${url}) :party:`, 100, [
+        ["emoji", "party", url],
+      ]),
+    ),
+  ]);
+  expect(
+    image.messages.forwardProblem("destination", image.row, "Author", ""),
+  ).toMatch(/attachment that can’t be forwarded/);
 });
 
 it("omits automatic recipients and unused profile aliases from destination metadata", async () => {
@@ -451,6 +515,33 @@ it("keeps sender uploads outside snapshot ownership and drops them when flatteni
     "url https://example.org/photo.png",
     "m image/png",
   ]);
+});
+it("keeps a new note image outside a legacy text-only snapshot on re-forward", async () => {
+  const [source] = foldMessages("private-source", forwarder.pubkey, [
+    message(author, "private-source", "Plain text", 100),
+  ]);
+  assert.exists(source);
+  const { attachmentUrls: _urls, ...legacy } = snapshotMessage(
+    source,
+    "Author",
+  );
+  const h = setup([
+    eventDto(
+      message(forwarder, "destination", forwardBody(legacy, ""), 101, [
+        forwardTag(legacy),
+      ]),
+    ),
+  ]);
+  await h.outbox.ready();
+  const image = "https://example.org/mine.png";
+  h.messages.forward("third", h.row, "Forwarder", `![mine](${image})`);
+  await vi.waitFor(() => expect(h.writer.publish).toHaveBeenCalledOnce());
+  const sent = eventDto(h.writer.publish.mock.calls[0]?.[0]);
+  const [received] = foldMessages("third", recipient.pubkey, [sent]);
+  assert.exists(received);
+  expect(received.attachments.map(({ url }) => url)).toEqual([image]);
+  expect(snapshotAttachments(received)).toEqual([]);
+  expect(received.forward?.snapshot.attachmentUrls).toEqual([]);
 });
 
 it.each([
@@ -562,7 +653,7 @@ it.each([false, true])(
     const event = eventDto(writer.publish.mock.calls[0]?.[0]);
     if (!withOptions)
       expect(event.content.split("\n")[0]).toBe(
-        "hey :lets-go: :shared: and :not\\-one: snake\\_case",
+        "hey :lets-go: :shared: and :not-one: snake_case",
       );
     expect(event.tags.filter(([name]) => name === "emoji")).toEqual([
       ["emoji", "lets-go", "https://example.org/lets-go.png"],
@@ -581,17 +672,6 @@ it.each([false, true])(
   },
 );
 
-it("escapes around the emoji matcher's own ranges, including overlapping shortcodes and links", () => {
-  const emoji = [{ shortcode: "b-c", url: "https://example.org/b-c.png" }];
-  const snapshot = { ...snapshotMessage(setup().row, "Author"), content: "" };
-  const body = (note: string) =>
-    forwardBody(snapshot, note, emoji).split("\n\n")[0];
-  expect(body(":a:b-c:")).toBe(":a:b-c:");
-  expect(body("x_y :B-C: *bold*")).toBe("x\\_y :B-C: \\*bold\\*");
-  expect(body("https://example.org/:b-c: :b-c:")).toBe(
-    "https://example\\.org/:b\\-c: :b-c:",
-  );
-});
 it("checks a forward without the emoji catalog, which only a send needs", async () => {
   const { messages, row, outbox, writer } = setup(
     [original],

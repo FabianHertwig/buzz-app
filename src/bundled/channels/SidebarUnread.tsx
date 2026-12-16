@@ -38,8 +38,7 @@ export function unreadPreviews(
   const previews = new Map<string, UnreadDmPreview>();
   for (const channel of channels) {
     const identity =
-      channel.channelType === "dm" &&
-      dmIdentity(channel.participants ?? [], dmProfiles);
+      channel.channelType === "dm" && dmIdentity(channel.participants ?? []);
     if (!identity || !("face" in identity)) continue;
     const profile = dmProfiles.get(identity.face);
     previews.set(channel.id, {
@@ -288,6 +287,10 @@ export function SidebarUnread({
       resize.observe(action);
       schedulePosition();
     }
+    const indicatorTarget = (target: Node) =>
+      (target instanceof Element ? target : target.parentElement)?.closest(
+        "[data-channel-indicators]",
+      ) !== null;
     const mutations = new MutationObserver((records) => {
       if (
         records.some(
@@ -295,8 +298,12 @@ export function SidebarUnread({
         )
       )
         schedulePosition();
-      if (records.some(({ target }) => rows.contains(target))) {
-        anchor?.refresh(
+      if (
+        records.some(
+          ({ target }) => rows.contains(target) && !indicatorTarget(target),
+        )
+      ) {
+        anchor?.refreshBeforePaint(
           records.some(
             ({ attributeName, target }) =>
               attributeName === "data-moving" &&

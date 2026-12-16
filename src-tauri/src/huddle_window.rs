@@ -48,6 +48,8 @@ struct AudioDevice {
 struct Discussion {
     #[serde(default)]
     composer: Option<String>,
+    #[serde(default)]
+    community_origin: Option<String>,
     version: u64,
     history_limited: bool,
     status: String,
@@ -56,6 +58,8 @@ struct Discussion {
     sending: bool,
     sent: u64,
     has_more: bool,
+    #[serde(default)]
+    thread: Option<String>,
     rows: Vec<DiscussionRow>,
 }
 #[derive(Clone, Deserialize, Serialize)]
@@ -80,6 +84,10 @@ struct DiscussionRow {
     attachment_seams: Vec<usize>,
     #[serde(default)]
     mention_references: Vec<String>,
+    #[serde(default)]
+    reply_count: u64,
+    #[serde(default)]
+    participants: Vec<String>,
     time: u64,
     delivery: String,
 }
@@ -154,6 +162,8 @@ pub(crate) enum Action {
     Send,
     Older,
     Retry,
+    OpenThread,
+    CloseThread,
     RetryMessage,
     DiscardMessage,
     Closed,
@@ -218,6 +228,9 @@ fn require<R: tauri::Runtime>(window: &WebviewWindow<R>, label: &str) -> Result<
         Err("Wrong Huddle window".into())
     }
 }
+fn event_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 fn validate(view: &View) -> Result<()> {
     if uuid::Uuid::parse_str(&view.id).is_err()
         || view.title.len() > 4096
@@ -244,8 +257,10 @@ fn validate(view: &View) -> Result<()> {
             d.composer
                 .as_ref()
                 .is_some_and(|t| uuid::Uuid::parse_str(t).is_err())
+                || d.community_origin.as_ref().is_some_and(|o| o.len() > 2048)
                 || !matches!(d.status.as_str(), "loading" | "ready" | "error")
                 || d.error.as_ref().is_some_and(|e| e.len() > 8192)
+                || d.thread.as_ref().is_some_and(|t| !event_id(t))
                 || d.rows.len() > 200
                 || d.rows.iter().any(|r| {
                     r.id.len() > 128
@@ -260,6 +275,8 @@ fn validate(view: &View) -> Result<()> {
                         || r.text.len() > 65536
                         || r.picture.as_ref().is_some_and(|p| p.len() > 8192)
                         || r.picture_url.as_ref().is_some_and(|p| p.len() > 8192)
+                        || r.participants.len() > 64
+                        || r.participants.iter().any(|p| p.len() > 128)
                 })
         })
         || view.participants.iter().any(|p| {
@@ -599,6 +616,10 @@ pub(crate) fn huddle_window_action<R: tauri::Runtime>(
         }) {
             return Err("Invalid Huddle link".into());
         }
+    } else if matches!(action, Action::OpenThread) {
+        if text.as_ref().is_none_or(|id| !event_id(id)) {
+            return Err("Invalid Huddle thread".into());
+        }
     } else if matches!(action, Action::InputDevice | Action::OutputDevice) {
         if text.as_ref().is_none_or(|id| id.len() > 4096) {
             return Err("Invalid audio device".into());
@@ -798,6 +819,7 @@ mod tests {
         let mut presentation = view("00000000-0000-4000-8000-000000000001");
         presentation.discussion = Some(Discussion {
             composer: None,
+            community_origin: None,
             version: 1,
             history_limited: false,
             status: "ready".into(),
@@ -806,6 +828,7 @@ mod tests {
             sending: false,
             sent: 0,
             has_more: false,
+            thread: Some("ab".repeat(32)),
             rows: vec![DiscussionRow {
                 id: "same-event".into(),
                 author_id: "ab".repeat(32),
@@ -828,6 +851,8 @@ mod tests {
                 edited: false,
                 attachment_seams: vec![3],
                 mention_references: vec!["ef".repeat(32)],
+                reply_count: 2,
+                participants: vec!["cd".repeat(32)],
                 time: 1,
                 delivery: "unknown".into(),
             }],
@@ -839,6 +864,12 @@ mod tests {
         assert_eq!(row.mention_references, vec!["ef".repeat(32)]);
         assert_eq!(row.mention_names[&"cd".repeat(32)], "Taylor");
         assert_eq!(row.attachment_seams, vec![3]);
+        assert_eq!(row.reply_count, 2);
+        assert_eq!(row.participants, vec!["cd".repeat(32)]);
+        assert_eq!(
+            decoded.discussion.as_ref().unwrap().thread.as_deref(),
+            Some("ab".repeat(32).as_str())
+        );
         assert!(!row.edited);
         let host = HuddleWindow::default();
         let source = "http://buzz-media.localhost/https%3A%2F%2Frelay.example%2Fmedia%2Faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png";
@@ -872,6 +903,12 @@ mod tests {
         let restored: View = serde_json::from_value(serialized.clone()).unwrap();
         assert_eq!(serde_json::to_value(&restored).unwrap(), serialized);
         assert!(validate(&restored).is_ok());
+        let mut invalid = restored.clone();
+        invalid.discussion.as_mut().unwrap().thread = Some("AB".repeat(32));
+        assert!(validate(&invalid).is_err());
+        let mut invalid = restored.clone();
+        invalid.discussion.as_mut().unwrap().rows[0].participants = vec!["cd".repeat(32); 65];
+        assert!(validate(&invalid).is_err());
         let mut legacy = serialized.clone();
         legacy["discussion"]["rows"][0]
             .as_object_mut()

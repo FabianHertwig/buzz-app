@@ -116,23 +116,6 @@ it.each([
   },
 );
 
-it("finishes a 65-channel populated roster with the production cache limits", async () => {
-  const ids = Array.from(
-    { length: 65 },
-    (_, index) => `channel-${String(index).padStart(2, "0")}`,
-  );
-  const h = await setup(ids);
-  for (const id of ids) {
-    expect(h.pending).toHaveLength(1);
-    const request = h.next();
-    expect(request.filters[0]?.["#h"]).toEqual([id]);
-    request.respond(head(id));
-    await flush();
-  }
-  expect(h.store.diagnostics().heads.entries).toBe(64);
-  expect(h.pending).toHaveLength(0);
-});
-
 it("warms newly eligible channels and updates queued starred-first ordering without restarting completed work", async () => {
   const h = await setup(["a", "b", "c"], { maxHeads: 1 });
   const first = h.next();

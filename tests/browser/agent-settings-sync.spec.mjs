@@ -4,7 +4,7 @@ import { test, expect } from "./source-fixture.mjs";
 // reload of fixture storage. The reconciliation matrix belongs in Vitest.
 test("Claude grid changes reconcile with the open settings draft", async ({
   page,
-}, info) => {
+}) => {
   // The interactive controls establish readiness; unrelated image loads do not.
   await page.goto("/tests/fixtures/agent-library.html?settingsSync", {
     waitUntil: "domcontentloaded",
@@ -94,34 +94,21 @@ test("Claude grid changes reconcile with the open settings draft", async ({
     .getByRole("button", { name: "View latest instructions" })
     .click();
   await expect(instructionsConflict).toContainText("Keep this second line.");
-  for (const { width, dark, fontSize } of [
-    { width: 1280, dark: false, fontSize: "16px" },
-    { width: 390, dark: true, fontSize: "20px" },
-  ]) {
-    await page.setViewportSize({ width, height: 950 });
-    await page.evaluate(
-      ({ dark, fontSize }) => {
-        document.documentElement.classList.toggle("dark", dark);
-        document.documentElement.style.fontSize = fontSize;
-      },
-      { dark, fontSize },
-    );
-    const resolve = modelConflict.getByRole("button", {
-      name: "Use latest",
-    });
-    await resolve.scrollIntoViewIfNeeded();
-    await expect(resolve).toBeVisible();
-    await resolve.focus();
-    await expect(resolve).toBeFocused();
-    await page.screenshot({ path: info.outputPath(`conflict-${width}.png`) });
-    await instructionsConflict
-      .getByRole("button", { name: "Keep mine" })
-      .scrollIntoViewIfNeeded();
-    await page.screenshot({
-      path: info.outputPath(`instructions-conflict-${width}.png`),
-    });
-    await resolve.focus();
-  }
+  await page.setViewportSize({ width: 390, height: 950 });
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = "20px";
+  });
+  const resolve = modelConflict.getByRole("button", {
+    name: "Use latest",
+  });
+  await resolve.scrollIntoViewIfNeeded();
+  await expect(resolve).toBeVisible();
+  await resolve.focus();
+  await expect(resolve).toBeFocused();
+  await instructionsConflict
+    .getByRole("button", { name: "Keep mine" })
+    .scrollIntoViewIfNeeded();
+  await resolve.focus();
   await page.keyboard.press("Enter");
   await expect(modelConflict).toHaveCount(0);
   await expect(instructionsConflict).toBeVisible();

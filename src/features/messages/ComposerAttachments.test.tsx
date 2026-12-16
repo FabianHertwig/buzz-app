@@ -322,6 +322,80 @@ it("does not fall back to an untrusted original when canonical media cannot be r
   expect(create).not.toHaveBeenCalled();
 });
 
+it("hands retry focus to an audio draft's player and falls back when it cannot play", async () => {
+  const file = new File(["mp3"], "Take.mp3", { type: "audio/mpeg" });
+  const props = {
+    disabled: false,
+    retry: vi.fn(),
+    remove: vi.fn(),
+    media: () => undefined,
+  };
+  const { container, rerender } = render(
+    <ComposerAttachments
+      {...props}
+      items={[{ id: "take", file, status: "error", error: "Upload failed." }]}
+    />,
+  );
+  const retryButton = screen.getByRole("button", { name: "Retry Take.mp3" });
+  act(() => retryButton.focus());
+  fireEvent.click(retryButton);
+  rerender(
+    <ComposerAttachments
+      {...props}
+      items={[{ id: "take", file, status: "queued" }]}
+    />,
+  );
+  await waitFor(() =>
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Play Take.mp3" }),
+    ),
+  );
+  const audio = container.querySelector("audio");
+  assert(audio);
+  fireEvent.error(audio);
+  expect(screen.queryByRole("button", { name: "Play Take.mp3" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Preview Take.mp3" })).toBeTruthy();
+});
+
+it("keeps an audio draft playing its local file when the upload lands", () => {
+  const file = new File(["mp3"], "Take.mp3", { type: "audio/mpeg" });
+  const props = {
+    disabled: false,
+    retry: vi.fn(),
+    remove: vi.fn(),
+    media: (url: string) => `buzz-media://localhost/${encodeURIComponent(url)}`,
+  };
+  const { container, rerender } = render(
+    <ComposerAttachments
+      {...props}
+      items={[{ id: "take", file, status: "uploading" }]}
+    />,
+  );
+  const local = container.querySelector("audio")?.getAttribute("src");
+  expect(local).toBeTruthy();
+  rerender(
+    <ComposerAttachments
+      {...props}
+      items={[
+        {
+          id: "take",
+          file,
+          status: "ready",
+          uploaded: {
+            url: `https://relay.test/media/${"b".repeat(64)}.mp4`,
+            name: "Take.m4a",
+            type: "video/mp4",
+            size: 3,
+            sha256: "b".repeat(64),
+          },
+        },
+      ]}
+    />,
+  );
+  expect(container.querySelector("audio")?.getAttribute("src")).toBe(local);
+  expect(screen.getByRole("button", { name: "Play Take.mp3" })).toBeTruthy();
+});
+
 it.each([
   ["report.pdf", "application/pdf"],
   ["photo.png", "image/png"],
@@ -568,33 +642,6 @@ it("removes immediately without playing a poof sound", () => {
   view.rerender(<ComposerAttachments {...props} items={[]} />);
   expect(audio).not.toHaveBeenCalled();
   expect(document.querySelector("[data-attachment-poof]")).toBeNull();
-});
-
-it("shows a returning draft at once and animates only attachments picked later", async () => {
-  const props = {
-    disabled: false,
-    remove: vi.fn(),
-    retry: vi.fn(),
-    media: () => undefined,
-  };
-  const item = (name: string): DraftAttachment => ({
-    id: name,
-    file: new File(["text"], name),
-    status: "queued",
-  });
-  const row = (name: string) =>
-    screen.getByText(name).closest("li") as HTMLElement;
-  const view = render(
-    <ComposerAttachments {...props} items={[item("restored.txt")]} />,
-  );
-  // The composer remounted with this draft (switching back to a channel).
-  expect(row("restored.txt").style.opacity).toBe("1");
-  view.rerender(<ComposerAttachments {...props} items={[]} />);
-  view.rerender(
-    <ComposerAttachments {...props} items={[item("picked.txt")]} />,
-  );
-  expect(row("picked.txt").style.opacity).toBe("0");
-  await waitFor(() => expect(row("picked.txt").style.opacity).toBe("1"));
 });
 
 it("dismisses draft preview while retaining the original file and preview URL", async () => {

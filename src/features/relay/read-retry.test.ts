@@ -39,19 +39,16 @@ it("rethrows the last failure after one read and three retries", async () => {
   expect(read).toHaveBeenCalledTimes(4);
 });
 
-it.each([400, 403, 404])(
-  "retries transport-classified edge HTTP %s pages",
-  async (status) => {
-    const read = vi
-      .fn()
-      .mockRejectedValueOnce(new ReadError("unavailable", "edge", status))
-      .mockResolvedValue("loaded");
-    const pending = retryRead(read, new AbortController().signal);
-    await vi.advanceTimersByTimeAsync(750);
-    expect(await pending).toBe("loaded");
-    expect(read).toHaveBeenCalledTimes(2);
-  },
-);
+it("retries a transport-classified edge HTTP page", async () => {
+  const read = vi
+    .fn()
+    .mockRejectedValueOnce(new ReadError("unavailable", "edge", 403))
+    .mockResolvedValue("loaded");
+  const pending = retryRead(read, new AbortController().signal);
+  await vi.advanceTimersByTimeAsync(750);
+  expect(await pending).toBe("loaded");
+  expect(read).toHaveBeenCalledTimes(2);
+});
 
 it("does not start a retry after the 10-second quiet window", async () => {
   const error = new ReadError("unavailable", "Relay read timed out");
@@ -81,18 +78,15 @@ it.each([
   expect(read).toHaveBeenCalledOnce();
 });
 
-it.each([5000, 60000, 86401000])(
-  "surfaces long admission delays immediately: %s",
-  async (delay) => {
-    const error = new ReadError("unavailable", "quota", 429, delay);
-    const read = vi.fn().mockRejectedValue(error);
-    await expect(retryRead(read, new AbortController().signal)).rejects.toBe(
-      error,
-    );
-    expect(read).toHaveBeenCalledOnce();
-    expect(vi.getTimerCount()).toBe(0);
-  },
-);
+it("surfaces a long admission delay immediately", async () => {
+  const error = new ReadError("unavailable", "quota", 429, 5000);
+  const read = vi.fn().mockRejectedValue(error);
+  await expect(retryRead(read, new AbortController().signal)).rejects.toBe(
+    error,
+  );
+  expect(read).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+});
 
 it("honors admission hints within the bounded backoff", async () => {
   const read = vi

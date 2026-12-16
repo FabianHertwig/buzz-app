@@ -39,6 +39,7 @@ import { AppOverlays } from "../features/pages/AppOverlays";
 import { QuickViews } from "../features/pages/QuickViews";
 import { InterruptedNotice } from "../features/agents/InterruptedNotice";
 import { ShellNotices } from "../features/notices/ShellNotices";
+import { MissedAlertsNotice } from "../features/notifications/MissedAlertsNotice";
 import {
   Activity,
   useCallback,
@@ -52,6 +53,7 @@ import {
 } from "react";
 import type { PageNavigation } from "../features/navigation/service";
 import { registerAppShortcuts } from "./shortcuts";
+import { installComposerClickFocus } from "./focus-navigation";
 import type { AppServices } from "./services";
 import { Settings } from "./Settings";
 import { SettingsSidebar } from "./SettingsSidebar";
@@ -59,7 +61,6 @@ import { pendingManaged } from "../plugins/managed";
 import { RecoveryScreen } from "./RecoveryScreen";
 import { PageView } from "../features/pages/PageView";
 import { useAppNavigation, type PendingSettingsDeparture } from "./navigation";
-import { NavigationControls } from "./shell/NavigationControls";
 import { registerNavigationShortcuts } from "./shortcuts";
 import { AppShell } from "./shell/AppShell";
 import {
@@ -515,6 +516,7 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
           services.communities.reload();
         },
         services.shortcutBindings,
+        services.commands,
       ),
     [services, launcher.panelRef],
   );
@@ -550,6 +552,7 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
     () => registerNavigationShortcuts(services.shortcuts, services.navigation),
     [services],
   );
+  useEffect(installComposerClickFocus, []);
   const sidebarOwner = navigationOwner(route.pages, workspace.selected);
   useLayoutEffect(() => {
     if (parkedKey) return;
@@ -595,11 +598,31 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
         ]
       : []),
   ];
+  const openSettingsSection = useCallback(
+    (section: string, pluginId?: string) => {
+      void services.navigation.open({
+        version: 1,
+        kind: "settings",
+        section,
+        ...(pluginId ? { pluginId } : {}),
+        scope: selectedSettingsScope(services),
+      });
+    },
+    [services],
+  );
+  const managePlugins = useCallback(
+    () => openSettingsSection("plugins"),
+    [openSettingsSection],
+  );
   const pluginNavigation = usePluginNavigation({
     plugins,
     pages: startup === "ready" ? route.pages : noPages,
     selected: workspace.selected,
     onSelect: select,
+    managePlugins:
+      startup === "ready" || startup === "recovery" ? managePlugins : undefined,
+    managingPlugins:
+      route.target.kind === "settings" && route.target.section === "plugins",
   });
   const presentation = workspace.page
     ? pagePresentation(workspace.page)
@@ -794,15 +817,6 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
         }
       />
     );
-  const openSettingsSection = (section: string, pluginId?: string) => {
-    void services.navigation.open({
-      version: 1,
-      kind: "settings",
-      section,
-      ...(pluginId ? { pluginId } : {}),
-      scope: selectedSettingsScope(services),
-    });
-  };
   // As for pages, a timed-out reopen of the shown section keeps its editor.
   const settingsUnavailable =
     (!route.state.ingress && !!route.failure) || failedPage;
@@ -1013,13 +1027,13 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
               relay={services.relay}
               navigator={services.navigation}
               agents={services.agents}
+              commands={services.commands}
             />
           )}
           workspaceRef={setWorkspaceElement}
           sidebar={sidebar}
-          navigationControls={
-            <NavigationControls navigation={services.navigation} />
-          }
+          navigation={services.navigation}
+          navigationToolbar={services.navigationToolbar}
           onCommunitySelect={selectCommunity}
           // A scoped Settings target selects its community on the way.
           onOpenTarget={(target) => void services.navigation.open(target)}
@@ -1053,6 +1067,7 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
           pluginPins={pluginNavigation.pins}
           allPlugins={pluginNavigation.allPlugins}
           selected={workspace.selected}
+          settingsOpen={settings}
           navigationAttempt={workspace.attempt}
           onSelect={select}
           tone={presentation.tone}
@@ -1069,6 +1084,10 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
             relay={services.relay}
           />
           <InterruptedNotice agents={services.agents} />
+          <MissedAlertsNotice
+            notifications={services.notifications}
+            onOpenSettings={() => openSettingsSection("notifications")}
+          />
           <ShellNotices notices={services.notices} plugins={plugins} />
           <MediaMenuDownloadNotice />
           <CreationReview agents={services.agents} />
@@ -1232,6 +1251,7 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
                       shortcutBindings={services.shortcutBindings}
                       notifications={services.notifications}
                       updates={services.updates}
+                      installSchedule={services.installSchedule}
                       navigation={request}
                       installRequests={services.pluginInstallRequests}
                       navigationPane

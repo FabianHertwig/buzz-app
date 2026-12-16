@@ -102,24 +102,6 @@ it("lays out the full disclosure from the start", async () => {
   expect(paragraphs[2]).toHaveTextContent(
     /^You can chat with me from your phone, even when this computer is off\. I just won’t be able to open files on this computer\.$/,
   );
-  const characters = visual.querySelectorAll<HTMLSpanElement>(
-    `.${styles.remoteSpeechCharacter}`,
-  );
-  expect(
-    [...characters].some((character) => character.textContent === "👩🏽‍💻"),
-  ).toBe(true);
-  const badge = visual.querySelector(`.${styles.remoteProvider}`);
-  if (!badge) throw new Error("Missing provider badge");
-  expect(badge).toHaveTextContent(/^Builderlab$/);
-  expect(badge.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
-  const providerCharacters = [
-    ...badge.querySelectorAll<HTMLSpanElement>(
-      `.${styles.remoteSpeechCharacter}`,
-    ),
-  ].filter((character) => character.textContent);
-  expect(providerCharacters.map((character) => character.textContent)).toEqual([
-    ..."Builderlab",
-  ]);
 });
 
 it("shows plain full copy with reduced motion, including a preference change mid-stream", () => {

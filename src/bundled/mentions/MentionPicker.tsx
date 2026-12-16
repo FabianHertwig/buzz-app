@@ -1,3 +1,9 @@
+import { selectProfiles } from "../../features/relay/profile-selection";
+import type { Profile } from "../../features/relay/contracts";
+
+const noAudienceSubscribe = () => () => {};
+const emptyProfilesMap: ReadonlyMap<string, Profile> = new Map();
+const emptyAudienceProfiles = () => emptyProfilesMap;
 import { useProfileGeneration } from "../../features/relay/react";
 import { TeamMentionAvatars } from "./TeamMentionAvatars";
 import {
@@ -17,11 +23,20 @@ import {
   CheckIcon,
   RobotIcon,
 } from "../../shared/design-system/icons/index";
-import { useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useTeamMentions } from "./use-team-mentions";
 import { useMentionChoices } from "./use-mention-choices";
 import type { ComposerSession } from "../../features/messages/composer-session";
 import { withHumanMentionSelection } from "../../features/messages/mention-draft";
+import { withTeams } from "./mention-ranking";
 import {
   outsideMentionDetail,
   remoteMentionDetail,
@@ -111,6 +126,24 @@ export function MentionPicker({
     model,
     open && !disabled && !!selectTeam,
   );
+  // The closed agent menu only renders an avatar for a single recipient; when
+  // several are addressed, the composer's avatar strip follows them instead.
+  const triggerRecipient =
+    audience?.recipients.length === 1
+      ? (audience.recipients[0]?.pubkey ?? "")
+      : "";
+  const audienceSelection = useMemo(
+    () =>
+      triggerRecipient
+        ? selectProfiles(session.profiles, [triggerRecipient])
+        : undefined,
+    [session.profiles, triggerRecipient],
+  );
+  const audienceProfiles = useSyncExternalStore(
+    audienceSelection?.subscribe ?? noAudienceSubscribe,
+    audienceSelection?.snapshot ?? emptyAudienceProfiles,
+    audienceSelection?.snapshot ?? emptyAudienceProfiles,
+  );
   const parentAdmission = !!channel && channel.channelType !== "solo";
   // A DM adds the agents tagged in it; its people stay references.
   const addsAgents = directMessageAddsAgents(
@@ -173,20 +206,62 @@ export function MentionPicker({
   };
   const personKey = (pubkey: string) => `person:${pubkey}`;
   const teamKey = (id: string) => `team:${id}`;
-  // Highlight follows the installed order, including addressed-first rows.
+  type Row =
+    | { choice: (typeof candidates)[number] }
+    | { team: (typeof teams.choices)[number] };
+  const rowKey = (row: Row) =>
+    "team" in row
+      ? teamKey(row.team.id)
+      : personKey(row.choice.recipient.pubkey);
+  // Agents addressed at opening stay first while browsing the agent menu;
+  // saved teams take their ranked place among the rest.
+  let lead = 0;
+  if (audience && !search.trim())
+    while (
+      lead < candidates.length &&
+      addressed.has(candidates[lead]?.recipient.pubkey ?? "")
+    )
+      lead += 1;
+  const ranked: Row[] = [
+    ...candidates.slice(0, lead).map((choice) => ({ choice })),
+    ...withTeams(
+      candidates.slice(lead),
+      teams.choices,
+      (team) => team.name,
+      search,
+    ),
+  ];
+  // Shown rows never move for one search (README section 6): later rows,
+  // such as teams that load after the choices, are added below them.
+  // A search with no rows drops the kept order, so returning to an earlier
+  // search ranks it afresh instead of restoring that search's old rows.
+  const orderKey = JSON.stringify([lifetime, search]);
+  const [order, setOrder] = useState<{
+    session: ComposerSession;
+    key: string;
+    ids: readonly string[];
+  }>();
+  const kept =
+    order?.session === session && order.key === orderKey ? order.ids : [];
+  const keptIds = new Set(kept);
+  const ids = [...kept, ...ranked.map(rowKey).filter((id) => !keptIds.has(id))];
+  if (!ids.length) {
+    if (order) setOrder(undefined);
+  } else if (ids.length !== kept.length)
+    setOrder({ session, key: orderKey, ids });
+  const byRow = new Map(ranked.map((row) => [rowKey(row), row]));
+  const rows = ids.flatMap((id) => byRow.get(id) ?? []);
+  // Highlight follows the shown order, including addressed-first rows.
   // The highlight skips rows that cannot be chosen, as the arrow keys did.
   const highlight = useSearchHighlight({
     query: search,
     keys: disabled
       ? []
-      : [
-          ...candidates
-            .filter((choice) => !choice.disabled)
-            .map((choice) => personKey(choice.recipient.pubkey)),
-          ...teams.choices
-            .filter((team) => !team.disabled)
-            .map((team) => teamKey(team.id)),
-        ],
+      : rows
+          .filter((row) =>
+            "team" in row ? !row.team.disabled : !row.choice.disabled,
+          )
+          .map(rowKey),
     onChoose: (key) => {
       const person = candidates.find(
         (choice) => personKey(choice.recipient.pubkey) === key,
@@ -210,6 +285,42 @@ export function MentionPicker({
   // Underline with the same rule that ranks mentions.
   const matched = (label: string) =>
     search.trim() ? matchPerson(label, search)?.positions : undefined;
+  // Agent rows may still arrive: the agent list is loading, or the chooser
+  // waits on a read of it (inviting, or the hold of README section 6) that
+  // the combined status misses once native inventory is ready. Members and a
+  // roster have their own status text.
+  const agentsLoading = agents.status === "loading" || model.agentsPending;
+  const agentsFailed = agents.status === "error" || !!agents.error;
+  // No results is only known once nothing is pending and the agent read has
+  // not failed: Retry may still bring rows.
+  const empty =
+    !!members &&
+    !model.pending &&
+    !agentsLoading &&
+    !agentsFailed &&
+    !candidates.length &&
+    !teams.choices.length;
+  const teamRow = (team: (typeof teams.choices)[number]) => (
+    <NavigationItem
+      key={team.id}
+      variant="option"
+      data-mention-choice=""
+      type="button"
+      {...highlight.rowProps(teamKey(team.id))}
+      selected={highlight.active === teamKey(team.id)}
+      aria-current={false}
+      disabled={disabled || !!team.disabled}
+      label={<MatchedLabel label={team.name} positions={matched(team.name)} />}
+      icon={
+        <TeamMentionAvatars session={session} recipients={team.recipients} />
+      }
+      trailing={<span className="text-caption text-subtle">{team.detail}</span>}
+      aria-label={`${team.name} · ${team.detail}`}
+      onClick={(event) =>
+        withHumanMentionSelection(event.nativeEvent, () => chooseTeam(team))
+      }
+    />
+  );
   return (
     <PopoverRoot
       open={open && !disabled}
@@ -272,7 +383,7 @@ export function MentionPicker({
                     id: person.pubkey,
                     name: person.name,
                     src: avatarMedia(
-                      profiles.get(person.pubkey)?.picture,
+                      audienceProfiles.get(person.pubkey)?.picture,
                       session.media,
                     ),
                     shape: "squircle",
@@ -367,15 +478,15 @@ export function MentionPicker({
                 </Button>
               </>
             )}
-            {agents.status === "loading" && !candidates.length && (
+            {agentsLoading && !candidates.length && (
               <p role="status">Loading agents…</p>
             )}
-            {(agents.status === "error" || !!agents.error) && (
+            {agentsFailed && (
               <Button
                 type="button"
                 onClick={() =>
                   void session.agentChoices.refresh(
-                    !!inviteAgents || teams.includeLegacy,
+                    model.includeLegacy || teams.includeLegacy,
                   )
                 }
               >
@@ -419,8 +530,9 @@ export function MentionPicker({
               id={highlight.listId}
               {...highlight.listProps}
             >
-              {candidates.map(
-                ({
+              {rows.map((row) => {
+                if ("team" in row) return teamRow(row.team);
+                const {
                   recipient,
                   label,
                   agent,
@@ -428,147 +540,109 @@ export function MentionPicker({
                   disabled: reason,
                   otherName,
                   execution,
-                }) => {
-                  const managedBy = model.managedBy.get(recipient.pubkey);
-                  const remoteDetail = remoteMentionDetail(execution);
-                  // Each addressed agent's row shows a check; fill is only
-                  // the keyboard and pointer highlight.
-                  const addressed = !!audience?.recipients.some(
-                    (person) => person.pubkey === recipient.pubkey,
-                  );
-                  const focused =
-                    highlight.active === personKey(recipient.pubkey);
-                  return (
-                    <NavigationItem
-                      variant="option"
-                      // The exact key the row picks; its label may not show it.
-                      data-mention-choice={recipient.pubkey}
-                      type="button"
-                      key={recipient.pubkey}
-                      {...highlight.rowProps(personKey(recipient.pubkey))}
-                      selected={audience ? false : focused}
-                      highlighted={audience ? focused : false}
-                      aria-current={false}
-                      aria-pressed={audience ? addressed : undefined}
-                      disabled={disabled || !!reason}
-                      onClick={(event) =>
-                        withHumanMentionSelection(event.nativeEvent, () =>
-                          chooseRecipient(recipient),
-                        )
-                      }
-                      label={
-                        <span className="flex flex-col whitespace-normal">
-                          {/* One element, so the flex column keeps the
-                            underlined name on one line. */}
-                          <span>
-                            <MatchedLabel
-                              label={label}
-                              positions={matched(label)}
-                            />
-                            {agent && (
-                              <span
-                                aria-hidden="true"
-                                className={styles.agentMark}
-                              >
-                                <RobotIcon />
-                              </span>
-                            )}
-                            {agent && <span className="sr-only"> Agent</span>}
-                          </span>
-                          {reason && <small>{reason}</small>}
-                          {(remoteDetail ||
-                            otherName ||
-                            managedBy ||
-                            !members?.includes(recipient.pubkey)) && (
-                            <small className="text-caption text-subtle">
-                              {/* The other verified name sits beside the detail. */}
-                              {[
-                                otherName,
-                                remoteDetail,
-                                managedBy,
-                                members?.includes(recipient.pubkey)
-                                  ? undefined
-                                  : inviteAgents &&
-                                      !outsideMentionReferences(
-                                        channel,
-                                        agents.identities,
-                                        recipient.pubkey,
-                                      )
-                                    ? parentAdmission
-                                      ? "Adds to channel when you send"
-                                      : "Adds to chat when you send"
-                                    : outsideMentionDetail(
-                                        channel,
-                                        elsewhere,
-                                        agent && addsAgents,
-                                      ),
-                              ]
-                                .filter(Boolean)
-                                .join(" · ")}
-                            </small>
+                } = row.choice;
+                const managedBy = model.managedBy.get(recipient.pubkey);
+                const remoteDetail = remoteMentionDetail(execution);
+                // Each addressed agent's row shows a check; fill is only
+                // the keyboard and pointer highlight.
+                const addressed = !!audience?.recipients.some(
+                  (person) => person.pubkey === recipient.pubkey,
+                );
+                const focused =
+                  highlight.active === personKey(recipient.pubkey);
+                return (
+                  <NavigationItem
+                    variant="option"
+                    // The exact key the row picks; its label may not show it.
+                    data-mention-choice={recipient.pubkey}
+                    type="button"
+                    key={recipient.pubkey}
+                    {...highlight.rowProps(personKey(recipient.pubkey))}
+                    selected={audience ? false : focused}
+                    highlighted={audience ? focused : false}
+                    aria-current={false}
+                    aria-pressed={audience ? addressed : undefined}
+                    disabled={disabled || !!reason}
+                    onClick={(event) =>
+                      withHumanMentionSelection(event.nativeEvent, () =>
+                        chooseRecipient(recipient),
+                      )
+                    }
+                    label={
+                      <span className="flex flex-col whitespace-normal">
+                        {/* One element, so the flex column keeps the
+                          underlined name on one line. */}
+                        <span>
+                          <MatchedLabel
+                            label={label}
+                            positions={matched(label)}
+                          />
+                          {agent && (
+                            <span
+                              aria-hidden="true"
+                              className={styles.agentMark}
+                            >
+                              <RobotIcon />
+                            </span>
                           )}
+                          {agent && <span className="sr-only"> Agent</span>}
                         </span>
-                      }
-                      trailing={
-                        addressed && <CheckIcon size={16} aria-hidden="true" />
-                      }
-                      icon={
-                        <Avatar
-                          alt=""
-                          fallback={label}
-                          src={avatarMedia(
-                            profiles.get(recipient.pubkey)?.picture ??
-                              model.directory.people.find(
-                                (person) => person.pubkey === recipient.pubkey,
-                              )?.picture,
-                            session.media,
-                          )}
-                          size="large"
-                          shape={agent ? "squircle" : "circle"}
-                        />
-                      }
-                    />
-                  );
-                },
-              )}
-              {teams.choices.map((team) => (
-                <NavigationItem
-                  key={team.id}
-                  variant="option"
-                  data-mention-choice=""
-                  type="button"
-                  {...highlight.rowProps(teamKey(team.id))}
-                  selected={highlight.active === teamKey(team.id)}
-                  aria-current={false}
-                  disabled={disabled || !!team.disabled}
-                  label={
-                    <MatchedLabel
-                      label={team.name}
-                      positions={matched(team.name)}
-                    />
-                  }
-                  icon={
-                    <TeamMentionAvatars
-                      session={session}
-                      recipients={team.recipients}
-                    />
-                  }
-                  trailing={
-                    <span className="text-caption text-subtle">
-                      {team.detail}
-                    </span>
-                  }
-                  aria-label={`${team.name} · ${team.detail}`}
-                  onClick={(event) =>
-                    withHumanMentionSelection(event.nativeEvent, () =>
-                      chooseTeam(team),
-                    )
-                  }
-                />
-              ))}
-              {members && !candidates.length && !teams.choices.length && (
-                <p>No matching channel members.</p>
-              )}
+                        {reason && <small>{reason}</small>}
+                        {(remoteDetail ||
+                          otherName ||
+                          managedBy ||
+                          !members?.includes(recipient.pubkey)) && (
+                          <small className="text-caption text-subtle">
+                            {/* The other verified name sits beside the detail. */}
+                            {[
+                              otherName,
+                              remoteDetail,
+                              managedBy,
+                              members?.includes(recipient.pubkey)
+                                ? undefined
+                                : inviteAgents &&
+                                    !outsideMentionReferences(
+                                      channel,
+                                      agents.identities,
+                                      recipient.pubkey,
+                                    )
+                                  ? parentAdmission
+                                    ? "Adds to channel when you send"
+                                    : "Adds to chat when you send"
+                                  : outsideMentionDetail(
+                                      channel,
+                                      elsewhere,
+                                      agent && addsAgents,
+                                    ),
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </small>
+                        )}
+                      </span>
+                    }
+                    trailing={
+                      addressed && <CheckIcon size={16} aria-hidden="true" />
+                    }
+                    icon={
+                      <Avatar
+                        alt=""
+                        fallback={label}
+                        src={avatarMedia(
+                          profiles.get(recipient.pubkey)?.picture ??
+                            model.directory.people.find(
+                              (person) => person.pubkey === recipient.pubkey,
+                            )?.picture,
+                          session.media,
+                        )}
+                        size="large"
+                        shape={agent ? "squircle" : "circle"}
+                      />
+                    }
+                  />
+                );
+              })}
+              {empty && <p>No matching channel members.</p>}
               {audience?.named && (
                 <p className="text-caption text-subtle">
                   Your message tags{" "}

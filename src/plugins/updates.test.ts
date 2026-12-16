@@ -460,7 +460,9 @@ it("requires the managed commit and removes a candidate when its source changes"
   expect(f.imports.install).not.toHaveBeenCalled();
   f.preview.commit = "b".repeat(40);
   await updates.check(true);
-  expect(updates.snapshot()[0]?.source.commit).toBe("b".repeat(40));
+  expect(updates.snapshot()[0]?.source).toMatchObject({
+    commit: "b".repeat(40),
+  });
   f.set({
     ...config,
     catalog: {
@@ -526,7 +528,9 @@ it.each(["commit", "repository", "reference", "path"] as const)(
       ];
       await updates.check(true);
       expect(updates.snapshot()[0]?.candidate?.revision).toBe("next");
-      expect(updates.snapshot()[0]?.source[field]).toBe(changed[field]);
+      expect(updates.snapshot()[0]?.source).toMatchObject({
+        [field]: changed[field],
+      });
     } finally {
       updates.dispose();
     }
@@ -564,7 +568,7 @@ it("checks a saved Git source after its recommendation is removed", async () => 
   const updates = createPluginUpdates(f.manager, f.authorize);
   await updates.check();
   expect(updates.snapshot()[0]?.candidate?.revision).toBe("new");
-  expect(updates.snapshot()[0]?.source.commit).toBeUndefined();
+  expect(updates.snapshot()[0]?.source).not.toHaveProperty("commit");
   updates.dispose();
 });
 
@@ -634,10 +638,14 @@ it("publishes the same discovered Git update to background notices and the plugi
   }
 });
 
-it("checks saved folders under the background owner and retains their list result", async () => {
+it("checks saved folders under the background owner and offers their updates", async () => {
   const f = fixture();
   f.plugin.updateSource = { root: "/plugins/notes", path: "." };
-  const checkFolder = vi.fn(async () => ({ revision: "new" }));
+  const checkFolder = vi.fn(async () => ({
+    ...f.candidate,
+    path: ".",
+    revision: "new",
+  }));
   Object.assign(f.imports, { checkFolder });
   const updates = createPluginUpdates(f.manager, f.authorize);
   const checks = sharedPluginUpdateChecks(f.manager.imports);
@@ -648,9 +656,172 @@ it("checks saved folders under the background owner and retains their list resul
   );
   expect(f.checkGit).not.toHaveBeenCalled();
   expect(f.imports.git).not.toHaveBeenCalled();
+  // Plugins see the folder update and can queue it for the owner's review.
+  await vi.waitFor(() =>
+    expect(updates.capability.getSnapshot().candidates).toMatchObject([
+      { id: f.plugin.manifest.id, candidateRevision: "new" },
+    ]),
+  );
+  expect(updates.snapshot()[0]?.source).toEqual({
+    root: "/plugins/notes",
+    path: ".",
+  });
+  const token = updates.capability.getSnapshot().candidates[0]?.token;
+  if (!token) throw new Error("Expected a folder update token");
+  expect(updates.capability.queueUpdates([token])?.status).toBe("queued");
   await updates.check();
   expect(checkFolder).toHaveBeenCalledOnce();
   updates.dispose();
+});
+
+it.each(["no manifest opt-in", "checks turned off"])(
+  "does not check saved folders with %s, like Git installs",
+  async (kind) => {
+    const f = fixture();
+    f.plugin.updateSource = { root: "/plugins/notes", path: "." };
+    if (kind === "checks turned off") f.plugin.updateChecks = false;
+    else {
+      const { updates: _updates, ...manifest } = f.plugin.manifest;
+      f.plugin.manifest = manifest;
+    }
+    const checkFolder = vi.fn(async () => ({
+      ...f.candidate,
+      revision: "new",
+    }));
+    Object.assign(f.imports, { checkFolder });
+    const updates = createPluginUpdates(f.manager, f.authorize);
+    try {
+      await updates.capability.refresh();
+      expect(checkFolder).not.toHaveBeenCalled();
+      expect(updates.capability.getSnapshot()).toMatchObject({
+        status: "disabled",
+        candidates: [],
+      });
+    } finally {
+      updates.dispose();
+    }
+  },
+);
+
+it("answers refresh with folder results and completes folder-only checks offline", async () => {
+  const f = fixture();
+  f.plugin.updateSource = { root: "/plugins/notes", path: "." };
+  let finish!: () => void;
+  const checkFolder = vi.fn(
+    () =>
+      new Promise<typeof f.candidate>((resolve) => {
+        finish = () => resolve({ ...f.candidate, revision: "new" });
+      }),
+  );
+  Object.assign(f.imports, { checkFolder });
+  const updates = createPluginUpdates(f.manager, f.authorize, () => false);
+  try {
+    const refreshed = updates.capability.refresh();
+    await vi.waitFor(() => expect(checkFolder).toHaveBeenCalledOnce());
+    finish();
+    const snapshot = await refreshed;
+    expect(snapshot.candidates).toMatchObject([{ candidateRevision: "new" }]);
+    expect(snapshot.status).toBe("fresh");
+  } finally {
+    updates.dispose();
+  }
+});
+
+it("stops waiting on a stalled folder read after a bound", async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  f.plugin.updateSource = { root: "/plugins/notes", path: "." };
+  const checkFolder = vi.fn(() => new Promise<typeof f.candidate>(() => {}));
+  Object.assign(f.imports, { checkFolder });
+  const updates = createPluginUpdates(f.manager, f.authorize, () => false);
+  try {
+    let settled = false;
+    const refreshed = updates.capability.refresh().then((snapshot) => {
+      settled = true;
+      return snapshot;
+    });
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(checkFolder).toHaveBeenCalledOnce();
+    expect(settled).toBe(false);
+    expect(updates.folderReading()).toBe(true);
+    const listener = vi.fn();
+    const unsubscribe = updates.subscribe(listener);
+    await vi.advanceTimersByTimeAsync(1);
+    unsubscribe();
+    expect((await refreshed).status).not.toBe("checking");
+    // A hung read stops holding back update notices, and says so.
+    expect(updates.folderReading()).toBe(false);
+    expect(listener).toHaveBeenCalled();
+    // Later waits don't sit out the bound again for the same hung read.
+    let again = false;
+    void updates.folderReads().then(() => {
+      again = true;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(again).toBe(true);
+  } finally {
+    updates.dispose();
+  }
+});
+
+it("keeps a folder-only catalog fresh across hourly checks", async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  f.plugin.updateSource = { root: "/plugins/notes", path: "." };
+  const checkFolder = vi.fn(async () => ({ ...f.candidate, revision: "new" }));
+  Object.assign(f.imports, { checkFolder });
+  const updates = createPluginUpdates(f.manager, f.authorize, () => false);
+  try {
+    await updates.check();
+    await updates.folderReads();
+    expect(updates.capability.getSnapshot().status).toBe("fresh");
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    await updates.check();
+    await updates.folderReads();
+    expect(checkFolder).toHaveBeenCalledTimes(2);
+    expect(updates.capability.getSnapshot().status).toBe("fresh");
+    // Expiry still notifies when no later check runs.
+    const changed = vi.fn();
+    updates.capability.subscribe(changed);
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(changed).toHaveBeenCalled();
+    expect(updates.capability.getSnapshot().status).toBe("stale");
+  } finally {
+    updates.dispose();
+  }
+});
+
+it("waits for an in-flight folder read even after a throttled check", async () => {
+  const f = fixture();
+  f.plugin.updateSource = { root: "/plugins/notes", path: "." };
+  let finish!: () => void;
+  const checkFolder = vi.fn(
+    () =>
+      new Promise<typeof f.candidate>((resolve) => {
+        finish = () => resolve({ ...f.candidate, revision: "new" });
+      }),
+  );
+  Object.assign(f.imports, { checkFolder });
+  const updates = createPluginUpdates(f.manager, f.authorize, () => false);
+  try {
+    void updates.check();
+    await vi.waitFor(() => expect(checkFolder).toHaveBeenCalledOnce());
+    await updates.check();
+    expect(checkFolder).toHaveBeenCalledOnce();
+    let settled = false;
+    const reads = updates.folderReads().then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    finish();
+    await reads;
+    expect(updates.capability.getSnapshot().candidates).toMatchObject([
+      { candidateRevision: "new" },
+    ]);
+  } finally {
+    updates.dispose();
+  }
 });
 
 it("keeps newer explicit results when a sibling consumes an older repository snapshot", async () => {
@@ -2777,17 +2948,11 @@ it("inserts a shared result that supersedes the first automatic check", async ()
   }
 });
 
-it.each(["opt-out", "folder", "url"])(
+it.each(["opt-out", "url"])(
   "does not create background records from ineligible %s shared results",
   async (kind) => {
     const f = fixture();
     if (kind === "opt-out") f.plugin.updateChecks = false;
-    if (kind === "folder") {
-      f.plugin.updateSource = { root: "/plugins", path: "." };
-      Object.assign(f.imports, {
-        checkFolder: vi.fn(async () => ({ revision: f.plugin.revision })),
-      });
-    }
     if (kind === "url")
       f.plugin.updateSource = {
         url: "https://plugins.example.org/plugin.json",

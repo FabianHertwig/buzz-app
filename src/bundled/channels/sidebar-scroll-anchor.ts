@@ -122,6 +122,36 @@ function captureWithoutHitTest(
 }
 
 /**
+ * Coalesce requests into one call in the next animation frame, which runs
+ * before that frame's paint. A flag set by any request stays set until the call.
+ */
+function oncePerFrame(run: (flag: boolean) => void) {
+  let frame = 0;
+  let flag = false;
+  function cancel() {
+    cancelAnimationFrame(frame);
+    frame = 0;
+    const requested = flag;
+    flag = false;
+    return requested;
+  }
+  function now(next = false) {
+    run(cancel() || next);
+  }
+  return {
+    cancel,
+    now,
+    request(next = false) {
+      flag ||= next;
+      frame ||= requestAnimationFrame(() => now());
+    },
+    flush() {
+      if (frame) now();
+    },
+  };
+}
+
+/**
  * Native anchoring can lose its anchor during a keyed reorder or follow the
  * focused row as it moves. Keep a small sample of the rows the user is reading.
  */
@@ -169,8 +199,20 @@ export function sidebarScrollAnchor(
       },
       inputOptions,
     );
+  // Each refresh reads geometry and so forces a style and layout flush. Row
+  // animations can finish many times per frame, so DOM mutations share one.
+  const refreshes = oncePerFrame(refresh);
   function scrolled() {
+    // Scroll events dispatch before animation frame callbacks. Correct the
+    // pending layout change against the old baseline before taking a new one.
+    refreshes.flush();
     if (inputFrame || pointerDown) onInput();
+    capture();
+  }
+
+  /** An explicit position replaces any correction against the old baseline. */
+  function rebase() {
+    refreshes.cancel();
     capture();
   }
 
@@ -233,6 +275,10 @@ export function sidebarScrollAnchor(
   }
 
   function refresh(slideSettled = false) {
+    // At scrollTop === 0 with no captured anchors, DOM mutations cannot drift
+    // content above the viewport; reading viewport.scrollTop synchronously
+    // inside MutationObserver would force a full sidebar style+layout flush.
+    if (!anchors.length && scrollTop <= 0) return;
     const current = viewport.scrollTop;
     // A browser can move the scrollport during the DOM commit. Treat that
     // move as drift only when layout changed and no input is in flight.
@@ -296,8 +342,15 @@ export function sidebarScrollAnchor(
 
   function dispose() {
     cancelAnimationFrame(inputFrame);
+    refreshes.cancel();
     events.abort();
   }
 
-  return { capture, scrolled, refresh, dispose };
+  return {
+    capture: rebase,
+    scrolled,
+    refresh: refreshes.now,
+    refreshBeforePaint: refreshes.request,
+    dispose,
+  };
 }

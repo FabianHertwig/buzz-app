@@ -34,7 +34,7 @@ import {
 } from "../../shared/design-system/ui/Menu";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import { communityDestination } from "./destination";
-import { communityName } from "./names";
+import { communityAddress } from "./names";
 import type { Membership } from "./service";
 import styles from "./Communities.module.css";
 import { writeClipboardText } from "../../shared/clipboard";
@@ -54,21 +54,29 @@ export type CommunitySession = {
 
 const noSubscription = () => () => {};
 
-/** Marks every conversation read and reports the outcome in a toast. Shared by
- * the menu item and the Shift+Escape shortcut. */
+/** Marks every conversation read, or only `channelIds`, and reports the
+ * outcome in a toast. Shared by the menu items and the Shift+Escape shortcut. */
 export function markAllRead(
   unread: Pick<UnreadCapability, "markAllChannelsRead">,
   notify: ReturnType<typeof useToastNotification>,
+  channelIds?: ReadonlySet<string>,
 ) {
-  return unread.markAllChannelsRead().then(
+  return unread.markAllChannelsRead(channelIds).then(
     () => notify("Marked all as read.", "success"),
-    () => notify("Couldn’t mark everything as read.", "error"),
+    () =>
+      notify(
+        channelIds
+          ? "Couldn’t mark these as read."
+          : "Couldn’t mark everything as read.",
+        "error",
+      ),
   );
 }
 
 /** One picker row and its context menu. Selection stays with the picker. */
 export function CommunityPickerItem({
   membership,
+  label: name,
   index,
   move,
   icon,
@@ -84,6 +92,8 @@ export function CommunityPickerItem({
   onLeave,
 }: {
   membership: Membership;
+  /** The switcher's name for this row, settled against the other rows. */
+  label: string;
   /** Its place among the communities, for the side a drop lands on. */
   index: number;
   /** The keyboard path for a drag; absent when there is nothing to reorder. */
@@ -158,8 +168,9 @@ export function CommunityPickerItem({
     },
   });
   const notify = useToastNotification();
-  const name = communityName(membership);
   const origin = communityDestination(membership.id).url;
+  // The system tooltip spells out the address a cut-off row hides.
+  const address = communityAddress(membership.id);
   const scope = viewer ? { viewer, communityOrigin: origin } : undefined;
   /** Both entry points open here, so the roster refresh runs for each. */
   const openMenu = (anchor?: HTMLElement) => {
@@ -223,7 +234,7 @@ export function CommunityPickerItem({
             button.current = node;
           }}
           label={name}
-          title={`${name} — ${origin}`}
+          title={name === address ? address : `${name} — ${address}`}
           aria-label={`Switch to ${name}${unread ? unreadLabel(unread) : ""}`}
           aria-current={selected ? "true" : undefined}
           selected={selected}
@@ -267,9 +278,15 @@ export function CommunityPickerItem({
         }}
       >
         <MarkAllReadItem
-          name={name}
-          selected={selected}
-          session={session}
+          unread={session?.unread}
+          // Read state is session-bound and validated against the relay
+          // snapshot, so an inactive community is marked only through the
+          // session its unread came from.
+          unavailable={
+            selected
+              ? `Waiting for ${name} to connect.`
+              : `Open ${name} to mark it as read.`
+          }
           notify={notify}
         />
         {move && (
@@ -355,19 +372,20 @@ function UnreadBadge({ unread }: { unread: CommunityUnread }) {
 }
 
 /** Mounted only while the menu is open, so the read-state subscription is too. */
-function MarkAllReadItem({
-  name,
-  selected,
-  session,
+export function MarkAllReadItem({
+  unread,
+  unavailable,
+  channelIds,
   notify,
 }: {
-  name: string;
-  selected: boolean;
-  session: CommunitySession | undefined;
+  unread: CommunitySession["unread"] | undefined;
+  /** Why there is no `unread` to mark through yet. */
+  unavailable?: string;
+  /** Only these conversations; every one when absent. */
+  channelIds?: ReadonlySet<string>;
   notify: ReturnType<typeof useToastNotification>;
 }) {
   const noteId = useId();
-  const unread = session?.unread;
   const subscribe = useCallback(
     (listener: () => void) =>
       unread ? unread.subscribeSync(listener) : noSubscription(),
@@ -378,12 +396,8 @@ function MarkAllReadItem({
     () => unread?.sync().capability,
     () => unread?.sync().capability,
   );
-  // Read state is session-bound and validated against the relay snapshot, so an
-  // inactive community is marked only through the session its unread came from.
   const reason = !unread
-    ? selected
-      ? `Waiting for ${name} to connect.`
-      : `Open ${name} to mark it as read.`
+    ? unavailable
     : capability !== "frontier-sync"
       ? "Read state can’t sync on this connection."
       : undefined;
@@ -394,7 +408,7 @@ function MarkAllReadItem({
         aria-describedby={reason ? noteId : undefined}
         onClick={() => {
           if (!unread || reason) return;
-          void markAllRead(unread, notify);
+          void markAllRead(unread, notify, channelIds);
         }}
       >
         <MenuIcon>

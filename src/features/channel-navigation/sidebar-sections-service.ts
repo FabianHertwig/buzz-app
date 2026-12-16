@@ -61,6 +61,16 @@ export type SidebarCardRowProps = Readonly<{
   destination: OpenTarget;
 }>;
 
+/**
+ * An item a card puts in its header's More actions menu. It describes the
+ * item; Buzz draws it as one of its own menu items.
+ */
+export type SidebarCardMenuAction = Readonly<{
+  id: string;
+  label: string;
+  onSelect: () => void | Promise<void>;
+}>;
+
 /** What the host passes a card's body. */
 export type SidebarCardBodyProps = Readonly<{
   /** What this sidebar has open; a conversation may name a message or thread. */
@@ -71,6 +81,12 @@ export type SidebarCardBodyProps = Readonly<{
   active: () => boolean;
   /** The host's sidebar row, so a card's rows match every other card's. */
   Row: ComponentType<SidebarCardRowProps>;
+  /**
+   * Replace the items this body shows in its card header's More actions menu;
+   * pass `[]` to remove them. Absent on a card without a header and on older
+   * hosts (check `sidebarSections.cardMenuActions === true`).
+   */
+  setMenuActions?: (actions: readonly SidebarCardMenuAction[]) => void;
 }>;
 
 /**
@@ -85,6 +101,11 @@ export type SidebarCardBodyProps = Readonly<{
  * to collapse it with and no header actions. The title still names the card
  * to assistive technology and wherever the host lists it, and the card is
  * dragged by its body.
+ *
+ * With `padding: false` the body sits flush against the card's rounded edges
+ * instead of inside the host's default padding. On a headerless card all four
+ * sides bleed to the edge; on a titled card the host's header keeps its
+ * standard padding and the body bleeds to the left, right and bottom edges.
  */
 export type SidebarCardContribution =
   | Readonly<{
@@ -95,6 +116,8 @@ export type SidebarCardContribution =
       actions?: readonly SidebarSectionAction[];
       /** False draws no title row. Absent on older hosts, which draw one. */
       header?: false;
+      /** False removes host frame padding so the body sits flush against the card's rounded edges. Absent on older hosts, which draw default padding. */
+      padding?: false;
       component: ComponentType<SidebarCardBodyProps>;
       soloRegion?: never;
     }>
@@ -107,6 +130,7 @@ export type SidebarCardContribution =
       soloRegion: SoloRegionHandle;
       actions?: never;
       header?: never;
+      padding?: never;
       component?: never;
     }>;
 
@@ -129,6 +153,8 @@ export type SidebarSections = Readonly<{
   registerCard?: (card: SidebarCardContribution) => void;
   /** `registerCard` accepts `{ soloRegion }` for a plugin's own Solo region handle. */
   soloRegionCards?: true;
+  /** A card body gets `setMenuActions` for its header's More actions menu. */
+  cardMenuActions?: true;
   registerContext?: (context: SidebarContext) => void;
   contextSnapshot?: () => readonly RegisteredSidebarContext[];
   contextSubscribe?: (listener: () => void) => () => void;
@@ -175,6 +201,32 @@ function validActions(actions: unknown) {
   );
 }
 
+/** Throws unless `actions` is a dense list of menu items with unique ids. */
+export function checkCardMenuActions(
+  actions: unknown,
+): asserts actions is readonly SidebarCardMenuAction[] {
+  const ids = new Set<string>();
+  if (!Array.isArray(actions)) throw invalidMenuActions();
+  // Index every slot: `every` would skip a sparse array's holes.
+  for (let index = 0; index < actions.length; index++) {
+    const action = actions[index] as SidebarCardMenuAction | undefined;
+    if (
+      !action ||
+      typeof action.id !== "string" ||
+      !idPattern.test(action.id) ||
+      ids.has(action.id) ||
+      typeof action.label !== "string" ||
+      !action.label.trim() ||
+      typeof action.onSelect !== "function"
+    )
+      throw invalidMenuActions();
+    ids.add(action.id);
+  }
+}
+
+const invalidMenuActions = () =>
+  new Error("Sidebar card menu actions need unique ids, labels and onSelect");
+
 export class SidebarSectionsService extends Service implements SidebarSections {
   private readonly cards;
   private readonly hostedRegions = new Set<object>();
@@ -182,6 +234,7 @@ export class SidebarSectionsService extends Service implements SidebarSections {
   private readonly contexts;
   readonly version = 1 as const;
   readonly soloRegionCards = true as const;
+  readonly cardMenuActions = true as const;
 
   constructor(ctx: Context) {
     super(ctx, "sidebarSections");
@@ -244,10 +297,11 @@ export class SidebarSectionsService extends Service implements SidebarSections {
       if (
         card.component !== undefined ||
         card.actions !== undefined ||
-        card.header !== undefined
+        card.header !== undefined ||
+        card.padding !== undefined
       )
         throw new Error(
-          "A Solo region sidebar card cannot also set component, actions or header",
+          "A Solo region sidebar card cannot also set component, actions, header or padding",
         );
       const token = soloRegionHandleToken(card.soloRegion);
       if (!token)
@@ -286,6 +340,8 @@ export class SidebarSectionsService extends Service implements SidebarSections {
       throw new Error("A sidebar card needs an id, title and component");
     if (card.header !== undefined && card.header !== false)
       throw new Error("A sidebar card's header must be false or left out");
+    if (card.padding !== undefined && card.padding !== false)
+      throw new Error("A sidebar card's padding must be false or left out");
     if (card.header === false && card.actions?.length)
       throw new Error("A sidebar card without a header has no header actions");
     this.cards.register(this.ctx, card);

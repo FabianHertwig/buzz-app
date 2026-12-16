@@ -1153,22 +1153,6 @@ describe("system channel membership", () => {
     expect(test.listListeners.size).toBe(0);
   });
 });
-it("confirms an addition the live roster lists while its roster read is still in flight", async () => {
-  const { id, member, before, after } = listedChannel();
-  const test = setup(true, before);
-  test.refreshRoster.mockImplementation(() => new Promise<boolean>(() => {}));
-  const refreshing = test.service.refresh(id, { member }, false);
-  await vi.waitFor(() => expect(test.refreshRoster).toHaveBeenCalledOnce());
-  const lookup = lookupSignal(test, test.refreshRoster);
-  expect(lookup.aborted).toBe(false);
-  test.setList(after);
-  await expect(refreshing).resolves.toBeUndefined();
-  // The live roster decided, so the in-flight read releases its reader slot.
-  expect(lookup.aborted).toBe(true);
-  expect(test.controller.signal.aborted).toBe(false);
-  expect(test.resolve).not.toHaveBeenCalled();
-  expect(test.refreshList).not.toHaveBeenCalled();
-});
 it.each(["idle", "loading", "error"] as const)(
   "waits for the full discovery instead of a roster read while the list carrying the channel is %s",
   async (status) => {

@@ -49,8 +49,11 @@
   bottom: 0;
   transform: translateY(50%);
 }
+/* The row's button fills it without a percentage width, which would be
+   circular inside a list that sizes from its rows. */
 .item > button {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
 }
 .dragOverlay {
   @apply text-body-sm;

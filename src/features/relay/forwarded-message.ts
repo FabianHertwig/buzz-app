@@ -4,12 +4,7 @@ import {
 } from "../messages/profile-mentions";
 import { profileKey } from "../profiles/target";
 import type { ChannelMessage, Profile } from "./contracts";
-import {
-  emojiMatches,
-  linkPart,
-  messageParts,
-  type CustomEmoji,
-} from "./emoji";
+import type { CustomEmoji } from "./emoji";
 import { workflowLabel } from "./workflow-attribution";
 import type { EventData } from "./events";
 
@@ -39,6 +34,9 @@ export function snapshotMessage(
     const { edited: _edited, ...unedited } = row;
     return {
       ...snapshot,
+      // Pin legacy ownership so media from the new note stays the sender's.
+      attachmentUrls:
+        snapshot.attachmentUrls ?? row.attachments.map(({ url }) => url),
       mentionLabels: displayedMentionLabels(
         {
           ...unedited,
@@ -112,32 +110,8 @@ export function forwardQuote(snapshot: ForwardSnapshot): string {
     .map((line) => `> ${line}`)
     .join("\n")}`;
 }
-/** The note as literal text, except the `:shortcode:` ranges the emoji
- * matcher finds for the custom emoji it carries tags for, outside links. */
-function literalNote(note: string, emoji: readonly CustomEmoji[]): string {
-  if (!emoji.length) return literal(note);
-  return messageParts(note)
-    .map((part) => {
-      if (linkPart(part)) return literal(part);
-      let result = "";
-      let end = 0;
-      for (const match of emojiMatches(part, emoji)) {
-        result += literal(part.slice(end, match.start));
-        result += part.slice(match.start, match.end);
-        end = match.end;
-      }
-      return result + literal(part.slice(end));
-    })
-    .join("");
-}
-export function forwardBody(
-  snapshot: ForwardSnapshot,
-  note: string,
-  emoji: readonly CustomEmoji[] = [],
-): string {
-  return [literalNote(note.trim(), emoji), forwardQuote(snapshot)]
-    .filter(Boolean)
-    .join("\n\n");
+export function forwardBody(snapshot: ForwardSnapshot, note: string): string {
+  return [note.trim(), forwardQuote(snapshot)].filter(Boolean).join("\n\n");
 }
 export function forwardTag(snapshot: ForwardSnapshot): string[] {
   return [FORWARD_TAG, "1", JSON.stringify(snapshot)];
@@ -227,7 +201,22 @@ export function readForward(
       createdAt: value.createdAt,
       content: value.content,
       ...(value.attachmentUrls ? { attachmentUrls: value.attachmentUrls } : {}),
-      mentionLabels: value.mentionLabels,
+      // A copy's names are the ones that bound; it can't claim verification.
+      mentionLabels: value.mentionLabels?.map(
+        ({
+          id,
+          names,
+          handle,
+        }: {
+          id: string;
+          names: string[];
+          handle?: string;
+        }) => ({
+          id,
+          names,
+          ...(handle ? { handle } : {}),
+        }),
+      ),
       emoji: value.emoji,
       ...(value.workflow ? { workflow: true } : {}),
     };

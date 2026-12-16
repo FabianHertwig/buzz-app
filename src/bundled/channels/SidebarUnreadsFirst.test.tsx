@@ -48,3 +48,15 @@ it("holds the open conversation after it's read, until it's muted", () => {
   rerender({ muted: ["a"] });
   expect([...result.current]).toEqual(["b"]);
 });
+
+it("keeps the open conversation in place when a message arrives in it", () => {
+  const store = unreadStore();
+  store.set(["b"]);
+  const { result } = renderHook(() =>
+    useWaitingChannels(store.unread, [], "a"),
+  );
+  expect([...result.current]).toEqual(["b"]);
+  // A message in the open conversation, before it's read, doesn't lift it.
+  act(() => store.set(["a", "b"]));
+  expect([...result.current]).toEqual(["b"]);
+});

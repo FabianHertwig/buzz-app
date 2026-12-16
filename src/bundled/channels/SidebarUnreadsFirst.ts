@@ -1,4 +1,4 @@
-import { useMemo, useRef, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useRef, useSyncExternalStore } from "react";
 import { needsYouChannels } from "../../features/relay/inbox";
 import type { RelaySession } from "../../features/relay/session";
 import {
@@ -10,6 +10,13 @@ import {
 
 const unreadsFirstKey = "sidebar:unreads-first";
 const noSubscription = () => () => {};
+const EMPTY_SET: ReadonlySet<string> = new Set();
+
+function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>) {
+  if (a.size !== b.size) return false;
+  for (const id of a) if (!b.has(id)) return false;
+  return true;
+}
 
 /** Cards where unreads stay in place; every other card shows them first. */
 function savedOff(scope: string): Record<string, false> {
@@ -28,10 +35,16 @@ function savedOff(scope: string): Record<string, false> {
  * its height and display. On unless turned off; without a scope, always on.
  */
 export function useSidebarUnreadsFirst(scope: string | undefined) {
-  const revision = useSyncExternalStore(
-    scope ? (change) => subscribeView(scope, change) : noSubscription,
-    () => (scope ? viewRevision(scope, unreadsFirstKey) : undefined),
+  const subscribe = useCallback(
+    (change: () => void) =>
+      scope ? subscribeView(scope, change, unreadsFirstKey) : noSubscription(),
+    [scope],
   );
+  const get = useCallback(
+    () => (scope ? viewRevision(scope, unreadsFirstKey) : undefined),
+    [scope],
+  );
+  const revision = useSyncExternalStore(subscribe, get, get);
   return useMemo(() => {
     const off = scope && revision ? savedOff(scope) : {};
     return (card: string) => off[card] !== false;
@@ -66,32 +79,57 @@ export function unreadsFirst<T>(
 }
 
 /**
- * Unmuted conversations that need you (see `needsYou`). The one you open stays
- * in the set until you leave it, so reading it doesn't pull it out from under
- * you.
+ * Unmuted conversations that need you (see `needsYou`). The one you open keeps
+ * its place until you leave it: reading it doesn't pull it out from under you,
+ * and a message arriving in it doesn't pull it to the top.
  */
 export function useWaitingChannels(
   unread: RelaySession["unread"],
   muted: readonly string[] | undefined,
   open: string | undefined,
 ) {
-  const inbox = useSyncExternalStore(
-    unread.subscribeInbox,
-    () => unread.inbox(),
-    () => unread.inbox(),
-  );
   const held = useRef<{ open: string | undefined; held: boolean }>({
     open: undefined,
     held: false,
   });
-  return useMemo(() => {
-    const quiet = new Set(muted ?? []);
-    const waiting = new Set(
-      [...needsYouChannels(inbox)].filter((id) => !quiet.has(id)),
-    );
-    if (held.current.open !== open)
-      held.current = { open, held: !!open && waiting.has(open) };
-    if (open && held.current.held && !quiet.has(open)) waiting.add(open);
-    return waiting;
-  }, [inbox, muted, open]);
+  const cache = useRef<{
+    inbox: ReturnType<RelaySession["unread"]["inbox"]> | undefined;
+    muted: readonly string[] | undefined;
+    open: string | undefined;
+    set: ReadonlySet<string>;
+  }>({
+    inbox: undefined,
+    muted: undefined,
+    open: undefined,
+    set: EMPTY_SET,
+  });
+  const getSnapshot = useCallback(() => {
+    const inbox = unread.inbox();
+    const prev = cache.current;
+    if (prev.inbox === inbox && prev.muted === muted && prev.open === open) {
+      return prev.set;
+    }
+    const raw = needsYouChannels(inbox);
+    let waiting: Set<string> | ReadonlySet<string>;
+    if (
+      !raw.size &&
+      !(open && held.current.open === open && held.current.held)
+    ) {
+      if (held.current.open !== open) held.current = { open, held: false };
+      waiting = EMPTY_SET;
+    } else {
+      const quiet = muted?.length ? new Set(muted) : undefined;
+      const next = new Set<string>();
+      for (const id of raw) if (!quiet?.has(id)) next.add(id);
+      if (held.current.open !== open)
+        held.current = { open, held: !!open && next.has(open) };
+      if (open && held.current.held && !quiet?.has(open)) next.add(open);
+      else if (open) next.delete(open);
+      waiting = next.size ? next : EMPTY_SET;
+    }
+    const stable = sameSet(prev.set, waiting) ? prev.set : waiting;
+    cache.current = { inbox, muted, open, set: stable };
+    return stable;
+  }, [unread, muted, open]);
+  return useSyncExternalStore(unread.subscribeInbox, getSnapshot, getSnapshot);
 }

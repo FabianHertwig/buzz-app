@@ -40,7 +40,6 @@ test("an author removes one link preview with a single edit that does not mark t
   expect(saved.content).toBe(`Tracker <${first}> and ${second}`);
   expect(saved.tags).toContainEqual(["e", message.id]);
   await expect(row).not.toContainText("(edited)");
-  await row.screenshot({ path: test.info().outputPath("dismissed.png") });
 
   // Control: an ordinary edit of the same row does draw the mark.
   const composer = page.getByRole("textbox", {
@@ -61,6 +60,31 @@ test("an author removes one link preview with a single edit that does not mark t
   await page.getByRole("button", { name: "Save changes" }).click();
   await expect(row).toContainText("(edited)");
   await expect.poll(() => edits(app).length).toBe(2);
+});
+
+test("an author removes a labeled link's preview and keeps its label", async ({
+  page,
+  app,
+}) => {
+  await open(page, app);
+  const message = app.append(
+    "primary",
+    "alpha",
+    `See [the first issue](${first})`,
+  );
+  const row = rowOf(page, message);
+  await signIn(page);
+
+  await expect(row.locator("[data-tracker-card]")).toHaveCount(1);
+  await row.getByRole("button", { name: "Remove preview" }).click();
+
+  await expect(row.locator("[data-tracker-card]")).toHaveCount(0);
+  await expect.poll(() => edits(app).length).toBe(1);
+  expect(edits(app)[0].event.content).toBe(`See [the first issue](<${first}>)`);
+  await expect(
+    row.getByRole("link", { name: "the first issue", exact: true }),
+  ).toBeVisible();
+  await expect(row).not.toContainText("(edited)");
 });
 
 test("a message stored with one link in angle brackets draws one card after a reload", async ({

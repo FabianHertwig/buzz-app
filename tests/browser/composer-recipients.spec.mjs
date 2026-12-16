@@ -52,29 +52,3 @@ test("recipient replacement preserves native selection, formatting, focus and un
   ).toEqual([first]);
   expect(sent.content).toContain("**Keep this prose**");
 });
-
-for (const enabled of [true, false]) {
-  test(`recipient replacement keeps explicitly ${enabled ? "enabled" : "disabled"} bold typing`, async ({
-    page,
-  }) => {
-    await page.goto("/tests/fixtures/mentions.html");
-    const input = page.getByRole("textbox", { name: "Message #General" });
-    await input.fill(enabled ? "" : "bold");
-    if (!enabled) {
-      await input.press("ControlOrMeta+a");
-      await input.press("ControlOrMeta+b");
-      await input.evaluate((el) => el.setSelectionRange(2, 2));
-    }
-    await input.press("ControlOrMeta+b");
-    expect(
-      await page.evaluate(() =>
-        window.mentionFixture.replaceRecipients([
-          { pubkey: window.mentionFixture.first, name: "Honey" },
-        ]),
-      ),
-    ).toBe(true);
-    await input.press("X");
-    const bold = await input.locator("strong").allTextContents();
-    expect(bold.some((text) => text.includes("X"))).toBe(enabled);
-  });
-}

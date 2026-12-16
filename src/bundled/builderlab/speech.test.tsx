@@ -72,7 +72,7 @@ it("needs a sign-in, then sends the offer with it", async () => {
   expect(native).toHaveBeenCalledWith(request, session.credential());
 });
 
-it("sends a requested call length and returns the cap Builderlab granted", async () => {
+it("sends a requested call length and delay and returns the cap Builderlab granted", async () => {
   const session = createTestSession(async () => credential("first"));
   const native = vi.fn<BuilderlabSpeechConnect>(async () => ({
     outcome: "answered",
@@ -81,7 +81,7 @@ it("sends a requested call length and returns the cap Builderlab granted", async
   }));
   const provider = builderlabSpeechProvider(session, true, native);
   await session.signIn();
-  const long = { ...request, maxSeconds: 3_600 };
+  const long = { ...request, maxSeconds: 3_600, delay: "high" as const };
   await expect(provider.connect(long, { signal })).resolves.toEqual({
     outcome: "answered",
     sdp: "v=0 answer",
@@ -111,6 +111,32 @@ it("sends nothing unless the account may use transcription", async () => {
     reason: "unauthorized",
   });
   expect(native).not.toHaveBeenCalled();
+});
+
+it("is unavailable with a device-bound sign-in", async () => {
+  const h = federatedFixture();
+  h.publish({ deviceBound: true });
+  h.request.mockResolvedValueOnce({
+    status: 200,
+    headers: {},
+    body: JSON.stringify({
+      subject: "user",
+      email: "a@example.com",
+      capabilities: { can_use_hosted_transcription: true },
+    }),
+  });
+  const session = createNativeSession(h.service);
+  await session.signIn();
+  await expect.poll(() => session.snapshot().status).toBe("signed-in");
+  const native = vi.fn<BuilderlabSpeechConnect>();
+  const provider = builderlabSpeechProvider(session, true, native);
+  expect(provider.status()).toBe("needs-setup");
+  await expect(provider.connect(request, { signal })).resolves.toEqual({
+    outcome: "failed",
+    reason: "unavailable",
+  });
+  expect(native).not.toHaveBeenCalled();
+  session.dispose();
 });
 
 it("passes native failures through and refuses unknown replies", async () => {

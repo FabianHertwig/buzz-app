@@ -179,6 +179,11 @@ list instead with `ctx.agents.gatewayHarnesses(source)`.
 **When it can't.**
 - While an access check is pending, a turn waits up to 5 seconds, then fails
   and asks the user to try again.
+- A goose turn whose route changes before its gateway connection opens, as it
+  does during a reload, waits for the reload (up to 10 seconds) and the new
+  access check (up to 5 seconds), then opens at the new route if it still lists
+  goose for the same identity. A route that keeps changing fails the turn after
+  two tries.
 - A 401 or 403, from the check or from inference, fails the turn and asks the
   user to sign in again. It never falls back, and it holds until a check
   succeeds or the identity, community or relay session changes.
@@ -237,6 +242,33 @@ Unset, the create form has no Automatic option.
 - On a config channel the mark syncs as `"preset": "recommended"` beside
   `settings` in the agent's settings revision (kind 45010), with a matching
   `["preset", "recommended"]` tag. Older versions keep it when they edit.
+
+### MCP servers
+
+An agent's own MCP servers sync as `mcpServers` in its settings revision
+(kind 45010):
+
+```json
+{ "servers": [...], "enabledInherited": ["<name>"] }
+```
+
+Each server is `{ "name", "enabled", "slot", "transport": "stdio", "command",
+"args", "env" }` or `{ "name", "enabled", "slot", "transport": "http", "url",
+"headers" }`, where `env` and `headers` list variable names only. `slot` is 16
+hex digits; a device keeps the values under
+`BUZZMCP_<SLOT>_<hex of the name>` in its credential store, and they never
+sync. Each slot's values are their own credential store item, and a small
+index item lists the agent's slots, so sign-out can find and erase them all.
+`enabledInherited` names the servers from the harness's own config that the
+owner turned on; the rest stay off, so an empty or missing list starts none.
+
+Any member of the agent's config channel, the agent included, can publish its
+settings. So a device starts the list only from a revision the agent's owner
+published; from anyone else's, the agent starts with no servers of its own and
+none of the harness's own servers either, and its MCP servers section says
+why. The
+owner's own saves never carry such a list forward: a save, a channel reseed or
+a History revert over another member's revision drops it.
 
 A bundled plugin can replace the setup per launch with
 `ctx.agents.recommend(source)`, for example per team. Buzz waits up to five

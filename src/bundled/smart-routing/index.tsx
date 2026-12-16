@@ -978,10 +978,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
 
   function isUndelivered(entry: Entry) {
     return Boolean(
-      entry.wake &&
-        !["delivered", "waking", "retrying", "dropped: watched"].includes(
-          entry.wake,
-        ),
+      entry.wake && !["delivered", "waking", "retrying"].includes(entry.wake),
     );
   }
 

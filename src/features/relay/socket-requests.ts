@@ -6,6 +6,7 @@ import {
   MAX_EVENT_BYTES as CATALOG_EVENT_BYTES,
 } from "../agents/catalog-envelope.ts";
 import { CANVAS_FRAME_BYTES } from "../channel-templates/canvas-limits.ts";
+import { ARTIFACT_MAX_FRAME_BYTES } from "./artifact-event-limits.ts";
 import { ARTIFACT_REVISION_KIND } from "./artifact-sync-filter.ts";
 
 /** False means proven non-delivery, not merely a negative or missing OK.
@@ -24,6 +25,8 @@ export class SocketRequestError extends Error {
 type Publication = {
   event: VerifiedEvent;
   sent: boolean;
+  /** Checked at dispatch: false holds the publication queued. */
+  ready?: (() => boolean) | undefined;
   finish(receipt?: string, error?: Error): void;
 };
 /** Correlation only. The live owner supplies auth, socket, cooldown and recovery;
@@ -31,7 +34,11 @@ type Publication = {
 export function createSocketPublications(wake: () => void) {
   const pending = new Map<string, Publication>();
   return {
-    async publish(input: VerifiedEvent, signal: AbortSignal): Promise<string> {
+    async publish(
+      input: VerifiedEvent,
+      signal: AbortSignal,
+      ready?: () => boolean,
+    ): Promise<string> {
       if (signal.aborted)
         throw new SocketRequestError("Publication cancelled", false);
       const event = eventDto(input);
@@ -39,13 +46,15 @@ export function createSocketPublications(wake: () => void) {
         throw new SocketRequestError("Publication already in flight", false);
       if (pending.size >= (event.kind === ARTIFACT_REVISION_KIND ? 30 : 32))
         throw new SocketRequestError("Publication capacity reached", false);
-      // NIP-AP catalog and Canvas events may exceed the ordinary frame, up
-      // to their own bounds within the relay's default frame limit.
-      const frame = isCatalogKind(event.kind)
-        ? CATALOG_EVENT_BYTES
-        : event.kind === 40100
-          ? CANVAS_FRAME_BYTES
-          : 65536;
+      // Large record kinds have their own bounds within the relay frame limit.
+      const frame =
+        event.kind === ARTIFACT_REVISION_KIND
+          ? ARTIFACT_MAX_FRAME_BYTES
+          : isCatalogKind(event.kind)
+            ? CATALOG_EVENT_BYTES
+            : event.kind === 40100
+              ? CANVAS_FRAME_BYTES
+              : 65536;
       if (
         new TextEncoder().encode(JSON.stringify(["EVENT", event])).length >
         frame
@@ -69,6 +78,7 @@ export function createSocketPublications(wake: () => void) {
         const job: Publication = {
           event,
           sent: false,
+          ready,
           finish(receipt, error) {
             if (pending.get(event.id) !== job) return;
             pending.delete(event.id);
@@ -85,7 +95,9 @@ export function createSocketPublications(wake: () => void) {
       });
     },
     next() {
-      const jobs = [...pending.values()];
+      const jobs = [...pending.values()].filter(
+        (job) => job.sent || !job.ready || job.ready(),
+      );
       const sent = jobs.filter((job) => job.sent);
       if (sent.length >= 3) return;
       // Keep one in-flight slot available for conversation events under artifact load.

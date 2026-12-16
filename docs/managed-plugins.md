@@ -120,6 +120,11 @@ it hashes to `sha256`, so publish each version at its own URL.
 Unknown fields are errors. A broken file recommends nothing; a broken entry is skipped
 while the rest apply. Both show their reason in Settings → Plugins.
 
+A build that bundles an organization plugin (`src/bundled/org.json`) quietly skips entries
+for that plugin and for the ids its `replaces` lists, so one policy can keep serving older
+builds while newer ones bundle the plugin. On those builds, an installed copy under one of
+those ids gives way to the bundled plugin, which keeps its on/off choice.
+
 ### Version 2: automatic installs and updates
 
 Version 2 adds two optional fields to each entry:

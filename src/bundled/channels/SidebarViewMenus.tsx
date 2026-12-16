@@ -1,3 +1,5 @@
+import type { ChannelSummary } from "../../features/relay/contracts";
+import type { RelaySession } from "../../features/relay/session";
 import type { SidebarSortMode } from "../../features/relay/sidebar-sort";
 import {
   ArrowsDownUpIcon,
@@ -10,6 +12,7 @@ import {
   MenuGroup,
   MenuGroupLabel,
   MenuIcon,
+  MenuItem,
   MenuRadioGroup,
   MenuRadioItem,
   MenuSeparator,
@@ -17,11 +20,19 @@ import {
   MenuSubmenuPopup,
   MenuSubmenuTrigger,
 } from "../../shared/design-system/ui/Menu";
+import { ChannelSidebarMenuItem } from "./ChannelSidebarMenuItem";
 
 export type SidebarViewSort = {
   value: SidebarSortMode;
   modes?: readonly { id: SidebarSortMode; label: string }[];
   change: (mode: SidebarSortMode) => void;
+};
+
+export type SidebarViewSortModifier = {
+  id: string;
+  label: string;
+  on: boolean;
+  set: (on: boolean) => void;
 };
 
 /** Preset windows for "active in the last N days". */
@@ -39,6 +50,14 @@ export type SidebarViewFilter = {
   dismissError?: (() => void) | undefined;
 };
 
+/** Conversations the filter hides, so they can still be opened. */
+export type SidebarViewHidden = {
+  rows: readonly ChannelSummary[];
+  selected?: string | undefined;
+  session?: RelaySession | undefined;
+  select: (channel: ChannelSummary) => void;
+};
+
 const daysLabel = (days: number) => `${days} ${days === 1 ? "day" : "days"}`;
 
 /**
@@ -49,21 +68,26 @@ export function SidebarViewMenuItems({
   title,
   sort,
   unreadsFirst,
+  sortModifiers,
   filter,
+  hidden,
   customFilter,
   display,
 }: {
   title: string;
   sort?: SidebarViewSort | undefined;
   unreadsFirst?: { on: boolean; set: (on: boolean) => void } | undefined;
+  sortModifiers?: readonly SidebarViewSortModifier[] | undefined;
   filter?: SidebarViewFilter | undefined;
+  hidden?: SidebarViewHidden | undefined;
   /** Opens the custom window dialog. */
   customFilter?: (() => void) | undefined;
   display?:
     | { value: "list" | "icons"; set: (value: "list" | "icons") => void }
     | undefined;
 }) {
-  if (!sort && !unreadsFirst && !filter && !display) return null;
+  const hasSortToggles = !!unreadsFirst || !!sortModifiers?.length;
+  if (!sort && !hasSortToggles && !filter && !display) return null;
   const preset =
     filter?.days === undefined ||
     (SIDEBAR_FILTER_DAYS as readonly number[]).includes(filter.days);
@@ -76,7 +100,7 @@ export function SidebarViewMenuItems({
         : "custom";
   return (
     <>
-      {(sort || unreadsFirst) && (
+      {(sort || hasSortToggles) && (
         <MenuSubmenu>
           <MenuSubmenuTrigger>
             <MenuIcon>
@@ -108,7 +132,7 @@ export function SidebarViewMenuItems({
                 ))}
               </MenuRadioGroup>
             )}
-            {sort && unreadsFirst && <MenuSeparator />}
+            {sort && hasSortToggles && <MenuSeparator />}
             {unreadsFirst && (
               <MenuCheckboxItem
                 checked={unreadsFirst.on}
@@ -117,6 +141,15 @@ export function SidebarViewMenuItems({
                 Unreads first
               </MenuCheckboxItem>
             )}
+            {sortModifiers?.map((modifier) => (
+              <MenuCheckboxItem
+                key={modifier.id}
+                checked={modifier.on}
+                onCheckedChange={(on) => modifier.set(on)}
+              >
+                {modifier.label}
+              </MenuCheckboxItem>
+            ))}
           </MenuSubmenuPopup>
         </MenuSubmenu>
       )}
@@ -182,12 +215,45 @@ export function SidebarViewMenuItems({
                 </MenuRadioItem>
               )}
             </MenuRadioGroup>
+            {filterValue !== "all" && hidden && hidden.rows.length > 0 && (
+              <>
+                <MenuSeparator />
+                <MenuGroup>
+                  <MenuGroupLabel emphasis="quiet">
+                    {filter.unreads || filter.days === undefined
+                      ? "No unread messages"
+                      : `No activity in the last ${daysLabel(filter.days)}`}
+                  </MenuGroupLabel>
+                  {hidden.rows.map((channel) =>
+                    hidden.session ? (
+                      <ChannelSidebarMenuItem
+                        key={channel.id}
+                        channel={channel}
+                        session={hidden.session}
+                        selected={hidden.selected === channel.id}
+                        onSelect={() => hidden.select(channel)}
+                      />
+                    ) : (
+                      <MenuItem
+                        key={channel.id}
+                        aria-current={
+                          hidden.selected === channel.id ? "page" : undefined
+                        }
+                        onClick={() => hidden.select(channel)}
+                      >
+                        {channel.name}
+                      </MenuItem>
+                    ),
+                  )}
+                </MenuGroup>
+              </>
+            )}
           </MenuSubmenuPopup>
         </MenuSubmenu>
       )}
       {display && (
         <>
-          {(sort || unreadsFirst || filter) && <MenuSeparator />}
+          {(sort || hasSortToggles || filter) && <MenuSeparator />}
           <MenuGroup>
             <MenuGroupLabel emphasis="quiet">Layout</MenuGroupLabel>
             <MenuRadioGroup

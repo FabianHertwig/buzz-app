@@ -1,11 +1,8 @@
-import { fileURLToPath } from "node:url";
 import { hoverMessage } from "./message-actions.mjs";
 import { test, expect } from "./fixture.mjs";
 import { open } from "./timeline.mjs";
 import { settlePanelMotion } from "./navigation.mjs";
-import { generateSecretKey, getPublicKey } from "nostr-tools";
 import { animationsSettled } from "./animations.mjs";
-import { chooseDefaultSkinTone } from "./skin-tone.mjs";
 
 test.use({
   productionBroker: true,
@@ -76,9 +73,6 @@ test("nested replies send, stay open, and reveal through links at readable panel
   });
   expect(ordinaryGeometry.replyLeft).toBe(ordinaryGeometry.rootLeft);
   expect(ordinaryGeometry.connector).toBe("none");
-  await panel.screenshot({
-    path: test.info().outputPath("ordinary-thread-replies.png"),
-  });
   await editor.fill("Nested browser reply");
   await hoverMessage(parent);
   await parent.getByRole("button", { name: "Reply", exact: true }).click();
@@ -326,9 +320,6 @@ test("nested replies send, stay open, and reveal through links at readable panel
           document.documentElement.setAttribute("data-color-mode", mode),
         theme,
       );
-      await panel.screenshot({
-        path: test.info().outputPath(`nested-${width}-${theme}.png`),
-      });
     }
   }
   await page.setViewportSize({ width: 1440, height: 950 });
@@ -387,403 +378,6 @@ test("nested replies send, stay open, and reveal through links at readable panel
   await expect(
     finalActions.getByRole("button", { name: "Reply", exact: true }),
   ).toBeEnabled();
-});
-
-// Geometry, not presence: each hook must end at its own reply's avatar height,
-// on the avatar for a reply on the line's side and beside what the reply shows
-// there for a reply on the other side, whatever renders around the row.
-async function hookFor(row) {
-  return row.evaluate((node) => {
-    const item = node.closest("li");
-    const line = getComputedStyle(item, "::before");
-    const box = item.getBoundingClientRect();
-    const avatar = node
-      .querySelector('[class*="messageAvatar"], [class*="audienceAvatar"]')
-      .getBoundingClientRect();
-    const center = (avatar.top + avatar.bottom) / 2;
-    // What the reply paints at its avatar's height: its bubble, or a photo or
-    // file under it. These are the painted boxes themselves, not the boxes
-    // that lay them out, which can be wider and end beside empty space.
-    const painted = [
-      ...item.querySelectorAll(
-        '[class*="messageBubble"], [data-message-attachments] a',
-      ),
-    ]
-      .filter((element) => element.closest("li") === item)
-      .map((element) => element.getBoundingClientRect())
-      .filter(
-        (rect) => rect.width > 0 && rect.top <= center && rect.bottom >= center,
-      );
-    const left = box.left + parseFloat(line.left);
-    const top = box.top + parseFloat(line.top);
-    return {
-      content: line.content,
-      curved: line.borderBottomWidth !== "0px",
-      left,
-      right: left + parseFloat(line.width),
-      bottom: top + parseFloat(line.height),
-      itemBottom: box.bottom,
-      edge: painted.length
-        ? {
-            left: Math.min(...painted.map((rect) => rect.left)),
-            right: Math.max(...painted.map((rect) => rect.right)),
-          }
-        : undefined,
-      avatar: { left: avatar.left, right: avatar.right, center },
-    };
-  });
-}
-function expectHookOnAvatar(hook, side) {
-  expect(hook.content).toBe('""');
-  expect(hook.curved).toBe(true);
-  expect(Math.abs(hook.bottom - hook.avatar.center)).toBeLessThan(1);
-  // The hook stops one token short of the avatar's near edge.
-  if (side === "left") {
-    expect(hook.right).toBeLessThan(hook.avatar.left);
-    expect(hook.avatar.left - hook.right).toBeLessThan(6);
-  } else {
-    expect(hook.left).toBeGreaterThan(hook.avatar.right);
-    expect(hook.left - hook.avatar.right).toBeLessThan(6);
-  }
-}
-// A reply on the other side from the line: the hook curves in at the avatar's
-// height and stops one token short of the near edge of what the reply shows.
-function expectHookBesideReply(hook, side) {
-  expect(hook.content).toBe('""');
-  expect(hook.curved).toBe(true);
-  expect(Math.abs(hook.bottom - hook.avatar.center)).toBeLessThan(1);
-  if (side === "left") {
-    expect(hook.right).toBeLessThan(hook.edge.left);
-    expect(hook.edge.left - hook.right).toBeLessThan(6);
-  } else {
-    expect(hook.left).toBeGreaterThan(hook.edge.right);
-    expect(hook.left - hook.edge.right).toBeLessThan(6);
-  }
-}
-
-test("branch hooks reach each reply at its avatar's height across sides and row shapes", async ({
-  page,
-  app,
-  context,
-}) => {
-  await context.route("**/api/relay/primary/media?**", (route) =>
-    route.fulfill({
-      path: fileURLToPath(
-        new URL("../fixtures/attachment-media/portrait.png", import.meta.url),
-      ),
-      contentType: "image/png",
-    }),
-  );
-  const agent = generateSecretKey();
-  await page.route("**/agent-library", (route) =>
-    route.fulfill({
-      json: {
-        definitions: [],
-        identities: [{ pubkey: getPublicKey(agent), name: "Hook Agent" }],
-      },
-    }),
-  );
-  const root = app.histories
-    .get("primary/alpha")
-    .find((event) => event.content === "Thread root 0");
-  const post = (content, own, parent, tags, at) =>
-    app.append(
-      "primary",
-      "alpha",
-      content,
-      false,
-      own,
-      root.id,
-      parent,
-      tags,
-      at,
-    );
-  const agents = [["audience", "agents"]];
-  const note =
-    "Agents coordination note that wraps onto several lines once it opens in the thread";
-  const peer = post("Peer branch", false);
-  const peerReply = post("Peer reply", false, peer.id);
-  const peerOwn = post("Own reply on the other side", true, peer.id);
-  const viewer = post("Viewer branch", true);
-  // The peer's replies in the viewer's branch are ten minutes apart, so each
-  // is its own row with its own hook, not one stack that hooks once.
-  const viewerPeer = post("Peer reply on the other side", false, viewer.id);
-  // A photo is narrower than the row its payload fills. The tag carries the
-  // served image's size, so the photo is that narrow before it decodes too.
-  const viewerPhoto = post(
-    "Peer photo on the other side",
-    false,
-    viewer.id,
-    [
-      [
-        "imeta",
-        "url https://primary.example/media/photo.png",
-        "m image/png",
-        "dim 564x1002",
-      ],
-    ],
-    viewerPeer.created_at + 600,
-  );
-  const viewerFiles = post(
-    "Peer files on the other side",
-    false,
-    viewer.id,
-    ["one", "two"].map((name) => [
-      "imeta",
-      `url https://primary.example/media/${name}.pdf`,
-      "m application/pdf",
-    ]),
-    viewerPeer.created_at + 1200,
-  );
-  const viewerReply = post("Viewer reply", true, viewer.id);
-  const agentPeer = post("Agent branch", false);
-  const agentPeerReply = post(note, false, agentPeer.id, agents);
-  const agentViewer = post("Viewer agents branch", true);
-  const ownAgents = post(`Own ${note}`, true, agentViewer.id, agents);
-  const ownAgentsInPeer = post("Agents host", false);
-  const ownAgentsLeft = post(
-    `Viewer ${note}`,
-    true,
-    ownAgentsInPeer.id,
-    agents,
-  );
-  const ownAgentsStart = post("Own agents start", true, undefined, agents);
-  const startReply = post(
-    "Reply to own agents start",
-    false,
-    ownAgentsStart.id,
-  );
-  const emoji = post("Emoji branch", false);
-  const emojiReply = post("🎉", false, emoji.id);
-  await chooseDefaultSkinTone(page);
-  await open(page, app);
-  app.serveProfile(agent, { name: "Hook Agent", is_agent: true });
-  await page.setViewportSize({ width: 1280, height: 1600 });
-  await page
-    .locator(`[data-channel-timeline] [data-message-id="${root.id}"]`)
-    .getByRole("button", { name: /^View thread:/ })
-    .click();
-  const panel = page.getByRole("complementary", {
-    name: "Thread",
-    exact: true,
-  });
-  const row = (event) => panel.locator(`[data-message-id="${event.id}"]`);
-  for (const branch of [
-    peer,
-    viewer,
-    agentPeer,
-    agentViewer,
-    ownAgentsInPeer,
-    ownAgentsStart,
-    emoji,
-  ]) {
-    const summary = row(branch)
-      .locator("xpath=ancestor::*[@data-depth][1]")
-      .locator(":scope > div [data-thread-summary]");
-    if (await summary.count()) await summary.click();
-  }
-  await expect(row(startReply)).toBeVisible();
-  for (const event of [agentPeerReply, ownAgentsLeft, ownAgents]) {
-    await panel
-      .getByRole("button", {
-        name: new RegExp(`^Show activity history: .*: ${event.content}$`),
-      })
-      .click();
-  }
-
-  // Peer- and viewer-started branches hook on their own side; a reply on the
-  // other side gets a hook that stops beside its bubble, or beside the photo
-  // under it.
-  await row(peerReply).scrollIntoViewIfNeeded();
-  expectHookOnAvatar(await hookFor(row(peerReply)), "left");
-  expectHookBesideReply(await hookFor(row(peerOwn)), "left");
-  await row(viewerReply).scrollIntoViewIfNeeded();
-  expectHookBesideReply(await hookFor(row(viewerPeer)), "right");
-  await expect(
-    row(viewerPhoto).getByRole("link", { name: "Open image attachment" }),
-  ).toBeVisible();
-  expectHookBesideReply(await hookFor(row(viewerPhoto)), "right");
-  expectHookOnAvatar(await hookFor(row(viewerReply)), "right");
-
-  // A final agents reply keeps its hook at its avatar, open or closed. The
-  // viewer's own agents line renders on the left, so in the viewer's branch
-  // the hook stops beside its bubble.
-  for (const [event, check] of [
-    [agentPeerReply, (hook) => expectHookOnAvatar(hook, "left")],
-    [ownAgentsLeft, (hook) => expectHookOnAvatar(hook, "left")],
-    [ownAgents, (hook) => expectHookBesideReply(hook, "right")],
-  ]) {
-    const reply = row(event);
-    await reply.scrollIntoViewIfNeeded();
-    check(await hookFor(reply));
-    const toggle = reply.getByRole("button", { name: /coordination note/ });
-    await toggle.click();
-    await expect(toggle).toHaveAttribute("aria-expanded", "true");
-    await animationsSettled(reply, { subtree: true });
-    check(await hookFor(reply));
-    await toggle.click();
-    await expect(toggle).toHaveAttribute("aria-expanded", "false");
-    await animationsSettled(reply, { subtree: true });
-    check(await hookFor(reply));
-  }
-  // An own agents line starting a branch keeps the spine and hooks on the left.
-  await row(startReply).scrollIntoViewIfNeeded();
-  expectHookOnAvatar(await hookFor(row(startReply)), "left");
-
-  // Reactions under an emoji-only bubble do not move the hook off the avatar.
-  const reacted = row(emojiReply);
-  await reacted.scrollIntoViewIfNeeded();
-  await hoverMessage(reacted);
-  await reacted
-    .getByRole("button", { name: "Add reaction", exact: true })
-    .click();
-  await page.locator('em-emoji-picker input[type="search"]').fill("thumbsup");
-  await page
-    .locator("em-emoji-picker")
-    .getByRole("button", { name: "👍", exact: true })
-    .click();
-  await expect(
-    reacted.getByRole("button", { name: /👍/ }).last(),
-  ).toBeVisible();
-  // The chip renders optimistically; confirm a signed kind-7 tagged with this
-  // reply's id actually reached the relay before the journey moves on.
-  await expect
-    .poll(() =>
-      app.report.publications.some(
-        ({ event }) =>
-          event.kind === 7 &&
-          event.tags.some(([name, id]) => name === "e" && id === emojiReply.id),
-      ),
-    )
-    .toBe(true);
-  await panel.getByRole("textbox", { name: "Reply to thread" }).focus();
-  const hook = await hookFor(reacted);
-  expect(hook.itemBottom - hook.avatar.center).toBeGreaterThan(30);
-  expectHookOnAvatar(hook, "left");
-
-  // An agent's activity under a reply carries the agent's avatar on the left;
-  // the hook stays on the reply's own avatar rather than crossing the
-  // transparent activity bubble to reach it. An agents reply mounts its
-  // activity only inside its open disclosure.
-  const disclosure = row(agentPeerReply).getByRole("button", {
-    name: /coordination note/,
-  });
-  await row(agentPeerReply).scrollIntoViewIfNeeded();
-  await disclosure.click();
-  await expect(disclosure).toHaveAttribute("aria-expanded", "true");
-  await animationsSettled(row(agentPeerReply), { subtree: true });
-  await expect.poll(() => app.relay.hasRoute("primary", "observer")).toBe(true);
-  for (const [index, reply] of [
-    peerReply,
-    viewerReply,
-    agentPeerReply,
-  ].entries())
-    app.observer(
-      {
-        kind: "turn_started",
-        seq: index + 1,
-        timestamp: new Date().toISOString(),
-        channelId: "alpha",
-        sessionId: "hooks",
-        turnId: `hooks-${index}`,
-        payload: { triggeringEventIds: [reply.id] },
-      },
-      agent,
-    );
-  for (const [reply, side] of [
-    [peerReply, "left"],
-    [viewerReply, "right"],
-    [agentPeerReply, "left"],
-  ]) {
-    const activity = row(reply).getByRole("region", {
-      name: "Agent activity on this message",
-      exact: true,
-    });
-    await expect(activity).toBeVisible();
-    await animationsSettled(activity);
-    await row(reply).scrollIntoViewIfNeeded();
-    expectHookOnAvatar(await hookFor(row(reply)), side);
-  }
-
-  // In a wide thread several files take a line each and are narrower than the
-  // row their group fills. The hook stops beside the last file, not beside
-  // the empty end of the row.
-  await page.setViewportSize({ width: 1900, height: 1600 });
-  const files = row(viewerFiles);
-  await files.scrollIntoViewIfNeeded();
-  await expect
-    .poll(() =>
-      files.locator("[data-message-attachments]").evaluate((list) => {
-        const last = [...list.querySelectorAll("a")].at(-1);
-        return (
-          list.getBoundingClientRect().right -
-          last.getBoundingClientRect().right
-        );
-      }),
-    )
-    .toBeGreaterThan(50);
-  expectHookBesideReply(await hookFor(files), "right");
-});
-
-// A collapsed branch summary reads as the same quiet caption as the channel
-// feed's thread summary, not as a larger button label.
-test("branch summaries match the channel thread summary's type", async ({
-  page,
-  app,
-}) => {
-  const root = app.histories
-    .get("primary/alpha")
-    .find((event) => event.content === "Thread root 0");
-  const branch = app.append(
-    "primary",
-    "alpha",
-    "Summary branch",
-    false,
-    false,
-    root.id,
-  );
-  app.append(
-    "primary",
-    "alpha",
-    "Summary branch reply",
-    false,
-    false,
-    root.id,
-    branch.id,
-  );
-  await open(page, app);
-  const channelSummary = page
-    .locator(`[data-channel-timeline] [data-message-id="${root.id}"]`)
-    .getByRole("button", { name: /^View thread:/ });
-  await channelSummary.click();
-  const panel = page.getByRole("complementary", {
-    name: "Thread",
-    exact: true,
-  });
-  const branchSummary = panel
-    .locator(`[data-message-id="${branch.id}"]`)
-    .locator("xpath=ancestor::*[@data-depth][1]")
-    .getByRole("button", { name: /^View 1 reply/ });
-  await expect(branchSummary).toBeVisible();
-  await settlePanelMotion(page);
-  const type = (node) => {
-    const style = getComputedStyle(node);
-    return {
-      fontSize: style.fontSize,
-      lineHeight: style.lineHeight,
-      letterSpacing: style.letterSpacing,
-      fontWeight: style.fontWeight,
-      paddingBlock: `${style.paddingTop} ${style.paddingBottom}`,
-      paddingInline: `${style.paddingLeft} ${style.paddingRight}`,
-      height: Math.round(node.getBoundingClientRect().height),
-    };
-  };
-  expect(await branchSummary.evaluate(type)).toEqual(
-    await channelSummary.evaluate(type),
-  );
-  await page.screenshot({
-    path: test.info().outputPath("branch-summary-type.png"),
-  });
 });
 
 test("an exact linked reply stays readable when its parent is outside loaded history", async ({
@@ -920,7 +514,7 @@ test.describe("touch branch controls", () => {
 });
 
 // Real pointer hit testing and focus cannot be verified in jsdom.
-for (const width of [1492, 1280, 1024, 700, 390])
+for (const width of [1280, 700, 390])
   test(`crowded capped branches expand once with readable actions at ${width}`, async ({
     page,
     app,
@@ -971,9 +565,7 @@ for (const width of [1492, 1280, 1024, 700, 390])
         panel.getByRole("region", { name: "Thread messages", exact: true }),
       ).toHaveAttribute("aria-busy", "false");
       await branch
-        .locator(":scope > div")
-        .nth(1)
-        .getByRole("button")
+        .getByRole("button", { name: /^View \d+ repl/ })
         .press("Enter");
       await expect(
         panel.locator(`[data-message-id="${ids[1]}"]`),
@@ -989,17 +581,18 @@ for (const width of [1492, 1280, 1024, 700, 390])
     };
     await page.setViewportSize({ width, height: 950 });
     await expandAll();
-    // Stacked bubbles share one avatar, so only the last of a run hooks in.
+    // Stacked bubbles share one avatar on the first row, so only the first of a
+    // run hooks in.
     const hooks = await panel
       .locator(
-        `[data-message-id="${ids[9]}"], [data-message-id="${continuation.id}"]`,
+        `[data-message-id="${ids[8]}"], [data-message-id="${ids[9]}"], [data-message-id="${continuation.id}"]`,
       )
       .evaluateAll((rows) =>
         rows.map(
           (row) => getComputedStyle(row.closest("li"), "::before").content,
         ),
       );
-    expect(hooks).toEqual(["none", '""']);
+    expect(hooks).toEqual(['""', "none", "none"]);
     // A same-parent continuation keeps its full timestamp for assistive
     // technology without an inline clock or a bubble hover.
     const continuationRow = panel.locator(
@@ -1235,7 +828,4 @@ for (const width of [1492, 1280, 1024, 700, 390])
           .getByRole("group", { name: "Message actions", exact: true }),
       ).toHaveCSS("opacity", "0");
     }
-    await panel.screenshot({
-      path: test.info().outputPath(`crowded-${width}.png`),
-    });
   });

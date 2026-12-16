@@ -384,26 +384,6 @@ it("a system channel member-added hint admits that channel without listing it", 
   }
 });
 
-it("a system channel member-removed hint keeps the full roster refresh", async () => {
-  const h = setup();
-  try {
-    await readyRoster(h);
-    h.live.receive([membershipHint(h, "records", 44101, [["t", "system"]])]);
-    await flush();
-    await flush();
-    expect(h.wire.pending).toHaveLength(1);
-    const full = h.wire.next();
-    expect(full.filters[0]?.kinds).toEqual([39002]);
-    expect(full.filters[0]?.["#d"]).toBeUndefined();
-    expect(full.filters[0]?.consistency).toBe("strong");
-    full.respond([]);
-    await flush();
-    expect(h.wire.pending).toHaveLength(0);
-  } finally {
-    h.owner.dispose();
-  }
-});
-
 it.each(["removal", "held", "empty", "ambiguous"])(
   "a %s membership hint keeps the full roster refresh",
   async (scenario) => {

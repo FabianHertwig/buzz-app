@@ -77,6 +77,8 @@ export function fakeHarness(
     replay?: readonly Record<string, unknown>[];
     /** Sessions the harness no longer has: loading one fails. */
     gone?: readonly string[];
+    /** goose-style start results each new or reopened session answers with. */
+    extensionResults?: readonly Record<string, unknown>[];
   }> = {},
 ) {
   const harnesses: FakeHarness[] = [];
@@ -121,8 +123,12 @@ export function fakeHarness(
       });
     const declared = new Map<string, string>();
     let sessions = 0;
-    const options_ = () =>
-      options.configOptions ? { configOptions: [...chosen.values()] } : {};
+    const options_ = () => ({
+      ...(options.configOptions && { configOptions: [...chosen.values()] }),
+      ...(options.extensionResults && {
+        _meta: { extensionResults: options.extensionResults },
+      }),
+    });
     const chosen = new Map(
       (options.configOptions ?? []).map((o) => [String(o.id), o]),
     );
@@ -191,7 +197,9 @@ export function fakeHarness(
           } else if (method === "session/new") {
             fake.opened.push(params);
             const sessionId = `session-${++sessions}`;
-            const [buzz] = (params.mcpServers ?? []) as { url: string }[];
+            const buzz = (
+              (params.mcpServers ?? []) as { name: string; url: string }[]
+            ).find((server) => server.name === "buzz");
             if (buzz) declared.set(sessionId, buzz.url);
             const opened = () =>
               send({ id, result: { sessionId, ...options_() } });
@@ -227,7 +235,9 @@ export function fakeHarness(
               turn.fail(failing.code, failing.message);
             } else if (!options.hold) turn.finish();
           } else if (method === "session/load" || method === "session/resume") {
-            const [buzz] = (params.mcpServers ?? []) as { url: string }[];
+            const buzz = (
+              (params.mcpServers ?? []) as { name: string; url: string }[]
+            ).find((server) => server.name === "buzz");
             if (buzz) declared.set(String(params.sessionId), buzz.url);
             if (method === "session/load")
               for (const update of options.replay ?? [])

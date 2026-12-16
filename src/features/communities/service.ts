@@ -21,6 +21,7 @@ import {
 } from "./destination";
 import { purgeCommunityDeviceState, type PurgeFailure } from "./device-state";
 import { fetchCommunityPresentation } from "./community-icon";
+import type { QuietAgentRegistry } from "../relay/quiet-agents";
 import {
   emptySync,
   enqueue,
@@ -28,11 +29,6 @@ import {
   type PendingOp,
   type SyncState,
 } from "./known-communities";
-import {
-  localCommunityNameKey,
-  readLocalCommunityName,
-  saveLocalCommunityName,
-} from "./names";
 
 export const PROFILE_ABOUT_MAX_LENGTH = 500;
 /** Native relay sockets the app may hold at once, one per session; mirrors
@@ -48,7 +44,6 @@ export type Membership = {
   /** Last-known default from joining; never inferred to be a personal override. */
   name: string;
   icon?: string;
-  localName?: string | undefined;
   /** Optional current public metadata; not ownership or membership evidence. */
   publishedName?: string | undefined;
   publishedIcon?: string | undefined;
@@ -110,6 +105,7 @@ export function createCommunities(
   localAgents?: LocalAgentSource,
   verifyStored?: ReadTransport["verifyStored"],
   askAgain?: (relay: string) => Promise<void>,
+  quietAgents?: QuietAgentRegistry,
 ) {
   const connect = live
     ? (id: string, signal: AbortSignal) =>
@@ -134,6 +130,7 @@ export function createCommunities(
   const membershipVersions = new Map<string, number>();
   const listeners = new Set<() => void>();
   const relayListeners = new Set<() => void>();
+  const heldListeners = new Set<() => void>();
   const sessions = new Map<string, ReturnType<typeof provideRelay>>();
   const sessionLimit = live ? BROKER_SESSION_LIMIT : SESSION_LIMIT;
   // Each session owns a scope so leaving can dispose exactly that one.
@@ -156,6 +153,9 @@ export function createCommunities(
       : disconnected;
   const emitRelay = () => {
     for (const fn of relayListeners) fn();
+  };
+  const emitHeld = () => {
+    for (const fn of heldListeners) fn();
   };
   const update = (
     patch: Partial<ClientSnapshot>,
@@ -240,20 +240,24 @@ export function createCommunities(
         localAgents,
         verifyStored,
         askAgain,
+        quietAgents,
       );
       sessions.set(id, session);
       sessionScopes.set(id, scope);
       session.subscribe(() => {
+        emitHeld();
         if (state.selected === id) emitRelay();
       });
       // Only once the slot is held: listeners open sessions themselves.
+      emitHeld();
       if (evicted) for (const fn of listeners) fn();
     }
     return session;
   };
   /** Disposes a retained session without touching its device state. Reported,
    * never thrown: only a report can reach the viewer, and it is named for
-   * what it is, a session that would not shut down. */
+   * what it is, a session that would not shut down.
+   * Held listeners are not notified here: every caller runs `emitHeld()`. */
   const dispose = async (id: string): Promise<PurgeFailure[]> => {
     const scope = sessionScopes.get(id);
     sessions.delete(id);
@@ -430,10 +434,6 @@ export function createCommunities(
         }
         presenceActivity.setViewer(viewer);
         if (saved.selected) acquire(saved.selected, viewer);
-        saved.memberships = saved.memberships.map((membership) => ({
-          ...membership,
-          localName: readLocalCommunityName(membership.id, viewer),
-        }));
         // A seeded record is saved once so later configuration changes cannot revoke it.
         update({ ...saved, viewer, status: "ready" }, seeded);
         refreshPresentation();
@@ -449,6 +449,7 @@ export function createCommunities(
     presenceActivity.dispose();
     listeners.clear();
     relayListeners.clear();
+    heldListeners.clear();
     return Promise.all(scopes.map((scope) => scope.fiber.dispose()));
   });
   // The picker and Settings share the old bounded icon read, now including names.
@@ -507,39 +508,6 @@ export function createCommunities(
       }),
     );
   }
-  const syncLocalNames = (event: StorageEvent) => {
-    const viewer = state.viewer;
-    if (!viewer) return;
-    try {
-      if (event.storageArea !== localStorage) return;
-      let changed = false;
-      const memberships = state.memberships.map((membership) => {
-        if (
-          event.key !== null &&
-          event.key !== localCommunityNameKey(membership.id, viewer)
-        )
-          return membership;
-        const localName = readLocalCommunityName(
-          membership.id,
-          viewer,
-          membership.localName,
-        );
-        if (localName === membership.localName) return membership;
-        changed = true;
-        const next = { ...membership, localName };
-        return next;
-      });
-      if (changed) update({ memberships }, false);
-    } catch {
-      // Closing/unavailable storage is not a reset command.
-    }
-  };
-  if (typeof window !== "undefined") {
-    window.addEventListener("storage", syncLocalNames);
-    ctx.effect(
-      () => () => window.removeEventListener("storage", syncLocalNames),
-    );
-  }
   return {
     presence: presenceActivity,
     relay,
@@ -566,29 +534,6 @@ export function createCommunities(
         if (--presentationReaders === 0) presentationRead?.abort();
       };
     },
-    setLocalName(id: string, viewer: string, value: string) {
-      id = communityDestination(id).id;
-      const membership = state.memberships.find((entry) => entry.id === id);
-      if (
-        disposed ||
-        state.status !== "ready" ||
-        state.viewer !== viewer ||
-        !membership
-      )
-        throw new Error(
-          "This account or community changed. Open Local settings again.",
-        );
-      const localName = saveLocalCommunityName(id, viewer, value);
-      const next = { ...membership, localName };
-      update(
-        {
-          memberships: state.memberships.map((entry) =>
-            entry === membership ? next : entry,
-          ),
-        },
-        false,
-      );
-    },
     select(id: string | null) {
       if (id) id = communityDestination(id).id;
       if (id && !state.memberships.some((m) => m.id === id))
@@ -613,6 +558,22 @@ export function createCommunities(
         ? sessions.get(id)?.snapshot()
         : undefined;
     },
+    /** The communities a session is held for now, whoever opened it and
+     * for whatever reason, oldest first. For following those sessions, each
+     * read with `retained`: it never connects, promotes or keeps one. */
+    held: (): readonly string[] => [...sessions.keys()],
+    /** The relay sessions held now, for checks that must cover every held
+     * community, such as work an app restart would lose. */
+    heldSessions: () =>
+      [...sessions.values()].map((session) => session.snapshot().session),
+    /** Runs `fn` when a session starts or stops being held, and when a held
+     * session's state changes. */
+    subscribeHeld(fn: () => void) {
+      heldListeners.add(fn);
+      return () => {
+        heldListeners.delete(fn);
+      };
+    },
     /** A joined community's session, connected without selecting it, for
      * background work such as agents; it lives until the community is left.
      * `badge` asks only for unread: it never takes the last socket, yields it
@@ -630,9 +591,6 @@ export function createCommunities(
       membership = {
         ...membership,
         id: communityDestination(membership.id).id,
-        ...(state.viewer
-          ? { localName: readLocalCommunityName(membership.id, state.viewer) }
-          : {}),
       };
       presentations.delete(membership.id);
       membershipVersions.set(
@@ -699,7 +657,9 @@ export function createCommunities(
       membershipVersions.set(id, (membershipVersions.get(id) ?? 0) + 1);
       refreshPresentation();
       closed.delete(id);
-      const failures = await dispose(id);
+      const disposing = dispose(id);
+      emitHeld();
+      const failures = await disposing;
       // The session is gone (or at least detached), so nothing below can
       // refill the purged stores.
       if (purge && viewer)
@@ -718,13 +678,7 @@ export function createCommunities(
       for (const url of add) {
         const { id, name } = communityDestination(url);
         if (memberships.some((m) => m.id === id)) continue;
-        memberships.push({
-          id,
-          name,
-          ...(state.viewer
-            ? { localName: readLocalCommunityName(id, state.viewer) }
-            : {}),
-        });
+        memberships.push({ id, name });
       }
       const added = memberships.length > state.memberships.length;
       update({ memberships, sync: next }, true, !!nativeConnect && !live);

@@ -6,7 +6,8 @@ import {
 } from "prosemirror-model";
 import { bulletList, orderedList, listItem } from "prosemirror-schema-list";
 import { composerLinkUrl } from "./composer-link";
-import { MAX_MARKDOWN_LENGTH, scanMarkdown } from "../relay/message-content";
+import { scanMarkdown } from "../relay/message-content";
+import { DOCUMENT_DRAFT_LENGTH } from "../markdown/document-profile";
 import type {
   MentionDraft,
   DraftRecipient,
@@ -16,6 +17,7 @@ import type { ComposerResource } from "../conversation/contracts";
 import {
   composerToken,
   composerTokenText,
+  foreignToken,
   type ComposerToken,
 } from "./composer-token";
 
@@ -320,6 +322,12 @@ export function readComposerDocument(
         // The resolver died with the previous editor; the typed text stands.
         if (node.attrs.pending)
           return composerSchema.text(node.attrs.source, marks);
+        // A newer build's chip stays the literal text it stood for.
+        if (foreignToken(node.attrs.semantic))
+          return composerSchema.text(
+            node.attrs.source,
+            composerSchema.marks.literal.create().addToSet(marks),
+          );
         const resource = composerResource(node.attrs.resource);
         const semantic = composerToken(node.attrs.semantic);
         return node.type.create(
@@ -698,7 +706,7 @@ function read(
   )
     return;
   const pending = [{ node: value.content, depth: 0 }];
-  const limit = mode === "document" ? MAX_MARKDOWN_LENGTH : 16000;
+  const limit = mode === "document" ? DOCUMENT_DRAFT_LENGTH : 16000;
   let count = 0,
     length = 0;
   while (pending.length) {
@@ -745,8 +753,9 @@ function read(
       ) {
         const token = composerToken(node.attrs.semantic);
         if (
-          !token ||
-          composerTokenText(token) !== node.attrs.source ||
+          (token
+            ? composerTokenText(token) !== node.attrs.source
+            : !foreignToken(node.attrs.semantic) || !node.attrs.source) ||
           ("recipient" in node.attrs && node.attrs.recipient) ||
           ("resource" in node.attrs && node.attrs.resource) ||
           ("pending" in node.attrs && node.attrs.pending)

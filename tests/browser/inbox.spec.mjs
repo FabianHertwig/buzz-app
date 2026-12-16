@@ -17,7 +17,7 @@ test.use({
 test("Inbox opens the exact thread, shares read state, and fits the workspace", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await open(page, app);
   const inboxButton = activityRow(page);
   await inboxButton.click();
@@ -261,6 +261,23 @@ test("Inbox opens the exact thread, shares read state, and fits the workspace", 
     expect(dotLayout.dot.right).toBeLessThan(dotLayout.row.right);
     expect(dotLayout.dot.top).toBeGreaterThanOrEqual(dotLayout.row.top);
     expect(dotLayout.dot.bottom).toBeLessThanOrEqual(dotLayout.row.bottom);
+    // The row's sender, source, time and preview stay inside it at every
+    // width; a row sized for fewer header lines than it lays out clips them.
+    const header = await opener.evaluate((button) => {
+      const box = (selector) =>
+        button.querySelector(selector).getBoundingClientRect().toJSON();
+      return {
+        row: button.getBoundingClientRect().toJSON(),
+        sender: box("strong"),
+        source: box("[data-inbox-source]"),
+        time: box("[data-inbox-date]"),
+        preview: box(".navigation-item-label [id]"),
+      };
+    });
+    for (const part of ["sender", "source", "time", "preview"]) {
+      expect(header[part].top).toBeGreaterThanOrEqual(header.row.top);
+      expect(header[part].bottom).toBeLessThanOrEqual(header.row.bottom);
+    }
     await expect(
       inbox.getByText("Unread reply 1", { exact: true }),
     ).toBeVisible();
@@ -269,9 +286,6 @@ test("Inbox opens the exact thread, shares read state, and fits the workspace", 
         (element) => element.scrollWidth <= element.clientWidth,
       ),
     ).toBe(true);
-    await page.screenshot({
-      path: testInfo.outputPath(`inbox-${mode}-${width}.png`),
-    });
   }
   await page.setViewportSize({ width: 1280, height: 900 });
   const expected = app.histories
@@ -355,9 +369,6 @@ test("Inbox opens the exact thread, shares read state, and fits the workspace", 
     await expect(
       thread.getByText("Unread reply 1", { exact: true }),
     ).toBeVisible();
-    await page.screenshot({
-      path: testInfo.outputPath(`inbox-selected-${mode}-${width}.png`),
-    });
   }
   await page.setViewportSize({ width: 1280, height: 900 });
   await expect(filter).toBeVisible();

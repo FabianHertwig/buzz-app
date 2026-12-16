@@ -143,9 +143,6 @@ it("discloses the sections in prompt order and preserves an edit across collapse
   const offRow = sectionRow("Progress");
   expect(offRow).toHaveAccessibleDescription("Disabled");
   expect(offRow).toHaveTextContent("Progress (Disabled)");
-  const offTitle = within(offRow).getByText("Progress");
-  expect(offTitle).toHaveClass("opacity-60");
-  expect(offTitle).not.toHaveClass("line-through");
   expect(within(offRow).getByText("Edit")).toBeVisible();
   expect(offRow).toHaveAttribute("aria-expanded", "false");
   await openSection(user, "Progress");

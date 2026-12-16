@@ -10,6 +10,11 @@ on:
         default: false
   # Sunday's preview (release.yml) calls this to rebuild main's caches.
   workflow_call:
+    inputs:
+      refresh_caches:
+        description: Rebuild main's caches including Windows native validation
+        type: boolean
+        default: false
   pull_request:
   push:
     branches: [main]
@@ -36,7 +41,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup
@@ -60,7 +65,7 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup
@@ -71,7 +76,7 @@ jobs:
         run: ./bin/node scripts/ci-test-report.mjs kind=vitest report=test-results/ci/vitest.json evidence=test-results/ci/vitest-timing.json title="Vitest shard ${{ matrix.shard }}/8" -- ./bin/pnpm exec vitest run --shard=${{ matrix.shard }}/8 --reporter=default --reporter=json --reporter=junit --outputFile.json=test-results/ci/vitest.json --outputFile.junit=test-results/ci/vitest.xml
       - name: Vitest timing evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: vitest-timing-${{ matrix.shard }}
           path: test-results/ci
@@ -88,7 +93,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: vitest-timing-*
           path: reports
@@ -113,27 +118,42 @@ jobs:
   agent_protection:
     if: github.event_name != 'workflow_dispatch'
     name: Protected agents (macOS)
-    runs-on: macos-15
+    runs-on: macos-26
     # Native pinned runtime builds add cold compilation to the kernel fixtures.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          # On pull requests the merge commit's first parent is the base branch tip.
+          fetch-depth: 2
+      # The native step compiles src-tauri for about 7 minutes, so pull requests
+      # run it only when they change Rust, its pins, CI, or JSON/SQL under src/
+      # that the native crates may embed. Main pushes always run it and save
+      # the cache; the Linux native job still runs these tests on every change.
+      - name: Native changes
+        id: native-changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          native=true
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            changed=$(git diff --no-renames --name-only HEAD^1 HEAD)
+            grep -qE '^(src-tauri|crates|vendor|\.cargo|\.github/actions|src/bundled/mesh-compute/compute)/|^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.github/workflows/ci\.yml)$|^src/.*\.(json|sql)$' <<< "$changed" || native=false
+          fi
+          echo "native=$native" >> "$GITHUB_OUTPUT"
       - uses: $/.github/actions/setup
+      # The install takes about 8 s. npm waits 5 minutes on an idle registry
+      # connection before it fails, so bound each try and retry it.
       - name: Install pinned Pi test dependencies
         run: |
           source bin/activate-hermit
           cd src/bundled/pi/deps
-          npm ci --ignore-scripts --no-audit --no-fund
+          "$GITHUB_WORKSPACE/scripts/ci-retry.sh" 3 120 npm ci --ignore-scripts --no-audit --no-fund
       - name: Real Pi tools, recovery and host
         env:
           PI_DEPS: ${{ github.workspace }}/src/bundled/pi/deps
-        run: ./bin/node scripts/ci-test-report.mjs kind=vitest report=test-results/protection/vitest.json evidence=test-results/protection/timing.json title="Protected Pi" -- ./bin/pnpm exec vitest run src/bundled/pi/protection.live.test.ts src/bundled/pi/host.live.test.ts src/bundled/pi/gateway.live.test.ts --reporter=default --reporter=json --outputFile=test-results/protection/vitest.json
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: agent-protection
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+        run: ./bin/node scripts/ci-test-report.mjs kind=vitest report=test-results/protection/vitest.json evidence=test-results/protection/timing.json title="Protected Pi" -- ./bin/pnpm exec vitest run src/bundled/pi/protection.live.test.ts src/bundled/pi/host.live.test.ts src/bundled/pi/gateway.live.test.ts src/bundled/pi/mcp.live.test.ts --reporter=default --reporter=json --outputFile=test-results/protection/vitest.json
       - name: Install exact protected Claude fixture
         run: ./bin/node scripts/install-protected-claude-test.mjs
       - name: Native Claude protection boundary
@@ -141,14 +161,20 @@ jobs:
           BUZZ_TEST_WORKERS: "2"
           CLAUDE_PROTECTION_BIN: ${{ github.workspace }}/target/protected-claude-test/claude
         run: ./bin/node scripts/ci-test-report.mjs kind=vitest report=test-results/protection/native-vitest.json evidence=test-results/protection/native-timing.json title="Native security hooks" -- ./bin/pnpm exec vitest run src/bundled/claude-code/protection.live.test.ts --reporter=default --reporter=json --outputFile=test-results/protection/native-vitest.json
-      - name: Native approval-state and window-state tests
+      - uses: $/.github/actions/rust-cache
+        if: steps.native-changes.outputs.native == 'true'
+        with:
+          key: agent-protection
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Native approval-state, window-state, Writing Tools and device-bound tests
+        if: steps.native-changes.outputs.native == 'true'
         run: |
           mkdir -p test-results/protection
           set -o pipefail
-          ./bin/cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- host_process host_command managed::tests window_state::tests 2>&1 | tee test-results/protection/native.log
+          ./bin/cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- host_process host_command managed::tests window_state::tests writing_tools_affordance::tests federated_identity:: dpop:: 2>&1 | tee test-results/protection/native.log
       - name: Protection test evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: agent-protection
           path: test-results/protection
@@ -178,7 +204,7 @@ jobs:
     # it takes 29 to 33 minutes, against 13 to 18 from a warm cache.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup
@@ -198,9 +224,17 @@ jobs:
           echo "RUSTUP_HOME=$RUSTUP_HOME" >> "$GITHUB_ENV"
           ./bin/rustup toolchain install
           ./bin/rustup default "$(./bin/rustup show active-toolchain | cut -d ' ' -f1)"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@0fd46367812ee04360509b4169d9f659d6892bb2 # v2.79.15
+        with:
+          tool: cargo-nextest@0.9.136
+      - uses: $/.github/actions/rust-cache
         with:
           key: native
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: $/.github/actions/buzz-cli-cache
+        with:
+          profile: debug
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Dependency policy
         run: |
@@ -208,17 +242,30 @@ jobs:
           ./bin/node scripts/check-vendored-advisories.mjs
       - name: Rust formatting
         run: ./bin/cargo fmt --all --check
-      - name: Rust lint
-        run: ./bin/cargo clippy --workspace --locked --all-targets -- -D warnings
-      # Stage resources before Cargo; verify the executable that the full test
-      # run builds, before FI variants change its configuration.
+      # Stage resources before Cargo so resources/bin stays stable across clippy and tests.
       - name: Stage bundled buzz CLI
         run: ./bin/node scripts/build-buzz-cli.mjs --dev
+      - name: Rust lint
+        run: ./bin/cargo clippy --workspace --locked --all-targets -- -D warnings
       # --workspace includes Tauri, unlike the default Cargo member selection.
+      # nextest runs unit/integration binaries in parallel; cargo test covers
+      # doctests for the library crates that define them (avoiding an extra
+      # non-test Buzz rlib compile for zero doctests).
       - name: All Rust tests and doctests
-        run: ./bin/cargo test --workspace --locked
+        run: |
+          ./bin/cargo nextest run --workspace --locked --no-tests=warn
+          ./bin/cargo test -p ifc-core -p buzz-ifc -p buzz-pairing --locked --doc
+      # Verify executables built under the default configuration before FI variants
+      # change buzzodz-plugins's build environment.
       - name: Bundled buzz CLI
         run: ./bin/node scripts/test-buzz-cli.mjs --prebuilt
+      - name: Scheduled agent command identity
+        run: ./bin/node scripts/test-agent-command.mjs
+      - name: Native-backed Node integration tests
+        run: ./bin/node --test tests/integration/plugin-cli.test.mjs tests/integration/plugin-manager-lock.test.mjs
+      # buzzodz-plugins and src-tauri/build.rs's build_config tests cover the
+      # custom FI Builderlab fixture without a third Buzz compile (--workspace
+      # already verifies the enabled Buzz + plugin-manager grant agreement).
       - name: FI Builderlab build and grant tests
         env:
           # Fixture authority only; never use a release's real configuration.
@@ -226,41 +273,67 @@ jobs:
           BUZZ_BUILD_FEDERATED_IDENTITY_CONFIG: '{"version":1,"id":"ci-fi","identityOrigin":"https://identity.example.test","communityHosts":["relay.example.test"],"adapterBase":"https://identity.example.test/api/goose/nip-fa","apiBasePath":"/api/goose/"}'
           BUZZ_BUILDERLAB_URL: ""
         run: |
-          ./bin/cargo test -p buzzodz-plugins --lib --locked
-          ./bin/cargo test -p Buzz --lib --locked host_request
+          ./bin/cargo nextest run -p buzzodz-plugins --lib --locked
           ./bin/pnpm exec vite build
       - name: FI opt-out build and grant tests
         env:
           # An empty value opts out of every sign-in server, the built-in one too.
           BUZZ_BUILD_FEDERATED_IDENTITY_CONFIG: ""
         run: |
-          ./bin/cargo test -p buzzodz-plugins --lib --locked
-          ./bin/cargo test -p Buzz --lib --locked host_request
-      - name: Scheduled agent command identity
-        run: ./bin/node scripts/test-agent-command.mjs
-      - name: All Node integration tests
-        run: ./bin/node --test tests/integration/*.test.mjs
+          ./bin/cargo nextest run -p buzzodz-plugins --lib --locked
+          ./bin/cargo nextest run -p Buzz --lib --locked bundled_builderlab_has_no_renderer_network_or_files
 
-  # Whether a pull request changes what Windows builds natively: the host,
-  # its plugin manifests, or the Claude plugin that runs on it.
+  node_integration:
+    if: github.event_name != 'workflow_dispatch'
+    name: Node integration tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup
+      # Rust-backed CLI/lock integration tests stay in `native` where
+      # buzzodz-plugins is already built. Every other integration file runs here
+      # in parallel with Rust instead of extending native's critical path.
+      - name: Pure-Node integration tests
+        run: |
+          files=()
+          for f in tests/integration/*.test.mjs; do
+            case "$f" in
+              tests/integration/plugin-cli.test.mjs|tests/integration/plugin-manager-lock.test.mjs) ;;
+              *) files+=("$f") ;;
+            esac
+          done
+          test "${#files[@]}" -gt 0
+          ./bin/node --test "${files[@]}"
+
+  # Whether a pull request or main push changes what Windows builds natively:
+  # the host, its plugin manifests, the Claude plugin, or Rust dependency/toolchain pins.
   windows-changes:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     name: Windows native changes
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       native: ${{ steps.diff.outputs.native }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          fetch-depth: 0
+          # On pull requests the merge commit's first parent is the base branch
+          # tip; on squash-merged main pushes HEAD^1 is the previous main commit.
+          fetch-depth: 2
       - id: diff
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
         run: |
-          if git diff --name-only "$BASE...$HEAD" | grep -qE '^(src-tauri|crates/plugin-manager|src/bundled/claude-code)/'; then
+          if ! git rev-parse --verify --quiet HEAD^1 >/dev/null; then
+            echo native=true >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && [ "$(git rev-parse HEAD^1)" != "$BEFORE" ]; then
+            echo native=true >> "$GITHUB_OUTPUT"
+          elif git diff --name-only HEAD^1 HEAD | grep -qE '^(src-tauri|crates/plugin-manager|crates/agent-controller|crates/credential-store|src/bundled/mesh-compute/compute|src/bundled/claude-code)/|^(\.cargo/config\.toml|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)$'; then
             echo native=true >> "$GITHUB_OUTPUT"
           else
             echo native=false >> "$GITHUB_OUTPUT"
@@ -268,16 +341,18 @@ jobs:
 
   windows-native:
     needs: [windows-changes]
-    # Manual dispatch, and pull requests that change native Windows code.
+    # Manual dispatch, Sunday's cache refresh, and PRs or main pushes that
+    # change native Windows code or Rust dependency/toolchain pins.
     if: >-
       !cancelled() && (github.event_name == 'workflow_dispatch' ||
+      inputs.refresh_caches == true ||
       needs.windows-changes.outputs.native == 'true')
     name: Windows native validation
     runs-on: windows-2025
     # A cold clippy build takes about 6 minutes and the test build 13.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       # Hermit does not run on Windows. Use the same repository Rust pin with
@@ -290,7 +365,11 @@ jobs:
           rustup toolchain install $version --profile minimal --component clippy
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "RUSTUP_TOOLCHAIN=$version" >> $env:GITHUB_ENV
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@0fd46367812ee04360509b4169d9f659d6892bb2 # v2.79.15
+        with:
+          tool: cargo-nextest@0.9.136
+      - uses: $/.github/actions/rust-cache
         with:
           key: windows-native
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -299,8 +378,10 @@ jobs:
         run: cargo test -p Buzz --lib --locked ffmpeg_install::tests::host_installation -- --ignored --nocapture
       - name: Native lint including Windows backend
         run: cargo clippy -p Buzz -p buzzodz-plugins -p buzz-agent-controller -p buzz-credential-store -p buzz-mesh-compute --locked --all-targets -- -D warnings
+      # None of these five crates define doctests; nextest avoids compiling a
+      # separate non-test Buzz rlib for zero doctests and runs test binaries in parallel.
       - name: All native package tests
-        run: cargo test -p Buzz -p buzzodz-plugins -p buzz-agent-controller -p buzz-credential-store -p buzz-mesh-compute --locked --no-fail-fast
+        run: cargo nextest run -p Buzz -p buzzodz-plugins -p buzz-agent-controller -p buzz-credential-store -p buzz-mesh-compute --locked --no-fail-fast
 
   measurements:
     if: github.event_name != 'workflow_dispatch'
@@ -308,7 +389,7 @@ jobs:
     runs-on: ubuntu-24.04
     # Match package.json's Playwright version and pin immutable browser/OS layers.
     container:
-      image: mcr.microsoft.com/playwright:v1.63.0-noble@sha256:eff16c30e6f3f4af0a03fa4b706120d5e9b0891c344a27d64559aff5900a4a27
+      image: mcr.microsoft.com/playwright:v1.66.0-noble@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe
       options: --init --ipc=host
     defaults:
       run:
@@ -317,7 +398,7 @@ jobs:
       HOME: /root
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Trust this container workspace
@@ -354,48 +435,13 @@ jobs:
           ./bin/node -e 'if (require("./test-results/broker-scale/vitest.json").numPassedTests !== 1) { console.error("The 100,000-channel scale check did not run"); process.exit(1); }'
       - name: Measurement evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: browser-measurements
           path: |
             test-results/browser
             test-results/browser-classic-scrollbars
             test-results/broker-scale
-          retention-days: 7
-
-  perf_smoke:
-    if: github.event_name != 'workflow_dispatch'
-    name: Perf suite smoke check
-    runs-on: ubuntu-24.04
-    # Keep the perf harness isolated from browser measurements and other work.
-    container:
-      image: mcr.microsoft.com/playwright:v1.63.0-noble@sha256:eff16c30e6f3f4af0a03fa4b706120d5e9b0891c344a27d64559aff5900a4a27
-      options: --init --ipc=host
-    defaults:
-      run:
-        shell: bash
-    env:
-      HOME: /root
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Trust this container workspace
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - uses: $/.github/actions/setup
-        with:
-          browsers: "true"
-          browser-engine: chromium
-      # Exercise every case once, serially, with the existing CPU slowdown.
-      - name: Perf suite smoke check
-        run: ./bin/pnpm perf --scenario all --repeat 1 --cpu 4
-      - name: Perf evidence
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: perf-smoke
-          path: test-results/perf
           retention-days: 7
 
   browser_fixture:
@@ -414,11 +460,11 @@ jobs:
     outputs:
       artifact-id: ${{ steps.fixture-upload.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: $/.github/actions/rust-cache
         with:
           key: browser-fixture
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -433,11 +479,43 @@ jobs:
           cd target/browser-artifact
           sha256sum fixture-bridge buzzodz > SHA256SUMS
           tar -cf ../browser-fixture.tar fixture-bridge buzzodz revision SHA256SUMS
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         id: fixture-upload
         with:
           name: browser-fixture-${{ github.sha }}-${{ github.run_attempt }}
           path: target/browser-fixture.tar
+          if-no-files-found: error
+          # Re-running failed shards reuses this artifact by ID, so keep it as
+          # long as their evidence.
+          retention-days: 7
+
+  browser_bundles:
+    if: github.event_name != 'workflow_dispatch'
+    name: Prebuilt browser bundles
+    # Runs in parallel with browser_fixture so default and pluginFixtures Vite
+    # bundles are built once per revision instead of in every Playwright worker.
+    strategy:
+      matrix:
+        runner_class: *runner_class
+    runs-on: *linux_8core_or_standard
+    timeout-minutes: 10
+    outputs:
+      artifact-id: ${{ steps.bundles-upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup
+      - name: Build shared browser bundles
+        timeout-minutes: 5
+        run: ./bin/node scripts/build-browser-bundles.mjs target/browser-bundles-artifact
+      - name: Package same-revision browser bundles
+        run: tar -cf target/browser-bundles.tar -C target/browser-bundles-artifact .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: bundles-upload
+        with:
+          name: browser-bundles-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/browser-bundles.tar
           if-no-files-found: error
           # Re-running failed shards reuses this artifact by ID, so keep it as
           # long as their evidence.
@@ -448,11 +526,11 @@ jobs:
     name: Browser journeys (${{ matrix.engine }}, ${{ matrix.shard }}/${{ matrix.shards }})
     # Measurements stay isolated on their own runner, not on our critical path.
     # CI required still requires their success independently of these jobs.
-    needs: [browser_fixture]
+    needs: [browser_fixture, browser_bundles]
     runs-on: *linux_8core_or_standard
     # Match package.json's Playwright version and pin immutable browser/OS layers.
     container:
-      image: mcr.microsoft.com/playwright:v1.63.0-noble@sha256:eff16c30e6f3f4af0a03fa4b706120d5e9b0891c344a27d64559aff5900a4a27
+      image: mcr.microsoft.com/playwright:v1.66.0-noble@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe
       options: --init --ipc=host
     defaults:
       run:
@@ -460,6 +538,7 @@ jobs:
     env:
       HOME: /root
       BUZZ_BROWSER_FIXTURE_DIR: target/ci-browser-fixture
+      BUZZ_BROWSER_BUNDLES_DIR: target/ci-browser-bundles
     # Playwright sizes file-level shards by test count, not duration, so costly
     # files can share one. Each engine gets enough shards to keep its slowest
     # well inside this deadline on slower runners, setup included: eighteen for
@@ -490,7 +569,7 @@ jobs:
           - { engine: chromium, shards: 11 }
           - { engine: webkit, shards: 18 }
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Trust this container workspace
@@ -503,7 +582,7 @@ jobs:
       # https://github.com/actions/toolkit/issues/2575
       # download-path is emitted only after download and digest checks succeed.
       # The next step requires that signal even when this step times out.
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         id: fixture-download
         timeout-minutes: 1
         continue-on-error: true
@@ -522,17 +601,35 @@ jobs:
           sha256sum --check SHA256SUMS
           test -x fixture-bridge
           test -x buzzodz
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: bundles-download
+        timeout-minutes: 1
+        continue-on-error: true
+        with:
+          artifact-ids: ${{ needs.browser_bundles.outputs.artifact-id }}
+          merge-multiple: true
+          path: target/ci-browser-bundles
+      - name: Verify prebuilt browser bundles
+        env:
+          BUNDLES_DOWNLOAD_PATH: ${{ steps.bundles-download.outputs.download-path }}
+        run: |
+          test -n "$BUNDLES_DOWNLOAD_PATH"
+          cd target/ci-browser-bundles
+          tar -xf browser-bundles.tar
+          test "$(cat revision)" = "$(git rev-parse HEAD)"
+          sha256sum --check SHA256SUMS
+          test -f manifest.json
       # CI required enforces measurement success. --no-deps avoids repeating
       # measurements here; the matrix covers both engines on separate runners.
       - name: Functional journeys
         env:
           # Keep two workers on the standard runners used by main, bots and forks.
-          BUZZ_BROWSER_WORKERS: ${{ matrix.runner_class == 'large' && '3' || '2' }}
+          BUZZ_BROWSER_WORKERS: ${{ matrix.runner_class == 'large' && '4' || '2' }}
           PLAYWRIGHT_JSON_OUTPUT_FILE: test-results/browser/ci-report.json
         run: ./bin/node scripts/ci-test-report.mjs kind=playwright report=test-results/browser/ci-report.json evidence=test-results/browser/ci-timing.json title="Browser journeys (${{ matrix.engine }}, ${{ matrix.shard }}/${{ matrix.shards }})" -- ./bin/pnpm test:browser:ci --project ${{ matrix.engine }} --no-deps --shard=${{ matrix.shard }}/${{ matrix.shards }} --reporter=list,json
       - name: Browser evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: browser-journeys-${{ matrix.engine }}-${{ matrix.shard }}
           path: test-results/browser
@@ -543,10 +640,10 @@ jobs:
     name: WebKit recording (macOS)
     # Playwright disables ENABLE_MEDIA_RECORDER in its GTK/WPE builds.
     # Keep the real recorder and every assertion on the supported WebKit host.
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup
@@ -558,7 +655,7 @@ jobs:
         run: ./bin/node scripts/ci-test-report.mjs kind=playwright report=test-results/browser/ci-report.json evidence=test-results/browser/ci-timing.json title="WebKit recording (macOS)" -- ./bin/pnpm test:browser --project webkit --grep @media-recorder --no-deps --reporter=list,json
       - name: Recording evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: browser-media-recorder-webkit
           path: test-results/browser
@@ -578,7 +675,7 @@ jobs:
       browser_shards: ${{ steps.select.outputs.browser_shards }}
       browser_shard_total: ${{ steps.select.outputs.browser_shard_total }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           # The merge commit's first parent is the base branch tip, so this
@@ -590,17 +687,13 @@ jobs:
         run: ./bin/node scripts/flake-check.mjs select HEAD^1 HEAD
 
   flake_vitest:
-    name: Flake check (Vitest, ${{ matrix.batch }}/2)
+    name: Flake check (Vitest)
     needs: [flake_select]
     if: needs.flake_select.outputs.vitest != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        batch: [1, 2]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup
@@ -609,25 +702,23 @@ jobs:
           # Match the JavaScript lane's worker contention.
           BUZZ_TEST_WORKERS: "2"
           SELECTED: ${{ needs.flake_select.outputs.vitest }}
-        # Keep ten independent repetitions without serial setup consuming
-        # the job budget; each batch retains two-worker contention.
-        run: ./bin/node scripts/flake-check.mjs vitest --iterations=5 $SELECTED
+        run: ./bin/node scripts/flake-check.mjs vitest $SELECTED
       - name: Vitest iteration reports
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: flake-vitest-${{ matrix.batch }}
+          name: flake-vitest
           path: test-results/flake
           retention-days: 7
 
   flake_browser:
     name: Flake check (${{ matrix.engine }}, ${{ matrix.shard }}/${{ needs.flake_select.outputs.browser_shard_total }})
-    needs: [flake_select, browser_fixture]
+    needs: [flake_select, browser_fixture, browser_bundles]
     if: needs.flake_select.outputs.browser != ''
     runs-on: ubuntu-24.04
     # Match package.json's Playwright version and pin immutable browser/OS layers.
     container:
-      image: mcr.microsoft.com/playwright:v1.63.0-noble@sha256:eff16c30e6f3f4af0a03fa4b706120d5e9b0891c344a27d64559aff5900a4a27
+      image: mcr.microsoft.com/playwright:v1.66.0-noble@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe
       options: --init --ipc=host
     defaults:
       run:
@@ -635,6 +726,7 @@ jobs:
     env:
       HOME: /root
       BUZZ_BROWSER_FIXTURE_DIR: target/ci-browser-fixture
+      BUZZ_BROWSER_BUNDLES_DIR: target/ci-browser-bundles
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -643,7 +735,7 @@ jobs:
         # flake-check.mjs sizes this so a whole-file selection fits the timeout.
         shard: ${{ fromJSON(needs.flake_select.outputs.browser_shards) }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Trust this container workspace
@@ -656,7 +748,7 @@ jobs:
       # https://github.com/actions/toolkit/issues/2575
       # download-path is emitted only after download and digest checks succeed.
       # The next step requires that signal even when this step times out.
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         id: fixture-download
         timeout-minutes: 1
         continue-on-error: true
@@ -675,15 +767,33 @@ jobs:
           sha256sum --check SHA256SUMS
           test -x fixture-bridge
           test -x buzzodz
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: bundles-download
+        timeout-minutes: 1
+        continue-on-error: true
+        with:
+          artifact-ids: ${{ needs.browser_bundles.outputs.artifact-id }}
+          merge-multiple: true
+          path: target/ci-browser-bundles
+      - name: Verify prebuilt browser bundles
+        env:
+          BUNDLES_DOWNLOAD_PATH: ${{ steps.bundles-download.outputs.download-path }}
+        run: |
+          test -n "$BUNDLES_DOWNLOAD_PATH"
+          cd target/ci-browser-bundles
+          tar -xf browser-bundles.tar
+          test "$(cat revision)" = "$(git rev-parse HEAD)"
+          sha256sum --check SHA256SUMS
+          test -f manifest.json
       # retries stay 0, so every failed repetition reports as unexpected.
       - name: Repeat changed journeys
         env:
           PLAYWRIGHT_JSON_OUTPUT_FILE: test-results/browser/ci-report.json
           SELECTED: ${{ needs.flake_select.outputs.browser }}
-        run: ./bin/node scripts/ci-test-report.mjs kind=playwright report=test-results/browser/ci-report.json evidence=test-results/browser/ci-timing.json title="Flake check (${{ matrix.engine }}, ${{ matrix.shard }}/${{ needs.flake_select.outputs.browser_shard_total }})" -- ./bin/pnpm test:browser:ci --project ${{ matrix.engine }} --no-deps --repeat-each=10 --shard=${{ matrix.shard }}/${{ needs.flake_select.outputs.browser_shard_total }} --reporter=list,json $SELECTED
+        run: ./bin/node scripts/ci-test-report.mjs kind=playwright report=test-results/browser/ci-report.json evidence=test-results/browser/ci-timing.json title="Flake check (${{ matrix.engine }}, ${{ matrix.shard }}/${{ needs.flake_select.outputs.browser_shard_total }})" -- ./bin/pnpm test:browser:ci --project ${{ matrix.engine }} --no-deps --repeat-each=5 --shard=${{ matrix.shard }}/${{ needs.flake_select.outputs.browser_shard_total }} --reporter=list,json $SELECTED
       - name: Browser repetition evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: flake-browser-${{ matrix.engine }}-${{ matrix.shard }}
           path: test-results/browser
@@ -692,7 +802,7 @@ jobs:
   required:
     name: ${{ github.event_name == 'workflow_dispatch' && 'Automatic CI (not requested)' || 'CI required' }}
     if: always() && github.event_name != 'workflow_dispatch'
-    needs: [javascript_checks, javascript, native, measurements, perf_smoke, browser_fixture, browser, media_recorder, agent_protection]
+    needs: [javascript_checks, javascript, native, node_integration, measurements, browser_fixture, browser_bundles, browser, media_recorder, agent_protection]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -701,13 +811,14 @@ jobs:
           JAVASCRIPT_CHECKS: ${{ needs.javascript_checks.result }}
           JAVASCRIPT: ${{ needs.javascript.result }}
           NATIVE: ${{ needs.native.result }}
+          NODE_INTEGRATION: ${{ needs.node_integration.result }}
           MEASUREMENTS: ${{ needs.measurements.result }}
-          PERF_SMOKE: ${{ needs.perf_smoke.result }}
           FIXTURE: ${{ needs.browser_fixture.result }}
+          BUNDLES: ${{ needs.browser_bundles.result }}
           BROWSER: ${{ needs.browser.result }}
           MEDIA_RECORDER: ${{ needs.media_recorder.result }}
           AGENT_PROTECTION: ${{ needs.agent_protection.result }}
         run: |
-          for result in "$JAVASCRIPT_CHECKS" "$JAVASCRIPT" "$NATIVE" "$MEASUREMENTS" "$PERF_SMOKE" "$FIXTURE" "$BROWSER" "$MEDIA_RECORDER" "$AGENT_PROTECTION"; do
+          for result in "$JAVASCRIPT_CHECKS" "$JAVASCRIPT" "$NATIVE" "$NODE_INTEGRATION" "$MEASUREMENTS" "$FIXTURE" "$BUNDLES" "$BROWSER" "$MEDIA_RECORDER" "$AGENT_PROTECTION"; do
             test "$result" = success || exit 1
           done

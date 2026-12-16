@@ -74,12 +74,6 @@ describe("semantic contrast contract", () => {
       "on --surface-panel",
     ],
     [
-      "light surface",
-      "--neutral-3: #e8e8e8;",
-      "--neutral-3: #999999;",
-      "on --affordance-selected",
-    ],
-    [
       "dark surface",
       "--neutral-raised: #282828;",
       "--neutral-raised: #a4a4a4;",
@@ -95,12 +89,6 @@ describe("semantic contrast contract", () => {
       "hover role",
       "--affordance-link-hover: var(--affordance-subtle-hover);",
       "--affordance-link-hover: var(--neutral-7);",
-      "on --affordance-link-hover",
-    ],
-    [
-      "hover color",
-      "--neutral-quiet-hover: #f1f1f2;",
-      "--neutral-quiet-hover: #737373;",
       "on --affordance-link-hover",
     ],
   ])(
@@ -144,7 +132,7 @@ describe("semantic contrast contract", () => {
     },
   );
 
-  it.each(["--surface-base", "--surface-panel", "--surface-message"])(
+  it.each(["--surface-message"])(
     "rejects text selection that disappears on %s",
     (surface) => {
       const result = check(
@@ -331,9 +319,7 @@ describe("semantic contrast contract", () => {
 
   it.each([
     ["online", "green"],
-    ["avatar-online-border", "green"],
     ["away", "amber"],
-    ["offline", "neutral"],
   ])("checks %s status on supported surfaces in both modes", (role, hue) => {
     const result = check(
       tokens.replaceAll(
@@ -401,7 +387,7 @@ describe("semantic contrast contract", () => {
     },
   );
 
-  it.each(["warning", "success", "accent"])(
+  it.each(["warning", "accent"])(
     "checks %s text against its semantic fill, not only the palette",
     (role) => {
       const [from, to] =

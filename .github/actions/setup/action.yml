@@ -36,11 +36,7 @@ runs:
         key: hermit-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ steps.pins.outputs.hermit }}
         # PR-only jobs have no main cache of their own; Hermit fetches the rest.
         restore-keys: hermit-${{ runner.os }}-${{ runner.arch }}-
-    # Inlined cashapp/activate-hermit: its action.yml references unpinned actions/cache@v5.
-    - name: Activate Hermit
-      shell: bash
-      # Output comes from the checked-out Hermit config, the same write activate-hermit made.
-      run: ./bin/hermit env --raw >> "$GITHUB_ENV" # zizmor: ignore[github-env]
+    - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
     # A cache miss downloads each tool here; bound and retry a stalled fetch.
     - name: Verify pinned tool entry points
       shell: bash

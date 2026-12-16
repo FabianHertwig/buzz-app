@@ -195,8 +195,10 @@ export class AcpSession {
     public chosen: Choice = { provider: "", model: "" },
     /** Instructions that lead its first prompt, for a harness that takes no
      * system prompt. */
-    private preamble = "",
+    public preamble = "",
   ) {}
+  /** Says which of its MCP servers failed to start, after its prompt. */
+  mcpNote = "";
 
   /** A retained voice session can run work initiated by the harness. */
   private externalRuns = false;

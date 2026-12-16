@@ -404,14 +404,9 @@ test.describe("mentioned reply priority", () => {
     await expect(
       thread.getByRole("separator", { name: "New messages" }),
     ).toBeVisible();
-    // The thread takes focus from search, so it reads without another gesture.
-    await expect
-      .poll(() =>
-        page.evaluate(
-          () => !!document.activeElement?.closest("[data-reading-surface]"),
-        ),
-      )
-      .toBe(true);
+    await expect(
+      thread.getByRole("textbox", { name: "Reply to thread", exact: true }),
+    ).toBeFocused();
     // Unread replies nested under another reply wait in their branch.
     for (const branch of await thread
       .getByRole("button", { name: /new in available replies/ })
@@ -430,7 +425,7 @@ test.describe("mentioned reply priority", () => {
 test("thread buttons show observed unread independently, clear only after reading, and expose hover/focus affordance", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   // Reading needs a 300ms dwell (use-reading.ts). An installed clock still
   // flows, so pause it wherever an open surface must not earn that dwell, and
   // run the deadline exactly where the test proves reading.
@@ -467,10 +462,9 @@ test("thread buttons show observed unread independently, clear only after readin
   await expect
     .poll(async () => (await channelUnread(page, "alpha")).threads)
     .toBe(2);
-  await expect(alpha.getByText("Alpha", { exact: true })).not.toHaveCSS(
-    "font-weight",
-    "600",
-  );
+  await expect(
+    alpha.locator("xpath=ancestor::*[@data-channel-sidebar-row]"),
+  ).not.toHaveAttribute("data-ordinary", "true");
   await openChannelDetails(page);
   await page.getByText("Diagnostics", { exact: true }).click();
   await page
@@ -495,9 +489,6 @@ test("thread buttons show observed unread independently, clear only after readin
   await expect(
     popover.getByText("Activity in Alpha", { exact: true }),
   ).toHaveCount(0);
-  await popover.screenshot({
-    path: testInfo.outputPath("activity-popover.png"),
-  });
   // The viewer's own thread and the peer thread the viewer joined. Channel
   // evidence never returns the viewer's displaced reply, so only the
   // conversation lookup can make the second thread count.
@@ -591,9 +582,6 @@ test("thread buttons show observed unread independently, clear only after readin
   });
   expect(hover.border).toBe("0px");
   expect(hover.radius).not.toBe("0px");
-  await first.screenshot({
-    path: testInfo.outputPath("thread-button-hover.png"),
-  });
   // WebKit's macOS tab policy skips buttons; keyboard input still selects
   // focus-visible modality, then focus the actual control in both engines.
   await page.keyboard.press("Tab");
@@ -920,8 +908,12 @@ test("a line placed just short of the latest reply stays in view", async ({
   const reopen = async () => {
     for (let index = 0; index < 6; index++) app.reply(root.id);
     await expect(button).toHaveAccessibleName(/Observed unread replies/);
-    await virtuaIdle(page);
-    await button.click();
+    // The shorter viewport can leave the button clipped by the timeline's
+    // edge, and the click's own scroll would land in Virtua's pointer hold.
+    await button.evaluate((element) =>
+      element.scrollIntoView({ block: "center" }),
+    );
+    await clickRow(page, button);
     await expect(line).toBeVisible();
     await expect(history).not.toHaveAttribute("data-positioning");
     return measure();
@@ -981,19 +973,16 @@ test("a line placed just short of the latest reply stays in view", async ({
   expect(Math.abs((await measure()).top)).toBeLessThan(1);
   // The reader's own scrolling still decides following: back at the latest
   // reply, a new one is followed.
-  const rows = history.locator("[data-message-id]");
-  const arrive = async () => {
-    const count = await rows.count();
-    app.reply(root.id);
-    await expect(rows).toHaveCount(count + 1);
-    return measure();
-  };
   await history.hover();
   await page.mouse.wheel(0, -200);
   await expect.poll(async () => (await measure()).below).toBeGreaterThan(100);
   await page.mouse.wheel(0, 1000);
   await expect.poll(async () => (await measure()).below).toBeLessThan(1);
-  expect((await arrive()).below).toBeLessThan(1);
+  const followed = app.reply(root.id);
+  await expect(
+    history.locator(`[data-message-id="${followed.id}"]`),
+  ).toBeInViewport();
+  expect((await measure()).below).toBeLessThan(1);
   await close();
   // Scrolled up from a fitting line that follows, a new reply leaves it there.
   await page.setViewportSize({ width, height: 950 });
@@ -1002,7 +991,11 @@ test("a line placed just short of the latest reply stays in view", async ({
   await page.mouse.wheel(0, -200);
   await expect.poll(async () => (await measure()).below).toBeGreaterThan(100);
   const away = (await measure()).below;
-  expect((await arrive()).below).toBeGreaterThan(away);
+  app.reply(root.id);
+  await expect(
+    history.getByRole("button", { name: "1 new message", exact: true }),
+  ).toBeVisible();
+  expect((await measure()).below).toBeGreaterThan(away);
 });
 
 test("channel bottom quiets ordinary replies newer than the latest top-level message without reading their threads", async ({
@@ -1021,10 +1014,9 @@ test("channel bottom quiets ordinary replies newer than the latest top-level mes
   await page
     .getByRole("textbox", { name: "Message #Alpha", exact: true })
     .focus();
-  await expect(alpha.getByText("Alpha", { exact: true })).toHaveCSS(
-    "font-weight",
-    "400",
-  );
+  await expect(
+    alpha.locator("xpath=ancestor::*[@data-channel-sidebar-row]"),
+  ).not.toHaveAttribute("data-ordinary", "true");
   await expect(button).toHaveAccessibleName(/Observed unread replies/);
 });
 

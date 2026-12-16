@@ -10,6 +10,7 @@
   "host": {
     "networkOrigins": ["https://downloads.claude.ai"],
     "files": true,
+    "fileWrites": true,
     "processes": [
       {
         "id": "read-protected",
@@ -37,7 +38,8 @@
         "program": "claude",
         "managed": {
           "dir": "claude-code",
-          "envPresence": ["ANTHROPIC_CUSTOM_HEADERS"]
+          "envPresence": ["ANTHROPIC_CUSTOM_HEADERS"],
+          "envFolders": ["CLAUDE_CONFIG_DIR"]
         }
       },
       {

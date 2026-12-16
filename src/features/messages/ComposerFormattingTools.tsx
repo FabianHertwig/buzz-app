@@ -57,12 +57,7 @@ const ToolGroup = forwardRef<HTMLDivElement, ComponentProps<typeof motion.div>>(
   function ToolGroup(props, ref) {
     const present = useIsPresent();
     return (
-      <motion.div
-        {...props}
-        ref={ref}
-        inert={!present}
-        aria-hidden={!present || undefined}
-      />
+      <motion.div {...props} ref={ref} aria-hidden={!present || undefined} />
     );
   },
 );

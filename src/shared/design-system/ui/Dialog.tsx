@@ -7,6 +7,7 @@ import {
 } from "motion/react";
 import { XIcon } from "../icons";
 import {
+  useCallback,
   useLayoutEffect,
   useRef,
   useState,
@@ -126,7 +127,22 @@ function MountedDialog({
   const [instantClose, setInstantClose] = useState(false);
   const windowDrag = useModalWindowDrag();
   const detail = useRef<HTMLDivElement>(null);
-  const focus = useFinalFocusUnlessMoved(finalFocus, undefined);
+  const rootActions = useRef<BaseDialog.Root.Actions>(null);
+  const openNow = useRef(open);
+  useLayoutEffect(() => {
+    openNow.current = open;
+  });
+  // The portal attaches the popup a few commits after opening. Base UI 1.9
+  // never finishes a close that lands before then, so the closed backdrop
+  // would keep taking clicks; a popup that attaches already closed was
+  // never shown and can go at once.
+  const unmountIfClosed = useCallback((popup: HTMLDivElement | null) => {
+    if (!popup || openNow.current) return;
+    queueMicrotask(() => {
+      if (!openNow.current) rootActions.current?.unmount();
+    });
+  }, []);
+  const focus = useFinalFocusUnlessMoved(finalFocus, unmountIfClosed);
   const transition =
     motion === "none" || (!open && instantClose) ? "none" : "default";
   const contents = (
@@ -256,6 +272,7 @@ function MountedDialog({
   );
   return (
     <BaseDialog.Root
+      actionsRef={rootActions}
       open={open && entered}
       onOpenChangeComplete={(next) => {
         if (!entered) return;
@@ -372,7 +389,6 @@ function DialogStep({
       className="buzz-dialog-step"
       data-height={height}
       data-body-layout={bodyLayout}
-      inert={!present}
       aria-hidden={!present || undefined}
       initial={away}
       animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }}

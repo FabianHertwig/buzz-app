@@ -8,6 +8,7 @@ import {
 } from "react";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { MemberChange } from "../../features/channel-members/administration-protocol";
+import { ChannelMembersDialog } from "../channels/ChannelMembersDialog";
 import { useChannelIdentityNames } from "../../features/identity-names/react";
 import { useProfileGeneration } from "../../features/relay/react";
 import { formatPublicKey } from "../../shared/identity/public-key";
@@ -16,7 +17,13 @@ import { DocAuthor, DocTime } from "./DocMetadata";
 import readerStyles from "./DocsPage.module.css";
 import { useDocsUi } from "./ui";
 import { DocImageNotice, useDocImages } from "./doc-images";
-import { DOC_BODY_PAGE, docUrl, type Doc, type DocCard } from "./model";
+import {
+  DOC_BODY_PAGE,
+  MAX_DOC_BYTES,
+  docUrl,
+  type Doc,
+  type DocCard,
+} from "./model";
 import type { DocsWorkspace } from "./workspace";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { Button } from "../../shared/design-system/ui/Button";
@@ -41,16 +48,15 @@ export function DocSharing({
   workspace,
   onClose,
   trigger,
+  visit,
 }: {
   doc: Doc;
   workspace: DocsWorkspace;
   onClose(): void;
   trigger: RefObject<HTMLElement | null>;
+  visit?: boolean;
 }) {
-  const {
-    MembersDialog: ChannelMembersDialog,
-    GeneralAccess: ChannelGeneralAccess,
-  } = useDocsUi().conversation;
+  const { GeneralAccess: ChannelGeneralAccess } = useDocsUi().conversation;
   const [error, setError] = useState("");
   const [accessChannel, setAccessChannel] = useState<ChannelSummary>();
   const [busy, setBusy] = useState(false);
@@ -110,6 +116,7 @@ export function DocSharing({
     const role = change.role;
     if (role === "owner")
       throw new Error("Doc ownership cannot be transferred.");
+    if (role === "writer") throw new Error("Docs have no writer access.");
     await run(
       (active) =>
         workspace.setMember(
@@ -127,6 +134,7 @@ export function DocSharing({
       session={session}
       channelId={doc.channel}
       trigger={trigger}
+      visit={visit ?? false}
       close={onClose}
       title="Share access"
       nonMemberLabel="Not in this doc"
@@ -289,6 +297,7 @@ export function DocRevisionPreview({
         {revision.markdown ? (
           <Markdown
             content={revision.markdown}
+            maxLength={MAX_DOC_BYTES}
             scale="document"
             images={images}
             session={workspace.session}
@@ -463,6 +472,7 @@ export function DocHistory({
   onClose,
   selection,
   trigger,
+  visit,
 }: {
   doc: Doc;
   workspace: DocsWorkspace;
@@ -475,6 +485,7 @@ export function DocHistory({
   onClose(): void;
   selection: { revision?: string };
   trigger: RefObject<HTMLElement | null>;
+  visit?: boolean;
 }) {
   const revision = selection.revision;
   const { id, channel } = doc;
@@ -510,6 +521,7 @@ export function DocHistory({
   return (
     <Dialog
       open
+      visit={visit ?? false}
       onOpenChange={(open) => {
         if (!open) onClose();
       }}

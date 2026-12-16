@@ -112,7 +112,11 @@ test("a details message that shows as text past a parse limit folds to its brief
   const folded = await lines(other);
   expect(folded.shown).toBeCloseTo(4, 0);
   expect(folded.whole).toBeGreaterThan(60);
-  await more.click();
+  // The toggle sits at the timeline's bottom edge. Virtua holds the list's
+  // pointer events off for 150ms after every scroll, and Playwright's retry
+  // scrolls again, so a click can reach the scroller instead. This test is
+  // about the fold, not hit testing: toggle by keyboard.
+  await more.press("Enter");
   const less = row(page, other).getByRole("button", {
     name: "Show less",
     exact: true,
@@ -121,7 +125,7 @@ test("a details message that shows as text past a parse limit folds to its brief
   const whole = await lines(other);
   expect(whole.shown).toBeGreaterThan(60);
   expect(whole.shown).toBeCloseTo(whole.whole, 0);
-  await less.click();
+  await less.press("Enter");
   await expect(more).toHaveAttribute("aria-expanded", "false");
   expect((await lines(other)).shown).toBeCloseTo(4, 0);
   // Show more is reading intent, so the timeline stopped following. Go back

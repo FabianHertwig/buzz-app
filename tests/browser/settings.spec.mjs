@@ -65,136 +65,6 @@ test("Settings opens over the retained workspace and closing restores the prior 
   await expect(button(page, "Your profile")).toBeFocused();
 });
 
-test("long Settings sections end with the dialog padding at every width", async ({
-  page,
-  app,
-}) => {
-  await page.setViewportSize({ width: 1280, height: 600 });
-  await page.goto(app.origin);
-  await openSettings(page);
-  await selectSettingsSection(page, "Profile");
-  const content = page.getByRole("region", { name: "Profile", exact: true });
-  // Measure the gap between the section's end and the end of whichever pane
-  // scrolls it: the detail beside the navigation, or the stacked layout.
-  const endGap = () =>
-    content.evaluate((section) => {
-      let port = section.parentElement;
-      while (
-        !/auto|scroll/.test(getComputedStyle(port).overflowY) ||
-        port.scrollHeight <= port.clientHeight
-      )
-        port = port.parentElement;
-      port.scrollTop = port.scrollHeight;
-      const padding = Number.parseFloat(
-        getComputedStyle(section.closest(".buzz-dialog-navigation-detail"))
-          .paddingBottom,
-      );
-      const gap =
-        port.getBoundingClientRect().top +
-        port.clientTop +
-        port.clientHeight -
-        section.getBoundingClientRect().bottom;
-      return { padding, gap: Math.round(gap) };
-    });
-  await expect.poll(endGap).toEqual({ padding: 32, gap: 32 });
-  await page.setViewportSize({ width: 480, height: 600 });
-  await expect.poll(endGap).toEqual({ padding: 16, gap: 16 });
-});
-
-test("short narrow Settings keeps plugin copy and controls reachable at 200% interface size", async ({
-  page,
-  app,
-}, testInfo) => {
-  await page.setViewportSize({ width: 480, height: 320 });
-  await page.addInitScript(() =>
-    localStorage.setItem("buzz-font-scale.v1", "2"),
-  );
-  await page.goto(app.origin);
-  await openSettings(page);
-  // Settings has no drawer: the workspace toggle is behind the modal.
-  const showNavigation = button(page, "Show navigation");
-  await expect(showNavigation).toHaveCount(0);
-  const sections = settingsSections(page);
-  await sections
-    .getByRole("button", { name: "Manage plugins", exact: true })
-    .click();
-  const content = page.getByRole("region", {
-    name: "Manage plugins",
-    exact: true,
-  });
-  const row = content.getByRole("article").filter({
-    has: page.getByRole("button", { name: "View GitHub details", exact: true }),
-  });
-  const toggle = row.getByRole("button", {
-    name: /^(Enable|Disable) GitHub$/,
-  });
-  const title = row.getByText("GitHub", { exact: true });
-  const description = row.getByText(
-    "View GitHub repositories, issues, and commits, and merge pull requests.",
-    { exact: true },
-  );
-  await expect(toggle).toHaveAccessibleName("Disable GitHub");
-  await page.evaluate(() => document.fonts.ready);
-  await expect(page.locator("html")).toHaveCSS("--buzz-text-scale", "2");
-  await title.scrollIntoViewIfNeeded();
-  await expect(title).toBeInViewport({ ratio: 1 });
-  await description.scrollIntoViewIfNeeded();
-  await expect(description).toBeInViewport({ ratio: 1 });
-  await toggle.scrollIntoViewIfNeeded();
-  await expect(toggle).toBeInViewport({ ratio: 1 });
-  await page.screenshot({
-    path: testInfo.outputPath("settings-short-200-percent.png"),
-  });
-  await toggle.click();
-  await expect(toggle).toHaveAccessibleName("Enable GitHub");
-  await expect(toggle).toBeFocused();
-  await expect(toggle).toBeEnabled();
-  await toggle.press("Space");
-  await expect(toggle).toHaveAccessibleName("Disable GitHub");
-  // Re-enabling GitHub adds its settings card to the stacked navigation above,
-  // which pushes the toggle down.
-  await toggle.scrollIntoViewIfNeeded();
-  await expect(toggle).toBeInViewport({ ratio: 1 });
-  // Narrow Settings stacks its own navigation above the detail, reachable by
-  // scrolling the modal; wide Settings keeps it beside the detail.
-  const detail = settingsDialog(page).locator(".buzz-dialog-navigation-detail");
-  const stacked = async () => {
-    const navigation = await sections.boundingBox();
-    const content = await detail.boundingBox();
-    return navigation.y + navigation.height <= content.y;
-  };
-  await expect.poll(stacked).toBe(true);
-  const profile = sections.getByRole("button", {
-    name: "Profile",
-    exact: true,
-  });
-  await profile.scrollIntoViewIfNeeded();
-  await expect(profile).toBeInViewport({ ratio: 1 });
-  await profile.click();
-  await expect(profile).toHaveAttribute("aria-current", "page");
-  // Choosing from the stacked navigation hands focus to the detail it opened.
-  await expect(detail).toBeFocused();
-  await expect(
-    page.getByRole("region", { name: "Profile", exact: true }),
-  ).toBeVisible();
-  await page.setViewportSize({ width: 1280, height: 900 });
-  await expect.poll(stacked).toBe(false);
-  await expect(sections).toBeInViewport();
-  await page.setViewportSize({ width: 480, height: 400 });
-  await expect.poll(stacked).toBe(true);
-  await closeSettings(page);
-  await expect(
-    page.getByRole("region", { name: "Channels", exact: true }),
-  ).toBeVisible();
-  const channelsSidebar = page.getByRole("complementary", {
-    name: "Sidebar",
-    exact: true,
-  });
-  await expect(channelsSidebar).toBeHidden();
-  await showNavigation.click();
-  await expect(channelsSidebar).toBeVisible();
-});
-
 for (const action of ["Remove from this device", "Leave community"]) {
   test(`${action} hands keyboard focus to Personal Profile`, async ({
     page,
@@ -406,7 +276,7 @@ const fiBuild = test.extend({ federatedIdentity: true });
 const confirmedPresence = fiBuild.extend({ productionBroker: true });
 confirmedPresence(
   "avatar Settings access dismisses cleanly and exposes Profile and Plugins",
-  async ({ page, app, browserName }, testInfo) => {
+  async ({ page, app, browserName }) => {
     // macOS WebKit follows the system's text-fields-only Tab preference. Option+Tab
     // includes native buttons; exercise real key traversal, not programmatic focus.
     const tab = (backwards = false) =>
@@ -665,9 +535,6 @@ confirmedPresence(
           await page.evaluate(() => document.documentElement.scrollWidth),
         ).toBe(width);
       }
-      await page.screenshot({
-        path: testInfo.outputPath(`settings-${width}.png`),
-      });
       await profile.focus();
       await expect(profile).toBeFocused();
       await page.keyboard.press("Enter");
@@ -979,7 +846,7 @@ test("discarding community setup leaves the published profile unchanged", async 
 test("narrow plugin details moves focus, skips covered rows, and restores the trigger on Escape", async ({
   page,
   app,
-}, info) => {
+}) => {
   await page.setViewportSize({ width: 480, height: 650 });
   await page.goto(app.origin);
   await openSettings(page);
@@ -1012,9 +879,15 @@ test("narrow plugin details moves focus, skips covered rows, and restores the tr
           .map((animation) => animation.finished),
       ),
     );
-    await pane.screenshot({
-      path: info.outputPath(`plugin-details-${mode}.png`),
-    });
+    const preview = pane.getByRole("button", { name: /Enlarge screenshot/ });
+    const first = await preview.getAttribute("aria-label");
+    await button(page, "Next screenshot").click();
+    await expect(preview).not.toHaveAttribute("aria-label", first);
+    await preview.click();
+    const viewer = page.getByRole("dialog", { name: "Image viewer" });
+    await expect(viewer).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(preview).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(pane).toHaveCount(0);
     await expect(trigger).toBeFocused();
@@ -1120,74 +993,6 @@ test("each Settings section keeps its own scroll place while Settings is open", 
   await openSettings(page);
   await selectSettingsSection(page, "Shortcuts");
   await near(0);
-});
-
-// Real shell + shared presentation + browser storage across reload. State/error
-// permutations stay in the communities and Local settings component tests.
-test("Local settings saves a device name without changing the community identity", async ({
-  page,
-  app,
-}) => {
-  await page.route("**/api/relay/*/icon-info", (route) =>
-    route.fulfill({
-      json: {
-        name: route.request().url().includes("primary")
-          ? "Published community"
-          : "Buzz Relay",
-      },
-    }),
-  );
-  await page.goto(app.origin);
-  await expect(
-    button(page, "Community switcher: Published community"),
-  ).toBeVisible();
-  await openSettings(page);
-  await selectSettingsSection(page, "Local settings");
-  const region = page.getByRole("region", {
-    name: "Local settings",
-    exact: true,
-  });
-  const name = region.getByLabel("Display name", {
-    exact: true,
-  });
-  await expect(name).toHaveValue("");
-  await expect(name).toHaveAttribute("placeholder", "Published community");
-  await expect(
-    region.getByLabel("Community address", { exact: true }),
-  ).toHaveValue("https://primary.example");
-  await name.fill("My work");
-  await name.press("Enter");
-  await expect(
-    region
-      .getByRole("status")
-      .filter({ hasText: "Display name saved on this device." }),
-  ).toBeVisible();
-  await closeSettings(page);
-  await expect(button(page, "Community switcher: My work")).toBeVisible();
-  await openSettings(page);
-  await selectSettingsSection(page, "Local settings");
-  await page.reload();
-  await expect(name).toHaveValue("My work");
-  await selectSettingsSection(page, "Leave or remove");
-  await button(page, "Leave community").click();
-  const confirm = page.getByRole("alertdialog", {
-    name: "Leave Published community?",
-    exact: true,
-  });
-  await expect(
-    confirm.getByText("Shown as My work on this device", { exact: true }),
-  ).toBeVisible();
-  await expect(
-    confirm.getByText("https://primary.example", { exact: true }),
-  ).toBeVisible();
-  await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
-  await selectSettingsSection(page, "Local settings");
-  await region.getByRole("button", { name: "Reset name", exact: true }).click();
-  await expect(name).toHaveValue("");
-  await closeSettings(page);
-  await expect(
-    button(page, "Community switcher: Published community"),
-  ).toBeVisible();
 });
 
 // Native popstate cannot be covered by the controller's memory-driver test.

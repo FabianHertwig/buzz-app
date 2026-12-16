@@ -47,7 +47,7 @@ async function savedInvitations(page, scope) {
 test("People Add retires a recorded then removed Solo invitation without replaying it", async ({
   page,
   app,
-}, info) => {
+}) => {
   const now = Date.now();
   await page.clock.setFixedTime(new Date(now));
   const person = app.serveProfile(generateSecretKey(), { name: "Aria" });
@@ -160,7 +160,6 @@ test("People Add retires a recorded then removed Solo invitation without replayi
     "15-minute delivery window",
   );
   expect(publications).toHaveLength(0);
-  await access.screenshot({ path: info.outputPath("SOLO_LEGACY_WAIT.png") });
 
   await page.clock.setFixedTime(new Date(now + 2000));
   await addAria();

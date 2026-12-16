@@ -60,11 +60,10 @@ export function BestieNavigationProvider({
     (agent || choices.status !== "ready" || !choices.complete)
       ? saved
       : undefined;
-  const channels = useSyncExternalStore(
+  const channelId = useSyncExternalStore(
     session.channels.subscribeList,
-    session.channels.list,
+    () => bestieChat(session.channels.list().channels, viewer, promoted)?.id,
   );
-  const channel = bestieChat(channels.channels, viewer, promoted);
   const bestie = agent?.pubkey;
   const generation = useProfileGeneration(session.profiles);
   // Evictions also count cancelled background reads, so a cache shrink while
@@ -116,7 +115,7 @@ export function BestieNavigationProvider({
   return (
     <BestieNavigationContext value={mark}>
       <BestieConversationContext
-        value={channel ? { session, channelId: channel.id } : undefined}
+        value={channelId ? { session, channelId } : undefined}
       >
         {children}
       </BestieConversationContext>

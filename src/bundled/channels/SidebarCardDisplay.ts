@@ -1,10 +1,11 @@
-import { createContext, useSyncExternalStore } from "react";
+import { createContext, useCallback, useSyncExternalStore } from "react";
 import { readView, subscribeView, writeView } from "../../shared/view-state";
 
 /** How a card draws its rows: a list of names, or a wrap of identity tiles. */
 export type SidebarCardDisplay = "list" | "icons";
 
 const displayKey = "sidebar:card-display";
+const noSubscription = () => () => {};
 
 /** The display of the card around a row; rows outside a card are a list. */
 export const SidebarCardDisplayContext =
@@ -26,18 +27,27 @@ function savedDisplays(scope: string): Record<string, "icons"> {
  * scope the card has no saved state and stays a list.
  */
 export function useSidebarCardDisplay(scope: string | undefined, card: string) {
-  const display = useSyncExternalStore<SidebarCardDisplay>(
-    (change) => (scope ? subscribeView(scope, change) : () => {}),
-    () => (scope && savedDisplays(scope)[card]) || "list",
+  const subscribe = useCallback(
+    (change: () => void) =>
+      scope ? subscribeView(scope, change, displayKey) : noSubscription(),
+    [scope],
   );
-  const change = (next: SidebarCardDisplay) => {
-    if (!scope) return;
-    const { [card]: _, ...rest } = savedDisplays(scope);
-    writeView(
-      scope,
-      displayKey,
-      next === "icons" ? { ...rest, [card]: next } : rest,
-    );
-  };
+  const get = useCallback(
+    (): SidebarCardDisplay => (scope && savedDisplays(scope)[card]) || "list",
+    [scope, card],
+  );
+  const display = useSyncExternalStore<SidebarCardDisplay>(subscribe, get, get);
+  const change = useCallback(
+    (next: SidebarCardDisplay) => {
+      if (!scope) return;
+      const { [card]: _, ...rest } = savedDisplays(scope);
+      writeView(
+        scope,
+        displayKey,
+        next === "icons" ? { ...rest, [card]: next } : rest,
+      );
+    },
+    [scope, card],
+  );
   return [display, change] as const;
 }

@@ -10,6 +10,7 @@ import {
   type SettingsSchema,
   type Subject,
 } from "./agent-config";
+import { NOT_OWNERS } from "./mcp-servers";
 import { offRecommended, PRESET } from "./recommended";
 import type { Team } from "./store";
 
@@ -29,6 +30,9 @@ export type StartInput<C extends object> = Readonly<{
    * only source of `workspace` and unsynced fields in every mode. */
   local: C;
   agentType: string;
+  /** The agent's owner: only a settings revision they published starts the
+   * MCP servers it carries. */
+  owner: string;
   /** Absent while the agent has no config channel: the type is `local`. */
   settings?: Readonly<{
     mode: Mode;
@@ -117,10 +121,28 @@ export function resolveStart<C extends object>(input: StartInput<C>): Start<C> {
       ? { ...config, preset: PRESET }
       : offRecommended(config);
     // So are plugin notes; a local agent's stay without them.
-    const { pluginNotes: _, ...rest } = config as { pluginNotes?: unknown };
-    config = (
-      read.pluginNotes ? { ...rest, pluginNotes: read.pluginNotes } : rest
-    ) as typeof config;
+    // So is its MCP server list, but only from a revision its owner
+    // published: anyone else who can write the settings is paused.
+    const {
+      pluginNotes: _,
+      mcpServers: __,
+      mcpPaused: ___,
+      ...rest
+    } = config as {
+      pluginNotes?: unknown;
+      mcpServers?: unknown;
+      mcpPaused?: unknown;
+    };
+    const owners = entry.head.pubkey === input.owner;
+    config = {
+      ...rest,
+      ...(read.pluginNotes && { pluginNotes: read.pluginNotes }),
+      // A revision another wrote pauses the list even when it carries none,
+      // so it can't clear the owner's off switches by leaving it out.
+      ...(owners
+        ? read.mcpServers !== undefined && { mcpServers: read.mcpServers }
+        : { mcpPaused: NOT_OWNERS }),
+    } as typeof config;
     applied = read.settings;
     revisions.push(entry.head.id);
   }

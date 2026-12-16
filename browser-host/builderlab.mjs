@@ -71,7 +71,8 @@ function callbackPage(status) {
 /** Account routes forwarded with allowlisted string fields only. */
 const ROUTES = {
   identity: ["/v1/buzz/nostr-identities/current", []],
-  unbind: ["/v1/buzz/nostr-identities/delete", []],
+  unbind: ["/v1/buzz/nostr-identities/unpair", ["expected_pubkey_hex"]],
+  "legacy-unbind": ["/v1/buzz/nostr-identities/delete", []],
   list: ["/v1/buzz/communities/list", []],
   availability: ["/v1/buzz/communities/availability", ["name"]],
   create: ["/v1/buzz/communities", ["name"]],
@@ -542,7 +543,7 @@ export function createBuilderlab({
             ].includes(path)
           : apps
             ? /^\/v1\/agent\//.test(path)
-            : /^\/(?:v3\/beekeeper\/|v1\/buzz\/known-communities\/(?:list|add|remove)$)/.test(
+            : /^\/(?:v3\/beekeeper\/|v1\/buzz\/known-communities\/(?:list|add|remove)$|list-oauth-extensions$|delete-oauth-extension$)/.test(
                 path,
               ))
       )
@@ -554,6 +555,12 @@ export function createBuilderlab({
         )
       )
         throw new Error("Unsupported Builderlab method");
+      // These RPC routes take only a JSON POST, as the native grant allows.
+      if (
+        ["/list-oauth-extensions", "/delete-oauth-extension"].includes(path) &&
+        (method !== "POST" || url.search)
+      )
+        throw new Error("Unsupported Builderlab request");
       const headers = {
         Accept: "application/json",
         ...(apps
@@ -669,6 +676,7 @@ export function createBuilderlab({
       return done;
     },
     async call(action, input) {
+      const session = credential;
       const route = Object.hasOwn(ROUTES, action) ? ROUTES[action] : undefined;
       if (!route) return undefined;
       const [path, fields] = route;
@@ -679,7 +687,26 @@ export function createBuilderlab({
           throw new Error(`Missing ${field}`);
         body[field] = value;
       }
-      return request(path, body);
+      if (action === "unbind" || action === "legacy-unbind") {
+        const expected = input?.expected_pubkey_hex;
+        if (typeof expected !== "string" || !/^[0-9a-f]{64}$/.test(expected))
+          throw new Error("Invalid expected public key");
+        const current = await request(
+          "/v1/buzz/nostr-identities/current",
+          {},
+          session,
+        );
+        if (current.error) return current;
+        if (
+          current.identity?.pubkey_hex !== expected ||
+          (current.capabilities?.can_repair_identity === true) !==
+            (action === "unbind")
+        )
+          throw new Error(
+            "The account’s identity actions changed. Refresh and review the consequences again.",
+          );
+      }
+      return request(path, body, session);
     },
   };
   return broker;

@@ -74,7 +74,13 @@ it("reports enumeration failures and retries without capturing audio", async () 
     h.media.enumerateDevices.mockRejectedValueOnce(new Error("unavailable"));
     await h.settings.refresh();
     expect(h.settings.snapshot().error).toContain("Couldn’t list");
-    await h.settings.refresh();
+    const retry = h.settings.refresh();
+    // The error and its retry button stay up while the retry runs.
+    expect(h.settings.snapshot()).toMatchObject({
+      loading: true,
+      error: expect.stringContaining("Couldn’t list"),
+    });
+    await retry;
     expect(h.settings.snapshot().error).toBeUndefined();
     expect(h.input).not.toHaveBeenCalled();
     expect(h.output).not.toHaveBeenCalled();
