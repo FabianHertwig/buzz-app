@@ -2216,29 +2216,77 @@ it("keeps a photo that replaced the one a refused send carried", async () => {
   expect(readView(scope, `${own}:files`, [])).toEqual([replacement]);
 });
 
-it("leaves a newer photo-only draft when keeping a refused send's text fails", async () => {
+it("keeps a newer photo-only draft as it is when releasing a refused send", async () => {
   const t = setup();
   await stuck(t);
-  // Only a photo is saved for Avery now, and the text cannot be saved.
+  // Only a photo is saved for Avery now: a draft of its own.
   const own = `direct-message:draft:${other.pubkey}`;
-  writeView(scope, own, null);
+  writeView(scope, own, { text: "", recipients: [] });
   writeView(scope, `${own}:files`, [photo]);
-  const setItem = Storage.prototype.setItem;
-  vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
-    this: Storage,
-    key: string,
-    value: string,
-  ) {
-    if (key.endsWith(`${JSON.stringify(own)}]`))
-      throw new Error("Quota exceeded");
-    setItem.call(this, key, value);
-  });
   t.mount(t.create());
-  expect(
-    await screen.findByRole("button", { name: "Retry send" }),
-  ).toBeInTheDocument();
-  expect(t.records().some((item) => item.recovery)).toBe(true);
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  expect(mentionDraft(readView(scope, own, null)).text).toBe("");
   expect(readView(scope, `${own}:files`, [])).toEqual([photo]);
+});
+
+it("keeps a newer file selection when an hour-old send reads back as delivered", async () => {
+  const t = setup();
+  t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
+  const f = attachable(t);
+  await t.user.click(await screen.findByRole("option", { name: "Avery" }));
+  await t.user.type(screen.getByRole("textbox"), "See attached");
+  await f.attach();
+  await waitFor(() => expect(f.files.snapshot()[0]?.status).toBe("ready"));
+  await t.user.click(send());
+  await waitFor(() =>
+    expect(t.records().find((item) => item.recovery)?.delivery).toBe("unknown"),
+  );
+  f.view.unmount();
+  f.owner.dispose();
+  // The same photo, renamed since the send.
+  const own = `direct-message:draft:${other.pubkey}`;
+  const renamed = { ...photo, name: "renamed.png" };
+  writeView(scope, `${own}:files`, [renamed]);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 60 * 60_000);
+  t.publish.mockResolvedValue();
+  attachable(t);
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  expect(readView(scope, `${own}:files`, [])).toEqual([renamed]);
+  expect(mentionDraft(readView(scope, own, null)).text).toBe("See attached");
+});
+
+it("clears a delivered photo from this session once an hour-old send reads back as delivered", async () => {
+  const t = setup();
+  t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
+  const f = attachable(t);
+  await t.user.click(await screen.findByRole("option", { name: "Avery" }));
+  await f.attach();
+  await waitFor(() => expect(f.files.snapshot()[0]?.status).toBe("ready"));
+  await t.user.click(send());
+  await waitFor(() =>
+    expect(t.records().find((item) => item.recovery)?.delivery).toBe("unknown"),
+  );
+  f.view.unmount();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 60 * 60_000);
+  t.publish.mockResolvedValue();
+  t.mount(f.owner);
+  await waitFor(() =>
+    expect(t.records().some((item) => item.recovery)).toBe(false),
+  );
+  expect(
+    attachmentDraft(
+      f.owner.session,
+      `${scope}:direct-message:draft:${other.pubkey}`,
+      channel,
+      true,
+    ).snapshot(),
+  ).toEqual([]);
 });
 
 it("keeps only the caption of a refused photo send where files cannot be attached", async () => {
