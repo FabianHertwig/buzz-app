@@ -115,7 +115,7 @@ const audience = {
   type: "string",
   enum: ["everyone", "details", "agents"],
   description:
-    "everyone: a short reply for the people here. details: a longer write-up whose first paragraph, at most 50 words, is shown until opened; send it last. agents: delegating to, asking or answering agents, and low-level progress; people can read it but aren't notified.",
+    "everyone: a short reply for the people here, at most 128 words. details: a longer write-up whose first paragraph, at most 50 words, is shown until opened; send it last. agents: delegating to, asking or answering agents, and low-level progress; people can read it but aren't notified.",
 } as const;
 const path = {
   type: "string",
