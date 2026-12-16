@@ -2284,9 +2284,14 @@ it("rechecks the managed release after a pending app-server launch", async () =>
     replacement.runtime.dispose();
   }
 });
-it.each(["turn", "compact"])(
-  "resumes on the replacement after the former release refuses a saved thread during %s",
-  async (action) => {
+it.each([
+  ["turn", "notLoaded"],
+  ["compact", "notLoaded"],
+  ["turn", "notSubscribed"],
+  ["compact", "unsubscribed"],
+] as const)(
+  "hands off a saved thread after a failed %s resume reports %s on unsubscribe",
+  async (action, status) => {
     vi.stubGlobal("RTCPeerConnection", class {});
     const f = fixture();
     const other = second(f);
@@ -2298,6 +2303,9 @@ it.each(["turn", "compact"])(
     const place = { channelId: "channel", root };
     let connection: Awaited<ReturnType<typeof join>> | undefined;
     former.threadIds.prefix = "former";
+    former.release.status = status;
+    former.process.end.mockResolvedValue(undefined);
+    former.process.kill.mockResolvedValue(undefined);
     f.huddleChannels.add("room");
     try {
       await f.runtime.run(seed);
@@ -2311,18 +2319,20 @@ it.each(["turn", "compact"])(
       connection = await join(f, other.delivery("other agent"), {
         signal: seat.signal,
       });
-      former.failures.set("thread/resume", "permission denied");
+      const failure =
+        status === "notLoaded" ? "permission denied" : "cannot read history";
+      former.failures.set("thread/resume", failure);
       if (action === "compact") {
         await expect(
           f.runtime.session(agent, place, "compact"),
-        ).rejects.toThrow("permission denied");
+        ).rejects.toThrow(failure);
       } else {
         await f.runtime.run(f.delivery("refused retry"));
         await expect(
           f.workingUntil.mock.calls.at(-1)?.[0],
         ).resolves.toMatchObject({
           ok: false,
-          error: expect.stringContaining("permission denied"),
+          error: expect.stringContaining(failure),
         });
       }
       former.failures.delete("thread/resume");
@@ -2331,6 +2341,23 @@ it.each(["turn", "compact"])(
       );
       f.spawn.mockImplementationOnce(replacement.spawn);
       await f.runtime.run(f.delivery("resume the saved thread"));
+      if (status !== "notLoaded") {
+        // An error after load can leave the writer lock held, even after
+        // unsubscribe. Keep the old server alive for the other agent's seat.
+        await vi.waitFor(() =>
+          expect(replacement.sent).toContainEqual(
+            expect.objectContaining({ method: "config/read" }),
+          ),
+        );
+        expect(
+          replacement.sent.some(({ method }) => method === "thread/resume"),
+        ).toBe(false);
+        expect(former.process.end).not.toHaveBeenCalled();
+        former.emit({
+          method: "thread/closed",
+          params: { threadId: "thread-1" },
+        });
+      }
       await vi.waitFor(() => expect(replacement.starts()).toHaveLength(1));
       expect(replacement.starts()[0]?.params).toMatchObject({
         threadId: "thread-1",
@@ -2340,6 +2367,7 @@ it.each(["turn", "compact"])(
     } finally {
       seat.abort();
       await connection?.close();
+      former.exits.resolve(0);
       f.runtime.dispose();
       former.runtime.dispose();
       replacement.runtime.dispose();

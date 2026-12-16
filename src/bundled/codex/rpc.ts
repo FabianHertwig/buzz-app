@@ -157,9 +157,13 @@ export class AppServer {
    * unsubscribe before resuming that thread with new instructions. */
   async releaseThread(threadId: string) {
     this.unconfirmedReleases.add(threadId);
-    await this.request("thread/unsubscribe", { threadId });
+    const result = await this.request<{ status?: string } | undefined>(
+      "thread/unsubscribe",
+      { threadId },
+    );
     this.unconfirmedReleases.delete(threadId);
     this.contexts.forget(threadId);
+    return result?.status;
   }
   async confirmThreadReleased(threadId: string) {
     if (this.unconfirmedReleases.has(threadId))

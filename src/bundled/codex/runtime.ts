@@ -555,8 +555,15 @@ async function resumeThread<T>(
       excludeTurns: true,
     });
   } catch (error) {
-    // A lost response can still leave a loaded thread on this process.
-    if (error instanceof Refused && !alreadyOwned) threads?.delete(threadId);
+    if (threads) {
+      const status = await releaseThread(server.rpc, threadId).catch(
+        () => undefined,
+      );
+      // Codex can return an error after it loads the thread and opens its
+      // writer. An unsubscribe alone does not release a loaded thread.
+      if (error instanceof Refused && !alreadyOwned && status === "notLoaded")
+        threads.delete(threadId);
+    }
     throw error;
   }
 }
@@ -1256,6 +1263,7 @@ export class CodexRuntime {
           control?.kind === "eligible" ? control.gateway : undefined;
         const headed = this.gatewayParams(prepared, gateway);
         if (gateway && !headed) notice = this.unheaded();
+        let needsRelease = true;
         try {
           if (gateway && headed) {
             const bound = continueSession(gateway.route, thread.gateway);
@@ -1282,7 +1290,10 @@ export class CodexRuntime {
           }
           signal.throwIfAborted();
           bridge?.bind(thread.threadId);
+          // A failed ordinary resume already tries to release its thread.
+          needsRelease = !server.resumableThreads;
           await resumeThread(server, thread.threadId, params);
+          needsRelease = true;
           signal.throwIfAborted();
           await this.compact(rpc, signal, thread.threadId, agent.key, key);
           this.status(agent.key, key, "Idle", notice);
@@ -1296,7 +1307,7 @@ export class CodexRuntime {
           throw error;
         } finally {
           await bridge?.close();
-          if (server.resumableThreads?.has(thread.threadId) !== false)
+          if (needsRelease)
             await releaseThread(rpc, thread.threadId).catch(() => undefined);
         }
       } finally {
