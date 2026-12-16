@@ -852,7 +852,9 @@ it("allows retry after a proxy refusal and respects a shared API pause", async (
       selectedMethod="agents"
     />,
   );
-  await user.click(await screen.findByRole("button", { name: "Retry" }));
+  (await screen.findByRole("button", { name: "Retry" })).focus();
+  await user.keyboard("{Enter}");
+  expect(screen.getByRole("tabpanel", { name: "Agents" })).toHaveFocus();
   await user.click(await screen.findByRole("button", { name: "Retry" }));
   expect(await screen.findByRole("alert")).toBeVisible();
   expect(vi.mocked(invoke)).toHaveBeenCalledTimes(2);

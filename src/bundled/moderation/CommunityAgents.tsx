@@ -107,7 +107,7 @@ export function CommunityAgents({
         </p>
       )}
       {state.kind === "error" && (
-        <div className="flex flex-col items-start gap-3">
+        <div ref={actions} className="flex flex-col items-start gap-3">
           <p role="alert" className="m-0 text-body-sm">
             Could not load community agents.
           </p>
