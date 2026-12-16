@@ -2195,14 +2195,16 @@ export function ChannelInventory({
               surface.focus();
               return;
             }
-            const trigger = activeChannelRows(sidebar.list.current).find(
+            // The frame, not just the scrolling list: a pinned row lives above it.
+            const frame = sidebarFrameRoot();
+            const trigger = activeChannelRows(frame).find(
               (row) => row.dataset.channelId === channel.id,
             );
             const section = trigger?.closest("[data-sidebar-section]");
             const rows = activeChannelRows(section);
             const index = rows.indexOf(trigger as HTMLButtonElement);
             const survivingSummary = [
-              ...(sidebar.list.current?.querySelectorAll<HTMLElement>(
+              ...(frame?.querySelectorAll<HTMLElement>(
                 "[data-sidebar-section] details > summary",
               ) ?? []),
             ].find((summary) => !section?.contains(summary));

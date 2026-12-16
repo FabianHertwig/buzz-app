@@ -6046,6 +6046,41 @@ it("pins a channel to the sticky header above the scrolling list and unpins it b
   preferences.dispose();
 });
 
+it("focuses the next pinned DM after closing a pinned DM by keyboard", async () => {
+  const h = fixture(undefined, "ready", [
+    { id: "alice", name: "Alice", channelType: "dm" },
+    { id: "bob", name: "Bob", channelType: "dm" },
+    { id: "beta", name: "beta", channelType: "stream" },
+  ]);
+  const user = userEvent.setup();
+  const { container } = render(h.view("beta"));
+  for (const name of ["Alice", "Bob"]) {
+    fireEvent.keyDown(await screen.findByRole("button", { name }), {
+      key: "ContextMenu",
+    });
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Pin to top" }),
+    );
+  }
+  const pinnedRegion = container.querySelector<HTMLElement>(
+    "[data-sidebar-pinned]",
+  );
+  if (!pinnedRegion) throw new Error("Expected pinned sidebar region");
+  const alice = within(pinnedRegion).getByRole("button", { name: "Alice" });
+  const bob = within(pinnedRegion).getByRole("button", { name: "Bob" });
+  // A regular section stays visible below the pinned rows.
+  expect(screen.getByRole("button", { name: "beta" })).toBeInTheDocument();
+  alice.focus();
+  fireEvent.keyDown(alice, { key: "ContextMenu" });
+  await screen.findByRole("menu", { name: "Actions for Alice" });
+  await user.keyboard("{ArrowDown}");
+  const close = screen.getByRole("menuitem", { name: "Close conversation" });
+  close.focus();
+  await user.keyboard("{Enter}");
+  await act(async () => {});
+  expect(bob).toHaveFocus();
+});
+
 it("pins a sidebar section to the sticky header and unpins it back into the scrolling list", async () => {
   const user = userEvent.setup();
   const saved: SidebarPreferences = {
