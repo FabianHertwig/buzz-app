@@ -568,7 +568,11 @@ export function RecipientPicker({
               <ChipExit key={person.pubkey}>
                 <RecipientChip
                   name={person.name}
-                  picture={avatarMedia(person.picture, session.media)}
+                  // A saved or suggested recipient carries no picture.
+                  picture={avatarMedia(
+                    person.picture ?? profiles.get(person.pubkey)?.picture,
+                    session.media,
+                  )}
                   agent={person.isAgent}
                   action="remove"
                   label={`Remove ${label(person)}`}
