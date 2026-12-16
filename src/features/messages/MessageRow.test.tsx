@@ -1839,10 +1839,12 @@ it("links the forward note, preserves mention boundaries and shows the copied pr
       component: ({ url }: { url: string }) => <span>Preview {url}</span>,
     },
   ];
+  const noInline: never[] = [];
   const view = renderMessage({
     row: folded,
     participantProfiles: new Map([[recipient.pubkey, { name: "Mic" }]]),
     extensions: {
+      inline: { snapshot: () => noInline, subscribe: () => () => {} },
       linkPreviews: { snapshot: () => previews, subscribe: () => () => {} },
     } as never,
   });
