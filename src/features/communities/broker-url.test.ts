@@ -176,7 +176,7 @@ it("gates arbitrary destinations before discovery/signing and keeps every reques
         kind: 9,
         content: "fixture",
         tags: [["h", "same-channel"]],
-        created_at: 1700000000,
+        created_at: Math.floor(Date.now() / 1000),
       },
       new AbortController().signal,
     );
