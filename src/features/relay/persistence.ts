@@ -36,7 +36,6 @@ export interface HeadPersistence {
   >;
   /** Signed kind 0 and verified-profile (30382) events mirrored from the profile directory. */
   readProfiles?(): Promise<unknown[]>;
-  /** Mirrored profile events with their write timestamp for startup freshness checks. */
   readProfilesSnapshot?(): Promise<{ events: unknown[]; savedAt?: number }>;
   /** Saves `events`, then the `optional` events that fit in the room the
    * startup store leaves, whole and in order; the earliest give way first. */

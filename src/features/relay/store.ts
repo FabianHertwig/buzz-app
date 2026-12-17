@@ -300,9 +300,7 @@ const publicRank = (name: string, needle: string, exact?: boolean) =>
     : matchRank(name, needle);
 /** How long a completed read answers a repeated trigger without asking again. */
 export const FRESH_FOR = 60_000;
-/** How long a restored disk head skips automatic background warming. */
 export const WARM_CACHE_FRESH_FOR = 5 * 60_000;
-/** How long a restored profile mirror skips bulk background re-fetching. */
 export const PROFILE_CACHE_FRESH_FOR = 15 * 60_000;
 /** Pages a reconnect catch-up reads back from the head before it gives up on
  * reaching the rows the reader kept across the disconnect. */

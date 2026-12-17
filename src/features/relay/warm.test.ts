@@ -153,7 +153,6 @@ describe("roster warming", () => {
     next().respond(empty("stale"));
     await flush();
     expect(pending).toHaveLength(0);
-    // Opening a fresh restored channel still revalidates over the network.
     queries.ensure("fresh");
     expect(warmed(pending)).toEqual(["fresh"]);
     next().respond(empty("fresh"));
@@ -201,7 +200,6 @@ describe("roster warming", () => {
         store.session.profiles.snapshot().has(author.pubkey),
       ),
     ).toBe(true);
-    // Fresh mirrored profiles skip bulk background network queries.
     expect(pending).toHaveLength(0);
 
     profilePublishes = 0;
@@ -217,7 +215,6 @@ describe("roster warming", () => {
     );
     expect(profilePublishes).toBe(1);
     unsubscribe();
-    // Fresh restored heads skip background warming.
     queries.warm?.([]);
     expect(pending).toHaveLength(0);
     store.dispose();

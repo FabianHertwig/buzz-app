@@ -512,7 +512,6 @@ async fn batch_ingest_persists_dedups_enforces_revision_and_quotas_in_one_transa
     let viewer = viewer();
     let community = "https://a.test";
     store.seed(&viewer, community).unwrap();
-    // Repeated seed for the same partition stays idempotent via cache.
     store.seed(&viewer, community).unwrap();
     let first = envelope(&viewer, 24200, 0);
     let now = first.created_at as i64;
