@@ -49,7 +49,7 @@ export function VoiceNoteCard(props: Props) {
   );
 }
 
-/** Loads only after Play; metadata waveforms do not fetch or decode each chat clip. */
+/** Tagged clips need no media request before Play. */
 function Player({
   source,
   downloadSource,
@@ -77,7 +77,22 @@ function Player({
   const progress = useRef<HTMLDivElement>(null);
   const attempt = useRef(0);
   const [count, setCount] = useState(38);
-  const [duration, setDuration] = useState(taggedDuration);
+  const [measured, setDuration] = useState(0);
+  const duration = measured || taggedDuration;
+  const [probe, setProbe] = useState(false);
+  useEffect(() => {
+    const node = track.current;
+    if (!active || !node || duration || probe) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setProbe(true);
+      return;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) setProbe(true);
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [active, duration, probe]);
   const [metadataReady, setMetadataReady] = useState(false);
   const [time, setTime] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -238,7 +253,11 @@ function Player({
             step={0.01}
             value={Math.min(time, duration || 1)}
             disabled={!duration || !metadataReady}
-            aria-valuetext={`${formatVoiceNoteDuration(time)} of ${formatVoiceNoteDuration(duration)}`}
+            aria-valuetext={
+              duration
+                ? `${formatVoiceNoteDuration(time)} of ${formatVoiceNoteDuration(duration)}`
+                : "Duration unknown"
+            }
             onChange={(event) => {
               const element = audio.current;
               if (!element || element.readyState === 0) return;
@@ -251,9 +270,11 @@ function Player({
       </div>
       <div className={styles.details}>
         <span className={`${styles.timer} ${styles.muted}`}>
-          {formatVoiceNoteDuration(
-            playing ? Math.max(0, duration - time) : duration,
-          )}
+          {duration
+            ? formatVoiceNoteDuration(
+                playing ? Math.max(0, duration - time) : duration,
+              )
+            : "–:––"}
         </span>
         <span className={styles.speed}>
           <Button
@@ -308,7 +329,7 @@ function Player({
       <audio
         ref={audio}
         src={source}
-        preload="none"
+        preload={active && probe ? "metadata" : "none"}
         onLoadedMetadata={(event) => {
           setMetadataReady(true);
           const value = event.currentTarget.duration;

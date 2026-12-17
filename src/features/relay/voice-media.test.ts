@@ -15,6 +15,7 @@ const uploaded = {
   name: "voice-note-test.mp4",
   type: "video/mp4",
   size: 1000,
+  duration: 1.8,
   sha256: "a".repeat(64),
 };
 
@@ -49,9 +50,10 @@ test("the existing attachment queue carries voice metadata through upload, retry
       "size 1000",
       `x ${uploaded.sha256}`,
       "filename voice-note-test.mp4",
+      "duration 1.8",
     ],
   ]);
-  expect(row?.attachments[0]?.duration).toBeUndefined();
+  expect(row?.attachments[0]?.duration).toBe(1.8);
   expect(row?.attachments[0]?.waveform).toBeUndefined();
 });
 test("old voice notes are recognized even when their Markdown label is not the filename", () => {
@@ -61,6 +63,7 @@ test("old voice notes are recognized even when their Markdown label is not the f
       `url ${uploaded.url}`,
       "m video/mp4",
       "filename voice-note-test.mp4",
+      "duration 1.8",
       "waveform 0 20 0",
     ],
   ]);

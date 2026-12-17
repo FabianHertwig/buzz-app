@@ -24,6 +24,7 @@ export type UploadedAttachment = Readonly<{
   size: number;
   sha256: string;
   dim?: string;
+  duration?: number;
   voice?: Readonly<{ duration: number; waveform: readonly number[] }>;
 }>;
 /** A descriptor read back from device storage. */
@@ -126,6 +127,14 @@ export function validateUploadResult(
     type: v.type.toLowerCase(),
     size,
     sha256: v.sha256,
+    // Only the packaged MP4 duration agrees with the relay's sidecar.
+    ...(v.type.toLowerCase() === "video/mp4" &&
+    name.toLowerCase().startsWith("voice-note-") &&
+    typeof v.duration === "number" &&
+    v.duration > 0 &&
+    v.duration <= 1800
+      ? { duration: v.duration }
+      : {}),
     // Optional layout metadata: a malformed value is dropped, not fatal.
     ...(typeof v.dim === "string" && IMETA_DIM.test(v.dim)
       ? { dim: v.dim }
@@ -385,8 +394,7 @@ export function attachmentMessage(
       `x ${result.sha256}`,
       `filename ${name}`,
       ...(result.dim ? [`dim ${result.dim}`] : []),
-      // The relay rejects waveform imeta fields. Recorded duration is also
-      // not authoritative after conversion; playback reads the media duration.
+      ...(result.duration ? [`duration ${result.duration}`] : []),
     ]);
     return attachmentMarkdown(name, result);
   });
@@ -409,6 +417,7 @@ export function imetaAttachments(
         .find((entry) => entry.startsWith(`${key} `))
         ?.slice(key.length + 1);
     const dim = field("dim");
+    const duration = Number(field("duration"));
     const filename = field("filename");
     const attachment = {
       // A name that renders unsafely is not one attachmentMessage wrote.
@@ -418,6 +427,7 @@ export function imetaAttachments(
       size: Number(field("size")),
       sha256: field("x"),
       ...(dim ? { dim } : {}),
+      ...(duration > 0 && Number.isFinite(duration) ? { duration } : {}),
     };
     return isUploadedAttachment(attachment) ? [attachment] : [];
   });

@@ -129,8 +129,8 @@ test("record, preview, send and play the chat card with speed and seeking", {
   const initialCard = page
     .getByRole("group", { name: "Voice note", exact: true })
     .first();
-  await expect(initialCard.locator("audio")).toHaveJSProperty("readyState", 0);
-  await expect(initialCard.getByRole("slider")).toBeDisabled();
+  await expect(initialCard.getByText("0:03", { exact: true })).toBeVisible();
+  await expect(initialCard.locator("audio")).toHaveJSProperty("paused", true);
   await record(page);
   await expect(page.getByRole("textbox")).toBeFocused();
   const composer = page.getByRole("form", {

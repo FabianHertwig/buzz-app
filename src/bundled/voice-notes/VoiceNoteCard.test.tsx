@@ -46,6 +46,7 @@ it("waits for the native media listener and uses its cancellable stream", async 
     screen.getByRole("button", { name: "Play voice note" }),
   ).toBeDisabled();
   expect(container.querySelector("audio")).not.toHaveAttribute("src");
+  expect(container.querySelector("audio")?.preload).toBe("none");
   resolve("http://127.0.0.1:4321/token/");
   await waitFor(() =>
     expect(container.querySelector("audio")).toHaveAttribute(
@@ -72,4 +73,18 @@ it("keeps an unavailable uploaded draft removable without falling back to buzz-m
   ).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: "Remove voice note" }));
   expect(onRemove).toHaveBeenCalledOnce();
+});
+
+it("shows a missing duration from metadata before Play", async () => {
+  vi.mocked(invoke).mockResolvedValue(null);
+  const { VoiceNoteCard } = await import("./VoiceNoteCard");
+  const { container } = render(<VoiceNoteCard source={mediaUrl} />);
+  const audio = container.querySelector("audio");
+  if (!audio) throw new Error("Missing audio element");
+  expect(audio.preload).toBe("metadata");
+  expect(screen.getByText("–:––")).toBeInTheDocument();
+  Object.defineProperty(audio, "duration", { value: 17 });
+  fireEvent.loadedMetadata(audio);
+  expect(screen.getByText("0:17")).toBeInTheDocument();
+  expect(audio.paused).toBe(true);
 });
