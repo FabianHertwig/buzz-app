@@ -1040,3 +1040,68 @@ it("picks a request's local run in snapshot order, among many runs", () => {
   expect(requestWork(snapshot, "a", "message-900")).toEqual([]);
   expect(requestWork(snapshot, "c", ids)).toEqual([]);
 });
+
+it("parses each observer telemetry frame JSON payload once across direct and batched frames", () => {
+  const f = fixture();
+  const parseSpy = vi.spyOn(JSON, "parse");
+  f.send(f.item("turn_started", "turn-single"));
+  f.send({
+    kind: "batch",
+    channelId: "a",
+    payload: {
+      events: [
+        f.item("tool_progress", "turn-single", { seq: 2 }),
+        f.item("turn_completed", "turn-single", {
+          seq: 3,
+          payload: { outcome: "completed" },
+        }),
+      ],
+    },
+  });
+  f.send(f.item("turn_started", "turn-denied", { channelId: "a" }));
+  f.deny();
+  const beforeDenied = parseSpy.mock.calls.length;
+  f.send(f.item("turn_started", "turn-blocked", { channelId: "a" }));
+  expect(beforeDenied).toBe(3);
+  expect(parseSpy.mock.calls.length).toBe(4);
+  parseSpy.mockRestore();
+  f.activity.dispose();
+});
+
+it("admits 2,000 observer telemetry frames with one JSON.parse per frame", () => {
+  const f = fixture();
+  const frames = Array.from({ length: 2000 }, (_, index) => {
+    const turnId = `turn-${Math.floor(index / 4)}`;
+    const step = index % 4;
+    const raw =
+      step === 0
+        ? f.item("turn_started", turnId, { seq: index })
+        : step === 3
+          ? f.item("turn_completed", turnId, {
+              seq: index,
+              payload: { outcome: "completed" },
+            })
+          : {
+              kind: "batch",
+              channelId: "a",
+              payload: {
+                events: [
+                  f.item("tool_progress", turnId, {
+                    seq: index,
+                    payload: { detail: "x".repeat(128) },
+                  }),
+                ],
+              },
+            };
+    return f.make(raw);
+  });
+  const parseSpy = vi.spyOn(JSON, "parse");
+  const generation = f.generation();
+  for (const frame of frames) f.activity.receive(frame, generation);
+  expect(parseSpy.mock.calls.length).toBe(2000);
+  parseSpy.mockRestore();
+  const channel = f.snapshot("a");
+  expect(channel.records.length).toBeLessThanOrEqual(ACTIVITY_RECORD_LIMIT);
+  expect(channel.trimmed).toBeGreaterThan(0);
+  f.activity.dispose();
+});

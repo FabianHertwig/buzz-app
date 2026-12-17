@@ -2,7 +2,7 @@
 mod store;
 use crate::{
     identity::IdentityHost,
-    relay::agent::{decode_archive, AgentEvent},
+    relay::agent::{decode_archive_with_conversations, AgentEvent},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -83,13 +83,13 @@ async fn execute(
     let request = if let Request::Ingest { event, revision } = request {
         let expected = viewer.clone();
         identity
-            .with_key(move |secret, current| {
+            .with_conversations(move |conversations, current, _| {
                 if current != expected {
                     return Err("Archive viewer changed".into());
                 }
                 // The trusted main renderer supplies fresh envelopes. This verifies
                 // cryptography/recipient, not relay delivery or agent ownership.
-                decode_archive(secret, current, &event, false)?;
+                decode_archive_with_conversations(conversations, current, &event, false)?;
                 Ok(Request::Ingest { event, revision })
             })
             .await?
@@ -169,16 +169,19 @@ async fn execute(
             if read_only && identity.viewer().await? != viewer { return Err("Archive viewer changed".into()); }
             Ok(value)
         }
-        Reply::Page { rows, agents, revision } => identity.with_key(move |secret, current| {
+        Reply::Page { rows, agents, revision } => identity.with_conversations(move |conversations, current, _| {
             // Recheck after the database wait, before decrypting for the renderer.
             if current != viewer { return Err("Archive viewer changed".into()); }
             let cursor = if rows.len() == 100 { rows.last().map(|row| row.0) } else { None };
             let mut records = Vec::new();
             let mut skipped = 0;
             for (_, received, raw) in rows {
+                if !conversations.is_current() {
+                    return Err("Archive viewer changed".into());
+                }
                 let decoded = serde_json::from_str(&raw)
                     .map_err(|_| "Invalid saved archive record".into())
-                    .and_then(|event| decode_archive(secret, current, &event, true));
+                    .and_then(|event| decode_archive_with_conversations(conversations, current, &event, true));
                 match decoded {
                     Ok(mut frame) => {
                         frame["receivedAt"] = json!(received * 1000);

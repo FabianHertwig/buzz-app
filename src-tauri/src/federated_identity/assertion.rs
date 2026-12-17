@@ -684,8 +684,11 @@ impl FederatedIdentity {
         identity: &IdentityHost,
         assertion: &Assertion,
     ) -> Result<(), String> {
-        let viewer = identity.viewer().await?;
-        if viewer != assertion.viewer || assertion.remaining().is_zero() || !assertion.current() {
+        let matches = match identity.matches_cached_viewer(&assertion.viewer) {
+            Some(result) => result?,
+            None => identity.viewer().await? == assertion.viewer,
+        };
+        if !matches || assertion.remaining().is_zero() || !assertion.current() {
             return Err("Federated authorization changed".into());
         }
         Ok(())
@@ -779,8 +782,12 @@ impl FederatedIdentity {
         let Some(assertion) = &authorization.assertion else {
             return Ok(());
         };
-        let viewer = identity.viewer().await.ok();
-        if assertion.current() && viewer.as_deref() == Some(assertion.viewer.as_str()) {
+        let matches = match identity.matches_cached_viewer(&assertion.viewer) {
+            Some(Ok(matches)) => matches,
+            Some(Err(_)) => false,
+            None => identity.viewer().await.ok().as_deref() == Some(assertion.viewer.as_str()),
+        };
+        if assertion.current() && matches {
             return Ok(());
         }
         Err(admission_retired(mutation).into())
@@ -1201,7 +1208,7 @@ mod tests {
         use super::super::tests::{host, Memory};
         use futures_util::FutureExt;
         let host = host(Arc::new(Memory::default()));
-        let identity = IdentityHost::fixture();
+        let (identity, viewer) = IdentityHost::fixture_unread();
         let relay = "wss://relay.example";
         let old = host
             .discovery_generation(relay, Some(("old".into(), CancellationToken::new())))
@@ -1212,7 +1219,7 @@ mod tests {
                 header: Zeroizing::new("Bearer fixture".into()),
                 expires_at: Instant::now() + std::time::Duration::from_secs(60),
                 revision: host.snapshot().revision,
-                viewer: identity.viewer().await.unwrap(),
+                viewer,
                 relay: relay.into(),
                 refresh_at: Instant::now(),
                 received: Received::sample(),
@@ -1223,19 +1230,7 @@ mod tests {
             socket: false,
             server: Arc::downgrade(&host.0),
         };
-        let (start, started) = tokio::sync::oneshot::channel();
-        let (release, held) = std::sync::mpsc::channel();
-        let signing = identity.clone();
-        let occupied = tokio::spawn(async move {
-            signing
-                .with_key(move |_, _| {
-                    let _ = start.send(());
-                    let _ = held.recv(); // Dropping release also frees the queue on panic.
-                    Ok(())
-                })
-                .await
-        });
-        started.await.unwrap();
+        let release = identity.hold();
         let admission = host.admit_authorization(&identity, &authorization);
         tokio::pin!(admission);
         assert!(admission.as_mut().now_or_never().is_none());
@@ -1248,7 +1243,6 @@ mod tests {
             admission.await.err().as_deref(),
             Some("Federated community discovery changed")
         );
-        occupied.await.unwrap().unwrap();
     }
     #[tokio::test]
     async fn ordinary_admission_is_fenced_before_dispatch_but_not_after_release() {
@@ -1998,34 +1992,34 @@ mod tests {
         use futures_util::FutureExt;
         let host = host(Arc::new(Memory::default()));
         signed_in(&host);
-        let identity = IdentityHost::fixture();
-        let authorization = protected(
-            &host,
-            &identity,
-            "wss://relay.example",
-            Instant::now() + std::time::Duration::from_secs(60),
-        )
-        .await;
-        let (started, observed) = tokio::sync::oneshot::channel();
-        let (release, held) = std::sync::mpsc::channel();
-        let signing = identity.clone();
-        let signer = tokio::spawn(async move {
-            signing
-                .with_key(move |_, _| {
-                    let _ = started.send(());
-                    let _ = held.recv();
-                    Ok(())
-                })
-                .await
-        });
-        observed.await.unwrap();
+        let (identity, viewer) = IdentityHost::fixture_unread();
+        let relay = "wss://relay.example";
+        let discovery = host.discovery_generation(relay, None).unwrap();
+        discovery.result.set(Ok(true)).unwrap();
+        let authorization = Authorization {
+            unsigned: None,
+            assertion: Some(Assertion {
+                header: Zeroizing::new("Bearer fixture".into()),
+                expires_at: Instant::now() + std::time::Duration::from_secs(60),
+                revision: host.snapshot().revision,
+                viewer,
+                relay: relay.into(),
+                refresh_at: Instant::now(),
+                received: Received::sample(),
+                server: Arc::downgrade(&host.0),
+            }),
+            relay: relay.into(),
+            discovery,
+            socket: false,
+            server: Arc::downgrade(&host.0),
+        };
+        let release = identity.hold();
         let admission = host.admit_response(&identity, &authorization, true);
         tokio::pin!(admission);
         assert!(admission.as_mut().now_or_never().is_none());
         host.retire(Status::SignedOut, None);
         release.send(()).unwrap();
         assert_eq!(admission.await.unwrap_err(), admission_retired(true));
-        signer.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -2568,7 +2562,7 @@ mod tests {
             state.restore_retry_at =
                 Some(tokio::time::Instant::now() + std::time::Duration::from_secs(60));
         }
-        let identity = IdentityHost::fixture();
+        let (identity, _) = IdentityHost::fixture_unread();
         let url = Url::parse("https://relay.example/events").unwrap();
         // The first request stops in its viewer lookup.
         let release = identity.hold();
@@ -3204,5 +3198,195 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn admit_assertion_fails_cleanly_after_sign_out_or_key_rotation() {
+        use super::super::tests::{host, Memory};
+        let host = host(Arc::new(Memory::default()));
+        signed_in(&host);
+        let identity = IdentityHost::fixture_with_secret([7u8; 32]);
+        let viewer = identity.viewer().await.unwrap();
+        let assertion = Assertion {
+            header: Zeroizing::new("Bearer fixture".into()),
+            expires_at: Instant::now() + std::time::Duration::from_secs(60),
+            revision: host.snapshot().revision,
+            viewer,
+            relay: "wss://relay.example".into(),
+            refresh_at: Instant::now(),
+            received: Received::sample(),
+            server: Arc::downgrade(&host.0),
+        };
+        assert!(host.admit_assertion(&identity, &assertion).await.is_ok());
+
+        let (departing, fence) = identity.prepare_sign_out().unwrap();
+        assert!(departing.is_some());
+        assert!(host.admit_assertion(&identity, &assertion).await.is_err());
+        drop(fence);
+        assert!(host.admit_assertion(&identity, &assertion).await.is_ok());
+
+        identity.rotate_key_for_test([8u8; 32]);
+        assert!(host.admit_assertion(&identity, &assertion).await.is_err());
+
+        let rotated = Assertion {
+            viewer: identity.viewer().await.unwrap(),
+            ..assertion
+        };
+        assert!(host.admit_assertion(&identity, &rotated).await.is_ok());
+        identity.close();
+        assert!(host.admit_assertion(&identity, &rotated).await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "performance benchmark; run with --release -- --ignored --nocapture"]
+    async fn bench_admit_assertion_contention_tail_latency() {
+        use super::super::tests::{host, Memory};
+        use nostr::key::{PublicKey as NostrPublicKey, SecretKey as NostrSecretKey};
+        use nostr::nips::nip44;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        fn percentile(sorted: &[u128], p: f64) -> u128 {
+            let index = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+            sorted[index.min(sorted.len() - 1)]
+        }
+
+        let host = host(Arc::new(Memory::default()));
+        signed_in(&host);
+        let viewer_secret = [9u8; 32];
+        let agent_secret = [19u8; 32];
+        let identity = IdentityHost::fixture_with_secret(viewer_secret);
+        let viewer = identity.viewer().await.unwrap();
+        let viewer_nostr_secret = NostrSecretKey::from_slice(&viewer_secret).unwrap();
+        let viewer_nostr_public = NostrPublicKey::from_hex(&viewer).unwrap();
+        let agent_nostr_secret = NostrSecretKey::from_slice(&agent_secret).unwrap();
+        let agent_pair = secp256k1::Keypair::from_secret_key(
+            &secp256k1::SecretKey::from_secret_bytes(agent_secret).unwrap(),
+        );
+        let agent_hex = agent_pair.x_only_public_key().0.to_string();
+        let agent_nostr_public = NostrPublicKey::from_hex(&agent_hex).unwrap();
+
+        let batch_size = 32usize;
+        let ciphertexts: Vec<String> = (0..batch_size)
+            .map(|index| {
+                let payload = format!(
+                    r#"{{"kind":"tool_progress","turnId":"turn-1","seq":{index},"payload":{{"detail":"{}"}}}}"#,
+                    "x".repeat(512)
+                );
+                nip44::encrypt(
+                    &agent_nostr_secret,
+                    &viewer_nostr_public,
+                    &payload,
+                    nip44::Version::V2,
+                )
+                .unwrap()
+            })
+            .collect();
+
+        let assertion = Assertion {
+            header: Zeroizing::new("Bearer fixture".into()),
+            expires_at: Instant::now() + Duration::from_secs(300),
+            revision: host.snapshot().revision,
+            viewer: viewer.clone(),
+            relay: "wss://relay.example".into(),
+            refresh_at: Instant::now(),
+            received: Received::sample(),
+            server: Arc::downgrade(&host.0),
+        };
+
+        // BEFORE model: single global Mutex<Identity> held across NIP-44 decrypt batches
+        // while every admit_assertion / viewer() hops through spawn_blocking on that same Mutex.
+        let legacy_lock = Arc::new(std::sync::Mutex::new(viewer.clone()));
+        let stop_before = Arc::new(AtomicBool::new(false));
+        let before_worker = {
+            let legacy_lock = legacy_lock.clone();
+            let stop = stop_before.clone();
+            let ciphertexts = ciphertexts.clone();
+            tokio::spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    let lock = legacy_lock.clone();
+                    let batch = ciphertexts.clone();
+                    let secret = viewer_nostr_secret.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _guard = lock.lock().unwrap();
+                        for ciphertext in &batch {
+                            let plain =
+                                nip44::decrypt(&secret, &agent_nostr_public, ciphertext).unwrap();
+                            std::hint::black_box(plain);
+                        }
+                    })
+                    .await;
+                }
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut before_ns = Vec::with_capacity(1000);
+        for _ in 0..1000 {
+            let started = Instant::now();
+            let lock = legacy_lock.clone();
+            let current = tokio::task::spawn_blocking(move || lock.lock().unwrap().clone())
+                .await
+                .unwrap();
+            assert_eq!(current, assertion.viewer);
+            assert!(!assertion.remaining().is_zero() && assertion.current());
+            before_ns.push(started.elapsed().as_nanos());
+        }
+        stop_before.store(true, Ordering::Relaxed);
+        before_worker.await.unwrap();
+        before_ns.sort_unstable();
+
+        // AFTER: real IdentityHost shared snapshot + lock-free admit_assertion under concurrent
+        // IdentityHost::with_conversations NIP-44 decryption load.
+        let stop_after = Arc::new(AtomicBool::new(false));
+        let after_worker = {
+            let identity = identity.clone();
+            let stop = stop_after.clone();
+            let ciphertexts = ciphertexts.clone();
+            let agent_hex = agent_hex.clone();
+            tokio::spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    let batch = ciphertexts.clone();
+                    let peer = agent_hex.clone();
+                    let _ = identity
+                        .with_conversations(move |conversations, _, _| {
+                            let conversation = conversations.conversation_key(&peer)?;
+                            for ciphertext in &batch {
+                                let plain = crate::identity::decrypt_with_conversation(
+                                    &conversation,
+                                    ciphertext,
+                                )?;
+                                std::hint::black_box(plain);
+                            }
+                            Ok(())
+                        })
+                        .await;
+                }
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut after_ns = Vec::with_capacity(1000);
+        for _ in 0..1000 {
+            let started = Instant::now();
+            host.admit_assertion(&identity, &assertion).await.unwrap();
+            after_ns.push(started.elapsed().as_nanos());
+        }
+        stop_after.store(true, Ordering::Relaxed);
+        after_worker.await.unwrap();
+        after_ns.sort_unstable();
+
+        println!(
+            "BENCH_A_BEFORE_US calls=1000 p50={:.2} p95={:.2} p99={:.2} max={:.2}",
+            percentile(&before_ns, 0.50) as f64 / 1000.0,
+            percentile(&before_ns, 0.95) as f64 / 1000.0,
+            percentile(&before_ns, 0.99) as f64 / 1000.0,
+            before_ns[before_ns.len() - 1] as f64 / 1000.0,
+        );
+        println!(
+            "BENCH_A_AFTER_US calls=1000 p50={:.2} p95={:.2} p99={:.2} max={:.2}",
+            percentile(&after_ns, 0.50) as f64 / 1000.0,
+            percentile(&after_ns, 0.95) as f64 / 1000.0,
+            percentile(&after_ns, 0.99) as f64 / 1000.0,
+            after_ns[after_ns.len() - 1] as f64 / 1000.0,
+        );
     }
 }

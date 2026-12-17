@@ -1,7 +1,9 @@
 //! Purpose-bound agent operations. Never return key material or unscoped plaintext.
 use super::{origin, send, Result};
 use crate::federated_identity::FederatedIdentity;
-use crate::identity::{EventTemplate, IdentityHost};
+use crate::identity::{
+    decrypt_with_conversation, ConversationResolver, EventTemplate, IdentityHost,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use buzz_agent_controller::AppAgents;
 use hmac::{Hmac, KeyInit, Mac};
@@ -11,7 +13,8 @@ use secp256k1::{schnorr, schnorr::Signature, Keypair, XOnlyPublicKey};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::{Mutex, OnceLock};
 
 const HEX: &str = "0123456789abcdef";
 fn key(value: &str) -> bool {
@@ -115,6 +118,44 @@ pub(crate) struct AgentEvent {
     pub(crate) tags: Vec<Vec<String>>,
     pub(crate) content: String,
 }
+const MAX_VERIFIED_SIGNATURES: usize = 2048;
+
+type VerifiedSignatureKey = ([u8; 32], [u8; 32], [u8; 64]);
+
+#[derive(Default)]
+struct VerifiedSignatureCache {
+    seen: HashSet<VerifiedSignatureKey>,
+    order: VecDeque<VerifiedSignatureKey>,
+}
+
+static VERIFIED_SIGNATURES: OnceLock<Mutex<VerifiedSignatureCache>> = OnceLock::new();
+
+fn verified_signature_cached(key: &VerifiedSignatureKey) -> bool {
+    VERIFIED_SIGNATURES
+        .get_or_init(|| Mutex::new(VerifiedSignatureCache::default()))
+        .lock()
+        .is_ok_and(|cache| cache.seen.contains(key))
+}
+
+fn remember_verified_signature(key: VerifiedSignatureKey) {
+    if let Ok(mut cache) = VERIFIED_SIGNATURES
+        .get_or_init(|| Mutex::new(VerifiedSignatureCache::default()))
+        .lock()
+    {
+        if !cache.seen.insert(key) {
+            return;
+        }
+        cache.order.push_back(key);
+        while cache.seen.len() > MAX_VERIFIED_SIGNATURES {
+            if let Some(oldest) = cache.order.pop_front() {
+                cache.seen.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 pub(crate) fn verified(event: &AgentEvent) -> Result<()> {
     if !key(&event.id)
         || !key(&event.pubkey)
@@ -149,8 +190,14 @@ pub(crate) fn verified(event: &AgentEvent) -> Result<()> {
         .sig
         .parse::<Signature>()
         .map_err(|_| "Invalid agent envelope")?;
+    let cache_key = (digest, pubkey.to_byte_array(), sig.to_byte_array());
+    if verified_signature_cached(&cache_key) {
+        return Ok(());
+    }
     sig.verify(&digest, &pubkey)
-        .map_err(|_| "Invalid agent envelope".into())
+        .map_err(|_| "Invalid agent envelope")?;
+    remember_verified_signature(cache_key);
+    Ok(())
 }
 fn hex_digest(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -172,11 +219,6 @@ fn single_memory_tag(event: &AgentEvent, name: &str, value: &str) -> bool {
         .is_some_and(|tag| tag.get(1).is_some_and(|item| item == value))
         && tags.next().is_none()
 }
-fn decrypt(secret: &[u8; 32], agent: &str, content: &str) -> Result<String> {
-    let secret = NostrSecretKey::from_slice(secret).map_err(|_| "Invalid identity")?;
-    let agent = NostrPublicKey::from_hex(agent).map_err(|_| "Invalid agent envelope")?;
-    nip44::decrypt(&secret, &agent, content).map_err(|_| "Invalid encrypted agent envelope".into())
-}
 #[tauri::command]
 pub(crate) async fn relay_agent_observer(
     host: tauri::State<'_, IdentityHost>,
@@ -184,8 +226,20 @@ pub(crate) async fn relay_agent_observer(
     event: AgentEvent,
 ) -> Result<Value> {
     origin(&community)?;
-    host.with_key(move |secret, viewer| decode_observer_with_key(secret, viewer, &event))
-        .await
+    decode_observer_with_host(&host, event).await
+}
+
+pub(crate) async fn decode_observer_with_host(
+    host: &IdentityHost,
+    event: AgentEvent,
+) -> Result<Value> {
+    host.with_conversations(move |conversations, viewer, _| {
+        if event.kind != 24200 {
+            return Err("Invalid observer envelope".into());
+        }
+        decode_archive_with_conversations(conversations, viewer, &event, false)
+    })
+    .await
 }
 /// The only control frames the owner may send: stop an agent's turn in one
 /// conversation. NIP-AO `cancel_turn` names no thread, for a whole
@@ -279,18 +333,53 @@ fn control_template(
         content,
     })
 }
+#[cfg(test)]
 fn decode_observer_with_key(secret: &[u8; 32], viewer: &str, event: &AgentEvent) -> Result<Value> {
     if event.kind != 24200 {
         return Err("Invalid observer envelope".into());
     }
     decode_archive(secret, viewer, event, false)
 }
+
+#[cfg(test)]
 pub(crate) fn decode_archive(
     secret: &[u8; 32],
     viewer: &str,
     event: &AgentEvent,
     history: bool,
 ) -> Result<Value> {
+    let secret = NostrSecretKey::from_slice(secret).map_err(|_| "Invalid identity")?;
+    let agent = NostrPublicKey::from_hex(&event.pubkey).map_err(|_| "Invalid agent envelope")?;
+    let conversation =
+        ConversationKey::derive(&secret, &agent).map_err(|_| "Invalid encrypted agent envelope")?;
+    decode_archive_with_conversation(&conversation, viewer, event, history)
+}
+
+pub(crate) fn decode_archive_with_conversations(
+    conversations: &ConversationResolver,
+    viewer: &str,
+    event: &AgentEvent,
+    history: bool,
+) -> Result<Value> {
+    validate_archive_envelope(viewer, event, history)?;
+    let conversation = conversations
+        .conversation_key(&event.pubkey)
+        .map_err(|_| "Invalid encrypted agent envelope".to_owned())?;
+    decrypt_archive_payload(&conversation, event)
+}
+
+#[cfg(test)]
+fn decode_archive_with_conversation(
+    conversation: &ConversationKey,
+    viewer: &str,
+    event: &AgentEvent,
+    history: bool,
+) -> Result<Value> {
+    validate_archive_envelope(viewer, event, history)?;
+    decrypt_archive_payload(conversation, event)
+}
+
+fn validate_archive_envelope(viewer: &str, event: &AgentEvent, history: bool) -> Result<()> {
     verified(event)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -307,7 +396,12 @@ pub(crate) fn decode_archive(
     {
         return Err("Invalid observer envelope".into());
     }
-    let text = decrypt(secret, &event.pubkey, &event.content)?;
+    Ok(())
+}
+
+fn decrypt_archive_payload(conversation: &ConversationKey, event: &AgentEvent) -> Result<Value> {
+    let text = decrypt_with_conversation(conversation, &event.content)
+        .map_err(|_| "Invalid encrypted agent envelope".to_owned())?;
     if text.len() > 65535 {
         return Err("Invalid observer frame".into());
     }
@@ -549,9 +643,7 @@ async fn read_agent_memories(
         MemoryBudget::new()
     };
     let deadline = MemoryBudget::stop(budget.page_wait, budget.deadline, Default::default());
-    let Ok(viewer) =
-        tokio::time::timeout_at(deadline, host.with_key(|_, viewer| Ok(viewer.to_owned()))).await
-    else {
+    let Ok(viewer) = tokio::time::timeout_at(deadline, host.viewer()).await else {
         return Ok(unread_memories());
     };
     let viewer = viewer?;
@@ -567,13 +659,8 @@ async fn read_agent_memories(
     }
     if let Some(name) = slug.clone() {
         let target = agent.clone();
-        let address = host.with_key(move |secret, _| {
-            let secret = NostrSecretKey::from_slice(secret).map_err(|_| "Invalid identity")?;
-            let target = NostrPublicKey::from_hex(&target).map_err(|_| "Invalid memory target")?;
-            memory_address(
-                &ConversationKey::derive(&secret, &target).map_err(|_| "Invalid memory target")?,
-                &name,
-            )
+        let address = host.with_conversation_key(target, move |conversation, _, _| {
+            memory_address(conversation, &name)
         });
         let Ok(address) = tokio::time::timeout_at(deadline, address).await else {
             return Ok(unread_memories());
@@ -630,8 +717,8 @@ impl Drop for ReadEnd {
     }
 }
 
-/// Decodes `records` into `decoder` under the identity, stopping at `stop`
-/// or once `ended` is set.
+/// Decodes `records` into `decoder` using the cached conversation key, stopping
+/// at `stop`, once `ended` is set, or if the identity generation changes.
 fn decode_page<'a>(
     host: &'a IdentityHost,
     viewer: &str,
@@ -642,10 +729,26 @@ fn decode_page<'a>(
     ended: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> impl std::future::Future<Output = Result<()>> + 'a {
     let (viewer, agent) = (viewer.to_owned(), agent.to_owned());
-    host.with_key(move |secret, now| {
-        decode_memory_events(&decoder, secret, now, &viewer, &agent, &records, || {
-            ended.load(std::sync::atomic::Ordering::Relaxed) || std::time::Instant::now() >= stop
-        })
+    host.with_conversations(move |conversations, now, _| {
+        if !key(&agent) || agent == now || now != viewer || records.len() > MEMORY_EVENTS {
+            return Err("Invalid memory target".into());
+        }
+        let conversation = conversations
+            .conversation_key(&agent)
+            .map_err(|_| "Invalid memory target".to_owned())?;
+        decode_memory_events_with_conversation(
+            &decoder,
+            &conversation,
+            now,
+            &viewer,
+            &agent,
+            &records,
+            || {
+                ended.load(std::sync::atomic::Ordering::Relaxed)
+                    || !conversations.is_current()
+                    || std::time::Instant::now() >= stop
+            },
+        )
     })
 }
 
@@ -923,6 +1026,7 @@ fn decode_memories_with_key(
 /// only to take each entry. It stops, marking the listing partial, once
 /// `expired` says the read's time is up or the kept entries reach
 /// `MEMORY_DECODED_BYTES`.
+#[cfg(test)]
 fn decode_memory_events(
     decoder: &std::sync::Mutex<MemoryDecoder>,
     secret: &[u8; 32],
@@ -940,6 +1044,30 @@ fn decode_memory_events(
     let public_key = NostrPublicKey::from_hex(agent).map_err(|_| "Invalid memory target")?;
     let conversation =
         ConversationKey::derive(&secret_key, &public_key).map_err(|_| "Invalid memory target")?;
+    decode_memory_events_with_conversation(
+        decoder,
+        &conversation,
+        viewer,
+        captured_viewer,
+        agent,
+        events,
+        expired,
+    )
+}
+
+fn decode_memory_events_with_conversation(
+    decoder: &std::sync::Mutex<MemoryDecoder>,
+    conversation: &ConversationKey,
+    viewer: &str,
+    captured_viewer: &str,
+    agent: &str,
+    events: &[Option<Value>],
+    expired: impl Fn() -> bool,
+) -> Result<()> {
+    if !key(agent) || agent == viewer || viewer != captured_viewer || events.len() > MEMORY_EVENTS {
+        return Err("Invalid memory target".into());
+    }
+
     let lock = || decoder.lock().unwrap_or_else(|e| e.into_inner());
     for raw in events {
         if lock().full {
@@ -976,13 +1104,13 @@ fn decode_memory_events(
                 return Err("Invalid memory envelope".into());
             }
             let text = String::from_utf8(
-                nip44::v2::decrypt_to_bytes(&conversation, &payload)
+                nip44::v2::decrypt_to_bytes(conversation, &payload)
                     .map_err(|_| "Invalid memory envelope")?,
             )
             .map_err(|_| "Invalid memory envelope")?;
             if STANDARD.encode(&payload) != event.content
                 || nip44::v2::encrypt_to_bytes_with_nonce(
-                    &conversation,
+                    conversation,
                     text.as_bytes(),
                     payload[1..33]
                         .try_into()
@@ -1001,7 +1129,7 @@ fn decode_memory_events(
             if !slug(name) {
                 return Err("Invalid memory slug".into());
             }
-            if memory_address(&conversation, name)? != d[0][1] {
+            if memory_address(conversation, name)? != d[0][1] {
                 return Err("Invalid memory address".into());
             }
             let body = if name == "core" {
@@ -1065,7 +1193,7 @@ pub(crate) async fn relay_agent_library(
     community: String,
 ) -> Result<Value> {
     origin(&community)?;
-    let viewer = host.with_key(|_, viewer| Ok(viewer.to_owned())).await?;
+    let viewer = host.viewer().await?;
     let agents = state
         .agents()
         .map_err(|_| "Current Buzz library unavailable")?;
@@ -1214,10 +1342,19 @@ mod tests {
         tags: Vec<Vec<String>>,
         content: String,
     ) -> AgentEvent {
+        signed_event_at(secret, kind, tags, content, 1_700_000_000)
+    }
+
+    fn signed_event_at(
+        secret: &[u8; 32],
+        kind: u16,
+        tags: Vec<Vec<String>>,
+        content: String,
+        created_at: u64,
+    ) -> AgentEvent {
         let pair =
             Keypair::from_secret_key(&secp256k1::SecretKey::from_secret_bytes(*secret).unwrap());
         let pubkey = pair.x_only_public_key().0.to_string();
-        let created_at = 1_700_000_000;
         let bytes =
             serde_json::to_vec(&json!([0, pubkey, created_at, kind, tags, content])).unwrap();
         let id = hex_digest(&Sha256::digest(bytes));
@@ -2167,6 +2304,13 @@ mod tests {
         .await
         .expect("the identity is released")
         .unwrap();
+        while !decoder.lock().unwrap().partial {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "blocking decode did not observe cancellation"
+            );
+            tokio::task::yield_now().await;
+        }
         let decoder = decoder.lock().unwrap();
         assert!(decoder.partial);
         assert!(
@@ -2258,5 +2402,182 @@ mod tests {
         assert_ne!(auth, scoped);
         assert_eq!(relay("https://relay.test").unwrap(), "wss://relay.test");
         assert!(relay("https://relay.test/path").is_err());
+    }
+
+    #[test]
+    fn verified_signature_cache_rejects_tampered_envelopes_after_caching_valid_one() {
+        let (_, viewer) = fixture();
+        let mut event = signed_event(
+            &[44u8; 32],
+            24200,
+            vec![
+                vec!["p".into(), viewer.clone()],
+                vec!["frame".into(), "telemetry".into()],
+            ],
+            "payload".into(),
+        );
+        verified(&event).unwrap();
+        verified(&event).unwrap();
+
+        let mut bad_content = event.clone();
+        bad_content.content.push('x');
+        assert!(verified(&bad_content).is_err());
+
+        let mut bad_created_at = event.clone();
+        bad_created_at.created_at += 1;
+        assert!(verified(&bad_created_at).is_err());
+
+        let mut bad_sig = event.clone();
+        let flipped = if bad_sig.sig.starts_with('0') {
+            '1'
+        } else {
+            '0'
+        };
+        bad_sig.sig.replace_range(0..1, &flipped.to_string());
+        assert!(verified(&bad_sig).is_err());
+
+        event.id = "0".repeat(64);
+        assert!(verified(&event).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "performance benchmark; run with --release -- --ignored --nocapture"]
+    async fn bench_telemetry_ecdh_cache_1000_frames() {
+        use std::time::Instant;
+
+        let viewer_secret = [31u8; 32];
+        let host = IdentityHost::fixture_with_secret(viewer_secret);
+        let viewer = host.viewer().await.unwrap();
+        let viewer_nostr_secret = NostrSecretKey::from_slice(&viewer_secret).unwrap();
+        let viewer_nostr_public = NostrPublicKey::from_hex(&viewer).unwrap();
+
+        let agent_secrets = [[41u8; 32], [42u8; 32], [43u8; 32], [44u8; 32]];
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let make_batch = |offset: usize| -> Vec<AgentEvent> {
+            (0..1000usize)
+                .map(|index| {
+                    let seq = offset + index;
+                    let agent_secret = agent_secrets[index % agent_secrets.len()];
+                    let agent_nostr_secret = NostrSecretKey::from_slice(&agent_secret).unwrap();
+                    let agent_pair = Keypair::from_secret_key(
+                        &secp256k1::SecretKey::from_secret_bytes(agent_secret).unwrap(),
+                    );
+                    let agent_hex = agent_pair.x_only_public_key().0.to_string();
+                    let payload = format!(
+                        r#"{{"kind":"tool_progress","turnId":"turn-{}","channelId":"channel-main","seq":{seq},"payload":{{"detail":"{}"}}}}"#,
+                        seq / 4,
+                        "z".repeat(256)
+                    );
+                    let content = nip44::encrypt(
+                        &agent_nostr_secret,
+                        &viewer_nostr_public,
+                        &payload,
+                        nip44::Version::V2,
+                    )
+                    .unwrap();
+                    signed_event_at(
+                        &agent_secret,
+                        24200,
+                        vec![
+                            vec!["p".into(), viewer.clone()],
+                            vec!["agent".into(), agent_hex],
+                            vec!["frame".into(), "telemetry".into()],
+                        ],
+                        content,
+                        now,
+                    )
+                })
+                .collect()
+        };
+
+        let events_before = make_batch(0);
+        let events_after = make_batch(10_000);
+
+        // BEFORE (decrypt only): uncached nip44::decrypt per frame
+        let start_uncached_decrypt = Instant::now();
+        for event in &events_before {
+            let agent_public = NostrPublicKey::from_hex(&event.pubkey).unwrap();
+            let plain =
+                nip44::decrypt(&viewer_nostr_secret, &agent_public, &event.content).unwrap();
+            std::hint::black_box(plain);
+        }
+        let uncached_decrypt_ms = start_uncached_decrypt.elapsed().as_secs_f64() * 1000.0;
+
+        // AFTER (decrypt only): cached ConversationKey via IdentityHost::with_conversations
+        let events_for_cached = events_before.clone();
+        let start_cached_decrypt = Instant::now();
+        host.with_conversations(move |conversations, _, _| {
+            for event in &events_for_cached {
+                let conversation = conversations.conversation_key(&event.pubkey)?;
+                let plain = decrypt_with_conversation(&conversation, &event.content)?;
+                std::hint::black_box(plain);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let cached_decrypt_ms = start_cached_decrypt.elapsed().as_secs_f64() * 1000.0;
+
+        // BEFORE (full observer decode): uncached ECDH + first-time BIP-340 verify on batch A
+        let start_uncached_full = Instant::now();
+        for event in &events_before {
+            let decoded = decode_archive(&viewer_secret, &viewer, event, false).unwrap();
+            std::hint::black_box(decoded);
+        }
+        let uncached_full_ms = start_uncached_full.elapsed().as_secs_f64() * 1000.0;
+
+        // AFTER (full observer decode, fresh events): cached ECDH + first-time BIP-340 verify on distinct batch B
+        let events_for_fresh = events_after.clone();
+        let start_cached_fresh = Instant::now();
+        host.with_conversations(move |conversations, current, _| {
+            for event in &events_for_fresh {
+                let decoded =
+                    decode_archive_with_conversations(conversations, current, event, false)?;
+                std::hint::black_box(decoded);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let cached_fresh_ms = start_cached_fresh.elapsed().as_secs_f64() * 1000.0;
+
+        // AFTER (full decode on repeat/archive read): cached ECDH + cached BIP-340 verify on batch B
+        let events_for_repeat = events_after;
+        let start_cached_repeat = Instant::now();
+        host.with_conversations(move |conversations, current, _| {
+            for event in &events_for_repeat {
+                let decoded =
+                    decode_archive_with_conversations(conversations, current, event, false)?;
+                std::hint::black_box(decoded);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let cached_repeat_ms = start_cached_repeat.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "BENCH_B_DECRYPT frames=1000 before_ms={uncached_decrypt_ms:.2} before_fps={:.0} after_ms={cached_decrypt_ms:.2} after_fps={:.0} speedup={:.2}x",
+            1000.0 / (uncached_decrypt_ms / 1000.0),
+            1000.0 / (cached_decrypt_ms / 1000.0),
+            uncached_decrypt_ms / cached_decrypt_ms
+        );
+        println!(
+            "BENCH_B_FULL_FRESH frames=1000 before_ms={uncached_full_ms:.2} before_fps={:.0} after_ms={cached_fresh_ms:.2} after_fps={:.0} speedup={:.2}x",
+            1000.0 / (uncached_full_ms / 1000.0),
+            1000.0 / (cached_fresh_ms / 1000.0),
+            uncached_full_ms / cached_fresh_ms
+        );
+        println!(
+            "BENCH_B_FULL_REPEAT frames=1000 before_ms={uncached_full_ms:.2} before_fps={:.0} after_ms={cached_repeat_ms:.2} after_fps={:.0} speedup={:.2}x",
+            1000.0 / (uncached_full_ms / 1000.0),
+            1000.0 / (cached_repeat_ms / 1000.0),
+            uncached_full_ms / cached_repeat_ms
+        );
+        assert_eq!(host.conversation_cache_len(), agent_secrets.len());
     }
 }

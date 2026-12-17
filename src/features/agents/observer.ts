@@ -23,6 +23,9 @@ export function terminalOutcome(kind: string, outcome: unknown) {
       return "unknown";
   }
 }
+const UTF8_ENCODER = new TextEncoder();
+const HEX64 = /^[0-9a-f]{64}$/;
+
 export type ObserverFrame = Readonly<{
   id: string;
   agent: string;
@@ -31,7 +34,12 @@ export type ObserverFrame = Readonly<{
   /** Original owner-encrypted wire envelope; plaintext is never persisted. */
   envelope?: RelayEvent;
 }>;
-export function observerFrame(value: unknown): ObserverFrame {
+export type ParsedObserverFrame = Readonly<{
+  frame: ObserverFrame;
+  payload: unknown;
+  byteLength: number;
+}>;
+export function parseObserverFrame(value: unknown): ParsedObserverFrame {
   const frame = value as ObserverFrame | null;
   if (
     !frame ||
@@ -39,16 +47,18 @@ export function observerFrame(value: unknown): ObserverFrame {
     Array.isArray(frame) ||
     typeof frame.id !== "string" ||
     typeof frame.agent !== "string" ||
-    !/^[0-9a-f]{64}$/.test(frame.id) ||
-    !/^[0-9a-f]{64}$/.test(frame.agent) ||
+    !HEX64.test(frame.id) ||
+    !HEX64.test(frame.agent) ||
     !Number.isSafeInteger(frame.createdAt) ||
     frame.createdAt < 0 ||
-    typeof frame.plaintext !== "string" ||
-    new TextEncoder().encode(frame.plaintext).length > OBSERVER_PLAINTEXT_BYTES
+    typeof frame.plaintext !== "string"
   )
     throw new Error("Invalid observer frame");
-  // Validate JSON here; unknown fields and event kinds remain inert raw evidence.
-  JSON.parse(frame.plaintext);
+  const byteLength = UTF8_ENCODER.encode(frame.plaintext).length;
+  if (byteLength > OBSERVER_PLAINTEXT_BYTES)
+    throw new Error("Invalid observer frame");
+  // Validate JSON once here; unknown fields and event kinds remain inert raw evidence.
+  const payload: unknown = JSON.parse(frame.plaintext);
   const envelope =
     frame.envelope === undefined ? undefined : eventDto(frame.envelope);
   if (
@@ -59,13 +69,20 @@ export function observerFrame(value: unknown): ObserverFrame {
       envelope.created_at !== frame.createdAt)
   )
     throw new Error("Observer envelope mismatch");
-  return Object.freeze({
-    id: frame.id,
-    agent: frame.agent,
-    createdAt: frame.createdAt,
-    plaintext: frame.plaintext,
-    ...(envelope ? { envelope } : {}),
-  });
+  return {
+    frame: Object.freeze({
+      id: frame.id,
+      agent: frame.agent,
+      createdAt: frame.createdAt,
+      plaintext: frame.plaintext,
+      ...(envelope ? { envelope } : {}),
+    }),
+    payload,
+    byteLength,
+  };
+}
+export function observerFrame(value: unknown): ObserverFrame {
+  return parseObserverFrame(value).frame;
 }
 export function observerGeneration(value: unknown): number | null {
   if (
