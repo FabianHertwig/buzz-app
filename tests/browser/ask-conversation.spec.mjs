@@ -1084,7 +1084,7 @@ test("an HTTPS Copy link chat reopens and posts an answer only after reviewing i
   const ask = page.getByRole("button", { name: "Ask an agent", exact: true });
   const panel = page.getByRole("dialog", { name: "Ask an agent", exact: true });
   await hoverMessage(row);
-  const copyLink = page.getByRole("button", { name: "Copy link", exact: true });
+  const copyLink = row.getByRole("button", { name: "Copy link", exact: true });
   await expect(copyLink).toHaveAttribute("draggable", "true");
   await copyLink.hover();
   const from = await copyLink.boundingBox();
