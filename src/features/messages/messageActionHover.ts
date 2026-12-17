@@ -145,6 +145,9 @@ function hoverOwner(document: Document) {
   let timer: number | undefined;
   // The current message is chosen, but its toolbar waits for the pointer to rest.
   let waiting = false;
+  // A row that stopped observing while this hover showed its toolbar. Until
+  // the next selection, observing it again resumes that hover.
+  let resumable: Element | undefined;
   const cancel = () => {
     view.clearTimeout(timer);
     timer = undefined;
@@ -165,6 +168,7 @@ function hoverOwner(document: Document) {
     else if (point.x !== previous?.x || point.y !== previous.y) rest();
   };
   const select = (next: Hover | undefined, rested = false) => {
+    resumable = undefined;
     if (current === next) {
       if (!waiting) cancel();
       return;
@@ -293,14 +297,18 @@ function hoverOwner(document: Document) {
   return {
     add(entry: Hover, initiallyHovered: boolean) {
       entries.set(entry.row, entry);
-      // A row registers again under a still pointer when its state changes,
-      // as when Copy link's check clears. That pointer has not entered it, and
-      // a pointer already on the shown toolbar is past the content it covers.
+      // The rest is for a pointer entering a message. A row observes again
+      // when its state changes, as when Copy link's check clears: its hover
+      // carries on. A pointer at rest has not entered the row it is found on.
       if (initiallyHovered && !current)
-        select(entry, resting(document) || entry.bar.matches(":hover"));
+        select(entry, resumable === entry.row || resting(document));
       return () => {
         entries.delete(entry.row);
-        if (current === entry) clear();
+        if (current === entry) {
+          const shown = !waiting;
+          clear();
+          if (shown) resumable = entry.row;
+        }
         if (entries.size) return;
         for (const type of events)
           document.removeEventListener(type, move, true);
