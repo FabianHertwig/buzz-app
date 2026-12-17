@@ -145,7 +145,7 @@ static BOOL sameProcess(pid_t pid, struct proc_bsdinfo expected) {
     return expected.pbi_start_tvsec && now.pbi_start_tvsec == expected.pbi_start_tvsec && now.pbi_start_tvusec == expected.pbi_start_tvusec;
 }
 
-int storage_probe_run(void *rawView, void *rawTimer, const char *path) {
+int storage_probe_run(void *rawView, void *rawTimer, void *restarted, const char *path) {
     WKWebView *view = (__bridge WKWebView *)rawView;
     NSTimer *timer = (__bridge NSTimer *)rawTimer;
     WKWebsiteDataStore *store = view.configuration.websiteDataStore;
@@ -192,6 +192,11 @@ int storage_probe_run(void *rawView, void *rawTimer, const char *path) {
         NSLog(@"WebKit dropped PID %d; replacement PID %d; old SQLite writer lock remains", old, replacement);
         // One missing callback already ran before WebKit started the replacement.
         int missingChecks = 1;
+        if (restarted) {
+            [timer invalidate];
+            timer = (__bridge NSTimer *)restarted;
+            missingChecks = 0;
+        }
         for (; missingChecks < networkGraceChecks - 1; ++missingChecks) [timer fire];
         require(sameProcess(old, oldIdentity), @"abandoned helper survives the longer Networking grace");
         [timer fire];
