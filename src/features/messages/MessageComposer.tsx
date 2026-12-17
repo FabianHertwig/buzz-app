@@ -1556,6 +1556,17 @@ function Composer({
 
   const caret = useRef<number | undefined>(undefined);
   const input = useRef<ComposerInputElement>(null);
+  // Each whole new document in the editor, whether a sent message's
+  // follow-up, a loaded draft or an edit opened or closed, is a new message
+  // for plugin chips: a command given for the last never reaches it.
+  const [chipGeneration, nextChipDocument] = useReducer(
+    (count: number) => count + 1,
+    0,
+  );
+  const resetInput = (next: MentionDraft) => {
+    input.current?.reset(next);
+    nextChipDocument();
+  };
   const typedThroughRelease = useRef(false);
   // Typing continues across a release, which remounts this composer.
   // biome-ignore lint/correctness/useExhaustiveDependencies: A hold and its release each mount their own composer.
@@ -2530,7 +2541,7 @@ function Composer({
     automaticTag.current = undefined;
     valueRef.current = next;
     updateDraft(next);
-    input.current?.reset(next);
+    resetInput(next);
     setAlsoSendToChannel(false);
     // A replaced draft keeps none of the outside-mention switches.
     outside.reset();
@@ -2802,7 +2813,7 @@ function Composer({
     const next = editing.start(current, editDraft);
     valueRef.current = next;
     updateDraft(next);
-    input.current.reset(next);
+    resetInput(next);
     setLinkEdit(null);
     caret.current = next.text.length;
     setError(undefined);
@@ -2846,7 +2857,7 @@ function Composer({
       const next = editDraft(body);
       valueRef.current = next;
       updateDraft(next);
-      input.current.reset(next);
+      resetInput(next);
       // Its chips come back as chips where their text is unambiguous; the
       // rest stay text and send no context.
       restoring.current = true;
@@ -2955,7 +2966,7 @@ function Composer({
     setReplacing(replacingRef.current);
     valueRef.current = next;
     updateDraft(next);
-    input.current.reset(next);
+    resetInput(next);
     // Its chips come back as chips where their text is unambiguous; the rest
     // stay text and send no context.
     restoring.current = true;
@@ -4076,32 +4087,13 @@ function Composer({
     };
     // Alone with agents, the toolbar holds them, never the text: a prefill
     // made before that was known is withdrawn.
-    if (routing) return withdrawPrefill();
-    const retargeted = seedTarget.current !== replyParentId;
-    // A page or plugin default stands in for the seed, whatever the target.
-    const seedAwaited = !seedSource && !seedMention;
-    if (!untouchedDraft(valueRef.current) && !automatic) {
-      if (!setActive) seedClosed.current = true;
-      // The viewer's text stays, and so do the tags they picked. A new reply
-      // target still answers someone else, so the tags Buzz put in itself are
-      // swapped for that target's.
-      const kept = valueRef.current.recipients.filter((item) => !item.seeded);
-      // A swap that can't happen yet, as while a send is pending, is tried
-      // again: the target counts as seen only once its swap is settled.
-      if (!retargeted || submission) seedTarget.current = replyParentId;
-      else if ((seedSource || seedAwaited) && !sendPending) {
-        // With no seed yet, no one is known to be tagged for this target.
-        const next =
-          setActive || !seedSource
-            ? []
-            : seedMentions(session, seedSource).recipients.filter(
-                (item) => !kept.some((other) => other.pubkey === item.pubkey),
-              );
-        // Nothing of Buzz's is left in the draft: there is nothing to swap.
-        const swaps = kept.length !== valueRef.current.recipients.length;
-        if (!swaps || replaceRecipients([...kept, ...next])) {
-          seedTarget.current = replyParentId;
-        }
+    if (routing) {
+      if (automatic && valueRef.current.recipients.length) {
+        const empty = mentionDraft("");
+        valueRef.current = empty;
+        updateDraft(empty);
+        resetInput(empty);
+        automaticTag.current = undefined;
       }
       return;
     }
@@ -4143,7 +4135,7 @@ function Composer({
     if (JSON.stringify(seed) === JSON.stringify(valueRef.current)) return;
     valueRef.current = seed;
     updateDraft(seed);
-    input.current?.reset(seed);
+    resetInput(seed);
     automaticTag.current = seed.recipients.length
       ? JSON.stringify(seed)
       : undefined;
@@ -4544,7 +4536,7 @@ function Composer({
       setAccepted(recovering);
       valueRef.current = recovering.next;
       updateDraft(recovering.next);
-      input.current?.reset(recovering.next);
+      resetInput(recovering.next);
       setAlsoSendToChannel(false);
       return;
     }
@@ -4663,7 +4655,7 @@ function Composer({
             saveDraft(next);
             completion.invalidate();
             caret.current = undefined;
-            input.current?.reset(next);
+            resetInput(next);
             input.current?.focus();
             setError(undefined);
             automaticTag.current = undefined;
@@ -5494,7 +5486,7 @@ function Composer({
       // An unchanged prefill may not render. Do not leave a caret command for
       // the next keystroke to consume after inserting its first character.
       caret.current = changed ? followUp.text.length : undefined;
-      input.current?.reset(followUp);
+      resetInput(followUp);
       input.current?.focus();
       if (!changed)
         input.current?.setSelectionRange(
@@ -5709,10 +5701,14 @@ function Composer({
       ),
     [chips],
   );
-  // Entering or leaving a scheduled or sent edit starts a new message for
-  // plugin chips, so a command given for one never changes another.
+  // A new document in the editor, or entering or leaving an edit, starts a
+  // new message for plugin chips, so a command given for one never changes
+  // another.
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new message is a new identity.
-  const chipDocument = useMemo(() => ({}), [replacing?.id, !!editing.target]);
+  const chipDocument = useMemo(
+    () => ({}),
+    [chipGeneration, replacing?.id, !!editing.target],
+  );
   const draftChips = useMemo(
     () => ({
       document: chipDocument,

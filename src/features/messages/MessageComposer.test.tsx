@@ -25985,6 +25985,63 @@ it("keeps a chip command to the message it was given for, across a scheduled edi
   ]);
 });
 
+it("keeps a chip command from the sent message out of the next draft", async () => {
+  let chips: ComposerAccessoryProps["chips"];
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  const accessories: readonly Contribution<ComposerAccessory>[] = [
+    {
+      id: "fixture",
+      key: "test/fixture",
+      pluginId: "test",
+      revision: "1",
+      title: "Fixture",
+      component: (props: ComposerAccessoryProps) => {
+        chips = props.chips;
+        return null;
+      },
+      chip: {},
+    },
+  ];
+  const h = mount();
+  h.retarget({
+    extensions: {
+      tools: none,
+      inline: none,
+      completions: none,
+      accessories: { snapshot: () => accessories, subscribe: () => () => {} },
+    },
+  });
+  act(() => {
+    expect(chips?.insert({ id: "a", label: "Plan", context: "first" })).toBe(
+      true,
+    );
+  });
+  // A slow update the plugin started for the message that is then sent...
+  const sent = chips;
+  h.submit();
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+  await waitFor(() => expect(h.input()).toHaveValue(""));
+  // ...and the same plan attached again to the next draft, with new notes.
+  act(() => {
+    expect(chips?.insert({ id: "a", label: "Plan", context: "second" })).toBe(
+      true,
+    );
+  });
+  act(() => {
+    expect(sent?.update({ id: "a", label: "Plan", context: "late" })).toBe(
+      false,
+    );
+  });
+  expect(chips?.list).toEqual([{ id: "a", label: "Plan", context: "second" }]);
+  act(() => {
+    expect(chips?.update({ id: "a", label: "Plan", context: "third" })).toBe(
+      true,
+    );
+  });
+  expect(chips?.list).toEqual([{ id: "a", label: "Plan", context: "third" }]);
+});
+
 it("returns focus to the composer when a focused accessory control goes away", () => {
   function Accessory({ onFocusedRemoval }: ComposerAccessoryProps) {
     const [shown, setShown] = useState(true);
