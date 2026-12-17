@@ -1,9 +1,11 @@
-import { viewerMember } from "../../features/relay/membership";
 import { useEffect, useSyncExternalStore } from "react";
-import type { RelaySession } from "../../features/relay/session";
-import { useListedChannel } from "../../features/relay/listed-channel";
-import { useAgentPortraitSource } from "../agents/AgentCard";
-import messageStyles from "../../features/messages/Messages.module.css";
+import type { RelaySession } from "../relay/session";
+import { useListedChannel } from "../relay/listed-channel";
+import { useAgentPortraitSource } from "./use-agent-portrait-source";
+import { viewerMember } from "../relay/membership";
+import { splitPartition } from "../relay/partition";
+import { firstAgentReceipt } from "./first-creation";
+import messageStyles from "../messages/Messages.module.css";
 import { RobotIcon } from "../../shared/design-system/icons";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import {
@@ -14,17 +16,7 @@ import {
   replaceView,
   subscribeView,
   viewRevision,
-  writeView,
 } from "../../shared/view-state";
-import styles from "./PinnedBestie.module.css";
-
-const key = (agent: string) => `bestie-first-agent.v1:${agent}`;
-
-/** Capture creation provenance before the saved choice can unmount its chooser.
- * Optional local decoration: storage failure must not block agent creation. */
-export function rememberFirstAgent(scope: string, agent: string) {
-  writeView(scope, key(agent), { channel: null });
-}
 
 export function useFirstAgentWelcome(
   scope: string,
@@ -32,8 +24,11 @@ export function useFirstAgentWelcome(
   channel: string | undefined,
 ) {
   const revision = useSyncExternalStore(
-    (listener) => subscribeView(scope, listener, key(agent ?? "")),
-    () => viewRevision(scope, key(agent ?? "")),
+    (listener) =>
+      agent
+        ? subscribeView(scope, listener, firstAgentReceipt(agent))
+        : () => {},
+    () => (agent ? viewRevision(scope, firstAgentReceipt(agent)) : undefined),
   );
   let savedChannel: string | null | undefined;
   try {
@@ -47,7 +42,7 @@ export function useFirstAgentWelcome(
   }
   useEffect(() => {
     if (agent && channel && savedChannel === null)
-      replaceView(scope, key(agent), revision, { channel });
+      replaceView(scope, firstAgentReceipt(agent), revision, { channel });
   }, [scope, agent, channel, revision, savedChannel]);
   return !!agent && !!channel && savedChannel === channel;
 }
@@ -56,52 +51,70 @@ export function useFirstAgentWelcome(
 export function useFirstAgentIntroduction(
   session: RelaySession,
   scope: string,
-  channelId: string,
+  channelId: string | undefined,
 ) {
-  const agent = useListedChannel(session.channels, channelId, (channel) => {
-    if (
-      channel?.channelType !== "dm" ||
-      channel.cached ||
-      channel.archived ||
-      !session.viewer ||
-      !scope.endsWith(`:${session.viewer}`) ||
-      !viewerMember(channel, session.viewer)
-    )
-      return;
-    const others = [...new Set(channel.members)].filter(
-      (key) => key !== session.viewer,
-    );
-    return others.length === 1 ? others[0] : undefined;
-  });
+  const partition = scope === session.scope ? splitPartition(scope) : undefined;
+  const agent = useListedChannel(
+    channelId && partition && partition.viewer === session.viewer
+      ? session.channels
+      : undefined,
+    channelId,
+    (channel) => {
+      if (
+        channel?.channelType !== "dm" ||
+        channel.cached ||
+        channel.archived ||
+        !session.viewer ||
+        !viewerMember(channel, session.viewer) ||
+        !channel.members?.includes(session.viewer)
+      )
+        return;
+      const others = [...new Set(channel.members)].filter(
+        (key) => key !== session.viewer,
+      );
+      return others.length === 1 ? others[0] : undefined;
+    },
+  );
   const welcome = useFirstAgentWelcome(
     scope,
     agent,
     agent ? channelId : undefined,
   );
-  const profile = useSyncExternalStore(session.profiles.subscribe, () =>
-    agent ? session.profiles.snapshot().get(agent) : undefined,
-  );
-  const managedName = useSyncExternalStore(
-    session.agentChoices.subscribe,
-    () => {
-      if (!agent) return;
-      const identity = session.agentChoices
-        .snapshot()
-        .identities.find((choice) => choice.pubkey === agent);
-      return identity?.managedName ?? identity?.name;
-    },
-  );
-  return welcome ? (
-    <FirstAgentWelcome
-      name={managedName || profile?.name || "Your agent"}
-      picture={profile?.picture}
-      community={
-        session.viewer
-          ? scope.slice(0, -(session.viewer.length + 1))
-          : undefined
-      }
+  return welcome && agent && partition ? (
+    <AgentIntroduction
+      session={session}
+      agent={agent}
+      community={partition.communityOrigin}
     />
   ) : undefined;
+}
+
+function AgentIntroduction({
+  session,
+  agent,
+  community,
+}: {
+  session: RelaySession;
+  agent: string;
+  community: string;
+}) {
+  const profile = useSyncExternalStore(session.profiles.subscribe, () =>
+    session.profiles.snapshot().get(agent),
+  );
+  const identity = useSyncExternalStore(session.agentChoices.subscribe, () =>
+    session.agentChoices
+      .snapshot()
+      .identities.find((choice) => choice.pubkey === agent),
+  );
+  return (
+    <FirstAgentWelcome
+      name={
+        identity?.managedName || identity?.name || profile?.name || "Your agent"
+      }
+      picture={profile?.picture || identity?.avatar}
+      community={community}
+    />
+  );
 }
 
 /** Local app content using incoming-message presentation, never a relay row. */
@@ -118,7 +131,7 @@ export function FirstAgentWelcome({
   const avatarSize = useMessageAvatarSize();
   return (
     <article
-      className={`${messageStyles.message} ${styles.welcome}`}
+      className={`${messageStyles.message} text-standard text-start`}
       data-layout="timeline"
       aria-label="Welcome to Buzz"
     >

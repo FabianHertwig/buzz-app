@@ -19,6 +19,7 @@ import type { Navigation } from "../../features/navigation/controller";
 import { PagesService } from "../../features/pages/service";
 import { PanelsService } from "../../features/panels/service";
 import { relayPartition } from "../../features/relay/partition";
+import type { RelayEvent } from "../../features/relay/events";
 import type { RelaySnapshot } from "../../features/relay/service";
 import { createRelaySession } from "../../features/relay/session";
 import { keypair, signed } from "../../features/relay/testing";
@@ -45,6 +46,16 @@ export async function bestieFixture(
       read(signal: AbortSignal): Promise<string | undefined>;
       write(agent: string | null, signal: AbortSignal): Promise<void>;
     };
+    discovery?: (context: {
+      viewer: string;
+      authority: ReturnType<typeof keypair>;
+      agent: string;
+    }) => readonly RelayEvent[] | Promise<readonly RelayEvent[]>;
+    openDirectMessage?: (
+      pubkeys: readonly string[],
+      signal: AbortSignal,
+    ) => Promise<string>;
+    navigation?: Navigation;
   } = {},
 ) {
   const identity = keypair();
@@ -97,7 +108,23 @@ export async function bestieFixture(
       channelIdentity: true,
       scope: COMMUNITY,
       media: () => undefined,
-      query: vi.fn(async () => []),
+      query: vi.fn(async (filters: readonly { kinds?: readonly number[] }[]) =>
+        options.discovery &&
+        filters.some((filter) =>
+          filter.kinds?.some((kind) => kind === 39000 || kind === 39002),
+        )
+          ? [
+              ...(await options.discovery({
+                viewer: identity.pubkey,
+                authority,
+                agent: remote.pubkey,
+              })),
+            ]
+          : [],
+      ),
+      ...(options.openDirectMessage
+        ? { openDirectMessage: options.openDirectMessage }
+        : {}),
       writer: {
         kinds: [9, 9000, 9007, 30177, 46020, 5],
         sign: vi.fn(async (event: EventTemplate) => signed(identity, event)),
@@ -176,7 +203,7 @@ export async function bestieFixture(
   root.provide("communityJoin", { open: () => true });
   const pages = new PagesService(root);
   const open = vi.fn(async () => ({ status: "opened" }));
-  const navigation = { open } as unknown as Navigation;
+  const navigation = options.navigation ?? ({ open } as unknown as Navigation);
   root.provide("relay", relay);
   root.provide("federatedIdentity", federated.service);
   root.provide("navigation", navigation);
