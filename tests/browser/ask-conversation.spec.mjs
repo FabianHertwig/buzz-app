@@ -967,6 +967,18 @@ test("dragging the agent onto content adds its link without sending", async ({
   await expectDraft("buzz://channel/beta");
   await page.screenshot({ path: testInfo.outputPath("sidebar-drop.png") });
   await page.keyboard.press("Escape");
+  const publicLink = app.append(
+    "primary",
+    "alpha",
+    "[Public reference](https://primary.example/open/channel/alpha)",
+  );
+  await drag(
+    page
+      .locator(`[data-message-id="${publicLink.id}"]`)
+      .getByRole("link", { name: "Public reference" }),
+  );
+  await expectDraft("buzz://channel/alpha");
+  await page.keyboard.press("Escape");
   // A Solo item in the left nav uses the same address as its Copy link action.
   await drag(page.locator(`[data-solo-destination-id="${earlier}"]`));
   await expectDraft(`buzz://channel/${earlier}`);
