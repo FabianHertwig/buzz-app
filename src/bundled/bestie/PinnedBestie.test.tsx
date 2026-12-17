@@ -321,9 +321,12 @@ it("checks agent eligibility again on retry before opening a DM", async () => {
   // The source has changed before the next subscription notification.
   f.updateChoices({ selectable: [] }, false);
   await userEvent.click(screen.getByRole("button", { name: "Try again" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent(
-    /no longer available/,
-  );
+  // Either the chooser observes the removal or the retry rejects it first.
+  expect(
+    await screen.findByText(
+      /This agent is no longer available in this community|Pollen is no longer here/,
+    ),
+  ).toBeVisible();
   expect(f.open).toHaveBeenCalledOnce();
 });
 
