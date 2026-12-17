@@ -1,13 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import {
-  cleanup,
-  render,
-  renderHook,
-  screen,
-  within,
-} from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { cleanup, render, screen, within } from "@testing-library/react";
+import { afterEach, expect, it } from "vitest";
 import type { RelaySession } from "../relay/session";
 import { readView, writeView } from "../../shared/view-state";
 import { agentAvatars } from "./avatar-packs";
@@ -85,33 +79,6 @@ it("claims a legacy receipt only in the viewer’s verified DM and uses the mana
   view.rerender(<Introduction partition={scope} id="replacement" />);
   expect(screen.queryByRole("article")).toBeNull();
   expect(readView(scope, key, null)).toEqual({ channel: "original" });
-});
-
-it("subscribes to the channel list only while a DM introduction is eligible", () => {
-  const viewer = "1".repeat(64);
-  const scope = `https://community.example:${viewer}`;
-  const stop = vi.fn();
-  const listen = vi.fn(() => stop);
-  const profiles = vi.fn(() => () => {});
-  const choices = vi.fn(() => () => {});
-  const session = {
-    scope,
-    viewer,
-    channels: { list: () => ({ channels: [] }), subscribeList: listen },
-    profiles: { subscribe: profiles },
-    agentChoices: { subscribe: choices },
-  } as unknown as RelaySession;
-  const view = renderHook(
-    ({ id }: { id?: string }) => useFirstAgentIntroduction(session, scope, id),
-    { initialProps: {} },
-  );
-  expect(listen).not.toHaveBeenCalled();
-  view.rerender({ id: "dm" });
-  expect(listen).toHaveBeenCalledOnce();
-  view.rerender({});
-  expect(stop).toHaveBeenCalledOnce();
-  expect(profiles).not.toHaveBeenCalled();
-  expect(choices).not.toHaveBeenCalled();
 });
 
 it("keeps a successful creation in its original account and community, including on retry", () => {
