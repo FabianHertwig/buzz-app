@@ -1,6 +1,11 @@
 import type { ArtifactSummaryReader } from "../relay/artifact-summaries";
 import type { VerifiedProfileAuthority } from "../relay/verified-profile";
-import type { PublishOptions } from "../../buzz-mcp/client";
+import type {
+  BuzzEvent,
+  PublishOptions,
+  Template,
+} from "../../buzz-mcp/client";
+import type { Reply } from "../../buzz-mcp/tools";
 import type { AgentMessageDelivery } from "./message-delivery";
 import type { MemoryDelete, MemoryWrite } from "../../buzz-mcp/memory-write";
 import type {
@@ -1500,10 +1505,42 @@ export type RemoteAgentType = Readonly<{
     /** Calls `listener` when `session()` may answer differently. */
     subscribe?(listener: () => void): () => void;
   }>;
+  /** Lets its agents call the plugin tools named here that also set
+   * `hosted`, through `callHostedTool`. Without it they call none. */
+  tools?: Readonly<{
+    names: readonly string[];
+    /** Signs `event` as the agent, with its owner's attestation, and posts
+     * it. `operation` names the post: asked again with the same one, it
+     * resolves with the same event and posts nothing more. */
+    publish(
+      input: Readonly<{
+        pubkey: string;
+        community: string;
+        operation: string;
+        event: Template;
+        signal: AbortSignal;
+      }>,
+    ): Promise<BuzzEvent>;
+  }>;
   /** Stops it and deletes its key. An agent already gone counts as removed. */
   remove(
     input: Readonly<{ pubkey: string; community: string; signal: AbortSignal }>,
   ): Promise<void>;
+}>;
+/** A plugin tool call a hosted agent made, as its provider reports it. The
+ * provider, never the agent, names the turn the call came from and its
+ * conversation: `channel`, and `root` for a thread's, which for a turn a
+ * top-level message started is that message's own id. Without `root` the
+ * conversation is the whole channel, as a DM's is. `id` names the call
+ * across retries and restarts. */
+export type HostedToolCall = Readonly<{
+  id: string;
+  turn: string;
+  pubkey: string;
+  channel: string;
+  root?: string;
+  name: string;
+  args: Readonly<Record<string, unknown>>;
 }>;
 /** A hosted agent's attention as its provider shows it to the owner:
  * `shown` false when the provider shows none to this owner, as when it denies
@@ -2040,6 +2077,11 @@ export type Agents = {
   /** Calls `listener` when a turn this copy of the app runs for the agent
    * reports a new step, as its harness names them. */
   subscribeSteps(agent: AgentKey, listener: () => void): () => void;
+  /** Whether any local agent has a turn working now, of any kind: mentions,
+   * watches, timers and plugin wakes. Feature-detect. */
+  isWorking?(): boolean;
+  /** Calls `listener` when `isWorking` changes. Feature-detect. */
+  subscribeWorking?(listener: () => void): () => void;
   /** Gives each `interrupted` agent again the turns it was working on, each
    * once its community connects. */
   resumeInterrupted(): void;
@@ -2252,6 +2294,13 @@ export type Agents = {
    * the agent is hosted here and set up, its provider offers it and has a
    * session. Each read stops with the agent's community connection. */
   hostedAttention(agent: AgentKey): HostedAttentionRead | undefined;
+  /** Runs a hosted agent's call of a plugin tool as that agent, for the
+   * plugin that registered its type. It rejects unless the type's provider
+   * names the tool, the tool sets `hosted`, the signed-in viewer owns the
+   * agent, and the agent is in the call's channel; the tool's client stops
+   * when any of that changes. A call repeated by `id` joins the first one
+   * while it runs, and rejects when it differs from it. */
+  callHostedTool(call: HostedToolCall, signal?: AbortSignal): Promise<Reply>;
   /** Session controls are available only in the copy holding this agent. */
   sessionState(agent: AgentKey, place: SessionPlace): SessionState;
   session(

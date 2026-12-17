@@ -1,9 +1,10 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { createRelaySession } from "./session";
 import { eventDto } from "./events";
 import type { LiveCallbacks } from "./live";
 import type { OutgoingEvent } from "./outbox";
 import type { SavedHead } from "./persistence";
+import { USER_STATUS_KIND } from "./user-status";
 import {
   bounds,
   completeHeads,
@@ -200,6 +201,55 @@ it("shows a saved reaction once its target arrives, and not before", async () =>
   // The viewer leaves the channel: nothing of it is shown any more.
   live.receive([roster(relay, channel, [], 2)]);
   expect(observed.snapshot().events).toEqual([]);
+});
+
+it("shows a saved reaction when a status expiry subscriber admits its target during a typing pulse", async () => {
+  const { owner, session, live, viewer, peer, target, reaction, channel } =
+    await setup();
+  vi.useFakeTimers();
+  try {
+    const now = 1_800_000_000;
+    vi.setSystemTime(now * 1_000);
+    const observed = session.observe([{ kinds: [7], limit: 20 }]);
+    const seen: string[][] = [];
+    observed.subscribe(() => {
+      seen.push(observed.snapshot().events.map((event) => event.id));
+    });
+    live.receive([
+      signed(viewer, {
+        kind: USER_STATUS_KIND,
+        content: "Working",
+        created_at: now,
+        tags: [
+          ["d", "general"],
+          ["expiration", String(now + 1)],
+        ],
+      }),
+    ]);
+    expect(session.statuses.snapshot().get(viewer.pubkey)?.text).toBe(
+      "Working",
+    );
+    expect(observed.snapshot().events).toEqual([]);
+    session.statuses.subscribe(() => live.receive([target]));
+
+    // Move the clock without firing the expiry timer. The pulse must still
+    // let the status store expire the status and deliver its notification.
+    vi.setSystemTime((now + 1) * 1_000);
+    live.receive([
+      signed(peer, {
+        kind: 20002,
+        content: "",
+        created_at: now + 1,
+        tags: [["h", channel]],
+      }),
+    ]);
+    expect(session.statuses.snapshot().has(viewer.pubkey)).toBe(false);
+    expect(seen).toEqual([[reaction.id]]);
+  } finally {
+    owner.dispose();
+    owners.delete(owner);
+    vi.useRealTimers();
+  }
 });
 
 it("shows a saved reaction on a window the channel store loads, after an earlier read of the local writes", async () => {

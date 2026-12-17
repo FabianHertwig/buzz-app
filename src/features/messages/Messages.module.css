@@ -1438,6 +1438,11 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   scrollbar-gutter: stable;
   scrollbar-width: thin;
 }
+/* Compact actions rise from the row's top edge, not the text, so the original
+   leaves room for them above it rather than under the header. */
+:where(html[data-message-density="compact"]) .threadHistory {
+  padding-top: calc(var(--size-control-sm) + var(--space-1));
+}
 /* Beside a docked workspace aside, as in .feed. */
 [data-aside-docked] .threadHistory {
   padding-inline-end: calc(var(--space-4) + var(--timeline-aside-width));

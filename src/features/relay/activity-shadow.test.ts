@@ -13,6 +13,9 @@ import {
 import {
   compareUnread,
   createShadowComparer,
+  createShadowReportRegistry,
+  emptyShadowSummary,
+  formatShadowReportForCopy,
   SHADOW_DEBOUNCE_MS,
   SHADOW_PERSISTENCE_MS,
   type ShadowBase,
@@ -282,6 +285,63 @@ describe("compareUnread", () => {
     expect(Object.isFrozen(summary)).toBe(true);
     expect(Object.isFrozen(summary.compared)).toBe(true);
     expect(Object.isFrozen(summary.mismatch)).toBe(true);
+  });
+
+  it("classifies mismatches into device-mark, pending-write, muted, quiet-agents, other-device-read, and unexplained", () => {
+    const chMark = "ch-mark";
+    const chPending = "ch-pending";
+    const chMuted = "ch-muted";
+    const chQuiet = "ch-quiet";
+    const chOther = "ch-other";
+    const chUnexplained = "ch-unexplained";
+
+    const markedSnap: UnreadSnapshot = {
+      ...snap(chMark, 1, 0),
+      marked: { count: 1, attention: 0 },
+      row: {
+        observedCount: 1,
+        attentionCount: 0,
+        threadCount: 0,
+        markedCount: 1,
+      },
+    };
+    const base = makeBase({
+      [chMark]: markedSnap,
+      [chPending]: snap(chPending, 0, 0),
+      [chMuted]: snap(chMuted, 2, 0),
+      [chQuiet]: snap(chQuiet, 0, 0),
+      [chOther]: snap(chOther, 0, 0),
+      [chUnexplained]: snap(chUnexplained, 0, 0),
+    });
+    const relay = relayState([
+      row("channel", chMark, chMark, false),
+      row("channel", chPending, chPending, true),
+      row("channel", chMuted, chMuted, true, false),
+      row("channel", chQuiet, chQuiet, true),
+      row("channel", chOther, chOther, true),
+      row("channel", chUnexplained, chUnexplained, true),
+    ]);
+    const members: ShadowMember[] = [
+      chMark,
+      chPending,
+      chMuted,
+      chQuiet,
+      chOther,
+      chUnexplained,
+    ].map((id) => ({ id, kind: "channel", muted: id === chMuted }));
+    const summary = compareUnread(base, relay, members, undefined, {
+      pendingWrite: (id) => id === chPending,
+      quietAgents: (id) => id === chQuiet,
+      otherDeviceRead: (id) => id === chOther,
+    });
+    expect(summary.kinds).toEqual({
+      "device-mark": 1,
+      "pending-write": 1,
+      muted: 1,
+      "quiet-agents": 1,
+      "other-device-read": 1,
+      unexplained: 1,
+    });
   });
 });
 
@@ -671,7 +731,6 @@ describe("createShadowComparer", () => {
     comparer.dispose();
     store.dispose();
   });
-
   it("defers badge comparison while any member channel has no local evidence", () => {
     const summary = compareUnread(
       {
@@ -847,4 +906,119 @@ describe("createShadowComparer", () => {
       nipRsOnly: 0,
     });
   });
+
+  it("attributes device-mark only when removing marks resolves the mismatch for that scope", () => {
+    // Channel has 1 device-marked ordinary message (marked.attention = 0) AND 1 genuine unread mention.
+    // Relay lists the channel as read: neither channel unread nor attention mismatch is explained by the mark!
+    const summary = compareUnread(
+      makeBase({
+        [CHANNEL]: {
+          target: { kind: "channel", channelId: CHANNEL },
+          observedCount: 2,
+          attentionCount: 1,
+          coverage: "observed",
+          freshness: "observed",
+          manual: "none",
+          marked: { count: 1, attention: 0 },
+          row: {
+            observedCount: 2,
+            attentionCount: 1,
+            threadCount: 0,
+            markedCount: 1,
+          },
+        },
+      }),
+      relayState([row("channel", CHANNEL, CHANNEL, false)], totals()),
+      [{ id: CHANNEL, kind: "channel", muted: false }],
+    );
+    expect(summary.kinds["device-mark"]).toBe(0);
+    // channel, attention, and badge are all unexplained (not hidden under device-mark).
+    expect(summary.kinds.unexplained).toBe(3);
+
+    // Channel with BOTH a device-marked seen mention and a device-marked
+    // seen ordinary message has sharedRow = { 0, 0 }: channel, attention, and
+    // badge mismatches must ALL classify as device-mark (zero unexplained).
+    const unionSummary = compareUnread(
+      {
+        snapshot: () => snap(CHANNEL, 2, 1),
+        activity: () => ({
+          channelId: CHANNEL,
+          coverage: "observed",
+          freshness: "observed",
+          items: [],
+        }),
+        shadowState: () => ({
+          snapshot: {
+            target: { kind: "channel", channelId: CHANNEL },
+            observedCount: 2,
+            attentionCount: 1,
+            coverage: "observed",
+            freshness: "observed",
+            manual: "none",
+            marked: { count: 1, attention: 1 },
+            row: {
+              observedCount: 2,
+              attentionCount: 1,
+              threadCount: 0,
+              markedCount: 1,
+            },
+          },
+          threads: new Map(),
+          sharedRow: { observedCount: 0, attentionCount: 0 },
+        }),
+      },
+      relayState([row("channel", CHANNEL, CHANNEL, false)], totals()),
+      [{ id: CHANNEL, kind: "channel", muted: false }],
+    );
+    expect(unionSummary.kinds["device-mark"]).toBe(3);
+    expect(unionSummary.kinds.unexplained).toBe(0);
+  });
+});
+
+it("sums health across sessions with p50/p95 settle times", () => {
+  const writes = { blocked: 0, invalid: 0, unknown: 0, held: 0, dropped: 0 };
+  const reads = { since: 0, fill: 0, reset: 0, failures: 0, retryAfter: 0 };
+  const source = (applied: number, settleSamples: number[]) => ({
+    snapshot: () => ({
+      mode: "shadow" as const,
+      relay: "ready" as const,
+      carryover: "done" as const,
+      summary: emptyShadowSummary(),
+      health: { writes: { ...writes, applied }, reads, settleSamples },
+    }),
+    subscribe: () => () => {},
+  });
+  const registry = createShadowReportRegistry();
+  registry.register(source(3, [100, 200, 300, 400, 500]));
+  registry.register(source(7, [600, 700, 800, 900, 1000]));
+  const { health } = registry.snapshot() ?? {};
+  expect(health?.writes.applied).toBe(10);
+  expect(health?.settleMs).toEqual({ count: 10, p50: 500, p95: 1000 });
+  registry.dispose();
+});
+
+it("copies a report without conversation ids or names", () => {
+  const recent = [
+    {
+      at: 100,
+      scope: "attention" as const,
+      direction: "relayOnly" as const,
+      kind: "unexplained" as const,
+      channelId: "general",
+      rootId: ROOT,
+      name: "General Chat",
+    },
+  ];
+  const copied = formatShadowReportForCopy(undefined, recent);
+  expect(copied).not.toContain("general");
+  expect(copied).not.toContain(ROOT);
+  expect(copied).not.toContain("General Chat");
+  expect(JSON.parse(copied).recentMismatches).toEqual([
+    {
+      at: 100,
+      scope: "attention",
+      direction: "relayOnly",
+      kind: "unexplained",
+    },
+  ]);
 });

@@ -138,7 +138,6 @@ import { conversationHistory } from "./history";
 import { buzzHome } from "./setup";
 import {
   contextText,
-  developerInstructions,
   rootOf,
   sessionName,
   sessionPlace,
@@ -4629,7 +4628,7 @@ export class CodexRuntime {
     const params = {
       model,
       cwd: workspace,
-      developerInstructions: developerInstructions(agent, base.text),
+      developerInstructions: base.text,
       approvalPolicy: "never",
       // Matches Claude's bypassPermissions; only the owner's mentions and the
       // agent's own watches and timers start work.

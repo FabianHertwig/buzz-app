@@ -12249,6 +12249,68 @@ it("labels a row by its verified name over a cached profile name without a namin
   }
 });
 
+it("finds a verified person by display name when full names label them", async () => {
+  const previous = namePreference();
+  setNamePreference("full-name");
+  const relay = keypair(),
+    viewer = keypair(),
+    rowan = keypair();
+  const owner = createRelaySession({
+    ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+    verifiedProfiles: { pubkey: relay.pubkey, multipleIssuers: false },
+    async query(filters) {
+      const filter = filters.find((item) => item.kinds?.includes(30382));
+      if (!filter?.["#d"]?.includes(rowan.pubkey)) return [];
+      return [
+        eventDto(
+          signed(relay, {
+            kind: 30382,
+            created_at: 1_000_000,
+            content: "",
+            tags: [
+              ["d", rowan.pubkey],
+              ["p", rowan.pubkey],
+              ["active", "true"],
+              ["display_name", "Scout"],
+              ["username", "rvale"],
+              ["full_name", "Rowan Vale"],
+              ["issuer_label", "Example"],
+              ["verified_at", "1000000"],
+            ],
+          }),
+        ),
+      ];
+    },
+  });
+  // Found by the verified head alone: no profile names them.
+  const t = peopleSession(owner.session, [
+    { pubkey: rowan.pubkey, name: rowan.pubkey.slice(0, 10) },
+  ]);
+  try {
+    render(
+      <SearchResults
+        session={t.session}
+        query="sco"
+        onQueryChange={() => {}}
+        input={createRef()}
+        pages={[]}
+        openNewMessage={() => {}}
+        openConversation={vi.fn()}
+      />,
+    );
+    const people = await screen.findByRole("group", { name: "People" });
+    await waitFor(() =>
+      expect(within(people).getByRole("option")).toHaveTextContent(
+        /Rowan Vale@rvale/,
+      ),
+    );
+  } finally {
+    cleanup();
+    owner.dispose();
+    setNamePreference(previous);
+  }
+});
+
 /** A session over joined `discovery` whose searches answer `hits`, recording
  * every message read. */
 function operatorSession(

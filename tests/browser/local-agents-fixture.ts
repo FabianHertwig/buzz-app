@@ -138,6 +138,43 @@ export const localAgentPlugin: BundledPlugin = {
             },
           ],
         }),
+        // Today's harness usage for the Usage plugin: one request whose cost
+        // the harness recorded, one priced from its tokens at list price.
+        usage: async () => {
+          // A minute ago, but never before local midnight: a run in a day's
+          // first minute still finds it today.
+          const at = Math.max(
+            new Date().setHours(0, 0, 0, 0),
+            Date.now() - 60_000,
+          );
+          return [
+            {
+              id: "fixture-session",
+              revision: "1",
+              gaps: [],
+              startedAt: at,
+              lastAt: at,
+              observations: [
+                {
+                  at,
+                  model: "example-model",
+                  tokens: { input: 1000, output: 100 },
+                  cost: { usd: 0.84, source: "fixture" },
+                },
+                {
+                  at,
+                  model: "example_catalog.serving.gateway-claude-sonnet-4-5",
+                  tokens: {
+                    input: 200_000,
+                    output: 20_000,
+                    cacheRead: 0,
+                    cacheWrite: 0,
+                  },
+                },
+              ],
+            },
+          ];
+        },
         // The remote agent type's Activity tab, so published turns can be seen.
         tabs: [
           {

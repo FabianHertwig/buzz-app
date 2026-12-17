@@ -60,7 +60,6 @@ const pagesModule: PluginModule = {
       id: "page",
       title: "Page",
       drafts: true,
-      rail: true,
       matches: (url) => url.startsWith("https://pages.example/"),
       component: ({ url, open }) => (
         <SmallCard

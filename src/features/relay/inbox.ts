@@ -51,6 +51,9 @@ export type InboxItem = Readonly<{
   /** The same conversation projected from explicit mention evidence only. */
   mention?: InboxItem | undefined;
   thread: boolean;
+  /** The row's thread is explicitly unfollowed: Activity leaves it out of
+   * Threads, while `thread` still opens it as one. */
+  unfollowed?: true;
   unreadCount: number;
   manual: boolean;
   /** A session's top-level timeline row: its explicit read is one

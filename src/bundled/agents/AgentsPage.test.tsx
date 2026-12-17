@@ -432,6 +432,7 @@ function setup(
     interruptible: () => false,
     hostedInstructions: () => undefined,
     hostedAttention: () => undefined,
+    callHostedTool: () => Promise.reject(new Error("unused")),
     interrupt: vi.fn(async () => false),
     assignConversationFolder: vi.fn(async () => "/folder"),
     conversationFolder: () => undefined,

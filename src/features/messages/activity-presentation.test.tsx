@@ -220,7 +220,7 @@ it("keeps message history stable while an agent starts and stops typing", () => 
   expect(renders).toBeGreaterThan(afterTrim);
 });
 
-it("updates live steps in the right channel without rebuilding message history", () => {
+it("renders an activity row again only when its channel's live state changes, without rebuilding message history", () => {
   const live = fixture();
   let generation: number | null = null;
   const activity = createAgentActivity(
@@ -289,22 +289,24 @@ it("updates live steps in the right channel without rebuilding message history",
     expect(there.result.current).toBe(true);
     const hereBefore = here.renders();
     const thereBefore = there.renders();
-    act(() =>
-      receive("acp_read", "channel", {
-        jsonrpc: "2.0",
-        method: "session/update",
-        params: {
-          update: {
-            sessionUpdate: "tool_call",
-            toolCallId: "read",
-            title: "Read",
-            kind: "read",
-            status: "in_progress",
+    for (let step = 0; step < 10; step++) {
+      act(() =>
+        receive("acp_read", "channel", {
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: `read-${step}`,
+              title: `Read file ${step + 1}`,
+              kind: "read",
+              status: "in_progress",
+            },
           },
-        },
-      }),
-    );
-    expect(here.renders()).toBeGreaterThan(hereBefore);
+        }),
+      );
+    }
+    expect(here.renders()).toBe(hereBefore);
     expect(there.renders()).toBe(thereBefore);
     history.rerender();
     expect(history.result.current).toBe(working);
@@ -313,6 +315,11 @@ it("updates live steps in the right channel without rebuilding message history",
     expect(history.result.current.groups[0]?.outcomes).toMatchObject([
       { agent, state: "error" },
     ]);
+    act(() => live.update([{ pubkey: agent, channelId: "other" }]));
+    expect(here.result.current).toBe(false);
+    expect(here.renders()).toBeGreaterThan(hereBefore);
+    expect(there.result.current).toBe(true);
+    expect(there.renders()).toBe(thereBefore);
   } finally {
     act(() => activity.dispose());
   }

@@ -1,3 +1,4 @@
+import { heldAnimations, trackAnimations } from "./animations.mjs";
 import { openChannelDetails } from "./channel-details.mjs";
 import { test, expect } from "./fixture.mjs";
 import { openPage } from "./navigation.mjs";
@@ -43,6 +44,9 @@ test("a successful picker image upload returns focus with the existing caret", a
     route.fulfill({ contentType: "image/gif", body: bytes }),
   );
   try {
+    await trackAnimations(page);
+    // With motion on, so the motion the check below counts runs.
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     await open(page, app);
     const form = page.getByRole("form", {
       name: "Send a message to Alpha",
@@ -67,6 +71,12 @@ test("a successful picker image upload returns focus with the existing caret", a
     await expect(input).toBeFocused();
     await page.keyboard.type("picked ");
     await expect(input).toHaveText("hello picked world");
+    await form
+      .getByRole("button", { name: "Remove pixel.gif", exact: true })
+      .click();
+    await expect(form.getByText(/Ready$/)).toHaveCount(0);
+    // A removed attachment's motion must not keep it in memory.
+    await expect.poll(() => heldAnimations(page)).toBe(0);
   } finally {
     release();
   }
@@ -218,6 +228,9 @@ test.describe("retained agent focus", () => {
     page,
     app,
   }) => {
+    await trackAnimations(page);
+    // With motion on, so the motion the check below counts runs.
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     await open(page, app);
     const sidebar = page.getByRole("navigation", {
       name: "Subscribed channels",
@@ -285,6 +298,8 @@ test.describe("retained agent focus", () => {
       first.tags.filter(([tag]) => tag === "p"),
     );
     await expect(input).toHaveJSProperty("value", retained);
+    // A replaced recipient's motion must not keep it in memory.
+    await expect.poll(() => heldAnimations(page)).toBe(0);
   });
 });
 

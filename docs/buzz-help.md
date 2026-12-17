@@ -293,8 +293,10 @@ if that desktop app is up and running.
   page, so the site sees your IP. A message previews its first five such
   links; the rest stay plain links. A message's images and videos come first,
   in one or two rows at a fixed height, with a "+N" on the last one for any
-  that don't fit; a video there plays where it is. Its files and voice notes
-  follow in one row, and its link cards come last in that row.
+  that don't fit; a video there plays where it is. Its files, voice notes and
+  plugin cards, including a shared agent's card, follow in one row, and its
+  link cards come last in that row. Each card has a fixed size, and a plugin
+  card that draws taller is cut off at the card's edge.
   A page with no description or image, such as a sign-in wall, gets a card
   only when no other link in the message has a fuller one.
   Turn it off in **Settings → Plugins**. A preview plugin can offer a × that
@@ -317,9 +319,9 @@ if that desktop app is up and running.
   mark (in full when short, or as a two-line preview when longer or with
   attachments) before tucking back into the mark. Hover or focus the card or
   mark to pause dismissal silently, click an item to open it, click the mark to
-  show its rows inline, or press Escape to dismiss it. Arrivals settle straight
-  into their mark when you are scrolled up, the window is unfocused, or history
-  is loading.
+  show its rows inline, or press Escape to dismiss it. Previews appear while
+  Buzz is visible, even when another window has focus. Arrivals settle straight
+  into their mark when you scroll up, hide the conversation, or load history.
   Messages with screenshots or files can also be shown as compact rows; open
   the thread to view the message and its attachments.
   Ask an agent, in a request or a standing instruction, to post a message as
@@ -898,6 +900,16 @@ provider answers them: Builderlab (signed in to that community's server),
 TypeSafe (with that community's own API key) or **Off**. Until you choose, Builderlab
 answers where it's offered, otherwise TypeSafe. If the chosen provider can't
 answer, the row says why; no other provider answers instead.
+
+## Usage
+
+Usage is a bundled plugin, off by default. Turn it on in **Settings → Plugins →
+Manage plugins**. **Settings → Plugins → Usage** estimates what your agents on
+this computer cost, at published API prices unless a harness records its own
+cost. It is an estimate, not your bill. While Usage is on, today's total shows
+beside Send and updates every 10 seconds while an agent works; select it
+to see each agent's share, and **Open Usage** for sessions, models and dates.
+Hosted agents and agents on other devices are not counted. Only you see it.
 
 ## Saved
 

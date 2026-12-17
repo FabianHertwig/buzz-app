@@ -76,31 +76,38 @@ it("lets the lowest order claim a link ahead of the default card", () => {
   expect(screen.queryByText("web https://special.example/")).toBeNull();
 });
 
-it("tells only cards whose renderer opts into the rail which slot they get", () => {
-  const sized = ({ url, size }: LinkPreviewProps) => (
-    <span>
-      {url} {size ?? "own size"}
-    </span>
-  );
+it("draws a card in the rail's slot without its renderer opting in", () => {
   render(
     <LinkPreviews
-      links={[
-        { url: "https://rail.example/" },
-        { url: "https://free.example/" },
-      ]}
+      links={[{ url: "https://free.example/" }]}
       messageId="m"
-      registry={reader([
-        {
-          ...entry("rail", (url) => url.includes("rail"), 0, sized),
-          rail: true,
-        },
-        entry("free", () => true, 100, sized),
-      ])}
+      registry={reader([entry("free", () => true, 100, sized)])}
       onOpenLink={() => true}
     />,
   );
-  expect(screen.getByText("https://rail.example/ small")).toBeTruthy();
-  expect(screen.getByText("https://free.example/ own size")).toBeTruthy();
+  expect(screen.getByText("https://free.example/ small")).toBeTruthy();
+});
+
+it("lets a card that renders nothing suppress the generic card without leaving a slot", () => {
+  const nothing = () => null;
+  const draw = (...urls: string[]) => (
+    <LinkPreviews
+      links={urls.map((url) => ({ url }))}
+      messageId="m"
+      registry={reader([
+        entry("web", () => true, 100, card("web")),
+        entry("q", (u) => u.includes("q."), -1, nothing),
+      ])}
+      onOpenLink={() => true}
+    />
+  );
+  const { rerender } = render(draw("https://q.example/"));
+  const group = screen.getByRole("group", { name: "Link previews" });
+  expect(group.querySelector("[hidden]")).toBeTruthy();
+  expect(group.hasAttribute("data-drawn")).toBe(false);
+  rerender(draw("https://q.example/", "https://a.example/"));
+  expect(screen.getByText("web https://a.example/")).toBeTruthy();
+  expect(screen.queryByText("web https://q.example/")).toBeNull();
 });
 
 const sizedRenderer = (
@@ -110,7 +117,6 @@ const sizedRenderer = (
 ) =>
   ({
     ...entry(id, (url) => url.includes(id), 0, component),
-    rail: true,
     drafts: true,
     sizes,
   }) as Contribution<LinkPreviewRenderer>;

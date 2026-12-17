@@ -67,6 +67,7 @@ const MAX_CHANGE_IDS = 512;
 const MAX_CHANGE_CHARACTERS = 16_384;
 // Bound one read transaction like a page.
 const MAX_LOOKUP_IDS = 1000;
+const MAX_PREFERENCE_INPUT_IDS = 16;
 function changeBuffer() {
   let ids = new Set<string>();
   let characters = 0;
@@ -740,7 +741,8 @@ export function createArtifactStore(viewer: string, relay: string) {
       change: (
         row: Row,
         preference: JsonValue | undefined,
-      ) => { row: Row; preference?: JsonValue },
+        exists: boolean,
+      ) => { row: Row; preference?: JsonValue } | undefined,
       next: () => void,
       changes: ReturnType<typeof changeBuffer>,
     ) {
@@ -751,7 +753,11 @@ export function createArtifactStore(viewer: string, relay: string) {
           (pref: StoredPreference | undefined) => {
             // A preference callback can edit its input before it returns.
             const previousPreference = structuredClone(pref?.value);
-            const result = change(saved ?? blankRow(id), pref?.value);
+            const result = change(saved ?? blankRow(id), pref?.value, !!saved);
+            if (!result) {
+              next();
+              return;
+            }
             const preference =
               result.preference !== undefined ? result.preference : pref?.value;
             const recordChanged =
@@ -1021,6 +1027,54 @@ export function createArtifactStore(viewer: string, relay: string) {
             ),
           );
           publish(changes.take());
+        },
+        async updateWithArtifacts(id, inputIds, change) {
+          if (
+            !Array.isArray(inputIds) ||
+            inputIds.length > MAX_PREFERENCE_INPUT_IDS
+          )
+            throw new Error(
+              `Artifact preference update takes at most ${MAX_PREFERENCE_INPUT_IDS} input IDs`,
+            );
+          const lookup = [...inputIds];
+          if (
+            typeof id !== "string" ||
+            !id ||
+            lookup.some((input) => typeof input !== "string" || !input)
+          )
+            throw new Error(
+              "Artifact preference update needs non-empty string IDs",
+            );
+          if (typeof change !== "function")
+            throw new Error("Artifact preference update needs a callback");
+          const changes = changeBuffer();
+          await run<void>("readwrite", STORES, (tx, then, done) =>
+            readEntries(tx, then, lookup, (inputs) =>
+              mutate(
+                tx,
+                then,
+                id,
+                (row, current, exists) => {
+                  const target = exists
+                    ? structuredClone({
+                        record: row.record,
+                        ...(current !== undefined
+                          ? { preference: current }
+                          : {}),
+                      })
+                    : undefined;
+                  const preference = change(target, inputs);
+                  return preference === undefined
+                    ? undefined
+                    : { row, preference };
+                },
+                () => done(),
+                changes,
+              ),
+            ),
+          );
+          const hint = changes.take();
+          if (hint) publish(hint);
         },
       },
       async importBatch(batch: ArtifactImport) {

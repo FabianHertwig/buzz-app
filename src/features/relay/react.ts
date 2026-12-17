@@ -41,13 +41,17 @@ export function useChannelRoster(
     activity = false,
     preview = false,
     rank,
+    ensure = true,
   }: {
     activity?: boolean | ((channel: ChannelSummary) => boolean);
     preview?: boolean;
     rank?: Rank;
+    ensure?: boolean;
   } = {},
 ) {
-  useEffect(() => queries.ensureList(), [queries]);
+  useEffect(() => {
+    if (ensure) return queries.ensureList();
+  }, [queries, ensure]);
   const ignoredWithActivity = preview ? noFields : previewField;
   const ignoredWithoutActivity = preview ? activityTimes : activityFields;
   const ignored =

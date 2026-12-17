@@ -23,7 +23,10 @@ import {
   type UnreadSnapshot,
 } from "./unread";
 
-afterEach(disposeStores);
+afterEach(() => {
+  disposeStores();
+  vi.useRealTimers();
+});
 
 const me = keypair();
 const peer = keypair();
@@ -96,8 +99,8 @@ function nipRs() {
     subscribeActivity: () => () => {},
     reading: () => ({
       view() {},
-      observe: async () => {},
-      catchUp: async () => {},
+      observe: async (ids: readonly string[]) => ids,
+      catchUp: async () => true,
       dispose() {},
     }),
     markChannelRead: vi.fn(ok),
@@ -128,6 +131,8 @@ async function setup(
   events: RelayEvent[] = [],
   rows: unknown[] = ROWS,
   answer: Record<string, unknown>[] = [],
+  saved?: unknown,
+  carried = true,
 ) {
   const relay = scriptedRelay();
   relay.read({
@@ -139,18 +144,22 @@ async function setup(
   for (let i = 0; i < 8; i++)
     relay.read({ rows: [], totals: null, marker: `1.${i + 1}` });
   const request = relay.host.request;
+  const waiting: { count: number; go: () => void }[] = [];
   relay.host.request = (path, body, signal) => {
     const intents = (body as { intents?: unknown[] } | undefined)?.intents;
     if (intents) relay.write(applied(intents.length, answer));
-    return request(path, body, signal);
+    const response = request(path, body, signal);
+    for (const wait of waiting)
+      if (relay.writes().length >= wait.count) wait.go();
+    return response;
   };
   const store = createTestStore({
     host: relay.host,
-    storage: memoryStorage(),
-    carried: true,
+    storage: memoryStorage(saved),
+    carried,
     nipRsSettled: true,
   });
-  store.settleCarryover();
+  if (carried) store.settleCarryover();
   const base = nipRs();
   const byId = new Map(events.map((event) => [event.id, event]));
   const unread = createActivityUnread({
@@ -181,6 +190,11 @@ async function setup(
       );
     },
     loaded: () => store.sync(),
+    /** Resolves once the relay has received `count` writes. */
+    written: (count: number) =>
+      relay.writes().length >= count
+        ? Promise.resolve()
+        : new Promise<void>((go) => waiting.push({ count, go })),
   };
 }
 
@@ -205,11 +219,8 @@ test("reading an older message while scrolled up leaves the row's newer message 
       },
     ],
   ]);
-  await vi.waitFor(() =>
-    expect(h.store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(
-      true,
-    ),
-  );
+  await h.store.whenFlushed();
+  expect(h.store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(true);
 });
 
 test("before the list loads, NIP-RS answers unchanged", async () => {
@@ -644,4 +655,477 @@ test("ordinary non-broadcast DM thread reply stays unread in Activity when the D
   const dmItem = h.unread.inbox().items.find((item) => item.channelId === DM);
   expect(dmItem).toBeDefined();
   expect(dmItem?.unreadCount).toBeGreaterThan(0);
+});
+
+test("thread and root-message snapshots honor relay row state while preserving device-local marks", async () => {
+  const root = message(peer, CHANNEL, "root mention", 10);
+  const reply = message(peer, CHANNEL, "reply", 11, [
+    ["e", root.id, "", "reply"],
+  ]);
+  const unreadRoot = message(peer, CHANNEL, "unread thread root", 12);
+  const h = await setup(
+    [root, reply, unreadRoot],
+    [
+      conversationRow(CHANNEL, { unread: true, preview: unreadRoot.id }),
+      threadRow(root.id, CHANNEL, { unread: false }),
+      threadRow(unreadRoot.id, CHANNEL, { unread: true, preview: hex("d") }),
+    ],
+  );
+  const threadTarget = {
+    kind: "thread" as const,
+    channelId: CHANNEL,
+    rootId: root.id,
+  };
+  const rootTarget = {
+    kind: "message" as const,
+    channelId: CHANNEL,
+    messageId: root.id,
+  };
+  const unreadThreadTarget = {
+    kind: "thread" as const,
+    channelId: CHANNEL,
+    rootId: unreadRoot.id,
+  };
+  let baseThread: UnreadSnapshot = {
+    target: threadTarget,
+    observedCount: 2,
+    attentionCount: 2,
+    coverage: "observed",
+    freshness: "observed",
+    manual: "local-only",
+  };
+  let baseRoot: UnreadSnapshot = {
+    target: rootTarget,
+    observedCount: 1,
+    attentionCount: 1,
+    coverage: "observed",
+    freshness: "observed",
+    manual: "none",
+  };
+  const baseUnreadThread: UnreadSnapshot = {
+    target: unreadThreadTarget,
+    observedCount: 0,
+    attentionCount: 0,
+    coverage: "observed",
+    freshness: "observed",
+    manual: "none",
+  };
+  vi.spyOn(h.base, "snapshot").mockImplementation((target) => {
+    if (target.kind === "thread" && target.rootId === root.id)
+      return baseThread;
+    if (target.kind === "thread" && target.rootId === unreadRoot.id)
+      return baseUnreadThread;
+    if (target.kind === "message" && target.messageId === root.id)
+      return baseRoot;
+    return {
+      target,
+      observedCount: 0,
+      attentionCount: 0,
+      coverage: "observed",
+      freshness: "observed",
+      manual: "none",
+    };
+  });
+
+  await h.loaded();
+
+  // Relay-read thread suppresses both thread and root-message local counts,
+  // even when the enclosing channel has other unread messages.
+  const readThread = h.unread.snapshot(threadTarget);
+  expect(readThread).toBe(h.unread.snapshot(threadTarget));
+  expect(readThread).toMatchObject({
+    observedCount: 0,
+    attentionCount: 0,
+    manual: "none",
+    row: { observedCount: 0, attentionCount: 0, markedCount: 0 },
+  });
+  const readRoot = h.unread.snapshot(rootTarget);
+  expect(readRoot).toBe(h.unread.snapshot(rootTarget));
+  expect(readRoot).toMatchObject({
+    observedCount: 0,
+    attentionCount: 0,
+    manual: "none",
+  });
+
+  // Device-local reply marks survive a relay-read thread row.
+  baseThread = {
+    ...baseThread,
+    marked: Object.freeze({ count: 1, attention: 1 }),
+  };
+  expect(h.unread.snapshot(threadTarget)).toMatchObject({
+    observedCount: 1,
+    attentionCount: 1,
+    manual: "none",
+    row: { observedCount: 1, attentionCount: 1, markedCount: 0 },
+  });
+
+  // Device-local root marks survive a relay-read thread row.
+  baseRoot = {
+    ...baseRoot,
+    manual: "local-only",
+    marked: Object.freeze({ count: 1, attention: 1 }),
+  };
+  expect(h.unread.snapshot(rootTarget)).toBe(baseRoot);
+
+  // Relay-unread thread projects row unread without inflating top-level
+  // observedCount (so ThreadPanel does not page for locally absent replies).
+  expect(h.unread.snapshot(unreadThreadTarget)).toMatchObject({
+    observedCount: 0,
+    attentionCount: 0,
+    row: { observedCount: 1, attentionCount: 0, markedCount: 0 },
+  });
+});
+
+test("prepareThreadRead and markUnreadLocal handle relay-only threads without local root evidence", async () => {
+  const relayRoot = hex("e");
+  const relayReply = hex("f");
+  const missingRoot = hex("d");
+  const h = await setup(
+    [],
+    [
+      conversationRow(CHANNEL, { unread: false, preview: hex("a") }),
+      threadRow(relayRoot, CHANNEL, { unread: true, preview: relayReply }),
+    ],
+  );
+  const target = {
+    kind: "thread" as const,
+    channelId: CHANNEL,
+    rootId: relayRoot,
+  };
+  const missingTarget = {
+    kind: "thread" as const,
+    channelId: CHANNEL,
+    rootId: missingRoot,
+  };
+  vi.spyOn(h.base, "snapshot").mockImplementation((t) => ({
+    target: t,
+    observedCount: null,
+    attentionCount: null,
+    coverage: "unknown",
+    freshness: "unknown",
+    manual: "none",
+  }));
+  Object.assign(h.base, {
+    prepareChannelRead: vi.fn(() => async () => ({
+      operationId: "channel",
+      durability: "saved" as const,
+      sync: "pending" as const,
+    })),
+    prepareThreadRead: vi.fn(() => {
+      throw new Error("Verified readable message evidence unavailable");
+    }),
+    markUnreadLocal: vi.fn(async () => {
+      throw new Error("Verified readable message evidence unavailable");
+    }),
+  });
+
+  await h.loaded();
+  expect(h.unread.snapshot(target)).toMatchObject({
+    coverage: "unknown",
+    row: { observedCount: 1, attentionCount: 0 },
+  });
+
+  // Clearing a relay-only unread thread sends mark_through using the relay
+  // row's preview ID and clears its projected row unread state.
+  await h.unread.prepareThreadRead(CHANNEL, relayRoot)();
+  expect(h.sent.at(-1)).toEqual([
+    {
+      type: "mark_through",
+      target: { channelId: CHANNEL, rootId: relayRoot },
+      messageId: relayReply,
+    },
+  ]);
+  expect(h.unread.snapshot(target)).toMatchObject({
+    row: { observedCount: 0, attentionCount: 0 },
+  });
+
+  // Marking the same relay-listed thread unread again works without local root.
+  await h.unread.markUnreadLocal(target);
+  expect(h.sent.at(-1)).toEqual([
+    {
+      type: "mark_unread",
+      target: { channelId: CHANNEL, rootId: relayRoot },
+    },
+  ]);
+  expect(h.unread.snapshot(target)).toMatchObject({
+    row: { observedCount: 1, attentionCount: 0 },
+  });
+
+  // An unloaded thread not listed by the relay still throws the base error.
+  expect(() => h.unread.prepareThreadRead(CHANNEL, missingRoot)).toThrow(
+    "Verified readable message evidence unavailable",
+  );
+  await expect(h.unread.markUnreadLocal(missingTarget)).rejects.toThrow(
+    "Verified readable message evidence unavailable",
+  );
+});
+
+test("reading lease defaults fail closed when base returns undefined", async () => {
+  const mention = message(peer, CHANNEL, "ping", 1796742805, [
+    ["p", me.pubkey],
+  ]);
+  const h = await setup([mention]);
+  await h.loaded();
+  vi.spyOn(h.base, "reading").mockReturnValue({
+    view() {},
+    observe: async () => undefined,
+    catchUp: async () => undefined,
+    dispose() {},
+  } as unknown as ReturnType<UnreadCapability["reading"]>);
+
+  const handle = h.unread.reading(CHANNEL);
+  expect(await handle.observe([mention.id])).toEqual([]);
+  expect(await handle.catchUp(mention.id)).toBe(false);
+  expect(h.sent).toEqual([]);
+});
+
+test("markTimelineRead sends every distinct known anchor so future-dated created_at cannot hide a later arrival", async () => {
+  const futureSkewed = message(peer, CHANNEL, "future clock", 1796743400);
+  const laterArrival = message(peer, CHANNEL, "honest clock", 1796742805);
+  const h = await setup([futureSkewed, laterArrival]);
+  await h.loaded();
+
+  await h.unread.markTimelineRead(CHANNEL, [
+    futureSkewed.id,
+    laterArrival.id,
+    futureSkewed.id,
+  ]);
+
+  expect(h.sent).toEqual([
+    [
+      {
+        type: "mark_through",
+        target: { channelId: CHANNEL },
+        messageId: futureSkewed.id,
+      },
+      {
+        type: "mark_through",
+        target: { channelId: CHANNEL },
+        messageId: laterArrival.id,
+      },
+    ],
+  ]);
+});
+
+test("markTimelineRead bounds a 152-message batch to the 4 newest anchors", async () => {
+  const many = Array.from({ length: 152 }, (_, i) =>
+    message(peer, CHANNEL, `m-${i}`, 1796742800 + i),
+  );
+  const h = await setup(many);
+  await h.loaded();
+  await h.unread.markTimelineRead(
+    CHANNEL,
+    many.map((m) => m.id),
+  );
+  expect(
+    h.sent[0]?.map((intent) => ("messageId" in intent ? intent.messageId : "")),
+  ).toEqual(
+    many
+      .slice(-4)
+      .reverse()
+      .map((m) => m.id),
+  );
+});
+
+test("markTimelineRead always sends the relay row's preview, even behind 4 fast-clock messages", async () => {
+  const honestLatest = message(peer, CHANNEL, "honest latest", 1796742805);
+  const skewed = Array.from({ length: 4 }, (_, i) =>
+    message(peer, CHANNEL, `fast-${i}`, 1796743400 + i),
+  );
+  const h = await setup(
+    [...skewed, honestLatest],
+    [conversationRow(CHANNEL, { unread: true, preview: honestLatest.id })],
+  );
+  await h.loaded();
+  await h.unread.markTimelineRead(CHANNEL, [
+    ...skewed.map((m) => m.id),
+    honestLatest.id,
+  ]);
+  expect(h.sent[0]).toHaveLength(4);
+  expect(
+    h.sent[0]?.map((intent) => ("messageId" in intent ? intent.messageId : "")),
+  ).toContain(honestLatest.id);
+});
+
+test("Mark all as read on a cold list returns at once, then sends the relay marks once the list loads", async () => {
+  const h = await setup();
+  expect(h.store.relayStatus).toBe("empty");
+  await h.unread.markAllChannelsRead();
+  await h.written(1);
+  expect(h.sent[0]?.map((intent) => intent.target)).toEqual([
+    { channelId: DM },
+    { channelId: CHANNEL, rootId: ROOT_B },
+  ]);
+});
+
+test("a row marked unread while the cold list loads is not swept by Mark all as read", async () => {
+  const h = await setup();
+  const request = h.relay.host.request;
+  let firstReadStarted = () => {};
+  const started = new Promise<void>((go) => {
+    firstReadStarted = go;
+  });
+  let releaseFirstRead = () => {};
+  const gate = new Promise<void>((go) => {
+    releaseFirstRead = go;
+  });
+  let held = false;
+  h.relay.host.request = async (path, body, signal) => {
+    if (body === undefined && !held) {
+      held = true;
+      firstReadStarted();
+      await gate;
+    }
+    return request(path, body, signal);
+  };
+  await h.unread.markAllChannelsRead();
+  await started;
+  await h.unread.markUnreadLocal({ kind: "channel", channelId: DM });
+  releaseFirstRead();
+  await h.written(2);
+  expect(h.sent[0]).toEqual([
+    { type: "mark_unread", target: { channelId: DM } },
+  ]);
+  expect(h.sent[1]?.map((intent) => intent.target)).toEqual([
+    { channelId: CHANNEL, rootId: ROOT_B },
+  ]);
+});
+
+test("a cold Mark all as read leaves a row from the click's second unread", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(1_800_000_000_500);
+  const freshDmRow = {
+    ...conversationRow(DM, { kind: "dm", unread: true, preview: hex("d") }),
+    at: 1_800_000_000,
+  };
+  const h = await setup(
+    [],
+    [
+      freshDmRow,
+      threadRow(ROOT_B, CHANNEL, { unread: true, preview: hex("b") }),
+    ],
+  );
+  await h.unread.markAllChannelsRead();
+  await h.written(1);
+  expect(h.sent[0]?.map((intent) => intent.target)).toEqual([
+    { channelId: CHANNEL, rootId: ROOT_B },
+  ]);
+});
+
+test("a Mark all as read on a list only hydrated from cache waits for a fresh read", async () => {
+  // The cached list shows the DM read; the relay has it unread.
+  const savedDm = conversationRow(DM, { kind: "dm", unread: false });
+  const h = await setup(
+    [],
+    [conversationRow(DM, { kind: "dm", unread: true, preview: hex("d") })],
+    [],
+    { v: 1, marker: "0.9", rows: [savedDm], totals: totals({ dm: 0 }) },
+  );
+  expect(h.store.snapshot().status).toBe("ready");
+  await h.unread.markAllChannelsRead();
+  await h.written(1);
+  expect(h.sent[0]).toEqual([
+    { type: "mark_through", target: { channelId: DM }, messageId: hex("d") },
+  ]);
+});
+
+test("a Mark all as read clicked while the first read backs off is sent once a retry succeeds", async () => {
+  vi.useFakeTimers();
+  // The cached list shows yesterday's DM unread; the first read is throttled.
+  const savedDm = conversationRow(DM, {
+    kind: "dm",
+    unread: true,
+    preview: hex("d"),
+  });
+  const h = await setup(
+    [],
+    [conversationRow(DM, { kind: "dm", unread: true, preview: hex("d") })],
+    [],
+    { v: 1, marker: "0.9", rows: [savedDm], totals: totals({ dm: 1 }) },
+  );
+  const request = h.relay.host.request;
+  let throttled = false;
+  h.relay.host.request = (path, body, signal) => {
+    if (body === undefined && !throttled) {
+      throttled = true;
+      return Promise.resolve(
+        new Response("{}", { status: 429, headers: { "retry-after": "5" } }),
+      );
+    }
+    return request(path, body, signal);
+  };
+  await h.store.sync();
+  expect(h.store.isRefreshed).toBe(false);
+  await h.unread.markAllChannelsRead();
+  expect(h.relay.writes()).toHaveLength(0);
+  await vi.advanceTimersByTimeAsync(5_000);
+  await h.written(1);
+  expect(h.sent[0]).toEqual([
+    { type: "mark_through", target: { channelId: DM }, messageId: hex("d") },
+  ]);
+});
+
+test("a Mark all as read during carryover marks rows NIP-RS shows unread, not every listed row", async () => {
+  // 1,200 rows read on the relay and in NIP-RS, plus a DM the relay shows
+  // read but NIP-RS still has unread, so carryover will carry it; the click's
+  // mark must land after that carry, alongside an earlier held mark.
+  const readIds = Array.from(
+    { length: 1_200 },
+    (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+  );
+  const h = await setup(
+    [],
+    [conversationRow(DM, { kind: "dm", unread: false, preview: hex("d") })],
+    [],
+    {
+      v: 1,
+      marker: "0.9",
+      rows: readIds.map((id) =>
+        conversationRow(id, { unread: false, preview: hex("e") }),
+      ),
+      totals: totals(),
+    },
+    false,
+  );
+  const local = h.base.snapshot.bind(h.base);
+  const readIdSet = new Set(readIds);
+  vi.spyOn(h.base, "snapshot").mockImplementation((target) =>
+    readIdSet.has(target.channelId)
+      ? { ...local(target), observedCount: 0, attentionCount: 0 }
+      : local(target),
+  );
+  await h.loaded();
+  await h.store.send([{ type: "mark_unread", target: { channelId: CHANNEL } }]);
+  await h.unread.markAllChannelsRead();
+  expect(h.relay.writes()).toHaveLength(0);
+  expect(h.store.heldCount).toBe(2);
+  h.store.settleCarryover(new Set([`${DM}/`]), h.store.heldCursor - 1);
+  await h.written(1);
+  expect(h.sent.flat()).toEqual([
+    { type: "mark_unread", target: { channelId: CHANNEL } },
+    { type: "mark_through", target: { channelId: DM }, messageId: hex("d") },
+  ]);
+});
+
+test("a channel read during carryover also marks threads NIP-RS shows unread", async () => {
+  // The thread row is read on the relay, but NIP-RS has it unread, so a
+  // pending carry may make it unread; the channel read must still clear it.
+  const h = await setup(
+    [],
+    [
+      conversationRow(CHANNEL, { unread: false }),
+      threadRow(ROOT_B, CHANNEL, { unread: false, preview: hex("b") }),
+    ],
+    [],
+    undefined,
+    false,
+  );
+  await h.loaded();
+  await h.unread.markChannelRead(CHANNEL);
+  h.store.settleCarryover();
+  await h.written(1);
+  expect(h.sent.flat().map((intent) => intent.target)).toContainEqual({
+    channelId: CHANNEL,
+    rootId: ROOT_B,
+  });
 });

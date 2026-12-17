@@ -3,7 +3,7 @@ import type { MessageLinkOrigin } from "./MessageRow";
 import { ActivityGroupActions } from "./ActivityGroupActions";
 import { useActivityTypingReplacement } from "../conversation/typing-presentation";
 import { useActivityFocusHandoff } from "./use-activity-focus-handoff";
-import { useRef, type ReactNode } from "react";
+import { memo, useRef, type ReactNode } from "react";
 import {
   ActivityDisclosure,
   ExpandedActivityGroupContext,
@@ -32,19 +32,7 @@ import { avatarMedia } from "../../shared/avatar-source";
 import { messagePreviewText } from "../conversation/message-preview-text";
 import type { MediaSize } from "../relay/transport";
 
-/** One stable disclosure for a run of activity, showing its latest speaker. */
-export function ActivityGroupPreview({
-  group,
-  session,
-  profiles,
-  media,
-  expanded,
-  onToggle,
-  layout = "timeline",
-  renderHistory,
-  openActivity,
-  canOpenActivity,
-}: {
+type ActivityGroupPreviewProps = {
   openActivity?:
     | ((target: string, origin?: MessageLinkOrigin) => boolean)
     | undefined;
@@ -57,7 +45,38 @@ export function ActivityGroupPreview({
   onToggle: () => void;
   layout?: "timeline" | "thread";
   renderHistory?: (row: ChannelMessage) => ReactNode;
-}) {
+};
+
+/** Hosts rebuild `renderHistory` on every render, and a collapsed preview
+ * draws no history, so only an expanded one compares it. */
+function samePreviewProps(
+  before: ActivityGroupPreviewProps,
+  after: ActivityGroupPreviewProps,
+) {
+  const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+  return [...keys].every(
+    (key) =>
+      (key === "renderHistory" && !after.expanded) ||
+      Object.is(
+        before[key as keyof ActivityGroupPreviewProps],
+        after[key as keyof ActivityGroupPreviewProps],
+      ),
+  );
+}
+
+/** One stable disclosure for a run of activity, showing its latest speaker. */
+export const ActivityGroupPreview = memo(function ActivityGroupPreview({
+  group,
+  session,
+  profiles,
+  media,
+  expanded,
+  onToggle,
+  layout = "timeline",
+  renderHistory,
+  openActivity,
+  canOpenActivity,
+}: ActivityGroupPreviewProps) {
   const container = useRef<HTMLDivElement>(null);
   const disclosure = useRef<HTMLButtonElement>(null);
   const resolveName = useChannelIdentityNames(session, group.latest.channelId);
@@ -272,4 +291,4 @@ export function ActivityGroupPreview({
       </ActivityDisclosure>
     </AgentResponsePreview>
   );
-}
+}, samePreviewProps);
