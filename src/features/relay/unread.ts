@@ -4496,7 +4496,7 @@ export function createUnread({
           const id = messageIds[index];
           return id !== undefined && requireMessage(target, id) === event;
         });
-      return serialize(channelId, async () => {
+      return serialize(channelId, () => {
         indexEvidence();
         const state = reads.state();
         const entries = shown.flatMap((event) => byId.get(event.id) ?? []);
@@ -4520,21 +4520,6 @@ export function createUnread({
           }));
         // Reading a Solo chat from Activity also ends its whole-chat mark.
         const marked = snapshot(target).manual !== "none";
-        if (marked) {
-          if (marks.length)
-            await reads.readMessages(
-              marks,
-              undefined,
-              valid,
-              false,
-              undefined,
-              [],
-              { explicit: true },
-            );
-          return cut >= 0
-            ? reads.read(channelId, cut, valid, true, [channelId])
-            : reads.clearLocalUnread(channelId, [channelId], valid);
-        }
         const covered = (ownValue(state.frontiers, channelId) ?? -1) >= cut;
         return reads.readMessages(
           covered
@@ -4544,7 +4529,7 @@ export function createUnread({
           valid,
           false,
           undefined,
-          [],
+          marked ? [channelId] : [],
           { explicit: true },
         );
       });

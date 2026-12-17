@@ -1175,10 +1175,161 @@ it("a synced channel mark unread marks DM and Solo activity rows manual and clea
   ).toBe("none");
 
   assert(soloRow);
-  await h.session.unread.markTimelineRead("solo", soloRow.messageIds);
+  const soloBefore = h.journal()?.revision ?? 0;
+  const soloRecentBefore = h.journal()?.recent?.solo;
+  const soloResult = await h.session.unread.markTimelineRead(
+    "solo",
+    soloRow.messageIds,
+  );
+  expect(soloResult.sync).toBe("pending");
+  expect(h.journal()?.revision).toBe(soloBefore + 1);
+  expect(h.journal()?.recent?.solo).toBe(soloRecentBefore);
   expect(
     h.session.unread.inbox().items.find((item) => item.channelId === "solo"),
   ).toMatchObject({ unreadCount: 0, manual: false });
+  expect(
+    h.session.unread.snapshot({ kind: "channel", channelId: "solo" }).manual,
+  ).toBe("none");
+});
+
+it("markTimelineRead clears a marked Solo chat with mentions and local marks in one save", async () => {
+  const h = setup();
+  h.grant("solo");
+  h.grant("mentionsOnly");
+  const now = 5_000_000;
+  clock(now);
+  h.emit([
+    metadata(h.relay, "solo", "Solo", 11, [
+      ["t", "stream"],
+      ["private"],
+      ["t", SOLO_LABEL],
+    ]),
+    metadata(h.relay, "mentionsOnly", "Mentions Only", 11, [
+      ["t", "stream"],
+      ["private"],
+      ["t", SOLO_LABEL],
+    ]),
+  ]);
+  const ordinary = message(h.alice, "solo", "ordinary", now - 60);
+  const mention = message(h.alice, "solo", "ping", now - 30, [
+    ["p", h.viewer.pubkey],
+  ]);
+  const soloMention = message(
+    h.alice,
+    "mentionsOnly",
+    "direct ping",
+    now - 30,
+    [["p", h.viewer.pubkey]],
+  );
+  h.emit([ordinary, mention, soloMention]);
+  h.emit([
+    await signReadState(
+      {
+        slot: "a".repeat(32),
+        createdAt: now,
+        blob: {
+          v: 2,
+          client_id: "peer",
+          contexts: {
+            solo: ordinary.created_at,
+            "ov_s:solo": now,
+            "ov_c:solo": 0,
+            "ov_b:solo": ordinary.created_at,
+            mentionsOnly: now - 100,
+            "ov_s:mentionsOnly": now,
+            "ov_c:mentionsOnly": 0,
+            "ov_b:mentionsOnly": now - 100,
+          },
+        },
+      },
+      h.viewer.secret,
+      now,
+    ),
+  ]);
+  await vi.waitFor(() => {
+    expect(
+      h.session.unread.snapshot({ kind: "channel", channelId: "solo" }).manual,
+    ).toBe("remote");
+    expect(
+      h.session.unread.snapshot({ kind: "channel", channelId: "mentionsOnly" })
+        .manual,
+    ).toBe("remote");
+  });
+  await h.session.unread.markUnreadLocal({
+    kind: "message",
+    channelId: "solo",
+    messageId: ordinary.id,
+  });
+
+  const soloBefore = h.journal()?.revision ?? 0;
+  await h.session.unread.markTimelineRead("solo", [ordinary.id, mention.id]);
+  expect(h.journal()?.revision).toBe(soloBefore + 1);
+  expect(
+    h.session.unread.snapshot({ kind: "channel", channelId: "solo" }),
+  ).toMatchObject({ observedCount: 0, attentionCount: 0, manual: "none" });
+  expect(h.session.unread.attention("solo", ordinary.id).unread).toBe(false);
+  expect(h.session.unread.attention("solo", mention.id).unread).toBe(false);
+
+  const mentionOnlyBefore = h.journal()?.revision ?? 0;
+  await h.session.unread.markTimelineRead("mentionsOnly", [soloMention.id]);
+  expect(h.journal()?.revision).toBe(mentionOnlyBefore + 1);
+  expect(
+    h.session.unread.snapshot({ kind: "channel", channelId: "mentionsOnly" }),
+  ).toMatchObject({ observedCount: 0, attentionCount: 0, manual: "none" });
+  expect(
+    h.session.unread.attention("mentionsOnly", soloMention.id).unread,
+  ).toBe(false);
+});
+
+it("markTimelineRead clears a locally marked caught-up Solo chat on a non-sync host", async () => {
+  const h = setup({}, false);
+  h.grant("solo");
+  const now = 5_000_000;
+  clock(now);
+  h.emit([
+    metadata(h.relay, "solo", "Solo", 11, [
+      ["t", "stream"],
+      ["private"],
+      ["t", SOLO_LABEL],
+    ]),
+  ]);
+  const soloMsg = message(h.alice, "solo", "update", now - 60);
+  h.emit([soloMsg]);
+  h.emit([
+    await signReadState(
+      {
+        slot: "a".repeat(32),
+        createdAt: now,
+        blob: {
+          v: 1,
+          client_id: "peer",
+          contexts: { solo: soloMsg.created_at },
+        },
+      },
+      h.viewer.secret,
+      now,
+    ),
+  ]);
+  await vi.waitFor(() => {
+    expect(
+      h.session.unread.snapshot({ kind: "channel", channelId: "solo" })
+        .observedCount,
+    ).toBe(0);
+  });
+  await h.session.unread.markUnreadLocal({
+    kind: "channel",
+    channelId: "solo",
+  });
+  expect(
+    h.session.unread.snapshot({ kind: "channel", channelId: "solo" }).manual,
+  ).toBe("local-only");
+
+  const before = h.journal()?.revision ?? 0;
+  const localResult = await h.session.unread.markTimelineRead("solo", [
+    soloMsg.id,
+  ]);
+  expect(localResult.sync).toBe("local-only");
+  expect(h.journal()?.revision).toBe(before + 1);
   expect(
     h.session.unread.snapshot({ kind: "channel", channelId: "solo" }).manual,
   ).toBe("none");
