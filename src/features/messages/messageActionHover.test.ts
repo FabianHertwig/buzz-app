@@ -37,8 +37,8 @@ function setup() {
       target instanceof Element &&
       !target.closest("[data-message-reactions], [data-media-timecode]") &&
       (content.contains(target) || bar.contains(target));
-    cleanups.push(
-      observeMessageActionHover(
+    const register = (initiallyHovered: boolean) => {
+      const stop = observeMessageActionHover(
         {
           row: node,
           bar,
@@ -46,10 +46,19 @@ function setup() {
           retain: (target) => hit(target) || target === node,
           changed,
         },
-        false,
-      ),
-    );
-    return { node, content, bar, changed };
+        initiallyHovered,
+      );
+      cleanups.push(stop);
+      return stop;
+    };
+    let stop = register(false);
+    /** As the row hook does when its state changes under the pointer. */
+    const reregister = () => {
+      stop();
+      changed.mockClear();
+      stop = register(true);
+    };
+    return { node, content, bar, changed, reregister };
   }
   const a = row("a"),
     b = row("b");
@@ -152,6 +161,25 @@ it("never shows a message the pointer crossed moving upward without resting", ()
     fireEvent.pointerMove(document.body, point(50, 180));
     vi.advanceTimersByTime(OVERLAPPING_CONTROL_REST_MS);
     expect(b.changed).not.toHaveBeenCalled();
+  } finally {
+    close();
+  }
+});
+
+// A row registers again when its state changes, as when Copy link's check
+// clears. Under a still pointer that is no entry: its toolbar stays.
+it("waits on a row registered under upward movement, not under a pointer at rest", () => {
+  vi.useFakeTimers();
+  const { b, close } = setup();
+  try {
+    fireEvent.pointerMove(b.content, point(50, 190));
+    b.reregister();
+    expect(b.changed).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(OVERLAPPING_CONTROL_REST_MS);
+    expect(b.changed).toHaveBeenLastCalledWith(true);
+    vi.advanceTimersByTime(1500);
+    b.reregister();
+    expect(b.changed).toHaveBeenLastCalledWith(true);
   } finally {
     close();
   }

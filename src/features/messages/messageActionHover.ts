@@ -78,6 +78,17 @@ function movingUp(document: Document) {
   return !!first && !!last && last.y - first.y <= -UPWARD_PX;
 }
 
+/**
+ * A pointer with no movement for a window is at rest, however it last moved.
+ * Read between events, when nothing has trimmed the trail to the present. A
+ * new event reads the clock that pointer events are stamped with.
+ */
+function resting(document: Document) {
+  const last = pointers.get(document)?.trail.at(-1);
+  const view = document.defaultView ?? window;
+  return !last || new view.Event("").timeStamp - last.time >= UPWARD_WINDOW_MS;
+}
+
 export function rememberMessagePointer(event: Event) {
   if (!("clientX" in event) || !(event.target instanceof Node)) return;
   const document = event.target.ownerDocument;
@@ -282,7 +293,9 @@ function hoverOwner(document: Document) {
   return {
     add(entry: Hover, initiallyHovered: boolean) {
       entries.set(entry.row, entry);
-      if (initiallyHovered && !current) select(entry);
+      // A row registers again under a still pointer when its state changes,
+      // as when Copy link's check clears. That pointer has not entered it.
+      if (initiallyHovered && !current) select(entry, resting(document));
       return () => {
         entries.delete(entry.row);
         if (current === entry) clear();

@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { hoverMessage } from "./message-actions.mjs";
 import { test, expect } from "./fixture.mjs";
 import { pauseClock } from "./clock.mjs";
@@ -585,7 +586,11 @@ test("message actions reveal, copy, restore focus and reply across responsive la
     .getByRole("region", { name: "App notifications" })
     .getByRole("dialog");
   await pauseClock(page);
-  await copyLink.click();
+  // Press low on Copy link: the pointer leaves it rising onto Reply.
+  const pressed = await copyLink.boundingBox();
+  await copyLink.click({
+    position: { x: pressed.width / 2, y: pressed.height / 2 + 6 },
+  });
   await expect(copyLink.locator(".tabler-icon-check")).toBeVisible();
   await expect(copyLink).toHaveAccessibleName("Copy link");
   await expect(
@@ -595,14 +600,26 @@ test("message actions reveal, copy, restore focus and reply across responsive la
   expect(copiedLink).toBe(
     `https://primary.example/open/message?channel=alpha&id=${event.id}`,
   );
+  // The pointer goes on to Reply and rests there while the check clears. The
+  // row registers its toolbar again then; a pointer at rest has not entered
+  // it, so Reply stays under the pointer for the next press.
+  const reply = await row
+    .getByRole("button", { name: "Reply", exact: true })
+    .boundingBox();
+  await page.mouse.move(reply.x + reply.width / 2, reply.y + reply.height / 2, {
+    steps: 2,
+  });
+  // Pointer events carry real time, which the held clock does not stop.
+  await delay(100);
   await page.clock.runFor(1500);
   await expect(copyLink.locator(".tabler-icon-link")).toBeVisible();
   // The clock a toast mounts on has run. The click dismissed the menu's
   // "Message copied", and the toolbar raised no toast of its own.
   await expect(notices).toHaveCount(0);
+  await expect(actions).toHaveCSS("opacity", "1");
   await page.clock.resume();
-  await hoverMessage(row);
-  await row.getByRole("button", { name: "Reply", exact: true }).click();
+  await page.mouse.down();
+  await page.mouse.up();
   const panel = page.getByRole("complementary", {
     name: "Thread",
     exact: true,
