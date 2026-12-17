@@ -9278,6 +9278,9 @@ export class AgentsService extends Service implements Agents {
             "agent",
             false,
             { slug, head },
+            undefined,
+            undefined,
+            MOVED_REMOVAL,
           );
           settled.push(slug);
         } catch (error) {
@@ -9545,11 +9548,21 @@ export class AgentsService extends Service implements Agents {
       // couldn't be read, say) can't show that add didn't land: the mark
       // stays until a try settles it.
       if (added.status === "failed" && !earlier) {
-        await this.changeNow(key, async (current) => {
-          if (!current) return null;
-          if (current.attentionJoining !== channel) return current;
-          return endMark(current, "failed");
-        });
+        await this.changeNow(
+          key,
+          async (current) => {
+            if (!current) return null;
+            if (current.attentionJoining !== channel) return current;
+            return endMark(current, "failed");
+          },
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          MOVED_REMOVAL,
+        );
         throw new Error(
           `The agent could not join its attention channel: ${added.error ?? "its result is unknown"}`,
         );
@@ -11371,6 +11384,12 @@ const settledRefusal = (error: unknown) => {
   if (!reason || /^auth-required:/.test(reason)) return false;
   const kind = refusal(reason);
   return kind !== "rate-limited" && kind !== "unknown";
+};
+/** A runtime removal a move refused and made later: its own reason (a
+ * source that completed, a timer's last turn) isn't kept with it. */
+const MOVED_REMOVAL: RemovalSource = {
+  actor: "automatic",
+  reason: "Finished while its attention moved to its community",
 };
 /** Whether `head` is one this device's move wrote, or sent, for `slug`. */
 const ownHead = (record: AgentRecord | undefined, slug: string, head: string) =>

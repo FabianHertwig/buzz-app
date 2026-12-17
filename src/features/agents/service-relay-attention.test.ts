@@ -1278,6 +1278,19 @@ it.each([
         expect.arrayContaining([["op", "delete"]]),
       );
       expect(f.service.find(bot)?.attention["watch/once"]).toBeUndefined();
+      // Made after the move, it still shows as removed.
+      expect(
+        await f.run.mock.calls[0]?.[0].agent.attention.recentActivity?.(),
+      ).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: "once",
+            event: "removed",
+            actor: "automatic",
+            revision: f.heads.get(d)?.id,
+          }),
+        ]),
+      );
     }
   },
 );
@@ -2397,6 +2410,17 @@ it("makes here a removal that waited on a first add that failed, then moves the 
   fail?.();
   await vi.waitFor(() =>
     expect(f.service.find(bot)?.attention["watch/once"]).toBeUndefined(),
+  );
+  expect(
+    await f.run.mock.calls[0]?.[0].agent.attention.recentActivity?.(),
+  ).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        id: "once",
+        event: "removed",
+        actor: "automatic",
+      }),
+    ]),
   );
   // Saved again here, the same value moves and stays.
   admin.run = run;
