@@ -29,7 +29,8 @@ export const editMentionText = (
 ) => `${profileMentionLink(`@${name}`, `nostr:${npubEncode(pubkey)}`)}${after}`;
 
 /** Keep attachment Markdown and turn already-bound names into explicit identities.
- * Edited legacy prose remains unbound; the editor never invents recipients. */
+ * Edited legacy prose remains unbound. The links this makes are not recipients
+ * by themselves: on save, `addedEditMentions` decides who is newly mentioned. */
 export function messageEditText(
   row: ChannelMessage,
   profiles: ReadonlyMap<string, Profile>,
@@ -70,8 +71,9 @@ export function messageEditText(
 
 /** Identities an edit newly mentions: profile links in `body` that the text as
  * opened for editing did not link and the message did not already notify,
- * limited to current `members` and never the `viewer`. Anyone else stays a
- * display-only link, and a typo fix that keeps the same links notifies nobody. */
+ * limited to current `members` and never the `viewer`. Any profile link counts,
+ * picked or pasted, whatever its label says. Anyone else stays a display-only
+ * link, and a typo fix that keeps the same links notifies nobody. */
 export function addedEditMentions(
   row: Pick<ChannelMessage, "mentions">,
   initial: string,

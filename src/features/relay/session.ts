@@ -631,6 +631,25 @@ export function createRelaySession(
   function retainedEvent(id: string) {
     return retainedThreadEvent(id) ?? retainedChannelEvent(id);
   }
+  /** Local writes and retained events with a `name` tag of `value`, once each. */
+  function eventsTagged(name: string, value: string) {
+    return [
+      ...new Map(
+        [
+          ...local().map((item) => item.event),
+          ...recent.entries().map(([, item]) => item.event),
+          ...retainedThreadEvents(),
+          ...retainedChannelEvents(),
+        ]
+          .filter((event) =>
+            event.tags.some(
+              ([key, tagged]) => key === name && tagged === value,
+            ),
+          )
+          .map((event) => [event.id, event]),
+      ).values(),
+    ];
+  }
   const canReadRemote = (id: string) =>
     !options.cachedOnly && canAccess(id) && !channels.queries.get?.(id)?.cached;
   function canConfirmOwnerMentions(id: string) {
@@ -4076,22 +4095,7 @@ export function createRelaySession(
         transport?.archiveAuthority,
         profiles.queries,
         dmPartners,
-        (id) => [
-          ...new Map(
-            [
-              ...local().map((item) => item.event),
-              ...recent.entries().map(([, item]) => item.event),
-              ...retainedThreadEvents(),
-              ...retainedChannelEvents(),
-            ]
-              .filter((event) =>
-                event.tags.some(
-                  ([name, value]) => name === "buzz:copy-of" && value === id,
-                ),
-              )
-              .map((event) => [event.id, event]),
-          ).values(),
-        ],
+        (id) => eventsTagged("buzz:copy-of", id),
         invocationScope,
         // find() also reads the local writes, which can change apart from the
         // outbox snapshot a caller holds.
@@ -4192,6 +4196,7 @@ export function createRelaySession(
               return row && { row, events };
             }
           : undefined,
+        (id) => eventsTagged("e", id).filter((event) => event.kind === 40003),
       ),
       /** UI eligibility only; signing/publication recheck the same role proof. */
       canRetry(event: Pick<EventData, "kind" | "tags">) {
@@ -5616,6 +5621,9 @@ export function createRelaySession(
             if (
               !edited ||
               ![9, 40002].includes(edited.kind) ||
+              // The edit's channel was checked above; its message must share it.
+              edited.tags.find(([name]) => name === "h")?.[1] !==
+                provenance.channelId ||
               messageAuthor(edited, transport.archiveAuthority) !==
                 event.pubkey ||
               hasTag(edited, "p", transport.viewer) ||

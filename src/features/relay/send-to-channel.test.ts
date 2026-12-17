@@ -320,6 +320,18 @@ function linkedSetup() {
       events.filter((event) =>
         event.tags.some(([n, v]) => n === "buzz:copy-of" && v === id),
       ),
+    undefined,
+    undefined,
+    undefined,
+    (id) =>
+      outbox
+        .snapshot()
+        .map((item) => item.event)
+        .filter(
+          (event) =>
+            event.kind === 40003 &&
+            event.tags.some(([n, v]) => n === "e" && v === id),
+        ),
   );
   void base;
   const send = () => {
@@ -365,21 +377,33 @@ it("notifies a mention added by an edit once, on the edited message only", async
   send();
   const [copy] = copies;
   assert.exists(copy);
-  const before = outbox.snapshot().length;
-  messages.edit(copy.id, "Changed", copy.id, [other.pubkey]);
-  const recipients = Object.fromEntries(
-    outbox
-      .snapshot()
-      .slice(before)
-      .map(({ event }) => [
-        event.tags.find(([name]) => name === "e")?.[1],
-        event.tags.filter(([name]) => name === "p"),
-      ]),
-  );
-  expect(recipients).toEqual({
+  const recipients = (edit: () => void) => {
+    const before = outbox.snapshot().length;
+    edit();
+    return Object.fromEntries(
+      outbox
+        .snapshot()
+        .slice(before)
+        .map(({ event }) => [
+          event.tags.find(([name]) => name === "e")?.[1],
+          event.tags.filter(([name]) => name === "p"),
+        ]),
+    );
+  };
+  expect(
+    recipients(() =>
+      messages.edit(copy.id, "Changed", copy.id, [other.pubkey]),
+    ),
+  ).toEqual({
     [copy.id]: [["p", other.pubkey]],
     [reply.id]: [],
   });
+  // Any caller editing again with the same mention does not notify again.
+  expect(
+    recipients(() =>
+      messages.edit(copy.id, "Changed again", copy.id, [other.pubkey]),
+    ),
+  ).toEqual({ [copy.id]: [], [reply.id]: [] });
 });
 it("deleting the reply or either copy removes every linked copy", async () => {
   const { messages, outbox, send, targets, copies } = linkedSetup();

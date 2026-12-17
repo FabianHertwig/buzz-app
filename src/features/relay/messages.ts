@@ -102,6 +102,8 @@ export function createMessages(
   ) => Promise<
     { row: ChannelMessage; events: readonly EventData[] } | undefined
   >,
+  /** Known edits (kind 40003) that name this message id, sent or pending. */
+  editsOf: (id: string) => readonly EventData[] = () => [],
 ) {
   const writer = (
     kind: number,
@@ -287,9 +289,26 @@ export function createMessages(
           !attachmentSource.tags.some(([name]) => name === "imeta")))
     )
       throw new Error("Reload the message before editing its attachments.");
-    // Newly mentioned recipients wake once, from the primary edit; agents
-    // route an edit to the message it changes.
-    const added = mentionTags(channelId, mentions);
+    // Newly mentioned recipients are tagged once, on the primary edit. Anyone
+    // the message or an earlier edit of it already tagged is not tagged again,
+    // whoever the caller is, so repeated edits never re-notify.
+    const signers = new Set([
+      original.pubkey,
+      messageAuthor(original, signingAuthority),
+      ...(ownerEdit ? [viewer] : []),
+    ]);
+    const tagged = new Set(
+      [
+        original,
+        ...editsOf(messageId).filter((event) => signers.has(event.pubkey)),
+      ].flatMap((event) =>
+        event.tags.flatMap(([name, key]) => (name === "p" && key ? [key] : [])),
+      ),
+    );
+    const added = mentionTags(
+      channelId,
+      mentions.filter((key) => !tagged.has(key)),
+    );
     const sendEdit = (targetId: string, recipients: string[][] = []) =>
       writer(40003, channelId, ownerEdit ? authorization : undefined).send({
         kind: 40003,
@@ -876,8 +895,8 @@ export function createMessages(
       );
     },
     /** Supply the current folded attachmentSourceId, or the row ID for original
-     * media. `mentions` are channel members the edit newly mentions; they are
-     * `p`-tagged so they are notified once. */
+     * media. `mentions` are channel members the edit mentions; those the
+     * message and its known edits have not already tagged are `p`-tagged. */
     edit: (
       messageId: string,
       content: string,
