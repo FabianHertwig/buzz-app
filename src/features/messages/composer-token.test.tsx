@@ -269,6 +269,57 @@ it("keeps a chip update's undo boundary when the next edit is refused", async ()
   expect(chips(f.draft()).map((c) => c.token)).toEqual([cleared]);
 });
 
+it("keeps a chip's details to the document they opened in, across a restored checkpoint", () => {
+  const plan = (context: string): ComposerToken => ({
+    kind: "plugin",
+    id: "plan",
+    label: "Plan",
+    owner: "example/plans",
+    context,
+  });
+  let remove: (() => boolean) | undefined;
+  const f = mount("", 16000, (_token, _caret, next) => {
+    remove = next;
+    return null;
+  });
+  act(() => {
+    expect(f.input.insertChip(plan("draft"))).toBe(true);
+  });
+  // An edit opens over the draft, with its own Plan chip in the same place.
+  let restore: (() => void) | undefined;
+  act(() => {
+    restore = f.input.checkpoint();
+    f.input.reset(mentionDraft(""));
+  });
+  act(() => {
+    expect(f.input.insertChip(plan("edit"))).toBe(true);
+  });
+  // A slow removal from the edit's details...
+  const late = remove;
+  // ...finishes after Cancel brought the draft back.
+  act(() => restore?.());
+  // Restoring doesn't report a change: the host already holds that draft.
+  const before = f.draft();
+  act(() => {
+    expect(late?.()).toBe(false);
+  });
+  expect(f.draft()).toBe(before);
+  expect(f.input).toHaveValue("Plan ");
+  // An update in place keeps the details working.
+  act(() => {
+    expect(
+      f.input.updateChips(
+        (token) => token.kind === "plugin" && token.id === "plan",
+        plan("updated"),
+      ),
+    ).toBe(true);
+  });
+  act(() => {
+    expect(remove?.()).toBe(true);
+  });
+  expect(chips(f.draft())).toEqual([]);
+});
+
 it("restores a reopened message's chips from their text only where it is unambiguous", () => {
   const notes = (id: string, label: string): ComposerToken => ({
     kind: "plugin",

@@ -637,6 +637,10 @@ export function EditableInput({
   const tokenClassName = styles.token ?? "";
   const tokenClass = useRef(tokenClassName);
   tokenClass.current = tokenClassName;
+  // Counts whole-document replacements (a reset, or a checkpoint restored),
+  // so a chip's details bound to one document never act on the next, even
+  // where ProseMirror reuses the chip's element.
+  const documentEpoch = useRef(0);
   const hosts = useRef(
     new Map<
       HTMLElement,
@@ -4372,6 +4376,7 @@ export function EditableInput({
             pendingTokens = [];
             separateHistory = savedSeparateHistory;
             emitted.current = savedDraft;
+            documentEpoch.current++;
             editor.updateState(saved);
             tokenViews();
             selected();
@@ -4531,6 +4536,7 @@ export function EditableInput({
         );
         if (reset) {
           separateHistory = false;
+          documentEpoch.current++;
           editor.updateState(state(doc));
         } else
           editor.dispatch(
@@ -4621,12 +4627,19 @@ export function EditableInput({
     if (editor?.hasFocus()) editor.dispatch(editor.state.tr.scrollIntoView());
   });
   // A chip's own details remove that chip, never a later one with the same
-  // id: a host ProseMirror destroyed has left the draft. An update in place
-  // keeps the host.
-  const removeHost = (element: HTMLElement) => {
+  // id: a host ProseMirror destroyed has left the draft, and a document
+  // replaced since, even on the same element, is another message. An update
+  // in place keeps the host and the document.
+  const removeHost = (element: HTMLElement, epoch: number) => {
     const editor = view.current;
     const host = hosts.current.get(element);
-    if (!editor?.editable || !host || composing.current || editor.composing)
+    if (
+      !editor?.editable ||
+      !host ||
+      epoch !== documentEpoch.current ||
+      composing.current ||
+      editor.composing
+    )
       return false;
     const pos = host.position();
     const node = pos === undefined ? null : editor.state.doc.nodeAt(pos);
@@ -4663,6 +4676,8 @@ export function EditableInput({
     return true;
   };
   let tableImagesRemaining = MARKDOWN_IMAGE_LIMIT - imageHosts.current.size;
+  // The document this render's chip details belong to.
+  const epoch = documentEpoch.current;
   const tables = [...tableHosts.current].map(([element, { key, source }]) => {
     const imageLimit = tableImagesRemaining;
     if (images && imageLimit > 0 && source.includes("!["))
@@ -4821,7 +4836,7 @@ export function EditableInput({
             renderChip(
               host.semantic,
               () => caretAfter(host.position, position),
-              () => removeHost(element),
+              () => removeHost(element, epoch),
             )
           ) : host.semantic ? (
             <InlineChipFrame
