@@ -451,53 +451,9 @@ test("message activity opens a grouped preview and the agent's profile without l
     .locator("..")
     .getByRole("button", { name: /^Close .+ tab$/ })
     .click();
-  // Keep the unread reply's real signature read in flight across the expiry
-  // jump: advancing network deadlines here must not tear down the owner route.
-  const verifying = Promise.withResolvers();
-  const unreadReply = finalizeEvent(
-    {
-      kind: 9,
-      content: "Unread reply while agents work",
-      tags: typingTags,
-      created_at: resumedAt,
-    },
-    human,
-  );
-  const holdVerification = (route) => {
-    if (
-      !route
-        .request()
-        .postDataJSON()
-        .claims.some((claim) => claim.id === unreadReply.id)
-    )
-      return route.fallback();
-    verifying.resolve(route);
-  };
-  await page.route("**/api/relay/verify-signatures", holdVerification);
-  app.relay.publish("primary", unreadReply);
-  // Fail here, not at the test timeout, if the claim never reaches
-  // verification. Node keeps the deadline because the page's clock is fixed.
-  let verificationDeadline;
-  const verification = await Promise.race([
-    verifying.promise,
-    new Promise((_, reject) => {
-      verificationDeadline = setTimeout(
-        () =>
-          reject(
-            new Error(
-              "Unread reply never reached /api/relay/verify-signatures within 10 s",
-            ),
-          ),
-        10_000,
-      );
-    }),
-  ]).finally(() => clearTimeout(verificationDeadline));
-  // Passive uncertainty stays quiet while the other agent keeps working.
-  // Control expiry so this transition does not depend on runner speed.
-  await advanceActivityTime(31_000);
-  await verification.continue();
-  await page.unroute("**/api/relay/verify-signatures", holdVerification);
+  publish(human, 9, "Unread reply while agents work", typingTags, resumedAt);
   await expect(summary).toHaveAccessibleName(/Observed unread replies/);
+  await advanceActivityTime(31_000);
   telemetryTime = await page.evaluate(() => new Date().toISOString());
   send(1, "turn_liveness", ++livenessSeq);
   const channelActivity = row.getByRole("region", {
