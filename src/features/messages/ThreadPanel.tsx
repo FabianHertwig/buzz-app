@@ -2539,6 +2539,9 @@ function ThreadMessages({
     if (!element || !isThreadVirtualizerSupported()) return;
     const measure = () => {
       const width = element.clientWidth;
+      // A collapsed pane reports zero. Keep its last visible window, or
+      // defer an unseen list until the first measurement after it opens.
+      if (width === 0) return;
       const list = listRef.current;
       let startMargin = 0;
       if (list) {

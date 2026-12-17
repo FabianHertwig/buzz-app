@@ -254,6 +254,31 @@ it("mounts only a bounded window of reply rows for a 500-reply thread and suppor
   expect(mountedBefore).toBeGreaterThanOrEqual(10);
   expect(mountedBefore).toBeLessThan(60);
 
+  // The dock hides a collapsed tab without unmounting its history.
+  const history = screen.getByRole("region", { name: "Thread messages" });
+  for (const width of [0, 800]) {
+    Object.defineProperty(history, "clientWidth", {
+      value: width,
+      configurable: true,
+    });
+    act(() => {
+      for (const observer of [...observers]) {
+        if (!observer.virtua && observer.targets.has(history)) {
+          observer.callback([
+            {
+              target: history,
+              contentRect: { width, height: width ? 600 : 0 },
+            },
+          ]);
+        }
+      }
+    });
+    await settleVirtualizer();
+    const rows = container.querySelectorAll("ol [data-message-id]");
+    expect(rows.length).toBeLessThan(60);
+    expect(rows.length).toBeGreaterThan(0);
+  }
+
   // Live reply append keeps the new latest reply mounted while keeping the DOM window bounded.
   const liveReply = makeMessage(502, "Live reply #501", 600);
   act(() => {
