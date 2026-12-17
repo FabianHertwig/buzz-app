@@ -797,17 +797,14 @@ function MembershipContent({
           tabIndex={-1}
           aria-labelledby="membership-agents-panel-tab"
         >
-          {stale ? null : refreshing ? (
-            <p role="status" className="text-body-sm">
-              Checking community access…
-            </p>
-          ) : active() ? (
+          {!stale && active() && (
             <CommunityAgents
               community={community}
               viewer={viewer}
               name={name}
+              checkingAccess={refreshing}
             />
-          ) : null}
+          )}
         </section>
       )}
       {open && (

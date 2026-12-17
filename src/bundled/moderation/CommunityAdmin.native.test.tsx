@@ -827,6 +827,16 @@ it("keeps keyboard focus across refresh and the last page, then offers one retry
   await act(async () => finish(directoryResponse([last])));
   expect(await screen.findByText(/^Guide · /)).toBeVisible();
   expect(refresh).toHaveFocus();
+
+  // A new member triggers an access check, without changing our own role.
+  act(() => {
+    roster.set(added, "member");
+    fixture.emit();
+  });
+  expect(screen.queryByText(/^Guide · /)).toBeNull();
+  expect(await screen.findByText(/^Guide · /)).toBeVisible();
+  expect(screen.getByText(/^Scout · /)).toBeVisible();
+
   fixture.read.mockRejectedValueOnce(new Error("offline"));
   act(() => fixture.emit());
   expect(await screen.findByRole("alert")).toBeVisible();

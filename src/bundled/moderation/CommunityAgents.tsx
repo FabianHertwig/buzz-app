@@ -21,10 +21,12 @@ export function CommunityAgents({
   community,
   viewer,
   name,
+  checkingAccess,
 }: {
   community: string;
   viewer: string;
   name(pubkey: string): string;
+  checkingAccess: boolean;
 }) {
   const [state, setState] = useState<State>({ kind: "loading" });
   const refresh = useRef<HTMLButtonElement>(null);
@@ -81,10 +83,25 @@ export function CommunityAgents({
     },
     [community, viewer],
   );
+  // Members remounts on a session change and drops this panel on lost access.
+  // Wait for a verified roster to start, then keep our pages across rechecks.
   useEffect(() => {
-    load();
-    return () => request.current?.abort();
-  }, [load]);
+    if (!checkingAccess && !request.current) load();
+  }, [checkingAccess, load]);
+  useEffect(
+    () => () => {
+      request.current?.abort();
+      request.current = undefined;
+    },
+    [],
+  );
+
+  if (checkingAccess)
+    return (
+      <p role="status" className="text-body-sm">
+        Checking community access…
+      </p>
+    );
 
   const page = "page" in state ? state.page : undefined;
   const labels = publicKeyLabels(
