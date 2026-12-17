@@ -1595,6 +1595,202 @@ test("changes only affected index keys and rolls back an invalid projection", as
   expect(result.removed.stable.entries).toEqual([]);
 });
 
+for (const changed of ["target access", "input revision"]) {
+  test(`checks committed ${changed} before a peer notice arrives`, async ({
+    page,
+    context,
+    storageUrl,
+  }) => {
+    const peer = await context.newPage();
+    await open(peer, storageUrl);
+    await peer.evaluate(async () => {
+      const c = window.artifactTest.open();
+      const refresh = await c.beginRefresh("all");
+      const records = ["article", "section", "unrelated"].map((id) => ({
+        id,
+        channelId: "channel",
+        type: "test.task",
+        revision: { id: "A", content: "{}" },
+      }));
+      await c.applyBatch({
+        source: "all",
+        refresh,
+        records,
+        availability: [
+          {
+            id: "article",
+            expectedRevision: "A",
+            value: { state: "available" },
+          },
+        ],
+      });
+      await c.importBatch({
+        preferences: [{ id: "section", value: { rank: 1 } }],
+      });
+      const foreign = window.artifactTest.open("viewer", "relay", "other");
+      await foreign.importBatch({ records: [{ id: "foreign", local: {} }] });
+      window.commitChange = (changed) =>
+        c.applyBatch({
+          source: "all",
+          refresh,
+          ...(changed === "target access"
+            ? {
+                availability: [
+                  {
+                    id: "article",
+                    expectedRevision: "A",
+                    value: { state: "unavailable", reason: "access" },
+                  },
+                ],
+              }
+            : {
+                records: [
+                  {
+                    ...records[1],
+                    revision: { id: "B", content: '{"section":"moved"}' },
+                  },
+                ],
+              }),
+        });
+    });
+    await open(page, storageUrl);
+    const prepared = await page.evaluate(async () => {
+      const Channel = BroadcastChannel;
+      window.heldHints = 0;
+      window.BroadcastChannel = class extends Channel {
+        set onmessage(_listener) {
+          super.onmessage = () => window.heldHints++;
+        }
+      };
+      const c = window.artifactTest.open();
+      let notices = 0;
+      c.subscribe(() => notices++);
+      window.deliveredHints = [];
+      c.subscribeChanges((change) => window.deliveredHints.push(change));
+      const inputIds = ["foreign", "section"];
+      const [before, parent] = await c.getMany(["article", "section"]);
+      window.write = async (pinned) => {
+        const reads = [];
+        const transactions = new Set();
+        const methods = [
+          "get",
+          "getAll",
+          "getAllKeys",
+          "openCursor",
+          "openKeyCursor",
+        ];
+        const original = methods.map((name) => [
+          name,
+          IDBObjectStore.prototype[name],
+        ]);
+        for (const [name, method] of original) {
+          IDBObjectStore.prototype[name] = function (key, ...args) {
+            if (this.name === "records" || this.name === "preferences") {
+              reads.push([this.name, name, key?.at?.(-1)]);
+              transactions.add(this.transaction);
+            }
+            return method.call(this, key, ...args);
+          };
+        }
+        let observed;
+        try {
+          const ids = [...inputIds];
+          const update = c.preferences.updateWithArtifacts(
+            "article",
+            ids,
+            (target, [foreign, section]) => {
+              observed = {
+                access: target?.record.availability.state,
+                revision: section?.record.current.id,
+                rank: section?.preference.rank,
+                foreign: foreign?.record.id,
+              };
+              if (
+                observed.access === before.record.availability.state &&
+                observed.revision === parent.record.current.id
+              )
+                return { ...target.preference, pinned };
+            },
+          );
+          ids[1] = "unrelated";
+          await update;
+        } finally {
+          for (const [name, method] of original)
+            IDBObjectStore.prototype[name] = method;
+        }
+        return {
+          reads: reads.sort(),
+          transactions: transactions.size,
+          observed,
+          preference: await c.preferences.get("article"),
+          notices,
+          hints: window.deliveredHints.slice(),
+        };
+      };
+      return window.write(true);
+    });
+    const reads = [
+      ["preferences", "get", "article"],
+      ["preferences", "get", "section"],
+      ["records", "get", "article"],
+      ["records", "get", "foreign"],
+      ["records", "get", "section"],
+    ];
+    expect(prepared).toEqual({
+      reads,
+      transactions: 1,
+      observed: {
+        access: "available",
+        revision: "A",
+        rank: 1,
+        foreign: undefined,
+      },
+      preference: { pinned: true },
+      notices: 1,
+      hints: [{ ids: ["article"] }],
+    });
+
+    await peer.evaluate((changed) => window.commitChange(changed), changed);
+    await page.waitForFunction(() => window.heldHints === 1);
+    const guarded = await page.evaluate(() => window.write(false));
+    expect(guarded).toEqual({
+      reads,
+      transactions: 1,
+      observed: {
+        access: changed === "target access" ? "unavailable" : "available",
+        revision: changed === "input revision" ? "B" : "A",
+        rank: 1,
+        foreign: undefined,
+      },
+      preference: { pinned: true },
+      notices: prepared.notices,
+      hints: prepared.hints,
+    });
+  });
+}
+
+test("aborts guarded preference updates and rejects oversized input lists", async ({
+  page,
+  storageUrl,
+}) => {
+  await open(page, storageUrl);
+  const result = await page.evaluate(async () => {
+    const c = window.artifactTest.open();
+    const oversized = await c.preferences
+      .updateWithArtifacts("article", Array(17).fill("section"), () => true)
+      .catch((error) => error.message);
+    const aborted = await c.preferences
+      .updateWithArtifacts("article", [], () => {
+        throw new Error("Input check failed");
+      })
+      .catch((error) => error.message);
+    return { oversized, aborted, entry: await c.get("article") };
+  });
+  expect(result.oversized).toContain("at most 16 input IDs");
+  expect(result.aborted).toBe("Input check failed");
+  expect(result.entry).toBeUndefined();
+});
+
 test("commits changed local data, preferences, revisions and availability", async ({
   page,
   storageUrl,

@@ -366,7 +366,7 @@ function fixture({
       },
       get: (channelId: string) =>
         removal?.preview?.id === channelId && !removal.reloading
-          ? removal.preview
+          ? { ...removal.preview }
           : owner.session.channels.get?.(channelId),
     },
     sidebarPreferences: {
@@ -541,6 +541,13 @@ function fixture({
     send,
     scope,
     session,
+    archivePreview() {
+      if (!removal?.preview) return;
+      removal = { ...removal, preview: { ...removal.preview, archived: true } };
+      // Joined roster stays identical; only asOf advances as on discovery commit.
+      list = { ...list, asOf: (list.asOf ?? 0) + 1 };
+      emitList();
+    },
     setArchived(archived: boolean) {
       const next = { ...channel };
       if (archived) next.archived = true;
@@ -2787,4 +2794,20 @@ it("claims no lost membership of a Solo chat", async () => {
   act(() => f.remove("private"));
   await f.accessSettled();
   expect(screen.queryByText(noLongerMember)).toBeNull();
+});
+
+it("replaces Join with Archived when an open public preview is archived with the joined roster unchanged", async () => {
+  const f = fixture({ type: "stream" });
+  f.mountWithToasts();
+  await screen.findByRole("textbox", { name: "Message Planning" });
+  act(() => f.remove("public"));
+  const join = await screen.findByRole("region", { name: "Channel preview" });
+  expect(join).toHaveTextContent("Join channel to send messages");
+  expect(screen.getByRole("button", { name: /^Join$/ })).toBeVisible();
+
+  act(() => f.archivePreview());
+  expect(
+    await screen.findByRole("region", { name: "Archived channel" }),
+  ).toBeVisible();
+  expect(screen.queryByRole("button", { name: /^Join$/ })).toBeNull();
 });

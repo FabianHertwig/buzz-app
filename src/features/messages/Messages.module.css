@@ -596,9 +596,16 @@ html[data-keyboard-navigation] .agentAvatarGroupItem:focus-visible {
 }
 /* Paint 12px artwork at 14px (10.5pt), keeping the capsule's layout box. */
 .reactionGlyph [data-reaction-artwork],
-.reactionGlyph .reactionCustomEmoji,
 .reactionGlyph .reactionPlaceholder {
   scale: calc(7 / 6);
+}
+/* Custom emoji take a real 14px box instead, so their shrunk copy (see
+   useSharpImage) is drawn pixel for pixel rather than scaled up. */
+.reactionGlyph .reactionCustomEmoji {
+  width: 0.875rem;
+  max-width: none;
+  height: 0.875rem;
+  margin: calc(var(--space-half) / -2);
 }
 .reactionPreviewContent {
   display: grid;
@@ -1430,6 +1437,11 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   /* Older-history corrections hide overflow for a task (scroll-correction.ts). */
   scrollbar-gutter: stable;
   scrollbar-width: thin;
+}
+/* Compact actions rise from the row's top edge, not the text, so the original
+   leaves room for them above it rather than under the header. */
+:where(html[data-message-density="compact"]) .threadHistory {
+  padding-top: calc(var(--size-control-sm) + var(--space-1));
 }
 /* Beside a docked workspace aside, as in .feed. */
 [data-aside-docked] .threadHistory {

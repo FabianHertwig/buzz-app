@@ -94,10 +94,11 @@ const ada = () =>
     model: "echo-1",
   });
 
-const show = (attachment = card) =>
+const show = (attachment = card, size?: "small" | "large") =>
   render(
     <AgentCardAttachment
       attachment={attachment}
+      size={size}
       source="buzz-media://ada.png"
       agents={agents}
       relay={relay}
@@ -129,7 +130,9 @@ it("shows a sent agent as its card, and adds it from there", async () => {
   await vi.waitFor(() => expect(button).toBeEnabled());
   expect(fetch).toHaveBeenCalledWith("buzz-media://ada.png", expect.anything());
   expect(within(button).getByText("Add agent")).toBeVisible();
-  expect(screen.queryByText("echo-1")).not.toBeInTheDocument();
+  // The wide card says what the agent runs on and does.
+  expect(screen.getByText("echo-1")).toBeVisible();
+  expect(screen.getByText("Review pull requests.")).toBeVisible();
   await user.click(button);
   const dialog = screen.getByRole("dialog", { name: "Ada" });
   // What it will follow can be changed before it is added.
@@ -148,6 +151,41 @@ it("shows a sent agent as its card, and adds it from there", async () => {
       }),
     ),
   );
+});
+
+it("draws a small card with the agent's name and model, and adds it from the card or its button", async () => {
+  const user = userEvent.setup();
+  await serve(ada());
+  show(card, "small");
+  const button = await screen.findByRole("button", { name: "Add agent: Ada" });
+  await vi.waitFor(() => expect(button).toBeEnabled());
+  const link = screen.getByRole("link", { name: /Ada/ });
+  expect(link).toHaveTextContent("echo-1");
+  expect(screen.queryByText("Review pull requests.")).not.toBeInTheDocument();
+  await user.click(link);
+  const dialog = await screen.findByRole("dialog", { name: "Ada" });
+  await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await vi.waitFor(() =>
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+  );
+  await user.click(button);
+  expect(await screen.findByRole("dialog", { name: "Ada" })).toBeVisible();
+});
+
+it("offers Try again on a small card whose read failed", async () => {
+  const user = userEvent.setup();
+  const bytes = new Uint8Array(await ada().arrayBuffer());
+  const fetch = vi
+    .fn()
+    .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+    .mockImplementation(async () => stream([bytes]).response);
+  vi.stubGlobal("fetch", fetch);
+  show(card, "small");
+  const button = await screen.findByRole("button", { name: "Try again: Ada" });
+  expect(screen.getByText("Couldn’t load")).toBeVisible();
+  await user.click(button);
+  expect(await screen.findByRole("dialog", { name: "Ada" })).toBeVisible();
+  expect(fetch).toHaveBeenCalledTimes(2);
 });
 
 it("shows the picture when the file holds no agent", async () => {

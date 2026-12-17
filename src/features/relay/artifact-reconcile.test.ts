@@ -628,6 +628,121 @@ it("rejects repeated cursors and changed capture times", async () => {
   await expect(h.delta()).rejects.toThrow("capture changes");
   expect(h.collection.completeRefresh).not.toHaveBeenCalled();
 });
+it.each([
+  "policy_changed",
+  "checkpoint_expired",
+  "incremental_invalid",
+  "capture changes",
+  "cursor repeats",
+  "revalidation fails",
+] as const)("restarts a resumed full capture when %s", async (failure) => {
+  const h = setup(null);
+  h.rows.set(id, { record: { id, availability: { state: "available" } } });
+  const options = { fullCapture: {} };
+  const busy = new ArtifactIncrementalError(
+    "incremental_unavailable",
+    "Busy",
+    undefined,
+    503,
+  );
+  h.reader.delta
+    .mockResolvedValueOnce({
+      ...h.page,
+      nextCursor: "second",
+      checkpoint: null,
+    })
+    .mockResolvedValueOnce({ ...h.page, nextCursor: "third", checkpoint: null })
+    .mockRejectedValueOnce(busy);
+  await expect(h.delta(options)).rejects.toBe(busy);
+  if (failure === "policy_changed" || failure === "checkpoint_expired") {
+    h.reader.delta.mockRejectedValueOnce(
+      new ArtifactIncrementalError("incremental_reset", failure, failure, 409),
+    );
+  } else if (failure === "incremental_invalid") {
+    h.reader.delta.mockRejectedValueOnce(
+      new ArtifactIncrementalError(failure, failure, undefined, 400),
+    );
+  } else if (failure === "cursor repeats") {
+    h.reader.delta.mockResolvedValueOnce({
+      ...h.page,
+      nextCursor: "second",
+      checkpoint: null,
+    });
+  } else if (failure === "capture changes") {
+    h.reader.delta.mockResolvedValueOnce({
+      ...h.page,
+      startedAt: "2026-10-21T12:00:01.000001Z",
+    });
+  } else {
+    h.reader.current.mockRejectedValueOnce(new Error(failure));
+  }
+  await expect(h.delta(options)).rejects.toThrow(failure);
+  expect(h.collection.completeRefresh).not.toHaveBeenCalled();
+  expect(h.rows.get(id)?.record.availability.state).toBe("available");
+  await h.delta(options);
+  expect(h.reader.delta.mock.calls.map(([, position]) => position)).toEqual([
+    {},
+    { cursor: "second" },
+    { cursor: "third" },
+    { cursor: "third" },
+    {},
+  ]);
+  expect(h.rows.get(id)?.record.availability.state).toBe("unavailable");
+  expect(h.collection.completeRefresh).toHaveBeenCalledOnce();
+});
+
+it("reads the newer saved checkpoint after a full capture stops", async () => {
+  const h = setup(null);
+  const options = { fullCapture: {} };
+  h.reader.delta
+    .mockResolvedValueOnce({
+      ...h.page,
+      nextCursor: "second",
+      checkpoint: null,
+    })
+    .mockRejectedValueOnce(
+      new ArtifactIncrementalError(
+        "incremental_unavailable",
+        "Busy",
+        undefined,
+        503,
+      ),
+    );
+  await expect(h.delta(options)).rejects.toThrow("Busy");
+  h.collection.checkpoint.mockResolvedValue(old);
+  await h.delta(options);
+  expect(h.reader.delta.mock.calls.at(-1)?.[1]).toEqual({ checkpoint: "old" });
+  expect(h.collection.completeRefresh).toHaveBeenCalledExactlyOnceWith(
+    expect.anything(),
+    {
+      expected: old,
+      next: JSON.stringify({ protocol: "incremental-v1", checkpoint: "next" }),
+    },
+    h.controller.signal,
+  );
+});
+it("restarts after a failure beyond the retained cursor history", async () => {
+  const h = setup(null);
+  const options = { fullCapture: {} };
+  for (let i = 0; i < 65; i++)
+    h.reader.delta.mockResolvedValueOnce({
+      ...h.page,
+      nextCursor: `page-${i + 2}`,
+      checkpoint: null,
+    });
+  h.reader.delta.mockRejectedValueOnce(
+    new ArtifactIncrementalError(
+      "incremental_unavailable",
+      "Busy",
+      undefined,
+      503,
+    ),
+  );
+  await expect(h.delta(options)).rejects.toThrow("Busy");
+  await h.delta(options);
+  expect(h.reader.delta.mock.calls.at(-1)?.[1]).toEqual({});
+  expect(h.collection.completeRefresh).toHaveBeenCalledOnce();
+});
 it("cancels before a late local completion", async () => {
   const h = setup();
   h.reader.delta.mockImplementation(async () => {

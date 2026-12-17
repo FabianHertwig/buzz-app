@@ -12,6 +12,7 @@ import {
   useSyncExternalStore,
   type ReactElement,
 } from "react";
+import { releaseAnimation } from "../../shared/design-system/releaseAnimation";
 import styles from "./ChannelSidebarRows.module.css";
 
 // Fast Refresh preserves refs; a replaced module must restart the prepared batch.
@@ -84,7 +85,7 @@ function fadeOpacity(
       () => {
         if (cancelled) return;
         node.style.opacity = String(to);
-        animation.cancel();
+        releaseAnimation(animation);
         onDone?.();
       },
       () => {},
@@ -95,7 +96,7 @@ function fadeOpacity(
       if (typeof progress === "number" && Number.isFinite(progress)) {
         node.style.opacity = String(from + (to - from) * progress);
       }
-      animation.cancel();
+      releaseAnimation(animation);
     };
   }
   let frame = 0;

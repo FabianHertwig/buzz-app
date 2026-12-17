@@ -632,6 +632,7 @@ function MessageActionBarControls({
                 contextFocus.current = event.target as HTMLElement;
                 setContextAnchor(contextFocus.current);
                 setHandingOffFocus(false);
+                afterClose.current = undefined;
                 setOpen(true);
               }
             }}
@@ -692,6 +693,8 @@ function MessageActionBarControls({
                   setContextLink(undefined);
                   if (quote) contextFocus.current = quote.element;
                   setHandingOffFocus(false);
+                  // A reopen cancels the closing menu's completion, and its item.
+                  afterClose.current = undefined;
                   // Base UI opens on mousedown, so a real pointer press carries a
                   // click count; keyboard and assistive presses arrive as a click
                   // with 0.

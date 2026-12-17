@@ -128,7 +128,11 @@ test("link previews draw web cards below messages and let a plugin claim its own
   expect(await late.evaluate((row) => row.scrollLeft)).toBe(0);
   await late.scrollIntoViewIfNeeded();
   await late.hover();
-  await page.mouse.wheel(120, 0);
+  // A card's width carries the row past the midpoint to the next card.
+  await page.mouse.wheel(
+    await late.evaluate((row) => row.children[0].getBoundingClientRect().width),
+    0,
+  );
   await expect
     .poll(() =>
       late.evaluate((row) => {
@@ -240,19 +244,16 @@ test("link previews draw web cards below messages and let a plugin claim its own
   await expect(remove).toBeFocused();
   expect((await covered(noThumbnail))[0].height).toBe(heightBefore);
 
-  // The host holds an opted-in card to the small slot, and clips it there;
-  // a card that hasn't opted in keeps the size it draws.
+  // The host holds every card to the small slot, and clips it there.
   const tall = rows.nth(9);
-  const shown = await tall.evaluate((row) =>
-    ["rail", "free"].map((id) => {
-      const card = row.querySelector(`[data-tall-card=${id}]`);
-      const box = card.getBoundingClientRect();
-      // 80px down: inside the 120px card, below the 58px slot.
-      const hit = document.elementFromPoint(box.left + 8, box.top + 80);
-      return card.contains(hit);
-    }),
-  );
-  expect(shown).toEqual([false, true]);
+  const shown = await tall.evaluate((row) => {
+    const card = row.querySelector("[data-tall-card]");
+    const box = card.getBoundingClientRect();
+    // 80px down: inside the 120px card, below the 58px slot.
+    const hit = document.elementFromPoint(box.left + 8, box.top + 80);
+    return card.contains(hit);
+  });
+  expect(shown).toBe(false);
   expect((await launch.boundingBox()).height).toBe(58);
 
   // A message's files join its link cards in one rail, ahead of them, in

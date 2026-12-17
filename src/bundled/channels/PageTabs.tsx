@@ -39,7 +39,10 @@ import {
 } from "../../features/navigation/buzz-links";
 import { LinkThreadTabContext } from "../../features/conversation/LinkLabelContext";
 import { ConfirmedChannel } from "../../features/conversation/ConfirmedChannel";
-import { useChannelRoster } from "../../features/relay/react";
+import {
+  useChannelRoster,
+  useRelayConnection,
+} from "../../features/relay/react";
 import { splitPartition } from "../../features/relay/partition";
 import { channelIcon } from "../../features/channels/channel-icon";
 import { PanelWorkspace } from "../../features/panels/PanelWorkspace";
@@ -81,7 +84,11 @@ import { Panel } from "../../shared/design-system/ui/Panel";
 import styles from "./Channels.module.css";
 import { BOARD_MAIN_MIN_REM } from "./panel-split";
 import { WorkspaceRow } from "./WorkspaceRow";
-import { HeldReplies, ReplyHold } from "../../features/messages/reply-hold";
+import {
+  HeldReplies,
+  ReplyHold,
+  useReplyHold,
+} from "../../features/messages/reply-hold";
 import { ConversationActionProviders } from "../../features/conversation/Conversation";
 import { InlineThreadSheet } from "./InlineThreadSheet";
 import { composesIn, placeOpening } from "./placement";
@@ -175,18 +182,35 @@ function EmbeddedReader({
   trailing,
   intro,
 }: ConversationWorkspaceProps & HostProps) {
-  const list = useChannelRoster(session.channels);
+  const { held } = useReplyHold();
+  const localOnly = !!target.threadId && held;
+  const connection = useRelayConnection(host.relay);
+  const bound =
+    !localOnly ||
+    (connection.status === "ready" &&
+      connection.session === session &&
+      connection.scope === scope &&
+      !!connection.viewer &&
+      connection.viewer === session.viewer);
+  const list = useChannelRoster(session.channels, {
+    ensure: bound && !localOnly,
+  });
   const { joined } = useChannelLabels(
     list.channels.filter((c) => !c.huddle && !c.metadataPending),
     session.profiles,
     session.names,
+    undefined,
+    bound && !localOnly,
   );
+  if (!bound) return null;
   return (
     <ConfirmedChannel
       session={session}
       view={target.threadId ? "thread" : "conversation"}
       channelId={target.channelId}
-      channel={joined.find((c) => c.id === target.channelId)}
+      channel={joined.find(
+        (c) => c.id === target.channelId && (!localOnly || !c.pending),
+      )}
     >
       {(channel) => (
         <HeldReplies key={JSON.stringify(target)}>
@@ -210,12 +234,16 @@ function EmbeddedReader({
                   intro={intro}
                   trailing={trailing}
                   subthreadId={target.subthreadId}
+                  localOnly={localOnly}
                   active
                   visit={false}
                   navigator={host.navigation}
-                  canOpenLink={canOpenLink ?? (() => false)}
-                  openLink={onOpenLink}
+                  canOpenLink={
+                    localOnly ? () => false : (canOpenLink ?? (() => false))
+                  }
+                  openLink={localOnly ? () => false : onOpenLink}
                   openThread={(messageId, threadRootId, intent) => {
+                    if (localOnly) return;
                     const relay = host.relay.snapshot();
                     if (
                       relay.status !== "ready" ||

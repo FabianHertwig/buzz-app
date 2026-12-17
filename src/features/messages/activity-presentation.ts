@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { isStableArray } from "../../shared/freeze-array.ts";
 import type { ChannelMessage } from "../relay/contracts";
 import { useChannelActivitySubscription } from "../agents/use-channel-agent-activity";
@@ -536,6 +543,53 @@ export function useActivityPresentation(
     () => activityPresentation(rows, snapshot, agents, rootId),
     [rows, snapshot, agents, rootId],
   );
+}
+
+type Outcome = ActivityPresentation["outcomes"][number];
+const sameList = <T>(
+  before: readonly T[],
+  after: readonly T[],
+  same: (a: T, b: T) => boolean = Object.is,
+) =>
+  before.length === after.length &&
+  before.every((entry, index) => same(entry, after[index] as T));
+// Outcome entries are rebuilt work records with fresh nested values, so they
+// compare by the fields their type exposes.
+const sameOutcome = (a: Outcome, b: Outcome) =>
+  a.agent === b.agent && a.state === b.state && a.reason === b.reason;
+function sameGroup(before: ActivityPresentation, after: ActivityPresentation) {
+  const keys = Object.keys(after) as (keyof ActivityPresentation)[];
+  return (
+    keys.length === Object.keys(before).length &&
+    sameList(before.outcomes, after.outcomes, sameOutcome) &&
+    keys.every((key) => {
+      const [a, b] = [before[key], after[key]];
+      if (key === "outcomes" || Object.is(a, b)) return true;
+      return Array.isArray(a) && Array.isArray(b) && sameList<unknown>(a, b);
+    })
+  );
+}
+
+/** Each activity projection allocates fresh groups. Reuse a group's previous
+ * object while every field presents the same thing, so its memoized preview
+ * skips renders that an unrelated update causes. Keyed by the group's first
+ * row, which a group keeps unless paging adds an earlier one. */
+export function useStableActivityGroups() {
+  const committed = useRef(new Map<string, ActivityPresentation>());
+  // Only the groups this render shows. Its own commit publishes them, so a
+  // render React abandons changes nothing, and a group that left, or gained an
+  // earlier first row, keeps no rows or work alive.
+  const shown = new Map<string, ActivityPresentation>();
+  useLayoutEffect(() => {
+    committed.current = shown;
+  });
+  return (next: ActivityPresentation) => {
+    const key = next.ids[0] ?? "";
+    const prior = shown.get(key) ?? committed.current.get(key);
+    const kept = prior && sameGroup(prior, next) ? prior : next;
+    shown.set(key, kept);
+    return kept;
+  };
 }
 
 /** Each activity projection allocates fresh row values. Reuse the previous ones

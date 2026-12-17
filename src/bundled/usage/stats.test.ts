@@ -82,6 +82,30 @@ it("prices cache writes by how long they are kept, and dated snapshots", () => {
   expect(estimateCost("acme-1", full(1e6))).toBeUndefined();
 });
 
+it("prices a gateway's endpoint name at the model it names", () => {
+  const glm = estimateCost("glm-5.3-flash", full(1e6))?.usd;
+  expect(glm).toBeGreaterThan(0);
+  // Dotted namespaces, a leading endpoint segment and dashed versions.
+  expect(
+    estimateCost("example_catalog.serving.gateway-glm-5-3-flash", full(1e6))
+      ?.usd,
+  ).toBe(glm);
+  expect(estimateCost("gateway-gpt-6-luna", full(1e6))?.usd).toBe(
+    estimateCost("gpt-6-luna", full(1e6))?.usd,
+  );
+  // No name of it is listed: unknown, not some other model's price.
+  expect(estimateCost("example.serving.acme-7-1", full(1e6))).toBeUndefined();
+  // An unknown prefix is part of the name, not a gateway's: an alias that
+  // only ends with a listed model's name stays unpriced.
+  for (const alias of [
+    "azure-openai-gpt-6-luna",
+    "custom-endpoint-gpt-6-luna",
+    "example.serving.custom-glm-5-3-flash",
+  ]) {
+    expect(estimateCost(alias, full(1e6))).toBeUndefined();
+  }
+});
+
 it("prices OpenAI models, at their long-prompt rates past 272K tokens", () => {
   // GPT-6.1 Sol: $2 in, $10 out, $0.10 read, $2.50 write per million.
   expect(

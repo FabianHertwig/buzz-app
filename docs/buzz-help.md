@@ -294,8 +294,10 @@ if that desktop app is up and running.
   page, so the site sees your IP. A message previews its first five such
   links; the rest stay plain links. A message's images and videos come first,
   in one or two rows at a fixed height, with a "+N" on the last one for any
-  that don't fit; a video there plays where it is. Its files and voice notes
-  follow in one row, and its link cards come last in that row.
+  that don't fit; a video there plays where it is. Its files, voice notes and
+  plugin cards, including a shared agent's card, follow in one row, and its
+  link cards come last in that row. Each card has a fixed size, and a plugin
+  card that draws taller is cut off at the card's edge.
   A page with no description or image, such as a sign-in wall, gets a card
   only when no other link in the message has a fuller one.
   Turn it off in **Settings → Plugins**. A preview plugin can offer a × that
@@ -318,9 +320,9 @@ if that desktop app is up and running.
   mark (in full when short, or as a two-line preview when longer or with
   attachments) before tucking back into the mark. Hover or focus the card or
   mark to pause dismissal silently, click an item to open it, click the mark to
-  show its rows inline, or press Escape to dismiss it. Arrivals settle straight
-  into their mark when you are scrolled up, the window is unfocused, or history
-  is loading.
+  show its rows inline, or press Escape to dismiss it. Previews appear while
+  Buzz is visible, even when another window has focus. Arrivals settle straight
+  into their mark when you scroll up, hide the conversation, or load history.
   Messages with screenshots or files can also be shown as compact rows; open
   the thread to view the message and its attachments.
   Ask an agent, in a request or a standing instruction, to post a message as
@@ -742,10 +744,14 @@ workflow being enabled, so turning it on again is a separate choice.
 
 ## Plugins
 
-**Settings → Plugins → Manage plugins** shows which plugins are on, turns them
-on and off, adds them from a Git repository or a local folder, and updates
-them. Below Core, plugins are grouped by task. Search Settings by category
-name, such as **Documents**, to find plugins in that group.
+Open **All plugins** and choose the **Explore plugins** gear beside **Your plugins**
+to browse Core plugins. Each category
+previews up to five plugins. Choose **Show more** to see the full category,
+or use search or alphabetical order to see all matches.
+**Settings → Manage plugins** opens **All**, where you can browse categories,
+turn plugins on or off, and review recommendations. Select **Installed** to
+check for updates, manage local plugins, or add one from Git or a local folder.
+Select a row to open plugin details and local controls.
 When a repository or folder contains multiple plugins, you can select
 several (or choose **Select all**) to review and install them together. Don't assume an
 optional plugin is on. Agents can ask to install or enable one, which you
@@ -765,9 +771,12 @@ plugins. Existing notes remain available to agents through `notes_get`,
 
 For a Git-installed plugin, an agent's update request or a pinned install link
 can switch the tracked branch even when the code is unchanged. Review and
-confirm the update to save the new source; no reinstall is needed.
+confirm the update to save the new source; no reinstall is needed. An agent's
+review says whether it pins the plugin to the commit or follows the branch. A
+request that follows the branch installs only while the branch is still at the
+reviewed commit, and it can unpin a pinned plugin, also with unchanged code.
 
-Manage plugins shows **Update** as soon as the background check finds a newer version, and the top bar shows an **Update** button for it (one menu when several plugins have updates). Hover the button and choose its **×** to hide it until Buzz restarts or a newer version arrives; it stays in Manage plugins. Buzz checks plugins that support updates, whether installed from a folder or Git, at startup and hourly while the app is visible; turn this off per plugin with **Check for updates automatically** in its menu. Saved folders are checked offline too. Opening Settings or returning to the window does not start a separate check. Automatic checks require update support; Git sources also need a network connection. To check a saved folder or Git source yourself, open the plugin’s details and choose **Check for updates**. Choosing **Update** opens a review before installing anything. A new plugin update appears in the top bar at most once per interval: every 2 hours by default, or the choice in **Manage plugins → Update notices**. Manage plugins and the profile menu’s **Plugins** list show every available update at any time. Launching Buzz with `BUZZ_AUTOMATIC_PLUGIN_UPDATES` set to plugin ids lets those Git plugins update with no review when the update is the tip of the named branch they were installed from, keeps their host access and publisher, and passes the usual checks; see [plugins](plugins.md#updates-without-review).
+**Installed** shows **Update** as soon as the background check finds a newer version, and the top bar shows an **Update** button for it (one menu when several plugins have updates). Hover the button and choose its **×** to hide it until Buzz restarts or a newer version arrives; it stays in **Installed**. Buzz checks plugins that support updates, whether installed from a folder or Git, at startup and hourly while the app is visible; turn this off per plugin with **Check for updates automatically** in its menu. Saved folders are checked offline too. Opening Settings or returning to the window does not start a separate check. Automatic checks require update support; Git sources also need a network connection. To check a saved folder or Git source yourself, open the plugin’s details and choose **Check for updates**. Choosing **Update** opens a review before installing anything. A new plugin update appears in the top bar at most once per interval: every 2 hours by default, or the choice in **Installed → Top bar update notices**. **Installed** and the profile menu’s **Plugins** list show every available update at any time. Launching Buzz with `BUZZ_AUTOMATIC_PLUGIN_UPDATES` set to plugin ids lets those Git plugins update with no review when the update is the tip of the named branch they were installed from, keeps their host access and publisher, and passes the usual checks; see [plugins](plugins.md#updates-without-review).
 
 If your desktop plugin catalog offers **Select updates…**, Buzz opens one review
 for supported package updates. Check the ones you want. **Select all** checks
@@ -896,6 +905,16 @@ TypeSafe (with that community's own API key) or **Off**. Until you choose, Build
 answers where it's offered, otherwise TypeSafe. If the chosen provider can't
 answer, the row says why; no other provider answers instead.
 
+## Usage
+
+Usage is a bundled plugin, off by default. Turn it on in **Settings → Plugins →
+Manage plugins**. **Settings → Plugins → Usage** estimates what your agents on
+this computer cost, at published API prices unless a harness records its own
+cost. It is an estimate, not your bill. While Usage is on, today's total shows
+beside Send and updates every 10 seconds while an agent works; select it
+to see each agent's share, and **Open Usage** for sessions, models and dates.
+Hosted agents and agents on other devices are not counted. Only you see it.
+
 ## Saved
 
 Saved is a bundled plugin, off by default in new profiles. Turn it on in **Settings → Plugins →
@@ -903,7 +922,8 @@ Manage plugins**, then open **Saved** from the sidebar's **Plugins** card.
 
 Hover a message and choose the bookmark, or right-click it and choose
 **Save**, to keep it in **Saved**. Choose the bookmark again to remove it. **⋯ → Remind me** saves it with a due time, which notifies you when
-it arrives, and **⋯ → Save and mark unread** also leaves it unread. Saved lists items under **Due now** and **Later**, and filters them
+it arrives; its **Add a note or custom time…** opens a small form to add a
+note and pick any time. **⋯ → Save and mark unread** also leaves it unread. Saved lists items under **Due now** and **Later**, and filters them
 by label (**To-do**, **Follow up** or **Keep**) or shows **Completed** ones. Saving a completed message again moves it back out of Completed with its label. In a
 private chat with just you and one of your agents running in this app, you can
 also ask the agent to save a note, or a message you can both read, with an

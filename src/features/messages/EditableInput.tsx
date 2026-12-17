@@ -1267,10 +1267,13 @@ export function EditableInput({
         ? source.position(range.end, -1)
         : editor.state.selection.to;
       const $from = editor.state.doc.resolve(from);
+      // An automatic edit lands away from the caret, so it neither takes nor
+      // clears the caret's typing mode.
+      const typing = editor.state.storedMarks;
       const marks = pastingUnmarked
         ? []
         : $from.parent.type
-            .allowedMarks(editor.state.storedMarks ?? $from.marks())
+            .allowedMarks((focus ? typing : null) ?? $from.marks())
             .filter((mark) => mark.type !== composerSchema.marks.recipient);
       text = text.replace(/\r\n?/g, "\n");
       const tr = closeHistory(editor.state.tr);
@@ -1318,10 +1321,8 @@ export function EditableInput({
         projectComposerDocument(tr.doc).draft.recipients.length > 32
       )
         return false;
-      if (
-        text &&
-        composerSchema.marks.code.isInSet(editor.state.storedMarks ?? [])
-      )
+      if (!focus) tr.setStoredMarks(typing);
+      else if (text && composerSchema.marks.code.isInSet(typing ?? []))
         tr.setStoredMarks(marks);
       if (
         current.current.serializeDraft(projectComposerDocument(tr.doc).draft)

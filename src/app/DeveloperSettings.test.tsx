@@ -5,6 +5,14 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DeveloperSettings } from "./DeveloperSettings";
 import { logLevel, setLogLevel } from "../features/developer/logging";
+import {
+  ACTIVITY_MODE_OVERRIDE_KEY,
+  activityV1Mode,
+} from "../features/relay/activity-flag";
+import {
+  createShadowReportRegistry,
+  emptyShadowSummary,
+} from "../features/relay/activity-shadow";
 beforeEach(() => vi.stubEnv("BUZZ_DEV_SETTINGS", "1"));
 let revision = 0;
 afterEach(() => {
@@ -137,4 +145,86 @@ it("shows broker diagnostics and refreshes their totals in development", async (
   unmount();
   await act(async () => vi.advanceTimersByTimeAsync(5_000));
   expect(statsReads).toBe(2);
+});
+
+it("locks the Unread source mode when the build mode is off", () => {
+  vi.stubEnv("VITE_BUZZ_RELAY_V1_UNREAD", "");
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json({ logLevel: "info", revision: ++revision }),
+    ),
+  );
+  render(<DeveloperSettings />);
+  const control = screen.getByRole("combobox", { name: "Unread source mode" });
+  expect(control).toBeDisabled();
+  expect(control).toHaveTextContent("Off");
+});
+
+it("changes the Unread source mode and copies the report without conversation ids or names", async () => {
+  vi.stubEnv("VITE_BUZZ_RELAY_V1_UNREAD", "shadow");
+  localStorage.removeItem(ACTIVITY_MODE_OVERRIDE_KEY);
+  const user = userEvent.setup();
+  const writeText = vi.fn(async (_text: string) => {});
+  Object.defineProperty(navigator, "clipboard", {
+    value: { writeText },
+    configurable: true,
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json({ logLevel: "info", revision: ++revision }),
+    ),
+  );
+
+  const registry = createShadowReportRegistry();
+  registry.register({
+    snapshot: () => ({
+      mode: "shadow",
+      relay: "ready",
+      carryover: "done",
+      summary: emptyShadowSummary(),
+      recentMismatches: [
+        {
+          at: 1_700_000_000_000,
+          scope: "channel",
+          direction: "relayOnly",
+          kind: "unexplained",
+          channelId: "secret-channel-uuid-1234",
+          name: "Private Launch Room",
+        },
+      ],
+    }),
+    subscribe: () => () => {},
+  });
+
+  render(<DeveloperSettings shadowReports={registry} />);
+  expect(
+    screen.getByRole("region", { name: "Unread source" }),
+  ).toHaveTextContent("Private Launch Room");
+
+  const modeControl = screen.getByRole("combobox", {
+    name: "Unread source mode",
+  });
+  modeControl.focus();
+  await user.keyboard("{ArrowDown}");
+  await waitFor(() =>
+    expect(screen.getByRole("option", { name: "Shadow" })).toHaveFocus(),
+  );
+  await user.keyboard("{End}");
+  await waitFor(() =>
+    expect(screen.getByRole("option", { name: "On" })).toHaveFocus(),
+  );
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(activityV1Mode()).toBe("on"));
+
+  await user.click(screen.getByRole("button", { name: "Copy report" }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+  const copied = String(writeText.mock.calls[0]?.[0] ?? "");
+  expect(copied).not.toContain("secret-channel-uuid-1234");
+  expect(copied).not.toContain("Private Launch Room");
+  expect(JSON.parse(copied).report.carryover).toBe("done");
+
+  localStorage.removeItem(ACTIVITY_MODE_OVERRIDE_KEY);
+  registry.dispose();
 });

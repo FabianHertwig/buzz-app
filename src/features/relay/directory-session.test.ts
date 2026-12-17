@@ -61,7 +61,13 @@ describe.each(["nip50", "endpoint"] as const)("%s directory", (mode) => {
         expect(replacement.filters).toEqual(first.filters);
         replacement.respond([profile(h.person, { name: "Person" })]);
         expect(await pending).toEqual({
-          people: [{ pubkey: h.person.pubkey, name: "Person" }],
+          people: [
+            {
+              pubkey: h.person.pubkey,
+              name: "Person",
+              profileEvent: expect.any(Object),
+            },
+          ],
           hasMore: false,
         });
         expect(

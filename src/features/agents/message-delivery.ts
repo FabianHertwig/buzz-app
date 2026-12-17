@@ -35,6 +35,12 @@ export type AgentMessageReceipt = Readonly<{
 export type AgentMessageDelivery = Readonly<{
   supportsPendingGuard: true;
   status(caller: AgentKey, operationId: string): Promise<AgentMessageReceipt>;
+  /** What admission of a message from `caller` to this exact conversation
+   * would decide now. It reads only what this device has applied. */
+  postingAccess(
+    caller: AgentKey,
+    route: Pick<QueueAgentMessage, "channel" | "root" | "replyTo">,
+  ): "allowed" | "denied" | "unknown";
   wake(
     caller: AgentKey,
     operationId: string,
@@ -60,6 +66,7 @@ export type MessageDeliveryRow = Readonly<{
   attempted?: boolean;
   retries?: number;
   retryAt?: number;
+  queuedAt?: number;
   wakeClaim?: string;
   receipt: AgentMessageReceipt;
 }>;
@@ -73,7 +80,16 @@ type DeliveryHost = Readonly<{
     route: MessageRoute,
     admission?: true,
   ): LocalAccess;
-  sign(operation: Operation, template: AgentEventTemplate): Promise<RelayEvent>;
+  /** Whether `sign` also posts, as for a caller whose provider holds its
+   * key. Its `sign` must answer the same event again for the same `id`. */
+  postsWhenSigning?(operation: Operation): boolean;
+  /** A signer that also posts must stop when `allowed` turns false. */
+  sign(
+    operation: Operation,
+    template: AgentEventTemplate,
+    id: string,
+    allowed: () => boolean,
+  ): Promise<RelayEvent>;
   confirmed(operation: Operation, event: RelayEvent): Promise<boolean>;
   post(
     operation: Operation,
@@ -106,8 +122,9 @@ export async function readAgentMessageReceipt(
 }
 
 // The relay checks its write window before it deduplicates exact event IDs.
+const WRITE_WINDOW_MS = 15 * 60_000;
 const expired = (event: RelayEvent) =>
-  event.created_at < Math.floor(Date.now() / 1_000) - 15 * 60;
+  event.created_at * 1_000 < Date.now() - WRITE_WINDOW_MS;
 
 const pending = (
   row: MessageDeliveryRow,
@@ -183,9 +200,18 @@ export class AgentMessageOutbox {
     });
   }
 
-  private async prepare(operation: Operation, row: MessageDeliveryRow) {
+  private async prepare(
+    operation: Operation,
+    row: MessageDeliveryRow,
+    access: () => LocalAccess,
+  ) {
     if (row.signed) return row.signed;
-    const signed = await this.host.sign(operation, messageTemplate(row));
+    const signed = await this.host.sign(
+      operation,
+      messageTemplate(row),
+      row.receipt.operationId,
+      () => access() === "allowed",
+    );
     const saved = await messageJournal().change(row.key, (current) => {
       if (!pending(row, current)) return current;
       const { text: _, ...rest } = current;
@@ -228,14 +254,46 @@ export class AgentMessageOutbox {
     return this.finish(row, row.attempted ? "unknown" : "refused", eventId);
   }
 
-  private async deliver(row: MessageDeliveryRow, signal: AbortSignal) {
-    const [partition, plugin, caller] = row.key;
+  private async deliver(queued: MessageDeliveryRow, signal: AbortSignal) {
+    const [partition, plugin, caller] = queued.key;
     const operation = { partition, plugin, caller };
     const access = (): LocalAccess =>
-      signal.aborted ? "unknown" : this.host.access(operation, row.route);
-    const paused = this.pauseDelivery(access(), row);
+      signal.aborted ? "unknown" : this.host.access(operation, queued.route);
+    const paused = this.pauseDelivery(access(), queued);
     if (paused) return paused;
-    const signed = await this.prepare(operation, row);
+    // A post made while signing has no receipt until a read confirms it.
+    const row =
+      queued.signed || !this.host.postsWhenSigning?.(operation)
+        ? queued
+        : await messageJournal().change(queued.key, (current) =>
+            pending(queued, current)
+              ? { ...current, attempted: true }
+              : current,
+          );
+    if (!pending(queued, row)) return;
+    // Access can end during that write, and nothing guards the signer's post.
+    const beforeSign = row === queued ? "allowed" : access();
+    // Nothing was posted yet, so a first attempt stays unattempted.
+    if (beforeSign === "unknown" && !queued.attempted)
+      return this.defer(queued, false);
+    const pausedBeforeSign = this.pauseDelivery(
+      beforeSign,
+      queued.attempted ? row : queued,
+    );
+    if (pausedBeforeSign) return pausedBeforeSign;
+    // A signer that also posts may fail for good. Without an event, only the
+    // row's age can settle it, and the signer may still have posted.
+    const stale =
+      row.attempted &&
+      !row.signed &&
+      (row.queuedAt ?? Number.POSITIVE_INFINITY) < Date.now() - WRITE_WINDOW_MS;
+    const signed = await this.prepare(operation, row, access).catch(
+      (error: unknown) => {
+        if (!stale || signal.aborted) throw error;
+        return null;
+      },
+    );
+    if (signed === null) return this.finish(row, "unknown");
     if (!signed) return;
     signal.throwIfAborted();
     const reconciled =
@@ -302,6 +360,7 @@ export class AgentMessageOutbox {
         partition: operation.partition,
         pending: operation.partition,
         retryAt: Date.now(),
+        queuedAt: Date.now(),
         route,
         text,
         digest,

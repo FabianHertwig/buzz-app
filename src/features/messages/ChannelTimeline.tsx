@@ -215,14 +215,25 @@ function afterIdle(callback: () => void) {
 
 /** Opens with Virtua's default overscan so switching paints visible rows
  * first, then raises the scroll buffer once idle without re-rendering
- * Timeline or its positioning effects. */
+ * Timeline or its positioning effects. Waits one animation frame before
+ * scheduling idle work so WebKit's timeout fallback cannot fire before the
+ * opening click paints. */
 function DeferredVirtualizer<T>(
   props: Omit<VirtualizerProps<T>, "bufferSize"> & {
     ref?: Ref<VirtualizerHandle>;
   },
 ) {
   const [buffered, setBuffered] = useState(false);
-  useEffect(() => afterIdle(() => setBuffered(true)), []);
+  useEffect(() => {
+    let cancelIdle: (() => void) | undefined;
+    const frame = requestAnimationFrame(() => {
+      cancelIdle = afterIdle(() => setBuffered(true));
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      cancelIdle?.();
+    };
+  }, []);
   return (
     <Virtualizer
       {...props}
@@ -1406,13 +1417,9 @@ function Timeline({
     awaitingHead,
     loadingOlder: window.loadingOlder,
     detached: detached.current,
-    documentActive,
     scrollerRef: scroller,
-    isAtBottom: () =>
-      follow.current &&
-      !showJumpToLatest &&
-      !detached.current &&
-      (!scroller.current || nearBottom(scroller.current)),
+    // The list can grow before Virtua applies the pending bottom scroll.
+    isAtBottom: () => follow.current && !showJumpToLatest && !detached.current,
     viewer: viewer ?? queries.viewer,
     compact: messageDensity === "compact",
     expandedIds: expandedActivity,
@@ -2940,9 +2947,13 @@ function Timeline({
         savePosition();
       }}
       onFocus={(event) => {
+        // Focus in the body portal belongs to the mark. Keep its virtual row
+        // mounted through the focus handoff when scrolling dismisses the card.
         setFocusedActivityId(
-          event.target.closest<HTMLElement>("[data-activity-group-id]")?.dataset
-            .activityGroupId,
+          event.target.closest('[data-gutter-arrival="active"]')
+            ? gutterArrival.active?.runId
+            : event.target.closest<HTMLElement>("[data-activity-group-id]")
+                ?.dataset.activityGroupId,
         );
         setFocusedMessageId(
           event.target.closest<HTMLElement>("[data-message-id]")?.dataset

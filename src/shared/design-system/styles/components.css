@@ -1140,6 +1140,31 @@
     }
   }
 
+  .buzz-preview-card[data-tone="media"] {
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    max-width: var(--available-width);
+    transform: none;
+    /* The media unmounts on close. An empty exit transition makes Base UI
+       treat re-entry as an immediate reopen even after leaving the group. */
+    transition: none;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .buzz-preview-card[data-tone="media"]:not([data-opened-warm]) {
+      &[data-open] {
+        transition:
+          opacity var(--duration-fast) var(--easing-state),
+          transform var(--duration-settle) var(--easing-enter);
+      }
+
+      &[data-starting-style] {
+        transform: scale(0.84);
+      }
+    }
+  }
+
   /* A closing preview still follows its trigger; it must not take the pointer
      from what it passes over. A keyboard-focused trigger keeps its preview
      through scrolling, hidden while the trigger is scrolled out of view unless
@@ -1754,18 +1779,20 @@
     gap: var(--space-1);
   }
 
-  /* Outlined filters with a trailing search. */
-  .buzz-tabs[data-variant="capsule"] {
+  /* Pill filters with a wrapping trailing action. */
+  .buzz-tabs:is([data-variant="capsule"], [data-variant="pills"]) {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: var(--space-3);
   }
-  .buzz-tabs[data-variant="capsule"] .buzz-tabs-list {
+  .buzz-tabs:is([data-variant="capsule"], [data-variant="pills"])
+    .buzz-tabs-list {
     gap: var(--space-2);
   }
-  .buzz-tabs[data-variant="capsule"] .buzz-tabs-tab {
+  .buzz-tabs:is([data-variant="capsule"], [data-variant="pills"])
+    .buzz-tabs-tab {
     min-height: var(--size-control-sm);
     padding: var(--space-1h) var(--space-3);
     border: 1px solid transparent;
@@ -1777,12 +1804,31 @@
     background: var(--interaction-hover);
     color: var(--text-standard);
   }
-  .buzz-tabs[data-variant="capsule"] .buzz-tabs-tab[data-selected] {
+  .buzz-tabs:is([data-variant="capsule"], [data-variant="pills"])
+    .buzz-tabs-tab[data-selected] {
     border-color: var(--border-standard);
     color: var(--text-standard);
   }
-  .buzz-tabs[data-variant="capsule"] .buzz-tabs-indicator {
+  .buzz-tabs:is([data-variant="capsule"], [data-variant="pills"])
+    .buzz-tabs-indicator {
     display: none;
+  }
+
+  .buzz-tabs[data-variant="pills"] .buzz-tabs-list {
+    max-inline-size: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .buzz-tabs[data-variant="pills"] .buzz-tabs-tab {
+    flex: none;
+    color: var(--text-standard);
+  }
+
+  .buzz-tabs[data-variant="pills"] .buzz-tabs-tab[data-selected] {
+    border-color: transparent;
+    background: var(--affordance-prominent);
+    color: var(--text-on-prominent);
   }
 
   /* Segmented filters on opaque surfaces, as used by sidebar scope. */
@@ -2226,7 +2272,7 @@
 
   .navigation-section-heading[data-disclosure]
     .navigation-section-heading-label
-    > :where(details, summary, button) {
+    > :where(details, summary, button, [data-static-heading]) {
     flex: 1 1 auto;
     min-width: 0;
   }
@@ -2238,7 +2284,10 @@
   .navigation-section-heading[data-disclosure]
     .navigation-section-heading-label
     > details
-    > summary {
+    > summary,
+  .navigation-section-heading[data-disclosure]
+    .navigation-section-heading-label
+    > [data-static-heading] {
     @apply text-label-sm;
     display: flex;
     align-items: center;
@@ -2258,6 +2307,12 @@
     user-select: none;
   }
 
+  .navigation-section-heading[data-disclosure]
+    .navigation-section-heading-label
+    > [data-static-heading] {
+    cursor: default;
+  }
+
   /* A sidebar card's title names the card, so it reads at full contrast
      rather than as quiet metadata. */
   :where([data-sidebar-cards] [data-sidebar-card])
@@ -2268,7 +2323,11 @@
     .navigation-section-heading[data-disclosure]
     .navigation-section-heading-label
     > details
-    > summary {
+    > summary,
+  :where([data-sidebar-cards] [data-sidebar-card])
+    .navigation-section-heading[data-disclosure]
+    .navigation-section-heading-label
+    > [data-static-heading] {
     color: var(--text-standard);
   }
 
@@ -2284,7 +2343,10 @@
   .navigation-section-heading[data-disclosure]
     .navigation-section-heading-label
     > details
-    > summary:focus-visible {
+    > summary:focus-visible,
+  .navigation-section-heading[data-disclosure]
+    .navigation-section-heading-label
+    > [data-static-heading]:focus-visible {
     outline: 2px solid var(--border-focus);
     outline-offset: -2px;
   }
@@ -3542,6 +3604,22 @@
     min-width: 0;
     gap: var(--space-half);
     overflow-wrap: anywhere;
+  }
+  .buzz-choice-row[data-responsive] > .buzz-choice-row-content {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  @container (max-width: 25rem) {
+    .buzz-choice-row[data-responsive] {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      row-gap: var(--space-1);
+    }
+    .buzz-choice-row[data-responsive]:has(> .buzz-choice-row-leading) {
+      grid-template-columns: auto minmax(0, 1fr);
+    }
+    .buzz-choice-row[data-responsive] > .buzz-choice-row-trailing {
+      grid-column: -2 / -1;
+    }
   }
   .buzz-choice-row-description,
   .buzz-choice-row-trailing {
