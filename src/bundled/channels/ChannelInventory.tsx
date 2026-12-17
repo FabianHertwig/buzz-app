@@ -179,6 +179,7 @@ import {
   type SidebarCardConversationHost,
 } from "../../features/channel-navigation/SidebarCard";
 import { useSidebarCardClaims } from "../../features/channel-navigation/useSidebarCardClaims";
+import { isRecoveringSidebarFocus } from "../../features/channel-navigation/sidebar-focus-recovery";
 import { DEFAULT_SIZE, useSidebarCardWindow } from "./SidebarCardResize";
 import { useUnreadState } from "./UnreadBadge";
 import {
@@ -304,6 +305,7 @@ function useReleaseOnLeave(channelId: string | undefined, release: () => void) {
   useEffect(() => {
     if (!channelId) return;
     const leaves = (event: Event) => {
+      if (event.type === "focusin" && isRecoveringSidebarFocus()) return;
       const target = event.target as Element | null;
       if (target?.closest?.('[role="menu"], [role="dialog"]')) return;
       const escaped = CSS.escape(channelId);
@@ -811,8 +813,13 @@ export function ChannelInventory({
   /** A row just moved from the sidebar stays in its new card, past that
    * card's filter, until focus or the open conversation moves elsewhere. */
   const [moved, setMoved] = useState<{ channelId: string; key: string }>();
-  const { claimedChannelIds, unclaimedId, claimConversation, clearUnclaimed } =
-    useSidebarCardClaims(scope);
+  const {
+    claimedChannelIds,
+    unclaimedId,
+    claimConversation,
+    flushClaims,
+    clearUnclaimed,
+  } = useSidebarCardClaims(scope);
   /** A row whose menu or dialog is open stays in view past its card's edge,
    * so the menu never hangs off a hidden row and focus comes back to it. */
   const [actingOn, setActingOn] = useState<string>();
@@ -1609,7 +1616,8 @@ export function ChannelInventory({
         if (section.key === "starred" || claimedChannelIds.size === 0)
           return section;
         const rows = section.rows.filter(
-          (channel) => !claimedChannelIds.has(channel.id),
+          (channel) =>
+            !claimedChannelIds.has(channel.id) || channel.id === renamingChat,
         );
         return rows.length === section.rows.length
           ? section
@@ -1617,13 +1625,14 @@ export function ChannelInventory({
       }),
     sectionPreferences(preferences.data?.filters),
     current?.id,
-    moved || actingOn || effectiveUnclaimedId
+    moved || actingOn || effectiveUnclaimedId || renamingChat
       ? new Set(
           [
             ...waitingChannels,
             moved?.channelId,
             actingOn,
             effectiveUnclaimedId,
+            renamingChat,
           ].filter((id): id is string => !!id),
         )
       : waitingChannels,
@@ -2533,6 +2542,7 @@ export function ChannelInventory({
       menuItems: (channel, options) =>
         buildCardRowMenuItemsRef.current(channel, options),
       claimConversation,
+      flushClaims,
     }),
     [
       queries,
@@ -2546,6 +2556,7 @@ export function ChannelInventory({
       openWorkingAgent,
       openAgentActivity,
       claimConversation,
+      flushClaims,
     ],
   );
   // Publish presentation callbacks, not a second mutation owner. Header renders

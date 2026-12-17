@@ -3760,3 +3760,166 @@ it("marks a relay-only unread thread row as read without requiring local root ev
   expect(clearUnreadLocal).not.toHaveBeenCalled();
   expect(session.unread.snapshot(threadTarget).row?.observedCount).toBe(0);
 });
+
+it("keeps Open channel available in the menu for a cached deep-linked conversation row while withholding native mutations", async () => {
+  const viewer = "a".repeat(64);
+  const communityOrigin = "https://relay.example";
+  const scope = relayPartition(communityOrigin, viewer);
+  const current: OpenTarget = { version: 1, kind: "home" };
+  const open = vi.fn(async () => ({ status: "opened" as const }));
+  const cachedAlpha: ChannelSummary = {
+    id: "alpha",
+    name: "alpha",
+    channelType: "stream",
+    cached: true,
+  };
+  const cachedBeta: ChannelSummary = {
+    id: "beta",
+    name: "beta",
+    channelType: "stream",
+    cached: true,
+  };
+  const host: SidebarCardConversationHost = {
+    ...conversationHostFixture([cachedAlpha, cachedBeta]),
+    menuItems: () => [
+      <MenuItem key="native" onClick={() => {}}>
+        Native action
+      </MenuItem>,
+    ],
+  };
+  const entry: RegisteredSidebarCard = {
+    id: "cached-deep-links",
+    title: "Cached queue",
+    component: ({ Row }) => (
+      <>
+        <Row
+          key="deep"
+          conversation={{
+            channelId: "alpha",
+            open: { threadRootId: "root-1" },
+            claim: true,
+          }}
+        />
+        <Row
+          key="plain"
+          conversation={{
+            channelId: "beta",
+            claim: true,
+          }}
+        />
+      </>
+    ),
+    key: "fixture/cached-deep-links",
+    pluginId: "fixture",
+    revision: "one",
+  };
+
+  render(
+    <nav aria-label="Subscribed channels">
+      <ChannelSidebarDnd
+        writable={false}
+        onMove={() => {}}
+        onReorder={() => {}}
+        overlay={() => null}
+      >
+        <SidebarCard
+          entry={entry}
+          registry={{ snapshot: () => [entry] }}
+          scope={scope}
+          navigator={navigatorAt(current, open)}
+          target={current}
+          open
+          onToggle={() => {}}
+          groupIndex={0}
+          reorderable={false}
+          move={{}}
+          conversationHost={host}
+        />
+      </ChannelSidebarDnd>
+    </nav>,
+  );
+
+  // Plain cached row withholds its host menu; deep-linked cached row keeps
+  // Open channel without exposing native mutation items.
+  expect(screen.queryByRole("button", { name: "Actions for beta" })).toBeNull();
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Actions for alpha" }));
+  expect(screen.queryByRole("menuitem", { name: "Native action" })).toBeNull();
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Open channel" }),
+  );
+  expect(open).toHaveBeenCalledWith({
+    version: 1,
+    kind: "conversation",
+    channelId: "alpha",
+    scope: { communityOrigin, viewer },
+  });
+});
+
+it("keeps the error fallback disclosure collapsible for a headerless card", async () => {
+  const viewer = "a".repeat(64);
+  const communityOrigin = "https://relay.example";
+  const scope = relayPartition(communityOrigin, viewer);
+  const current: OpenTarget = { version: 1, kind: "home" };
+  const entry: RegisteredSidebarCard = {
+    id: "headerless-boom",
+    title: "Headerless card",
+    header: false,
+    component: () => {
+      throw new Error("boom");
+    },
+    key: "fixture/headerless-boom",
+    pluginId: "fixture",
+    revision: "one",
+  };
+
+  function ControlledCard() {
+    const [open, setOpen] = useState(true);
+    return (
+      <nav aria-label="Subscribed channels">
+        <ChannelSidebarDnd
+          writable={false}
+          onMove={() => {}}
+          onReorder={() => {}}
+          overlay={() => null}
+        >
+          <SidebarCard
+            entry={entry}
+            registry={{ snapshot: () => [entry] }}
+            scope={scope}
+            navigator={navigatorAt(
+              current,
+              vi.fn(async () => ({ status: "opened" as const })),
+            )}
+            target={current}
+            open={open}
+            onToggle={setOpen}
+            groupIndex={0}
+            reorderable={false}
+            move={{}}
+          />
+        </ChannelSidebarDnd>
+      </nav>
+    );
+  }
+
+  const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const user = userEvent.setup();
+    render(<ControlledCard />);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Headerless card is unavailable",
+    );
+    const details = document.querySelector<HTMLDetailsElement>(
+      '[data-sidebar-section="plugin:fixture/headerless-boom"] details',
+    );
+    expect(details?.open).toBe(true);
+
+    const summary = details?.querySelector<HTMLElement>("summary");
+    if (!summary) throw new Error("expected fallback summary");
+    await user.click(summary);
+    expect(details?.open).toBe(false);
+  } finally {
+    consoleError.mockRestore();
+  }
+});

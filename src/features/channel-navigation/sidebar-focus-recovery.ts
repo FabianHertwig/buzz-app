@@ -58,6 +58,13 @@ export function recoverSidebarFocus(
   queueMicrotask(() => queueMicrotask(restoreFocus));
 }
 
+let recoveringSidebarFocus = 0;
+
+/** True while passive sidebar departure recovery is restoring focus. */
+export function isRecoveringSidebarFocus() {
+  return recoveringSidebarFocus > 0;
+}
+
 function focusFirst(
   candidates: Iterable<Candidate>,
   preventScroll: boolean,
@@ -70,7 +77,12 @@ function focusFirst(
       (accept && !accept(candidate))
     )
       continue;
-    candidate.focus({ preventScroll });
+    recoveringSidebarFocus += 1;
+    try {
+      candidate.focus({ preventScroll });
+    } finally {
+      recoveringSidebarFocus -= 1;
+    }
     if (candidate.ownerDocument.activeElement === candidate) return true;
   }
   return false;

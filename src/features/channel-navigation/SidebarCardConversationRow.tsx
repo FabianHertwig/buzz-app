@@ -108,6 +108,7 @@ export type SidebarCardConversationHost = Readonly<{
     },
   ) => readonly ReactNode[];
   claimConversation?: ClaimConversation | undefined;
+  flushClaims?: (() => void) | undefined;
 }>;
 
 const MAX_ROW_ACTIONS = 4;
@@ -668,6 +669,15 @@ export function SidebarCardConversationRow({
     };
   }, [shouldClaim, host.claimConversation, channel.id]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: mirror claim layout effect deps so channel.id swaps flush synchronously
+  useEffect(() => {
+    if (!shouldClaim || !host.flushClaims) return;
+    host.flushClaims();
+    return () => {
+      host.flushClaims?.();
+    };
+  }, [shouldClaim, host.flushClaims, channel.id]);
+
   useLayoutEffect(() => {
     const row = root.current;
     const body = row?.closest<HTMLElement>("[data-contribution-body]");
@@ -693,9 +703,11 @@ export function SidebarCardConversationRow({
   const dmAgents = host.dmAgents.get(channel.id);
   const presence = usePresenceStatus(peer ? session.presence : undefined, peer);
   const actions = validRowActions(conversation.actions);
+  const hasOpenChannelAction =
+    !isThreadRow && !!deepLink && !!wholeChannelTarget;
   const hasHostMenu =
-    !channel.cached &&
-    (isThreadRow || !!host.menuItems || (!!deepLink && !!wholeChannelTarget));
+    hasOpenChannelAction ||
+    (!channel.cached && (isThreadRow || !!host.menuItems));
   const trailingActionCount = actions.length + (hasHostMenu ? 1 : 0);
 
   if (renaming) {
@@ -783,16 +795,17 @@ export function SidebarCardConversationRow({
         ...statusItems,
       ];
     }
-    const nativeItems =
-      host.menuItems?.(channel, {
-        onRename: canRename
-          ? () => {
-              close(() => false);
-              if (active()) setRenaming(true);
-            }
-          : undefined,
-        surface,
-      }) ?? [];
+    const nativeItems = channel.cached
+      ? []
+      : (host.menuItems?.(channel, {
+          onRename: canRename
+            ? () => {
+                close(() => false);
+                if (active()) setRenaming(true);
+              }
+            : undefined,
+          surface,
+        }) ?? []);
     if (!deepLink || !wholeChannelTarget)
       return [...nativeItems, ...statusItems];
     return [

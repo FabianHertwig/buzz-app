@@ -4978,6 +4978,16 @@ it("keeps unembedded top-level workspace headings in Solo card move order when a
 });
 
 it("omits claimed Solo chats from composed Solo workspaces and holds a single unclaimed chat past SOLO_CHAT_CAP until focus leaves", async () => {
+  vi.stubGlobal("matchMedia", () => ({
+    matches: false,
+    media: "",
+    onchange: null,
+    addListener: () => {},
+    removeListener: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false,
+  }));
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -5059,6 +5069,23 @@ it("omits claimed Solo chats from composed Solo workspaces and holds a single un
       cached: true,
     }),
   );
+  Object.assign(h.session, {
+    channelDetails: {
+      available: true,
+      snapshot: () => undefined,
+      subscribe: () => () => {},
+      load: vi.fn(async () => ({
+        channelId: "ws-chat",
+        name: "Workspace chat",
+        description: "",
+        visibility: "private",
+        labels: ["buzz.solo"],
+        canEdit: true,
+        version: "one",
+      })),
+      save: async () => ({ status: "saved" }),
+    },
+  });
   h.roster(
     [
       {
@@ -5068,7 +5095,6 @@ it("omits claimed Solo chats from composed Solo workspaces and holds a single un
         creator: h.session.viewer,
         labels: ["buzz.solo"],
         updatedAt: 2000,
-        cached: true,
       },
       ...ordinaryChats,
     ],
@@ -5152,4 +5178,27 @@ it("omits claimed Solo chats from composed Solo workspaces and holds a single un
     for (const listener of claimListeners) listener();
   });
   expect(embeddedRow("ws-chat")).not.toBeNull();
+
+  // Claiming a composed Solo workspace chat mid-rename keeps the editor mounted
+  // with unsaved text until the user cancels.
+  const user = userEvent.setup();
+  const wsChatRow = embeddedRow("ws-chat");
+  assert(wsChatRow);
+  await user.dblClick(wsChatRow);
+  const renameInput = await screen.findByRole("textbox", { name: "Chat name" });
+  await waitFor(() => expect(renameInput).not.toHaveAttribute("readonly"));
+  await user.clear(renameInput);
+  await user.type(renameInput, "Unsaved edit");
+  act(() => {
+    claimedIds = ["ws-chat"];
+    for (const listener of claimListeners) listener();
+  });
+  expect(screen.getByRole("textbox", { name: "Chat name" })).toHaveValue(
+    "Unsaved edit",
+  );
+  await user.keyboard("{Escape}");
+  await waitFor(() => {
+    expect(screen.queryByRole("textbox", { name: "Chat name" })).toBeNull();
+    expect(embeddedRow("ws-chat")).toBeNull();
+  });
 });

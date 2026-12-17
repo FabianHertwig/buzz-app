@@ -234,7 +234,8 @@ export function SidebarCard({
     "state" in entry ? entry.state : undefined,
   );
   const collapsible = !("collapsible" in entry && entry.collapsible === false);
-  const effectiveOpen = entry.header === false || !collapsible ? true : open;
+  const titledOpen = !collapsible ? true : open;
+  const effectiveOpen = entry.header === false ? true : titledOpen;
   const cardOpenRef = useRef(effectiveOpen);
   cardOpenRef.current = effectiveOpen;
   const inFallbackRef = useRef(false);
@@ -261,7 +262,7 @@ export function SidebarCard({
   const titled = {
     ...place,
     accepts: [],
-    open: effectiveOpen,
+    open: titledOpen,
     collapsible,
     headerMetadata: cardState.metadata,
     onToggle,

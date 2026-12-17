@@ -6877,3 +6877,324 @@ it("does not hold rows when multiple conversations unclaim at once, on card erro
     preferences.dispose();
   }
 });
+
+it("reconciles claims once per commit so inline row wrappers do not loop and sibling key changes preserve an active unclaim hold", async () => {
+  const saved = {
+    sections: [{ id: "work", name: "Work", icon: "💼", order: 0 }],
+    assignments: { alpha: "work", beta: "work", gamma: "work" },
+    filters: { "section:work": "unreads" as const },
+    starred: [],
+    muted: [],
+  };
+  const preferences = createSidebarPreferencesStore({
+    read: async () => saved,
+    available: true,
+    write: async () => saved,
+    writeStar: async () => [],
+  });
+  await preferences.queries.ensure();
+  let state = { claimed: ["beta", "gamma"] as readonly string[], gammaKey: 1 };
+  const listeners = new Set<() => void>();
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  const card: RegisteredSidebarCard = {
+    id: "queue",
+    title: "Review queue",
+    component: ({ Row }) => {
+      const snap = useSyncExternalStore(subscribe, () => state);
+      // Inline component definition remounts claiming rows on every body render.
+      const InlineRow = ({ id }: { id: string }) => (
+        <Row conversation={{ channelId: id, claim: true }} />
+      );
+      return (
+        <>
+          {snap.claimed.map((id) => (
+            <InlineRow
+              key={id === "gamma" ? `gamma-${snap.gammaKey}` : id}
+              id={id}
+            />
+          ))}
+        </>
+      );
+    },
+    key: "fixture/queue",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const cards = [card];
+  const sidebarSections: SidebarSections = {
+    version: 1,
+    conversationRows: true,
+    cardLifecycle: true,
+    conversationClaiming: true,
+    snapshot: () => cards,
+    subscribe: () => () => {},
+    register: () => {},
+    registerCard: () => {},
+  };
+
+  const h = fixture(
+    preferences.queries,
+    "ready",
+    [
+      { id: "alpha", name: "alpha", channelType: "stream" },
+      { id: "beta", name: "beta", channelType: "stream" },
+      { id: "gamma", name: "gamma", channelType: "stream" },
+    ],
+    sidebarSections,
+  );
+  try {
+    render(h.view("alpha"));
+    await screen.findByText("Review queue");
+
+    const workRow = (id: string) =>
+      document.querySelector<HTMLButtonElement>(
+        `[data-sidebar-section="group:work"] button[data-channel-id="${id}"]`,
+      );
+    expect(workRow("beta")).toBeNull();
+    expect(workRow("gamma")).toBeNull();
+
+    // Unclaim beta alone so it is held in the Unreads-filtered Work card, then
+    // focus it and remount sibling gamma via a key change in one commit.
+    act(() => {
+      state = { claimed: ["gamma"], gammaKey: 1 };
+      for (const listener of listeners) listener();
+    });
+    const heldBeta = workRow("beta");
+    expect(heldBeta).not.toBeNull();
+    expect(heldBeta?.closest("[data-card-held]")).not.toBeNull();
+    if (!heldBeta) throw new Error("expected held beta row");
+    act(() => heldBeta.focus());
+
+    act(() => {
+      state = { claimed: ["gamma"], gammaKey: 2 };
+      for (const listener of listeners) listener();
+    });
+    expect(workRow("gamma")).toBeNull();
+    expect(workRow("beta")?.closest("[data-card-held]")).not.toBeNull();
+  } finally {
+    preferences.dispose();
+  }
+});
+
+it("preserves the unclaim hold when a keyboard row action removes a focused row and passive recovery focuses its neighbor", async () => {
+  const saved = {
+    sections: [{ id: "work", name: "Work", icon: "💼", order: 0 }],
+    assignments: { alpha: "work", beta: "work", gamma: "work" },
+    filters: { "section:work": "unreads" as const },
+    starred: [],
+    muted: [],
+  };
+  const preferences = createSidebarPreferencesStore({
+    read: async () => saved,
+    available: true,
+    write: async () => saved,
+    writeStar: async () => [],
+  });
+  await preferences.queries.ensure();
+  let claimed: readonly string[] = ["beta", "gamma"];
+  const listeners = new Set<() => void>();
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  const removeRow = (id: string) => {
+    claimed = claimed.filter((item) => item !== id);
+    for (const listener of listeners) listener();
+  };
+  const card: RegisteredSidebarCard = {
+    id: "queue",
+    title: "Review queue",
+    component: ({ Row }) => {
+      const ids = useSyncExternalStore(subscribe, () => claimed);
+      return (
+        <>
+          {ids.map((id) => (
+            <Row
+              key={id}
+              conversation={{
+                channelId: id,
+                claim: true,
+                actions: [
+                  {
+                    id: "resolve",
+                    label: `Resolve ${id}`,
+                    icon: <span aria-hidden="true">✓</span>,
+                    onSelect: () => removeRow(id),
+                  },
+                ],
+              }}
+            />
+          ))}
+        </>
+      );
+    },
+    key: "fixture/queue",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const cards = [card];
+  const sidebarSections: SidebarSections = {
+    version: 1,
+    conversationRows: true,
+    cardLifecycle: true,
+    conversationClaiming: true,
+    snapshot: () => cards,
+    subscribe: () => () => {},
+    register: () => {},
+    registerCard: () => {},
+  };
+
+  const h = fixture(
+    preferences.queries,
+    "ready",
+    [
+      { id: "alpha", name: "alpha", channelType: "stream" },
+      { id: "beta", name: "beta", channelType: "stream" },
+      { id: "gamma", name: "gamma", channelType: "stream" },
+    ],
+    sidebarSections,
+  );
+  try {
+    const user = userEvent.setup();
+    render(h.view("alpha"));
+    await screen.findByText("Review queue");
+
+    const workRow = (id: string) =>
+      document.querySelector<HTMLButtonElement>(
+        `[data-sidebar-section="group:work"] button[data-channel-id="${id}"]`,
+      );
+    const cardRow = (id: string) =>
+      document.querySelector<HTMLButtonElement>(
+        `[data-sidebar-section="plugin:fixture/queue"] button[data-sidebar-channel-id="${id}"]`,
+      );
+    expect(workRow("beta")).toBeNull();
+
+    // Trigger beta's inline row action via keyboard while focused; departure
+    // recovery moves focus to neighbor gamma without cancelling beta's hold.
+    const resolveBeta = screen.getByRole("button", { name: "Resolve beta" });
+    act(() => resolveBeta.focus());
+    await user.keyboard("{Enter}");
+
+    await waitFor(() => {
+      expect(document.activeElement).toBe(cardRow("gamma"));
+    });
+    expect(workRow("beta")).not.toBeNull();
+    expect(workRow("beta")?.closest("[data-card-held]")).not.toBeNull();
+
+    // The user's next focus move releases the hold so the Unreads filter folds beta.
+    const alphaRow = workRow("alpha");
+    if (!alphaRow) throw new Error("expected alpha row");
+    act(() => alphaRow.focus());
+    await waitFor(() => expect(workRow("beta")).toBeNull());
+  } finally {
+    preferences.dispose();
+  }
+});
+
+it("keeps an active Solo chat rename editor mounted if a card claims the chat mid-edit", async () => {
+  vi.stubGlobal("matchMedia", () => ({
+    matches: false,
+    media: "",
+    onchange: null,
+    addListener: () => {},
+    removeListener: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false,
+  }));
+  let claimed: readonly string[] = [];
+  const listeners = new Set<() => void>();
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  const card: RegisteredSidebarCard = {
+    id: "queue",
+    title: "Review queue",
+    component: ({ Row }) => {
+      const ids = useSyncExternalStore(subscribe, () => claimed);
+      return (
+        <>
+          {ids.map((id) => (
+            <Row key={id} conversation={{ channelId: id, claim: true }} />
+          ))}
+        </>
+      );
+    },
+    key: "fixture/queue",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const cards = [card];
+  const sidebarSections: SidebarSections = {
+    version: 1,
+    conversationRows: true,
+    cardLifecycle: true,
+    conversationClaiming: true,
+    snapshot: () => cards,
+    subscribe: () => () => {},
+    register: () => {},
+    registerCard: () => {},
+  };
+  const h = fixture(
+    undefined,
+    "ready",
+    [
+      { id: "solo-1", name: "First chat", channelType: "solo" },
+      { id: "solo-2", name: "Second chat", channelType: "solo" },
+    ],
+    sidebarSections,
+  );
+  Object.assign(h.session, {
+    channelDetails: {
+      available: true,
+      snapshot: () => undefined,
+      subscribe: () => () => {},
+      load: vi.fn(async () => ({
+        channelId: "solo-1",
+        name: "First chat",
+        description: "",
+        visibility: "private",
+        labels: ["buzz.solo"],
+        canEdit: true,
+        version: "one",
+      })),
+      save: async () => ({ status: "saved" }),
+    },
+  });
+
+  const user = userEvent.setup();
+  render(h.view("solo-2"));
+  await screen.findByText("Review queue");
+
+  const soloRow = (id: string) =>
+    document.querySelector<HTMLButtonElement>(
+      `[data-sidebar-section="solo"] button[data-channel-id="${id}"]`,
+    );
+  const firstRow = soloRow("solo-1");
+  if (!firstRow) throw new Error("expected solo-1 row");
+  await user.dblClick(firstRow);
+  const input = await screen.findByRole("textbox", { name: "Chat name" });
+  await waitFor(() => expect(input).not.toHaveAttribute("readonly"));
+  await user.clear(input);
+  await user.type(input, "Draft title");
+
+  // Claiming solo-1 mid-edit keeps the mounted rename editor and unsaved text.
+  act(() => {
+    claimed = ["solo-1"];
+    for (const listener of listeners) listener();
+  });
+  expect(screen.getByRole("textbox", { name: "Chat name" })).toHaveValue(
+    "Draft title",
+  );
+
+  // Cancelling the edit hides the claimed built-in row.
+  await user.keyboard("{Escape}");
+  await waitFor(() => {
+    expect(screen.queryByRole("textbox", { name: "Chat name" })).toBeNull();
+    expect(soloRow("solo-1")).toBeNull();
+  });
+});

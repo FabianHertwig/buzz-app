@@ -249,10 +249,7 @@ export function SoloWorkspaces({
   const claimed = workspaceComposition?.claimedChannelIds;
   const heldUnclaimedId = workspaceComposition?.heldUnclaimedId;
   const [renaming, setRenaming] = useState<string>();
-  if (
-    renaming &&
-    !chats.some((chat) => chat.id === renaming && !claimed?.has(chat.id))
-  )
+  if (renaming && !chats.some((chat) => chat.id === renaming))
     setRenaming(undefined);
   const [deleting, setDeleting] = useState<string>();
   const [projectError, setProjectError] = useState("");
@@ -358,7 +355,9 @@ export function SoloWorkspaces({
         ...group,
         allRows,
         rows: claimed?.size
-          ? allRows.filter((item) => !claimed.has(item.id))
+          ? allRows.filter(
+              (item) => !claimed.has(item.id) || item.id === renaming,
+            )
           : allRows,
       };
     }),
@@ -372,7 +371,9 @@ export function SoloWorkspaces({
         name: "Chats",
         allRows,
         rows: claimed?.size
-          ? allRows.filter((item) => !claimed.has(item.id))
+          ? allRows.filter(
+              (item) => !claimed.has(item.id) || item.id === renaming,
+            )
           : allRows,
       };
     })(),
