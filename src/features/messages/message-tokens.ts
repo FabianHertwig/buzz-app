@@ -194,6 +194,26 @@ export function readMessageTokens(event: {
   }
 }
 
+/** Whether a message's current chips carry plugin items, which an edit that
+ * keeps only its text would drop for every reader. */
+export function carriesChipItems(
+  chips:
+    | {
+        content: string;
+        tags: readonly (readonly string[])[];
+      }
+    | undefined,
+) {
+  if (!chips) return false;
+  try {
+    return readMessageTokens(chips).some(
+      (token) => token.kind === "plugin" && !!token.items?.length,
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** The chips a draft's message signs. */
 export function draftTokens(draft: Pick<MentionDraft, "document">) {
   return composerChips(readComposerSnapshot(draft.document)).map(

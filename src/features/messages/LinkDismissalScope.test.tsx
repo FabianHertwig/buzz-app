@@ -4,6 +4,7 @@ import { bytesToHex } from "nostr-tools/utils";
 import { afterEach, assert, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { messageTokenTags, tokensTextDigest } from "./message-tokens";
 import { useSyncExternalStore, type ComponentProps } from "react";
 import { ConversationPresentation } from "../conversation/ConversationPresentation";
 import type { LinkPreviewProps, LinkRenderer } from "../conversation/contracts";
@@ -101,6 +102,7 @@ async function fixture(
   count = 1,
   text = content,
   mention?: { key: Key; name: string },
+  tags: (text: string) => string[][] = () => [],
 ) {
   vi.stubGlobal(
     "ResizeObserver",
@@ -117,13 +119,10 @@ async function fixture(
   const writer = author === "viewer" ? viewer : agent;
   const authorKey = author === "stranger" ? stranger : writer;
   const originals = Array.from({ length: count }, (_, index) =>
-    message(
-      authorKey,
-      "room",
-      text,
-      1700000000 + index,
-      mention ? [["p", mention.key.pubkey]] : [],
-    ),
+    message(authorKey, "room", text, 1700000000 + index, [
+      ...(mention ? [["p", mention.key.pubkey]] : []),
+      ...tags(text),
+    ]),
   );
   const original = originals[0];
   assert.exists(original);
@@ -303,6 +302,37 @@ it("lets an author dismiss each of their own links, one at a time", async () => 
   });
   await waitFor(() => expect(h.published).toHaveLength(1));
   expect(edited(h.published[0])).toBe(`See <${url}> and ${url}`);
+});
+
+it("offers no dismissal on a message whose chips carry items", async () => {
+  const plan = {
+    kind: "plugin" as const,
+    id: "plan",
+    label: "Plan",
+    owner: "example/plans",
+    items: [{ id: "i", text: "Ship it" }],
+  };
+  const chips = (items: boolean) => (text: string) => [
+    ...messageTokenTags([items ? plan : { ...plan, items: [] }]),
+    ["buzz-tokens-text", tokensTextDigest(text)],
+  ];
+  // A chip with nothing to lose still lets the link be dismissed.
+  const bare = await fixture(
+    "viewer",
+    "none",
+    1,
+    content,
+    undefined,
+    chips(false),
+  );
+  await waitFor(() =>
+    expect(bare.dismissals().some((dismiss) => !!dismiss)).toBe(true),
+  );
+  cleanup();
+  const h = await fixture("viewer", "none", 1, content, undefined, chips(true));
+  await h.settled();
+  expect(faces.length).toBeGreaterThan(0);
+  expect(h.dismissals().every((dismiss) => dismiss === undefined)).toBe(true);
 });
 
 it("lets the verified owner of an agent dismiss its links", async () => {

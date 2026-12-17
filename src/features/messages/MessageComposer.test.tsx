@@ -65,6 +65,7 @@ import type { Contribution } from "../../plugins/contributions";
 import type {
   ComposerAccessory,
   ComposerAccessoryProps,
+  ComposerChip,
   ComposerCompletion,
   ComposerCompletionProps,
   ComposerTool,
@@ -25900,6 +25901,68 @@ function mountAccessory(component: ComponentType<ComposerAccessoryProps>) {
   });
   return h;
 }
+
+it("signs and stores only each plugin item's id and text", async () => {
+  let chips: ComposerAccessoryProps["chips"];
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  const accessories: readonly Contribution<ComposerAccessory>[] = [
+    {
+      id: "fixture",
+      key: "test/fixture",
+      pluginId: "test",
+      revision: "1",
+      title: "Fixture",
+      component: (props: ComposerAccessoryProps) => {
+        chips = props.chips;
+        return null;
+      },
+      chip: {},
+    },
+  ];
+  const h = mount();
+  h.retarget({
+    extensions: {
+      tools: none,
+      inline: none,
+      completions: none,
+      accessories: { snapshot: () => accessories, subscribe: () => () => {} },
+    },
+  });
+  h.fill("See ");
+  const leaky = (text: string) =>
+    [{ id: "c", text, privateNote: "mine only" }] as unknown as NonNullable<
+      ComposerChip["items"]
+    >;
+  act(() => {
+    expect(chips?.insert({ id: "a", label: "Plan", items: leaky("one") })).toBe(
+      true,
+    );
+  });
+  act(() => {
+    expect(chips?.update({ id: "a", label: "Plan", items: leaky("two") })).toBe(
+      true,
+    );
+  });
+  // Saved drafts and queued rows store the editor's chips.
+  await waitFor(() =>
+    expect(JSON.stringify(readView("scope", "draft:channel", null))).toContain(
+      '"text":"two"',
+    ),
+  );
+  expect(
+    JSON.stringify(readView("scope", "draft:channel", null)),
+  ).not.toContain("privateNote");
+  let signed: string[][] = [];
+  h.messages.send.mockImplementation((_to, content) => {
+    signed = signedMessageTokenTags(content);
+    return "channel-id";
+  });
+  h.submit();
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledTimes(1));
+  expect(signed[0]?.[1]).toContain('"text":"two"');
+  expect(JSON.stringify(signed)).not.toContain("privateNote");
+});
 
 it("offers no scheduling for a draft with plugin chips, and says why", async () => {
   let chips: ComposerAccessoryProps["chips"];
