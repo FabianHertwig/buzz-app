@@ -15028,6 +15028,47 @@ describe("a turn closing or reloading the app stopped", () => {
     }
   });
 
+  it("recovers the opener when startup fails before routing a quiet request", async () => {
+    const app = await setup({ identities: [echo], invocationRouting: true });
+    const root = "a".repeat(64);
+    const owned = (id: string, parent: string, tags: string[][] = []) => {
+      const row = {
+        ...event(id, {
+          tags: [
+            ["h", channel],
+            ["p", bot],
+            ["e", root, "", "root"],
+            ["e", parent, "", "reply"],
+            ...tags,
+          ],
+        }),
+        pubkey: viewer,
+      };
+      proven.add(row);
+      return row;
+    };
+    const ask = owned("b".repeat(64), root, [
+      ["buzz:subthread-audience", "agents", "participants"],
+    ]);
+    const follow = owned("c".repeat(64), ask.id);
+    app.native.query.mockImplementation(async (_, filters) =>
+      (filters as { ids?: string[] }[])[0]?.ids?.includes(ask.id) ? [ask] : [],
+    );
+    app.run.mockRejectedValueOnce(new Error("harness failed to start"));
+    app.emit({ events: [ask], channelId: channel });
+    await vi.waitFor(() => expect(app.run).toHaveBeenCalledOnce());
+    await settle();
+    const routed = vi.fn();
+    app.run.mockImplementationOnce(async ({ routeConversation }) => {
+      const source = { channelId: channel, root };
+      routed(await routeConversation?.({ source, conversation: source }));
+    });
+    app.emit({ events: [follow], channelId: channel });
+    await vi.waitFor(() =>
+      expect(routed).toHaveBeenCalledWith({ root, parent: ask.id }),
+    );
+  });
+
   it("keeps a root mention's startup context out of other requests in the same channel session", async () => {
     const app = await setup({ identities: [echo], invocationRouting: true });
     const asOwner = (event: RelayEvent) => {

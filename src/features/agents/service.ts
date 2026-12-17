@@ -1293,6 +1293,13 @@ export class AgentsService extends Service implements Agents {
         this.mentionPlacements.place(agent.key, channel, event, signal),
       mentionContext: (agent, channel, event) =>
         this.contextForMention(agent, channel, event),
+      rememberQuietRequest: (agent, channel, event) =>
+        this.sessionAdmissions.rememberQuietRequest(
+          agent.key,
+          agent.owner,
+          channel,
+          event,
+        ),
       routeConversation: (
         agent,
         type,

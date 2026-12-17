@@ -216,6 +216,17 @@ const routeConversationKey = (
   JSON.stringify(source.root ?? null) +
   "]";
 
+const requestKey = (
+  agent: AgentKey,
+  channel: string,
+  root: string,
+  id: string,
+) =>
+  SESSION_ADMISSION_PREFIX +
+  JSON.stringify(["quiet-request", agent, channel, root, id]);
+const routeKey = (agent: AgentKey, harness: string, id: string) =>
+  SESSION_ADMISSION_PREFIX + JSON.stringify(["route", agent, harness, id]);
+
 function quietRoute(text: string | null, root: string, parent: string) {
   if (!text) return;
   const saved = parse<{ quiet?: boolean }>(text);
@@ -288,9 +299,13 @@ export function createSessionAdmissions(
   ) {
     if (!ancestor || !verifiedInvocation(input)) return;
     let parent = threadReference(event)?.parentId;
+    if (!parent || parent === rootId) return;
+    const requested = (id: string) =>
+      storage.get(
+        requestKey(input.agent, input.source.channelId, rootId, id),
+      ) !== null;
     if (
-      !parent ||
-      parent === rootId ||
+      !requested(parent) &&
       !quietBranches(input.agent, input.source.channelId, rootId)
     )
       return;
@@ -336,14 +351,19 @@ export function createSessionAdmissions(
             root: parent,
           }),
         );
+        if (saved !== null) return quietRoute(saved, rootId, parent);
         if (
-          saved === null &&
           quietBranches(input.agent, input.source.channelId, rootId)?.has(
             parent,
           )
         )
           return { root: rootId, parent };
-        return quietRoute(saved, rootId, parent);
+        // A plugin may have placed the opener under a different parent.
+        if (!requested(parent)) return;
+        const placement = await storage.read(
+          routeKey(input.agent, input.harness, parent),
+        );
+        return placement === null ? { root: rootId, parent } : undefined;
       }
       parent = thread.parentId;
     }
@@ -351,6 +371,29 @@ export function createSessionAdmissions(
       throw new Error("The reply chain is too deep to identify the session.");
   }
   return {
+    // Startup can fail before a router runs. This hint permits a parent
+    // lookup, never controls or placement without verifying the signed row.
+    rememberQuietRequest(
+      agent: AgentKey,
+      owner: string,
+      channelId: string,
+      event: RelayEvent,
+    ) {
+      if (sessionBoundary(subthreadAudience(event)) !== "agents") return;
+      const root = threadReference(event)?.rootId;
+      if (
+        !root ||
+        !verifiedInvocation({
+          agent,
+          owner,
+          event,
+          source: { channelId, root },
+          invocationId: event.id,
+        })
+      )
+        return;
+      return storage.add(requestKey(agent, channelId, root, event.id), "1");
+    },
     controlSource(
       agent: AgentKey,
       harness: string,
@@ -462,14 +505,7 @@ export function createSessionAdmissions(
         throw new Error(
           "The invocation community is unavailable. Retry when it is connected.",
         );
-      const key =
-        SESSION_ADMISSION_PREFIX +
-        JSON.stringify([
-          "route",
-          input.agent,
-          input.harness,
-          input.invocationId,
-        ]);
+      const key = routeKey(input.agent, input.harness, input.invocationId);
       const saved = await storage.read(key);
       const ordinary =
         saved !== null && parse<InvocationSubthread | null>(saved) === null;

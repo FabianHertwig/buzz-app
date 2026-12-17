@@ -657,7 +657,14 @@ it("keeps plugin placement separate from host quiet sessions", async () => {
     ...quiet,
     ["buzz:invocation-intent", "1", agent],
   ]);
+  await routed.admissions.rememberQuietRequest(
+    agent,
+    owner.pubkey,
+    source.channelId,
+    marked.event,
+  );
   expect(await routed.admissions.route(marked)).toEqual(task);
+  expect(await host.admissions.route(turn(marked.event.id))).toBeUndefined();
   expect(await host.admissions.route(turn(plugin.event.id))).toBeUndefined();
   expect(
     host.admissions.controlSource(agent, ask.harness, source, plugin.event.id),

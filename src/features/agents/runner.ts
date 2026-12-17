@@ -821,6 +821,11 @@ export type RunnerHost = RunnerHandleHost & {
     channel: string,
     event: RelayEvent,
   ): string | undefined;
+  rememberQuietRequest?(
+    agent: Agent,
+    channel: string,
+    event: RelayEvent,
+  ): Promise<unknown> | undefined;
   routeConversation?(
     agent: Agent,
     type: RegisteredAgentType,
@@ -4892,6 +4897,16 @@ export class AgentRunners {
           })()));
       // A route's pick is the turn's, chosen as it starts.
       const pick = route ? {} : owned;
+      if (type.invocationRouting && trigger.type === "mention") {
+        const channel = job.channelId ?? channelOf(trigger.event);
+        const saving =
+          channel &&
+          this.host.rememberQuietRequest?.(agent, channel, trigger.event);
+        if (saving) {
+          await saving;
+          signal.throwIfAborted();
+        }
+      }
       const start = await this.host.start(agent);
       if (!start.ok) throw new Error(start.reason);
       const team = this.host.team(agent.key);
