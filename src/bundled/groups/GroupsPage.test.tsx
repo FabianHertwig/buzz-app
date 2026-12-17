@@ -317,6 +317,39 @@ it("lets a group's owner add and manage people", async () => {
   ).toBeVisible();
 });
 
+it("tells apart two members who show the same name, in each row and its menu", async () => {
+  const user = userEvent.setup();
+  const twin = keypair();
+  later.push(
+    ...roster(
+      design,
+      avery.pubkey,
+      [
+        [avery.pubkey, "owner"],
+        [priya.pubkey, "member"],
+        [twin.pubkey, "member"],
+      ],
+      Math.floor(Date.now() / 1000) + 60,
+    ),
+    profile(twin, { name: "Priya Raman" }),
+  );
+  setup(design);
+  expect(
+    await screen.findByRole("heading", { name: "Design reviews" }),
+  ).toBeVisible();
+  const options = await screen.findAllByRole("button", {
+    name: /^Options for Priya Raman \(npub…[a-z0-9]+\)$/,
+  });
+  expect(options).toHaveLength(2);
+  expect(
+    new Set(options.map((button) => button.getAttribute("aria-label"))).size,
+  ).toBe(2);
+  await user.click(options[0] as HTMLElement);
+  expect(
+    await screen.findByRole("menuitem", { name: "Make owner" }),
+  ).toBeVisible();
+});
+
 it("asks before removing someone, and removes them once confirmed", async () => {
   const user = userEvent.setup();
   setup(design);

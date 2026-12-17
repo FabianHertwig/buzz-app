@@ -73,7 +73,10 @@ import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
 import { SwitchPreferenceRow } from "../../shared/design-system/ui/SwitchPreferenceRow";
 import { Textarea } from "../../shared/design-system/ui/Textarea";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
-import { abbreviatedPublicKey } from "../../shared/identity/public-key";
+import {
+  abbreviatedPublicKey,
+  publicKeyLabels,
+} from "../../shared/identity/public-key";
 import styles from "./GroupsPage.module.css";
 
 /** The Groups page's address; a group's own view adds `{ group: <channel id> }`. */
@@ -670,11 +673,27 @@ function GroupDetail({
       void session.profiles.ensure(members, "background").catch(() => {});
   }, [session.profiles, members]);
   const label = useIdentityNames(session.names);
-  const nameOf = (pubkey: string) =>
+  const shownName = (pubkey: string) =>
     label(
       pubkey,
       profileMap.get(pubkey)?.name ?? abbreviatedPublicKey(pubkey) ?? pubkey,
     );
+  // Members who'd show the same name carry the shortest key suffix that tells
+  // them apart, in their row, menu and confirmations alike.
+  const sameNamed = new Map<string, string[]>();
+  for (const pubkey of members) {
+    const name = shownName(pubkey);
+    sameNamed.set(name, [...(sameNamed.get(name) ?? []), pubkey]);
+  }
+  const keyLabels = new Map<string, string>();
+  for (const keys of sameNamed.values())
+    if (keys.length > 1)
+      for (const [key, value] of publicKeyLabels(keys))
+        keyLabels.set(key, value);
+  const nameOf = (pubkey: string) => {
+    const suffix = keyLabels.get(pubkey.toLowerCase());
+    return suffix ? `${shownName(pubkey)} (${suffix})` : shownName(pubkey);
+  };
   const [adding, setAdding] = useState(false);
   const [confirming, setConfirming] = useState<Confirming>();
   const [query, setQuery] = useState("");
