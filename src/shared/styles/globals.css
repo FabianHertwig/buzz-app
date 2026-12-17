@@ -233,6 +233,11 @@
   .shell-menu-search:has(> [data-agent-ask]) {
     min-width: calc(3 * var(--space-6) + 2 * var(--space-1));
   }
+  /* Keep the Search label clear of the Ask button when plugins overflow. */
+  .shell-header:has(.shell-plugin-navigation)
+  .shell-menu-search:has(> [data-agent-ask]) {
+    min-width: 8rem;
+  }
   .shell-background .shell-menu-search > [data-search-trigger] {
     flex: 1;
     min-width: 0;

@@ -630,7 +630,7 @@ test("Search keeps the centered title bar layout without plugin controls", async
   await page.setViewportSize({ width: legacy.viewport, height: 900 });
   await expect
     .poll(async () => {
-      const bounds = await search.boundingBox();
+      const bounds = await page.locator(".shell-menu-search").boundingBox();
       return (
         bounds && {
           width: Math.abs(bounds.width - legacy.width) < 1,
@@ -665,21 +665,26 @@ test.describe("Plugin toolbar", () => {
       await expect(search.getByText("Search", { exact: true })).toBeVisible();
       await expect
         .poll(async () => {
-          const [toolbar, capsule] = await Promise.all([
+          const [toolbar, capsule, group] = await Promise.all([
             controls.boundingBox(),
             search.boundingBox(),
+            page.locator(".shell-menu-search").boundingBox(),
           ]);
-          if (!toolbar || !capsule) return null;
+          if (!toolbar || !capsule || !group) return null;
           const min = await search.evaluate((button) =>
             parseFloat(getComputedStyle(button.parentElement).minWidth),
           );
           return {
-            readable: capsule.width >= min,
+            readable:
+              group.width >= min &&
+              (await search.evaluate(
+                (button) => button.scrollWidth <= button.clientWidth,
+              )),
             firstRow:
               Math.abs(
                 toolbar.y + toolbar.height / 2 - capsule.y - capsule.height / 2,
               ) < 2,
-            clearOfControls: toolbar.x + toolbar.width <= capsule.x,
+            clearOfControls: toolbar.x + toolbar.width <= group.x,
           };
         })
         .toEqual({ readable: true, firstRow: true, clearOfControls: true });
