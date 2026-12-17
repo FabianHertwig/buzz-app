@@ -220,7 +220,7 @@ it("keeps message history stable while an agent starts and stops typing", () => 
   expect(renders).toBeGreaterThan(afterTrim);
 });
 
-it("only updates mounted activity rows in the channel that received a tool step", () => {
+it("renders an activity row again only when its channel's live state changes, without rebuilding message history", () => {
   const live = fixture();
   let generation: number | null = null;
   const activity = createAgentActivity(
@@ -267,34 +267,58 @@ it("only updates mounted activity rows in the channel that received a tool step"
     );
   };
   try {
-    receive("turn_started", "channel");
+    receive("turn_started", "channel", { triggeringEventIds: [root] });
     receive("turn_started", "other");
     live.update([
       { pubkey: agent, channelId: "channel" },
       { pubkey: agent, channelId: "other" },
     ]);
+    const rows = [
+      message(root, "person"),
+      message("update", agent, { audience: "agents", replyParentId: root }),
+    ];
+    const agents = new Set([agent]);
+    const history = renderHook(() =>
+      useActivityPresentation(rows, session.agentActivity, agents),
+    );
+    const working = history.result.current;
+    expect(working.groups[0]?.working).toBe(true);
     const here = mountRow("channel");
     const there = mountRow("other");
     expect(here.result.current).toBe(true);
     expect(there.result.current).toBe(true);
     const hereBefore = here.renders();
     const thereBefore = there.renders();
-    act(() =>
-      receive("acp_read", "channel", {
-        jsonrpc: "2.0",
-        method: "session/update",
-        params: {
-          update: {
-            sessionUpdate: "tool_call",
-            toolCallId: "read",
-            title: "Read",
-            kind: "read",
-            status: "in_progress",
+    for (let step = 0; step < 10; step++) {
+      act(() =>
+        receive("acp_read", "channel", {
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: `read-${step}`,
+              title: `Read file ${step + 1}`,
+              kind: "read",
+              status: "in_progress",
+            },
           },
-        },
-      }),
-    );
+        }),
+      );
+    }
+    expect(here.renders()).toBe(hereBefore);
+    expect(there.renders()).toBe(thereBefore);
+    history.rerender();
+    expect(history.result.current).toBe(working);
+    act(() => receive("turn_completed", "channel", { outcome: "failed" }));
+    expect(history.result.current.groups[0]?.working).toBe(false);
+    expect(history.result.current.groups[0]?.outcomes).toMatchObject([
+      { agent, state: "error" },
+    ]);
+    act(() => live.update([{ pubkey: agent, channelId: "other" }]));
+    expect(here.result.current).toBe(false);
     expect(here.renders()).toBeGreaterThan(hereBefore);
+    expect(there.result.current).toBe(true);
     expect(there.renders()).toBe(thereBefore);
   } finally {
     act(() => activity.dispose());

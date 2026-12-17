@@ -136,6 +136,20 @@ type Result = {
   moreError?: string;
 };
 
+/** Returns the single non-empty channel tag on a searchable message kind. */
+export function searchChannelId(
+  event: Pick<EventData, "kind" | "tags">,
+): string | undefined {
+  if (!SEARCH_KINDS.includes(event.kind)) return undefined;
+  let channelId: string | undefined;
+  for (const [name, value] of event.tags) {
+    if (name !== "h") continue;
+    if (channelId !== undefined || !value) return undefined;
+    channelId = value;
+  }
+  return channelId;
+}
+
 /** Converts a message event into a search row (`SearchMessage`): one of
  * `SEARCH_KINDS` in exactly one known, non-huddle channel, else undefined.
  * Relay hits and the device index share it. */
@@ -143,17 +157,10 @@ export function searchMessageFromEvent(
   session: RelaySession,
   event: EventData,
 ): SearchMessage | undefined {
-  const destinations = event.tags.filter(([name]) => name === "h");
-  const channelId = destinations[0]?.[1];
-  const channel = channelId && session.channels.get?.(channelId);
-  if (
-    !SEARCH_KINDS.includes(event.kind) ||
-    destinations.length !== 1 ||
-    !channelId ||
-    !channel ||
-    channel.huddle
-  )
-    return undefined;
+  const channelId = searchChannelId(event);
+  if (!channelId) return undefined;
+  const channel = session.channels.get?.(channelId);
+  if (!channel || channel.huddle) return undefined;
   // Search returns original indexed events, not an auxiliary edit fold.
   // Exact navigation owns current content/deletion checks when opened.
   const text = searchText(event);

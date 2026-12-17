@@ -30,6 +30,7 @@ export function AgentDeclineNotes({
   const subscribe = useChannelActivitySubscription(
     session.agentActivity,
     channelId,
+    "requests",
   );
   const read = () =>
     JSON.stringify(

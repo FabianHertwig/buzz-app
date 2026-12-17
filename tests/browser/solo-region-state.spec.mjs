@@ -135,7 +135,7 @@ test.describe("disabled plugin chat fallback", () => {
     const actions = page.getByRole("menu", { name: "Actions for Alpha" });
     await expect(actions).toBeVisible();
     await expect(
-      actions.getByRole("menuitem", { name: "Move to…", exact: true }),
+      actions.getByRole("menuitem", { name: "Move to", exact: true }),
     ).toHaveCount(0);
     await page.keyboard.press("Escape");
     await expect(actions).toBeHidden();

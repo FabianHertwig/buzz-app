@@ -19,7 +19,7 @@ const characters = Array.from(
   });
 
 /** An invitation, not an agent identity. Never plays videos or starts setup. */
-export function EmptyBestieAvatar({ compact = false }: { compact?: boolean }) {
+export function EmptyBestieAvatar() {
   const [index, setIndex] = useState(0);
   const container = useRef<HTMLSpanElement>(null);
   useEffect(() => {
@@ -43,11 +43,7 @@ export function EmptyBestieAvatar({ compact = false }: { compact?: boolean }) {
     };
   }, []);
   return (
-    <span
-      ref={container}
-      className={compact ? styles.compact : styles.portrait}
-      aria-hidden="true"
-    >
+    <span ref={container} className={styles.portrait} aria-hidden="true">
       <span key={index} className={styles.character}>
         <Avatar
           src={characters[index]?.preview}

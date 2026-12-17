@@ -7,8 +7,10 @@ import { profileTimeZone } from "../profiles/local-time";
 // Events are immutable; the directory refolds every retained profile per change.
 const projected = new WeakMap<EventData, Profile>();
 
-/** Display projection only; signed content stays intact. */
-function profileName(value: unknown): string | undefined {
+/** A profile name fit to display, trimmed; undefined when blank or when it
+ * holds line breaks or reordering controls. Display projection only; signed
+ * content stays intact. */
+export function profileName(value: unknown): string | undefined {
   if (typeof value !== "string") return;
   const name = value.trim();
   // Reordering and layout controls cannot be handled by collision comparison.

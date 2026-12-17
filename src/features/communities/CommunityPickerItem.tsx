@@ -34,7 +34,7 @@ import {
 } from "../../shared/design-system/ui/Menu";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import { communityDestination } from "./destination";
-import { communityName } from "./names";
+import { communityAddress } from "./names";
 import type { Membership } from "./service";
 import styles from "./Communities.module.css";
 import { writeClipboardText } from "../../shared/clipboard";
@@ -76,6 +76,7 @@ export function markAllRead(
 /** One picker row and its context menu. Selection stays with the picker. */
 export function CommunityPickerItem({
   membership,
+  label: name,
   index,
   move,
   icon,
@@ -91,6 +92,8 @@ export function CommunityPickerItem({
   onLeave,
 }: {
   membership: Membership;
+  /** The switcher's name for this row, settled against the other rows. */
+  label: string;
   /** Its place among the communities, for the side a drop lands on. */
   index: number;
   /** The keyboard path for a drag; absent when there is nothing to reorder. */
@@ -165,8 +168,9 @@ export function CommunityPickerItem({
     },
   });
   const notify = useToastNotification();
-  const name = communityName(membership);
   const origin = communityDestination(membership.id).url;
+  // The system tooltip spells out the address a cut-off row hides.
+  const address = communityAddress(membership.id);
   const scope = viewer ? { viewer, communityOrigin: origin } : undefined;
   /** Both entry points open here, so the roster refresh runs for each. */
   const openMenu = (anchor?: HTMLElement) => {
@@ -230,7 +234,7 @@ export function CommunityPickerItem({
             button.current = node;
           }}
           label={name}
-          title={`${name} — ${origin}`}
+          title={name === address ? address : `${name} — ${address}`}
           aria-label={`Switch to ${name}${unread ? unreadLabel(unread) : ""}`}
           aria-current={selected ? "true" : undefined}
           selected={selected}

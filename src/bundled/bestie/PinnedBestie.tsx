@@ -1,3 +1,4 @@
+import { bestieConversationTarget } from "./routes";
 import { useEffect, useState } from "react";
 import { AgentPortrait } from "../agents/AgentCard";
 import type { Navigation } from "../../features/navigation/controller";
@@ -47,13 +48,22 @@ export function PinnedBestie({
     scope.endsWith(`:${viewer}`);
   const choices = useAgentChoices(session, active, active);
   const known = choices.identities.find((choice) => choice.pubkey === saved);
-  const agent = active
-    ? choices.selectable.find((choice) => choice.pubkey === saved)
-    : undefined;
+  const pending =
+    !choices.error &&
+    (choices.pending ||
+      choices.archives.status === "idle" ||
+      choices.archives.status === "loading" ||
+      (choices.status !== "error" &&
+        (choices.status !== "ready" || !choices.complete)));
+  const agent =
+    active && !pending
+      ? choices.selectable.find((choice) => choice.pubkey === saved)
+      : undefined;
   const channels = useChannelRoster(session.channels);
   // Match promotion: incomplete discovery cannot strand a verified existing DM.
   // Only a selectable agent below may open a conversation that is missing.
   const channel =
+    !pending &&
     saved &&
     !choices.archives.archived.includes(saved) &&
     (agent || choices.status !== "ready" || !choices.complete)
@@ -109,10 +119,6 @@ export function PinnedBestie({
       />
     );
   } else if (!agent) {
-    const pending =
-      choices.pending ||
-      choices.archives.status === "idle" ||
-      choices.archives.status === "loading";
     content =
       pending && !choices.error ? (
         <LoadingRegion pending label="Loading your Bestie…">
@@ -262,7 +268,20 @@ function DirectMessage({
       channelId: channel.id,
     } as const;
     // Resolve this visit in place, so Back never lands on a redirect loop.
-    if (!navigation.resolve(target)) void navigator.open(target);
+    const routed =
+      navigation.target.kind === "page"
+        ? bestieConversationTarget(
+            navigation.target.route?.params,
+            target.scope,
+          )
+        : undefined;
+    const destination = routed?.channelId === channel.id ? routed : target;
+    if (
+      !navigation.resolve(destination) &&
+      !navigation.signal.aborted &&
+      navigator.snapshot().entry.id === navigation.entryId
+    )
+      void navigator.open(destination);
   }, [session, scope, channel, navigation, navigator]);
   if (error || attempt > 0)
     return (

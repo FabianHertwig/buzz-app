@@ -37,6 +37,7 @@ const entry = (
 function setup(plugins: AllPluginsEntry[]) {
   const props = {
     onOpen: vi.fn(),
+    onExplore: vi.fn(),
     onPinnedChange: vi.fn(),
     onPinnedOrderChange: vi.fn(),
   };
@@ -49,6 +50,22 @@ async function openPopover() {
   await user.click(screen.getByRole("button", { name: "All plugins" }));
   return { user, popup: await screen.findByRole("dialog") };
 }
+
+it("can explore plugins by keyboard with no plugin pages", async () => {
+  const { onExplore } = setup([]);
+  const user = userEvent.setup();
+  screen.getByRole("button", { name: "All plugins" }).focus();
+  await user.keyboard("{Enter}");
+  const explore = await screen.findByRole("button", {
+    name: "Explore plugins",
+  });
+  await waitFor(() => expect(explore).toHaveFocus());
+  await user.keyboard("{Enter}");
+  expect(onExplore).toHaveBeenCalledOnce();
+  await waitFor(() =>
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+  );
+});
 
 it("keeps pinned plugins in the person's order and sorts the rest A–Z", () => {
   const { pinned, rest } = arrangePlugins([

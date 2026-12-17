@@ -1,3 +1,4 @@
+import { viewerMember } from "../../features/relay/membership";
 import { useEffect, useSyncExternalStore } from "react";
 import type { RelaySession } from "../../features/relay/session";
 import { useListedChannel } from "../../features/relay/listed-channel";
@@ -63,7 +64,8 @@ export function useFirstAgentIntroduction(
       channel.cached ||
       channel.archived ||
       !session.viewer ||
-      !channel.members?.includes(session.viewer)
+      !scope.endsWith(`:${session.viewer}`) ||
+      !viewerMember(channel, session.viewer)
     )
       return;
     const others = [...new Set(channel.members)].filter(

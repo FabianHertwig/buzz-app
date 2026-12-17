@@ -11,6 +11,7 @@ import {
 } from "react";
 import { SidebarRightIcon, XIcon } from "../../shared/design-system/icons";
 import { behindModal } from "../../shared/design-system/overlayLayer";
+import { releaseAnimation } from "../../shared/design-system/releaseAnimation";
 import { DialogBarMaterial } from "../../shared/design-system/ui/DialogBarMaterial";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { TypingDots } from "../../shared/design-system/ui/TypingDots";
@@ -269,18 +270,27 @@ const sheetRest = {
 
 /** Opens from the composer's edge and folds back into it on close. Base UI
  * owns the unmount timing. */
-function useGrowth() {
+function useGrowth(mounted: boolean) {
   const last = useRef<{
     open: boolean;
     animation?: Animation;
   }>(undefined);
+  // The fold holds its last frame until the sheet leaves the document.
+  useLayoutEffect(() => {
+    if (!mounted) return;
+    return () => releaseAnimation(last.current?.animation);
+  }, [mounted]);
   return (element: HTMLElement, open: boolean, mounting = false) => {
-    if (mounting) last.current = undefined;
+    if (mounting) {
+      // A new surface replaces the old one, whose motion goes with it.
+      releaseAnimation(last.current?.animation);
+      last.current = undefined;
+    }
     const previous = last.current;
     if (previous?.open === open) return;
     const { clipPath, borderRadius, transform, opacity } =
       getComputedStyle(element);
-    previous?.animation?.cancel();
+    releaseAnimation(previous?.animation);
     last.current = { open };
     if (typeof element.animate !== "function" || immediate()) return;
     const easing = token(
@@ -757,7 +767,7 @@ export function ComposerSheet({
     if (activeElement === body || activeElement === openingTrigger)
       element.focus({ preventScroll: true });
   }, [readerKey, openingTrigger]);
-  const grow = useGrowth();
+  const grow = useGrowth(mounted);
   // Later changes reverse whatever motion is running.
   useLayoutEffect(() => {
     if (popup.current) grow(popup.current, open);

@@ -13,6 +13,7 @@ type ButtonVariant =
   | "destructive"
   | "outline"
   | "outline-subtle"
+  | "row-control"
   | "attention"
   | "glass"
   | "glass-ghost"

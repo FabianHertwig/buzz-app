@@ -1,5 +1,5 @@
 import { test, expect } from "./fixture.mjs";
-import { open, end, settle } from "./timeline.mjs";
+import { open, end, settle, virtuaIdle } from "./timeline.mjs";
 import { hoverMessage } from "./message-actions.mjs";
 import { generateSecretKey, getPublicKey, finalizeEvent } from "nostr-tools";
 
@@ -98,6 +98,15 @@ for (const inThread of [false, true]) {
         ),
       );
     };
+    // Each row element, tagged once: a remounted row is a new element.
+    const mountedRows = () =>
+      history.evaluate((el) =>
+        [...el.querySelectorAll("[data-message-id]")].map((row) => {
+          row.mountTag ??= crypto.randomUUID();
+          return [row.dataset.messageId, row.mountTag];
+        }),
+      );
+    const before = new Map(await mountedRows());
     publish(20002, "");
     const trigger = history.getByRole("button", {
       name: "Activity: Working agent working",
@@ -113,6 +122,14 @@ for (const inThread of [false, true]) {
       )
       .toBeLessThan(2);
     if (!inThread) {
+      // Following the cue is no reader scroll: rows already mounted keep
+      // their elements, and with them any selection or playing media.
+      await virtuaIdle(page, history);
+      expect(
+        (await mountedRows()).filter(
+          ([id, tag]) => before.has(id) && before.get(id) !== tag,
+        ),
+      ).toEqual([]);
       const tailHeight = await history
         .locator("[data-conversation-activity]")
         .evaluate((el) => el.getBoundingClientRect().height);
@@ -205,6 +222,9 @@ for (const inThread of [false, true]) {
         }),
       });
     await openAndCloseProfile(avatar(activityRow));
+    // Closing the profile changes the timeline width. Let its virtual rows
+    // finish measuring before targeting the history disclosure again.
+    await settle(page, history);
     await disclosure.click();
     await expect(collapse).toBeVisible();
   });

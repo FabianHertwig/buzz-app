@@ -651,7 +651,7 @@ function CommunitySearch({
   ) => {
     if (!current() || !connection.session.channels.get?.(channelId)) return;
     close(messageId ? undefined : channelId);
-    void services.navigation.open({
+    const target = {
       version: 1,
       kind: "conversation",
       scope,
@@ -661,7 +661,9 @@ function CommunitySearch({
       ...(messageId && threadRootId
         ? { threadRootId, messageLink: "thread" as const }
         : {}),
-    });
+    } as const;
+    if (messageId) void services.navigation.open(target, { focus: "composer" });
+    else void services.navigation.open(target);
   };
   const views =
     !scopedChannelId && !saved && connection.session.channels.readDirectory

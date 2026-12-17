@@ -2,6 +2,7 @@ import { createAgentWorkspaces } from "./agent-workspaces";
 import { connectExternalAgent } from "./external-bridge";
 import { MODEL_FIELDS, resolveModelRoute, routable } from "./model-routing";
 import { hasMember } from "../relay/membership";
+import { wakeGap } from "../relay/wake-gap";
 import { followUpQueue } from "../messages/follow-up-queue";
 import type {
   AgentModelSettingsContext,
@@ -91,7 +92,9 @@ import { PanelSubview } from "../panels/PanelSubview";
 import { AgentSaveButton } from "./AgentSaveButton";
 import { useOpenTranscript } from "./OpenedConversation";
 import { TranscriptPanel } from "./TranscriptPanel";
-import { isBundledOwner } from "../../plugins/provenance";
+import { isBundledOwner, isIssuedOwner } from "../../plugins/provenance";
+import { pluginInstalled } from "../../plugins/installation-status";
+import { pluginCallerLive } from "../../plugins/status";
 import {
   awaitRecommendation,
   candidatesFor,
@@ -122,6 +125,7 @@ import { nativeRelayInfo } from "../relay/native";
 import {
   AgentRunners,
   type Connection,
+  type GuardedWakeOutcome,
   type Revision,
   TIMEOUT_LIMIT_MS,
 } from "./runner";
@@ -133,10 +137,25 @@ import {
   type AgentHookContext,
   type AgentHookDispatchOptions,
 } from "./hooks";
-import { ownerReads, readyOwnerReads, type AgentReads } from "./reads";
+import { type AgentBinding, agentBinding, liveOf } from "./agent-binding";
+import { ownerReads, readyAgentReads, type AgentReads } from "./reads";
 import { type CancelTurnStatus, ControlUnanswered } from "./agent-control";
 import { AgentInbox } from "./inbox";
-import { createToolOperation, type AgentToolProvider } from "./tool-operation";
+import {
+  callAddedTool,
+  createToolOperation,
+  nativeToolClient,
+  type AgentToolProvider,
+} from "./tool-operation";
+import type { BuzzClient } from "../../buzz-mcp/client";
+import type { Reply } from "../../buzz-mcp/tools";
+import {
+  AgentMessageOutbox,
+  messageQueues,
+  readAgentMessageReceipt,
+  type AgentMessageDelivery,
+} from "./message-delivery";
+import { messageRoute } from "./message-delivery-intent";
 import {
   assignConversationFolder as assignFolder,
   ALREADY_STARTED,
@@ -159,7 +178,10 @@ import {
 import { pluginSection } from "../agent-harness/sections";
 import type { SectionChoices } from "../agent-harness/sections/choices";
 import { placeOf, replacedBy } from "../agent-harness/sections/compose";
-import type { InstructionSources } from "../agent-harness/instruction-blocks";
+import {
+  type InstructionSources,
+  readInstructionBlocks,
+} from "../agent-harness/instruction-blocks";
 import { worksElsewhere } from "../agent-harness/project";
 import { ownerChoices } from "./prompt-sections";
 // Agents: agents that are plugins from the start. A plugin registers an agent
@@ -178,7 +200,13 @@ import { ownerChoices } from "./prompt-sections";
 import { migrateAgentStorage } from "./migrate-storage";
 import { migrateWatchFilters } from "./migrate-filter";
 import { migrateWatchKeywords } from "./migrate-keywords";
-import { agentStorage, executionStorage, type AgentStore } from "./state";
+import {
+  agentPageRecovered,
+  agentStorage,
+  executionStorage,
+  type AgentStore,
+} from "./state";
+import { MentionListeners } from "./mention-listeners";
 import { Service, symbols, type Context } from "@deepseek-ai/cordis";
 import { npubEncode } from "nostr-tools/nip19";
 import { bytesToHex } from "nostr-tools/utils";
@@ -222,6 +250,7 @@ import {
 } from "../relay/events";
 import { relayPartition } from "../relay/partition";
 import { threadReference } from "../relay/thread-reference";
+import { reactionTarget } from "../relay/reaction-target";
 import { agentSender as classedAsAgent } from "../relay/quiet-agents";
 import {
   type ModelRouter,
@@ -233,11 +262,18 @@ import { channelTabs } from "../../bundled/channels/useChannelTabState";
 import type { RelayData } from "../relay/service";
 import type { RelaySession } from "../relay/session";
 import { replyInvocationIntents } from "../relay/messages";
+import {
+  addressesFallbackAgent,
+  folderFallbackAdmissions,
+  saveFolderFallback,
+  TurnFolderError,
+  type MissingFolderFallback,
+} from "./turn-folder-fallback";
 import { INVOCATION_INTENT_VERSION } from "../relay/contracts";
 import { parseSlug, type AttentionObject } from "./attention";
 import type { ClassifierAvailability } from "./attention-objects";
 import { excerpt, mentionFacts, type ClassifierContext } from "./classifier";
-import type { Decisions } from "../decisions/service";
+import type { Decisions, DecisionProviderStatus } from "../decisions/service";
 import {
   nativeAgents,
   type AgentIdentity,
@@ -270,7 +306,7 @@ import {
   type Unfinished,
 } from "./store";
 import { isHuddleRoom } from "../huddle/lifecycle";
-import { soloChat } from "./solo-chat";
+import { flatChannel, soloChat } from "./solo-chat";
 import {
   addWritten,
   agentSender,
@@ -326,6 +362,8 @@ import type {
   AgentCommunities,
   AgentCreationRequest,
   AgentInstructions,
+  AgentInstructionBlock,
+  AgentInstructionBlocks,
   AgentReadout,
   Agents,
   AgentsSnapshot,
@@ -343,6 +381,7 @@ import type {
   HostedAttention,
   HostedAttentionRead,
   HostedInstructions,
+  HostedToolCall,
   Models,
   ModelSettings,
   NewAgent,
@@ -519,6 +558,13 @@ function defaults(pubkey: string, type: RegisteredAgentType) {
     record = setAttention(record, slug, value);
   return record;
 }
+/** A classifier runs where its provider is ready, or cannot confirm its
+ * setup but may still answer; see the runner's `classify`. */
+const classifierRuns = (
+  status: DecisionProviderStatus | "unavailable" | undefined,
+): ClassifierAvailability =>
+  status === "ready" || status === "unconfirmed" ? "available" : "unavailable";
+
 /** How long the classifier waits for a reply's parent before it goes on. */
 const PARENT_LOOKUP_MS = 5_000;
 /** How long each read of an owner's memory edit may take. */
@@ -604,6 +650,19 @@ type Binding = {
    * check failed (and when), or the relay has none. */
   support?: "checking" | "unsupported" | Readonly<{ failed: number }>;
 };
+/** An agent's own connection on a host that connects each agent as itself,
+ * with what it keeps live for that agent's watches and Stop. */
+type OwnConnection = Pick<Binding, "attending" | "controlling"> & {
+  binding: AgentBinding;
+  session: RelaySession;
+  scope: string;
+  /** When its listener started; a same-scope replacement keeps it. */
+  start: number;
+  /** Aborts when the connection closes. */
+  controller: AbortController;
+  close: () => void;
+  stop: () => void;
+};
 /** A community the viewer has an agent in, and its session while live. */
 type Bound = {
   relay: RelayData;
@@ -614,7 +673,12 @@ type Bound = {
   /** Whether its relay is reloading in place. */
   reloading?: true;
   /** Who its last session listened as, and since when. */
-  listened?: { viewer: string; scope: string; start: number };
+  listened?: {
+    viewer: string;
+    scope: string;
+    start: number;
+    mentionStart?: number;
+  };
 };
 /** A saved identity, which is the agent's membership in one community, with
  * that membership's key. */
@@ -726,7 +790,55 @@ const runnersOf = (service: object): AgentRunners => {
   return runners;
 };
 
+/** What an agent's own connection is made from: a live session signed in as
+ * the agent, in its own partition of its community. */
+type OwnLive = Readonly<{
+  origin: string;
+  scope: string;
+  session: RelaySession;
+  relay: RelayData;
+  memoryListing?: AgentReads["memoryListing"];
+}>;
+type OwnAgent = Pick<Member, "key" | "owner" | "pubkey">;
+let bindOwn: (
+  service: AgentsService,
+  agent: OwnAgent,
+  live: OwnLive,
+) => () => void;
+/** Runs the agent on `live`, a session signed in as the agent itself, rather
+ * than on its owner's, until the returned stop. A host that connects each
+ * agent as itself calls it; it is no method of the service, which cordis
+ * hands to every plugin. */
+export function connectAgent(
+  service: AgentsService,
+  agent: OwnAgent,
+  live: OwnLive,
+) {
+  const self =
+    (Reflect.get(service, symbols.original) as AgentsService | undefined) ??
+    service;
+  return bindOwn(self, agent, live);
+}
+
+let prepareAgentRestart: (
+  service: AgentsService,
+) => Promise<(() => Promise<void>) | null>;
+/** Restart admission belongs to the host. Cordis exposes service methods
+ * to plugins, including methods omitted from the plugin's TypeScript type. */
+export function agentRestartControls(service: AgentsService) {
+  const runners = runnersOf(service);
+  return {
+    hasPendingWork: () => runners.hasPendingWork(),
+    holdStarts: () => runners.holdStarts(),
+    holdForRestart: () => prepareAgentRestart(service),
+  };
+}
+
 export class AgentsService extends Service implements Agents {
+  static {
+    bindOwn = (service, agent, live) => service.#connectAgent(agent, live);
+    prepareAgentRestart = (service) => service.#holdForRestart();
+  }
   private readonly sessionAdmissions;
   readonly invocationSubthreads = true as const;
   readonly invocationTurnContext = true as const;
@@ -766,6 +878,15 @@ export class AgentsService extends Service implements Agents {
   registerExecution(provider: AgentExecutionProvider) {
     this.executions.register(this.ctx, provider);
   }
+  /** The plugins running agent work: their agent types have work in a lane
+   * or a turn working, or their execution providers have open sessions.
+   * Replacing such a plugin stops that work. */
+  readonly workingPlugins = () => [
+    ...new Set([
+      ...runnersOf(this).workingPlugins(),
+      ...this.executions.inUse(),
+    ]),
+  ];
   async bindExecution(
     key: AgentKey,
     binding: Readonly<{ id: string; config?: JsonValue }>,
@@ -907,6 +1028,8 @@ export class AgentsService extends Service implements Agents {
   private state: AgentsSnapshot;
   /** By origin, so each agent listens in its own community, selected or not. */
   private bound = new Map<string, Bound>();
+  /** True on the first call after the machine slept. */
+  private woke = wakeGap();
   /** Agents whose community a reload made ready, with that session, until
    * their first wait sees its gateway access check answer or time out. */
   private reloaded = new Map<AgentKey, RelaySession>();
@@ -1004,7 +1127,7 @@ export class AgentsService extends Service implements Agents {
    * the binding it reads through. */
   private readonly relayAttention = new Map<
     AgentKey,
-    { relay: RelayAttention; binding: Binding }
+    { relay: RelayAttention; binding: Binding | OwnConnection }
   >();
   /** Agents whose relay attention has shown a complete set in this session. */
   private readonly attentionLive = new Set<AgentKey>();
@@ -1017,6 +1140,7 @@ export class AgentsService extends Service implements Agents {
   private announcing = new Set<string>();
 
   private readonly protection: AgentProtectionService;
+  private readonly mentionListeners: MentionListeners;
   constructor(
     ctx: Context,
     private readonly communities: AgentCommunities,
@@ -1038,6 +1162,8 @@ export class AgentsService extends Service implements Agents {
     deviceSettings?: DeviceSettings,
   ) {
     super(ctx, "agents");
+    const recovered = agentPageRecovered();
+    this.mentionListeners = new MentionListeners(storage, recovered);
     this.sessionAdmissions = createSessionAdmissions(
       ctx,
       executionStorage(storage),
@@ -1101,7 +1227,6 @@ export class AgentsService extends Service implements Agents {
     this.teamMoves = new TeamMoves(storage);
     this.state = Object.freeze({
       status: native ? "loading" : "unavailable",
-      classifier: this.availability(),
       agents: [],
       running: [],
       interrupted: [],
@@ -1148,12 +1273,15 @@ export class AgentsService extends Service implements Agents {
       this.teamsChanged();
       this.update();
     });
-    this.coreMemory = new CoreMemoryCache((key) =>
-      ownerReads(this.relay(key), pubkeyOf(key)),
-    );
+    this.coreMemory = new CoreMemoryCache((key) => this.readsOf(key));
     /** The catch-up progress this program last read or saved. */
     let savedProgress: Checkpoints = {};
     const runners = new AgentRunners({
+      startupRecovery: this.mentionListeners.restarting
+        ? "restart"
+        : recovered
+          ? "page"
+          : undefined,
       placeMention: (agent, channel, event, signal) =>
         this.mentionPlacements.place(agent.key, channel, event, signal),
       mentionContext: (agent, channel, event) =>
@@ -1223,10 +1351,26 @@ export class AgentsService extends Service implements Agents {
       },
       ready: (key) => this.ready(key),
       reloading: (key) => this.reloading(key),
+      // Without a binding there is no discovery left to decide it.
+      known: (agent, channel) =>
+        !this.connectionOf(agent) || this.known(agent, channel),
+      online: (agent) => {
+        // A save or a turn ending can drain before the tick sees the sleep.
+        this.probeAfterSleep();
+        const live = this.connectionOf(agent)?.session.live.snapshot();
+        // Held only while the socket comes up or is checked: a final error
+        // runs the turn, which reports it.
+        return !(
+          live?.checking ||
+          live?.status === "connecting" ||
+          live?.status === "retrying"
+        );
+      },
+      recheck: (agent, channel, signal) => this.recheck(agent, channel, signal),
       settle: async (agent, signal, gateway) => {
         const reloading = this.reloading(agent.key);
         if (reloading)
-          await readyOwnerReads(
+          await readyAgentReads(
             this.relay(agent.key),
             agent,
             AbortSignal.any([signal, AbortSignal.timeout(RELOAD_WAIT_MS)]),
@@ -1234,7 +1378,7 @@ export class AgentsService extends Service implements Agents {
         signal.throwIfAborted();
         // Then the gateway access check the reloaded session started.
         const session = gateway && this.reloaded.get(agent.key);
-        if (!session || this.bindingOf(agent)?.session !== session)
+        if (!session || this.connectionOf(agent)?.session !== session)
           return reloading;
         await gatewayRoutes.routeForTurn(
           agent.key,
@@ -1278,11 +1422,21 @@ export class AgentsService extends Service implements Agents {
         if (!inbox) throw new Error("The agent has no reads of its own here");
         return inbox.mentions(filter, signal);
       },
-      profile: (agent, pubkey) =>
-        ownerReads(this.relay(agent.key), agent.pubkey)?.profile(pubkey),
+      profile: (agent, pubkey) => this.readsOf(agent.key)?.profile(pubkey),
       ownerHidden: (agent, event) => {
         const channel = event.tags.find((tag) => tag[0] === "h")?.[1];
-        const channels = this.bindingOf(agent)?.session.channels;
+        const channels = this.connectionOf(agent)?.session.channels;
+        // On its own session the agent reads its DMs itself, and its list
+        // has them, so only the confirmed roster shows the owner's absence.
+        if (this.own?.has(agent.key)) {
+          const summary = this.channelOf(agent, event);
+          return (
+            summary?.channelType === "dm" &&
+            !summary.cached &&
+            hasMember(summary.members, agent.pubkey) &&
+            !hasMember(summary.members, agent.owner)
+          );
+        }
         return (
           !!channel &&
           !!this.inbox(agent.key)?.channel(channel) &&
@@ -1295,7 +1449,7 @@ export class AgentsService extends Service implements Agents {
       readAsAgent: (agent, filter, signal) =>
         this.inbox(agent.key)?.readAsAgent(filter, signal),
       resolveChannels: async (agent, ids, signal) => {
-        const channels = this.bindingOf(agent)?.session.channels;
+        const channels = this.connectionOf(agent)?.session.channels;
         const unknown = ids.filter(
           (id) => !this.channelOf(agent, { tags: [["h", id]] }),
         );
@@ -1305,7 +1459,7 @@ export class AgentsService extends Service implements Agents {
       dm: (agent, event) => this.dm(agent, event),
       unattended: (agent, event, live) => {
         const channel = event.tags.find((tag) => tag[0] === "h")?.[1];
-        const session = this.bindingOf(agent)?.session;
+        const session = this.connectionOf(agent)?.session;
         const inbox = this.inbox(agent.key);
         if (!live && inbox && channel && !this.channelOf(agent, event))
           return false;
@@ -1322,17 +1476,17 @@ export class AgentsService extends Service implements Agents {
         return channelType === "dm" || channelType === "solo";
       },
       starting: (agent, channelId) =>
-        this.bindingOf(agent)?.session.channelWrites.starting(channelId),
-      community: (agent) => this.bindingOf(agent),
+        this.connectionOf(agent)?.session.channelWrites.starting(channelId),
+      community: (agent) => this.connectionOf(agent)?.community,
       resumeFollowUps: (agent, turns) => {
-        const session = this.bindingOf(agent)?.session;
+        const session = this.connectionOf(agent)?.session;
         if (session)
           followUpQueue(session).resumeAfter(agent.pubkey, turns, (entry) => {
             if (
               this.state.running.some(
                 (recipient) =>
                   entry.recipients.includes(recipient.pubkey) &&
-                  this.bindingOf(recipient)?.session === session &&
+                  this.connectionOf(recipient)?.session === session &&
                   this.sessionState(recipient.key, {
                     channelId: entry.channelId,
                   }) === "compacting",
@@ -1344,7 +1498,7 @@ export class AgentsService extends Service implements Agents {
           });
       },
       abandonFollowUps: (agent, turns) => {
-        const session = this.bindingOf(agent)?.session;
+        const session = this.connectionOf(agent)?.session;
         if (session) followUpQueue(session).pauseAfter(agent.pubkey, turns);
         return !!session;
       },
@@ -1359,7 +1513,7 @@ export class AgentsService extends Service implements Agents {
       // As `readInterrupted` does: the session drops events of a channel
       // known only from the saved roster, as at startup.
       confirmChannels: async (agent, channels, signal) => {
-        const session = this.bindingOf(agent)?.session;
+        const session = this.connectionOf(agent)?.session;
         if (!session) return false;
         try {
           await listed(session.channels, signal);
@@ -1378,21 +1532,28 @@ export class AgentsService extends Service implements Agents {
       checkpoints: {
         read: () => (savedProgress = readCheckpoints(this.storage)),
         write: (checkpoints) => {
-          void writeCheckpoints(this.storage, checkpoints, savedProgress).catch(
-            (error) => {
-              console.warn("Agent catch-up progress was not saved", error);
-              // The copy went back to what is saved: the next save compares
-              // with that.
-              savedProgress = readCheckpoints(this.storage);
-            },
+          const saving = writeCheckpoints(
+            this.storage,
+            checkpoints,
+            savedProgress,
           );
           savedProgress = checkpoints;
+          return saving.catch((error) => {
+            // Compare the next write with what survived in storage.
+            savedProgress = readCheckpoints(this.storage);
+            throw error;
+          });
         },
       },
       interrupted: {
         read: () => readInterrupted(this.storage),
         write: (key, turns) => writeInterrupted(this.storage, key, turns),
         changed: () => this.update(true),
+        // A harness signed in again: its agents' turns that failed signed
+        // out are considered for resuming without asking, as at start.
+        renewed: (keys) => {
+          for (const key of keys) this.autoTried.delete(key);
+        },
         resumed: (key) => {
           const agent = this.state.running.find((item) => item.key === key);
           const shown = this.state.resumedAutomatically ?? [];
@@ -1404,7 +1565,7 @@ export class AgentsService extends Service implements Agents {
           this.notify();
         },
       },
-      scope: (agent) => this.bindingOf(agent)?.scope,
+      scope: (agent) => this.connectionOf(agent)?.scope,
       attentionShown: () => this.attentionShown(),
       pluginsSettled: () => this.ctx.pluginStatus.settled?.() ?? true,
       record: (key) => {
@@ -1760,7 +1921,7 @@ export class AgentsService extends Service implements Agents {
         const binding = this.bindingOf(agent);
         return binding && defaultAgentControl(binding.session, binding.scope);
       },
-      classifier: () => this.classifier(),
+      classifier: (community) => this.classifier(community),
       decisions: () => this.decisions,
       context: (agent, event) => this.context(agent, event),
       displayName: (agent, pubkey) => this.displayName(agent, pubkey),
@@ -1783,25 +1944,15 @@ export class AgentsService extends Service implements Agents {
       activity: this.localActivity,
       channel: (agent, event) => this.channelOf(agent, event),
       soloChat: (agent, channel, signal) =>
-        soloChat(() => this.relay(agent.key), agent.owner, channel, signal),
-      flatChannel: (agent, channel) => {
-        // Only a community that knows the channel's kind now: one
-        // reconnecting, or still listing its channels, leaves the turn's
-        // place to the harness, which waits for it.
-        const snapshot = this.relay(agent.key)?.snapshot();
-        if (
-          snapshot?.status !== "ready" ||
-          snapshot.cached ||
-          snapshot.viewer !== agent.owner
-        )
-          return undefined;
-        const { channels } = snapshot.session;
-        const kind = (
-          channels.get?.(channel) ??
-          channels.list().channels.find(({ id }) => id === channel)
-        )?.channelType;
-        return kind ? kind === "solo" : undefined;
-      },
+        soloChat(
+          () => this.relay(agent.key),
+          agent.owner,
+          channel,
+          signal,
+          agent.pubkey,
+        ),
+      flatChannel: (agent, channel) =>
+        flatChannel(this.relay(agent.key), agent, channel),
       remembered: (key, slug, body) => this.coreMemory.wrote(key, slug, body),
       woke: (key, object, events) => {
         const at = Math.floor(Date.now() / 1000);
@@ -1939,12 +2090,17 @@ export class AgentsService extends Service implements Agents {
       this.watch();
       void this.refresh();
       this.updateClassifier();
-      // Wakes each runner, which starts any timer that is due.
+      // Wakes each runner, which starts any timer that is due. After a sleep,
+      // each live socket must answer a probe first (`online`), whichever of
+      // this tick and the relay's own wake tick runs first.
+      this.woke = wakeGap();
       const tick = setInterval(() => {
+        this.probeAfterSleep();
         runnersOf(this).tick();
         this.reconnect();
         this.announce();
         runnersOf(this).catchUp(true);
+        this.drainMessages();
       }, TIMER_TICK_MS);
       return () => {
         clearInterval(tick);
@@ -2023,6 +2179,14 @@ export class AgentsService extends Service implements Agents {
       throw new Error(
         "Hosted attention needs a read function, and session and subscribe must be functions when given",
       );
+    const hostedTools = remote?.tools;
+    if (
+      hostedTools !== undefined &&
+      (!Array.isArray(hostedTools?.names) ||
+        hostedTools.names.some((name) => typeof name !== "string") ||
+        typeof hostedTools.publish !== "function")
+    )
+      throw new Error("Hosted tools need names and a publish function");
     const voice = (type as unknown as AgentType).voice;
     const models = type.models;
     const pluginId = this.ctx.pluginOwner?.id;
@@ -2145,7 +2309,7 @@ export class AgentsService extends Service implements Agents {
     const { key, pubkey, relay } = held;
     return {
       memories: (slug, strong) => {
-        const reads = ownerReads(this.relay(key), pubkey);
+        const reads = this.readsOf(key);
         if (!reads)
           throw new Error("Memory can be edited once Buzz is connected.");
         return reads.memoryListing(
@@ -2584,44 +2748,49 @@ export class AgentsService extends Service implements Agents {
     });
     return createToolOperation(name, (client, context, tool) => {
       const agent = this.ready(client.key);
-      const binding = agent && this.bindingOf(agent);
+      const binding = agent && this.connectionOf(agent);
       if (!agent || !binding)
         throw new Error("The agent operation needs a live community");
-      const epoch = binding.connection.epoch;
-      const viewer = { ...agent, pubkey: binding.viewer };
+      const { connection, controller } = binding.community;
+      const epoch = connection.epoch;
+      // Signed in as its owner, the operation ends with the owner's
+      // community view or its connection. Signed in as itself, it outlives a
+      // reconnect inside the same session, as a token redial is.
+      const owned = binding.viewer === binding.owner;
+      // The operation acts for the owner, who must read its channel.
+      const viewer = { ...agent, pubkey: binding.owner };
       let invalid = false;
+      /** Whatever ends the operation for good; a dropped socket on the
+       * agent's own session is the only check that may pass again. */
+      const revoked = () =>
+        invalid ||
+        (owned &&
+          (connection.epoch !== epoch ||
+            connection.since === undefined ||
+            this.communities.snapshot().viewer !== binding.viewer)) ||
+        !active ||
+        !ctx.pluginStatus.isActive(owner.id, owner.revision) ||
+        !this.addedTools
+          .snapshot()
+          .includes(tool as Contribution<AddedTool & { id: string }>) ||
+        controller.signal.aborted ||
+        this.connectionOf(agent) !== binding ||
+        this.ready(client.key)?.pubkey !== agent.pubkey ||
+        client.pubkey !== agent.pubkey ||
+        client.owner !== binding.owner ||
+        !context.channel ||
+        this.reads(agent, { tags: [["h", context.channel]] }) !== true ||
+        this.reads(viewer, { tags: [["h", context.channel]] }) !== true;
       const check = () => {
-        if (
-          invalid ||
-          !active ||
-          !ctx.pluginStatus.isActive(owner.id, owner.revision) ||
-          !this.addedTools
-            .snapshot()
-            .includes(tool as Contribution<AddedTool & { id: string }>) ||
-          binding.controller.signal.aborted ||
-          this.bindingOf(agent) !== binding ||
-          binding.connection.epoch !== epoch ||
-          binding.connection.since === undefined ||
-          this.communities.snapshot().viewer !== binding.viewer ||
-          this.ready(client.key)?.pubkey !== agent.pubkey ||
-          client.pubkey !== agent.pubkey ||
-          client.owner !== binding.viewer ||
-          !context.channel ||
-          this.reads(agent, { tags: [["h", context.channel]] }) !== true ||
-          this.reads(viewer, { tags: [["h", context.channel]] }) !== true
-        )
+        if (revoked() || connection.since === undefined)
           throw new Error("The agent operation binding is no longer active");
       };
       check();
-      const release = binding.session.channels.subscribeList(() => {
-        try {
-          check();
-        } catch {
-          invalid = true;
-        }
+      const release = binding.subscribeRoster(() => {
+        if (revoked()) invalid = true;
       });
       return {
-        viewer: binding.viewer,
+        viewer: binding.owner,
         community: binding.origin,
         check,
         release,
@@ -2710,7 +2879,7 @@ export class AgentsService extends Service implements Agents {
       if (!host?.serveMcp)
         throw new Error("Agent connections require a desktop MCP host");
       const reads = () => {
-        const source = ownerReads(this.relay(key), pubkeyOf(key));
+        const source = this.readsOf(key);
         if (!source) throw new Error("The agent's community is not connected");
         return source;
       };
@@ -2722,6 +2891,7 @@ export class AgentsService extends Service implements Agents {
           handle.owner,
           options.channel,
           options.signal,
+          pubkeyOf(key),
         ));
       return connectMcp(
         host.serveMcp.bind(host),
@@ -2797,7 +2967,7 @@ export class AgentsService extends Service implements Agents {
         throw new Error(
           "Protected agents cannot run external Attention commands until that execution path supports complete protection",
         );
-      const connectionSource = ownerReads(this.relay(key), pubkeyOf(key));
+      const connectionSource = this.readsOf(key);
       if (!connectionSource)
         throw new Error("The agent's community is not connected");
       const current = runnersOf(this).attentionCommandCurrent(key);
@@ -2832,10 +3002,7 @@ export class AgentsService extends Service implements Agents {
               throw new Error(
                 "This agent can no longer run the Attention command",
               );
-            if (
-              ownerReads(this.relay(key), pubkeyOf(key))?.connection !==
-              connectionSource.connection
-            )
+            if (this.readsOf(key)?.connection !== connectionSource.connection)
               throw new Error("The agent's community connection changed");
           },
         },
@@ -2987,7 +3154,328 @@ export class AgentsService extends Service implements Agents {
       sources.stop();
     };
   }
-  tools = () => this.addedTools.snapshot();
+  tools = () => {
+    const tools = this.addedTools.snapshot();
+    if (!this.supportsMessageDelivery()) return tools;
+    for (const tool of tools) {
+      if (messageQueues.has(tool)) continue;
+      messageQueues.set(tool, (client, channel, input, check) => {
+        const hosted = this.hostedClients.get(client);
+        const checkCaller = () => {
+          check();
+          if (hosted) return hosted();
+          const agent = this.ready(client.key);
+          if (
+            !channel ||
+            !agent ||
+            agent.pubkey !== client.pubkey ||
+            agent.owner !== client.owner ||
+            !this.addedTools.snapshot().includes(tool) ||
+            this.reads(agent, { tags: [["h", channel]] }) !== true
+          )
+            throw new Error("The calling agent's conversation is unavailable");
+        };
+        checkCaller();
+        return this.messageOutbox.queue(
+          this.messageOperation(tool.pluginId, client.key),
+          input,
+          checkCaller,
+        );
+      });
+    }
+    return tools;
+  };
+
+  private supportsMessageDelivery() {
+    return (
+      !!this.native?.signMessage &&
+      !!this.native.postMessage &&
+      typeof indexedDB !== "undefined" &&
+      !!navigator.locks
+    );
+  }
+
+  /** The agent with this key that a connected community's records list and
+   * this device does not run. A queued message outlives the view, so this
+   * does not ask which community is selected. Until its type's plugin is
+   * active, a hosted agent shows as one on another device. */
+  private listedCaller(caller: AgentKey) {
+    for (const origin of this.bound.keys()) {
+      const agent = this.listedAgents(origin).find(
+        (entry) => entry.key === caller,
+      );
+      if (agent) return agent;
+    }
+    return undefined;
+  }
+
+  private hostedCaller(caller: AgentKey) {
+    const agent = this.listedCaller(caller);
+    return agent?.place === "hosted" ? agent : undefined;
+  }
+
+  /** Whether the caller's record is listed and can still be a hosted agent:
+   * it is one, or its type is not installed yet to tell. */
+  private maybeHostedCaller(caller: AgentKey) {
+    const agent = this.listedCaller(caller);
+    return (
+      !!agent &&
+      (agent.place === "hosted" ||
+        !this.types().some((type) => type.key === agent.type))
+    );
+  }
+
+  /** A set-up hosted agent whose provider posts for it. */
+  private hostedSender(caller: AgentKey) {
+    const agent = this.hostedCaller(caller);
+    const provider =
+      agent &&
+      !agent.unfinished &&
+      this.types().find((entry) => entry.key === agent.type)?.remote?.tools;
+    return agent && provider ? { agent, provider } : undefined;
+  }
+
+  /** Whether the agent records of the operation's community are read, so
+   * that a hosted caller missing from them is gone. */
+  private hostedCallersKnown(partition: string) {
+    for (const [origin, { binding }] of this.bound)
+      if (binding?.scope === partition) return this.listings.has(origin);
+    return false;
+  }
+
+  private messageOperation(plugin: string, caller: AgentKey) {
+    const member = this.liveMember(caller) ?? this.hostedSender(caller)?.agent;
+    const origin = member && originOf(member.relay);
+    if (
+      !member ||
+      !origin ||
+      member.owner !== this.communities.snapshot().viewer
+    )
+      throw new Error("The message's calling agent is unavailable");
+    return { partition: relayPartition(origin, member.owner), plugin, caller };
+  }
+
+  private messageSender(operation: { partition: string; caller: AgentKey }) {
+    const hosted = this.hostedSender(operation.caller);
+    const member = this.liveMember(operation.caller) ?? hosted?.agent;
+    const binding = member && this.bindingOf(member);
+    if (
+      !member ||
+      !binding ||
+      binding.scope !== operation.partition ||
+      binding.controller.signal.aborted ||
+      this.communities.snapshot().viewer !== binding.viewer ||
+      !(hosted || runnersOf(this).runs(member.key))
+    )
+      return;
+    return { member, binding, provider: hosted?.provider };
+  }
+
+  private messageAccess(
+    operation: ReturnType<AgentsService["messageOperation"]>,
+    route: {
+      channel: string;
+      root: string | undefined;
+      replyTo: string | undefined;
+    },
+    admission?: true,
+  ) {
+    const { caller } = operation;
+    if (pluginInstalled(this.ctx, operation.plugin) === false) return "denied";
+    // Only an applied, complete native list can settle a missing membership.
+    if (
+      this.state.status === "ready" &&
+      this.listed === this.listSettled &&
+      !this.reclaiming.has(caller) &&
+      !this.reclaiming.has(pubkeyOf(caller)) &&
+      !this.liveMember(caller) &&
+      !this.maybeHostedCaller(caller) &&
+      this.hostedCallersKnown(operation.partition)
+    )
+      return "denied";
+    const sender = this.messageSender(operation);
+    if (
+      !sender ||
+      !this.addedTools
+        .snapshot()
+        .some((tool) => tool.pluginId === operation.plugin)
+    )
+      return "unavailable";
+    return sender.binding.session.agentMessageAccess(
+      sender.member.pubkey,
+      route,
+      admission,
+    );
+  }
+
+  private readonly messageOutbox = new AgentMessageOutbox({
+    holdWakeClaim: () => runnersOf(this).holdWakeClaim(),
+    access: (operation, route, admission) => {
+      const access = this.messageAccess(operation, route, admission);
+      return access === "unavailable" ? "unknown" : access;
+    },
+    postsWhenSigning: (operation) => !!this.hostedSender(operation.caller),
+    sign: async (operation, template, id, allowed) => {
+      const sender = this.messageSender(operation);
+      if (sender?.provider) {
+        const { member, binding, provider } = sender;
+        // The provider posts here, so it must also stop when access ends.
+        const ended = new AbortController();
+        const recheck = () => {
+          if (!allowed()) ended.abort();
+        };
+        const stops = [
+          this.subscribe(recheck),
+          binding.session.channels.subscribeList(recheck),
+          this.addedTools.subscribe(recheck),
+          this.ctx.pluginStatus.subscribe(recheck),
+        ];
+        // One provider that never answers must not hold the community's
+        // other queued messages. The operation names the post for a retry.
+        const stop = AbortSignal.any([
+          binding.controller.signal,
+          ended.signal,
+          AbortSignal.timeout(PROVIDER_POST_MS),
+        ]);
+        const stopped = new Promise<never>((_, reject) => {
+          const fail = () => reject(stop.reason);
+          if (stop.aborted) fail();
+          else stop.addEventListener("abort", fail, { once: true });
+        });
+        stopped.catch(() => {});
+        const posted = eventDto(
+          await (async () => {
+            try {
+              return await Promise.race([
+                stopped,
+                provider.publish({
+                  pubkey: member.pubkey,
+                  community: member.relay,
+                  operation: `message:${operation.plugin}:${id}`,
+                  event: { ...template, tags: template.tags ?? [] },
+                  signal: stop,
+                }),
+              ]);
+            } finally {
+              for (const off of stops) off();
+            }
+          })(),
+        );
+        if (!postedAs(posted, member.pubkey, template))
+          throw new Error("The provider posted a different message");
+        return posted;
+      }
+      const native = this.native;
+      if (!sender || !native?.signMessage)
+        throw new Error("The caller's signer is unavailable");
+      return native.signMessage(sender.member, template);
+    },
+    confirmed: (operation, event) => {
+      const sender = this.messageSender(operation);
+      if (!sender)
+        throw new Error("The message's calling agent is unavailable");
+      return readAgentMessageReceipt(
+        sender.binding.session,
+        event,
+        sender.binding.controller.signal,
+      );
+    },
+    post: async (operation, event, canDispatch) => {
+      const sender = this.messageSender(operation);
+      // Its provider posted it while signing; only a read settles it.
+      if (sender?.provider)
+        return (await readAgentMessageReceipt(
+          sender.binding.session,
+          event,
+          sender.binding.controller.signal,
+        ))
+          ? "confirmed"
+          : "unknown";
+      const native = this.native;
+      if (!sender || !native?.postMessage)
+        throw new Error("The caller's signer is unavailable");
+      return native.postMessage(sender.member, event, canDispatch);
+    },
+  });
+
+  get messageDelivery(): AgentMessageDelivery | undefined {
+    const owner = this.ctx.pluginOwner;
+    if (!owner || !this.supportsMessageDelivery()) return undefined;
+    const check = () => {
+      if (!this.ctx.pluginStatus.isActive(owner.id, owner.revision))
+        throw new Error("The message delivery plugin is unavailable");
+    };
+    return {
+      supportsPendingGuard: true,
+      status: async (caller, id) => {
+        check();
+        const operation = this.messageOperation(owner.id, caller);
+        const receipt = await this.messageOutbox.status(operation, id);
+        check();
+        if (
+          this.messageOperation(owner.id, caller).partition !==
+          operation.partition
+        )
+          throw new Error("The message receipt's account changed");
+        return receipt;
+      },
+      postingAccess: (caller, { channel, root, replyTo }) => {
+        check();
+        const access = this.messageAccess(
+          this.messageOperation(owner.id, caller),
+          messageRoute({ channel, root, replyTo }),
+          true,
+        );
+        return access === "unavailable" ? "unknown" : access;
+      },
+      wake: (caller, id, recipient, wake, options) => {
+        check();
+        const operation = this.messageOperation(owner.id, caller);
+        if (
+          operation.partition !==
+          this.messageOperation(owner.id, recipient).partition
+        )
+          throw new Error("Wake recipient is in a different community");
+        if (typeof options?.current !== "function")
+          throw new Error("A guarded wake needs a current predicate");
+        if (options.signal !== undefined) AbortSignal.any([options.signal]);
+        const custodyGeneration = runnersOf(this).custodyGeneration(recipient);
+        const address = Object.freeze({ ...wake });
+        const trigger = this.pluginWake(address, { plugin: owner.id });
+        return this.messageOutbox.wake(operation, id, {
+          recipient,
+          wake: address,
+          check,
+          run: (route) =>
+            this.guardedWake(recipient, trigger, {
+              ...options,
+              durable: { custodyGeneration },
+              current: () => {
+                const access = this.messageAccess(operation, route);
+                if (access === "denied" || access === "unavailable")
+                  return false;
+                const proof = options.current();
+                return access === "unknown" && proof === true
+                  ? "pending"
+                  : proof;
+              },
+            }),
+        });
+      },
+    };
+  }
+
+  private drainMessages() {
+    if (!this.supportsMessageDelivery()) return;
+    for (const { binding } of this.bound.values()) {
+      if (!binding) continue;
+      void this.messageOutbox
+        .drain(binding.scope, binding.controller.signal)
+        .catch((error: unknown) =>
+          console.warn("Agent message journal unavailable", error),
+        );
+    }
+  }
   readonly harness = harnessKit({
     relay: (key) => this.relay(key),
     reads: (key) => this.conversationReads(key),
@@ -3055,17 +3543,24 @@ export class AgentsService extends Service implements Agents {
       throw new Error("A guarded wake needs a current predicate");
     // Validate before returning a Promise, as with the wake arguments.
     if (options.signal !== undefined) AbortSignal.any([options.signal]);
-    return this.guardedWake(key, trigger, options);
+    const { current, signal } = options;
+    return this.guardedWake(key, trigger, {
+      current,
+      ...(signal && { signal }),
+    }).then((outcome) =>
+      outcome.status === "pending"
+        ? ({ status: "dropped", reason: "stale" } as const)
+        : outcome,
+    );
   }
   private async guardedWake(
     key: AgentKey,
     trigger: Extract<Trigger, { type: "plugin" }>,
-    options: Parameters<Agents["wake"]>[2],
-  ): ReturnType<Agents["wake"]> {
+    options: Parameters<AgentRunners["wakeGuarded"]>[2],
+  ): Promise<GuardedWakeOutcome> {
     const ctx = this.ctx;
     const owner = ctx.pluginOwner;
     if (!owner) throw new Error("Only a plugin wakes an agent");
-    const { signal, current: isCurrent } = options;
     const agent = this.ready(key);
     const binding = agent && this.bindingOf(agent);
     if (!agent || !binding) return { status: "dropped", reason: "unavailable" };
@@ -3075,30 +3570,32 @@ export class AgentsService extends Service implements Agents {
     const release = ctx.effect(() => () => {
       if (pending) lifetime.abort();
     });
-    const available = () => {
+    const availability = () => {
       const current = this.ready(key);
       const address = { tags: [["h", trigger.channel]] };
-      return (
-        !lifetime.signal.aborted &&
+      const authorized =
         ctx.pluginStatus.isActive(owner.id, owner.revision) &&
-        !binding.controller.signal.aborted &&
         this.bindingOf(agent) === binding &&
-        binding.connection.epoch === epoch &&
-        binding.connection.since !== undefined &&
         this.communities.snapshot().viewer === binding.viewer &&
         current?.pubkey === agent.pubkey &&
         current.owner === agent.owner &&
         current.type === agent.type &&
         this.member(current, address) === true &&
-        this.reads({ ...current, pubkey: binding.viewer }, address) === true
-      );
+        this.reads({ ...current, pubkey: binding.viewer }, address) === true;
+      if (!authorized) return "unavailable";
+      // A live transport can reconnect within this binding. A replacement
+      // binding does not carry the old attempt's authority.
+      return binding.connection.epoch === epoch &&
+        binding.connection.since !== undefined
+        ? "available"
+        : "reconnecting";
     };
     try {
       return await runnersOf(this).wakeGuarded(
         key,
         trigger,
-        { ...(signal ? { signal } : {}), current: isCurrent },
-        available,
+        options,
+        availability,
         AbortSignal.any([lifetime.signal, binding.controller.signal]),
       );
     } finally {
@@ -3173,6 +3670,21 @@ export class AgentsService extends Service implements Agents {
   /** Whether any local agent has a turn working now, of any kind: mentions,
    * watches, timers and plugin wakes. Quitting or restarting stops it. */
   isWorking = () => runnersOf(this).isWorking();
+  /** Reserves an idle restart and saves the relay replay boundary before Quit.
+   * Call the returned release if the restart is canceled or fails. */
+  async #holdForRestart() {
+    const release = await runnersOf(this).holdForRestart();
+    if (!release) return null;
+    try {
+      await this.mentionListeners.prepareRestart();
+    } catch (error) {
+      release();
+      throw error;
+    }
+    let canceled: Promise<void> | undefined;
+    return () =>
+      (canceled ??= this.mentionListeners.cancelRestart().finally(release));
+  }
   /** Whether a local agent is in a call, a Huddle or a phone DM voice call. */
   inVoiceCall = () => runnersOf(this).inVoiceCall();
   subscribeWorking = (listener: () => void) =>
@@ -3186,6 +3698,8 @@ export class AgentsService extends Service implements Agents {
     runnersOf(this).dismissInterrupted(this.interruptedKeys());
     this.update();
   };
+  interruptedBySignIn = (agent: Agent) =>
+    runnersOf(this).interruptedBySignIn(agent.key);
   interruptedBySwitch = (agent: Agent) =>
     runnersOf(this).interruptedBySwitch(agent.key);
   dismissResumedAutomatically = () => {
@@ -3425,21 +3939,29 @@ export class AgentsService extends Service implements Agents {
     return runnersOf(this).note(key, channelId, text, root);
   }
   relay = (key: AgentKey) => {
-    const origin = originOf(this.agent(key)?.relay ?? "");
-    return origin ? this.bound.get(origin)?.relay : undefined;
+    const agent = this.agent(key);
+    return agent && this.relayOf(agent);
   };
-  private readonly inboxes = new WeakMap<Binding, Map<AgentKey, AgentInbox>>();
+  /** The agent's reads through its connection. */
+  private readsOf(key: AgentKey) {
+    const agent = this.agent(key);
+    if (!agent) return undefined;
+    if (!this.own)
+      return ownerReads(this.relayOf(agent), pubkeyOf(key), agent.owner);
+    return this.connectionOf(agent)?.reads();
+  }
+  private readonly inboxes = new WeakMap<object, Map<AgentKey, AgentInbox>>();
   private inbox(key: AgentKey) {
     const agent = this.agent(key);
-    const binding = agent && this.bindingOf(agent);
-    const owner = ownerReads(this.relay(key), pubkeyOf(key));
+    const binding = agent && this.connectionOf(agent);
+    const owner = this.readsOf(key);
     const native = this.native;
     if (!agent || !binding?.session.relayAuthor || !owner || !native)
       return undefined;
-    let inboxes = this.inboxes.get(binding);
+    let inboxes = this.inboxes.get(binding.community);
     if (!inboxes) {
       inboxes = new Map();
-      this.inboxes.set(binding, inboxes);
+      this.inboxes.set(binding.community, inboxes);
     }
     let inbox = inboxes.get(key);
     if (!inbox) {
@@ -3451,7 +3973,7 @@ export class AgentsService extends Service implements Agents {
           const current = () => {
             if (
               !runnersOf(this).runs(key) ||
-              this.bindingOf(agent) !== binding ||
+              this.connectionOf(agent) !== binding ||
               !this.liveMember(key)
             )
               throw new Error("The agent is no longer running here");
@@ -3461,14 +3983,14 @@ export class AgentsService extends Service implements Agents {
           current();
           return events;
         },
-        binding.controller.signal,
+        binding.community.controller.signal,
       );
       inboxes.set(key, inbox);
     }
     return inbox;
   }
   conversationReads = (key: AgentKey): AgentReads | undefined =>
-    this.inbox(key)?.reads ?? ownerReads(this.relay(key), pubkeyOf(key));
+    this.inbox(key)?.reads ?? this.readsOf(key);
   core = (key: AgentKey, signal?: AbortSignal) =>
     this.coreMemory.core(key, signal);
   private localCache:
@@ -3833,7 +4355,7 @@ export class AgentsService extends Service implements Agents {
   }
   /** The community `agent` asks from. */
   private callerOrigin(agent: Agent) {
-    const binding = this.bindingOf(agent);
+    const binding = this.connectionOf(agent);
     if (!binding || !this.liveMember(agent.key))
       throw new Error("The requesting agent is no longer available");
     return binding.origin;
@@ -3945,18 +4467,16 @@ export class AgentsService extends Service implements Agents {
     }
     return kind;
   }
-  /** Whether watch classifiers can run on this device: the selected
-   * decision provider is ready. */
-  classifier(): ClassifierAvailability {
-    return this.state.classifier;
+  /** Whether watch classifiers can run in `community`: its decision
+   * provider can be asked. A view that shows it must subscribe to the whole
+   * snapshot, which is replaced on every decisions change. */
+  classifier(community: string): ClassifierAvailability {
+    return classifierRuns(this.decisions?.status(community));
   }
-  private availability(): ClassifierAvailability {
-    return this.decisions?.status() === "ready" ? "available" : "unavailable";
-  }
+  /** A new snapshot on every decisions change, so views re-read each
+   * community's availability. */
   private updateClassifier() {
-    const classifier = this.availability();
-    if (this.state.classifier === classifier) return;
-    this.state = Object.freeze({ ...this.state, classifier });
+    this.state = Object.freeze({ ...this.state });
     this.notify();
   }
   /** The event's surroundings for the classifier, from what the app knows. */
@@ -3971,51 +4491,74 @@ export class AgentsService extends Service implements Agents {
         channels?.get?.(channelId))
       : undefined;
     const parent = threadReference(event)?.parentId ?? null;
-    let found: RelayEvent | undefined;
-    const native = this.native;
-    if (parent && native)
-      try {
-        // Bounded: classified events release in order, so a stuck lookup
-        // would hold back every later one.
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        [found] = await Promise.race([
-          native.query(agent, [{ ids: [parent], limit: 1 }]),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(
-              () => reject(new Error("The parent lookup timed out")),
-              PARENT_LOOKUP_MS,
-            );
-          }),
-        ]).finally(() => clearTimeout(timer));
-      } catch {
-        // The parent stays unknown; the classifier still runs.
-      }
+    const reaction = event.kind === 7 ? reactionTarget(event) : undefined;
+    const [found, reacted] = await Promise.all([
+      parent ? this.lookup(agent, parent) : undefined,
+      reaction ? this.lookup(agent, reaction) : undefined,
+    ]);
+    const quote = (post: RelayEvent | undefined) =>
+      post
+        ? {
+            author: {
+              role:
+                post.pubkey === agent.pubkey
+                  ? ("self" as const)
+                  : post.pubkey === agent.owner
+                    ? ("owner" as const)
+                    : ("other" as const),
+              name: this.displayName(agent, post.pubkey),
+            },
+            content: excerpt(post.content),
+          }
+        : null;
     return {
       channel: { name: summary?.name ?? null },
-      thread: {
-        is_reply: !!parent,
-        parent: found
-          ? {
-              author: {
-                role:
-                  found.pubkey === agent.pubkey
-                    ? "self"
-                    : found.pubkey === agent.owner
-                      ? "owner"
-                      : "other",
-                name: this.displayName(agent, found.pubkey),
-              },
-              content: excerpt(found.content),
-            }
-          : null,
-      },
+      thread: { is_reply: !!parent, parent: quote(found) },
+      // Only a post in the event's own channel, so no other channel leaks in.
+      ...(reaction
+        ? {
+            reacted_to: quote(
+              reacted?.tags.find((tag) => tag[0] === "h")?.[1] === channelId
+                ? reacted
+                : undefined,
+            ),
+          }
+        : {}),
       mentions: mentionFacts(event.tags, agent.pubkey, agent.owner),
     };
   }
+  /** One event by id from the agent's relay, or undefined. Bounded:
+   * classified events release in order, so a stuck lookup would hold back
+   * every later one. */
+  private async lookup(
+    agent: Agent,
+    id: string,
+  ): Promise<RelayEvent | undefined> {
+    const native = this.native;
+    if (!native) return undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const [found] = await Promise.race([
+        native.query(agent, [{ ids: [id], limit: 1 }]),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("The event lookup timed out")),
+            PARENT_LOOKUP_MS,
+          );
+        }),
+      ]);
+      return found;
+    } catch {
+      // It stays unknown; the classifier still runs.
+      return undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   private displayName(agent: Agent, pubkey: string) {
     return (
-      this.bindingOf(agent)?.session.profiles?.snapshot().get(pubkey)?.name ??
-      null
+      this.connectionOf(agent)?.session.profiles?.snapshot().get(pubkey)
+        ?.name ?? null
     );
   }
 
@@ -4947,7 +5490,7 @@ export class AgentsService extends Service implements Agents {
     // Harnesses run a DM or Solo chat as one conversation, so a root would
     // name a conversation that never runs. They key a huddle room's
     // conversations differently, so none gets a folder.
-    const reads = ownerReads(this.relay(key), pubkeyOf(key));
+    const reads = this.readsOf(key);
     const channel = await reads?.channel(place.channelId);
     if (isHuddleRoom(channel?.about))
       throw new Error("Conversation folders are unavailable in a huddle");
@@ -5178,7 +5721,7 @@ export class AgentsService extends Service implements Agents {
     what = "instructions",
   ) {
     const found = this.folderPlace(key, place, "instructions");
-    const reads = ownerReads(this.relay(key), pubkeyOf(key));
+    const reads = this.readsOf(key);
     if (isHuddleRoom((await reads?.channel(place.channelId))?.about))
       throw new Error(`Conversation ${what} are unavailable in a huddle`);
     if (
@@ -5199,7 +5742,7 @@ export class AgentsService extends Service implements Agents {
     channelId: string,
     root?: string,
   ) {
-    const scope = ownerReads(this.relay(agent.key), pubkeyOf(agent.key))?.scope;
+    const scope = this.readsOf(agent.key)?.scope;
     const saved =
       scope &&
       storedInstructions(
@@ -5222,15 +5765,101 @@ export class AgentsService extends Service implements Agents {
       ? teamPrompt(this.allTeams(), this.teammates(origin), member.pubkey)
       : "";
   }
-  /** Internal, for the composer's instructions control, and not part of the
-   * plugin API: what the owner's agent `pubkey` reads to build its next turn
-   * in `place`, read from the sources its harness reads. "remote" when it
-   * runs elsewhere, where its prompt is put together; undefined when it is
-   * not the owner's agent or is not ready here. */
+  /** Whether the caller may read agents' instruction blocks: a plugin whose
+   * manifest declares `host.agentInstructionReads`, on the owner the runtime
+   * issued it. A scope without an owner is refused too, since any plugin can
+   * extend its context to drop its own; no host code reads these. A handle
+   * kept after its plugin stopped or reloaded reads nothing. */
+  private readsInstructions() {
+    const owner = this.ctx.pluginOwner;
+    return (
+      isIssuedOwner(owner) &&
+      owner?.agentInstructionReads === true &&
+      pluginCallerLive(this.ctx)
+    );
+  }
+  private refuseInstructionReads() {
+    if (!this.readsInstructions())
+      throw new Error(
+        "Declare host.agentInstructionReads in the plugin manifest to read agent instructions",
+      );
+  }
+  readonly instructionReads = true as const;
+  async instructionBlocks(
+    pubkey: string,
+    place: Readonly<{ channelId: string; root?: string }>,
+  ): Promise<AgentInstructionBlocks | undefined> {
+    this.refuseInstructionReads();
+    const sources = this.instructionSources(pubkey, {
+      channelId: place.channelId,
+      ...(place.root && { root: place.root }),
+    });
+    if (!sources) return undefined;
+    if (sources === "remote") return { place: "elsewhere" };
+    const ctx = this.ctx;
+    const read = await readInstructionBlocks(sources);
+    // A plugin that stopped while the Canvas and memory were read gets none.
+    if (!pluginCallerLive(ctx)) return undefined;
+    const status = this.ctx.pluginStatus as Context["pluginStatus"] | undefined;
+    const plugin = (id: string) => ({ id, name: status?.name?.(id) ?? id });
+    const managing = read.base.plugin;
+    return {
+      place: "here",
+      blocks: read.blocks.map(
+        (block): AgentInstructionBlock =>
+          block.kind === "plugin" || block.kind === "conversation"
+            ? { ...block, plugin: plugin(block.plugin) }
+            : block,
+      ),
+      solo: read.solo,
+      canvasKnown: read.canvasKnown,
+      memory: read.memory,
+      base: {
+        owner: read.base.owner,
+        ...(managing && {
+          plugin: { ...plugin(managing.id), sections: managing.sections },
+        }),
+        text: read.composeBase(),
+      },
+    };
+  }
+  subscribeInstructions(listener: () => void) {
+    this.refuseInstructionReads();
+    const ctx = this.ctx;
+    const status = ctx.pluginStatus as Context["pluginStatus"] | undefined;
+    // A plugin's failure must not fail the change that notified it, such as
+    // a team save or another plugin starting.
+    const notify = () => {
+      if (!pluginCallerLive(ctx)) return;
+      try {
+        listener();
+      } catch (error) {
+        console.error("Agent instructions listener failed", error);
+      }
+    };
+    // Plugin instructions change with plugin activation, not agent state.
+    // The plugin's scope ends both when the plugin stops.
+    const stop = ctx.effect(() => {
+      const stopAgents = this.subscribe(notify);
+      const stopPlugins = status?.subscribe(notify);
+      return () => {
+        stopAgents();
+        stopPlugins?.();
+      };
+    });
+    return () => void stop();
+  }
+  /** Internal, the reader behind `instructionBlocks`: what the owner's agent
+   * `pubkey` reads to build its next turn in `place`, read from the sources
+   * its harness reads. "remote" when it runs elsewhere, where its prompt is
+   * put together; undefined when it is not the owner's agent, is not ready
+   * here, or the caller lacks `host.agentInstructionReads`. Plugins read
+   * `instructionBlocks` instead. */
   instructionSources(
     pubkey: string,
     place: SessionPlace,
   ): InstructionSources | "remote" | undefined {
+    if (!this.readsInstructions()) return undefined;
     const listed = this.find(pubkey);
     if (!listed) return undefined;
     // Hosted and elsewhere agents build their turns where they run.
@@ -5314,7 +5943,7 @@ export class AgentsService extends Service implements Agents {
    * one conversation, so the root would name one that never runs. */
   private async rootInWhole(key: AgentKey, owner: string, place: SessionPlace) {
     if (!place.root) return false;
-    const reads = ownerReads(this.relay(key), pubkeyOf(key));
+    const reads = this.readsOf(key);
     return !!(
       (await reads?.channel(place.channelId))?.dm ||
       (await reads?.soloChat(
@@ -5335,7 +5964,7 @@ export class AgentsService extends Service implements Agents {
     const type = agent && this.types().find((kind) => kind.key === agent.type);
     if (!agent || !this.liveMember(key) || type?.remote)
       throw new Error("No such local agent on this device");
-    const scope = ownerReads(this.relay(key), pubkeyOf(key))?.scope;
+    const scope = this.readsOf(key)?.scope;
     if (!scope) throw new Error("The agent's community is not connected");
     const session = type?.sessionControls?.scope(agent);
     if (purpose === "folder" && session === "community")
@@ -5476,6 +6105,164 @@ export class AgentsService extends Service implements Agents {
         return read;
       },
     };
+  }
+  /** Hosted tool calls by agent and call id, while this copy of Buzz runs. */
+  private readonly hostedClients = new WeakMap<BuzzClient, () => void>();
+  private readonly hostedCalls = new Map<
+    string,
+    { call: string; result: Promise<Reply> }
+  >();
+  callHostedTool(call: HostedToolCall, signal?: AbortSignal): Promise<Reply> {
+    const owner = this.ctx.pluginOwner;
+    const { agent, remote, binding } = this.hosted(call.pubkey);
+    const type = this.types().find((entry) => entry.key === agent.type);
+    const provider = remote.tools;
+    const tool = this.tools().find((entry) => entry.name === call.name);
+    if (!owner || type?.pluginId !== owner.id)
+      throw new Error("Only the agent's provider reports its tool calls");
+    if (
+      !provider ||
+      !tool?.hosted ||
+      // An operation acts for the owner, which a hosted agent may not.
+      tool.operation ||
+      !provider.names.includes(call.name) ||
+      [call.id, call.turn, call.channel, call.root ?? call.channel].some(
+        (part) => typeof part !== "string" || !part,
+      )
+    )
+      throw new Error(`Hosted agents cannot call ${call.name}`);
+    const key = JSON.stringify([agent.key, call.id]);
+    const exact = JSON.stringify([
+      call.turn,
+      call.channel,
+      call.root ?? null,
+      call.name,
+      call.args,
+    ]);
+    const prior = this.hostedCalls.get(key);
+    if (prior) {
+      if (prior.call !== exact)
+        throw new Error("This call differs from the first one with its id");
+      return prior.result;
+    }
+    const ended = new AbortController();
+    const lifetime = AbortSignal.any([
+      ...(signal ? [signal] : []),
+      binding.controller.signal,
+      ended.signal,
+    ]);
+    const channels = binding.session.channels;
+    const available = () => {
+      const now = this.state.agents.find(
+        (entry) => entry.pubkey === call.pubkey && entry.place === "hosted",
+      );
+      const summary =
+        channels.list().channels.find((item) => item.id === call.channel) ??
+        channels.get?.(call.channel);
+      return (
+        !!now &&
+        this.bindingOf(now) === binding &&
+        this.types().find((entry) => entry.key === now.type)?.remote?.tools ===
+          provider &&
+        !now.unfinished &&
+        now.type === agent.type &&
+        now.owner === binding.viewer &&
+        this.communities.snapshot().viewer === binding.viewer &&
+        this.ctx.pluginStatus.isActive(owner.id, owner.revision) &&
+        this.addedTools.snapshot().includes(tool) &&
+        !!summary &&
+        !summary.cached &&
+        hasMember(summary.members, agent.pubkey)
+      );
+    };
+    const check = () => {
+      lifetime.throwIfAborted();
+      let current = false;
+      try {
+        current = available();
+      } finally {
+        // Any failed check ends the call, so the tool sees its signal.
+        if (!current) ended.abort();
+      }
+      if (!current)
+        throw new Error("The hosted agent's conversation is unavailable");
+    };
+    const recheck = () => {
+      try {
+        check();
+      } catch {
+        // `check` ended the call.
+      }
+    };
+    // The agent list, the channel roster and each plugin can change apart.
+    const stops = [
+      this.subscribe(recheck),
+      channels.subscribeList(recheck),
+      this.addedTools.subscribe(recheck),
+      this.ctx.pluginStatus.subscribe(recheck),
+    ];
+    const stop = () => {
+      for (const off of stops) off();
+    };
+    const unavailable = () =>
+      Promise.reject(new Error("A hosted agent has none on this device"));
+    let posts = 0;
+    const client: BuzzClient = {
+      signal: lifetime,
+      pubkey: agent.pubkey,
+      key: agent.key,
+      owner: agent.owner,
+      // The owner's connection reads more than the agent may.
+      query: unavailable,
+      publish: async (event) => {
+        check();
+        const operation = `${call.id}:${posts++}`;
+        const posted = await provider.publish({
+          pubkey: agent.pubkey,
+          community: agent.relay,
+          operation,
+          event,
+          signal: lifetime,
+        });
+        // A repeated call reuses its operations; an earlier run's post for
+        // one must not pass as this event.
+        if (!postedAs(posted, agent.pubkey, event))
+          throw new Error("The provider posted a different event");
+        return posted;
+      },
+      upload: unavailable,
+      media: unavailable,
+      read: unavailable,
+      memories: unavailable,
+      remember: unavailable,
+    };
+    this.hostedClients.set(client, check);
+    nativeToolClient(client, { signal: lifetime, check });
+    const context = Object.freeze({
+      channel: call.channel,
+      ...(call.root ? { root: call.root } : { wholeChannel: true }),
+      hosted: Object.freeze({ call: call.id, turn: call.turn }),
+    });
+    const result = (async () => {
+      try {
+        check();
+        return await callAddedTool(client, context, tool, {
+          args: structuredClone(call.args) as Record<string, unknown>,
+        });
+      } finally {
+        stop();
+        ended.abort();
+      }
+    })();
+    this.hostedCalls.set(key, { call: exact, result });
+    // Only a running call is joined. A later repeat runs the tool again, and
+    // its posts keep their operations, so the provider posts nothing twice.
+    const settle = () => {
+      if (this.hostedCalls.get(key)?.result === result)
+        this.hostedCalls.delete(key);
+    };
+    result.then(settle, settle);
+    return result;
   }
   /** Stops the hosted agent's turn in `place`; false when none was running. */
   async interrupt(
@@ -6286,7 +7073,7 @@ export class AgentsService extends Service implements Agents {
     pubkey: string,
     signal: AbortSignal,
   ) {
-    const channels = attentionChannels(binding);
+    const channels = attentionChannels(binding.session, binding.viewer);
     if (!channels || !binding.session.channels.findLabeled) return;
     // A relay without NIP-CL holds no system channel, so none to leave.
     if (binding.session.channels.channelIdentity?.() === false) return;
@@ -7648,11 +8435,14 @@ export class AgentsService extends Service implements Agents {
     );
   }
   /** Keeps one relay attention for each live agent whose attention is on the
-   * relay, through its community's binding. */
+   * relay, through the connection that hears it. */
   private reconcileAttention(identities: readonly Member[]) {
-    const wanted = new Map<AgentKey, { identity: Member; binding: Binding }>();
+    const wanted = new Map<
+      AgentKey,
+      { identity: Member; binding: Binding | OwnConnection }
+    >();
     for (const identity of identities) {
-      const binding = this.bindingOf(identity);
+      const binding = this.hearerOf(identity);
       if (
         !identity.deleting &&
         binding &&
@@ -7671,7 +8461,8 @@ export class AgentsService extends Service implements Agents {
     const native = this.native;
     for (const [key, { identity, binding }] of wanted) {
       const { session } = binding;
-      const channels = attentionChannels(binding);
+      // Its channel is its owner's, found from them on either connection.
+      const channels = attentionChannels(session, identity.owner);
       if (this.relayAttention.has(key) || !native || !channels) continue;
       const relay = relayAttention({
         agent: identity.pubkey,
@@ -7749,7 +8540,14 @@ export class AgentsService extends Service implements Agents {
       throw new Error(
         "This agent's attention is on its community; connect to change it",
       );
-    const { session, controller } = entry.binding;
+    // The owner signs only through the owner's own session, never through
+    // an agent's connection.
+    const owners = writer === "owner" ? this.bindingOf(identity) : undefined;
+    if (writer === "owner" && owners?.viewer !== identity.owner)
+      throw new Error(
+        "Only the owner's session can save the owner's attention",
+      );
+    const { session, controller } = owners ?? entry.binding;
     const read = session.snapshotRead;
     const artifacts = session.configArtifactWriter;
     if (!read || (writer === "owner" && !artifacts))
@@ -8136,6 +8934,138 @@ export class AgentsService extends Service implements Agents {
       ? binding
       : undefined;
   }
+  /** The connection an agent's own turns read, listen and publish through:
+   * the one `connectAgent` made for it on a host that connects each agent as
+   * itself, or else a view of its community's owner session, which every
+   * agent of the community shares. Owner-side surfaces keep `bindingOf`. */
+  private connectionOf(
+    agent: Pick<Member, "key" | "relay" | "owner" | "pubkey">,
+  ): AgentBinding | undefined {
+    if (this.own) return this.own.get(agent.key)?.binding;
+    const binding = this.bindingOf(agent);
+    const relay = binding && this.bound.get(binding.origin)?.relay;
+    if (!binding || !relay) return undefined;
+    const views = this.views.get(binding) ?? new Map<string, AgentBinding>();
+    this.views.set(binding, views);
+    const view = views.get(agent.pubkey) ?? agentBinding(binding, relay, agent);
+    views.set(agent.pubkey, view);
+    return view;
+  }
+  private readonly views = new WeakMap<Binding, Map<string, AgentBinding>>();
+  /** The agents connected as themselves, once one is: then every agent runs
+   * only on its own connection. */
+  private own?: Map<AgentKey, OwnConnection>;
+  /** The relay the agent's turns read: its own, or its community's. */
+  private relayOf(agent: Pick<Member, "key" | "relay">) {
+    if (this.own) return this.own.get(agent.key)?.binding.relay;
+    const origin = originOf(agent.relay);
+    return origin ? this.bound.get(origin)?.relay : undefined;
+  }
+  /** Runs the agent on `live`, a session signed in as the agent itself,
+   * rather than on its owner's; `memoryListing` lists its memory, which that
+   * session cannot decrypt as the owner. Returns the disconnect. */
+  #connectAgent(agent: OwnAgent, live: OwnLive) {
+    const snapshot = live.relay.snapshot();
+    if (
+      pubkeyOf(agent.key) !== agent.pubkey ||
+      snapshot.session !== live.session ||
+      snapshot.viewer !== agent.pubkey ||
+      snapshot.origin !== live.origin ||
+      snapshot.scope !== live.scope ||
+      (live.session.viewer !== undefined &&
+        live.session.viewer !== agent.pubkey) ||
+      agent.pubkey === agent.owner ||
+      live.scope !== relayPartition(live.origin, agent.pubkey)
+    )
+      throw new Error("An agent's own connection must be signed in as it");
+    if (!this.own) {
+      const own = new Map();
+      this.own = own;
+      // The service's end closes every agent's own connection.
+      this.ctx.effect(() => () => {
+        for (const entry of own.values()) entry.close();
+        own.clear();
+      });
+    }
+    const own = this.own;
+    // A replaced connection is swapped, not removed, so nothing sees the
+    // agent stop and its turns carry on.
+    const previous = own.get(agent.key);
+    // Like an owner reload, a replacement listens from where the replaced
+    // connection did, so replay and catch-up keep what was posted between.
+    const start =
+      previous?.scope === live.scope
+        ? previous.start
+        : Math.floor(Date.now() / 1000);
+    const connection: Connection = { epoch: 0, start };
+    const community = {
+      origin: live.origin,
+      scope: live.scope,
+      viewer: agent.pubkey,
+      session: live.session,
+      controller: new AbortController(),
+      connection,
+    };
+    const binding = agentBinding(
+      community,
+      live.relay,
+      agent,
+      live.memoryListing,
+    );
+    const stopLive = this.listen(
+      binding,
+      live.origin,
+      connection,
+      (heard) => heard.key === agent.key,
+    );
+    // Its relay disconnecting stops it, as `alive` reads; a relay that moves
+    // to another session or identity ends this connection.
+    const stopRelay = live.relay.subscribe(() => {
+      const next = live.relay.snapshot();
+      if (
+        next.session !== live.session ||
+        (next.status === "ready" &&
+          (next.viewer !== agent.pubkey ||
+            next.scope !== live.scope ||
+            next.origin !== live.origin))
+      )
+        entry.stop();
+      else this.update();
+    });
+    const close = () => {
+      stopRelay();
+      stopLive();
+      entry.attending?.stop();
+      entry.controlling?.stop();
+      community.controller.abort();
+    };
+    const entry: OwnConnection = {
+      binding,
+      session: live.session,
+      scope: live.scope,
+      start,
+      controller: community.controller,
+      close,
+      stop: () => {
+        if (own.get(agent.key) !== entry) return;
+        own.delete(agent.key);
+        close();
+        this.update();
+      },
+    };
+    own.set(agent.key, entry);
+    previous?.close();
+    // Its row may be unchanged, but its relay is new.
+    if (!this.update()) this.notify();
+    // A watch held on the replaced session's roster may already be confirmed
+    // here, and no roster change would come to release it.
+    if (previous)
+      runnersOf(this).releaseHeld((heard) => heard.key === agent.key);
+    // Its listener starts connected, so no reconnect refreshes what a replaced
+    // session may have missed.
+    void this.coreMemory.refresh(agent.key);
+    return entry.stop;
+  }
   /** Tells gateway routing each local membership and the community ID its
    * live relay session's transport read. Hosted agents never route there. */
   private syncGateway(identities: readonly Member[]) {
@@ -8165,7 +9095,11 @@ export class AgentsService extends Service implements Agents {
   }
   /** Whether the agent stays running: it is the viewer's, and its community is
    * joined and not disconnected. A reconnect does not stop it. */
-  private alive({ relay, owner }: AgentIdentity) {
+  private alive({ key, relay, owner }: Member) {
+    if (this.own) {
+      const status = this.own.get(key)?.binding.relay.snapshot().status;
+      return !!status && status !== "disconnected";
+    }
     const origin = originOf(relay);
     const entry = origin ? this.bound.get(origin) : undefined;
     return (
@@ -8187,19 +9121,98 @@ export class AgentsService extends Service implements Agents {
    * connecting or retrying, not settled in a refusal or a final error. */
   private reloading(key: AgentKey) {
     const agent = this.agent(key);
-    const origin = agent && originOf(agent.relay);
-    const snapshot = origin && this.bound.get(origin)?.relay.snapshot();
+    const snapshot = agent && this.relayOf(agent)?.snapshot();
     return (
       !!snapshot &&
-      agent.owner === this.communities.snapshot().viewer &&
+      (!!this.own || agent.owner === this.communities.snapshot().viewer) &&
       !!snapshot.reloading &&
       (snapshot.status !== "error" || !!snapshot.retrying)
     );
   }
+  /** Asks the agent's live socket to prove itself now, even if a probe
+   * answered moments ago, and resolves once it is connected and answered, or
+   * rejects when `signal` aborts. Across an in-place reload it follows the
+   * replacement session, and waits until it knows the agent's membership of
+   * `channel`; with no session, and no reload to bring one, it rejects. */
+  private recheck(agent: Agent, channel: string, signal: AbortSignal) {
+    const relay = this.relayOf(agent);
+    return new Promise<void>((resolve, reject) => {
+      let session: RelaySession | undefined;
+      let stopLive: (() => void) | undefined;
+      let stopChannels: (() => void) | undefined;
+      let done = false;
+      const end = (settle: () => void) => {
+        if (done) return;
+        done = true;
+        stopLive?.();
+        stopChannels?.();
+        for (const stop of stops) stop?.();
+        signal.removeEventListener("abort", aborted);
+        settle();
+      };
+      const aborted = () => end(() => reject(signal.reason));
+      const update = () => {
+        const next = this.connectionOf(agent)?.session;
+        if (!next) {
+          if (!this.reloading(agent.key))
+            end(() => reject(new Error("No live session to recheck")));
+          return;
+        }
+        if (next !== session) {
+          stopLive?.();
+          stopChannels?.();
+          session = next;
+          // Subscribed first, so an answer that comes at once is not missed.
+          stopLive = next.live.subscribe(update);
+          stopChannels = next.channels.subscribeList(update, {
+            traffic: false,
+          });
+          next.checkLive(true);
+        }
+        // An update can beat the wake tick: a sleep since the socket proved
+        // itself sends it a fresh probe first.
+        this.probeAfterSleep();
+        const live = next.live.snapshot();
+        if (
+          live.status === "connected" &&
+          !live.checking &&
+          this.known(agent, channel)
+        )
+          end(resolve);
+        // A socket that ended for good will not prove itself.
+        else if (live.status === "error" || live.status === "unavailable")
+          end(() => reject(new Error("The live connection is down")));
+      };
+      // Runs after the community's own listener rebinds it; an agent's own
+      // connection is swapped through the service, not its old relay.
+      const stops = [this.subscribe(update), relay?.subscribe(update)];
+      if (signal.aborted) return aborted();
+      signal.addEventListener("abort", aborted, { once: true });
+      update();
+    });
+  }
+  /** Whether the agent's membership of `channel` is settled: a reload's
+   * channels are only cached until read again, and one absent from a list
+   * still loading, or read only in part, may yet arrive. */
+  private known(agent: Agent, channel: string) {
+    const event = { tags: [["h", channel]] };
+    if (this.member(agent, event) === undefined) return false;
+    if (this.channelOf(agent, event)) return true;
+    const list = this.connectionOf(agent)?.session.channels.list();
+    return list?.status === "ready" && list.coverage !== "partial";
+  }
+  /** Sends each live socket a probe on the first call after a sleep. */
+  private probeAfterSleep() {
+    if (!this.woke()) return;
+    // A sleep can be shorter than the focus check's freshness window.
+    for (const { binding } of this.bound.values())
+      binding?.session.checkLive(true);
+    for (const { session } of this.own?.values() ?? []) session.checkLive(true);
+  }
   /** The agent, while its community's session is live to run it in. */
   private ready(key: AgentKey) {
     const agent = this.agent(key);
-    return agent && this.bindingOf(agent) ? agent : undefined;
+    return agent && this.connectionOf(agent) ? agent : undefined;
   }
 
   /** Reads the agent list from native. Every change is made there first and
@@ -8442,6 +9455,7 @@ export class AgentsService extends Service implements Agents {
     this.forgetReload(entry?.binding?.session);
     if (entry?.binding) this.stranded.delete(entry.binding.scope);
     this.bound.delete(origin);
+    this.mentionListeners.forget(origin);
     this.listings.delete(origin);
     this.edits.delete(origin);
     entry?.stop();
@@ -8488,20 +9502,45 @@ export class AgentsService extends Service implements Agents {
       // A reload for the same viewer listens from where its last session
       // did, so replay and catch-up keep what was posted in between.
       const { listened } = entry;
-      const start =
+      const resumed =
         entry.reloading &&
         listened &&
         listened.viewer === live?.viewer &&
         listened.scope === live?.scope
-          ? listened.start
-          : Math.floor(Date.now() / 1000);
-      if (live)
-        entry.listened = { viewer: live.viewer, scope: live.scope, start };
-      const connection: Connection = { epoch: 0, start };
+          ? listened
+          : undefined;
+      const start = resumed?.start ?? Math.floor(Date.now() / 1000);
+      const mentionStart =
+        resumed?.mentionStart ??
+        (live &&
+          this.mentionListeners.recover(
+            origin,
+            live.viewer,
+            live.scope,
+            start,
+          ));
+      if (live) {
+        entry.listened = {
+          viewer: live.viewer,
+          scope: live.scope,
+          start,
+          ...(mentionStart !== undefined && { mentionStart }),
+        };
+        this.mentionListeners.remember(origin, {
+          viewer: live.viewer,
+          scope: live.scope,
+          start: mentionStart ?? start,
+        });
+      }
+      const connection: Connection = {
+        epoch: 0,
+        start,
+        ...(mentionStart !== undefined && { mentionStart }),
+      };
       entry.binding = live && {
         ...live,
         connection,
-        stopLive: this.listen(live.session, origin, connection),
+        stopLive: this.listen(liveOf(live.session), origin, connection),
       };
       if (live) {
         replyInvocationIntents.set(
@@ -8513,6 +9552,7 @@ export class AgentsService extends Service implements Agents {
           () => replyInvocationIntents.delete(live.session),
           { once: true },
         );
+        if (this.native) this.bindFolderFallback(live);
       }
     }
     // Disconnecting stops its agents even when no binding changed.
@@ -8520,9 +9560,55 @@ export class AgentsService extends Service implements Agents {
     // Its sync reads the community's agent records too.
     if (changed && entry.binding) {
       this.sync();
-      this.refreshCore(origin);
+      this.refreshCore(
+        (agent) =>
+          originOf(agent.relay) === origin && !this.own?.has(agent.key),
+      );
       void this.startConfig(origin, entry.binding);
     }
+  }
+
+  private bindFolderFallback(live: {
+    viewer: string;
+    scope: string;
+    session: RelaySession;
+    controller: AbortController;
+  }) {
+    const { signal } = live.controller;
+    folderFallbackAdmissions.set(
+      live.session,
+      (event, target: MissingFolderFallback) => {
+        const agent = this.agent(target.agent);
+        const type = this.types().find((kind) => kind.key === agent?.type);
+        if (
+          signal.aborted ||
+          !agent ||
+          !this.liveMember(target.agent) ||
+          agent.owner !== live.viewer ||
+          event.pubkey !== live.viewer ||
+          this.relay(target.agent)?.snapshot().session !== live.session ||
+          !type?.turnFolderFallback ||
+          type.remote ||
+          this.executionBinding(target.agent) ||
+          !addressesFallbackAgent(event, target)
+        )
+          throw new Error("The agent's local folder fallback is unavailable");
+        return () =>
+          saveFolderFallback(
+            executionStorage(this.storage),
+            live.scope,
+            event,
+            target,
+          ).catch(() => {
+            throw new TurnFolderError("fallback-session-unavailable");
+          });
+      },
+    );
+    signal.addEventListener(
+      "abort",
+      () => folderFallbackAdmissions.delete(live.session),
+      { once: true },
+    );
   }
 
   /** Brings up the community's config channels when config sync is on and
@@ -8571,15 +9657,19 @@ export class AgentsService extends Service implements Agents {
    * missed while it was down, and is delivered now (`seen` drops the rest).
    * Older history is catch-up's, not replay's. */
   private listen(
-    session: RelaySession,
+    live: Pick<AgentBinding, "session" | "subscribeLive" | "subscribeRoster">,
     origin: string,
     connection: Connection,
+    // A community session never runs an agent connected as itself.
+    heard = (agent: Agent) =>
+      originOf(agent.relay) === origin && !this.own?.has(agent.key),
   ) {
+    const { session } = live;
     let connected = session.live.snapshot().status === "connected";
+    let proven = connected && !session.live.snapshot().checking;
     const since = connection.start;
     if (connected) Object.assign(connection, { epoch: 1, since });
-    const heard = (agent: Agent) => originOf(agent.relay) === origin;
-    const stopEvents = session.subscribeLive(
+    const stopEvents = live.subscribeLive(
       (batch) => runnersOf(this).dispatch(batch, heard, since),
       { replay: true },
     );
@@ -8592,29 +9682,32 @@ export class AgentsService extends Service implements Agents {
       }
       if (now && !connected) {
         this.sync();
-        this.refreshCore(origin);
+        this.refreshCore(heard);
         void this.moveTeams(origin, true);
       }
       connected = now;
+      // Timers held while the socket was unproven start now, not next tick.
+      const wasProven = proven;
+      proven = now && !session.live.snapshot().checking;
+      if (proven && !wasProven) runnersOf(this).tick();
       runnersOf(this).catchUp(false);
     });
     // A roster the relay confirms decides the events held for it.
-    const stopRosters = session.channels.subscribeList?.(() =>
+    const stopRosters = live.subscribeRoster(() =>
       runnersOf(this).releaseHeld(heard),
     );
     return () => {
       stopEvents();
       stopStatus();
-      stopRosters?.();
+      stopRosters();
     };
   }
 
-  /** Refreshes the cached `core` memory of each agent running in the
-   * community, which may have changed elsewhere while it was not connected. */
-  private refreshCore(origin: string) {
+  /** Refreshes the cached `core` memory of each running agent a connection
+   * hears, which may have changed elsewhere while it was not connected. */
+  private refreshCore(heard: (agent: Agent) => boolean) {
     for (const agent of this.state.running)
-      if (originOf(agent.relay) === origin)
-        void this.coreMemory.refresh(agent.key);
+      if (heard(agent)) void this.coreMemory.refresh(agent.key);
   }
 
   // Joins identities, records and the connections into the running and visible
@@ -8736,7 +9829,9 @@ export class AgentsService extends Service implements Agents {
     runnersOf(this).resume(
       new Set(
         running
-          .filter((agent) => this.bindingOf(agent) || this.reloading(agent.key))
+          .filter(
+            (agent) => this.connectionOf(agent) || this.reloading(agent.key),
+          )
           .map((a) => a.key),
       ),
     );
@@ -8769,11 +9864,10 @@ export class AgentsService extends Service implements Agents {
    * the owner has not joined. A watch of "all" hears what the session already
    * listens to. A copy that does not hold an agent leaves its channels out. */
   private attend(running: readonly Agent[]) {
-    const wanted = new Map<Binding, Set<string>>();
-    for (const { binding } of this.bound.values())
-      if (binding) wanted.set(binding, new Set());
+    const wanted = new Map<Binding | OwnConnection, Set<string>>();
+    for (const target of this.hearing()) wanted.set(target, new Set());
     for (const agent of running) {
-      const channels = this.bindingOf(agent);
+      const channels = this.hearerOf(agent);
       const ids = channels && wanted.get(channels);
       if (!ids || !agent.attentionEnabled || !runnersOf(this).runs(agent.key))
         continue;
@@ -8794,16 +9888,30 @@ export class AgentsService extends Service implements Agents {
     }
   }
 
+  /** Each connection that hears agents' watched channels and control frames:
+   * the community sessions, and every agent's own connection. */
+  private hearing() {
+    const targets: (Binding | OwnConnection)[] = [];
+    for (const { binding } of this.bound.values())
+      if (binding) targets.push(binding);
+    for (const entry of this.own?.values() ?? []) targets.push(entry);
+    return targets;
+  }
+  /** The connection that hears `agent`'s watches and Stop: its own, on a
+   * host that connects it as itself, or else its community's. */
+  private hearerOf(agent: Pick<Member, "key" | "relay" | "owner">) {
+    return this.own ? this.own.get(agent.key) : this.bindingOf(agent);
+  }
+
   /** Hears, in each community, the owner's control frames to the agents this
    * copy runs there, so Stop on the owner's other devices reaches their turns.
    * A copy that does not hold an agent leaves it out, and stays silent. */
   private control(running: readonly Agent[]) {
     const native = this.native;
-    const wanted = new Map<Binding, Map<string, Agent>>();
-    for (const { binding } of this.bound.values())
-      if (binding) wanted.set(binding, new Map());
+    const wanted = new Map<Binding | OwnConnection, Map<string, Agent>>();
+    for (const target of this.hearing()) wanted.set(target, new Map());
     for (const agent of running) {
-      const binding = this.bindingOf(agent);
+      const binding = this.hearerOf(agent);
       const agents = binding && wanted.get(binding);
       if (agents && runnersOf(this).runs(agent.key))
         agents.set(agent.pubkey, agent);
@@ -8941,7 +10049,7 @@ export class AgentsService extends Service implements Agents {
   /** The event's channel as the agent's community knows it, if at all. */
   private channelOf(agent: Agent, event: Pick<RelayEvent, "tags">) {
     const channel = event.tags.find((tag) => tag[0] === "h")?.[1];
-    const channels = this.bindingOf(agent)?.session.channels;
+    const channels = this.connectionOf(agent)?.session.channels;
     if (!channel || !channels) return undefined;
     return (
       channels.list().channels.find((item) => item.id === channel) ??
@@ -9082,6 +10190,33 @@ function listed(channels: RelaySession["channels"], signal: AbortSignal) {
   });
 }
 
+/** How long the host waits for a provider to post one queued message. */
+const PROVIDER_POST_MS = 60_000;
+
+/** Whether `posted` is `template` signed by `pubkey`; a provider may add tags. */
+function postedAs(
+  posted: Readonly<{
+    pubkey: string;
+    kind: number;
+    content: string;
+    tags: readonly (readonly string[])[];
+  }>,
+  pubkey: string,
+  template: Readonly<{
+    kind: number;
+    content: string;
+    tags?: readonly (readonly string[])[];
+  }>,
+) {
+  const tags = new Set(posted.tags.map((tag) => JSON.stringify(tag)));
+  return (
+    posted.pubkey === pubkey &&
+    posted.kind === template.kind &&
+    posted.content === template.content &&
+    (template.tags ?? []).every((tag) => tags.has(JSON.stringify(tag)))
+  );
+}
+
 /** The membership's community, as its owner knows it. */
 /** The origin of the agent's home community, as native saved it on the row:
  * the community it was first in, where its membership's key is its pubkey. */
@@ -9194,12 +10329,11 @@ function sameTeam(copy: Team, local: Team) {
   );
 }
 
-/** The NIP-AP channels this session's viewer made: an agent's attention
- * channel is found from its owner, the one who made it (Find). */
-function attentionChannels(binding: Binding) {
-  const { session } = binding;
+/** The NIP-AP channels `owner` made, read through `session`: an agent's
+ * attention channel is found from its owner, the one who made it (Find). */
+function attentionChannels(session: RelaySession, owner: string) {
   if (!session.relayAuthor) return undefined;
-  return createConfigChannels(session, binding.viewer, {
+  return createConfigChannels(session, owner, {
     read:
       session.snapshotRead ??
       (() => Promise.reject(new Error("Relay reads are unavailable"))),

@@ -73,9 +73,6 @@ test("nested replies send, stay open, and reveal through links at readable panel
   });
   expect(ordinaryGeometry.replyLeft).toBe(ordinaryGeometry.rootLeft);
   expect(ordinaryGeometry.connector).toBe("none");
-  await panel.screenshot({
-    path: test.info().outputPath("ordinary-thread-replies.png"),
-  });
   await editor.fill("Nested browser reply");
   await hoverMessage(parent);
   await parent.getByRole("button", { name: "Reply", exact: true }).click();
@@ -323,9 +320,6 @@ test("nested replies send, stay open, and reveal through links at readable panel
           document.documentElement.setAttribute("data-color-mode", mode),
         theme,
       );
-      await panel.screenshot({
-        path: test.info().outputPath(`nested-${width}-${theme}.png`),
-      });
     }
   }
   await page.setViewportSize({ width: 1440, height: 950 });
@@ -571,9 +565,7 @@ for (const width of [1280, 700, 390])
         panel.getByRole("region", { name: "Thread messages", exact: true }),
       ).toHaveAttribute("aria-busy", "false");
       await branch
-        .locator(":scope > div")
-        .nth(1)
-        .getByRole("button")
+        .getByRole("button", { name: /^View \d+ repl/ })
         .press("Enter");
       await expect(
         panel.locator(`[data-message-id="${ids[1]}"]`),
@@ -589,17 +581,18 @@ for (const width of [1280, 700, 390])
     };
     await page.setViewportSize({ width, height: 950 });
     await expandAll();
-    // Stacked bubbles share one avatar, so only the last of a run hooks in.
+    // Stacked bubbles share one avatar on the first row, so only the first of a
+    // run hooks in.
     const hooks = await panel
       .locator(
-        `[data-message-id="${ids[9]}"], [data-message-id="${continuation.id}"]`,
+        `[data-message-id="${ids[8]}"], [data-message-id="${ids[9]}"], [data-message-id="${continuation.id}"]`,
       )
       .evaluateAll((rows) =>
         rows.map(
           (row) => getComputedStyle(row.closest("li"), "::before").content,
         ),
       );
-    expect(hooks).toEqual(["none", '""']);
+    expect(hooks).toEqual(['""', "none", "none"]);
     // A same-parent continuation keeps its full timestamp for assistive
     // technology without an inline clock or a bubble hover.
     const continuationRow = panel.locator(
@@ -835,7 +828,4 @@ for (const width of [1280, 700, 390])
           .getByRole("group", { name: "Message actions", exact: true }),
       ).toHaveCSS("opacity", "0");
     }
-    await panel.screenshot({
-      path: test.info().outputPath(`crowded-${width}.png`),
-    });
   });

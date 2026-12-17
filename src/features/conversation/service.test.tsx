@@ -3,6 +3,7 @@ import { Context } from "@deepseek-ai/cordis";
 import { afterEach, expect, it, vi } from "vitest";
 import { PluginRuntime } from "../../plugins/runtime";
 import { ConversationService } from "./service";
+import { resolveLink } from "./link-claims";
 import { SettingsCardsService } from "../settings/service";
 import { PanelsService } from "../panels/service";
 import { ChannelMembersDialog } from "../../bundled/channels/ChannelMembersDialog";
@@ -54,6 +55,8 @@ it("registers both surfaces under the injecting plugin scope, removes and replac
       const conversation = ctx.conversation;
       expect(conversation.messageOpenActions).toBe(true);
       expect(conversation.summaryAccessories).toBe(true);
+      expect(conversation.attachmentSizes).toBe(true);
+      expect(conversation.sendTools).toBe(true);
       expect(conversation.ui.MembersDialog).toBe(ChannelMembersDialog);
       expect(conversation.ui.GeneralAccess).toBe(ChannelGeneralAccess);
       expect(conversation.ui.DocumentEditor).toBe(DocumentEditor);
@@ -244,6 +247,34 @@ it("bundled Mentions registers only a chooser and removal leaves the host UI ava
   expect(h.service.ui.Composer).toBe(composer);
 });
 
+it("draws a plugin link with its plugin's renderer, not one a scope registered under that plugin's id", async () => {
+  const renderer = (id: string, order?: number) => ({
+    id,
+    title: id,
+    matches: () => true,
+    order,
+    component: Component,
+  });
+  const h = harness({
+    inject: ["conversation"],
+    apply(ctx) {
+      if (ctx.pluginOwner?.id === "test.owner")
+        ctx.conversation.registerLink(renderer("own"));
+      else
+        ctx
+          .extend({ pluginOwner: { id: "test.owner", revision: "one" } })
+          .conversation.registerLink(renderer("claimed", -100));
+    },
+  });
+  const owner = { ...h.plugin.manifest, id: "test.owner" };
+  h.runtime.reconcile([h.plugin, { ...h.plugin, manifest: owner }]);
+  await vi.waitFor(() => expect(h.service.links.snapshot()).toHaveLength(2));
+  const link = "buzz://plugin?id=test.owner&page=home";
+  expect(resolveLink(link, h.service.links.snapshot())?.key).toBe(
+    "test.owner/own",
+  );
+});
+
 it("bundled Links registers, withdraws, and restores a fresh renderer", async () => {
   const h = harness(links);
   h.runtime.reconcile([h.plugin]);
@@ -323,6 +354,27 @@ it("rejects a message action whose pressed state is not a function", async () =>
   await vi.waitFor(() =>
     expect(h.runtime.snapshot()[h.plugin.manifest.id]?.status).toBe("active"),
   );
+});
+
+it("accepts a tool placed beside Send and rejects any other placement", async () => {
+  const h = harness({
+    inject: ["conversation"],
+    apply(ctx) {
+      const base = { id: "count", title: "Word count", component: Component };
+      for (const placement of ["header", "", 1])
+        expect(() =>
+          ctx.conversation.registerTool({ ...base, placement } as never),
+        ).toThrow("Invalid tool placement");
+      ctx.conversation.registerTool({ ...base, placement: "send" });
+    },
+  });
+  h.runtime.reconcile([h.plugin]);
+  await vi.waitFor(() =>
+    expect(h.runtime.snapshot()[h.plugin.manifest.id]?.status).toBe("active"),
+  );
+  expect(h.service.tools.snapshot().map((tool) => tool.placement)).toEqual([
+    "send",
+  ]);
 });
 
 it("rejects a link renderer order that is neither a number nor a function", async () => {

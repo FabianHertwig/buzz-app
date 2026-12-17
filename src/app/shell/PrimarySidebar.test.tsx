@@ -1204,6 +1204,37 @@ it("shows a channel group's row controls after its Team row's name, in order", a
     await act(() => setControls?.("open"));
     expect(status()).toHaveAttribute("aria-current", "page");
     expect(notes()).not.toHaveAttribute("aria-current");
+    expect(row()).not.toHaveAttribute("aria-current");
+
+    // Selecting the channel row itself marks only the row as current while its
+    // controls stay unselected.
+    await act(() => setControls?.("rest"));
+    view.rerender(
+      <ToastProvider>
+        <PrimarySidebar
+          relay={h.relay}
+          navigator={h.navigator}
+          target={conversationTarget(h.scope, "source")}
+        >
+          {null}
+        </PrimarySidebar>
+      </ToastProvider>,
+    );
+    expect(row()).toHaveAttribute("aria-current", "page");
+    expect(status()).not.toHaveAttribute("aria-current");
+    view.rerender(
+      <ToastProvider>
+        <PrimarySidebar
+          relay={h.relay}
+          navigator={h.navigator}
+          target={conversationTarget(h.scope, "chat")}
+        >
+          {null}
+        </PrimarySidebar>
+      </ToastProvider>,
+    );
+    expect(row()).not.toHaveAttribute("aria-current");
+    await act(() => setControls?.("open"));
 
     // The row's Actions menu leads with the menu items the controls give.
     await openActions();
@@ -1937,7 +1968,10 @@ it("shows a disabled region's chat in Solo while leaving its saved filing dorman
     await user.keyboard("{Shift>}{F10}{/Shift}");
     const menu = await screen.findByRole("menu", { name: "Actions for Owned" });
     expect(
-      within(menu).queryByRole("menuitem", { name: "Move to…" }),
+      within(menu).getByRole("menuitem", { name: "Chat settings" }),
+    ).toBeVisible();
+    expect(
+      within(menu).queryByRole("menuitem", { name: "Move to" }),
     ).toBeNull();
     expect(preferences.queries.snapshot().data?.assignments.owned).toBe(
       "personal",

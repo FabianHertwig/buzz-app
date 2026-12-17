@@ -484,6 +484,14 @@
   overflow: hidden;
   white-space: nowrap;
 }
+.sectionMetadata {
+  color: var(--text-metadata);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 /* Collapsed headings stand in for their hidden rows: bold for backlog or for
    anything that needs you. Muted destinations stay quiet. */
 .channelSection:has(
@@ -496,7 +504,7 @@
   details:not([open])
   .sectionTitle {
   color: var(--text-navigation-unread);
-  font-weight: var(--type-weight-semibold);
+  font-weight: var(--type-weight-unread);
 }
 .contributionFeedback {
   margin: 0;
@@ -949,7 +957,7 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
 }
 .channelMenuLabel[data-ordinary] {
   color: var(--text-navigation-unread);
-  font-weight: var(--type-weight-semibold);
+  font-weight: var(--type-weight-unread);
 }
 .channelMenuIndicators {
   display: flex;

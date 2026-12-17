@@ -33,6 +33,7 @@
 }
 .search {
   min-width: 0;
+  margin-inline-start: auto;
   flex: 0 1 var(--size-navigator);
 }
 .body {

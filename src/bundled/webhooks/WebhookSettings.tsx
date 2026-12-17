@@ -48,8 +48,10 @@ import {
 import {
   type Integration,
   latestIntegrationSources,
-  ownerLabel,
+  useChannelNames,
+  useIdentities,
 } from "./integrations";
+import { IdentityName, OwnerName, RowAvatar } from "./IdentityName";
 import { MessageDataPreview } from "./MessageDataPreview";
 import { summarizePagerDutyFilter } from "./pagerduty-filter";
 import { parseSubscription, SUBSCRIPTION_TYPE } from "./subscriptions";
@@ -898,7 +900,6 @@ function IntegrationDetail({
   gateway,
   relay,
   integration,
-  channelName,
   copyText,
   remove,
   onSaved,
@@ -910,13 +911,12 @@ function IntegrationDetail({
   integration: Readonly<{
     id: string;
     agent: string;
-    name: string;
+    name: string | undefined;
     owner?: string | undefined;
     url?: string | undefined;
     provider?: string | undefined;
     settings?: unknown;
   }>;
-  channelName: (id: string) => string;
   copyText: Services["host"]["writeClipboardText"];
   remove: (() => Promise<void>) | undefined;
   onSaved: (settings: unknown) => void;
@@ -930,6 +930,15 @@ function IntegrationDetail({
   const { subscriptions, error } = useSubscribedChannels(
     session,
     integration.agent,
+  );
+  const identity = useIdentities(session, [
+    integration.owner,
+    integration.agent,
+  ]);
+  const source = identity(integration.agent, integration.name, true);
+  const channelName = useChannelNames(
+    session.channels,
+    (subscriptions ?? []).map(({ channel }) => channel),
   );
   const sorted = [...(subscriptions ?? [])].sort((a, b) =>
     channelName(a.channel).localeCompare(channelName(b.channel)),
@@ -953,10 +962,14 @@ function IntegrationDetail({
   return (
     <section aria-label="Integration detail" className={styles.form}>
       <header className={styles.paneHeader}>
-        <h3 className={styles.paneTitle}>{integration.name}</h3>
+        <h3 className={styles.paneTitle}>{source.name}</h3>
         <p className={styles.hint}>
-          {ownerLabel(session.viewer, integration.owner)} · source agent{" "}
-          {integration.agent.slice(0, 8)}
+          <OwnerName
+            viewer={session.viewer}
+            owner={integration.owner}
+            identity={identity}
+          />{" "}
+          · source agent <IdentityName identity={source} />
         </p>
         {!owned && (
           <p className={styles.help}>
@@ -1038,7 +1051,7 @@ function IntegrationDetail({
         <section aria-label="Delete webhook" className={styles.section}>
           {confirming && (
             <p className={styles.help}>
-              Delete {integration.name}? Its URL will stop accepting deliveries.
+              Delete {source.name}? Its URL will stop accepting deliveries.
               {session.archives?.writable &&
                 " Its source agent will be archived."}{" "}
               Existing messages will stay in Buzz.
@@ -1091,10 +1104,6 @@ function Webhooks({
   session,
   community,
 }: Shared & { session: Session; community: string; create: CreateTrigger }) {
-  const list = useSyncExternalStore(
-    session.channels.subscribeList,
-    session.channels.list,
-  );
   useEffect(() => session.channels.ensureList(), [session]);
   const [revision, setRevision] = useState(0);
   const relay = httpsOrigin(community);
@@ -1193,10 +1202,7 @@ function Webhooks({
       provider,
       url,
       settings,
-      name:
-        namesByAgent.get(agent) ??
-        PROVIDERS.find((entry) => entry.provider === provider)?.name ??
-        provider,
+      name: namesByAgent.get(agent),
       owner: session.viewer as string | undefined,
     }),
   );
@@ -1217,19 +1223,34 @@ function Webhooks({
         !archived.has(source.agent) &&
         source.owner !== session.viewer,
     );
+  const identity = useIdentities(
+    session,
+    [...mine, ...others].flatMap((entry) => [entry.owner, entry.agent]),
+  );
+  // Only a source profile's name labels an integration, so registrations
+  // without one stay apart by their source agent's key.
+  const source = (entry: { agent: string; name: string | undefined }) =>
+    identity(entry.agent, entry.name, true);
   const yoursFirst = (entry: { owner?: string | undefined }) =>
     entry.owner === session.viewer ? 0 : 1;
   const sorted = [...mine, ...others].sort(
-    (a, b) => yoursFirst(a) - yoursFirst(b) || a.name.localeCompare(b.name),
+    (a, b) =>
+      yoursFirst(a) - yoursFirst(b) ||
+      source(a).name.localeCompare(source(b).name),
   );
   const creating = selected === CREATE;
-  const chosen =
-    selected ?? sorted.find((entry) => listed.has(entry.agent))?.id;
+  // The integration opened by default stays open while it's listed, so a
+  // rename that reorders the list doesn't swap the pane and drop its draft.
+  const [opening, setOpening] = useState<string>();
+  const open =
+    selected !== undefined
+      ? undefined
+      : mine.some((entry) => entry.id === opening)
+        ? opening
+        : sorted.find((entry) => listed.has(entry.agent))?.id;
+  if (open !== opening) setOpening(open);
+  const chosen = selected ?? open;
   const current = sorted.find((entry) => entry.id === chosen);
-  const names = new Map(
-    list.channels.map((channel) => [channel.id, channel.name]),
-  );
-  const channelName = (id: string) => names.get(id) ?? id.slice(0, 8);
 
   function updateSettings(id: string, saved: unknown) {
     const next = integrationSettings(saved);
@@ -1323,12 +1344,20 @@ function Webhooks({
               <button
                 type="button"
                 className={styles.row}
+                data-avatar=""
                 aria-current={current === integration || undefined}
                 onClick={() => setSelected(integration.id)}
               >
-                <span className={styles.rowName}>{integration.name}</span>
+                <RowAvatar identity={source(integration)} />
+                <span className={styles.rowName}>
+                  {source(integration).name}
+                </span>
                 <span className={styles.hint}>
-                  {ownerLabel(session.viewer, integration.owner)}
+                  <OwnerName
+                    viewer={session.viewer}
+                    owner={integration.owner}
+                    identity={identity}
+                  />
                 </span>
               </button>
             </li>
@@ -1393,7 +1422,6 @@ function Webhooks({
           integration={current}
           onSaved={(saved) => updateSettings(current.id, saved)}
           reload={() => reloadSettings(current.id)}
-          channelName={channelName}
           copyText={host.writeClipboardText}
           remove={
             listed.has(current.agent)
