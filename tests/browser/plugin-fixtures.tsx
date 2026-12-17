@@ -26,7 +26,12 @@ import type {
 import type { RelayData } from "../../src/features/relay/service";
 import { ModelPicker } from "../../src/features/agents/ModelPicker";
 import { PanelSubview } from "../../src/features/panels/PanelSubview";
-import { FolderOpenIcon, NoteIcon } from "../../src/shared/design-system/icons";
+import {
+  ChatCircleIcon,
+  FolderOpenIcon,
+  NoteIcon,
+} from "../../src/shared/design-system/icons";
+import type { ComposerChips } from "../../src/features/conversation/contracts";
 import { Dialog } from "../../src/shared/design-system/ui/Dialog";
 import { Button } from "../../src/shared/design-system/ui/Button";
 import type { SidebarCardBodyProps } from "../../src/features/channel-navigation/sidebar-sections-service";
@@ -307,6 +312,98 @@ const chipsFixture: BundledPlugin = {
               </button>
             </div>
           ) : null,
+      });
+      // Review comments, as a document-review plugin would attach them: each
+      // row draws its quoted passage and the note on it, and its text carries
+      // the same, plainly, for readers without the plugin.
+      let commentChips: ComposerChips | undefined;
+      const comments = [
+        {
+          id: "c1",
+          line: 12,
+          quote: "We ship the redesign to everyone on Monday.",
+          note: "Can we stage this behind a flag first?",
+        },
+        {
+          id: "c2",
+          line: 31,
+          quote: "Support has the new macros ready.",
+          note: "Link the macros doc here.",
+        },
+        {
+          id: "c3",
+          line: 48,
+          quote: "Rollback takes about an hour.",
+          note: "That feels long. Do we have a faster path?",
+        },
+      ];
+      const label = (count: number) =>
+        `${count} comment${count === 1 ? "" : "s"}`;
+      ctx.conversation.registerAccessory({
+        id: "comments",
+        title: "Comments",
+        chip: {
+          icon: () => <ChatCircleIcon size={14} />,
+          renderItem: ({ item }) => {
+            const [first = "", ...rest] = item.text.split("\n");
+            const quote = first.replace(/^> /, "");
+            const line = comments.find((each) => each.id === item.id)?.line;
+            return (
+              <div data-comment-item style={{ display: "grid", gap: 2 }}>
+                <span style={{ fontSize: 12, opacity: 0.6 }}>
+                  {line ? `Line ${line}` : "Comment"}
+                </span>
+                <span
+                  style={{
+                    borderLeft: "2px solid currentColor",
+                    paddingLeft: 8,
+                    opacity: 0.65,
+                    fontStyle: "italic",
+                  }}
+                >
+                  {quote}
+                </span>
+                <span>{rest.join("\n")}</span>
+              </div>
+            );
+          },
+          // The label follows the count, as the plugin keeps it.
+          onRemoveItem: (chip, itemId) => {
+            const left = (chip.items ?? []).filter(
+              (each) => each.id !== itemId,
+            );
+            if (left.length)
+              commentChips?.update({
+                ...chip,
+                label: label(left.length),
+                items: left,
+              });
+          },
+        },
+        component: ({ chips }) => {
+          commentChips = chips;
+          return chips ? (
+            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                style={{ width: "auto", padding: "2px 10px" }}
+                disabled={chips.list.length > 0}
+                onClick={() =>
+                  chips.insert({
+                    id: "review",
+                    label: label(comments.length),
+                    items: comments.map(({ id, quote, note }) => ({
+                      id,
+                      text: `> ${quote}\n${note}`,
+                    })),
+                  })
+                }
+              >
+                Attach comments
+              </button>
+            </div>
+          ) : null;
+        },
       });
     },
   },

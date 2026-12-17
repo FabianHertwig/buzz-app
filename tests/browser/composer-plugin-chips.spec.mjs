@@ -65,15 +65,19 @@ test("a plugin's chip lists its items in the draft, removes one, and shows them 
   await page.waitForFunction(() =>
     document.getAnimations().every((motion) => motion.playState !== "running"),
   );
-  const after = await popover.boundingBox();
-  expect(Math.abs((after?.x ?? 0) - (before?.x ?? 0))).toBeLessThan(2);
-  expect(
-    Math.abs(
-      (after?.y ?? 0) +
-        (after?.height ?? 0) -
-        ((before?.y ?? 0) + (before?.height ?? 0)),
-    ),
-  ).toBeLessThan(2);
+  // It settles back on the chip once it measures its new height.
+  const edges = async () => {
+    const box = await popover.boundingBox();
+    return {
+      left: Math.round(box?.x ?? 0),
+      bottom: Math.round((box?.y ?? 0) + (box?.height ?? 0)),
+    };
+  };
+  const was = {
+    left: Math.round(before?.x ?? 0),
+    bottom: Math.round((before?.y ?? 0) + (before?.height ?? 0)),
+  };
+  await expect.poll(edges).toEqual(was);
   expect(await page.evaluate(() => globalThis.planItemsRemoved)).toEqual([
     "notify",
   ]);
@@ -123,5 +127,71 @@ test("a plugin's chip lists its items in the draft, removes one, and shows them 
     "Ship the revised launch plan",
     "Publish the release notes",
   ]);
+  await expect(readOnly.getByRole("button")).toHaveCount(0);
+});
+
+test("a plugin draws its chip's items richer than text, in the draft and once sent", async ({
+  page,
+  app,
+}) => {
+  const published = [];
+  await page.route("**/api/relay/primary/sign", (route) =>
+    route.fulfill({ json: app.sign(route.request().postDataJSON()) }),
+  );
+  await page.route("**/api/relay/primary/publish", async (route) => {
+    const event = route.request().postDataJSON();
+    published.push(event);
+    await route.fulfill({ json: { accepted: true, event_id: event.id } });
+  });
+  await open(page, app);
+  const composer = page.getByRole("textbox", {
+    name: "Message #Alpha",
+    exact: true,
+  });
+  await composer.click();
+  await composer.pressSequentially("Feedback on the plan: ");
+  await page.getByRole("button", { name: "Attach comments" }).click();
+  await composer.getByRole("button", { name: "3 comments, 3 items" }).click();
+  const popover = page.getByRole("dialog", { name: "3 comments" });
+  const rows = popover.locator("[data-comment-item]");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.first()).toContainText("Line 12");
+  await expect(rows.first()).toContainText(
+    "We ship the redesign to everyone on Monday.",
+  );
+  await expect(rows.first()).toContainText(
+    "Can we stage this behind a flag first?",
+  );
+
+  // Removing one: the plugin hears of it and relabels its chip.
+  await popover
+    .getByRole("button", { name: /^Remove > Support has the new macros/ })
+    .click();
+  await page.keyboard.press("Escape");
+  await expect(
+    composer.getByRole("button", { name: "2 comments, 2 items" }),
+  ).toBeVisible();
+
+  await page.getByRole("button", { name: "Send message" }).click();
+  const messages = () => published.filter((event) => event.kind === 9);
+  await expect.poll(() => messages().length).toBe(1);
+  const [sent] = messages();
+  expect(sent.content).toBe("Feedback on the plan: 2 comments");
+  const tag = sent.tags.find(([name]) => name === "buzz-tokens-v1");
+  // Readers without the plugin get the same quote and note as text.
+  expect(JSON.parse(tag[1])[0].items).toEqual([
+    {
+      id: "c1",
+      text: "> We ship the redesign to everyone on Monday.\nCan we stage this behind a flag first?",
+    },
+    {
+      id: "c3",
+      text: "> Rollback takes about an hour.\nThat feels long. Do we have a faster path?",
+    },
+  ]);
+
+  await page.getByRole("button", { name: "2 comments, 2 items" }).click();
+  const readOnly = page.getByRole("dialog", { name: "2 comments" });
+  await expect(readOnly.locator("[data-comment-item]")).toHaveCount(2);
   await expect(readOnly.getByRole("button")).toHaveCount(0);
 });
