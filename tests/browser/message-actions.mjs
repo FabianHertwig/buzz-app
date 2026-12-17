@@ -35,4 +35,10 @@ export const hoverMessage = async (row) => {
         .locator("[data-message-action-anchor], [data-message-attachments] > *")
         .first();
   await target.hover();
+  // A pointer that enters moving upward hovers the row only once it rests.
+  // A hover retried after the timeline scrolls can move the pointer up, and a
+  // toolbar is hidden until then.
+  await expect(
+    target.locator("xpath=ancestor::*[@data-actions-hovered]"),
+  ).toHaveCount(1);
 };
