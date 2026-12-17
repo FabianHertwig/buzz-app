@@ -4814,8 +4814,6 @@ export function createRelaySession(
           batchLocal ??= local();
           const nextLocal = batchLocal;
           if (!matching.length) {
-            // An unmatched batch can change local eligibility or evict an
-            // external target that a retained auxiliary event depends on.
             let targetChanged = false;
             if (remoteUsesTargets) {
               const currentRemovals = targetRemovals();

@@ -197,7 +197,6 @@ export function startDeviceIndex(relay: RelayData, cap = DEVICE_MESSAGES_CAP) {
       corpus.remove((doc) => gone.has(doc.channelId));
       changed();
     };
-    // Passive: connecting doesn't read the stream from the relay.
     const stream = session.observeAccepted([...SEARCH_KINDS, 5, 9005], ingest, {
       onReset(clearAll) {
         if (clearAll) {
