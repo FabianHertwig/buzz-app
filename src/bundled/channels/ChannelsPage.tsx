@@ -173,6 +173,7 @@ import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
 import {
   useChannelList,
+  sameRosterChannel,
   useChannelRoster,
   useRelayConnection,
 } from "../../features/relay/react";
@@ -187,6 +188,7 @@ import {
 import { PanelWorkspace } from "../../features/panels/PanelWorkspace";
 import { usePanelSplit } from "../../features/panels/usePanelSplit";
 import { PanelDock } from "../../features/panels/PanelDock";
+import { PaneShownScope } from "../../features/panels/pane-shown";
 import { COMPANION_SPLIT, PanelFrame } from "../../features/panels/PanelFrame";
 import { diagnosticsAvailable } from "../../features/developer/mode";
 import { OutboxStatus } from "./OutboxStatus";
@@ -703,18 +705,63 @@ function ChannelWorkspace({
     !!draft ||
     (navigation?.target.kind === "page" &&
       navigation.target.route?.params === "empty");
+  const listedDestination =
+    !emptyDestination && destinationChannel
+      ? (channels.find((channel) => channel.id === destinationChannel) ??
+        // The sidebar omits some joined channels that can still be opened.
+        list.channels.find((channel) => channel.id === destinationChannel))
+      : undefined;
+  const previewChannelId = emptyDestination
+    ? undefined
+    : destinationChannel
+      ? !listedDestination && previewAvailable
+        ? destinationChannel
+        : undefined
+      : !navigation
+        ? visiblePreviewChannel
+        : undefined;
+  // Unlisted public previews are excluded from the joined roster, so subscribe
+  // to that preview's own metadata while it is open (e.g. an admin archiving it).
+  // `channels.get` allocates a fresh summary on each call, so cache the last
+  // snapshot by non-activity roster equality for useSyncExternalStore stability.
+  const lastPreview = useRef<
+    | {
+        queries: RelaySession["channels"];
+        id: string;
+        summary: ChannelSummary | undefined;
+      }
+    | undefined
+  >(undefined);
+  const readPreview = useCallback(() => {
+    if (!previewChannelId) return undefined;
+    const next = queries.channels.get?.(previewChannelId);
+    const prior = lastPreview.current;
+    if (
+      prior?.queries === queries.channels &&
+      prior.id === previewChannelId &&
+      (prior.summary === next ||
+        (prior.summary !== undefined &&
+          next !== undefined &&
+          sameRosterChannel(prior.summary, next)))
+    )
+      return prior.summary;
+    lastPreview.current = {
+      queries: queries.channels,
+      id: previewChannelId,
+      summary: next,
+    };
+    return next;
+  }, [queries.channels, previewChannelId]);
+  const previewChannel = useSyncExternalStore(
+    previewChannelId ? queries.channels.subscribeList : noSubscribe,
+    readPreview,
+    readPreview,
+  );
   const requestedDestination = emptyDestination
     ? undefined
     : destinationChannel
-      ? (channels.find((channel) => channel.id === destinationChannel) ??
-        // The sidebar omits some joined channels that can still be opened.
-        list.channels.find((channel) => channel.id === destinationChannel) ??
-        (previewAvailable
-          ? queries.channels.get?.(destinationChannel)
-          : undefined))
-      : ((!navigation && visiblePreviewChannel
-          ? queries.channels.get?.(visiblePreviewChannel)
-          : undefined) ??
+      ? (listedDestination ?? previewChannel)
+      : (previewChannel ??
         channels.find((channel) => channel.id === selected) ??
         // A computed choice stays put while its channel is listed, so a channel
         // flagged or added later never swaps the one being read.
@@ -1007,6 +1054,7 @@ function ChannelWorkspace({
     currentId,
     "messages",
     navigator,
+    cached,
   );
   useConversationFocus(
     focus,
@@ -4006,7 +4054,7 @@ function ChannelWorkspace({
                     signal: navigation?.signal,
                   }));
               }}
-              onFailed={(channelId, message, retry) => {
+              onFailed={(channelId, message, retry, abandon) => {
                 notify(
                   message,
                   "error",
@@ -4015,6 +4063,7 @@ function ChannelWorkspace({
                         label: "Retry restoring message",
                         onClick: () => void retry(),
                         timeout: Infinity,
+                        onDismiss: abandon,
                       }
                     : undefined,
                 );
@@ -4078,83 +4127,90 @@ function ChannelWorkspace({
                 body
               ) : (
                 <div className={styles.mainWorkspace}>
-                  <PanelWorkspace
-                    main
-                    tabMenu={tabMenu}
-                    drag={secondary.drag.main}
-                    label="Channel tabs"
-                    identity={
-                      current &&
-                      channelHeaderMenu(
-                        membersHeaderTrigger,
-                        <ChannelHeaderIdentity
-                          session={queries}
-                          channelId={current.id}
-                          name={current.name}
-                          access={memberAccess(current)}
-                          ref={membersHeaderTrigger}
-                          aria-expanded={membersOpen}
-                          onClick={(event) => openMembers(event.currentTarget)}
-                        />,
-                      )
-                    }
-                    focusOnMount={false}
-                    adoptSelection={preservedVisit}
-                    value={secondary.selectedMain}
-                    select={(id) =>
-                      tabState.selectMain(
-                        id === "conversation" ? undefined : id,
-                      )
-                    }
-                    actions={
-                      <>
-                        {drawer.launchers}
-                        {channelHeaderMenu(settingsTrigger)}
-                        {current && hasChannelPanel && !showingChannelPanel && (
-                          <span className={panelStyles.paneToggle}>
-                            <IconButton
-                              hint="familiar"
-                              ref={splitTrigger}
-                              data-tab-pane-toggle=""
-                              size="toolbar"
-                              aria-label="Toggle tab pane"
-                              title={
-                                showingChannelPanel
-                                  ? "Close tab pane"
-                                  : "Open tab pane"
-                              }
-                              aria-expanded={!!showingChannelPanel}
-                              onClick={() =>
-                                tabState.setPaneOpen(!showingChannelPanel)
-                              }
-                              icon={
-                                <SidebarRightIcon
-                                  size="1rem"
-                                  aria-hidden="true"
+                  {/* A floating dock covers these tabs but keeps them mounted, so they count as hidden. */}
+                  <PaneShownScope shown={!covered}>
+                    <PanelWorkspace
+                      main
+                      tabMenu={tabMenu}
+                      drag={secondary.drag.main}
+                      label="Channel tabs"
+                      identity={
+                        current &&
+                        channelHeaderMenu(
+                          membersHeaderTrigger,
+                          <ChannelHeaderIdentity
+                            session={queries}
+                            channelId={current.id}
+                            name={current.name}
+                            access={memberAccess(current)}
+                            ref={membersHeaderTrigger}
+                            aria-expanded={membersOpen}
+                            onClick={(event) =>
+                              openMembers(event.currentTarget)
+                            }
+                          />,
+                        )
+                      }
+                      focusOnMount={false}
+                      adoptSelection={preservedVisit}
+                      value={secondary.selectedMain}
+                      select={(id) =>
+                        tabState.selectMain(
+                          id === "conversation" ? undefined : id,
+                        )
+                      }
+                      actions={
+                        <>
+                          {drawer.launchers}
+                          {channelHeaderMenu(settingsTrigger)}
+                          {current &&
+                            hasChannelPanel &&
+                            !showingChannelPanel && (
+                              <span className={panelStyles.paneToggle}>
+                                <IconButton
+                                  hint="familiar"
+                                  ref={splitTrigger}
+                                  data-tab-pane-toggle=""
+                                  size="toolbar"
+                                  aria-label="Toggle tab pane"
+                                  title={
+                                    showingChannelPanel
+                                      ? "Close tab pane"
+                                      : "Open tab pane"
+                                  }
+                                  aria-expanded={!!showingChannelPanel}
+                                  onClick={() =>
+                                    tabState.setPaneOpen(!showingChannelPanel)
+                                  }
+                                  icon={
+                                    <SidebarRightIcon
+                                      size="1rem"
+                                      aria-hidden="true"
+                                    />
+                                  }
                                 />
-                              }
-                            />
-                          </span>
-                        )}
-                      </>
-                    }
-                    items={[
-                      {
-                        id: "conversation",
-                        label: current?.name ?? "Channels",
-                        icon: <CurrentChannelIcon size="1rem" />,
-                        content: (
-                          <div
-                            ref={channelConversation}
-                            className={styles.conversation}
-                          >
-                            {body}
-                          </div>
-                        ),
-                      },
-                      ...secondary.mainItems,
-                    ]}
-                  />
+                              </span>
+                            )}
+                        </>
+                      }
+                      items={[
+                        {
+                          id: "conversation",
+                          label: current?.name ?? "Channels",
+                          icon: <CurrentChannelIcon size="1rem" />,
+                          content: (
+                            <div
+                              ref={channelConversation}
+                              className={styles.conversation}
+                            >
+                              {body}
+                            </div>
+                          ),
+                        },
+                        ...secondary.mainItems,
+                      ]}
+                    />
+                  </PaneShownScope>
                 </div>
               )}
               {drawer.content}
@@ -4204,54 +4260,58 @@ function ChannelWorkspace({
                 className={styles.retainedPanel}
                 hidden={!!companion && !showingChannelPanel}
               >
-                <Panel as="div" flat joined>
-                  <PanelWorkspace
-                    key={currentId}
-                    actions={
-                      <IconButton
-                        hint="familiar"
-                        data-tab-pane-toggle=""
-                        data-highlight-expanded="false"
-                        variant="subtle"
-                        size="toolbar"
-                        aria-label="Toggle tab pane"
-                        title="Close tab pane"
-                        aria-expanded={true}
-                        onClick={secondary.closePane}
-                        icon={
-                          <SidebarRightIcon size="1rem" aria-hidden="true" />
-                        }
-                      />
-                    }
-                    tabMenu={tabMenu}
-                    drag={secondary.drag.side}
-                    value={selectedTab}
-                    focusOnMount={
-                      !membersOpen &&
-                      // A thread opened behind the person's choice leaves
-                      // focus where they put it.
-                      !(
-                        routedThread &&
-                        supersededThread.current === routedThread.navigation
-                      ) &&
-                      (continuingVisit || !!routedThread)
-                    }
-                    select={selectPanelTab}
-                    items={[
-                      ...(settings
-                        ? [
-                            {
-                              id: "settings",
-                              label: "Channel settings",
-                              icon: <GearIcon size="1rem" />,
-                              close: closeSettings,
-                              content: settingsContent,
-                            },
-                          ]
-                        : []),
-                      ...secondary.items,
-                    ]}
-                  />
+                {/* A reveal near a timeline's end must not scroll the pane
+                    under its header. */}
+                <Panel as="div" flat joined clip>
+                  <PaneShownScope shown={!companion || !!showingChannelPanel}>
+                    <PanelWorkspace
+                      key={currentId}
+                      actions={
+                        <IconButton
+                          hint="familiar"
+                          data-tab-pane-toggle=""
+                          data-highlight-expanded="false"
+                          variant="subtle"
+                          size="toolbar"
+                          aria-label="Toggle tab pane"
+                          title="Close tab pane"
+                          aria-expanded={true}
+                          onClick={secondary.closePane}
+                          icon={
+                            <SidebarRightIcon size="1rem" aria-hidden="true" />
+                          }
+                        />
+                      }
+                      tabMenu={tabMenu}
+                      drag={secondary.drag.side}
+                      value={selectedTab}
+                      focusOnMount={
+                        !membersOpen &&
+                        // A thread opened behind the person's choice leaves
+                        // focus where they put it.
+                        !(
+                          routedThread &&
+                          supersededThread.current === routedThread.navigation
+                        ) &&
+                        (continuingVisit || !!routedThread)
+                      }
+                      select={selectPanelTab}
+                      items={[
+                        ...(settings
+                          ? [
+                              {
+                                id: "settings",
+                                label: "Channel settings",
+                                icon: <GearIcon size="1rem" />,
+                                close: closeSettings,
+                                content: settingsContent,
+                              },
+                            ]
+                          : []),
+                        ...secondary.items,
+                      ]}
+                    />
+                  </PaneShownScope>
                 </Panel>
               </div>
             )}
@@ -4348,3 +4408,5 @@ export function ConversationIcon({
     <Icon size="1rem" />
   );
 }
+
+const noSubscribe = () => () => {};

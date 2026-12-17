@@ -20,7 +20,10 @@ import {
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import type { ChannelSummary, Profile } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
-import { useLiveChannelSummary } from "../../features/relay/react";
+import {
+  sameRosterChannel,
+  useLiveChannelSummary,
+} from "../../features/relay/react";
 import {
   ClockIcon,
   DotsThreeIcon,
@@ -144,7 +147,20 @@ export const ChannelSidebarItem = memo(function ChannelSidebarItem(
       muted={muted}
     />
   );
-});
+}, sameChannelSidebarItemProps);
+
+function sameChannelSidebarItemProps(prev: ItemProps, next: ItemProps) {
+  const keys = Object.keys(next) as (keyof ItemProps)[];
+  if (keys.length !== Object.keys(prev).length) return false;
+  for (const key of keys) {
+    if (key === "channel") {
+      if (!sameRosterChannel(prev.channel, next.channel)) return false;
+    } else if (!Object.is(prev[key], next[key])) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** Only the boolean the row styles on; counts and thread activity stay in the badge. */
 function useOrdinaryUnread(

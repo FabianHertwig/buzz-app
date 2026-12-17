@@ -17,9 +17,13 @@ export type {
   HostBytePostResponse,
   HostSavedBytes,
   HostMcpServer,
+  HostSecretEntryButtonOptions,
+  HostSecretEntryResult,
+  HostSecrets,
   WebhookGatewayError,
   WebhookGatewayHost,
   McpHandler,
+  SecretStatus,
 } from "../features/host/service";
 export type {
   IdentityNames,
@@ -111,12 +115,20 @@ export type {
   SidebarRowSortMode,
   SidebarRowSortModifier,
   SidebarRowContribution,
+  SidebarRowMenuGroup,
+  SidebarRowMenuItem,
   SidebarRows,
 } from "../features/channel-navigation/sidebar-rows-service";
 export type {
   SidebarCardBodyProps,
   SidebarCardContribution,
+  SidebarCardConversation,
+  SidebarCardMenuAction,
+  SidebarCardRowAction,
+  SidebarCardRowActionMenuItem,
   SidebarCardRowProps,
+  SidebarCardState,
+  SidebarCardStateSource,
   SidebarSectionAction,
   SidebarSectionContribution,
   SidebarSectionRow,
@@ -133,6 +145,7 @@ export type {
 export type {
   UrlPluginUpdateOffer,
   PluginUpdateBatchOutcome,
+  PluginUpdateBatchResult,
 } from "./url-update-batch";
 export type {
   SidebarRestriction,
@@ -192,6 +205,9 @@ export type {
   ComposerCaptureProps,
   AttachmentRenderer,
   AttachmentRendererProps,
+  FileCardAction,
+  FileCardComponent,
+  FileCardProps,
   ComposerToolProps,
   ComposerTool,
   InlineContent,
@@ -284,6 +300,11 @@ export type {
   OpenFailure,
 } from "../features/navigation/controller";
 export type {
+  NavigationToolbarControl,
+  NavigationToolbarContentProps,
+  NavigationToolbar,
+} from "../features/navigation/toolbar";
+export type {
   OpenTarget,
   NavigationScope,
   JsonValue,
@@ -313,6 +334,9 @@ export type {
   AgentAvatarSource,
   AgentHandle,
   AgentInstructions,
+  AgentInstructionBlock,
+  AgentInstructionBlocks,
+  AgentInstructionSection,
   AgentType,
   AgentSession,
   AgentSessions,
@@ -387,6 +411,11 @@ export type {
 } from "../features/federated-identity/service";
 
 export type { AddedTool } from "../buzz-mcp/session-tools";
+export type {
+  AgentMessageDelivery,
+  AgentMessageReceipt,
+  QueueAgentMessage,
+} from "../features/agents/message-delivery";
 export type {
   BuzzClient,
   Media,

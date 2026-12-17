@@ -38,7 +38,9 @@ import {
   abbreviatedPublicKey,
   publicKeyLabels,
 } from "../../shared/identity/public-key";
-import type { RelaySession } from "../relay/session";
+import { createRelaySession, type RelaySession } from "../relay/session";
+import { keypair, profile, signed } from "../relay/testing";
+import { eventDto } from "../relay/events";
 import { NewMessage } from "./NewMessage";
 import { readView, writeView } from "../../shared/view-state";
 import { mentionDraft } from "../messages/mention-draft";
@@ -2524,6 +2526,94 @@ it("labels people by verified identity, never an editable handle, and opens the 
     true,
   );
 });
+
+it.each([
+  ["display name", "sco", 15, false],
+  ["handle", "rva", 15, false],
+  ["full name", "rowan", 15, false],
+  ["full name, after the browse ended", "rowan", 1, false],
+  ["handle, until a newer head replaces it", "rva", 15, true],
+])(
+  "finds and picks a person found only by their verified %s, on a cold cache",
+  async (_name, text, browsed, replaced) => {
+    const t = setup();
+    const relay = keypair(),
+      rowan = keypair();
+    const head = signed(relay, {
+      kind: 30382,
+      created_at: 1_000,
+      content: "",
+      tags: [
+        ["d", rowan.pubkey],
+        ["p", rowan.pubkey],
+        ["active", "true"],
+        ["display_name", "Scout"],
+        ["username", "rvale"],
+        ["full_name", "Rowan Vale"],
+        ["issuer_label", "Example"],
+        ["verified_at", "1000"],
+      ],
+    });
+    // The real directory over a relay whose search finds Rowan by the verified
+    // head alone: Rowan has no kind:0, and nothing has named Rowan before. The
+    // browse lists other people: a full first page, or all of them.
+    const others = Array.from({ length: browsed }, (_, index) =>
+      eventDto(profile(keypair(), { name: `Other ${index}` })),
+    );
+    const owner = createRelaySession({
+      viewer: keypair().pubkey,
+      relayAuthor: relay.pubkey,
+      media: () => undefined,
+      query: async () => others,
+      searchProfiles: async () => [eventDto(head)],
+      verifiedProfiles: {
+        pubkey: relay.pubkey,
+        multipleIssuers: false,
+        searchable: true,
+      },
+    });
+    onTestFinished(() => owner.dispose());
+    const real = owner.session.directMessages;
+    t.directMessages.people.mockImplementation(real.people);
+    Object.assign(t.directMessages, { verified: real.verified });
+    const listeners = new Set<() => void>();
+    Object.assign(t.session.profiles, {
+      verifiedAuthority: owner.session.profiles.verifiedAuthority,
+      subscribe(listener: () => void) {
+        listeners.add(listener);
+        return () => void listeners.delete(listener);
+      },
+    });
+    t.mount();
+    await waitFor(() => expect(recipient()).toBeEnabled());
+    await t.user.click(recipient());
+    await screen.findByRole("option", { name: /Other 0/ });
+    await t.user.type(recipient(), text);
+    const row = await screen.findByRole("option", { name: /Rowan Vale/ });
+    if (replaced) {
+      // A newer shared head (inactive) arrives while the search is open.
+      act(() => {
+        Object.assign(t.session.profiles, {
+          verifiedHeld: (pubkey: string) => pubkey === rowan.pubkey,
+          verifiedRevision: () => 1,
+          verifiedSince: (pubkey: string) => pubkey === rowan.pubkey,
+        });
+        for (const listener of listeners) listener();
+      });
+      await waitFor(() => expect(row).not.toBeInTheDocument());
+      return;
+    }
+    await t.user.click(row);
+    await t.user.type(screen.getByRole("textbox"), "Hello");
+    await t.user.click(send());
+    await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
+    expect(t.directMessages.open).toHaveBeenCalledWith(
+      [rowan.pubkey],
+      expect.any(AbortSignal),
+      true,
+    );
+  },
+);
 
 it.each([
   ["the shared profiles", true],

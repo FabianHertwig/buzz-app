@@ -66,6 +66,39 @@ test("a detail visit retains the exact source thread in the main pane", () => {
   ]);
 });
 
+test("a channel's workspace state ignores changes to another channel's", () => {
+  const session = {} as RelaySession;
+  let renders = 0;
+  const alpha = renderHook(() => {
+    renders++;
+    return useChannelTabState(session, "alpha");
+  });
+  const beta = renderHook(() => useChannelTabState(session, "beta"));
+  const before = renders;
+  act(() => {
+    beta.result.current.openThreadTab(
+      "beta",
+      "reply",
+      "root",
+      undefined,
+      "side",
+    );
+  });
+  expect(beta.result.current.tabs).toHaveLength(1);
+  expect(renders).toBe(before);
+  act(() => {
+    alpha.result.current.openThreadTab(
+      "alpha",
+      "reply",
+      "root",
+      undefined,
+      "side",
+    );
+  });
+  expect(alpha.result.current.tabs).toHaveLength(1);
+  expect(renders).toBeGreaterThan(before);
+});
+
 test("a layer's visit that names another thread selects the tab the layer is read over", () => {
   const session = { scope: crypto.randomUUID() } as RelaySession;
   const h = renderHook(() => useChannelTabState(session, "alpha"));
@@ -183,6 +216,90 @@ test("replacement sessions are isolated from retained state and old callbacks", 
   mounted.rerender({ session: first });
   expect(mounted.result.current.selected).toBe("late-old-tab");
 });
+
+test("cached Settings intent hydrates without carrying old callbacks or unrelated panels", () => {
+  const first = {
+    scope: "https://example.org:viewer",
+    viewer: "viewer",
+  } as RelaySession;
+  const second = { ...first } as RelaySession;
+  const h = renderHook(
+    ({ session, cached }) =>
+      useChannelTabState(session, "alpha", "messages", undefined, cached),
+    { initialProps: { session: first, cached: true } },
+  );
+  act(() => {
+    h.result.current.setSettings({ channelId: "alpha" });
+    h.result.current.openThreadTab("alpha", "reply", "root");
+    h.result.current.select("settings");
+  });
+  const oldSettings = h.result.current.setSettings;
+  const oldOpening = h.result.current.settings;
+  h.rerender({ session: second, cached: false });
+  expect(h.result.current).toMatchObject({
+    settings: { channelId: "alpha" },
+    selected: "settings",
+    paneOpen: true,
+    tabs: [],
+    entries: [],
+  });
+  expect(h.result.current.settings?.id).not.toBe(oldOpening?.id);
+  act(() => oldSettings(undefined));
+  expect(h.result.current.settings?.channelId).toBe("alpha");
+  act(() => h.result.current.setSettings(undefined));
+  expect(h.result.current.settings).toBeUndefined();
+});
+
+test("Settings behind a hidden cached pane stay hidden through hydration", () => {
+  const first = {
+    scope: "https://example.org:viewer",
+    viewer: "viewer",
+  } as RelaySession;
+  const h = renderHook(
+    ({ session, cached }) =>
+      useChannelTabState(session, "alpha", "messages", undefined, cached),
+    { initialProps: { session: first, cached: true } },
+  );
+  act(() => {
+    h.result.current.setSettings({ channelId: "alpha" });
+    h.result.current.openThreadTab("alpha", "reply", "root");
+    h.result.current.setPaneOpen(false);
+  });
+  h.rerender({ session: { ...first } as RelaySession, cached: false });
+  expect(h.result.current.settings?.channelId).toBe("alpha");
+  expect(h.result.current.getSelection().paneShown).toBe(false);
+  act(() => h.result.current.setPaneOpen(true));
+  expect(h.result.current.getSelection()).toMatchObject({
+    paneShown: true,
+    sideShown: "settings",
+  });
+});
+
+test.each(["account", "community", "live reset"])(
+  "Settings do not hydrate across %s",
+  (change) => {
+    const first = {
+      scope: "https://example.org:viewer",
+      viewer: "viewer",
+    } as RelaySession;
+    const h = renderHook(
+      ({ session, cached }) =>
+        useChannelTabState(session, "alpha", "messages", undefined, cached),
+      { initialProps: { session: first, cached: change !== "live reset" } },
+    );
+    act(() => h.result.current.setSettings({ channelId: "alpha" }));
+    const second = {
+      ...first,
+      ...(change === "account"
+        ? { viewer: "other" }
+        : change === "community"
+          ? { scope: "https://other.example.org:viewer" }
+          : {}),
+    } as RelaySession;
+    h.rerender({ session: second, cached: false });
+    expect(h.result.current.settings).toBeUndefined();
+  },
+);
 
 test("closing and reopening settings starts a fresh view while hiding the pane retains it", () => {
   const session = {} as RelaySession;
@@ -366,11 +483,17 @@ test.each(["main", "side"] as const)(
   },
 );
 
-test("an opening at a read time asks for its line instead of an earlier reveal", () => {
+test("an opening at a read time or another message drops an earlier reveal; the next reveal is still new", () => {
   const session = {} as RelaySession;
   const h = renderHook(() => useChannelTabState(session, "alpha"));
   act(() => h.result.current.openThreadTab("alpha", "reply", "root", "reveal"));
   expect(h.result.current.tabs[0]).toMatchObject({ revealRequest: 1 });
+  act(() => h.result.current.openThreadTab("alpha", "reply", "root", "focus"));
+  expect(h.result.current.tabs[0]).toMatchObject({ revealRequest: 1 });
+  act(() => h.result.current.openThreadTab("alpha", "root", "root", "reply"));
+  expect(h.result.current.tabs[0]).toMatchObject({ revealRequest: undefined });
+  act(() => h.result.current.openThreadTab("alpha", "other", "root", "reveal"));
+  expect(h.result.current.tabs[0]).toMatchObject({ revealRequest: 2 });
   act(() =>
     h.result.current.openThreadTab("alpha", "root", "root", "focus", "side", 5),
   );

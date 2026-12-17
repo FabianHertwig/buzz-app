@@ -174,9 +174,6 @@ test("mocked native IPC admission and uncertain delivery survive page reload wit
       1,
     );
     expect(errors.unexplained()).toEqual([]);
-    await page.screenshot({
-      path: test.info().outputPath("mocked-native-ipc-recovery.png"),
-    });
   } finally {
     await server.close();
   }

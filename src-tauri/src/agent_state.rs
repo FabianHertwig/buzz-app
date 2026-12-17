@@ -26,6 +26,18 @@ const TEMPORARY: &str = ".tmp";
 /// Starts the name of a file that holds its key. `encode` never writes `~`.
 const HASHED: char = '~';
 
+#[tauri::command]
+pub(crate) fn app_agent_take_page_recovery<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    if webview.label() == "main" {
+        return Some(crate::page_recovery::take_recovery());
+    }
+    let _ = webview;
+    None
+}
+
 /// The contents of a file whose name is a hash of its key.
 #[derive(Serialize, Deserialize)]
 struct Hashed<'a> {
@@ -54,8 +66,19 @@ impl AgentState {
             .ok_or_else(|| "Invalid agent storage".into())
     }
 
-    /// Every key and its value. Unreadable or foreign files are skipped.
+    /// Every key and its value.
+    #[cfg(test)]
     pub(crate) fn load(&self) -> Result<HashMap<String, String>, String> {
+        self.load_where(|_| true)
+    }
+
+    /// The keys `wanted` accepts, and their values. Unreadable or foreign
+    /// files are skipped. A file whose name gives its key is read only when
+    /// its key is wanted; a hashed file is read to learn its key.
+    pub(crate) fn load_where(
+        &self,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<HashMap<String, String>, String> {
         let dir = self.dir()?;
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
@@ -67,7 +90,8 @@ impl AgentState {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             let key = decode(name);
-            if key.is_none() && !name.starts_with(HASHED) {
+            let readable = key.as_deref().map_or(name.starts_with(HASHED), &wanted);
+            if !readable {
                 continue;
             }
             let Ok(text) = fs::read_to_string(entry.path()) else {
@@ -83,6 +107,9 @@ impl AgentState {
                     _ => continue,
                 },
             };
+            if !wanted(&key) {
+                continue;
+            }
             // Where a moved folder holds both of a key's names, `read`'s wins.
             if file_name(dir, &key) == name {
                 items.insert(key, value);
@@ -317,19 +344,27 @@ pub(crate) fn decode(name: &str) -> Option<String> {
     String::from_utf8(key).ok()
 }
 
+/// Reads `key` alone, or else the keys that start with `prefix`, or else
+/// every key; in the last two cases, none that starts with one of `skip`.
 #[tauri::command]
 pub(crate) async fn app_agent_state_load(
     state: tauri::State<'_, AgentState>,
     key: Option<String>,
+    prefix: Option<String>,
+    skip: Option<Vec<String>>,
 ) -> Result<HashMap<String, String>, String> {
-    match key {
-        Some(key) => Ok(state
+    if let Some(key) = key {
+        return Ok(state
             .read(&key)?
             .map(|value| (key, value))
             .into_iter()
-            .collect()),
-        None => state.load(),
+            .collect());
     }
+    let prefix = prefix.unwrap_or_default();
+    let skip = skip.unwrap_or_default();
+    state.load_where(|key| {
+        key.starts_with(&prefix) && !skip.iter().any(|skip| key.starts_with(skip.as_str()))
+    })
 }
 
 /// Saves or removes `value` under `key`. With `absent`, it saves only if no
@@ -586,6 +621,24 @@ mod tests {
         .unwrap();
         fs::write(dir.join(format!("{HASHED}bad")), "not json").unwrap();
         assert!(state.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn loads_only_the_wanted_keys_of_both_name_kinds() {
+        let root = tempfile::tempdir().unwrap();
+        let state = AgentState::new(Ok(root.path().join("state")));
+        let long = format!("wanted:{}", "k".repeat(NAME_LIMIT));
+        for key in ["wanted:a", long.as_str(), "other", "wanted"] {
+            state.set(key, Some(key)).unwrap();
+        }
+        let items = state.load_where(|key| key.starts_with("wanted:")).unwrap();
+        assert_eq!(
+            items,
+            HashMap::from([
+                ("wanted:a".to_owned(), "wanted:a".to_owned()),
+                (long.clone(), long.clone()),
+            ])
+        );
     }
 
     #[test]

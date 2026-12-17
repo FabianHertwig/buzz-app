@@ -27,6 +27,15 @@ export const WHERE_KEYS = [
 ] as const;
 /** Wake the top agent only when its yes is above this. */
 export const WHO_THRESHOLD = 0.5;
+/** Or when a reply is expected and the top agent leads a runner-up by at
+ * least this: two plausible agents split each one's yes. A lone agent has
+ * nothing to split, so only WHO_THRESHOLD can pick it. */
+export const WHO_MARGIN = 0.1;
+/** The least top yes the margin path wakes: a lead over near-zero scores is
+ * no sign anyone was addressed. A heuristic, not calibrated. */
+export const WHO_MARGIN_FLOOR = 0.2;
+/** The question whether one of the owner's agents should answer at all. */
+export const EXPECTS_KEY = "expects_reply";
 
 export type Destination =
   | Readonly<{ type: "top" }>
@@ -92,6 +101,8 @@ export function buildState(input: {
   tagging: readonly string[];
   /** Set for a reply in a thread, which only asks who. */
   inThread?: boolean;
+  /** In a thread, the owner's agent whose message to him came last. */
+  replyingAfter?: string | undefined;
   text: string;
 }) {
   const labels = new Map<string, ContextMessage>();
@@ -127,6 +138,11 @@ export function buildState(input: {
     new_message: {
       from: input.from,
       where: input.inThread ? "a reply in a thread" : "at the top level",
+      ...(input.replyingAfter
+        ? {
+            replying_after: `${input.replyingAfter}, who addressed ${input.owner}`,
+          }
+        : {}),
       ...(input.tagging.length ? { tags: input.tagging } : {}),
       text: ends(input.text, 2000),
     },
@@ -202,8 +218,44 @@ export function whereQuestions(
 export function speakingTo(owner: string, agent: string): DecisionQuestion {
   return {
     type: "yes_no",
-    instructions: `The owner, ${owner}, sent the new message without tagging anyone. Is he speaking to ${agent}, expecting ${agent} to reply or act? Yes when he addresses ${agent} directly (an instruction, question or greeting for ${agent}, by name or as "you"), or continues his back-and-forth with ${agent}. No when ${agent} is only mentioned: praising, describing or referring to ${agent} while talking to other people or to no one in particular is talking about ${agent}, not to ${agent}. Also no when the message is for someone else or needs no answer.`,
+    instructions: `The owner, ${owner}, sent the new message without tagging anyone. Is he speaking to ${agent}, expecting ${agent} to reply or act? Yes when he addresses ${agent} directly (an instruction, question or greeting for ${agent}, by name or as "you"), or continues his back-and-forth with ${agent}. No when ${agent} is only mentioned: praising, describing or referring to ${agent} while talking to other people or to no one in particular is talking about ${agent}, not to ${agent}. Also no when the message is for someone else or needs no answer. In a thread, when he tags no one and doesn't name or address another agent, a question or instruction that follows an agent's message to him (\`replying_after\`) is for that agent.`,
   };
+}
+
+/** Whether the new message expects one of the owner's agents to reply. */
+export function expectsReply(owner: string): DecisionQuestion {
+  return yesNo(
+    `Does \`new_message\` from ${owner} expect one of his AI agents to reply or act?`,
+    "It asks a question, gives an instruction or otherwise waits on an answer that one of his agents should give.",
+    "It needs no answer (thanks, an acknowledgement, a remark), or it is for a person.",
+  );
+}
+
+/** The agent to wake from the who answers, ranked. When `expects` was
+ * asked, a reply must be expected (over WHO_THRESHOLD) before anyone is
+ * picked. Then a unique top yes over WHO_THRESHOLD wins, or, with `expects`,
+ * a top yes of at least WHO_MARGIN_FLOOR and WHO_MARGIN ahead of a ranked
+ * runner-up, unless the ranking may lack the agent addressed. */
+export function pickWho(
+  ranked: readonly (readonly [string, number])[],
+  expects: number | undefined,
+  complete = true,
+): Readonly<{ pick?: string; tie: boolean }> {
+  const [top, p = 0] = ranked[0] ?? [];
+  const tie = ranked[1]?.[1] === p;
+  if (top === undefined || tie) return { tie };
+  if (expects !== undefined && !(expects > WHO_THRESHOLD)) return { tie };
+  if (p > WHO_THRESHOLD) return { pick: top, tie };
+  const second = ranked[1]?.[1];
+  if (second === undefined) return { tie };
+  const lead = p - second;
+  // EPSILON so float error can't reject a lead of exactly the margin.
+  return complete &&
+    expects !== undefined &&
+    p + Number.EPSILON >= WHO_MARGIN_FLOOR &&
+    lead + Number.EPSILON >= WHO_MARGIN
+    ? { pick: top, tie }
+    : { tie };
 }
 
 /** The answers combined by the rule, for a top-level message in a channel:
