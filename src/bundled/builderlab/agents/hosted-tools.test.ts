@@ -443,3 +443,30 @@ it("observes activity while it has agents, and a turn whose end was missed does 
   stop();
   expect(h.release).toHaveBeenCalledTimes(1);
 });
+
+it("settles with the server that issued the lease when the community's server changes", async () => {
+  const h = await fixture();
+  const reply = deferred<string>();
+  h.callHostedTool.mockReturnValueOnce(reply.promise);
+  h.claimToolCall.mockResolvedValueOnce(claimed("lease-1"));
+  const stop = h.start();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.callHostedTool).toHaveBeenCalledTimes(1);
+  // The community's server changes while the tool runs.
+  const later = {
+    claimToolCall: vi.fn<AgentClient["claimToolCall"]>(async () => undefined),
+    settleToolCall: vi.fn<AgentClient["settleToolCall"]>(async () => true),
+    publishToolMessage: vi.fn<AgentClient["publishToolMessage"]>(),
+  };
+  h.clientFor.mockImplementation(() => later);
+  reply.resolve("done");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(later.settleToolCall).not.toHaveBeenCalled();
+  expect(h.settleToolCall).toHaveBeenCalledExactlyOnceWith(
+    expect.anything(),
+    expect.objectContaining({ lease: "lease-1" }),
+    { text: "done", isError: false },
+    expect.any(AbortSignal),
+  );
+  stop();
+});

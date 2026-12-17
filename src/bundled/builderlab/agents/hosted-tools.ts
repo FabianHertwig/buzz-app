@@ -134,6 +134,8 @@ export function createHostedTools(
     const claiming = new Map<string, NonNullable<typeof scope>>();
     type Run = {
       claim: ToolCallClaim;
+      /** The server that issued the claim's lease, which alone takes it. */
+      client: ToolClient;
       signal: AbortSignal;
       done: Promise<void>;
     };
@@ -172,14 +174,14 @@ export function createHostedTools(
 
     async function settle(
       agent: Agent,
-      state: { claim: ToolCallClaim },
+      state: Pick<Run, "claim" | "client">,
       result: Readonly<{ text: string; isError: boolean }>,
       signal: AbortSignal,
     ) {
       for (let delay = 1000; ; delay = Math.min(delay * 2, 8000)) {
         const { claim } = state;
         try {
-          const settled = await clientFor(agent.relay).settleToolCall(
+          const settled = await state.client.settleToolCall(
             { pubkey: agent.pubkey, community: agent.relay },
             claim,
             result,
@@ -251,12 +253,18 @@ export function createHostedTools(
       );
     }
 
-    function run(agent: Agent, claim: ToolCallClaim, signal: AbortSignal) {
+    function run(
+      agent: Agent,
+      claim: ToolCallClaim,
+      client: ToolClient,
+      signal: AbortSignal,
+    ) {
       const key = `${agent.key}:${claim.id}`;
       const prior = running.get(key);
       // The lease ran out while the tool still runs: settle with the new one.
       if (prior?.signal === signal) {
         prior.claim = claim;
+        prior.client = client;
         return;
       }
       if (!names.includes(claim.name)) names.push(claim.name);
@@ -264,7 +272,12 @@ export function createHostedTools(
       // again. Agents joins a call that still runs under its id, so this one
       // starts only after the stopped run has ended: the end of that run
       // must not pass as this claim's result.
-      const state: Run = { claim, signal, done: Promise.resolve() };
+      const state: Run = {
+        claim,
+        client,
+        signal,
+        done: Promise.resolve(),
+      };
       running.set(key, state);
       state.done = (prior?.done ?? Promise.resolve())
         .then(() => execute(agent, state))
@@ -298,7 +311,7 @@ export function createHostedTools(
             );
             claimId = crypto.randomUUID();
             delay = IDLE_MS;
-            if (found) run(agent, found, signal);
+            if (found) run(agent, found, client, signal);
           } catch (error) {
             signal.throwIfAborted();
             if ((error as { status?: unknown } | null)?.status === 404) {
