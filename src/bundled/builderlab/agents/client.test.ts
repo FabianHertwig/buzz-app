@@ -768,6 +768,11 @@ it.each([
     response({ status: "ATTEST_AGENT_STATUS_NOT_COMMUNITY_MEMBER" }),
     /Only members of this community/,
   ],
+  [
+    "in a community that hasn't admitted Builderlab",
+    response({ status: "ATTEST_AGENT_STATUS_OWNER_KEY_NOT_ADMITTED" }),
+    /hasn't admitted Builderlab yet/,
+  ],
   ["bound but still activating", response({ status: 17 }), /isn't ready yet/],
   ["still being set up (HTTP 503)", response({}, 503), /isn't ready yet/],
 ])("explains a shared agent that is %s", async (_case, reply, message) => {

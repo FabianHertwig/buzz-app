@@ -1,6 +1,8 @@
 /** Beekeeper's answer to attesting a shared agent that it hasn't finished. */
 export const SHARED_AGENT_NOT_READY =
   "The shared agent isn't ready yet. Try again in a moment.";
+const NOT_ADMITTED =
+  "This community hasn't admitted Builderlab yet. Ask a community admin to admit Builderlab's agent owner key, then try again.";
 const refusals = new Map<unknown, string>([
   [
     18,
@@ -10,6 +12,11 @@ const refusals = new Map<unknown, string>([
     "ATTEST_AGENT_STATUS_NOT_COMMUNITY_MEMBER",
     "Only members of this community can create a shared agent here. Join it, then try again.",
   ],
+  // The community admits only its members and no admin has admitted the
+  // provider's agent owner key, which every shared agent here needs. That's an
+  // admin's choice to make; the agent resumes once they have.
+  [19, NOT_ADMITTED],
+  ["ATTEST_AGENT_STATUS_OWNER_KEY_NOT_ADMITTED", NOT_ADMITTED],
 ]);
 const REFUSED =
   "This community refused to set up the shared agent. Delete it and ask a community admin for help.";
