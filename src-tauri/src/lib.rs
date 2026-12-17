@@ -1517,6 +1517,7 @@ pub fn run() {
         .manage(keep_awake::KeepAwake::default())
         .manage(identity)
         .manage(archive::ArchiveHost::default())
+        .manage(seen::SeenHost::default())
         .manage(jev::JevHost::new())
         .manage(agent_env::AgentEnvs::new())
         .manage(claude_key::ClaudeKey::new())

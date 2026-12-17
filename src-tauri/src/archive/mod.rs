@@ -35,6 +35,11 @@ pub(crate) enum Request {
         event: AgentEvent,
         revision: i64,
     },
+    #[serde(rename = "ingest_batch")]
+    IngestBatch {
+        events: Vec<AgentEvent>,
+        revision: i64,
+    },
 }
 #[tauri::command]
 pub(crate) async fn relay_archive<R: tauri::Runtime>(
@@ -77,24 +82,43 @@ async fn execute(
     viewer: String,
     request: Request,
 ) -> Result<Value> {
-    if !matches!(request, Request::Ingest { .. }) && identity.viewer().await? != viewer {
+    if !matches!(
+        request,
+        Request::Ingest { .. } | Request::IngestBatch { .. }
+    ) && identity.viewer().await? != viewer
+    {
         return Err("Archive viewer changed".into());
     }
-    let request = if let Request::Ingest { event, revision } = request {
-        let expected = viewer.clone();
-        identity
-            .with_key(move |secret, current| {
-                if current != expected {
-                    return Err("Archive viewer changed".into());
-                }
-                // The trusted main renderer supplies fresh envelopes. This verifies
-                // cryptography/recipient, not relay delivery or agent ownership.
-                decode_archive(secret, current, &event, false)?;
-                Ok(Request::Ingest { event, revision })
-            })
-            .await?
-    } else {
-        request
+    let request = match request {
+        Request::Ingest { event, revision } => {
+            let expected = viewer.clone();
+            identity
+                .with_key(move |secret, current| {
+                    if current != expected {
+                        return Err("Archive viewer changed".into());
+                    }
+                    // The trusted main renderer supplies fresh envelopes. This verifies
+                    // cryptography/recipient, not relay delivery or agent ownership.
+                    decode_archive(secret, current, &event, false)?;
+                    Ok(Request::Ingest { event, revision })
+                })
+                .await?
+        }
+        Request::IngestBatch { events, revision } => {
+            let expected = viewer.clone();
+            identity
+                .with_key(move |secret, current| {
+                    if current != expected {
+                        return Err("Archive viewer changed".into());
+                    }
+                    for event in &events {
+                        decode_archive(secret, current, event, false)?;
+                    }
+                    Ok(Request::IngestBatch { events, revision })
+                })
+                .await?
+        }
+        other => other,
     };
     enum Reply {
         Complete(Value),
@@ -146,6 +170,10 @@ async fn execute(
             Request::Ingest { event, revision } => {
                 store.ingest(current, &community, &event, revision, now)?;
                 Reply::Complete(json!({"saved":true}))
+            }
+            Request::IngestBatch { events, revision } => {
+                store.ingest_batch(current, &community, &events, revision, now)?;
+                Reply::Complete(json!({"saved":true,"count":events.len()}))
             }
             Request::Read {
                 kind,

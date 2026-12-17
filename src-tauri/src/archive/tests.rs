@@ -503,3 +503,76 @@ fn v1_migration_preserves_ciphertext_settings_and_revisions() {
         vec!["viewer", "community", "name", "enabled", "days", "budget"]
     );
 }
+
+#[tokio::test]
+async fn batch_ingest_persists_dedups_enforces_revision_and_quotas_in_one_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("batch.sqlite3");
+    let mut store = store::Store::open(path.clone()).unwrap();
+    let viewer = viewer();
+    let community = "https://a.test";
+    store.seed(&viewer, community).unwrap();
+    // Repeated seed for the same partition stays idempotent via cache.
+    store.seed(&viewer, community).unwrap();
+    let first = envelope(&viewer, 24200, 0);
+    let now = first.created_at as i64;
+    let batch: Vec<AgentEvent> = (0..10)
+        .map(|serial| envelope_at(&viewer, 24200, serial, first.created_at))
+        .chain(std::iter::once(first.clone()))
+        .chain(std::iter::once(envelope_at(
+            &viewer,
+            44200,
+            100,
+            first.created_at,
+        )))
+        .collect();
+    assert!(store
+        .ingest_batch(&viewer, community, &batch, 99, now)
+        .is_err());
+    store
+        .ingest_batch(&viewer, community, &batch, 0, now)
+        .unwrap();
+    let observer_rows = store.read(&viewer, community, 24200, None, None).unwrap().0;
+    let metrics_rows = store.read(&viewer, community, 44200, None, None).unwrap().0;
+    assert_eq!(observer_rows.len(), 10);
+    assert_eq!(metrics_rows.len(), 1);
+    drop(store);
+
+    let identity = IdentityHost::fixture();
+    let host = ArchiveHost::default();
+    let host_viewer = identity.viewer().await.unwrap();
+    let host_events = vec![
+        envelope(&host_viewer, 24200, 1000),
+        envelope(&host_viewer, 24200, 1001),
+    ];
+    let reply = execute(
+        &identity,
+        host.clone(),
+        path.clone(),
+        community.into(),
+        host_viewer.clone(),
+        Request::IngestBatch {
+            events: host_events,
+            revision: 0,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["saved"], true);
+    assert_eq!(reply["count"], 2);
+    let page = execute(
+        &identity,
+        host,
+        path,
+        community.into(),
+        host_viewer,
+        Request::Read {
+            kind: 24200,
+            agent: None,
+            before: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page["records"].as_array().unwrap().len(), 12);
+}

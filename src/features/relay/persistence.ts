@@ -36,6 +36,8 @@ export interface HeadPersistence {
   >;
   /** Signed kind 0 and verified-profile (30382) events mirrored from the profile directory. */
   readProfiles?(): Promise<unknown[]>;
+  /** Mirrored profile events with their write timestamp for startup freshness checks. */
+  readProfilesSnapshot?(): Promise<{ events: unknown[]; savedAt?: number }>;
   /** Saves `events`, then the `optional` events that fit in the room the
    * startup store leaves, whole and in order; the earliest give way first. */
   writeProfiles?(
@@ -177,6 +179,7 @@ export function createHeadPersistence(
   relay: string,
 ): HeadPersistence {
   const scope = `${viewer}:${relay}`;
+  const scopePrefix = `${scope}:`;
   const profiles = `${scope}${MIRROR}`;
   const startupLock = `buzz-channel-startup:${scope}`;
   const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
@@ -187,6 +190,41 @@ export function createHeadPersistence(
       if (!db.objectStoreNames.contains(name))
         db.createObjectStore(name, { keyPath: "key" });
   });
+  function scopedKeyString(rawKey: IDBValidKey): string | undefined {
+    if (typeof rawKey === "string") return rawKey;
+    if (
+      Array.isArray(rawKey) &&
+      rawKey.length === 1 &&
+      typeof rawKey[0] === "string"
+    )
+      return rawKey[0];
+    return undefined;
+  }
+  function pruneHeadKeys(
+    store: IDBObjectStore,
+    then: CacheThen,
+    done: (value: undefined) => void,
+    allowed?: ReadonlySet<string>,
+  ) {
+    then(store.getAllKeys(), (keys) => {
+      for (const rawKey of keys) {
+        const keyString = scopedKeyString(rawKey);
+        if (!keyString?.startsWith(scopePrefix)) continue;
+        const suffix = keyString.slice(scopePrefix.length);
+        if (!suffix.includes(":")) {
+          if (!allowed?.has(suffix)) store.delete(rawKey);
+          continue;
+        }
+        // A suffix containing ":" could belong to another relay origin with a
+        // port suffix (for example https://example.org:8443). Confirm scope on that key.
+        then(store.get(rawKey), (row: ScopedRow | undefined) => {
+          if (row?.scope === scope && !allowed?.has(row.channelId))
+            store.delete(rawKey);
+        });
+      }
+      done(undefined);
+    });
+  }
   /** Keep the startup store, across identities, within its byte budget. */
   function evict(
     store: IDBObjectStore,
@@ -336,6 +374,22 @@ export function createHeadPersistence(
           then(store.get(profiles), (row) => done(row?.data ?? [])),
         STARTUP,
       ),
+    readProfilesSnapshot: () =>
+      transact(
+        "readonly",
+        (store, done, then) =>
+          then(
+            store.get(profiles),
+            (row: { data?: unknown[]; savedAt?: number } | undefined) =>
+              done({
+                events: row?.data ?? [],
+                ...(typeof row?.savedAt === "number"
+                  ? { savedAt: row.savedAt }
+                  : {}),
+              }),
+          ),
+        STARTUP,
+      ),
     writeProfiles: (events, optional = []) =>
       writeStartupTransaction((store, done, then) =>
         readStartupBudget(store, then, profiles, undefined, (others) => {
@@ -430,15 +484,9 @@ export function createHeadPersistence(
         done(undefined);
       }),
     retain: (ids) =>
-      transact("readwrite", (store, done, then) => {
-        const allowed = new Set(ids);
-        then(store.getAll(), (rows: ScopedRow[]) => {
-          for (const row of rows)
-            if (row.scope === scope && !allowed.has(row.channelId))
-              store.delete(row.key);
-          done(undefined);
-        });
-      }),
+      transact("readwrite", (store, done, then) =>
+        pruneHeadKeys(store, then, done, new Set(ids)),
+      ),
     clear: async () => {
       startupCacheGeneration++;
       const clearStartup = () =>
@@ -476,12 +524,7 @@ export function createHeadPersistence(
       } finally {
         if (pendingStartupClear === settled) pendingStartupClear = undefined;
         await transact("readwrite", (store, done, then) =>
-          // Include metadata left by a point delete on an older build.
-          then(store.getAll(), (rows: ScopedRow[]) => {
-            for (const row of rows)
-              if (row.scope === scope) store.delete(row.key);
-            done(undefined);
-          }),
+          pruneHeadKeys(store, then, done),
         );
       }
     },

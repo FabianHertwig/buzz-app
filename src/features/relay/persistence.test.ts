@@ -271,3 +271,114 @@ it("saves optional events whole in the room saved rosters leave, the earliest gi
   tx.oncomplete();
   await expect(result).resolves.toBeUndefined();
 });
+
+it("prunes stale heads in retain and clear using getAllKeys without reading head payloads", async () => {
+  const answer = <T>(result: T) =>
+    ({
+      result,
+      set onsuccess(handler: () => void) {
+        handler();
+      },
+    }) as unknown as IDBRequest<T>;
+  const keys: IDBValidKey[] = [
+    "viewer:https://example.org:keep",
+    ["viewer:https://example.org:keep"],
+    "viewer:https://example.org:drop",
+    ["viewer:https://example.org:drop"],
+    "other:https://example.org:drop",
+    ["other:https://example.org:drop"],
+    "viewer:https://example.org:8443:other-port",
+    ["viewer:https://example.org:8443:other-port"],
+  ];
+  const rows: Record<string, { scope: string; channelId: string }> = {
+    "viewer:https://example.org:8443:other-port": {
+      scope: "viewer:https://example.org:8443",
+      channelId: "other-port",
+    },
+  };
+  const deleted: IDBValidKey[] = [];
+  const getAll = vi.fn(() => {
+    throw new Error("retain/clear must not deserialize full head payloads");
+  });
+  const store: Store = {
+    getAll: getAll as unknown as IDBObjectStore["getAll"],
+    getAllKeys: vi.fn(() => answer(keys)),
+    get: vi.fn((key: IDBValidKey | IDBKeyRange) =>
+      answer(
+        rows[Array.isArray(key) ? String(key[0]) : String(key)] ?? undefined,
+      ),
+    ),
+    delete: vi.fn((key: IDBValidKey | IDBKeyRange) => {
+      deleted.push(key as IDBValidKey);
+      return {} as IDBRequest<undefined>;
+    }),
+  };
+  vi.stubGlobal("indexedDB", {
+    open: () => ({
+      set onsuccess(handler: () => void) {
+        queueMicrotask(handler);
+      },
+      result: {
+        transaction: () => ({
+          objectStore: () => store,
+          set oncomplete(complete: () => void) {
+            queueMicrotask(complete);
+          },
+        }),
+        close: vi.fn(),
+      },
+    }),
+  });
+  vi.stubGlobal("IDBKeyRange", { bound: () => ({}) });
+  const cache = createHeadPersistence("viewer", "https://example.org");
+  await cache.retain(["keep"]);
+  expect(getAll).not.toHaveBeenCalled();
+  expect(deleted).toEqual([
+    "viewer:https://example.org:drop",
+    ["viewer:https://example.org:drop"],
+  ]);
+
+  deleted.length = 0;
+  await cache.clear();
+  expect(getAll).not.toHaveBeenCalled();
+  expect(deleted).toContain("viewer:https://example.org:keep");
+  expect(deleted).toContainEqual(["viewer:https://example.org:keep"]);
+  expect(deleted).toContain("viewer:https://example.org:drop");
+  expect(deleted).toContainEqual(["viewer:https://example.org:drop"]);
+  expect(deleted).not.toContain("other:https://example.org:drop");
+  expect(deleted).not.toContain("viewer:https://example.org:8443:other-port");
+});
+
+it("exposes savedAt from readProfilesSnapshot without changing the stored row format", async () => {
+  const answer = <T>(result: T) =>
+    ({
+      result,
+      set onsuccess(handler: () => void) {
+        handler();
+      },
+    }) as unknown as IDBRequest<T>;
+  const store: Store = {
+    get: vi.fn(() => answer({ data: [{ id: "p1" }], savedAt: 1_700_000_000 })),
+  };
+  vi.stubGlobal("indexedDB", {
+    open: () => ({
+      set onsuccess(handler: () => void) {
+        queueMicrotask(handler);
+      },
+      result: {
+        transaction: () => ({
+          objectStore: () => store,
+          set oncomplete(complete: () => void) {
+            queueMicrotask(complete);
+          },
+        }),
+        close: vi.fn(),
+      },
+    }),
+  });
+  const cache = createHeadPersistence("viewer", "relay");
+  await expect(cache.readProfilesSnapshot?.()).resolves.toEqual({
+    events: [{ id: "p1" }],
+    savedAt: 1_700_000_000,
+  });
+});

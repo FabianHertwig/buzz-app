@@ -598,6 +598,7 @@ fn isolated_agent_ipc_probe() {
         .manage(Uploads::default())
         .manage(Spools::new(Ok(spools.path().to_owned())))
         .manage(crate::archive::ArchiveHost::default())
+        .manage(crate::seen::SeenHost::default())
         .invoke_handler(crate::commands())
         .build(crate::app_context())
         .unwrap();
