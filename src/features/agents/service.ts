@@ -7201,16 +7201,17 @@ export class AgentsService extends Service implements Agents {
       }
     } finally {
       this.localRemovals.delete(pubkey);
-      // So the communities' agent choices no longer offer it, unawaited.
-      for (const session of sessions)
-        void session.agentChoices
-          .refresh(true, { fresh: true })
-          .catch((error: unknown) =>
-            console.warn("Agent choices were not refreshed", error),
-          );
     }
     if (this.liveRows(pubkey).length)
       throw new Error("It is still on this device. Try again.");
+    // Only once it is gone: in the app, refreshing choices refreshes the
+    // agents, which would sync a row still here. Unawaited.
+    for (const session of sessions)
+      void session.agentChoices
+        .refresh(true, { fresh: true })
+        .catch((error: unknown) =>
+          console.warn("Agent choices were not refreshed", error),
+        );
   }
   async forget(key: AgentKey) {
     const member = this.liveMember(key);

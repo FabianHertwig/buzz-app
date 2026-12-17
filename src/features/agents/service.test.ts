@@ -8656,6 +8656,26 @@ describe("an agent in several communities", () => {
     });
   });
 
+  it("publishes nothing when removing it from this device fails, and keeps it to retry", async () => {
+    const { service, native, session, select, second } = await joined();
+    select(second.origin);
+    await service.save(away, { name: "Renamed" });
+    native.publishProfile.mockClear();
+    // As in the app, refreshing choices refreshes the agents.
+    for (const held of [session, second.session])
+      vi.mocked(held.agentChoices.refresh).mockImplementation(() =>
+        service.refresh(),
+      );
+    native.holdRemoval.mockRejectedValueOnce(
+      new Error("Echo is being removed in another copy of the app."),
+    );
+    await expect(service.removeFromDevice(bot)).rejects.toThrow("another copy");
+    expect(service.memberships(bot)).toHaveLength(2);
+    expect(native.remove).not.toHaveBeenCalled();
+    expect(session.agentChoices.refresh).not.toHaveBeenCalled();
+    expect(native.publishProfile).not.toHaveBeenCalled();
+  });
+
   it("reports the channels Delete couldn't check, once it finished everywhere else", async () => {
     const { service } = await joined();
     leaveChannels.mockResolvedValueOnce({ unchecked: ["hidden-channel"] });
