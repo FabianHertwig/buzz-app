@@ -452,6 +452,7 @@ export function sortPublisherListings(
 type PublisherListingRowProps = {
   item: PublisherMarketplaceListing;
   installed: boolean;
+  inPreview: boolean;
   marketplace?: string | undefined;
   installCounts?: ReadonlyMap<string, number> | undefined;
   onManage(id: string): void;
@@ -467,6 +468,7 @@ type PublisherListingRowProps = {
 function PublisherListingRow({
   item,
   installed,
+  inPreview,
   marketplace,
   installCounts,
   installedUpdates,
@@ -476,7 +478,7 @@ function PublisherListingRow({
   const offer = installedUpdates?.updates.get(item.artifact.id);
   return (
     <PluginListingRow
-      {...publisherRow(item, installCounts)}
+      {...publisherRow(item, installCounts, inPreview)}
       marketplace={marketplace}
       label={`View ${item.name} listing`}
       onOpen={(event) => onOpen(event.currentTarget)}
@@ -512,6 +514,7 @@ export function PublisherMarketplace({
   installCounts,
   onShowMore,
   category,
+  previewIds,
   excludeIds = [],
   preview,
   installedUpdates,
@@ -532,6 +535,7 @@ export function PublisherMarketplace({
   installCounts?: ReadonlyMap<string, number> | undefined;
   onShowMore?: (() => void) | undefined;
   category?: string | undefined;
+  previewIds?: ReadonlySet<string>;
   excludeIds?: string[] | undefined;
   preview?:
     | {
@@ -637,6 +641,7 @@ export function PublisherMarketplace({
       key={item.slug}
       item={item}
       installed={installedIds.has(item.artifact.id)}
+      inPreview={!!previewIds?.has(item.artifact.id)}
       installedUpdates={installedUpdates}
       installCounts={installCounts}
       marketplace={browseControls != null ? undefined : publisherCatalogName}
