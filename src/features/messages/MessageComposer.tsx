@@ -5709,14 +5709,19 @@ function Composer({
       ),
     [chips],
   );
+  // Entering or leaving a scheduled or sent edit starts a new message for
+  // plugin chips, so a command given for one never changes another.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new message is a new identity.
+  const chipDocument = useMemo(() => ({}), [replacing?.id, !!editing.target]);
   const draftChips = useMemo(
     () => ({
+      document: chipDocument,
       list: pluginChips,
       insert: accessoryCommands.insertChip,
       remove: accessoryCommands.removeChip,
       update: accessoryCommands.updateChip,
     }),
-    [pluginChips, accessoryCommands],
+    [chipDocument, pluginChips, accessoryCommands],
   );
   const context = (
     <div className={styles.composerContext}>

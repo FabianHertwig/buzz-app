@@ -25901,6 +25901,90 @@ function mountAccessory(component: ComponentType<ComposerAccessoryProps>) {
   return h;
 }
 
+it("keeps a chip command to the message it was given for, across a scheduled edit", () => {
+  let chips: ComposerAccessoryProps["chips"];
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  const accessories: readonly Contribution<ComposerAccessory>[] = [
+    {
+      id: "fixture",
+      key: "test/fixture",
+      pluginId: "test",
+      revision: "1",
+      title: "Fixture",
+      component: (props: ComposerAccessoryProps) => {
+        chips = props.chips;
+        return null;
+      },
+      chip: {},
+    },
+  ];
+  const schedules = { schedules: [] };
+  const h = mount();
+  h.retarget({
+    extensions: {
+      tools: none,
+      inline: none,
+      completions: none,
+      accessories: { snapshot: () => accessories, subscribe: () => () => {} },
+    },
+    session: {
+      ...h.session,
+      scheduledSends: {
+        edit: vi.fn(async () => {}),
+        snapshot: () => schedules,
+        subscribe: () => () => {},
+        refresh: async () => {},
+        limits: { accepting: true },
+      },
+    } as unknown as RelaySession,
+  });
+  act(() => {
+    expect(
+      chips?.insert({ id: "a", label: "Plan", context: "draft notes" }),
+    ).toBe(true);
+  });
+  const plan = {
+    kind: "plugin" as const,
+    id: "a",
+    label: "Plan",
+    owner: "test/fixture",
+  };
+  const at = Math.floor(Date.now() / 1000) + 3600;
+  act(() =>
+    requestScheduledEdit({
+      id: "a".repeat(32),
+      eventId: "e",
+      createdAt: at - 3600,
+      generation: 1,
+      state: "pending",
+      sendAt: at,
+      channelId: "channel",
+      message: {
+        id: "m",
+        pubkey: "p",
+        created_at: at,
+        kind: 9,
+        tags: [["h", "channel"], ...messageTokenTags([plan])],
+        content: "See Plan",
+      },
+    }),
+  );
+  // A slow update the plugin started during the scheduled edit...
+  const scheduled = chips;
+  expect(scheduled?.list).toEqual([{ id: "a", label: "Plan" }]);
+  fireEvent.click(screen.getByRole("button", { name: "Cancel edit" }));
+  // ...finishes after Cancel, and leaves the restored draft's chip alone.
+  act(() => {
+    expect(
+      scheduled?.update({ id: "a", label: "Plan", context: "late notes" }),
+    ).toBe(false);
+  });
+  expect(chips?.list).toEqual([
+    { id: "a", label: "Plan", context: "draft notes" },
+  ]);
+});
+
 it("returns focus to the composer when a focused accessory control goes away", () => {
   function Accessory({ onFocusedRemoval }: ComposerAccessoryProps) {
     const [shown, setShown] = useState(true);

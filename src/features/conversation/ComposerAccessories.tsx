@@ -19,6 +19,9 @@ import { ContributionBoundary, contributionKey } from "./ContributionBoundary";
 /** The composer's commands for plugin chips, keyed by the owning
  * contribution; `ComposerAccessories` hands each owner only its own. */
 export type DraftChips = Readonly<{
+  /** Which message the chips belong to: the draft, or a scheduled message
+   * being edited. A new one retires every command given for the last. */
+  document: object;
   list: readonly (ComposerChip & { owner: string })[];
   insert(owner: string, chip: ComposerChip): boolean;
   remove(owner: string, id: string): boolean;
@@ -192,17 +195,19 @@ function useOwnedChips(
       ),
     [signature],
   );
-  const enabled = !!draft;
+  const document = draft?.document;
   return useMemo(() => {
-    if (!enabled) return undefined;
+    if (!document) return undefined;
+    // A command reaches only the message it was given for.
+    const current = () =>
+      active() && latest.current?.document === document
+        ? latest.current
+        : undefined;
     return Object.freeze({
       list,
-      insert: (chip: ComposerChip) =>
-        active() && (latest.current?.insert(owner, chip) ?? false),
-      remove: (id: string) =>
-        active() && (latest.current?.remove(owner, id) ?? false),
-      update: (chip: ComposerChip) =>
-        active() && (latest.current?.update(owner, chip) ?? false),
+      insert: (chip: ComposerChip) => current()?.insert(owner, chip) ?? false,
+      remove: (id: string) => current()?.remove(owner, id) ?? false,
+      update: (chip: ComposerChip) => current()?.update(owner, chip) ?? false,
     });
-  }, [enabled, list, owner, active]);
+  }, [document, list, owner, active]);
 }
