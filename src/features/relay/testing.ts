@@ -94,7 +94,6 @@ export const nativeSignatureChecks = (args: unknown) =>
   ).claims.map(({ id, pubkey, sig }) =>
     schnorr.verify(hexToBytes(sig), hexToBytes(id), hexToBytes(pubkey)),
   );
-/** The native `relay_verify_events` command, with real NIP-01 SHA-256 + BIP-340 checks. */
 export const nativeEventChecks = (args: unknown) =>
   (
     args as {

@@ -648,7 +648,6 @@ fn signs(claim: &SignatureClaim) -> bool {
     sig.verify(id.as_bytes(), &pubkey).is_ok()
 }
 
-/// Full NIP-01 wire event verified off the main thread (SHA-256 ID + BIP-340 signature).
 #[derive(serde::Deserialize)]
 pub(crate) struct EventClaim {
     id: String,

@@ -401,9 +401,6 @@ where
         let next = match socket.next().now_or_never() {
             Some(item) => item,
             None => {
-                // Flush an isolated frame immediately so interactive single
-                // messages incur zero coalescing delay; only wait briefly once
-                // an active burst is already observed.
                 if frames.len() < 2 {
                     break;
                 }
@@ -835,7 +832,6 @@ mod tests {
             }
         }
 
-        // Single EVENT on an idle socket flushes immediately without waiting for the batch window.
         let mut idle = PendingAfter(std::iter::empty::<Result<Message, ()>>());
         let started = std::time::Instant::now();
         let (event, pongs, stop) =
@@ -850,7 +846,6 @@ mod tests {
             Some(SocketEvent::Text { data }) if data == r#"["EVENT","s",{"id":"1"}]"#
         ));
 
-        // Ready burst of 100 EVENT frames splits at MAX_TEXT_BATCH_FRAMES (64, then 36) in exact FIFO order.
         let total = 100;
         let expected: Vec<String> = (0..total)
             .map(|i| format!(r#"["EVENT","s",{{"seq":{i}}}]"#))
@@ -889,7 +884,6 @@ mod tests {
         combined.extend(second_frames);
         assert_eq!(combined, expected);
 
-        // EOSE terminates the current batch immediately while keeping FIFO order; trailing frames wait for next batch.
         let mut with_eose = futures_util::stream::iter([
             Ok::<Message, ()>(Message::Text(r#"["EVENT","s",{"seq":2}]"#.into())),
             Ok(Message::Text(r#"["EOSE","s"]"#.into())),
@@ -914,7 +908,6 @@ mod tests {
         };
         assert_eq!(trailing, r#"["EVENT","s",{"seq":3}]"#);
 
-        // Ping and Close mid-burst preserve prior frames, capture pong payload, and surface Close.
         let mut with_ping_close = futures_util::stream::iter([
             Ok::<Message, ()>(Message::Ping(bytes::Bytes::from_static(b"hi"))),
             Ok(Message::Text(r#"["EVENT","s",{"seq":2}]"#.into())),
@@ -943,7 +936,6 @@ mod tests {
             ]
         ));
 
-        // Missing-evidence refusal mid-burst stops without delivering the refusal frame.
         let mut with_refusal = futures_util::stream::iter([Ok::<Message, ()>(Message::Text(
             r#"["NOTICE","auth-required: authentication required"]"#.into(),
         ))]);

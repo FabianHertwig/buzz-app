@@ -54,7 +54,6 @@ function uintDigits(value: number): number {
   return Math.floor(Math.log10(value)) + 1;
 }
 
-/** Exact UTF-8 JSON byte length of a normalized wire event, without allocating. */
 function jsonEventBytes(event: EventData & { sig: string }): number {
   // {"id":"<64>","pubkey":"<64>","sig":"<128>","created_at":N,"kind":K,"tags":[...],"content":C}
   // Fixed ASCII keys + punctuation + quotes around id(64), pubkey(64), sig(128):
@@ -143,7 +142,6 @@ export async function parseReadSnapshot(
         );
       if (event.pubkey !== viewer || event.kind !== 30078)
         throw new Error("Snapshot contains another principal or kind");
-      // The envelope promises current events, never two versions of one address.
       const coordinate = event.tags.find(([name]) => name === "d")?.[1] ?? "";
       if (coordinates.has(coordinate))
         throw new Error("Snapshot contains duplicate coordinates");

@@ -5457,7 +5457,6 @@ async fn parallel_native_signature_and_event_verification_preserve_order_and_rej
         })
         .collect();
     let sig_results = relay_verify_signatures(sig_claims).await.unwrap();
-    // Signature-only checks accept valid (id, pubkey, sig) even when content/tags/created_at changed.
     let expected_sigs: Vec<bool> = (0..96).map(|i| i % 7 != 3).collect();
     assert_eq!(sig_results, expected_sigs);
 
@@ -5501,7 +5500,6 @@ fn bench_parallel_native_verification() {
             })
             .collect();
 
-        // Warmup
         assert!(verify_parallel(&events[..16], verify_event_claim)
             .iter()
             .all(|v| *v));

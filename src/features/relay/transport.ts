@@ -390,7 +390,6 @@ export interface Signer {
   media?(url: string, channel?: string | null, original?: string): string;
   /** Hosts check incoming BIP-340 signatures off the main thread. */
   verifySignatures: SignatureVerifier;
-  /** Optional native full-event verifier checking NIP-01 SHA-256 ID and BIP-340 signature in parallel. */
   verifyEvents?: FullEventVerifier;
 }
 
@@ -428,9 +427,6 @@ export async function parseEvents(
       "invalid-response",
       "Relay response is not an event array",
     );
-  // Hashing and shape validation are CPU work too. Yield between batches so
-  // speculative head/profile responses cannot monopolize input and rendering; the
-  // host verifies uncached events off the main thread in `settle`.
   const sliceSize = verify.offloadsHash ? 256 : 64;
   const prepared = [];
   for (let index = 0; index < raw.length; index += sliceSize) {
