@@ -24,7 +24,7 @@ type ReconcileAgents = FeatureAgents & Pick<Agents, "snapshot" | "subscribe">;
 
 const FORMER = "bestie:former";
 /** The agents this device has seen as the community's Bestie, newest last. */
-function seenAsBestie(scope: string) {
+export function seenAsBestie(scope: string) {
   const value = readView<unknown>(scope, FORMER, []);
   return Array.isArray(value)
     ? value.filter((pubkey): pubkey is string => typeof pubkey === "string")

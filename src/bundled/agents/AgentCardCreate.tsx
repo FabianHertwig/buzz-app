@@ -6,6 +6,7 @@ import {
 } from "../../features/agents/agent-card";
 import type {
   Agent,
+  NewAgent,
   Agents,
   RegisteredAgentType,
 } from "../../features/agents/service";
@@ -25,6 +26,7 @@ export function AgentCardCreate({
   types,
   community,
   onClose,
+  onCreate,
   onCreated,
 }: {
   card: string;
@@ -32,6 +34,7 @@ export function AgentCardCreate({
   types: readonly RegisteredAgentType[];
   community?: string | undefined;
   onClose(): void;
+  onCreate(input: NewAgent): Promise<Agent>;
   onCreated(agent: Agent): void;
 }) {
   const [loaded, setLoaded] = useState<Loaded>();
@@ -61,6 +64,7 @@ export function AgentCardCreate({
         types={types}
         community={community}
         draft={current.draft}
+        onCreate={onCreate}
         onClose={onClose}
         onCreated={onCreated}
       />

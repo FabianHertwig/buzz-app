@@ -1,14 +1,21 @@
-import type {
-  JsonValue,
-  NavigationScope,
-  OpenTarget,
+import type { Navigation } from "../../features/navigation/controller";
+import type { PageNavigation } from "../../features/navigation/service";
+import {
+  coversWorkspace,
+  parseOpenTarget,
+  type JsonValue,
+  type NavigationScope,
+  type OpenTarget,
 } from "../../features/navigation/targets";
 
+type ConversationTarget = Extract<OpenTarget, { kind: "conversation" }>;
 export type BestieRoute = {
   channelId: string;
   messageId: string;
   threadRootId: string;
 };
+const channelPattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/;
+const detailPattern = /^[!-~]{1,4096}$/;
 const hex = /^[0-9a-f]{64}$/;
 
 export function bestieRoute(
@@ -19,7 +26,7 @@ export function bestieRoute(
   if (
     Object.keys(route).length !== 3 ||
     typeof route.channelId !== "string" ||
-    !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(route.channelId) ||
+    !channelPattern.test(route.channelId) ||
     typeof route.messageId !== "string" ||
     !hex.test(route.messageId) ||
     typeof route.threadRootId !== "string" ||
@@ -51,7 +58,7 @@ export function bestieInlineRoute(
       (key) => !["channelId", "inline", "inlineMessage"].includes(key),
     ) ||
     typeof route.channelId !== "string" ||
-    !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(route.channelId) ||
+    !channelPattern.test(route.channelId) ||
     typeof route.inline !== "string" ||
     !hex.test(route.inline) ||
     (route.inlineMessage !== undefined &&
@@ -85,9 +92,9 @@ export function bestieDetailRoute(
       (key) => !["channelId", "detail", "rootId"].includes(key),
     ) ||
     typeof route.channelId !== "string" ||
-    !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(route.channelId) ||
+    !channelPattern.test(route.channelId) ||
     typeof route.detail !== "string" ||
-    !/^[!-~]{1,4096}$/.test(route.detail) ||
+    !detailPattern.test(route.detail) ||
     (route.rootId !== undefined &&
       (typeof route.rootId !== "string" || !hex.test(route.rootId)))
   )
@@ -99,27 +106,49 @@ export function bestieDetailRoute(
   };
 }
 
+function parseConversationTarget(
+  input: ConversationTarget,
+): ConversationTarget | undefined {
+  try {
+    const parsed = parseOpenTarget(input);
+    return parsed.kind === "conversation" ? parsed : undefined;
+  } catch {
+    return;
+  }
+}
+
+/** Validate a bare Direct message destination through shared navigation parsing. */
+export function bestieDirectMessageTarget(
+  channelId: string,
+  scope: NavigationScope,
+): ConversationTarget | undefined {
+  return parseConversationTarget({
+    version: 1,
+    kind: "conversation",
+    scope,
+    channelId,
+  });
+}
+
 /** Translate persisted Bestie view addresses to the shared conversation owner. */
 export function bestieConversationTarget(
   params: JsonValue | undefined,
   scope: NavigationScope,
-): Extract<OpenTarget, { kind: "conversation" }> | undefined {
+): ConversationTarget | undefined {
   const thread = bestieRoute(params);
   const inline = bestieInlineRoute(params);
   const detail = bestieDetailRoute(params);
   const route = thread ?? inline ?? detail;
   if (!route) return;
-  return {
+  return parseConversationTarget({
     version: 1,
     kind: "conversation",
     scope,
     channelId: route.channelId,
     ...(thread && {
-      // A legacy route always presented a thread, even when it named the
-      // root itself. Ordinary message targets may instead show that root in
-      // the timeline, so retain its explicit thread presentation.
-      inline: thread.threadRootId,
-      inlineMessage: thread.messageId,
+      messageId: thread.messageId,
+      threadRootId: thread.threadRootId,
+      messageLink: true,
     }),
     ...(inline && {
       inline: inline.inline,
@@ -131,5 +160,25 @@ export function bestieConversationTarget(
         ...(detail.rootId && { rootId: detail.rootId }),
       },
     }),
-  };
+  });
+}
+
+/** Resolve a pending Bestie visit in place without dismissing a covering
+ * Settings or Join dialog. After the visit settled on interactive UI (chooser
+ * or retry), open the resolved DM only if this exact uncovered visit is active. */
+export function resolveBestieNavigation(
+  navigation: PageNavigation,
+  navigator: Navigation,
+  target: ConversationTarget,
+) {
+  if (navigation.signal.aborted) return;
+  if (navigation.resolve(target)) return;
+  const current = navigator.snapshot();
+  if (
+    current.entry.id === navigation.entryId &&
+    current.status === "opened" &&
+    !coversWorkspace(current.entry.target)
+  ) {
+    void navigator.open(target, { dismiss: true });
+  }
 }
