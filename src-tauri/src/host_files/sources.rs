@@ -41,6 +41,14 @@ pub(crate) const SUPPORTED: bool = cfg!(any(unix, all(windows, test)));
 pub(crate) struct Sources {
     epoch: AtomicU64,
     records: Mutex<HashMap<String, Arc<Source>>>,
+    /// Holds the next reclamation after each file it tried, before the next.
+    #[cfg(test)]
+    pub(crate) reclaiming: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -99,32 +107,32 @@ impl Sources {
             records.retain(|_, source| !gone.iter().any(|old| Arc::ptr_eq(old, source)));
         }
     }
-    /// The saver's pass, holding admission and `root`'s lock: removes the
-    /// files of completed sources there, then lets `inventory` account for
-    /// the root and drops the records of files it proves absent. Only a
-    /// complete inventory of the same root counts as absence; a busy, failed
-    /// or replaced root keeps every record. Never holds the map during I/O.
+    /// The saver's pass, holding admission and the lock of `dir`, the
+    /// directory `root` named when it was locked: removes the files of
+    /// completed sources there until `deadline`, then lets `inventory`
+    /// account for `dir` and drops the records of files it proves absent.
+    /// Only a complete inventory of that same directory, still current at
+    /// `root`, counts as absence; a busy, failed or replaced root keeps every
+    /// record. Never holds the map during I/O.
     pub(crate) fn reconcile<T>(
         &self,
         root: &Path,
+        dir: &std::fs::File,
+        deadline: std::time::Instant,
         inventory: impl FnOnce() -> Result<(T, Option<HashSet<FileId>>), String>,
     ) -> Result<T, String> {
+        let root_id = descriptor_id(dir)?;
         let retained: Vec<_> = self
             .snapshot()
             .into_iter()
-            .filter(|source| source.root == root)
+            .filter(|source| source.root == root && source.root_id == root_id)
             .collect();
-        let anchor = root_anchor(root).ok();
-        if let Some((dir, root_id)) = &anchor {
-            self.drop_exact(&reclaim(dir, *root_id, &retained));
-        }
-        let before = anchor.as_ref().map(|(_, id)| *id);
+        self.drop_exact(&self.reclaim(dir, &retained, deadline));
         let (counted, present) = inventory()?;
-        let after = root_anchor(root).ok().map(|(_, id)| id);
-        if let (Some(root_id), Some(present), true) = (before, present, before == after) {
+        if let Some(present) = present {
             let absent: Vec<_> = retained
                 .into_iter()
-                .filter(|source| source.root_id == root_id && !present.contains(&source.file_id))
+                .filter(|source| !present.contains(&source.file_id))
                 .collect();
             self.drop_exact(&absent);
         }
@@ -137,9 +145,10 @@ impl Sources {
         }
         Ok(())
     }
-    /// Drops the record of the one file explicit deletion just removed.
-    pub(crate) fn removed(&self, root: &Path, file_id: Option<FileId>) {
-        let (Some(file_id), Ok((_, root_id))) = (file_id, root_anchor(root)) else {
+    /// Drops the record of the one file explicit deletion just removed from
+    /// the directory `root_id` names.
+    pub(crate) fn removed(&self, root: &Path, root_id: Option<FileId>, file_id: Option<FileId>) {
+        let (Some(root_id), Some(file_id)) = (root_id, file_id) else {
             return;
         };
         let gone: Vec<_> = self
@@ -151,84 +160,48 @@ impl Sources {
             .collect();
         self.drop_exact(&gone);
     }
-}
-
-/// Removes each completed source's own file through the verified root, never
-/// by following a path. Returns those actually gone. Skips everything while
-/// any file read may hold a path open.
-#[cfg(any(unix, windows))]
-fn reclaim(dir: &std::fs::File, root_id: FileId, retained: &[Arc<Source>]) -> Vec<Arc<Source>> {
-    let completed: Vec<_> = retained
-        .iter()
-        .filter(|source| source.completed.load(Ordering::SeqCst) && source.root_id == root_id)
-        .collect();
-    if completed.is_empty() {
-        return vec![];
-    }
-    let Ok(_reads) = super::FileReadExclusion::new() else {
-        return vec![];
-    };
-    completed
-        .into_iter()
-        .filter(|source| remove_original(dir, source).is_ok())
-        .cloned()
-        .collect()
-}
-#[cfg(not(any(unix, windows)))]
-fn reclaim(_: &std::fs::File, _: FileId, _: &[Arc<Source>]) -> Vec<Arc<Source>> {
-    vec![]
-}
-
-/// Unlinks the source's entry only while it still names the exact private,
-/// single-link file of the recorded size and digest, then confirms the name
-/// is gone.
-#[cfg(any(unix, windows))]
-fn remove_original(dir: &std::fs::File, source: &Source) -> Result<(), String> {
-    use sha2::{Digest as _, Sha256};
-    use std::io::Read as _;
-    let file = open_child(dir, &source.child)?;
-    let original = || -> Result<(), String> {
-        let metadata = file.metadata().map_err(|_| UNAVAILABLE)?;
-        if !private_file(&file)
-            || descriptor_id(&file)? != source.file_id
-            || entry_id(dir, &source.child)? != source.file_id
-            || metadata.len() != source.size
-        {
-            return Err(UNAVAILABLE.into());
+    /// Removes each completed source's own exact file through the held root,
+    /// never by following a path, and starts none after `deadline`. Returns
+    /// those actually gone. Skips everything while any file read may hold a
+    /// path open.
+    fn reclaim(
+        &self,
+        dir: &std::fs::File,
+        retained: &[Arc<Source>],
+        deadline: std::time::Instant,
+    ) -> Vec<Arc<Source>> {
+        let completed: Vec<_> = retained
+            .iter()
+            .filter(|source| source.completed.load(Ordering::SeqCst))
+            .collect();
+        if completed.is_empty() {
+            return vec![];
         }
-        Ok(())
-    };
-    original()?;
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0; 64 * 1024];
-    let mut read = 0u64;
-    let mut reader = (&file).take(source.size + 1);
-    loop {
-        let count = reader.read(&mut buffer).map_err(|_| UNAVAILABLE)?;
-        if count == 0 {
-            break;
+        let Ok(_reads) = super::FileReadExclusion::new() else {
+            return vec![];
+        };
+        let mut gone = vec![];
+        for source in completed {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            let exact = super::Exact {
+                id: source.file_id,
+                size: source.size,
+                hash: &source.hash,
+                private: true,
+            };
+            if super::remove_exact(dir, &source.child, &exact, deadline, || {}).is_ok() {
+                gone.push(source.clone());
+            }
+            #[cfg(test)]
+            {
+                let gate = self.reclaiming.lock().unwrap().take();
+                super::gated_work(gate);
+            }
         }
-        read += count as u64;
-        hash.update(&buffer[..count]);
+        gone
     }
-    if read != source.size || hex::encode(hash.finalize()) != source.hash {
-        return Err(UNAVAILABLE.into());
-    }
-    original()?;
-    unlink(dir, &source.child, &file)?;
-    drop(file);
-    if !entry_absent(dir, &source.child) {
-        return Err(UNAVAILABLE.into());
-    }
-    Ok(())
-}
-
-/// The verified root and its identity.
-#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
-fn root_anchor(root: &Path) -> Result<(std::fs::File, FileId), String> {
-    let dir = open_root(root)?;
-    let id = descriptor_id(&dir)?;
-    Ok((dir, id))
 }
 
 /// Who a plugin asks to receive its new file.
@@ -361,6 +334,8 @@ pub(crate) async fn observe<R: tauri::Runtime>(
 /// What a managed save actually created, for its final hook.
 pub(crate) struct Created<'a> {
     pub(crate) root: &'a Path,
+    /// The held directory `root` named, where `child` was created.
+    pub(crate) dir: &'a std::fs::File,
     pub(crate) child: &'a str,
     pub(crate) file: &'a std::fs::File,
     pub(crate) size: u64,
@@ -446,14 +421,19 @@ impl Issue {
 /// The created file as its directory entry names it, tied to the open
 /// descriptor rather than a later look at the path.
 fn created_anchor(created: &Created<'_>) -> Result<(FileId, FileId), String> {
-    let root = open_root(created.root)?;
-    let root_id = descriptor_id(&root)?;
-    let opened = descriptor_id(created.file)?;
-    let entry = entry_id(&root, created.child)?;
-    let metadata = created.file.metadata().map_err(|e| e.to_string())?;
-    if entry != opened || !private_file(created.file) || metadata.len() != created.size {
-        return Err("Managed file changed before its source was recorded".into());
+    if !private_root(created.dir) {
+        return Err(UNAVAILABLE.into());
     }
+    let root_id = descriptor_id(created.dir)?;
+    let opened = descriptor_id(created.file)?;
+    let exact = super::Exact {
+        id: opened,
+        size: created.size,
+        hash: created.hash,
+        private: true,
+    };
+    super::still_exact(created.dir, created.child, created.file, &exact)
+        .map_err(|_| "Managed file changed before its source was recorded")?;
     Ok((root_id, opened))
 }
 
@@ -486,7 +466,13 @@ pub(crate) async fn app_agent_read_managed_source<R: tauri::Runtime>(
         .get(&token)
         .cloned()
         .ok_or(UNAVAILABLE)?;
-    if record.recipient.pubkey != recipient.pubkey || record.recipient.relay != recipient.relay {
+    // A known-completed source never reads again: refuse it here rather than
+    // let it wait for admission. The reader's own checks still catch a
+    // completion that comes after this.
+    if record.recipient.pubkey != recipient.pubkey
+        || record.recipient.relay != recipient.relay
+        || record.completed.load(Ordering::SeqCst)
+    {
         return Err(UNAVAILABLE.into());
     }
     sources.current(record.epoch)?;
@@ -607,19 +593,7 @@ impl Shared {
     }
     /// Whether one `imeta` tag of `tags` carries this upload's whole receipt.
     fn attached(&self, tags: &[serde_json::Value]) -> bool {
-        let fields = [
-            format!("url {}", self.url),
-            format!("x {}", self.sha256),
-            format!("size {}", self.size),
-        ];
-        tags.iter()
-            .filter_map(serde_json::Value::as_array)
-            .any(|tag| {
-                tag.first().and_then(serde_json::Value::as_str) == Some("imeta")
-                    && fields
-                        .iter()
-                        .all(|field| tag.iter().any(|value| value.as_str() == Some(field)))
-            })
+        super::attached(tags, &self.url, &self.sha256, self.size)
     }
 }
 
@@ -689,228 +663,39 @@ fn anchored_read(source: &Source) -> Result<Vec<u8>, String> {
     use sha2::{Digest as _, Sha256};
     use std::io::Read as _;
     // Serializes with cooperative deletion and sweeping; never creates the root.
-    let _lock = super::existing_lock(&source.root).map_err(|_| UNAVAILABLE)?;
-    let root = open_root(&source.root)?;
-    if descriptor_id(&root)? != source.root_id {
+    let lock = super::existing_lock(&source.root).map_err(|_| UNAVAILABLE)?;
+    let root = &lock.root;
+    if !private_root(root) || descriptor_id(root)? != source.root_id {
         return Err(UNAVAILABLE.into());
     }
-    let file = open_child(&root, &source.child)?;
-    let anchored = || -> Result<(), String> {
-        let metadata = file.metadata().map_err(|_| UNAVAILABLE)?;
-        if !private_file(&file)
-            || descriptor_id(&file)? != source.file_id
-            || entry_id(&root, &source.child)? != source.file_id
-            || metadata.len() != source.size
-        {
-            return Err(UNAVAILABLE.into());
-        }
-        Ok(())
+    let exact = super::Exact {
+        id: source.file_id,
+        size: source.size,
+        hash: &source.hash,
+        private: true,
     };
-    anchored()?;
+    let file = super::open_exact(root, &source.child, &exact).map_err(|_| UNAVAILABLE)?;
     let mut bytes = Vec::with_capacity(usize::try_from(source.size).map_err(|_| UNAVAILABLE)?);
     (&file)
         .take(source.size + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| UNAVAILABLE)?;
-    anchored()?;
+    super::still_exact(root, &source.child, &file, &exact).map_err(|_| UNAVAILABLE)?;
     if bytes.len() as u64 != source.size || hex::encode(Sha256::digest(&bytes)) != source.hash {
         return Err(UNAVAILABLE.into());
     }
     Ok(bytes)
 }
-#[cfg(not(any(unix, windows)))]
-fn anchored_read(_: &Source) -> Result<Vec<u8>, String> {
-    Err(UNSUPPORTED.into())
-}
-
-#[cfg(unix)]
-fn private_file(file: &std::fs::File) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-    file.metadata().is_ok_and(|metadata| {
-        metadata.is_file()
-            && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.mode() & 0o077 == 0
-            && metadata.nlink() == 1
-    })
-}
-
-#[cfg(unix)]
-fn open_root(root: &Path) -> Result<std::fs::File, String> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(root)
-        .map_err(|_| UNAVAILABLE)?;
-    let metadata = file.metadata().map_err(|_| UNAVAILABLE)?;
+/// Whether the held root is a directory private to this user.
+fn private_root(root: &std::fs::File) -> bool {
+    #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt as _;
-        if !metadata.is_dir()
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o077 != 0
-        {
-            return Err(UNAVAILABLE.into());
-        }
+        super::private_handle(root, true).is_ok()
     }
-    Ok(file)
-}
-#[cfg(not(any(unix, windows)))]
-fn open_root(_: &Path) -> Result<std::fs::File, String> {
-    Err(UNSUPPORTED.into())
-}
-
-#[cfg(unix)]
-fn child_name(child: &str) -> Result<std::ffi::CString, String> {
-    if child.is_empty() || child.contains('/') || child == "." || child == ".." {
-        return Err(UNAVAILABLE.into());
+    #[cfg(windows)]
+    {
+        crate::private_folder::windows::effective_private(root).unwrap_or(false)
     }
-    std::ffi::CString::new(child).map_err(|_| UNAVAILABLE.into())
-}
-
-#[cfg(unix)]
-fn open_child(root: &std::fs::File, child: &str) -> Result<std::fs::File, String> {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _};
-    let name = child_name(child)?;
-    // SAFETY: `name` is a valid C string and `root` an open directory.
-    let fd = unsafe {
-        libc::openat(
-            root.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(UNAVAILABLE.into());
-    }
-    // SAFETY: `fd` was just opened and nothing else owns it.
-    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
-}
-
-#[cfg(unix)]
-fn entry_id(root: &std::fs::File, child: &str) -> Result<FileId, String> {
-    use std::os::fd::AsRawFd as _;
-    let name = child_name(child)?;
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: valid directory descriptor, C string and output buffer.
-    let result = unsafe {
-        libc::fstatat(
-            root.as_raw_fd(),
-            name.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if result != 0 {
-        return Err(UNAVAILABLE.into());
-    }
-    // SAFETY: fstatat succeeded, so it filled `stat`.
-    let stat = unsafe { stat.assume_init() };
-    if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
-        return Err(UNAVAILABLE.into());
-    }
-    #[allow(clippy::unnecessary_cast)] // dev_t and ino_t widths vary by platform.
-    Ok((stat.st_dev as u64, u128::from(stat.st_ino as u64)))
-}
-/// Whether `child` is conclusively absent from the open directory.
-#[cfg(unix)]
-fn entry_absent(root: &std::fs::File, child: &str) -> bool {
-    use std::os::fd::AsRawFd as _;
-    let Ok(name) = child_name(child) else {
-        return false;
-    };
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: valid directory descriptor, C string and output buffer.
-    let result = unsafe {
-        libc::fstatat(
-            root.as_raw_fd(),
-            name.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
-}
-
-#[cfg(unix)]
-fn unlink(root: &std::fs::File, child: &str, _: &std::fs::File) -> Result<(), String> {
-    use std::os::fd::AsRawFd as _;
-    let name = child_name(child)?;
-    // SAFETY: valid directory descriptor and C string.
-    if unsafe { libc::unlinkat(root.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-        return Err(UNAVAILABLE.into());
-    }
-    Ok(())
-}
-
-// Windows: the same operations, on handles opened relative to the held root.
-// Source files need the private, single-link, plain-file facts of their own
-// handle; the root must be effectively private as well.
-#[cfg(windows)]
-fn private_file(file: &std::fs::File) -> bool {
-    super::managed_windows::object(file)
-        .is_ok_and(|object| !object.directory() && !object.reparse() && object.links == 1)
-        && crate::private_folder::windows::effective_private(file).unwrap_or(false)
-}
-
-#[cfg(windows)]
-fn open_root(root: &Path) -> Result<std::fs::File, String> {
-    let file = super::managed_windows::boundary(root).map_err(|_| UNAVAILABLE)?;
-    if !crate::private_folder::windows::effective_private(&file).unwrap_or(false) {
-        return Err(UNAVAILABLE.into());
-    }
-    Ok(file)
-}
-
-#[cfg(windows)]
-fn open_child(root: &std::fs::File, child: &str) -> Result<std::fs::File, String> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, READ_CONTROL,
-    };
-    // Sharing only reads: a writer or deleter holding the file refuses this
-    // open, and none can open it after us until we close.
-    super::managed_windows::open_file(
-        root,
-        child,
-        FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE,
-        FILE_SHARE_READ,
-    )
-    .map_err(|_| UNAVAILABLE.into())
-}
-
-#[cfg(windows)]
-fn entry_id(root: &std::fs::File, child: &str) -> Result<FileId, String> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-    let entry = super::managed_windows::open_file(
-        root,
-        child,
-        FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-    )
-    .map_err(|_| UNAVAILABLE)?;
-    let object = super::managed_windows::object(&entry).map_err(|_| UNAVAILABLE)?;
-    if object.directory() {
-        return Err(UNAVAILABLE.into());
-    }
-    Ok((object.volume, object.id))
-}
-
-#[cfg(windows)]
-fn entry_absent(root: &std::fs::File, child: &str) -> bool {
-    super::managed_windows::absent(root, child)
-}
-
-/// Marks the exact verified handle for deletion; the caller's close and
-/// absence check prove it actually went.
-#[cfg(windows)]
-fn unlink(_: &std::fs::File, _: &str, file: &std::fs::File) -> Result<(), String> {
-    super::managed_windows::dispose(file).map_err(|_| UNAVAILABLE.into())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn entry_id(_: &std::fs::File, _: &str) -> Result<FileId, String> {
-    Err(UNSUPPORTED.into())
 }
 
 fn descriptor_id(file: &std::fs::File) -> Result<FileId, String> {

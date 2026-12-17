@@ -18,6 +18,8 @@ dependencies = [
  "buzz-pairing",
  "buzzodz-plugins",
  "bytes",
+ "cap-fs-ext",
+ "cap-std",
  "chrono",
  "core-foundation",
  "dirs 7.0.0",

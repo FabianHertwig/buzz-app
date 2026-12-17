@@ -667,6 +667,48 @@ fn retrieved_sources_shared_one_after_another_never_fill_storage() {
     assert_eq!(server.join().unwrap().len(), 5);
 }
 
+#[cfg(unix)]
+#[test]
+fn plain_retrieval_needs_no_source_record_while_an_old_root_holds_them_all() {
+    use crate::host_files::sources::tests as sources;
+    let _serial = commands();
+    let body = b"plain report".to_vec();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}",
+        body.len()
+    );
+    let (origin, server) = tls_server(vec![http(&head, &body), http(&head, &body)]);
+    let agents = sources::agents();
+    let f = Fixture::with_agents(
+        serde_json::json!({"managedFiles":true,"networkOrigins":[origin]}),
+        agents.host.clone(),
+    );
+    for n in 0..16u8 {
+        sources::issue(&f, &[n], &agents.agent).unwrap();
+    }
+    // Its 16 occupied files keep their records with the replaced root.
+    std::fs::rename(f.root(), f.temp.path().join("replaced")).unwrap();
+    let request = |recipient: serde_json::Value| {
+        serde_json::json!({
+            "url":format!("{origin}/report.pdf"),
+            "maxBytes":crate::host_files::MAX_RETRIEVED_BYTES,
+            "recipient":recipient,
+        })
+    };
+    let plain = retrieve(&f, request(serde_json::Value::Null)).unwrap();
+    assert_eq!(plain["status"], 200);
+    assert!(plain["file"].get("source").is_none());
+    assert_eq!(saved_files(&f), 1);
+    let error = retrieve(
+        &f,
+        request(serde_json::json!({"pubkey":agents.agent.pubkey,"relay":agents.agent.relay})),
+    )
+    .unwrap_err();
+    assert!(error.contains("Too many managed sources"), "{error}");
+    assert_eq!(saved_files(&f), 1);
+    server.join().unwrap();
+}
+
 #[test]
 fn retrieved_responses_other_than_a_whole_plain_200_save_nothing() {
     let _serial = commands();

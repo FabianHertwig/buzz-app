@@ -805,6 +805,7 @@ pub(crate) async fn plugin_host_retrieve_file<R: tauri::Runtime>(
             bytes,
             deadline,
             move |grants| file_reach(grants, &url) == Some(reach),
+            issue.is_some(),
             move |created| {
                 let calls = fence.state::<HostCalls>();
                 match &issue {

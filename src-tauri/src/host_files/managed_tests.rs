@@ -7,13 +7,20 @@ use tauri::{
 };
 
 /// The saver's disk decision for `incoming` more bytes, without its sources.
-fn managed_capacity(
-    lock: &ManagedLock,
-    root: &Path,
-    now: u64,
-    incoming: usize,
-) -> Result<(), String> {
-    managed_inventory(lock, root, now).and_then(|(occupied, _)| managed_room(occupied, incoming))
+fn managed_capacity(lock: &ManagedLock, now: u64, incoming: usize) -> Result<(), String> {
+    managed_inventory(lock, now).and_then(|(occupied, _)| managed_room(occupied, incoming))
+}
+
+/// Opens a file as private managed storage creates one.
+fn private_options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options
 }
 
 // Capture the actual command future on a test-owned runtime for abort/paused-time
@@ -392,6 +399,7 @@ fn invalid_input_hash_mismatch_and_deadline_leave_no_published_file() {
         registry: None,
         consent: None,
         retrieval: None,
+        issues_source: false,
         finish: None,
     });
     assert!(result.err().unwrap().contains("expired"));
@@ -407,6 +415,7 @@ fn invalid_input_hash_mismatch_and_deadline_leave_no_published_file() {
         registry: None,
         consent: None,
         retrieval: None,
+        issues_source: false,
         finish: None,
     })
     .is_err());
@@ -419,12 +428,12 @@ fn capacity_counts_unknown_zero_length_and_partial_files_without_eviction() {
     for i in 0..ROOT_FILES {
         std::fs::write(f.root().join(format!("unknown-{i}")), []).unwrap();
     }
-    assert!(managed_capacity(&lock, &f.root(), 100, 1)
+    assert!(managed_capacity(&lock, 100, 1)
         .unwrap_err()
         .contains("full"));
     assert_eq!(std::fs::read_dir(f.root()).unwrap().count(), ROOT_FILES + 1);
     std::fs::write(f.root().join("overflow"), []).unwrap();
-    assert!(managed_capacity(&lock, &f.root(), 100, 1)
+    assert!(managed_capacity(&lock, 100, 1)
         .unwrap_err()
         .contains("too many"));
     for entry in std::fs::read_dir(f.root()).unwrap() {
@@ -436,12 +445,12 @@ fn capacity_counts_unknown_zero_length_and_partial_files_without_eviction() {
     let partial = f.root().join("unknown-partial");
     let file = std::fs::File::create(&partial).unwrap();
     file.set_len(ROOT_BYTES).unwrap();
-    assert!(managed_capacity(&lock, &f.root(), 100, 1)
+    assert!(managed_capacity(&lock, 100, 1)
         .unwrap_err()
         .contains("full"));
     assert_eq!(file.metadata().unwrap().len(), ROOT_BYTES);
     file.set_len(ROOT_BYTES - 1).unwrap();
-    assert!(managed_capacity(&lock, &f.root(), 100, 1).is_ok());
+    assert!(managed_capacity(&lock, 100, 1).is_ok());
 }
 
 #[test]
@@ -455,13 +464,13 @@ fn expiry_sweeps_only_strict_host_names_at_the_wall_clock_boundary() {
     for path in [&expired, &retained, &unknown] {
         std::fs::write(path, [1]).unwrap();
     }
-    managed_capacity(&lock, &f.root(), 99, 1).unwrap();
+    managed_capacity(&lock, 99, 1).unwrap();
     assert!(expired.exists());
-    managed_capacity(&lock, &f.root(), 100, 1).unwrap();
+    managed_capacity(&lock, 100, 1).unwrap();
     assert!(!expired.exists());
     assert!(retained.exists());
     assert!(unknown.exists());
-    managed_capacity(&lock, &f.root(), 101, 1).unwrap();
+    managed_capacity(&lock, 101, 1).unwrap();
     assert!(!retained.exists());
     assert!(unknown.exists());
 }
@@ -474,7 +483,7 @@ fn ownership_lock_rejects_independent_open_and_exclusive_create_never_overwrites
     assert!(managed_lock(&f.root()).err().unwrap().contains("busy"));
     let path = f.root().join("existing");
     std::fs::write(&path, b"original").unwrap();
-    assert!(private_options().create_new(true).open(&path).is_err());
+    assert!(create_child(&lock, "existing").is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"original");
     drop(lock);
     managed_lock(&f.root()).expect("released root gate must be immediately available");
@@ -499,10 +508,10 @@ fn links_public_root_and_unexpected_directories_fail_closed() {
     let lock = managed_lock(&f.root()).unwrap();
     let path = f.root().join("unexpected");
     std::fs::create_dir(&path).unwrap();
-    assert!(managed_capacity(&lock, &f.root(), 100, 1).is_err());
+    assert!(managed_capacity(&lock, 100, 1).is_err());
     std::fs::remove_dir(&path).unwrap();
     symlink(f.temp.path(), &path).unwrap();
-    assert!(managed_capacity(&lock, &f.root(), 100, 1).is_err());
+    assert!(managed_capacity(&lock, 100, 1).is_err());
 }
 
 #[test]
@@ -568,7 +577,7 @@ fn expired_deletion_failure_stays_counted_and_never_evicts_unknown_files() {
         std::fs::write(f.root().join(format!("100-{}", uuid::Uuid::new_v4())), [1]).unwrap();
     }
     std::fs::set_permissions(f.root(), std::fs::Permissions::from_mode(0o500)).unwrap();
-    let result = managed_capacity(&lock, &f.root(), 100, 1);
+    let result = managed_capacity(&lock, 100, 1);
     let count = std::fs::read_dir(f.root()).unwrap().count();
     std::fs::set_permissions(f.root(), std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(result.err().unwrap().contains("full"));
@@ -682,6 +691,7 @@ fn save_failure_at(boundary: SaveBoundary) {
                 registry: None,
                 consent: None,
                 retrieval: None,
+                issues_source: false,
                 finish: None,
             },
             |file, bytes| {
@@ -714,7 +724,7 @@ fn save_failure_at(boundary: SaveBoundary) {
                         gate();
                         return Err(failure());
                     }
-                    std::fs::File::open(root)?.sync_all()?;
+                    root.sync_all()?;
                 }
                 #[cfg(not(unix))]
                 let _ = root;
@@ -776,7 +786,7 @@ fn save_failure_at(boundary: SaveBoundary) {
         .try_acquire()
         .expect("actual writer released byte admission");
     let lock = managed_lock(&root).expect("actual writer released filesystem ownership");
-    managed_capacity(&lock, &root, wall_ms().unwrap(), bytes.len()).unwrap();
+    managed_capacity(&lock, wall_ms().unwrap(), bytes.len()).unwrap();
 }
 
 #[test]
@@ -1096,6 +1106,7 @@ fn managed_deletes_queue_behind_a_held_save_and_each_other() {
                 registry: None,
                 consent: None,
                 retrieval: None,
+                issues_source: false,
                 finish: None,
             },
             |file, bytes| {
@@ -1616,7 +1627,7 @@ fn host_release_refusal_and_restart_retain_until_explicit_sweep_and_prune() {
     assert!(path.exists());
     assert_eq!(registry.0.lock().unwrap().len(), 1);
     let lock = managed_lock(&f.root()).unwrap();
-    managed_capacity(&lock, &f.root(), expiry + 1, 1).unwrap();
+    managed_capacity(&lock, expiry + 1, 1).unwrap();
     registry.prune(&f.root()).unwrap();
     drop(lock);
     assert!(!path.exists());
@@ -2000,6 +2011,7 @@ fn host_release_identity_and_consent_busy_refuse_without_true_ack_or_adoption() 
         registry: None,
         consent: Some(&consent),
         retrieval: None,
+        issues_source: false,
         finish: None,
     });
     assert!(result.is_err());
@@ -2115,7 +2127,7 @@ mod windows {
         let expired = f.root().join(format!("100-{}", uuid::Uuid::new_v4()));
         std::fs::write(&expired, [1]).unwrap();
         let lock = managed_lock(&f.root()).unwrap();
-        managed_capacity(&lock, &f.root(), 100, 1).unwrap();
+        managed_capacity(&lock, 100, 1).unwrap();
         assert!(!expired.exists());
     }
 
@@ -2127,15 +2139,15 @@ mod windows {
         std::fs::write(&expired, vec![1; 1024]).unwrap();
         let reader = std::fs::File::open(&expired).unwrap();
         // Expiry requests deletion, but the held name is not yet absent.
-        let (occupied, present) = managed_inventory(&lock, &f.root(), 100).unwrap();
+        let (occupied, present) = managed_inventory(&lock, 100).unwrap();
         assert_eq!(occupied, (1, 1024));
         assert_eq!(present.unwrap().len(), 1);
         // Pending deletion is still occupied, not absent or unexpected.
-        let (occupied, present) = managed_inventory(&lock, &f.root(), 100).unwrap();
+        let (occupied, present) = managed_inventory(&lock, 100).unwrap();
         assert_eq!(occupied, (1, 1024));
         assert_eq!(present.unwrap().len(), 1);
         drop(reader);
-        let (occupied, present) = managed_inventory(&lock, &f.root(), 100).unwrap();
+        let (occupied, present) = managed_inventory(&lock, 100).unwrap();
         assert_eq!(occupied, (0, 0));
         assert!(present.unwrap().is_empty());
         assert!(!expired.exists());
@@ -2161,7 +2173,7 @@ mod windows {
         let link = f.root().join(format!("100-{}", uuid::Uuid::new_v4()));
         std::os::windows::fs::symlink_file(&target, &link).unwrap();
         let lock = managed_lock(&f.root()).unwrap();
-        assert!(managed_inventory(&lock, &f.root(), 100).is_err());
+        assert!(managed_inventory(&lock, 100).is_err());
         drop(lock);
         assert!(f.save(b"refused", &digest(b"refused")).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"outside");

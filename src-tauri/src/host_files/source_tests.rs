@@ -91,7 +91,11 @@ fn headers(f: &Fixture, bytes: &[u8], recipient: Option<&AppAgent>) -> reqwest::
     headers
 }
 
-fn issue(f: &Fixture, bytes: &[u8], agent: &AppAgent) -> Result<serde_json::Value, String> {
+pub(crate) fn issue(
+    f: &Fixture,
+    bytes: &[u8],
+    agent: &AppAgent,
+) -> Result<serde_json::Value, String> {
     f.ipc(
         "plugin_host_save_bytes",
         tauri::ipc::InvokeBody::Raw(bytes.to_vec()),
@@ -874,6 +878,150 @@ fn reclamation_waits_for_file_reads_and_removes_only_the_original_object() {
     f.save(b"again", &digest(b"again")).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"original");
     assert_eq!(sources(&f), 0);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn reclamation_starts_nothing_past_the_save_deadline_and_a_later_save_finishes_it() {
+    let _serial = commands();
+    let agents = agents();
+    let f = fixture(&agents);
+    // Issue both before sharing either: a save reclaims what is already completed.
+    let bytes = [b"first".as_slice(), b"second"];
+    let shared: Vec<_> = bytes
+        .iter()
+        .map(|bytes| issue(&f, bytes, &agents.agent).unwrap())
+        .collect();
+    for (saved, bytes) in shared.iter().zip(bytes) {
+        share(&f, &agents, saved, bytes);
+    }
+    assert!(shared.iter().all(exists));
+    assert_eq!(sources(&f), 2);
+    let registry = f.app.state::<ManagedFiles>().inner().clone();
+    let (gate, ready) = tokio::sync::oneshot::channel();
+    let (release, allowed) = std::sync::mpsc::channel();
+    *registry.1.reclaiming.lock().unwrap() = Some((gate, allowed));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let (manager, revision, root) = (f.manager.clone(), f.revision.clone(), f.root());
+    let saver = std::thread::spawn(move || {
+        crate::host_files::save_managed(crate::host_files::ManagedSave {
+            root: &root,
+            bytes: b"late",
+            hash: &digest(b"late"),
+            deadline,
+            manager: &manager,
+            id: "example.bytes",
+            revision: &revision,
+            registry: Some(&registry),
+            consent: None,
+            retrieval: None,
+            issues_source: false,
+            finish: None,
+        })
+        .map(|_| ())
+    });
+    // One original is gone; the deadline passes before the next is touched.
+    runtime().block_on(entered(ready));
+    std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+    release.send(()).unwrap();
+    let error = saver.join().unwrap().unwrap_err();
+    assert!(error.contains("expired"), "{error}");
+    assert_eq!(shared.iter().filter(|saved| exists(saved)).count(), 1);
+    assert_eq!(sources(&f), 1, "the untouched one keeps its record");
+    assert_eq!(files(&f), 1);
+
+    f.save(b"next", &digest(b"next")).unwrap();
+    assert!(shared.iter().all(|saved| !exists(saved)));
+    assert_eq!(sources(&f), 0);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn a_completed_source_refuses_at_once_instead_of_waiting_for_admission() {
+    let _serial = commands();
+    let agents = agents();
+    let f = fixture(&agents);
+    let saved = issue(&f, b"shared", &agents.agent).unwrap();
+    share(&f, &agents, &saved, b"shared");
+    // Still current and retained, with the only byte permit taken: a read
+    // that queued would outlast the fixture's watchdog.
+    let held = runtime().block_on(BYTE_WORK.acquire()).unwrap();
+    let error = read(&f, &token(&saved), &agents.agent).unwrap_err();
+    assert!(error.contains("unavailable"), "{error}");
+    drop(held);
+    assert!(exists(&saved));
+    assert_eq!(sources(&f), 1);
+}
+
+/// Unix lets a held root be renamed; Windows holds it without delete sharing.
+#[cfg(unix)]
+#[test]
+fn a_root_replaced_under_its_held_lock_refuses_and_keeps_its_evidence() {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let _serial = commands();
+    let agents = agents();
+    let f = fixture(&agents);
+    let kept = issue(&f, b"kept", &agents.agent).unwrap();
+    let done = issue(&f, b"done", &agents.agent).unwrap();
+    share(&f, &agents, &done, b"done");
+    let name = |saved: &serde_json::Value| {
+        PathBuf::from(saved["path"].as_str().unwrap())
+            .file_name()
+            .unwrap()
+            .to_owned()
+    };
+    let entries = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().count();
+    // Moves the root away and makes a different private one at its path.
+    let substitute = |away: &str| {
+        let moved = f.temp.path().join(away);
+        std::fs::rename(f.root(), &moved).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(f.root())
+            .unwrap();
+        moved
+    };
+
+    // Swapped while the saver reclaims, before it counts: it counts the
+    // directory it locked, which is no longer the root, so it refuses.
+    let (gate, ready) = tokio::sync::oneshot::channel();
+    let (release, allowed) = std::sync::mpsc::channel();
+    *f.app.state::<ManagedFiles>().1.reclaiming.lock().unwrap() = Some((gate, allowed));
+    let reply = start_issue(&f, b"counted", &agents.agent);
+    runtime().block_on(entered(ready));
+    let first = substitute("first");
+    release.send(()).unwrap();
+    let error = response(&reply).unwrap_err();
+    assert!(error.contains("changed"), "{error}");
+    assert_eq!(entries(&first), 2, "only the lock and the unsent file");
+    assert_eq!(std::fs::read(first.join(name(&kept))).unwrap(), b"kept");
+    assert_eq!(
+        entries(&f.root()),
+        0,
+        "nothing counted or made in the new root"
+    );
+    assert_eq!(sources(&f), 1, "the unsent file keeps its record");
+
+    // Swapped after counting, before the receipt: the new file goes from the
+    // directory it was made in and no path is handed out.
+    let (gate, ready) = tokio::sync::oneshot::channel();
+    let (release, allowed) = std::sync::mpsc::channel();
+    f.app.state::<ManagedFiles>().hold_save(gate, allowed);
+    let reply = start_issue(&f, b"receipt", &agents.agent);
+    runtime().block_on(entered(ready));
+    let second = substitute("second");
+    release.send(()).unwrap();
+    let error = response(&reply).unwrap_err();
+    assert!(error.contains("changed"), "{error}");
+    assert_eq!(entries(&second), 1, "only its lock");
+    assert_eq!(entries(&f.root()), 0);
+    assert_eq!(sources(&f), 1);
+
+    // The current root works; the old root's evidence stays.
+    let fresh = issue(&f, b"fresh", &agents.agent).unwrap();
+    assert_eq!(read(&f, &token(&fresh), &agents.agent).unwrap(), b"fresh");
+    assert_eq!(sources(&f), 2);
+    assert_eq!(std::fs::read(first.join(name(&kept))).unwrap(), b"kept");
 }
 
 #[cfg(any(unix, windows))]

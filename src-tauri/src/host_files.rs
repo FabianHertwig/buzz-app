@@ -6,6 +6,8 @@ use crate::{with_manager, PluginManager};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+mod managed_unix;
 #[cfg(windows)]
 mod managed_windows;
 pub(crate) mod sources;
@@ -517,6 +519,7 @@ pub(crate) async fn plugin_host_save_bytes<R: tauri::Runtime>(
                 registry: Some(&registry),
                 consent: consent.as_ref(),
                 retrieval: None,
+                issues_source: issue.is_some(),
                 finish: finish.as_ref().map(|finish| finish as &Finish<'_>),
             })
         })
@@ -530,7 +533,8 @@ pub(crate) async fn plugin_host_save_bytes<R: tauri::Runtime>(
 
 /// Saves a retrieved body as a plain managed file, on a writer that keeps
 /// `place` until the save and any cleanup actually end. `reach` rechecks the
-/// retrieval's grant with each grant read; `finish` is its last refusal point.
+/// retrieval's grant with each grant read; `finish` is its last refusal point,
+/// which issues a source only when `issues_source` says so.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn save_retrieved<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
@@ -541,6 +545,7 @@ pub(crate) fn save_retrieved<R: tauri::Runtime>(
     bytes: Vec<u8>,
     deadline: std::time::Instant,
     reach: impl Fn(&buzzodz_plugins::HostGrants) -> bool + Send + Sync + 'static,
+    issues_source: bool,
     finish: impl Fn(&sources::Created<'_>) -> Result<Option<sources::SourceReceipt>, String>
         + Send
         + Sync
@@ -566,6 +571,7 @@ pub(crate) fn save_retrieved<R: tauri::Runtime>(
                 max_bytes: MAX_RETRIEVED_BYTES,
                 reach: &reach,
             }),
+            issues_source,
             finish: Some(&finish),
         })
     }))
@@ -741,6 +747,23 @@ struct ManagedAttachment {
     size: u64,
     url: String,
 }
+/// Whether one `imeta` tag of `tags` carries the whole upload receipt.
+pub(crate) fn attached(tags: &[serde_json::Value], url: &str, sha256: &str, size: u64) -> bool {
+    let fields = [
+        format!("url {url}"),
+        format!("x {sha256}"),
+        format!("size {size}"),
+    ];
+    tags.iter()
+        .filter_map(serde_json::Value::as_array)
+        .any(|tag| {
+            tag.first().and_then(serde_json::Value::as_str) == Some("imeta")
+                && fields
+                    .iter()
+                    .all(|field| tag.iter().any(|value| value.as_str() == Some(field)))
+        })
+}
+
 fn confirmed_candidates(
     signed: &serde_json::Value,
     hints: Option<serde_json::Value>,
@@ -774,19 +797,7 @@ fn confirmed_candidates(
         {
             return vec![];
         }
-        let matches = tags.iter().any(|tag| {
-            let Some(tag) = tag.as_array() else {
-                return false;
-            };
-            tag.first().and_then(serde_json::Value::as_str) == Some("imeta")
-                && [
-                    format!("url {}", candidate.url),
-                    format!("x {}", candidate.sha256),
-                    format!("size {}", candidate.size),
-                ]
-                .iter()
-                .all(|field| tag.iter().any(|value| value.as_str() == Some(field)))
-        });
+        let matches = attached(tags, &candidate.url, &candidate.sha256, candidate.size);
         if let Some(&index) = paths.get(&candidate.path) {
             let previous: &mut Option<ManagedAttachment> = &mut candidates[index];
             if !matches
@@ -853,7 +864,6 @@ fn release_batch(
     deadline: std::time::Instant,
     active: &std::sync::atomic::AtomicU8,
 ) -> Result<(), String> {
-    use sha2::{Digest as _, Sha256};
     let lock = managed_lock(root)?;
     let _reads = FileReadExclusion::new()?;
     for candidate in candidates {
@@ -894,48 +904,22 @@ fn release_batch(
             {
                 return Err("Managed attachment consent mismatch".into());
             }
-            let mut file = release_open(&lock, path, name)?;
-            let opened = file.metadata().map_err(|e| e.to_string())?;
-            if record.identity.is_none()
-                || record.identity != entry_identity(&lock, path, name)
-                || record.identity != handle_identity(&file)
-                || opened.len() != record.size
-            {
-                return Err("Managed attachment changed".into());
-            }
-            #[cfg(test)]
-            {
-                let gate = registry.2.lock().unwrap().hash.take();
-                gated_work(gate);
-            }
-            let mut hash = Sha256::new();
-            let mut buffer = [0; 64 * 1024];
-            let mut size = 0u64;
-            loop {
-                let count = file.read(&mut buffer).map_err(|e| e.to_string())?;
-                if count == 0 {
-                    break;
-                }
-                size += count as u64;
-                if size > record.size {
-                    return Err("Managed attachment grew".into());
-                }
-                hash.update(&buffer[..count]);
-            }
-            if size != record.size || hex::encode(hash.finalize()) != record.hash {
-                return Err("Managed attachment content changed".into());
-            }
-            // Keep the descriptor, root and reader exclusion through final identity/unlink.
-            let final_opened = file.metadata().map_err(|e| e.to_string())?;
-            if entry_identity(&lock, path, name) != record.identity
-                || handle_identity(&file) != record.identity
-                || final_opened.len() != size
-            {
-                return Err("Managed attachment changed".into());
-            }
-            // This is already-dispatched work. Timeout may have answered the sender,
+            let identity = record.identity.ok_or("Managed attachment changed")?;
+            let exact = Exact {
+                id: identity,
+                size: record.size,
+                hash: &record.hash,
+                private: false,
+            };
+            // Already-dispatched work: timeout may have answered the sender,
             // but the writer retains all admission until actual completion.
-            remove_child(&lock, path, name, file)?;
+            remove_exact(&lock.root, name, &exact, deadline, || {
+                #[cfg(test)]
+                {
+                    let gate = registry.2.lock().unwrap().hash.take();
+                    gated_work(gate);
+                }
+            })?;
             registry.removed(path);
             Ok(())
         })();
@@ -979,52 +963,37 @@ fn wall_ms() -> Result<u64, String> {
     u64::try_from(ms).map_err(|_| "Invalid managed file clock".into())
 }
 
-#[cfg_attr(windows, allow(dead_code))]
-fn private_metadata(path: &Path, directory: bool) -> Result<std::fs::Metadata, String> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if metadata.file_type().is_symlink()
-        || (if directory {
-            !metadata.is_dir()
-        } else {
-            !metadata.is_file()
-        })
-    {
+/// An open managed object's own metadata, refused unless it is a plain
+/// directory or single-link file private to this user.
+#[cfg(unix)]
+fn private_handle(file: &std::fs::File, directory: bool) -> Result<std::fs::Metadata, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    let kind = if directory {
+        metadata.is_dir()
+    } else {
+        metadata.is_file()
+    };
+    if !kind {
         return Err("Managed storage must not contain links or unexpected file kinds".into());
     }
-    #[cfg(unix)]
+    if metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+        || (!directory && metadata.nlink() != 1)
     {
-        use std::os::unix::fs::MetadataExt as _;
-        if metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o077 != 0
-            || (!directory && metadata.nlink() != 1)
-        {
-            return Err("Managed storage is not private to this user".into());
-        }
+        return Err("Managed storage is not private to this user".into());
     }
     Ok(metadata)
-}
-
-#[cfg_attr(windows, allow(dead_code))]
-fn private_options() -> std::fs::OpenOptions {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    options
 }
 
 // Explicit unlock matters when a concurrent fork temporarily inherits an open
 // file description: close alone would leave flock held until that child execs.
 struct ManagedLock {
     lock: std::fs::File,
-    /// The verified root, held without delete sharing so it can't be renamed
-    /// or removed; every Windows child operation is relative to it.
-    #[cfg(windows)]
+    /// The verified root whose entry `lock` is: every child operation is
+    /// relative to it, never to the path looked up again. Windows holds it
+    /// without delete sharing, so it can't be renamed or removed; on Unix it
+    /// can be, which [`held_current`] detects.
     root: std::fs::File,
 }
 impl std::ops::Deref for ManagedLock {
@@ -1040,16 +1009,10 @@ impl Drop for ManagedLock {
 }
 
 /// One verified fixed lock covers accounting through final eligibility/cleanup.
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn managed_lock(root: &Path) -> Result<ManagedLock, String> {
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
-    match builder.create(root) {
+    use std::os::unix::fs::DirBuilderExt as _;
+    match std::fs::DirBuilder::new().mode(0o700).create(root) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.to_string()),
@@ -1062,35 +1025,54 @@ fn existing_lock(root: &Path) -> Result<ManagedLock, String> {
     ownership_lock(root, false)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn ownership_lock(root: &Path, create: bool) -> Result<ManagedLock, String> {
-    private_metadata(root, true)?;
+    let dir = managed_unix::open_dir(root).map_err(|e| e.to_string())?;
+    private_handle(&dir, true)?;
     if dunce::canonicalize(root).map_err(|e| e.to_string())? != root {
         return Err("Managed storage path contains a link or alias".into());
     }
-    let path = root.join(LOCK_NAME);
-    let lock = match private_options().create_new(create).open(&path) {
-        Ok(file) => file,
-        Err(e) if create && e.kind() == std::io::ErrorKind::AlreadyExists => {
-            private_metadata(&path, false)?;
-            private_options().open(&path).map_err(|e| e.to_string())?
-        }
-        Err(e) => return Err(e.to_string()),
+    use cap_std::fs::OpenOptionsExt as _;
+    let options = || {
+        let mut options = cap_std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK);
+        options
     };
-    let metadata = private_metadata(&path, false)?;
-    let opened = lock.metadata().map_err(|e| e.to_string())?;
-    #[cfg(unix)]
+    let lock = match create
+        .then(|| managed_unix::open_at(&dir, LOCK_NAME, options().create_new(true).mode(0o600)))
     {
-        use std::os::unix::fs::MetadataExt as _;
-        if metadata.dev() != opened.dev() || metadata.ino() != opened.ino() {
-            return Err("Managed storage ownership changed".into());
-        }
-    }
-    if metadata.len() != 0 || !opened.is_file() {
+        Some(Ok(file)) => file,
+        Some(Err(e)) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.to_string()),
+        _ => managed_unix::open_at(&dir, LOCK_NAME, &mut options()).map_err(|e| e.to_string())?,
+    };
+    if private_handle(&lock, false)?.len() != 0 {
         return Err("Invalid managed storage ownership file".into());
     }
     fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| "Managed storage is busy")?;
-    Ok(ManagedLock { lock })
+    let lock = ManagedLock { lock, root: dir };
+    held_current(&lock, root)?;
+    Ok(lock)
+}
+
+/// Whether `root` still names the directory `lock` holds. What that
+/// directory holds counts as the root's, and a path under the root is handed
+/// out, only while it does.
+fn held_current(lock: &ManagedLock, root: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    let current = managed_windows::current(&lock.root, root);
+    #[cfg(unix)]
+    let current = managed_unix::open_dir(root)
+        .ok()
+        .and_then(|dir| handle_identity(&dir))
+        .is_some_and(|id| Some(id) == handle_identity(&lock.root))
+        && dunce::canonicalize(root).is_ok_and(|canonical| canonical == root);
+    if !current {
+        return Err("Managed storage changed while it was in use".into());
+    }
+    Ok(())
 }
 
 /// Windows: open the root relative to its verified parent, creating a new one
@@ -1138,19 +1120,21 @@ fn ownership_lock(root: &Path, create: bool) -> Result<ManagedLock, String> {
     Ok(ManagedLock { lock, root: dir })
 }
 
+/// Windows: sharing that leaves every other opener alone.
+#[cfg(windows)]
+const ALL_SHARE: u32 = windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+    | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE
+    | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+
 /// Windows: an existing managed child, opened relative to the held root.
 #[cfg(windows)]
-fn windows_child(lock: &ManagedLock, name: &str, access: u32) -> Result<std::fs::File, String> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-    let file = managed_windows::open_file(
-        &lock.root,
-        name,
-        access,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-    )
-    .map_err(|e| e.to_string())?;
+fn windows_child(
+    root: &std::fs::File,
+    name: &str,
+    access: u32,
+    share: u32,
+) -> Result<std::fs::File, String> {
+    let file = managed_windows::open_file(root, name, access, share).map_err(|e| e.to_string())?;
     let object = managed_windows::object(&file).map_err(|e| e.to_string())?;
     if object.directory() || object.links != 1 {
         return Err("Managed storage must not contain links or unexpected file kinds".into());
@@ -1158,70 +1142,203 @@ fn windows_child(lock: &ManagedLock, name: &str, access: u32) -> Result<std::fs:
     Ok(file)
 }
 
-/// Windows: deletes the exact handle's object and proves the name is gone,
-/// which only happens once every other handle to it has closed.
-#[cfg(windows)]
-fn windows_remove(lock: &ManagedLock, name: &str, file: std::fs::File) -> Result<(), String> {
-    managed_windows::dispose(&file).map_err(|e| e.to_string())?;
-    drop(file);
-    if !managed_windows::absent(&lock.root, name) {
-        return Err("Managed file is still open elsewhere".into());
-    }
-    Ok(())
-}
-
-/// A managed child opened for verification and then removal.
-fn release_open(lock: &ManagedLock, path: &Path, name: &str) -> Result<std::fs::File, String> {
+/// A managed child opened for explicit deletion.
+fn release_open(lock: &ManagedLock, name: &str) -> Result<std::fs::File, String> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Storage::FileSystem::{
             DELETE, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
         };
-        let _ = path;
-        windows_child(lock, name, FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE)
+        windows_child(
+            &lock.root,
+            name,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE,
+            ALL_SHARE,
+        )
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = (lock, name);
-        private_metadata(path, false)?;
-        private_options().open(path).map_err(|e| e.to_string())
+        use cap_std::fs::OpenOptionsExt as _;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK);
+        let file =
+            managed_unix::open_at(&lock.root, name, &mut options).map_err(|e| e.to_string())?;
+        private_handle(&file, false)?;
+        Ok(file)
     }
 }
 
-/// The identity the root's entry `name` currently names.
-fn entry_identity(lock: &ManagedLock, path: &Path, name: &str) -> Option<sources::FileId> {
+/// The identity the held root's entry `name` currently names, when it is a
+/// single-link plain file (on Unix, also private to this user).
+fn entry_identity(root: &std::fs::File, name: &str) -> Option<sources::FileId> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
-        let _ = path;
-        handle_identity(&windows_child(lock, name, FILE_READ_ATTRIBUTES).ok()?)
+        handle_identity(&windows_child(root, name, FILE_READ_ATTRIBUTES, ALL_SHARE).ok()?)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = (lock, name);
-        file_identity(&private_metadata(path, false).ok()?)
+        use cap_std::fs::MetadataExt as _;
+        let metadata = managed_unix::stat_at(root, name).ok()?;
+        (metadata.is_file()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o077 == 0
+            && metadata.nlink() == 1)
+            .then(|| managed_unix::id(&metadata))
     }
 }
 
-/// Removes the verified child `file` holds.
-fn remove_child(
-    lock: &ManagedLock,
-    path: &Path,
-    name: &str,
-    file: std::fs::File,
-) -> Result<(), String> {
+/// Whether the held root conclusively has no entry `name`.
+fn child_absent(root: &std::fs::File, name: &str) -> bool {
     #[cfg(windows)]
     {
-        let _ = path;
-        windows_remove(lock, name, file)
+        managed_windows::absent(root, name)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = (lock, name);
-        let removed = std::fs::remove_file(path).map_err(|e| e.to_string());
+        managed_unix::stat_at(root, name)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    }
+}
+
+/// Removes the verified child `file` holds. On Windows that deletes the exact
+/// handle's object and proves the name is gone, which only happens once
+/// every other handle to it has closed.
+fn remove_child(root: &std::fs::File, name: &str, file: std::fs::File) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        managed_windows::dispose(&file).map_err(|e| e.to_string())?;
+        drop(file);
+        if !managed_windows::absent(root, name) {
+            return Err("Managed file is still open elsewhere".into());
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        let removed = managed_unix::unlink_at(root, name).map_err(|e| e.to_string());
         drop(file);
         removed
     }
+}
+
+/// The exact managed object a caller recorded, which must still be what the
+/// held root's entry names before anything reads it out or removes it.
+pub(crate) struct Exact<'a> {
+    pub(crate) id: sources::FileId,
+    pub(crate) size: u64,
+    pub(crate) hash: &'a str,
+    /// Also require the handle's effective access to be private to this user.
+    /// Unix managed files always are; on Windows only source files must be.
+    #[cfg_attr(unix, allow(dead_code))]
+    pub(crate) private: bool,
+}
+
+const EXACT_CHANGED: &str = "Managed file changed";
+
+/// Opens the held root's entry `name` while it is still `exact`. On Windows
+/// the handle shares only reads, which keeps new data writers and deleters
+/// out while it is hashed; attribute-only handles, duplicates and mappings
+/// are not excluded, so removal is proved by absence after disposition.
+pub(crate) fn open_exact(
+    root: &std::fs::File,
+    name: &str,
+    exact: &Exact<'_>,
+) -> Result<std::fs::File, String> {
+    #[cfg(windows)]
+    let file = {
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, READ_CONTROL,
+        };
+        windows_child(
+            root,
+            name,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE,
+            FILE_SHARE_READ,
+        )?
+    };
+    #[cfg(unix)]
+    let file = {
+        use cap_std::fs::OpenOptionsExt as _;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true).custom_flags(libc::O_NONBLOCK);
+        managed_unix::open_at(root, name, &mut options).map_err(|e| e.to_string())?
+    };
+    still_exact(root, name, &file, exact)?;
+    Ok(file)
+}
+
+/// Whether `file`, still named `name` in the held root, is `exact`'s object
+/// with its recorded size.
+pub(crate) fn still_exact(
+    root: &std::fs::File,
+    name: &str,
+    file: &std::fs::File,
+    exact: &Exact<'_>,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    let private = private_handle(file, false).is_ok();
+    #[cfg(windows)]
+    let private =
+        !exact.private || crate::private_folder::windows::effective_private(file).unwrap_or(false);
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    if !private
+        || handle_identity(file) != Some(exact.id)
+        || entry_identity(root, name) != Some(exact.id)
+        || size != exact.size
+    {
+        return Err(EXACT_CHANGED.into());
+    }
+    Ok(())
+}
+
+/// Removes the held root's entry `name` only while it still names `exact`'s
+/// private, single-link object with its recorded size and digest, checked
+/// again after hashing, then proves the name is gone. Starts no read or
+/// removal past `deadline`. `verified` runs once the object has first matched.
+fn remove_exact(
+    root: &std::fs::File,
+    name: &str,
+    exact: &Exact<'_>,
+    deadline: std::time::Instant,
+    verified: impl FnOnce(),
+) -> Result<(), String> {
+    use sha2::{Digest as _, Sha256};
+    let current = || {
+        if std::time::Instant::now() >= deadline {
+            return Err(String::from("Managed file removal expired"));
+        }
+        Ok(())
+    };
+    current()?;
+    let file = open_exact(root, name, exact)?;
+    verified();
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut size = 0u64;
+    let mut reader = (&file).take(exact.size + 1);
+    loop {
+        current()?;
+        let count = reader.read(&mut buffer).map_err(|e| e.to_string())?;
+        if count == 0 {
+            break;
+        }
+        size += count as u64;
+        hash.update(&buffer[..count]);
+    }
+    if size != exact.size || hex::encode(hash.finalize()) != exact.hash {
+        return Err(EXACT_CHANGED.into());
+    }
+    still_exact(root, name, &file, exact)?;
+    current()?;
+    remove_child(root, name, file)?;
+    if !child_absent(root, name) {
+        return Err(EXACT_CHANGED.into());
+    }
+    Ok(())
 }
 
 fn artifact_expiry(name: &str) -> Option<u64> {
@@ -1277,13 +1394,15 @@ fn delete_managed(
     }
     let lock = managed_lock(root)?;
     let _reads = FileReadExclusion::new()?;
-    let file = release_open(&lock, path, name)?;
+    let file = release_open(&lock, name)?;
     let identity = handle_identity(&file);
     managed_granted(manager, id, revision)?;
-    remove_child(&lock, path, name, file)?;
+    remove_child(&lock.root, name, file)?;
     if let Some(registry) = registry {
         registry.removed(path);
-        registry.1.removed(root, identity);
+        registry
+            .1
+            .removed(root, handle_identity(&lock.root), identity);
     }
     Ok(())
 }
@@ -1329,60 +1448,45 @@ type Occupied = (usize, u64);
 /// Every file's identity, when the platform gives one for each.
 type Present = Option<std::collections::HashSet<sources::FileId>>;
 
-/// The root's files after sweeping expired host-named ones.
-#[cfg(not(windows))]
-fn managed_inventory(
-    _: &ManagedLock,
-    root: &Path,
-    now: u64,
-) -> Result<(Occupied, Present), String> {
-    let mut seen = 0;
+/// The held root's files after sweeping expired host-named ones.
+#[cfg(unix)]
+fn managed_inventory(lock: &ManagedLock, now: u64) -> Result<(Occupied, Present), String> {
+    let unexpected = || "Managed storage contains an unexpected entry".to_string();
     let (mut count, mut bytes) = (0, 0u64);
-    let mut present = Some(std::collections::HashSet::new());
-    for entry in std::fs::read_dir(root).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if entry.file_name() == LOCK_NAME {
-            continue;
+    let mut present = std::collections::HashSet::new();
+    // The lock file plus one more than fits, so overflow is reported as such.
+    let names = managed_unix::listing(&lock.root, ROOT_FILES + 2).map_err(|e| e.to_string())?;
+    let names: Vec<_> = names.iter().filter(|name| *name != LOCK_NAME).collect();
+    if names.len() > ROOT_FILES {
+        return Err("Managed storage has too many entries".into());
+    }
+    for name in names {
+        let metadata = managed_unix::stat_at(&lock.root, name).map_err(|e| e.to_string())?;
+        if !metadata.is_file() {
+            return Err(unexpected());
         }
-        seen += 1;
-        if seen > ROOT_FILES {
-            return Err("Managed storage has too many entries".into());
-        }
-        let metadata = std::fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
-            return Err("Managed storage contains an unexpected entry".into());
-        }
-        if entry
-            .file_name()
+        if name
             .to_str()
             .and_then(artifact_expiry)
             .is_some_and(|t| t <= now)
-            && std::fs::remove_file(entry.path()).is_ok()
+            && managed_unix::unlink_at(&lock.root, name).is_ok()
         {
             continue;
         }
-
         count += 1;
         bytes = bytes
             .checked_add(metadata.len())
             .ok_or("Managed storage accounting overflow")?;
-        present = present.and_then(|mut present| {
-            present.insert(file_identity(&metadata)?);
-            Some(present)
-        });
+        present.insert(managed_unix::id(&metadata));
     }
-    Ok(((count, bytes), present))
+    Ok(((count, bytes), Some(present)))
 }
 
 /// Windows: one complete listing of the held root, then each listed name
 /// opened relative to it and matched to its listed ID before it is counted
 /// or swept. A name that changed in between refuses the whole inventory.
 #[cfg(windows)]
-fn managed_inventory(
-    lock: &ManagedLock,
-    _: &Path,
-    now: u64,
-) -> Result<(Occupied, Present), String> {
+fn managed_inventory(lock: &ManagedLock, now: u64) -> Result<(Occupied, Present), String> {
     use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
     let (mut count, mut bytes) = (0, 0u64);
     let mut present = std::collections::HashSet::new();
@@ -1408,7 +1512,7 @@ fn managed_inventory(
         if !entry.plain() {
             return Err(unexpected());
         }
-        let file = match windows_child(lock, name, FILE_READ_ATTRIBUTES) {
+        let file = match windows_child(&lock.root, name, FILE_READ_ATTRIBUTES, ALL_SHARE) {
             Ok(file) => file,
             // A deleted file another handle still holds keeps occupying its
             // listed bytes until that handle closes.
@@ -1428,10 +1532,10 @@ fn managed_inventory(
         }
         drop(file);
         if artifact_expiry(name).is_some_and(|t| t <= now)
-            && windows_child(lock, name, FILE_READ_ATTRIBUTES | DELETE)
+            && windows_child(&lock.root, name, FILE_READ_ATTRIBUTES | DELETE, ALL_SHARE)
                 .ok()
                 .filter(|file| handle_identity(file) == Some((object.volume, object.id)))
-                .is_some_and(|file| windows_remove(lock, name, file).is_ok())
+                .is_some_and(|file| remove_child(&lock.root, name, file).is_ok())
         {
             continue;
         }
@@ -1464,7 +1568,7 @@ fn save_managed(input: ManagedSave<'_>) -> Result<SavedBytes, String> {
         std::fs::File::sync_all,
         |root| {
             #[cfg(unix)]
-            std::fs::File::open(root)?.sync_all()?;
+            root.sync_all()?;
             #[cfg(not(unix))]
             let _ = root;
             Ok(())
@@ -1483,6 +1587,8 @@ struct ManagedSave<'a> {
     registry: Option<&'a ManagedFiles>,
     consent: Option<&'a SaveConsent>,
     retrieval: Option<&'a Retrieval<'a>>,
+    /// Whether this save issues a source, which needs a free source record.
+    issues_source: bool,
     finish: Option<&'a Finish<'a>>,
 }
 
@@ -1491,7 +1597,7 @@ fn save_managed_with_io(
     input: ManagedSave<'_>,
     write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
     sync_file: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
-    sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
+    sync_directory: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
 ) -> Result<SavedBytes, String> {
     use sha2::{Digest as _, Sha256};
     let ManagedSave {
@@ -1505,6 +1611,7 @@ fn save_managed_with_io(
         registry,
         consent,
         retrieval,
+        issues_source,
         finish,
     } = input;
     let max_bytes = retrieval.map_or(MAX_SAVE_BYTES, |retrieval| retrieval.max_bytes);
@@ -1517,18 +1624,22 @@ fn save_managed_with_io(
         .filter(|n| *n <= 9_007_199_254_740_991)
         .ok_or("Invalid managed file expiry")?;
     // One pass before every capacity decision: completed sources' files go,
-    // then the inventory accounts for what remains.
+    // then the inventory accounts for what remains. Its counts are the root's
+    // only while the root is still the directory whose lock this holds.
+    let inventory = || {
+        let counted = managed_inventory(&lock, now)?;
+        held_current(&lock, root)?;
+        Ok(counted)
+    };
     let occupied = match registry {
-        Some(registry) => registry
-            .1
-            .reconcile(root, || managed_inventory(&lock, root, now)),
-        None => managed_inventory(&lock, root, now).map(|(occupied, _)| occupied),
+        Some(registry) => registry.1.reconcile(root, &lock.root, deadline, inventory),
+        None => inventory().map(|(occupied, _)| occupied),
     };
     if let Some(registry) = registry {
         registry.prune(root)?;
     }
     managed_room(occupied?, bytes.len())?;
-    if let (Some(registry), Some(_)) = (registry, finish) {
+    if let (Some(registry), true) = (registry, issues_source) {
         registry.1.room()?;
     }
     let child = format!("{expiry}-{}-{}", uuid::Uuid::new_v4(), managed_owner(id));
@@ -1541,14 +1652,14 @@ fn save_managed_with_io(
         return Err("Managed save expired".into());
     }
     // Exclusive final names: a collision is a refusal, never adoption/overwrite.
-    let mut file = create_child(&lock, &path, &child)?;
+    let mut file = create_child(&lock, &child)?;
     let result = (|| {
         write(&mut file, bytes).map_err(|e| e.to_string())?;
         if hex::encode(Sha256::digest(bytes)) != hash {
             return Err("Managed save SHA256 mismatch".into());
         }
         sync_file(&file).map_err(|e| e.to_string())?;
-        sync_directory(root).map_err(|e| e.to_string())?;
+        sync_directory(&lock.root).map_err(|e| e.to_string())?;
         save_granted(manager, id, revision, retrieval)?;
         if std::time::Instant::now() >= deadline {
             return Err("Managed save expired".into());
@@ -1558,9 +1669,12 @@ fn save_managed_with_io(
             let gate = registry.2.lock().unwrap().save.take();
             gated_work(gate);
         }
+        // No receipt names this path unless the root is still the held one.
+        held_current(&lock, root)?;
         let source = match finish {
             Some(finish) => finish(&sources::Created {
                 root,
+                dir: &lock.root,
                 child: &child,
                 file: &file,
                 size: bytes.len() as u64,
@@ -1571,7 +1685,7 @@ fn save_managed_with_io(
         };
         if let Some(consent) = consent {
             let opened = file.metadata().map_err(|e| e.to_string())?;
-            if entry_identity(&lock, &path, &child) != handle_identity(&file)
+            if entry_identity(&lock.root, &child) != handle_identity(&file)
                 || handle_identity(&file).is_none()
                 || opened.len() != bytes.len() as u64
             {
@@ -1617,7 +1731,7 @@ fn save_managed_with_io(
         })
     })();
     if result.is_err() {
-        let _ = remove_child(&lock, &path, &child, file);
+        let _ = remove_child(&lock.root, &child, file);
     } else {
         drop(file);
     }
@@ -1625,13 +1739,12 @@ fn save_managed_with_io(
 }
 
 /// Creates the new child exclusively: an existing name refuses.
-fn create_child(lock: &ManagedLock, path: &Path, child: &str) -> Result<std::fs::File, String> {
+fn create_child(lock: &ManagedLock, child: &str) -> Result<std::fs::File, String> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Storage::FileSystem::{
             DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
         };
-        let _ = path;
         managed_windows::create_file(
             &lock.root,
             child,
@@ -1640,13 +1753,17 @@ fn create_child(lock: &ManagedLock, path: &Path, child: &str) -> Result<std::fs:
         )
         .map_err(|e| e.to_string())
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = (lock, child);
-        private_options()
+        use cap_std::fs::OpenOptionsExt as _;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
             .create_new(true)
-            .open(path)
-            .map_err(|e| e.to_string())
+            .mode(0o600)
+            .custom_flags(libc::O_NONBLOCK);
+        managed_unix::open_at(&lock.root, child, &mut options).map_err(|e| e.to_string())
     }
 }
 
