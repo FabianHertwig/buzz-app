@@ -99,7 +99,12 @@ export const apply: PluginModule["apply"] = (ctx) => {
       const emoji = entries(content).find(
         (entry) => `:${entry.shortcode}:` === text.toLowerCase(),
       );
-      return emoji ? <CustomEmoji emoji={emoji} media={media} /> : text;
+      // A reaction's own label and preview already name its emoji.
+      return emoji ? (
+        <CustomEmoji emoji={emoji} media={media} hint={!content.reaction} />
+      ) : (
+        text
+      );
     },
   });
 };

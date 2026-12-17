@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { type MediaSize, mediaUrl } from "../../features/relay/transport";
 import { CustomEmoji } from "./CustomEmoji";
@@ -107,4 +114,18 @@ it("loads a relay emoji's 128px variant, and other hosts' artwork as given", () 
   );
   view.rerender(<CustomEmoji emoji={emoji} media={relay} />);
   expect(image(view)).toHaveAttribute("src", emoji.url);
+});
+
+it("previews an emoji in message text, enlarged over its name, on hover", async () => {
+  const user = userEvent.setup();
+  const hinted = { ...emoji, url: "https://emoji.test/hinted.png" };
+  const view = render(<CustomEmoji emoji={hinted} media={media} hint />);
+  const inline = view.getByRole("img");
+  expect(inline).not.toHaveAttribute("title");
+  await user.hover(inline);
+  // The card is portaled out of the view, and jsdom, having no top layer,
+  // counts an open popover as hidden.
+  const preview = await screen.findByRole("tooltip", { hidden: true });
+  expect(preview).toHaveTextContent(":party:");
+  expect(preview.querySelector("img")).toHaveAttribute("src", hinted.url);
 });

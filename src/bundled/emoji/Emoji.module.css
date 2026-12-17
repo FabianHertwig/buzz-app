@@ -8,6 +8,23 @@
   object-fit: contain;
   vertical-align: -0.125em;
 }
+/* The hover preview of an emoji in message text: its artwork at the size of a
+   reaction's preview, over its name. */
+.customEmojiPreview.customEmojiPreview {
+  display: grid;
+  justify-items: center;
+  gap: var(--space-2);
+  text-align: center;
+}
+.customEmojiPreviewArt {
+  width: calc(var(--space-6) * 2);
+  height: calc(var(--space-6) * 2);
+  object-fit: contain;
+}
+.customEmojiPreviewName {
+  @apply text-caption text-tertiary;
+  overflow-wrap: anywhere;
+}
 .emojiPicker {
   border: 0;
   padding: 0;
