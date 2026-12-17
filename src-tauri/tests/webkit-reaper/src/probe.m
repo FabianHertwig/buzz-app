@@ -145,6 +145,19 @@ static BOOL sameProcess(pid_t pid, struct proc_bsdinfo expected) {
     return expected.pbi_start_tvsec && now.pbi_start_tvsec == expected.pbi_start_tvsec && now.pbi_start_tvusec == expected.pbi_start_tvusec;
 }
 
+static void awaitHelper(NSTimer *timer, NSURL *root, pid_t pid) {
+    NSURL *helpers = [root URLByAppendingPathComponent:@"helpers"];
+    NSString *prefix = [NSString stringWithFormat:@"%d ", pid];
+    require(spin(^BOOL {
+        NSString *records = [NSString stringWithContentsOfURL:helpers encoding:NSUTF8StringEncoding error:NULL];
+        for (NSString *line in [records componentsSeparatedByString:@"\n"]) {
+            if ([line hasPrefix:prefix]) return YES;
+        }
+        [timer fire];
+        return NO;
+    }, 5), @"watcher finished discovery and recorded the reported helper");
+}
+
 int storage_probe_run(void *rawView, void *rawTimer, void *restarted, const char *path) {
     WKWebView *view = (__bridge WKWebView *)rawView;
     NSTimer *timer = (__bridge NSTimer *)rawTimer;
@@ -172,6 +185,7 @@ int storage_probe_run(void *rawView, void *rawTimer, void *restarted, const char
         pid_t gpu = [view _gpuProcessIdentifier];
         struct proc_bsdinfo gpuIdentity = identity(gpu);
         for (int i = 0; i < 3; ++i) [timer fire];
+        if (restarted) awaitHelper(timer, root, old);
         require(sameProcess(old, oldIdentity), @"reported Networking helper remains alive");
         NSLog(@"Reported Networking PID %d; GPU PID %d; watcher received healthy observations", old, gpu);
         // This uncommitted marker also shows when WebContent reconnects to storage.
@@ -190,14 +204,13 @@ int storage_probe_run(void *rawView, void *rawTimer, void *restarted, const char
         require(sameProcess(old, oldIdentity), @"dropped helper remains alive after WebKit termination");
         require(writerLocked(database, old), @"dropped helper still holds the SQLite write lock");
         NSLog(@"WebKit dropped PID %d; replacement PID %d; old SQLite writer lock remains", old, replacement);
-        // One missing callback already ran before WebKit started the replacement.
-        int missingChecks = 1;
         if (restarted) {
             [timer invalidate];
             timer = (__bridge NSTimer *)restarted;
-            missingChecks = 0;
+            awaitHelper(timer, root, replacement);
         }
-        for (; missingChecks < networkGraceChecks - 1; ++missingChecks) [timer fire];
+        // Both paths have now observed the old helper missing once.
+        for (int i = 1; i < networkGraceChecks - 1; ++i) [timer fire];
         require(sameProcess(old, oldIdentity), @"abandoned helper survives the longer Networking grace");
         [timer fire];
         require(spin(^BOOL { return !sameProcess(old, oldIdentity); }, 5), @"production reaper stops the abandoned Networking helper after its grace");
