@@ -246,8 +246,13 @@ export function SoloWorkspaces({
     item: ChatListItem;
     visit: AbortSignal | undefined;
   }>();
+  const claimed = workspaceComposition?.claimedChannelIds;
+  const heldUnclaimedId = workspaceComposition?.heldUnclaimedId;
   const [renaming, setRenaming] = useState<string>();
-  if (renaming && !chats.some((chat) => chat.id === renaming))
+  if (
+    renaming &&
+    !chats.some((chat) => chat.id === renaming && !claimed?.has(chat.id))
+  )
     setRenaming(undefined);
   const [deleting, setDeleting] = useState<string>();
   const [projectError, setProjectError] = useState("");
@@ -344,21 +349,33 @@ export function SoloWorkspaces({
       ? unreadsFirst(rows, waiting, (item) => item.id)
       : rows;
   const projects = [
-    ...groups.map((group) => ({
-      ...group,
-      rows: ordered(
+    ...groups.map((group) => {
+      const allRows = ordered(
         group.id,
         chats.filter((item) => assignmentFor(item) === group.id),
-      ),
-    })),
-    {
-      id: "",
-      name: "Chats",
-      rows: ordered(
+      );
+      return {
+        ...group,
+        allRows,
+        rows: claimed?.size
+          ? allRows.filter((item) => !claimed.has(item.id))
+          : allRows,
+      };
+    }),
+    (() => {
+      const allRows = ordered(
         "",
         chats.filter((item) => !ids.has(assignmentFor(item) ?? "")),
-      ),
-    },
+      );
+      return {
+        id: "",
+        name: "Chats",
+        allRows,
+        rows: claimed?.size
+          ? allRows.filter((item) => !claimed.has(item.id))
+          : allRows,
+      };
+    })(),
   ].filter(
     (project) =>
       !workspaceComposition ||
@@ -502,19 +519,30 @@ export function SoloWorkspaces({
           index < limit ||
           item.pinned ||
           item.id === renaming ||
+          item.id === heldUnclaimedId ||
           held.has(item.id),
       );
+      const isTransientUnclaimHold = (id: string) =>
+        id === heldUnclaimedId && !held.has(id);
       return {
         ...project,
         listed,
         extra,
-        overflow: listed.slice(limit).map((item) => item.id),
+        overflow: listed
+          .slice(limit)
+          .filter((item) => !isTransientUnclaimHold(item.id))
+          .map((item) => item.id),
         // Retained chats that are no longer pinned can fold even when unexpanded.
         foldable:
           extra > 0 ||
           listed
             .slice(limit)
-            .some((item) => !item.pinned && item.id !== renaming),
+            .some(
+              (item) =>
+                !item.pinned &&
+                item.id !== renaming &&
+                !isTransientUnclaimHold(item.id),
+            ),
         hidden: project.rows.length - listed.length,
       };
     });
@@ -673,7 +701,7 @@ export function SoloWorkspaces({
             </MenuItem>
             <MarkAllReadItem
               unread={session.unread}
-              channelIds={new Set(project.rows.map(({ id }) => id))}
+              channelIds={new Set(project.allRows.map(({ id }) => id))}
               notify={notify}
             />
             <MenuItem onClick={() => setSettingsFor(project)}>

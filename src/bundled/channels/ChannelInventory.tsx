@@ -306,10 +306,11 @@ function useReleaseOnLeave(channelId: string | undefined, release: () => void) {
     const leaves = (event: Event) => {
       const target = event.target as Element | null;
       if (target?.closest?.('[role="menu"], [role="dialog"]')) return;
-      const row = target?.closest?.("[data-card-row]");
+      const escaped = CSS.escape(channelId);
+      const row = target?.closest?.("[data-card-row], [data-solo-menu-id]");
       if (
         !row?.querySelector(
-          `button[data-channel-id="${CSS.escape(channelId)}"]`,
+          `button[data-channel-id="${escaped}"], button[data-solo-channel-id="${escaped}"]`,
         )
       )
         latest.current();
@@ -2774,6 +2775,8 @@ export function ChannelInventory({
       toggle: sidebar.toggle,
       registerFrame: registerWorkspaceFrame,
       newAction: workspaceNewAction,
+      claimedChannelIds,
+      heldUnclaimedId: effectiveUnclaimedId,
     },
     dmPreviews: unreadDmPreviews,
     frame: {

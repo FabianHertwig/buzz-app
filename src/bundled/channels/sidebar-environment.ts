@@ -19,6 +19,8 @@ export type WorkspaceSidebarComposition = Readonly<{
     name: string,
     menuAnchor?: RefObject<HTMLButtonElement | null>,
   ): ReactNode;
+  claimedChannelIds?: ReadonlySet<string> | undefined;
+  heldUnclaimedId?: string | undefined;
 }>;
 
 export type MessagesSidebarState = Readonly<{
