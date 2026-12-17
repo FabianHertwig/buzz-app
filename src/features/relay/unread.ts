@@ -1135,8 +1135,12 @@ export function createUnread({
     for (const [oldest] of witnesses) {
       if (witnesses.size <= 4096) break;
       witnesses.delete(oldest);
-      for (const [key, other] of lookups)
-        if (other.evidence === oldest) lookups.delete(key);
+      for (const [key, other] of lookups) {
+        if (other.evidence === oldest) {
+          lookups.delete(key);
+          channelGenerations.set(other.channelId, ++channelGenerationSequence);
+        }
+      }
     }
   }
   let scheduled = false;
@@ -3306,9 +3310,10 @@ export function createUnread({
   function remember(key: string, lookup: Lookup) {
     lookups.delete(key);
     lookups.set(key, lookup);
-    for (const [oldest] of lookups) {
+    for (const [oldest, other] of lookups) {
       if (lookups.size <= 4096) break;
       lookups.delete(oldest);
+      channelGenerations.set(other.channelId, ++channelGenerationSequence);
     }
   }
   function keep(event: RelayEvent) {

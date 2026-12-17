@@ -819,3 +819,43 @@ it("ensures edited original authors only from newly accepted kind 40003 edits", 
   await Promise.resolve();
   expect(ensured).toEqual([[other]]);
 });
+
+it("invalidates cached Inbox channels when lookup or witness cap eviction drops another channel's lookup", async () => {
+  const h = await setup();
+  const sideRoot = event(viewer, "side", BASE + 1);
+  h.stored.set(sideRoot.id, sideRoot);
+  const sideReply = replyTo(peer, "side", BASE + 2, sideRoot);
+  h.accept(sideReply);
+
+  const flushLookups = async () => {
+    for (let step = 0; step < 300; step++) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  };
+
+  h.incremental.capability.inbox();
+  h.rebuilt.capability.inbox();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const before = h.same();
+  expect(before.items.some((item) => item.channelId === "side")).toBe(true);
+
+  const batch: RelayEvent[] = [];
+  for (let index = 0; index < 4096; index++) {
+    const roomRoot = event(peer, "room", BASE + 100 + index);
+    h.stored.set(roomRoot.id, roomRoot);
+    batch.push(replyTo(peer, "room", BASE + 5000 + index, roomRoot));
+  }
+  for (let offset = 0; offset < batch.length; offset += 256) {
+    h.accept(...batch.slice(offset, offset + 256));
+    h.incremental.capability.inbox();
+    h.rebuilt.capability.inbox();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  await flushLookups();
+
+  const after = h.same();
+  expect(after.items.some((item) => item.channelId === "side")).toBe(false);
+});

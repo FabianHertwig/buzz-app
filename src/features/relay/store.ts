@@ -231,6 +231,7 @@ export type ChannelStoreOptions = {
   notifyListener?: (listener: () => void) => void;
 };
 const EMPTY_ROWS: readonly ChannelMessage[] = Object.freeze([]);
+const EMPTY_OWNERS: ReadonlyMap<string, string | undefined> = new Map();
 const noOpenDirectory: ReturnType<
   NonNullable<ChannelQueries["openDirectory"]>
 > = Object.freeze([]);
@@ -780,7 +781,7 @@ export function createChannelStore(
     };
     pickWinner(tail);
     if (head?.length) pickWinner(head);
-    if (!winner) return { preview: undefined, owners: undefined };
+    if (!winner) return { preview: undefined, owners: EMPTY_OWNERS };
     const inputs: RelayEvent[] = [winner];
     if (hasEdits) {
       const seenOverlayIds = new Set<string>();
@@ -1219,6 +1220,7 @@ export function createChannelStore(
    * replaces the snapshot too (a cached head adopted on revisit is re-read).
    * `noticeHead` is false when its newest notices are already being read. */
   function adoptHead(state: WindowState, head: Head, noticeHead = true) {
+    if (state.events.length) retainedRemovals++;
     state.events = head.events;
     state.aheadFull = undefined;
     // A head read with its newest notices needs no second read of them.
@@ -1541,6 +1543,7 @@ export function createChannelStore(
             slide = true;
           }
         }
+        if (slide) retainedRemovals++;
         state.events = merged;
         if (slide) dropStrayTraffic(state);
         setWindow(state, { rows });
@@ -1652,6 +1655,7 @@ export function createChannelStore(
     state.controller?.abort();
     state.noticeRead?.controller.abort();
     dropAux(state);
+    if (state.events.length) retainedRemovals++;
     state.events = [];
     state.notices.clear();
     state.noticeCursor = undefined;
@@ -1974,6 +1978,8 @@ export function createChannelStore(
         });
         return;
       }
+      if ((!cursor && state.events.length) || ceiling !== undefined)
+        retainedRemovals++;
       state.events = retained;
       if (!ahead) state.aheadFull = undefined;
       if (ceiling !== undefined) {
@@ -2110,6 +2116,7 @@ export function createChannelStore(
     dropAux(state);
     state.controller = undefined;
     state.generation++;
+    if (state.events.length) retainedRemovals++;
     state.events = page.events;
     state.atHead = ceiling === null;
     state.ceiling = ceiling ?? undefined;
@@ -5043,6 +5050,7 @@ export function createChannelStore(
               merged.set(event.id, event);
           const trimmed = trimOldest(state, [...merged.values()]);
           const dropped = trimmed.length < merged.size;
+          if (dropped) retainedRemovals++;
           state.events = trimmed;
           state.ceiling = head ? undefined : (located.ceiling ?? undefined);
           setWindow(state, {
@@ -5469,6 +5477,7 @@ export function createChannelStore(
       state.controller?.abort();
       clearTimeout(state.auxRetry);
     }
+    if (windows.size) retainedRemovals++;
     windows.clear();
     heads.clear();
     tails.clear();
@@ -5687,9 +5696,9 @@ export function createChannelStore(
         // An older read in flight continues from the cursor this replaces;
         // its rows would merge below the hole and move the floor past it.
         if (retained.snapshot.loadingOlder) retained.controller?.abort();
-        retained.events = retained.events.filter(
-          (event) => !kept.has(event.id),
-        );
+        const next = retained.events.filter((event) => !kept.has(event.id));
+        if (next.length < retained.events.length) retainedRemovals++;
+        retained.events = next;
         for (const id of kept) retained.traffic.delete(id);
         retained.kept = keptAfter();
         retained.floor = undefined;

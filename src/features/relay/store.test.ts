@@ -3241,3 +3241,60 @@ it("computes background channel previews accurately across edits, edit deletions
     owner.dispose();
   }
 });
+
+it("caches empty tail previews when a channel has no previewable messages", async () => {
+  const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const { reader, dispose } = createRelayReader(scripted.transport);
+  const profiles = createProfileDirectory(reader);
+  let archiveReads = 0;
+  const store = createChannelStore(
+    {
+      read: (filters, settings) => reader.read(filters, settings),
+      viewer: viewer.pubkey,
+      relayAuthor: relay.pubkey,
+      get archiveAuthority() {
+        archiveReads++;
+        return undefined;
+      },
+      media: () => undefined,
+      revokeAccess: (commit) => commit(),
+      visible: (events) => events,
+    },
+    profiles,
+  );
+  try {
+    store.accept([
+      roster(relay, "bg", [viewer.pubkey, alice.pubkey]),
+      metadata(relay, "bg", "Background"),
+    ]);
+
+    const reply = signed(alice, {
+      kind: 9,
+      content: "Quiet reply",
+      created_at: 1_700_000_010,
+      tags: [
+        ["h", "bg"],
+        ["e", "a".repeat(64), "", "root"],
+        ["e", "a".repeat(64), "", "reply"],
+      ],
+    });
+    store.accept([reply]);
+    expect(
+      store.queries.list().channels.find((channel) => channel.id === "bg")
+        ?.preview,
+    ).toBeUndefined();
+    const afterInitial = archiveReads;
+    expect(afterInitial).toBeGreaterThan(0);
+
+    store.accept([reply]);
+    store.accept([
+      roster(relay, "other", [viewer.pubkey, alice.pubkey]),
+      metadata(relay, "other", "Other"),
+    ]);
+    expect(archiveReads).toBe(afterInitial);
+  } finally {
+    store.dispose();
+    profiles.dispose();
+    dispose();
+  }
+});

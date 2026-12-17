@@ -3,6 +3,7 @@ import { BACKGROUND_MS } from "./background-lane";
 import type { LiveCallbacks } from "./live";
 import { createRelaySession } from "./session";
 import {
+  bounds,
   type Key,
   keypair,
   roster,
@@ -336,5 +337,151 @@ it("skips refiltering deletion-watching views on unmatched live batches", () => 
     view.dispose();
   } finally {
     h.dispose();
+  }
+});
+
+it("drops orphaned auxiliary events from observed views when a channel window replaces its retained events", async () => {
+  const viewer = keypair(),
+    relay = keypair(),
+    author = keypair();
+  const baseTime = 1_700_000_000;
+  const target = unsigned(author, {
+    kind: 9,
+    content: "original target",
+    created_at: baseTime + 1000,
+    tags: [["h", "c0"]],
+  });
+  const middle = unsigned(author, {
+    kind: 9,
+    content: "middle probe message",
+    created_at: baseTime + 500,
+    tags: [["h", "c0"]],
+  });
+  const older = unsigned(author, {
+    kind: 9,
+    content: "older page message",
+    created_at: baseTime,
+    tags: [["h", "c0"]],
+  });
+  const base = scriptedTransport(viewer.pubkey, relay.pubkey);
+  let live!: LiveCallbacks;
+  const owner = createRelaySession(
+    {
+      ...base.transport,
+      async query(filters) {
+        const filter = filters[0];
+        if (!filter?.top_level || filter["#h"]?.[0] !== "c0") return [];
+        const suffix =
+          filter.until !== undefined && filter.before_id
+            ? `${filter.until}:${filter.before_id}`
+            : "head";
+        if (filter.until === undefined) {
+          return [
+            target,
+            bounds(relay, "c0", suffix, {
+              has_more: true,
+              next_cursor: { created_at: target.created_at, id: target.id },
+            }),
+          ];
+        }
+        if (filter.until >= target.created_at) {
+          return [
+            middle,
+            bounds(relay, "c0", suffix, {
+              has_more: true,
+              next_cursor: { created_at: middle.created_at, id: middle.id },
+            }),
+          ];
+        }
+        return [
+          older,
+          bounds(relay, "c0", suffix, {
+            has_more: false,
+            next_cursor: null,
+          }),
+        ];
+      },
+      subscribe(callbacks) {
+        live = callbacks;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    },
+    { outboxStorage: { load: () => [], save() {} } },
+  );
+  try {
+    live.state({ status: "connected", routes: [] });
+    live.receive([
+      roster(relay, "c0", [viewer.pubkey, author.pubkey]),
+      roster(relay, "other", [viewer.pubkey, author.pubkey]),
+    ]);
+
+    const stopWindow = owner.session.channels.subscribeWindow("c0", () => {});
+    owner.session.channels.ensure("c0");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    live.receive(
+      [
+        unsigned(author, {
+          kind: 9,
+          content: "x".repeat(8_500_000),
+          created_at: baseTime + 2000,
+          tags: [["h", "other"]],
+        }),
+      ],
+      { phase: "live", channelId: "other" },
+    );
+    const recentFiller = JSON.stringify({ name: "y".repeat(3_000_000) });
+    for (let index = 0; index < 3; index++) {
+      live.receive(
+        [
+          unsigned(keypair(), {
+            kind: 0,
+            content: recentFiller,
+            created_at: baseTime + 2001 + index,
+            tags: [],
+          }),
+        ],
+        { phase: "live" },
+      );
+    }
+
+    const view = owner.session.observe([{ kinds: [5], limit: 50 }], {
+      passive: true,
+    });
+    const removal = unsigned(author, {
+      kind: 5,
+      content: "",
+      created_at: epoch + 1,
+      tags: [["e", target.id]],
+    });
+    live.receive([removal], { phase: "live" });
+    expect(view.snapshot().events.map((item) => item.id)).toContain(removal.id);
+
+    const controller = new AbortController();
+    const seek = owner.session.channels.seek;
+    expect(seek).toBeDefined();
+    await seek?.("c0", baseTime, controller.signal);
+
+    live.receive(
+      [
+        unsigned(keypair(), {
+          kind: 0,
+          content: JSON.stringify({ name: "Unrelated" }),
+          created_at: epoch + 20,
+          tags: [],
+        }),
+      ],
+      { phase: "live" },
+    );
+
+    expect(view.snapshot().events.map((item) => item.id)).not.toContain(
+      removal.id,
+    );
+
+    view.dispose();
+    stopWindow();
+  } finally {
+    owner.dispose();
   }
 });
