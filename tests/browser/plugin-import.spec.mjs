@@ -3191,6 +3191,7 @@ publisherTest(
 publisherTest(
   "a separate recommendation shelf stays searchable and opens its demo in details",
   async ({ page, app, browserName }) => {
+    await page.clock.install();
     await page.addInitScript(captureClipboard);
     await page.emulateMedia({ reducedMotion: "no-preference" });
     await page.addInitScript(() => {
@@ -3362,6 +3363,7 @@ publisherTest(
     const chartsRow = button(page, "View Charts details");
     await expect(chartsRow.getByText("Bundled", { exact: true })).toBeVisible();
     await expect(chartsRow.getByText("By Buzz", { exact: true })).toBeVisible();
+    await page.mouse.move(0, 0);
     await page.setViewportSize({ width: 2240, height: 950 });
     const thumbnails = chartsRow.locator("img[src*='buzz.charts']");
     const tab =
@@ -3376,12 +3378,18 @@ publisherTest(
     await expect(thumbnails.last()).toBeVisible();
     await page.keyboard.press(tab);
     await expect(thumbnails).toHaveCount(0);
+    // Crossing Charts cancels its preview even after the original delay expires.
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 5000));
     await chartsRow.hover();
-    expect(await thumbnails.count()).toBe(0);
+    await page.clock.runFor(250);
+    await expect(thumbnails).toHaveCount(0);
     await button(page, "View Zulu details").hover();
+    await page.clock.runFor(350);
     await expect(thumbnails).toHaveCount(0);
     await chartsRow.hover();
+    await page.clock.runFor(300);
     await expect(thumbnails).toHaveCount(4);
+    await page.clock.resume();
     await expect(thumbnails.last()).toBeVisible();
     await chartsRow.locator("img").first().hover();
     await expect(thumbnails.last()).toBeVisible();
