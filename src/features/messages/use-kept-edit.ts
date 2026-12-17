@@ -76,11 +76,24 @@ export function useKeptEdit({
   const [self] = useState(() => ({}));
   const view = `${scope}\n${key}`;
   const [storageFailed, setStorageFailed] = useState(false);
-  const record = () =>
-    key ? readView<Record<string, unknown> | null>(scope, key, null) : null;
+  const record = ():
+    | (Record<string, unknown> & {
+        id: string;
+        base: string;
+      })
+    | null => {
+    const kept = key
+      ? readView<Record<string, unknown> | null>(scope, key, null)
+      : null;
+    // Only kept edits may be resumed or marked. Never rewrite an ordinary
+    // draft or an incomplete record as though it held an unsaved edit.
+    return typeof kept?.id === "string" && typeof kept.base === "string"
+      ? { ...kept, id: kept.id, base: kept.base }
+      : null;
+  };
   const read = (): KeptEdit | undefined => {
     const kept = record();
-    return typeof kept?.id === "string" && typeof kept.base === "string"
+    return kept
       ? {
           id: kept.id,
           base: kept.base,

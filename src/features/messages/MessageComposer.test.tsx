@@ -892,6 +892,39 @@ it("carries a held edit not yet saved to the target confirmed in the same render
   expect(tool()).toHaveAttribute("data-held", "false");
 });
 
+it("keeps a held draft separate from a message edit and releases it after more typing", () => {
+  const h = mount({}, undefined, first.pubkey);
+  h.setRows([editableMessage()]);
+  h.holdReplies(true);
+  fireEvent.keyDown(h.input(), { key: "ArrowUp" });
+  h.fill("Rewritten while held");
+  expect(readView("scope", "reply-hold:page-task", null)).toBeNull();
+  expect(readView("scope", "edit:reply-hold:page-task", null)).toMatchObject({
+    id: editableMessage().id,
+    base: "Original message",
+    draft: { text: "Rewritten while held" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Cancel edit" }));
+  h.fill("Held draft");
+  saveInFocus(h.input());
+  h.fill("Held draft, more");
+  saveInFocus(h.input());
+  expect(readView("scope", "reply-hold:page-task", null)).toMatchObject({
+    text: "Held draft, more",
+  });
+  expect(readView("scope", "edit:reply-hold:page-task", null)).toBeNull();
+  h.holdReplies(false);
+  expect(h.input()).toHaveValue("Held draft, more");
+  expect(screen.getByTestId("tool-hold")).toHaveAttribute("data-held", "false");
+  h.submit();
+  expect(h.messages.send).toHaveBeenCalledWith(
+    "channel",
+    "Held draft, more",
+    [],
+    [],
+  );
+});
+
 it("keeps held text in its editor until the release can move it", () => {
   const c = mount();
   c.holdReplies(true);
@@ -3000,8 +3033,10 @@ it.each([attachByPaste, attachByDrop])(
 
 it("pastes text copied together with a picture as text, and attaches a file pasted alone", async () => {
   const h = await mountUploadComposer();
-  // Excel, Numbers, Word and Keynote copy text, HTML and a picture together.
+  // A spreadsheet selection can carry a table and its picture together.
   const text = "Q3 revenue\t$4.2M\nQ3 cost\t$3.1M";
+  const markdown =
+    "| **Q3 revenue** | **$4.2M** |\n| --- | --- |\n| Q3 cost | $3.1M |";
   const office: Record<string, string> = {
     "text/plain": text,
     "text/html":
@@ -3017,7 +3052,7 @@ it("pastes text copied together with a picture as text, and attaches a file past
       },
     });
   });
-  expect(h.input()).toHaveValue(text);
+  expect(h.input()).toHaveValue(markdown);
   expect(
     within(h.form()).queryByRole("button", { name: "Remove image.png" }),
   ).toBeNull();
@@ -3029,7 +3064,7 @@ it("pastes text copied together with a picture as text, and attaches a file past
   expect(
     within(h.form()).getByRole("button", { name: "Remove alone.txt" }),
   ).toBeInTheDocument();
-  expect(h.input()).toHaveValue(text);
+  expect(h.input()).toHaveValue(markdown);
 });
 
 /** Pastes a TextEdit copy of two paragraphs around a picture as WebKit hands

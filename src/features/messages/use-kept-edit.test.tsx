@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, renderHook } from "@testing-library/react";
+import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { readView, writeView } from "../../shared/view-state";
 import type { ChannelMessage } from "../relay/contracts";
@@ -67,4 +67,46 @@ it("discards only the kept rewrite its confirmation names", () => {
     redirected: false,
   });
   expect(readView("scope", "edit:channel", null)).toBeNull();
+});
+
+it("marks only kept edits closed when a new draft is written, preserving stored metadata", () => {
+  const { result } = renderHook(() =>
+    useKeptEdit({
+      scope: "scope",
+      key: "edit:channel",
+      resume: false,
+      find: () => undefined,
+      subscribe: () => () => {},
+      ready: true,
+      blocked: false,
+      reopen: () => true,
+      close: () => {},
+    }),
+  );
+  // Ordinary drafts and incomplete edit records are not kept edits. In
+  // particular, marking a draft would notify its editor of a competing write.
+  for (const record of [
+    { text: "Held draft", recipients: [] },
+    { id: "message", base: 42, draft: { text: "Rewrite", recipients: [] } },
+  ]) {
+    writeView("scope", "edit:channel", record);
+    act(() => result.current.drafted());
+    expect(readView("scope", "edit:channel", null)).toEqual(record);
+    const row = message("message");
+    expect(
+      result.current.open(row, () => row, true, undefined),
+    ).toBeUndefined();
+  }
+  const record = {
+    id: "message",
+    base: "Original message",
+    draft: { text: "Rewrite", recipients: [] },
+    extension: "preserved",
+  };
+  writeView("scope", "edit:channel", record);
+  act(() => result.current.drafted());
+  expect(readView("scope", "edit:channel", null)).toEqual({
+    ...record,
+    resume: false,
+  });
 });

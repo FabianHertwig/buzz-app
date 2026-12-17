@@ -849,7 +849,9 @@ function Composer({
   useState(() => heldDraftKey && flushPendingDraft(scope, heldDraftKey));
   // An unsaved message edit is kept beside the draft, never in it, so Drafts
   // does not list it.
-  const editKey = submission ? undefined : draftKey.replace(/^draft:/, "edit:");
+  const editKey = submission
+    ? undefined
+    : `edit:${draftKey.replace(/^draft:/, "")}`;
   const [admitting, setAdmitting] = useState(false);
   const admission = useRef(false);
   const live = useRef(true);
