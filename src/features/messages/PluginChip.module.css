@@ -30,3 +30,6 @@
   gap: var(--space-1);
   margin: var(--space-1) 0 0;
 }
+.audience {
+  margin: var(--space-3) 0 0;
+}

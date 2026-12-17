@@ -1315,6 +1315,8 @@ function MessageRowContent({
             onOpenLink={openLink}
           />
         )}
+        {/* The sender's chips go with their note, outside the quoted message. */}
+        <MessageChips row={row} registry={extensions?.accessories} />
         <ForwardedMessage
           snapshot={row.forward.snapshot}
           session={session}

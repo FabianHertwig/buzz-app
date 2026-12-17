@@ -131,14 +131,19 @@ export function PluginChip({
         aria-label={token.label}
         // The list takes focus, never a remove control.
         initialFocus={popup}
-        // Focus bound for the chip goes on to the text after it. Focus the
-        // user moved elsewhere stays there.
-        finalFocus={() => {
-          // A function here replaces Base UI's own check, so focus moved
-          // elsewhere must be left alone explicitly.
-          if (!edit || !focusReturning()) return false;
-          return !edit.returnCaret();
-        }}
+        // In the draft, focus bound for the chip goes on to the text after
+        // it, and focus the user moved elsewhere stays there. A sent chip
+        // leaves focus to Base UI, which returns it to the chip.
+        {...(edit
+          ? {
+              finalFocus: () => {
+                // A function here replaces Base UI's own check, so focus
+                // moved elsewhere must be left alone explicitly.
+                if (!focusReturning()) return false;
+                return !edit.returnCaret();
+              },
+            }
+          : {})}
       >
         <PopoverTitle>{token.label}</PopoverTitle>
         {items.length > 0 && (
@@ -165,6 +170,11 @@ export function PluginChip({
               </li>
             ))}
           </ul>
+        )}
+        {edit && items.length > 0 && (
+          <p className={`text-body-sm text-secondary ${styles.audience}`}>
+            Sent with this message. Everyone in this conversation can read it.
+          </p>
         )}
         {edit && !items.length && (
           <div className={styles.actions}>

@@ -80,6 +80,12 @@ it("lists a chip's items in the host's popover, each drawn by the plugin", async
   await user.click(chip);
   const popover = await screen.findByRole("dialog", { name: "Launch plan" });
   expect(within(popover).getByText("SHIP IT")).toBeInTheDocument();
+  // The host says who reads what the chip sends.
+  expect(
+    within(popover).getByText(
+      "Sent with this message. Everyone in this conversation can read it.",
+    ),
+  ).toBeInTheDocument();
   expect(within(popover).getByText("NOTIFY PARTNERS")).toBeInTheDocument();
   // No Done: Escape closes it.
   expect(
@@ -227,8 +233,33 @@ it("shows a sent message's chips with their items, read-only, to any reader", as
   const popover = await screen.findByRole("dialog", { name: "Launch plan" });
   expect(within(popover).getByText("Ship it")).toBeInTheDocument();
   expect(within(popover).queryByRole("button")).not.toBeInTheDocument();
+  expect(
+    within(popover).queryByText(/Everyone in this conversation/),
+  ).not.toBeInTheDocument();
   // Only plugin chips show; folders stay text.
   expect(screen.getAllByRole("button")).toHaveLength(1);
+});
+
+it("opens a sent chip from the keyboard and returns focus to it on Escape", async () => {
+  const user = userEvent.setup();
+  const content = "Please review Launch plan";
+  const tags = [
+    ...messageTokenTags([token]),
+    ["buzz-tokens-text", tokensTextDigest(content)],
+  ];
+  render(
+    <MessageChips row={{ chips: { content, tags } }} registry={undefined} />,
+  );
+  const chip = screen.getByRole("button", { name: "Launch plan, 2 items" });
+  chip.focus();
+  await user.keyboard("{Enter}");
+  await screen.findByRole("dialog", { name: "Launch plan" });
+  await user.keyboard("{Escape}");
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(chip).toHaveFocus();
 });
 
 it("draws nothing for chips that no longer match their message's text", () => {
