@@ -6488,7 +6488,14 @@ it("claims non-Favorites conversations with union semantics, restores on collaps
       return (
         <>
           {ids.map((id) => (
-            <Row key={id} conversation={{ channelId: id, claim: true }} />
+            <Row
+              key={id}
+              conversation={{
+                channelId: id,
+                ...(id === "beta" ? { open: { threadRootId: "root-1" } } : {}),
+                claim: true,
+              }}
+            />
           ))}
           <Row
             conversation={{
