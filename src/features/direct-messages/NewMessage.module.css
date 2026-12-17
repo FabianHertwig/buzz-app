@@ -89,15 +89,28 @@
   display: grid;
   gap: var(--space-1);
 }
+/* Side by side, each group scrolls on its own under its pinned heading. */
 @container (min-width: 30rem) {
   .groups:has(> .group + .group) {
     grid-template-columns: 1fr 1fr;
+  }
+  .groups:has(> .group + .group) > .group {
+    max-height: var(--people-max-height);
+  }
+  .groups:has(> .group + .group) .groupList {
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 }
 .group {
   display: flex;
   flex-direction: column;
   min-width: 0;
+}
+.groupList {
+  display: flex;
+  flex-direction: column;
 }
 .groupHeading {
   @apply text-label-sm;
@@ -107,8 +120,13 @@
 }
 .people {
   --radius-row: var(--floating-inner-radius);
+  --people-max-height: min(
+    25rem,
+    50vh,
+    calc(var(--available-height) - 0.625rem)
+  );
   container-type: inline-size;
-  max-height: min(25rem, 50vh, calc(var(--available-height) - 0.625rem));
+  max-height: var(--people-max-height);
   overflow-y: auto;
   overscroll-behavior: contain;
 }

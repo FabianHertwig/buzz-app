@@ -400,10 +400,42 @@ export function RecipientPicker({
         new Map(),
         profiles,
       );
-    const agents = named(recents.agents);
-    const people = named(recents.people);
-    return agents.length || people.length ? { agents, people } : undefined;
+    // Recents lead each group; the rest follow in the plain list's order:
+    // every agent you can ask, then the directory's people.
+    const unique = <T extends { pubkey: string }>(list: readonly T[]) => {
+      const seen = new Set<string>();
+      return list.filter(
+        (person) => !seen.has(person.pubkey) && !!seen.add(person.pubkey),
+      );
+    };
+    const otherAgents = agents.selectable.flatMap((agent): Recipient[] => {
+      if (!agent.name) return [];
+      const profile = profiles.get(agent.pubkey);
+      return [
+        {
+          ...(profile ?? { name: agent.name }),
+          pubkey: agent.pubkey,
+          isAgent: true,
+        },
+      ];
+    });
+    const groupAgents = unique([
+      ...named(recents.agents),
+      ...named(otherAgents),
+      ...allCandidates.filter((person) => person.isAgent),
+    ]);
+    const groupPeople = unique([
+      ...named(recents.people),
+      ...allCandidates.filter((person) => !person.isAgent),
+    ]).filter(
+      (person) => !groupAgents.some((agent) => agent.pubkey === person.pubkey),
+    );
+    return groupAgents.length || groupPeople.length
+      ? { agents: groupAgents, people: groupPeople }
+      : undefined;
   }, [
+    agents.selectable,
+    allCandidates,
     recents,
     needle,
     matchingChannels.length,
@@ -857,7 +889,6 @@ export function RecipientPicker({
                     if (
                       list.scrollHeight - list.scrollTop - list.clientHeight <
                         80 &&
-                      !grouped &&
                       !channelsOnly &&
                       !directory.loading &&
                       !directory.error
@@ -890,12 +921,32 @@ export function RecipientPicker({
                                   {heading}
                                 </div>
                               )}
-                            {people.map((person, index) =>
-                              renderOption(
-                                person,
-                                index + (column ? grouped.agents.length : 0),
-                              ),
-                            )}
+                            <div
+                              className={styles.groupList}
+                              onScroll={
+                                column
+                                  ? (event) => {
+                                      const list = event.currentTarget;
+                                      if (
+                                        list.scrollHeight -
+                                          list.scrollTop -
+                                          list.clientHeight <
+                                          80 &&
+                                        !directory.loading &&
+                                        !directory.error
+                                      )
+                                        directory.loadMore();
+                                    }
+                                  : undefined
+                              }
+                            >
+                              {people.map((person, index) =>
+                                renderOption(
+                                  person,
+                                  index + (column ? grouped.agents.length : 0),
+                                ),
+                              )}
+                            </div>
                           </div>
                         ) : null,
                       )}
