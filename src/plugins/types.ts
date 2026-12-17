@@ -97,6 +97,11 @@ export type StorageResult =
     }
   | { status: "recovery"; reason: string; canReset: boolean };
 export type ConfigurationState = { status: "loading" } | StorageResult;
+/** A catalog read: the result with its `key`, or `unchanged` while the key it
+ * was given still holds. */
+export type CatalogRead =
+  | (StorageResult & { key?: string })
+  | { status: "unchanged" };
 
 export type ImportPreview = {
   token: string;

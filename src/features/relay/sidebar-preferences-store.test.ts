@@ -192,6 +192,31 @@ function setup(
   return { wire, owner, preferences: owner.session.sidebarPreferences, decode };
 }
 
+it("keeps Ask history out of workspace lists and order without losing the chat assignment", async () => {
+  const id = `ask-agent:${"a".repeat(64)}`;
+  const { wire, owner, preferences } = setup(
+    vi.fn(async () => ({
+      ...data,
+      sections: [...data.sections, { id, name: "Private chats", order: 2 }],
+      assignments: { alpha: id },
+      sectionOrder: ["group:work", `group:${id}`],
+    })),
+  );
+  try {
+    const ready = preferences.ensure();
+    await flush();
+    wire.next().respond([]);
+    await ready;
+    expect(preferences.snapshot().data?.sections).toEqual(data.sections);
+    expect(preferences.snapshot().data?.sectionOrder).not.toContain(
+      `group:${id}`,
+    );
+    expect(preferences.snapshot().data?.assignments.alpha).toBe(id);
+  } finally {
+    owner.dispose();
+  }
+});
+
 it("applies a confirmed assignment to the retained session snapshot", async () => {
   const write = vi.fn<SidebarAssignmentMutator>(async () => ({
     sections: [

@@ -126,7 +126,7 @@ const matchesActivity = (
     case "mentions":
       return item.mentioned;
     case "threads":
-      return item.thread;
+      return item.thread && !item.unfollowed;
   }
 };
 const targetOf = (item: InboxItem) => ({

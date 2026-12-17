@@ -40,7 +40,6 @@ test("an author removes one link preview with a single edit that does not mark t
   expect(saved.content).toBe(`Tracker <${first}> and ${second}`);
   expect(saved.tags).toContainEqual(["e", message.id]);
   await expect(row).not.toContainText("(edited)");
-  await row.screenshot({ path: test.info().outputPath("dismissed.png") });
 
   // Control: an ordinary edit of the same row does draw the mark.
   const composer = page.getByRole("textbox", {

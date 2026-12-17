@@ -261,6 +261,7 @@ function renderers() {
     },
     relay: {},
     agents: { addTool: () => {} },
+    effect: () => () => {},
     inject: () => {},
     provide: () => {},
   } as never);
@@ -430,6 +431,24 @@ it("names a pasted pull request link by its repository and number, then the titl
   expect(fetch).toHaveBeenCalledWith(
     "https://api.github.com/repos/block/buzz-app/pulls/8",
     expect.anything(),
+  );
+});
+
+it("names a pasted link to a pull request's changes as the pull request", async () => {
+  const { links, github } = renderers();
+  const raw = "https://github.com/block/buzz-app/pull/8/changes";
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      async () =>
+        new Response(JSON.stringify({ title: "Fix the lab", state: "open" })),
+    ),
+  );
+  pasted([links, github], raw);
+  const anchor = screen.getByRole("link", { name: "buzz-app#8" });
+  expect(anchor).toHaveAttribute("href", raw);
+  await waitFor(() =>
+    expect(anchor).toHaveAccessibleName("buzz-app#8 · Fix the lab"),
   );
 });
 

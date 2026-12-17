@@ -563,6 +563,9 @@ it("removes an observed reaction as soon as its only target evidence is evicted"
   const view = h.session.observe([{ kinds: [7], limit: 20 }]);
   h.emit([target, reaction]);
   expect(view.snapshot().events.map((e) => e.id)).toEqual([reaction.id]);
+  const snapshot = view.snapshot();
+  h.emit([message(alice, "other", "Unrelated message", 99)]);
+  expect(view.snapshot()).toBe(snapshot);
 
   h.emit(
     Array.from({ length: 9 }, (_, index) =>

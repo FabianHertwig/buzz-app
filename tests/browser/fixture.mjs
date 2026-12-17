@@ -128,6 +128,8 @@ export const test = base.extend({
   sidebarUnread: [false, { option: true }],
   savedSidebar: [false, { option: true }],
   savedSidebarAssignments: [{}, { option: true }],
+  // Channels a saved sidebar stars besides Alpha.
+  savedSidebarStars: [[], { option: true }],
   ownSoloChannels: [[], { option: true }],
   soloAgentNames: [[], { option: true }],
   soloOutsideAgentNames: [[], { option: true }],
@@ -249,6 +251,7 @@ export const test = base.extend({
       sidebarUnread,
       savedSidebar,
       savedSidebarAssignments,
+      savedSidebarStars,
       ownSoloChannels,
       soloAgentNames,
       soloOutsideAgentNames,
@@ -614,7 +617,12 @@ export const test = base.extend({
             "channel-stars",
             {
               version: 1,
-              channels: { alpha: { starred: true, updatedAt: 1 } },
+              channels: Object.fromEntries(
+                ["alpha", ...savedSidebarStars].map((id) => [
+                  id,
+                  { starred: true, updatedAt: 1 },
+                ]),
+              ),
             },
           ],
           ["channel-sort", { version: 1, groups: initialSidebarSort }],
@@ -2569,6 +2577,7 @@ export const test = base.extend({
           report,
           pending,
           newChatCreation,
+          dmIds: Object.keys(dmMembers ?? {}),
           olderPageDelayMs,
           holdThreadPages,
           // The production broker advertises read-state writes for every session,

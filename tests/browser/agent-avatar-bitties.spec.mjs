@@ -130,9 +130,6 @@ test("draws the name's Bitty, pins a variant from the keyboard, and saves it", a
     name: "Keep this avatar when the name changes",
   });
   await expect(lock).toHaveAttribute("aria-pressed", "false");
-  await page.screenshot({
-    path: test.info().outputPath("bitties-tab.png"),
-  });
 
   // The strip is one Tab stop; arrows move within it.
   const strip = page.getByRole("group", { name: "Bitties for this name" });
@@ -147,9 +144,6 @@ test("draws the name's Bitty, pins a variant from the keyboard, and saves it", a
   await expect(third).toHaveAttribute("aria-pressed", "true");
   await expect(lock).toHaveAttribute("aria-pressed", "true");
   await expect(selectedSource(page)).not.toHaveAttribute("src", named);
-  await page.screenshot({
-    path: test.info().outputPath("bitties-pinned.png"),
-  });
 
   await page.getByRole("button", { name: "Save" }).click();
   const { size, corner } = await savedPixels(page);
@@ -182,9 +176,6 @@ test("keeps the tab, its strip and the picker inside a narrow window", async ({
       name: "Keep this avatar when the name changes",
     }),
   ).toHaveAttribute("aria-pressed", "true");
-  await page.screenshot({
-    path: test.info().outputPath("bitties-narrow.png"),
-  });
 });
 
 test("saves the Bitty picked just before Save, after its encode finishes", async ({

@@ -22,11 +22,13 @@ import {
   verifyNativeStored,
 } from "./native";
 import { ApiPaused } from "./http-admission";
+import { RelayReadTooLarge } from "./errors";
 import { keypair, message, nativeSignatureChecks, signed } from "./testing";
 import { createOutbox, type OutgoingEvent, PublishRejected } from "./outbox";
 import { createMessages } from "./messages";
 import { createRelaySession } from "./session";
 import { NeedsHistoryChoice } from "./direct-messages";
+import { hasEventProof } from "./events";
 
 const progressChannels = new Map<string, (message: unknown) => void>();
 vi.mock("@tauri-apps/api/core", () => ({
@@ -621,6 +623,14 @@ it("cancellation fences a late native response and prevents undispatched work", 
     gate.resolve({ body: [] });
   }
   await expect(request).rejects.toMatchObject({ name: "AbortError" });
+});
+
+it("reports a native query response that crosses the host byte limit", async () => {
+  const transport = await connectNativeTransport(community);
+  respond = () => Promise.reject("Relay response is too large");
+  await expect(
+    transport.query([{ kinds: [39002], "#d": ["channel"], limit: 1 }]),
+  ).rejects.toBeInstanceOf(RelayReadTooLarge);
 });
 
 it("restores uncertain native delivery and retries the exact signed event without signing it again", async () => {
@@ -2102,6 +2112,71 @@ it.each([
     expect(transport.artifactIncremental !== undefined).toBe(incremental);
   },
 );
+
+it("admits a signed artifact page only after its native signature check", async () => {
+  discovery = { artifacts: { incremental: ARTIFACT_INCREMENTAL_LIMITS } };
+  const transport = await connectNativeTransport(community);
+  const reader = transport.artifactIncremental;
+  assert.exists(reader);
+  const artifactId = "11111111-1111-4111-8111-111111111111";
+  const revision = {
+    kind: 45010,
+    content: "{}",
+    tags: [
+      ["ar", "1"],
+      ["d", artifactId],
+      ["h", "22222222-2222-4222-8222-222222222222"],
+      ["type", "task"],
+      ["op", "create"],
+    ],
+  };
+  const event = signed(viewer, revision);
+  const other = signed(relay, revision);
+  let supplied = event;
+  respond = () => ({
+    body: {
+      version: 1,
+      startedAt: "2026-10-21T22:00:01Z",
+      overlapSeconds: 120,
+      changes: [
+        { type: "remove", artifactId: "33333333-3333-4333-8333-333333333333" },
+        { type: "upsert", artifactId, event: supplied },
+      ],
+      nextCursor: null,
+      checkpoint: "final",
+    },
+  });
+  const delta = () =>
+    reader.delta(
+      { artifact: "current", kinds: [45010], "#type": ["task"] },
+      {},
+      new AbortController().signal,
+    );
+  vi.mocked(invoke).mockClear();
+  const page = await delta();
+  const upsert = page.changes[1];
+  expect(page.changes[0]?.type).toBe("remove");
+  assert(upsert?.type === "upsert");
+  expect(hasEventProof(upsert.event)).toBe(true);
+  expect(Object.isFrozen(upsert.event.tags[0])).toBe(true);
+  expect(page.checkpoint).toBe("final");
+  expect(
+    vi
+      .mocked(invoke)
+      .mock.calls.filter(([name]) => name === "relay_verify_signatures"),
+  ).toEqual([
+    [
+      "relay_verify_signatures",
+      {
+        claims: [{ id: event.id, pubkey: event.pubkey, sig: event.sig }],
+      },
+    ],
+  ]);
+  supplied = { ...event, content: "changed" };
+  await expect(delta()).rejects.toMatchObject({ code: "incremental_invalid" });
+  supplied = { ...other, sig: event.sig };
+  await expect(delta()).rejects.toMatchObject({ code: "incremental_invalid" });
+});
 
 it.each([
   "incremental_limit",

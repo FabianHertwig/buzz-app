@@ -1,30 +1,15 @@
 import { expect, it } from "vitest";
-import {
-  bestieBaseTarget,
-  bestieRoute,
-  bestieThreadTarget,
-  bestieDetailRoute,
-  bestieDetailTarget,
-  bestieInlineRoute,
-  bestieInlineTarget,
-} from "./routes";
+import { bestieRoute, bestieDetailRoute, bestieInlineRoute } from "./routes";
 
-const page = {
-  version: 1,
-  kind: "page",
-  pluginId: "buzz.bestie",
-  pageId: "bestie",
-} as const;
 const route = {
   channelId: "11111111-1111-4111-8111-111111111111",
   messageId: "a".repeat(64),
   threadRootId: "b".repeat(64),
 };
 
-it("round-trips an exact Bestie thread route", () => {
-  const target = bestieThreadTarget(page, route);
-  expect(bestieRoute(target.route?.params)).toEqual(route);
-  expect(bestieBaseTarget(target)).toEqual(page);
+it("accepts an exact Bestie thread route", () => {
+  const target = route;
+  expect(bestieRoute(target)).toEqual(route);
 });
 
 it.each([
@@ -42,22 +27,22 @@ it.each([
   expect(bestieRoute(value)).toBeUndefined();
 });
 
-it("round-trips a panel address without accepting malformed detail routes", () => {
+it("accepts a panel address without accepting malformed detail routes", () => {
   const detail = {
     channelId: route.channelId,
     detail: `profile://${"a".repeat(64)}`,
     rootId: route.threadRootId,
   };
-  const target = bestieDetailTarget(page, detail);
-  expect(bestieDetailRoute(target.route?.params)).toEqual(detail);
-  expect(bestieBaseTarget(target)).toEqual(page);
-  expect(bestieRoute(target.route?.params)).toBeUndefined();
+  const target = detail;
+  expect(bestieDetailRoute(target)).toEqual(detail);
+  expect(bestieRoute(target)).toBeUndefined();
   for (const invalid of [
     undefined,
     {},
     { ...detail, channelId: "../other" },
     { ...detail, detail: "" },
-    { ...detail, detail: "x".repeat(8193) },
+    { ...detail, detail: "a b" },
+    { ...detail, detail: "x".repeat(4097) },
     { ...detail, rootId: "invalid" },
     { ...detail, extra: true },
   ]) {
@@ -65,18 +50,15 @@ it("round-trips a panel address without accepting malformed detail routes", () =
   }
 });
 
-it("round-trips an inline thread address that no other route reads", () => {
+it("accepts an inline thread address that no other route reads", () => {
   const inline = { channelId: route.channelId, inline: route.threadRootId };
-  const target = bestieInlineTarget(page, inline);
-  expect(bestieInlineRoute(target.route?.params)).toEqual(inline);
-  expect(bestieBaseTarget(target)).toEqual(page);
-  expect(bestieRoute(target.route?.params)).toBeUndefined();
-  expect(bestieDetailRoute(target.route?.params)).toBeUndefined();
+  const target = inline;
+  expect(bestieInlineRoute(target)).toEqual(inline);
+  expect(bestieRoute(target)).toBeUndefined();
+  expect(bestieDetailRoute(target)).toBeUndefined();
   // A reply the address named stays with it.
   const atReply = { ...inline, inlineMessage: route.messageId };
-  expect(
-    bestieInlineRoute(bestieInlineTarget(page, atReply).route?.params),
-  ).toEqual(atReply);
+  expect(bestieInlineRoute(atReply)).toEqual(atReply);
   for (const invalid of [
     undefined,
     { channelId: route.channelId },

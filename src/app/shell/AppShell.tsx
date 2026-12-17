@@ -42,7 +42,16 @@ import type { Appearance } from "../../shared/theme/service";
 import { PageSearch, type SearchServices } from "./PageSearch";
 import { AgentAsk } from "./AgentAsk";
 import { FindInPage } from "./FindInPage";
-import type { NavigationOpenOptions } from "../../features/navigation/controller";
+import type {
+  Navigation,
+  NavigationOpenOptions,
+} from "../../features/navigation/controller";
+import type { NavigationToolbarService } from "../../features/navigation/toolbar";
+import {
+  createToolbarRoom,
+  NavigationHistoryControls,
+  PluginNavigationControls,
+} from "./NavigationControls";
 import { PanelFrame } from "../../features/panels/PanelFrame";
 import { useRelayConnection } from "../../features/relay/react";
 import { macTitleBarDragHandlers } from "./title-bar";
@@ -86,7 +95,8 @@ function AppShellContent({
   appearance,
   pluginRecommendations = 0,
   searchServices,
-  navigationControls,
+  navigation: navigationService,
+  navigationToolbar,
   onCommunitySelect,
   onOpenTarget,
   launchers,
@@ -133,7 +143,8 @@ function AppShellContent({
   /** Managed plugin recommendations awaiting review, pointed out beside Plugins. */
   pluginRecommendations?: number;
   searchServices?: SearchServices;
-  navigationControls?: ReactNode;
+  navigation?: Navigation;
+  navigationToolbar?: NavigationToolbarService;
   onCommunitySelect?: (id: string | null) => void;
   /** Community menu destinations, opened through the host's navigation. */
   onOpenTarget?: (target: OpenTarget) => void;
@@ -152,6 +163,9 @@ function AppShellContent({
   const header = useRef<HTMLElement>(null);
   useToastClearance(header);
   const historyRef = useRef<HTMLDivElement>(null);
+  const pluginControlsRef = useRef<HTMLDivElement>(null);
+  const forwardRef = useRef<HTMLButtonElement>(null);
+  const [toolbarRoom] = useState(createToolbarRoom);
   const actionsRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLDivElement>(null);
   const connection = useRelayConnection(communities.relay);
@@ -175,20 +189,43 @@ function AppShellContent({
       // Clear the compact override before measuring the regular column gap.
       element.style.removeProperty("--shell-header-column-gap");
       const gap = parseFloat(getComputedStyle(element).columnGap);
-      const controls = history.offsetWidth + actions.offsetWidth;
-      const gapBudget =
-        (available - controls - parseFloat(searchStyle.minWidth)) / 2;
-      if (gapBudget >= 0 && gapBudget < gap) {
+      const historyWidth = history.getBoundingClientRect().width;
+      const pluginWidth =
+        pluginControlsRef.current?.getBoundingClientRect().width ?? 0;
+      const rightWidth = actions.getBoundingClientRect().width;
+
+      const searchMin = parseFloat(searchStyle.minWidth);
+      const gapBudget = Math.max(
+        0,
+        (available - history.offsetWidth - actions.offsetWidth - searchMin) / 2,
+      );
+      const effectiveGap = Math.min(gap, gapBudget);
+      if (effectiveGap < gap)
         element.style.setProperty(
           "--shell-header-column-gap",
-          `${gapBudget}px`,
+          `${effectiveGap}px`,
         );
-      }
+      const gaps = 2 * effectiveGap;
+      const buttonWidth =
+        forwardRef.current?.getBoundingClientRect().width ?? 0;
+      const controls = history.offsetWidth + actions.offsetWidth + gaps;
+      // Keep the existing title bar layout when no plugin controls are drawn.
+      const centeredControls = pluginWidth ? 2 * wing + gaps : controls;
       element.dataset.searchFluid = String(
-        available < controls + 2 * gap + parseFloat(searchStyle.maxWidth),
+        available < centeredControls + parseFloat(searchStyle.maxWidth),
       );
       element.style.setProperty("--shell-header-wing", `${wing}px`);
-      element.dataset.searchWrapped = String(gapBudget < 0);
+      element.dataset.searchWrapped = String(available < controls + searchMin);
+      // Reserve Search's space even when it wraps: plugin controls use overflow
+      // rather than expanding into the room freed by Search's second row.
+      toolbarRoom.measure(
+        available -
+          (historyWidth - pluginWidth) -
+          rightWidth -
+          gaps -
+          searchMin,
+        buttonWidth,
+      );
     };
     // Header wrapping resizes the workspace below it. Apply it outside resize
     // delivery so timeline observers do not receive a second layout mid-cycle.
@@ -206,7 +243,7 @@ function AppShellContent({
       observer.disconnect();
       if (frame !== undefined) cancelAnimationFrame(frame);
     };
-  }, [canAsk]);
+  }, [toolbarRoom, canAsk]);
   const fillsWorkspace = workspace || selected === "settings";
   const [creationContainer, setCreationContainer] =
     useState<HTMLDivElement | null>(null);
@@ -366,7 +403,19 @@ function AppShellContent({
               icon={<SidebarIcon aria-hidden="true" size={16} />}
             />
           )}
-          {navigationControls}
+          {navigationService && (
+            <NavigationHistoryControls
+              navigation={navigationService}
+              forwardRef={forwardRef}
+            />
+          )}
+          {navigationToolbar && (
+            <PluginNavigationControls
+              controls={navigationToolbar}
+              ref={pluginControlsRef}
+              room={toolbarRoom}
+            />
+          )}
         </div>
         <div ref={searchRef} className="shell-menu-search">
           {canAsk && (

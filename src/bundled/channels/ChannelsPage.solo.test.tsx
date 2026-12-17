@@ -1730,14 +1730,22 @@ it("offers the header's chat actions from the sidebar row, plus inline Rename", 
 it("runs the header's own chat actions and returns focus to Chat actions", async () => {
   const f = fixture();
   const assign = vi.fn(async () => {});
-  Object.assign(f.session.sidebarPreferences, { writable: true, assign });
+  Object.assign(f.session.sidebarPreferences, {
+    writable: true,
+    starWritable: true,
+    assign,
+  });
   f.mount();
   const user = userEvent.setup();
   const trigger = await screen.findByRole("button", { name: "Chat actions" });
   await user.click(trigger);
   (await screen.findByRole("menuitem", { name: "Move to" })).focus();
   await user.keyboard("{ArrowRight}");
-  await user.click(await screen.findByRole("menuitem", { name: "Work" }));
+  // The header files the chat with the sidebar's own Move to menu.
+  expect(
+    await screen.findByRole("menuitemradio", { name: "Favorites" }),
+  ).toBeVisible();
+  await user.click(await screen.findByRole("menuitemradio", { name: "Work" }));
   expect(assign).toHaveBeenCalledExactlyOnceWith(id, "work");
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   await user.click(trigger);
@@ -1773,6 +1781,7 @@ it("reports a failed header move beside the header and retries it", async () => 
   } as unknown as typeof current;
   const retryMove = vi.fn(async () => {});
   Object.assign(f.session.sidebarPreferences, {
+    starWritable: true,
     writable: true,
     snapshot: () => current,
     subscribe: (listener: () => void) => {
@@ -1795,7 +1804,7 @@ it("reports a failed header move beside the header and retries it", async () => 
   await user.click(await screen.findByRole("button", { name: "Chat actions" }));
   (await screen.findByRole("menuitem", { name: "Move to" })).focus();
   await user.keyboard("{ArrowRight}");
-  await user.click(await screen.findByRole("menuitem", { name: "Work" }));
+  await user.click(await screen.findByRole("menuitemradio", { name: "Work" }));
   expect(await screen.findByText("Chat wasn’t moved")).toBeVisible();
   // Toasts own swipe gestures, so press their buttons without a pointer.
   fireEvent.click(screen.getByRole("button", { name: "Retry move" }));

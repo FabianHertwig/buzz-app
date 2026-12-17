@@ -4,6 +4,7 @@ import {
   type RefObject,
   type MouseEvent,
 } from "react";
+import { releaseAnimation } from "../../shared/design-system/releaseAnimation";
 import { mediaCornerClip } from "./media-corners";
 
 type Bounds = Pick<DOMRect, "left" | "top" | "width" | "height">;
@@ -207,7 +208,7 @@ export function useReviewEntrance(
       for (const animation of exitAnimations.current) {
         animation.onfinish = null;
         animation.oncancel = null;
-        animation.cancel();
+        releaseAnimation(animation);
       }
     };
   }, [frame, origin]);
@@ -333,7 +334,7 @@ export function useReviewEntrance(
         picture.onfinish = null;
         picture.oncancel = null;
       }
-      for (const animation of animations) animation.cancel();
+      for (const animation of animations) releaseAnimation(animation);
       delete panel.dataset.reviewOpening;
       panel.removeEventListener("pointerdown", interact);
       panel.removeEventListener("keydown", cancel);

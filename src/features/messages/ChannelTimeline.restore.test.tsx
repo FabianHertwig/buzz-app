@@ -392,12 +392,12 @@ function boundaryFixture({ reading = false } = {}) {
   const ensure = vi.fn(() => Promise.resolve());
   // Catch-up reads every loaded row, which advances read intent and leaves
   // nothing unread in the channel; observe reads the rows it is given.
-  const catchUp = vi.fn(async () => {
+  const catchUp = vi.fn(async (): Promise<undefined> => {
     unreadIds.clear();
     readRevision++;
     publish();
   });
-  const observe = vi.fn(async (ids: readonly string[]) => {
+  const observe = vi.fn(async (ids: readonly string[]): Promise<undefined> => {
     for (const id of ids) unreadIds.delete(id);
     readRevision++;
     publish();
@@ -663,10 +663,7 @@ it("waits for entry and unread evidence before selecting a verified entry bounda
   h.unreadIds.add(laterUnread.id);
   const rows = [own, agents, joined, firstUnread, laterUnread];
   const mounted = render(h.tree("c", rows));
-  expect(h.enterChannel).toHaveBeenCalledExactlyOnceWith(
-    "c",
-    document.hasFocus(),
-  );
+  expect(h.enterChannel).toHaveBeenCalledExactlyOnceWith("c", false);
   expect(screen.queryByText("New messages", { exact: true })).toBeNull();
   await h.completeEntry();
   expect(screen.queryByText("New messages", { exact: true })).toBeNull();
@@ -1826,10 +1823,7 @@ it.each(
     const mounted = render(
       h.tree("c", rows, false, true, timing !== "delayed mount"),
     );
-    expect(h.enterChannel).toHaveBeenCalledExactlyOnceWith(
-      "c",
-      document.hasFocus(),
-    );
+    expect(h.enterChannel).toHaveBeenCalledExactlyOnceWith("c", false);
     if (position === "before" || timing === "delayed mount")
       await h.completeEntry();
     try {
@@ -3106,8 +3100,8 @@ it.each(["huddle", "gutter"])(
     ] as unknown as DOMRectList);
     const owner = createRelaySession(null);
     owners.push(owner);
-    const catchUp = vi.fn(async () => {}),
-      observe = vi.fn(async () => {});
+    const catchUp = vi.fn(async () => undefined),
+      observe = vi.fn(async () => undefined);
     const sync = {
       ...owner.session.unread.sync(),
       capability: "frontier-sync" as const,
@@ -3321,8 +3315,8 @@ async function pendingReader() {
   ] as unknown as DOMRectList);
   const owner = createRelaySession(null);
   owners.push(owner);
-  const catchUp = vi.fn(async () => {}),
-    observe = vi.fn(async () => {});
+  const catchUp = vi.fn(async () => undefined),
+    observe = vi.fn(async () => undefined);
   const sync = {
     ...owner.session.unread.sync(),
     capability: "frontier-sync" as const,

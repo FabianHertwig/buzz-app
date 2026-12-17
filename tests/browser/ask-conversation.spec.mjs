@@ -20,6 +20,34 @@ test.use({
   video: "on",
 });
 
+test("a new Ask chat stays in the selected agent’s recent chats", async ({
+  page,
+  app,
+}) => {
+  await page.goto(app.origin);
+  const ask = page.getByRole("button", { name: "Ask an agent", exact: true });
+  await ask.click();
+  const panel = page.getByRole("dialog", { name: "Ask an agent", exact: true });
+  const draft = panel.getByRole("textbox", { name: "Message Local tester" });
+  await expect(draft).toBeFocused();
+  await draft.fill("Plan the field trip");
+  await draft.press("Enter");
+  await expect(
+    panel
+      .getByRole("region", { name: "Chat messages" })
+      .getByText("Plan the field trip", { exact: true }),
+  ).toBeVisible();
+  await panel.getByRole("button", { name: "Back to Ask" }).click();
+  const recent = panel.getByRole("button", { name: /Plan the field trip/ });
+  await expect(recent).toBeVisible();
+  await recent.click();
+  await expect(
+    panel
+      .getByRole("region", { name: "Chat messages" })
+      .getByText("Plan the field trip", { exact: true }),
+  ).toBeVisible();
+});
+
 test("an Ask chat brings follow-ups into view and disappears after archiving", async ({
   page,
   app,

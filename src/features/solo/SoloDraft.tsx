@@ -51,6 +51,7 @@ import {
   MessageComposer,
   type MessageComposerProps,
 } from "../messages/MessageComposer";
+import { holdUnsavedEdits } from "../messages/unsaved-edits";
 import {
   parseSoloModelPicks,
   soloModelPicksKey,
@@ -241,7 +242,13 @@ type SoloDraftProps = {
    * begun there since (an earlier refused prompt included) or it can't be
    * saved on this device; its settings may be saved only in part. */
   onFailed?:
-    | ((id: string, message: string, retry?: () => Promise<void>) => void)
+    | ((
+        id: string,
+        message: string,
+        retry?: () => Promise<void>,
+        /** The person gave up the retry: its message is dropped. */
+        abandon?: () => void,
+      ) => void)
     | undefined;
   projectId?: string | undefined;
   /** File the started chat in Favorites. */
@@ -268,7 +275,13 @@ export function SoloDraft(props: SoloDraftProps) {
           : starred
             ? "solo:starred"
             : "solo");
-  const editor = <SoloDraftEditor {...props} draftKey={draftKey} />;
+  const editor = (
+    <SoloDraftEditor
+      key={JSON.stringify([props.scope, draftKey, compact?.recipient.pubkey])}
+      {...props}
+      draftKey={draftKey}
+    />
+  );
   if (region || linkedId || compact) return editor;
   const slot = JSON.stringify([props.scope, draftKey]);
   return (
@@ -489,9 +502,10 @@ function SoloDraftEditor({
         ? canonicalDetailsName(draftSettings.name) ||
           startingChatTitle(draft, splitPartition(scope)?.communityOrigin)
         : draftSettings.name;
+    const lifetime = draftLifetime(scope, draftSettings);
     const ttlSeconds = compact
-      ? DEFAULT_TEMPORARY_CHANNEL_TTL_SECONDS
-      : draftLifetime(scope, draftSettings);
+      ? Math.min(lifetime ?? Infinity, DEFAULT_TEMPORARY_CHANNEL_TTL_SECONDS)
+      : lifetime;
     const project = selectedProject;
     const canvas = draftCanvas;
     const draftModelPicksKey = soloModelPicksKey(`${draftKey}:new-draft`);
@@ -505,11 +519,6 @@ function SoloDraftEditor({
       null,
     );
     try {
-      if (
-        fixedRecipient &&
-        (tagged.length !== 1 || tagged[0] !== fixedRecipient)
-      )
-        throw new Error("Address this chat to the selected agent.");
       if (typeof name !== "string")
         throw new Error("The chat name could not be verified.");
       const errors = detailsDraftErrors({
@@ -565,6 +574,11 @@ function SoloDraftEditor({
       if (!recipients.length) throw new Error("Tag an agent to send.");
       // The workspace's agents join in the create with the tagged ones.
       const members = [...new Set([...recipients, ...(setup?.agents ?? [])])];
+      if (
+        fixedRecipient &&
+        (members.length !== 1 || members[0] !== fixedRecipient)
+      )
+        throw new Error("Address this chat to the selected agent.");
       // The agents already listed decide at once; only an unknown one waits
       // for a fresh list.
       const selectable = () =>
@@ -727,12 +741,12 @@ function SoloDraftEditor({
         );
       }
       // Observe admission immediately, even while local persistence awaits ownership.
-      void ready.catch(() => {});
-      if (compact)
-        void ready.then(
-          () => compact.onConfirmed(channelId),
-          () => {},
-        );
+      // A refusal can withdraw the send while this start still waits for the
+      // model lock below, so the restart hold starts with the refusal itself.
+      let refusalHold: (() => void) | undefined;
+      void ready.catch((reason: unknown) => {
+        if (reason instanceof ChatNotStarted) refusalHold = holdUnsavedEdits();
+      });
       const firstPicks: MentionPicks = Object.fromEntries(
         Object.entries(picks ?? {}).filter(([pubkey]) =>
           recipients.includes(pubkey),
@@ -831,7 +845,14 @@ function SoloDraftEditor({
         // Delivery retains its frozen choices; neither shared map is changed unlocked.
       }
       draftEdited(undefined);
-      if (mounted.current) onStarted(channelId);
+      if (mounted.current) {
+        onStarted(channelId);
+        if (compact)
+          void ready.then(
+            () => compact.onConfirmed(channelId),
+            () => {},
+          );
+      }
       onAdmitted?.(channelId, project || undefined, ready);
       if (clearedPicks === "failed")
         notify(
@@ -853,6 +874,13 @@ function SoloDraftEditor({
         let restoring = false;
         let restored = false;
         let prepared: { before: string | null; written: string } | undefined;
+        // Until the message is back in New chat or given up, this closure
+        // holds its only copy, so the automatic restart waits.
+        let releaseHold = refusalHold;
+        const release = () => {
+          releaseHold?.();
+          releaseHold = undefined;
+        };
         const restore = async () => {
           if (restoring || restored) return;
           restoring = true;
@@ -960,11 +988,14 @@ function SoloDraftEditor({
                   !writeView(scope, `${draftKey}:new-draft:agents`, pill)
                 )
                   missing.push("agents");
+                // The New chat composer reuses this store, so it takes the
+                // composer's saved place and keeps the files across a restart.
                 attachmentDraft(
                   session,
                   `${scope}:${draftKey}:new-draft`,
                   channelId,
                   true,
+                  [scope, `${draftKey}:new-draft:files`],
                 ).adopt(attached);
                 for (const chat of open()) chat.restored();
               }
@@ -984,6 +1015,7 @@ function SoloDraftEditor({
                   ? "New chat holds an earlier message that couldn't be sent, so this one was not restored."
                   : "New chat has a newer draft, so your message was not restored.";
               restored = true;
+              release();
               onFailed?.(
                 channelId,
                 `Couldn't start "${name}": ${why} ${outcome}`,
@@ -997,6 +1029,7 @@ function SoloDraftEditor({
               channelId,
               `Couldn't start "${name}": ${reason.message}. ${unavailable} Retry to restore your message.`,
               restore,
+              release,
             );
           } finally {
             restoring = false;
@@ -1053,7 +1086,6 @@ function SoloDraftEditor({
         queryPresentation={!!compact}
         promptAccessory={compact?.promptAccessory}
         droppedLink={compact?.droppedLink}
-        externalAudiencePicker={!!compact}
         agentFilter={fixedRecipient || draftAgent ? agentFilter : undefined}
         defaultMention={compact?.recipient ?? defaultAgent}
         requireMention

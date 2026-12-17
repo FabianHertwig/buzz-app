@@ -207,10 +207,22 @@ it("keeps Ask history out of both sidebar views", () => {
   const ordinary = row("Regular chat", { channelType: "solo" });
   const preferences = {
     sections: [{ id, name: "Chats with an agent", order: 0 }],
-    assignments: { [ask.id]: id },
+    assignments: { [ask.id]: id, alpha: id, dm: id },
     starred: [],
     muted: [],
   };
+  const stream = row("alpha");
+  const dm = row("dm", { channelType: "dm" });
+  const visible = sidebarSections([stream, dm, ask], {
+    ...preferences,
+    starred: ["dm"],
+  });
+  expect(visible.find((section) => section.key === "starred")?.rows).toEqual([
+    dm,
+  ]);
+  expect(visible.find((section) => section.key === "channels")?.rows).toEqual([
+    stream,
+  ]);
   for (const chatsOnly of [false, true]) {
     const sections = sidebarSections(
       [ask, ordinary],
