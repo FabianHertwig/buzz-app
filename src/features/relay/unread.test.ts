@@ -9785,6 +9785,19 @@ it("planCarryover preserves local-only explicit marks with empty synced maps, sc
     ["e", sibling.id, "", "reply"],
   ]);
   const previews = [discussion, other, joined, answer, sibling, hiddenReply];
+  let deep = discussion;
+  for (let i = 0; i < 14; i++) {
+    deep = message(peer, chOwnPreview, "ordinary", 340 + i, [
+      ["e", discussion.id, "", "root"],
+      ["e", deep.id, "", "reply"],
+    ]);
+    previews.push(deep);
+  }
+  const orphan = message(peer, chOwnPreview, "missing parent", 355, [
+    ["e", discussion.id, "", "root"],
+    ["e", "d".repeat(64), "", "reply"],
+  ]);
+  previews.push(orphan);
   let mutateDuringRead = false;
   let seenCutMention: RelayEvent | undefined;
   const cutUnread = createUnread({
@@ -9907,29 +9920,35 @@ it("planCarryover preserves local-only explicit marks with empty synced maps, sc
 
     // A reply in one quiet branch must not subscribe its sibling, and
     // the cached miss for the sibling must not suppress the joined branch.
-    for (const event of [hiddenReply, other, joined, answer]) {
-      const plan = await cutUnread.planCarryover({
-        channels: [{ id: chOwnPreview, dm: false }],
-        muted: new Set<string>(),
-        rows: activityRows([
-          { kind: "channel", id: chOwnPreview, channelId: chOwnPreview },
-          {
-            kind: "thread",
-            id: discussion.id,
-            rootId: discussion.id,
-            channelId: chOwnPreview,
-            preview: {
-              id: event.id,
-              pubkey: peer.pubkey,
-              createdAt: event.created_at,
+    for (const event of [hiddenReply, other, joined, answer, deep, orphan]) {
+      const plan = () =>
+        cutUnread.planCarryover({
+          channels: [{ id: chOwnPreview, dm: false }],
+          muted: new Set<string>(),
+          rows: activityRows([
+            { kind: "channel", id: chOwnPreview, channelId: chOwnPreview },
+            {
+              kind: "thread",
+              id: discussion.id,
+              rootId: discussion.id,
+              channelId: chOwnPreview,
+              preview: {
+                id: event.id,
+                pubkey: peer.pubkey,
+                createdAt: event.created_at,
+              },
             },
-          },
-        ]),
-      });
-      expect(plan).toEqual({
+          ]),
+        });
+      // Four successful rounds per pass reach the 13th parent on pass
+      // four. Three empty reads still settle a genuinely missing parent.
+      const retries = event === deep ? 3 : event === orphan ? 2 : 0;
+      for (let pass = 0; pass < retries; pass++)
+        expect(await plan()).toEqual({ kind: "retry" });
+      expect(await plan()).toEqual({
         kind: "ready",
         targets:
-          event === joined || event === answer
+          event === joined || event === answer || event === deep
             ? [{ channelId: chOwnPreview, rootId: discussion.id }]
             : [],
       });

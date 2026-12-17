@@ -5462,8 +5462,9 @@ export function createUnread({
       messageId: string;
       rootId?: string;
     }>[],
-  ): Promise<boolean> {
-    if (closed || !targets.length) return true;
+  ): Promise<Set<string> | undefined> {
+    const deferred = new Set<string>();
+    if (closed || !targets.length) return deferred;
     indexEvidence();
     const wanted = new Map<string, string>();
     const wantedRoots = new Set<string>();
@@ -5513,7 +5514,7 @@ export function createUnread({
           }
         }
       });
-    if (!(await fetchPreviews(ids))) return false;
+    if (!(await fetchPreviews(ids))) return undefined;
     // A missing parent can hide a quiet boundary. Batch the same bounded
     // ancestry walk used for participation before consulting thread follows.
     let remaining = 32;
@@ -5540,11 +5541,11 @@ export function createUnread({
       }
       if (!parents.length) break;
       remaining -= parents.length;
-      if (!(await fetchPreviews(parents))) return false;
+      if (!(await fetchPreviews(parents))) return undefined;
     }
     for (const { channelId, messageId, rootId } of targets) {
       if (!rootId || !allowed(channelId)) continue;
-      if (closed || generation !== epoch) return false;
+      if (closed || generation !== epoch) return undefined;
       const previewEvent =
         byId.get(messageId)?.event ??
         previewEvents.get(messageId) ??
@@ -5562,7 +5563,12 @@ export function createUnread({
       )
         continue;
       const scope = previewScope(entry, rootId);
-      if ("missing" in scope) continue;
+      if ("missing" in scope) {
+        // Exhausting the batch or depth budget isn't an empty relay read.
+        if (!wanted.has(scope.missing) && !tombstones.has(scope.missing))
+          deferred.add(previewTargetKey(channelId, messageId, rootId));
+        continue;
+      }
       const { key, branchId } = scope;
       const choice = choices().get(conversationKey(channelId, rootId));
       if (previewMembership.has(key) || choice === false) continue;
@@ -5595,9 +5601,9 @@ export function createUnread({
           for (const row of path) parents.set(row.id, row);
         }
       } catch {
-        return false;
+        return undefined;
       }
-      if (closed || generation !== epoch) return false;
+      if (closed || generation !== epoch) return undefined;
       const replyDeletions = collectDeletions(replies);
       const participated = replies.some(
         (event) =>
@@ -5610,7 +5616,7 @@ export function createUnread({
       );
       previewMembership.set(key, participated);
     }
-    return true;
+    return deferred;
   }
   async function resolveUnattributedReceipts(): Promise<boolean> {
     if (closed) return true;
@@ -6222,11 +6228,11 @@ export function createUnread({
           }
         }
         if (needPreviews.length) {
-          const ok = await resolvePreviewsForCarryover(needPreviews).catch(
-            () => false,
-          );
+          const deferred = await resolvePreviewsForCarryover(
+            needPreviews,
+          ).catch(() => undefined);
           if (closed) return { kind: "wait" };
-          if (!ok) return { kind: "retry" };
+          if (!deferred) return { kind: "retry" };
           for (const target of needPreviews) {
             const key = previewTargetKey(
               target.channelId,
@@ -6240,7 +6246,7 @@ export function createUnread({
               target.rootId,
               muted.has(target.channelId),
             );
-            if (resolved !== undefined) {
+            if (resolved !== undefined || deferred.has(key)) {
               emptyPreviews.delete(key);
               missingPreviews.delete(key);
             } else {
