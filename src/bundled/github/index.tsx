@@ -40,6 +40,7 @@ import { ownSolo } from "../../features/solo/labels";
 import {
   createSoloPulls,
   linkPull,
+  samePull,
   unlinkPull,
   writeLinks,
   type SoloPulls,
@@ -220,10 +221,12 @@ export const apply: PluginModule["apply"] = (ctx) => {
       const shown = ctx.relay.snapshot();
       if (shown.status === "ready" && shown.scope === relay?.scope)
         pullsFor(shown.session).linked(channel, urls);
-      const others = urls.filter((item) => item !== link);
+      // Another spelling of `link` is the same pull request.
+      const isLink = (item: string) => !!link && samePull(item, link);
+      const others = urls.filter((item) => !isLink(item));
       const rest = others.length ? ` Still linked: ${others.join(", ")}.` : "";
       if (replace) {
-        const gone = was.filter((item) => item !== link);
+        const gone = was.filter((item) => !isLink(item));
         return `Linked ${link}. The sidebar shows its state for this chat.${
           gone.length ? ` Unlinked: ${gone.join(", ")}.` : ""
         }`;
@@ -234,7 +237,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
         return was.length
           ? "Unlinked this chat's pull requests."
           : "This chat had no linked pull requests.";
-      return was.includes(link)
+      return was.some(isLink)
         ? `Unlinked ${link}.${rest}`
         : `${link} wasn't linked to this chat.${rest}`;
     },

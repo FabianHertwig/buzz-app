@@ -42,6 +42,18 @@ const pullUrl = (url: unknown) => {
   return reference?.kind === "pull" ? reference.url : undefined;
 };
 
+/** Whether `a` and `b` name one pull request. GitHub names are not
+ * case-sensitive, so `Block/Buzz-App#7` and `block/buzz-app#7` are the same,
+ * as the pull request states key them. */
+export const samePull = (a: string, b: string) =>
+  a.toLowerCase() === b.toLowerCase();
+
+/** `urls` with each pull request once, under the spelling it was first given. */
+const distinctPulls = (urls: readonly string[]) =>
+  urls.filter(
+    (url, at) => urls.findIndex((other) => samePull(other, url)) === at,
+  );
+
 /** The pull requests a current revision links, in the order linked: none once
  * unlinked, or undefined when it is not a Solo pull request link. Version 1
  * holds one `url`; version 2 keeps `url` as its first for older readers. */
@@ -54,9 +66,9 @@ export function linksOf(event: EventData): readonly string[] | undefined {
       urls?: unknown;
     };
     if (Array.isArray(urls))
-      return [
-        ...new Set(urls.map(pullUrl).filter((item): item is string => !!item)),
-      ];
+      return distinctPulls(
+        urls.map(pullUrl).filter((item): item is string => !!item),
+      );
     if (url === null) return [];
     const one = pullUrl(url);
     return one ? [one] : undefined;
@@ -188,7 +200,7 @@ async function writeOnce(
     ),
   );
   const current = (head && linksOf(head)) ?? [];
-  const urls = [...new Set(change(current))];
+  const urls = distinctPulls(change(current));
   if (
     head &&
     urls.length === current.length &&
@@ -217,14 +229,13 @@ async function writeOnce(
   return urls;
 }
 
-/** Adds `url` to the chat's linked pull requests. */
-export const linkPull = (url: string) => (current: readonly string[]) => [
-  ...current,
-  url,
-];
-/** Removes `url`, or every pull request without one. */
+/** Adds `url` to the chat's linked pull requests, unless it is linked under
+ * any spelling. */
+export const linkPull = (url: string) => (current: readonly string[]) =>
+  current.some((item) => samePull(item, url)) ? current : [...current, url];
+/** Removes `url` under any spelling, or every pull request without one. */
 export const unlinkPull = (url?: string) => (current: readonly string[]) =>
-  url === undefined ? [] : current.filter((item) => item !== url);
+  url === undefined ? [] : current.filter((item) => !samePull(item, url));
 
 export type SoloPulls = Readonly<{
   /** Keeps `channel`'s links and pull requests current while subscribed. */

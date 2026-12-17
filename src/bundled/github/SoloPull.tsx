@@ -13,6 +13,7 @@ import { useChannelList } from "../../features/relay/react";
 import { ownSolo } from "../../features/solo/labels";
 import {
   linkPull,
+  samePull,
   unlinkPull,
   writeLinks,
   type SoloPull,
@@ -203,8 +204,8 @@ function SessionPullLink({
   url: string;
 }) {
   const list = useChannelList(session.channels);
-  const linked = !!useSoloPulls(pulls, channelId)?.some(
-    (pull) => pull.url === url,
+  const linked = !!useSoloPulls(pulls, channelId)?.some((pull) =>
+    samePull(pull.url, url),
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();

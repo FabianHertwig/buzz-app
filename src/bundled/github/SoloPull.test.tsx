@@ -226,6 +226,12 @@ it("gives agents a github_link_pr tool for the Solo chat they work in", async ()
     `Linked ${pull}. The sidebar shows its state for this chat.`,
   );
   expect(sign).toHaveBeenCalledOnce();
+  // Another spelling of a linked pull request is that pull request.
+  const shouted = pull.replace("block/buzz-app", "Block/Buzz-App");
+  expect(await tool?.call(client, { channel: chat }, { url: shouted })).toBe(
+    `Linked ${shouted}. The sidebar shows its state for this chat.`,
+  );
+  expect(sign).toHaveBeenCalledOnce();
   expect(
     await tool?.call(client, { channel: chat }, { unlink: true, url: second }),
   ).toBe(`${second} wasn't linked to this chat. Still linked: ${pull}.`);

@@ -194,6 +194,27 @@ const rollup = (state: string, checks?: string) => ({
 const pullsOver = (relay: RelaySession, gh?: GitHubCli) =>
   createSoloPulls(relay, createPullStates(gh));
 
+it("keeps one pull request once, whatever its spelling", async () => {
+  // GitHub names are not case-sensitive: these name one pull request.
+  const shouted = "https://github.com/Block/Buzz-App/pull/7";
+  expect(linksOf(revision(chat, [shouted, pull, second]))).toEqual([
+    shouted,
+    second,
+  ]);
+  const linked = session([revision(chat, shouted)]);
+  // Linking another spelling changes nothing; the first spelling is kept.
+  expect(await writeLinks(linked.session, chat, linkPull(pull))).toEqual([
+    shouted,
+  ]);
+  expect(linked.sign).not.toHaveBeenCalled();
+  // Unlinking any spelling removes it.
+  expect(await writeLinks(linked.session, chat, unlinkPull(pull))).toEqual([]);
+  // A change that adds a second spelling keeps it once.
+  expect(
+    await writeLinks(linked.session, chat, (current) => [...current, pull]),
+  ).toEqual([shouted]);
+});
+
 it("shows every shown chat's linked pull request from one shared read", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   const relay = session([revision(chat, pull), revision(other, pull)]);
