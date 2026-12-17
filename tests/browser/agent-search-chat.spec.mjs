@@ -90,6 +90,11 @@ test("Ask offers an owned agent and closes when the sidebar is clicked", async (
 }) => {
   await page.goto(app.origin);
   const ask = page.getByRole("button", { name: "Ask an agent" });
+  const earlierChat = page
+    .getByRole("navigation", { name: "Subscribed channels" })
+    .getByRole("button", { name: "Earlier with Honey", exact: true });
+  await expect(earlierChat).toBeVisible();
+  await expect(ask).toHaveAttribute("data-ask-draggable", "");
   await ask.click();
   const dialog = page.getByRole("dialog", { name: "Ask an agent" });
   await expect(
@@ -101,10 +106,7 @@ test("Ask offers an owned agent and closes when the sidebar is clicked", async (
   await expect(
     dialog.getByRole("textbox", { name: "Message Owned Honey", exact: true }),
   ).toBeEditable();
-  await page
-    .getByRole("navigation", { name: "Subscribed channels" })
-    .getByRole("button", { name: "Earlier with Honey", exact: true })
-    .click();
+  await earlierChat.click();
   await expect(
     page.getByRole("region", { name: "Chat Earlier with Honey" }),
   ).toBeVisible();
