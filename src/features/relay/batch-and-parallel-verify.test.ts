@@ -87,6 +87,80 @@ describe("EventVerifier full-event offload and broker attestation", () => {
     expect(rejected).toBeUndefined();
   });
 
+  it("isolates lone UTF-16 surrogates from full-event IPC so one malformed event cannot fail a batch", async () => {
+    const author = keypair();
+    const validEvent = message(author, "general", "clean 🎉", 1_700_000_000);
+    const validSurrogate = message(
+      author,
+      "general",
+      "pair-\ud800-tail",
+      1_700_000_001,
+    );
+    const badSurrogate = {
+      ...validEvent,
+      id: "1".repeat(64),
+      content: "lone-\ud800",
+    };
+    const badTagSurrogate = {
+      ...validEvent,
+      id: "2".repeat(64),
+      tags: [
+        ["h", "general"],
+        ["t", "lone-\udc00"],
+      ],
+    };
+    const hasLoneSurrogate = (value: string) => {
+      for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdfff) {
+          if (code > 0xdbff || i + 1 >= value.length) return true;
+          const next = value.charCodeAt(i + 1);
+          if (next < 0xdc00 || next > 0xdfff) return true;
+          i++;
+        }
+      }
+      return false;
+    };
+    const verifyEvents = vi.fn<FullEventVerifier>(async (events) => {
+      for (const item of events) {
+        if (
+          hasLoneSurrogate(item.content) ||
+          item.tags.some((tag) => tag.some(hasLoneSurrogate))
+        ) {
+          throw new Error("invalid args: lone leading surrogate in hex escape");
+        }
+      }
+      return events.map((item) => getEventHash(item) === item.id);
+    });
+    const verifySigs = vi.fn(verifyTestSignatures);
+    const verifier = createEventVerifier(verifySigs, 64, verifyEvents);
+
+    const results = await verifier.settle([
+      verifier.prepare(validEvent),
+      verifier.prepare(badSurrogate),
+      verifier.prepare(validSurrogate),
+      verifier.prepare(badTagSurrogate),
+    ]);
+    expect(results.map((item) => item?.id)).toEqual([
+      validEvent.id,
+      undefined,
+      validSurrogate.id,
+      undefined,
+    ]);
+    expect(verifyEvents).toHaveBeenCalledTimes(1);
+    expect(verifyEvents.mock.calls[0]?.[0].map((item) => item.id)).toEqual([
+      validEvent.id,
+    ]);
+    expect(verifySigs).toHaveBeenCalledTimes(1);
+    expect(verifySigs.mock.calls[0]?.[0]).toEqual([
+      {
+        id: validSurrogate.id,
+        pubkey: validSurrogate.pubkey,
+        sig: validSurrogate.sig,
+      },
+    ]);
+  });
+
   it("admitVerified skips remote signature checks while still rejecting tampered event IDs", () => {
     const author = keypair();
     const valid = message(author, "general", "clean", 1_700_000_000);

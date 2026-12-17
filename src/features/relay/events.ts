@@ -124,19 +124,54 @@ export function createEventVerifier(
         pending.push(event);
       }
     }
-    const valid = pending.length
-      ? verifyEvents
-        ? await verifyEvents(pending, signal)
-        : await signatures(
-            pending.map(({ id, pubkey, sig }) => ({ id, pubkey, sig })),
+    const rejected = new Set<PreparedEvent>();
+    if (pending.length) {
+      if (verifyEvents) {
+        const offloadable: PreparedEvent[] = [];
+        const fallbackSigned: PreparedEvent[] = [];
+        for (const event of pending) {
+          if (hasWellFormedStrings(event)) {
+            offloadable.push(event);
+          } else if (getEventHash(event) === event.id) {
+            fallbackSigned.push(event);
+          } else {
+            rejected.add(event);
+          }
+        }
+        if (offloadable.length) {
+          const valid = await verifyEvents(offloadable, signal);
+          signal?.throwIfAborted();
+          if (valid.length !== offloadable.length) throw invalidEvent();
+          for (let index = 0; index < offloadable.length; index++) {
+            const event = offloadable[index];
+            if (event && valid[index] !== true) rejected.add(event);
+          }
+        }
+        if (fallbackSigned.length) {
+          const valid = await signatures(
+            fallbackSigned.map(({ id, pubkey, sig }) => ({ id, pubkey, sig })),
             signal,
-          )
-      : [];
-    signal?.throwIfAborted();
-    if (valid.length !== pending.length) throw invalidEvent();
-    const rejected = new Set(
-      pending.filter((_, index) => valid[index] !== true),
-    );
+          );
+          signal?.throwIfAborted();
+          if (valid.length !== fallbackSigned.length) throw invalidEvent();
+          for (let index = 0; index < fallbackSigned.length; index++) {
+            const event = fallbackSigned[index];
+            if (event && valid[index] !== true) rejected.add(event);
+          }
+        }
+      } else {
+        const valid = await signatures(
+          pending.map(({ id, pubkey, sig }) => ({ id, pubkey, sig })),
+          signal,
+        );
+        signal?.throwIfAborted();
+        if (valid.length !== pending.length) throw invalidEvent();
+        for (let index = 0; index < pending.length; index++) {
+          const event = pending[index];
+          if (event && valid[index] !== true) rejected.add(event);
+        }
+      }
+    }
     return events.map((event) => {
       if (rejected.has(event) || invalidHits.has(event)) return undefined;
       remember(event);
@@ -175,6 +210,29 @@ export type EventVerifier = Readonly<{
 
 const invalidEvent = () =>
   new Error("Relay supplied a malformed or invalidly signed event");
+
+function isWellFormedString(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdfff) {
+      if (code > 0xdbff || i + 1 >= value.length) return false;
+      const next = value.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) return false;
+      i++;
+    }
+  }
+  return true;
+}
+
+function hasWellFormedStrings(event: Event): boolean {
+  if (!isWellFormedString(event.content)) return false;
+  for (const tag of event.tags) {
+    for (const item of tag) {
+      if (!isWellFormedString(item)) return false;
+    }
+  }
+  return true;
+}
 
 /** The wire fields of a well-formed event, copied and not yet verified. */
 function wireEvent(value: unknown): Event {
