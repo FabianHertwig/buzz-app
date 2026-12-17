@@ -78,6 +78,7 @@ export function inlineDismissal(
   const {
     inline: _inline,
     inlineMessage: _message,
+    inlineReveal: _inlineReveal,
     inlineChannel: _channel,
     layer,
     ...named
@@ -85,6 +86,7 @@ export function inlineDismissal(
   const {
     messageId: _tab,
     messageLink: _link,
+    revealReply: _reveal,
     threadRootId: _root,
     context: _context,
     ...alone
@@ -173,7 +175,8 @@ export function inlineToTab(
 /** The thread with `rootId` inline over `current`'s conversation, the visit a
  * routed thread (a link, the sidebar) resolves to. A reply it named stays
  * named, so the thread opens at it as its tab would, and so does the message
- * of a link with no thread hint: it may yet prove a reply, or be gone. */
+ * of a link with no thread hint: it may yet prove a reply, or be gone. A
+ * reply its opener showed is revealed, as in its tab. */
 export function routedInline(
   current: ConversationTarget,
   rootId: string,
@@ -181,6 +184,7 @@ export function routedInline(
   const {
     messageId,
     messageLink: _link,
+    revealReply,
     threadRootId: _root,
     context: _context,
     ...rest
@@ -191,6 +195,7 @@ export function routedInline(
     ...(messageId && (messageId !== rootId || !current.threadRootId)
       ? { inlineMessage: messageId }
       : {}),
+    ...(revealReply ? { inlineReveal: revealReply } : {}),
   };
 }
 

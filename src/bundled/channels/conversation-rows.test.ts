@@ -297,6 +297,35 @@ it("steps unread from a plugin row's position and visits plugin rows only when m
   expect(step("next", true)).toBe("other");
 });
 
+it("skips a whole-channel deep-link row with the same activation target as the current thread while preserving stepping back to a channel's top level", () => {
+  // Thread R, then whole-channel row for the same channel deep-linking to thread R, then beta.
+  document.body.innerHTML = `<nav aria-label="Subscribed channels">
+    <button type="button" data-sidebar-row-id="thread-r" data-sidebar-target="thread:alpha:r" aria-current="page"></button>
+    <button type="button" data-sidebar-row-id="alpha" data-sidebar-channel-id="alpha" data-sidebar-target="thread:alpha:r" aria-current="page"></button>
+    <button type="button" data-channel-id="beta"></button>
+  </nav>`;
+  expect(step("next")).toBe("beta");
+  expect(step("previous")).toBeUndefined();
+
+  // Reverse order: Previous skips the equivalent deep-link row and lands on gamma.
+  document.body.innerHTML = `<nav aria-label="Subscribed channels">
+    <button type="button" data-channel-id="gamma"></button>
+    <button type="button" data-sidebar-row-id="alpha" data-sidebar-channel-id="alpha" data-sidebar-target="thread:alpha:r" aria-current="page"></button>
+    <button type="button" data-sidebar-row-id="thread-r" data-sidebar-target="thread:alpha:r" aria-current="page"></button>
+  </nav>`;
+  expect(step("previous")).toBe("gamma");
+  expect(step("next")).toBeUndefined();
+
+  // Whole-channel top-level row (no deep link) still allows stepping back to the channel's top level.
+  document.body.innerHTML = `<nav aria-label="Subscribed channels">
+    <button type="button" data-channel-id="alpha" aria-current="page"></button>
+    <button type="button" data-sidebar-row-id="thread-r" data-sidebar-target="thread:alpha:r" aria-current="page"></button>
+    <button type="button" data-channel-id="beta"></button>
+  </nav>`;
+  expect(step("previous")).toBe("alpha");
+  expect(step("next")).toBe("beta");
+});
+
 it("scrolls to where a row past a card's edge pins", () => {
   document.body.innerHTML = `<nav aria-label="Subscribed channels">
     <div data-card-rows="">

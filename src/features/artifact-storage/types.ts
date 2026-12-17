@@ -105,6 +105,20 @@ export type ArtifactCollection = {
       id: string,
       change: (current: JsonValue | undefined) => JsonValue,
     ): Promise<void>;
+    /**
+     * Read the target and up to 16 input IDs in this collection's write
+     * transaction. Inputs preserve order and missing entries are undefined,
+     * as in get(). Return undefined to skip the write. A throw aborts it.
+     * The callback is synchronous. Optional on older hosts.
+     */
+    updateWithArtifacts?(
+      id: string,
+      inputIds: readonly string[],
+      change: (
+        target: ArtifactEntry | undefined,
+        inputs: readonly (ArtifactEntry | undefined)[],
+      ) => JsonValue | undefined,
+    ): Promise<void>;
   };
   /** Inserts absent refreshs and preferences. Retries preserve later edits. */
   importBatch(batch: ArtifactImport): Promise<void>;
@@ -135,6 +149,7 @@ export type ArtifactBatch = Readonly<{
 }>;
 /** Host-only writes. Plugins submit shared changes through the delivery service. */
 export type HostArtifactCollection = ArtifactCollection & {
+  preferences: Required<ArtifactCollection["preferences"]>;
   getMany: NonNullable<ArtifactCollection["getMany"]>;
   pageMatching: NonNullable<ArtifactCollection["pageMatching"]>;
   hasEntries: NonNullable<ArtifactCollection["hasEntries"]>;

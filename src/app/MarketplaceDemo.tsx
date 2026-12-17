@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { listingImageUrl } from "../features/marketplace/media-url";
 import { useMediaCorners } from "../features/messages/use-media-corners";
 import videoStyles from "../features/messages/VideoPlayer.module.css";
 import { ImageViewerFrame } from "../features/messages/ImageViewer";
@@ -20,7 +21,12 @@ export function MarketplaceMediaCarousel({
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const captionCorners = useMediaCorners();
-  const { name, screenshots: shots } = listing;
+  const [failed, setFailed] = useState<string[]>([]);
+  const { name, screenshots } = listing;
+  const shots = screenshots.flatMap(({ url, caption }) => {
+    const src = listingImageUrl(url);
+    return src && !failed.includes(src) ? [{ url: src, caption }] : [];
+  });
   const shot = shots[index];
   if (!shot) return null;
   const count = shots.length;
@@ -50,6 +56,12 @@ export function MarketplaceMediaCarousel({
         <img
           key={shot.url}
           src={shot.url}
+          referrerPolicy="no-referrer"
+          onError={() => {
+            setOpen(false);
+            setFailed((urls) => [...urls, shot.url]);
+            setIndex(0);
+          }}
           alt=""
           width={960}
           height={600}

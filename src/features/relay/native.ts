@@ -53,6 +53,7 @@ import {
   type PrivateRecord,
 } from "../channel-templates/model";
 import { parseEvents, type RelayWriter } from "./transport";
+import { MEMBERSHIP_AUTHORITY_EXTENSION } from "./membership-authority";
 import type { ChannelMedia } from "./store";
 import { communityGitRepository } from "../repos/git";
 import { validateLifecycleTemplate } from "./channel-lifecycle-protocol";
@@ -535,6 +536,9 @@ export async function connectNativeTransport(
   const channelIdentity =
     Array.isArray(info.supported_extensions) &&
     info.supported_extensions.includes("nip-cl");
+  const membershipAuthority =
+    Array.isArray(info.supported_extensions) &&
+    info.supported_extensions.includes(MEMBERSHIP_AUTHORITY_EXTENSION);
   const soloMemberRoleUpdates =
     Array.isArray(info.supported_extensions) &&
     info.supported_extensions.includes("buzz-solo-member-role");
@@ -1215,6 +1219,7 @@ export async function connectNativeTransport(
     uploadAttachment: (file, signal, progress, usage) =>
       nativeAttachmentUpload(origin, file, signal, progress, usage),
     ...(channelIdentity ? { channelIdentity: true as const } : {}),
+    ...(membershipAuthority ? { membershipAuthority: true as const } : {}),
     ...(searchSort ? { searchSort: true as const } : {}),
     ...(directMessageAgents ? { directMessageAgents: true as const } : {}),
     ...(searchFrom ? { searchFrom: true as const } : {}),

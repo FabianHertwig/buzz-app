@@ -57,11 +57,23 @@ type EdgeTarget = {
 };
 type Edges = { above: EdgeTarget[]; below: EdgeTarget[] };
 /** An unread destination and the element whose box places it. */
-type Destination = EdgeTarget & { anchor: Element };
+type Destination = EdgeTarget & {
+  anchor: Element;
+  cardBody?: HTMLElement | undefined;
+};
 type Box = Pick<DOMRectReadOnly, "top" | "bottom" | "width" | "height">;
 
 function unreadScrollport(list: HTMLElement) {
   return list.querySelector<HTMLElement>("[data-sidebar-page-rows]") ?? list;
+}
+
+/** A scrollable contribution card body that clips rows independently of the outer sidebar list. */
+function cardScrollContainer(
+  anchor: Element,
+  list: HTMLElement,
+): HTMLElement | null {
+  const body = anchor.closest<HTMLElement>("[data-contribution-body]");
+  return body && body !== list && list.contains(body) ? body : null;
 }
 
 /** Rendered unread destinations in roster order, not another unread store. */
@@ -77,6 +89,8 @@ function unreadDestinations(list: HTMLElement): Destination[] {
   for (const row of rows) {
     const channelId =
       row.dataset.channelId ??
+      row.dataset.sidebarChannelId ??
+      row.dataset.sidebarRowId ??
       (isCardPage ? row.dataset.soloChannelId : undefined);
     if (!channelId) continue;
     // A collapsed section represents its hidden rows at the summary.
@@ -93,7 +107,10 @@ function unreadDestinations(list: HTMLElement): Destination[] {
       : undefined;
     if (clipped && !unreadRow) continue;
     const anchor = closed?.querySelector("summary") ?? unreadRow ?? row;
-    destinations.push({ anchor, row: unreadRow ?? row, channelId });
+    const cardBody = closed
+      ? undefined
+      : (cardScrollContainer(anchor, list) ?? undefined);
+    destinations.push({ anchor, cardBody, row: unreadRow ?? row, channelId });
   }
   return destinations;
 }
@@ -107,13 +124,25 @@ function edgesOf(
   const edges: Edges = { above: [], below: [] };
   if (!view.height || !view.width) return edges;
   const visible = new Set<string>();
-  for (const { anchor, row, channelId } of destinations) {
+  for (const { anchor, cardBody, row, channelId } of destinations) {
     const rect = boxOf(anchor);
     if (!rect?.height || !rect.width) continue;
+    const bodyRect = cardBody ? boxOf(cardBody) : undefined;
+    if (cardBody && (!bodyRect?.height || !bodyRect.width)) continue;
     const target = { row, channelId };
-    if (rect.bottom <= view.top) edges.above.push(target);
-    else if (rect.top >= view.bottom) edges.below.push(target);
-    else visible.add(channelId);
+    if (bodyRect && bodyRect.bottom <= view.top) {
+      edges.above.push(target);
+    } else if (bodyRect && bodyRect.top >= view.bottom) {
+      edges.below.push(target);
+    } else {
+      const clipTop = bodyRect ? Math.max(view.top, bodyRect.top) : view.top;
+      const clipBottom = bodyRect
+        ? Math.min(view.bottom, bodyRect.bottom)
+        : view.bottom;
+      if (rect.bottom <= clipTop) edges.above.push(target);
+      else if (rect.top >= clipBottom) edges.below.push(target);
+      else visible.add(channelId);
+    }
   }
   // Count destinations, not repeated rows. Any visible copy wins; otherwise
   // keep the nearest copy for reveal and for the avatar ordering.
@@ -216,7 +245,12 @@ function edgeWatch(
     observer.disconnect();
     destinations = unreadDestinations(root);
     if (!destinations.length) return report({ above: [], below: [] });
-    for (const { anchor } of destinations) observer.observe(anchor);
+    const observed = new Set<Element>();
+    for (const { anchor, cardBody } of destinations) {
+      observed.add(anchor);
+      if (cardBody) observed.add(cardBody);
+    }
+    for (const target of observed) observer.observe(target);
   };
   return {
     schedule() {
@@ -428,6 +462,7 @@ export function SidebarUnread({
         "data-channel-needs-you",
         "data-channel-type",
         "data-channel-id",
+        "data-sidebar-channel-id",
         "data-moving",
         "data-card-clipped",
         "data-card-leaving",
@@ -499,6 +534,22 @@ export function SidebarUnread({
         row.closest("[data-card-leaving]")
       )
         return;
+      const cardBody = cardScrollContainer(row, viewport);
+      if (cardBody) {
+        const rowRect = row.getBoundingClientRect();
+        const bodyRect = cardBody.getBoundingClientRect();
+        const bodyHeight = cardBody.clientHeight || bodyRect.height;
+        if (
+          rowRect.top < bodyRect.top ||
+          rowRect.bottom > bodyRect.top + bodyHeight
+        ) {
+          cardBody.scrollTop = Math.max(
+            0,
+            cardBody.scrollTop +
+              (rowRect.top - bodyRect.top - (bodyHeight - rowRect.height) / 2),
+          );
+        }
+      }
       const rect = row.getBoundingClientRect();
       viewport.scrollTop +=
         rect.top -

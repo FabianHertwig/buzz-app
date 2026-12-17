@@ -1874,6 +1874,82 @@ it("explains and disables unavailable move retries, then enables them after pref
   }
 });
 
+it("dismisses a failed preference refresh until preferences recover", async () => {
+  const title = "Saved sidebar preferences couldn’t refresh";
+  const read = vi.fn(async (): Promise<SidebarPreferences> => {
+    throw new Error("refused");
+  });
+  const owner = createSidebarPreferencesStore({ read, available: true });
+  owners.push(owner);
+  const prefs = owner.queries;
+  await prefs.ensure().catch(() => {});
+  render(fixture(prefs).view("alpha"));
+  const notice = (await screen.findByText(title)).closest("[role]");
+  assert(notice instanceof HTMLElement);
+  fireEvent.click(
+    within(notice).getByRole("button", { name: "Dismiss notification" }),
+  );
+  await waitFor(() => expect(screen.queryByText(title)).toBeNull());
+  await act(() => prefs.refresh().catch(() => {}));
+  expect(screen.queryByText(title)).toBeNull();
+  read.mockResolvedValueOnce({
+    sections: [],
+    assignments: {},
+    starred: [],
+    muted: [],
+  });
+  await act(() => prefs.refresh());
+  await act(() => prefs.refresh().catch(() => {}));
+  expect(await screen.findByText(title)).toBeVisible();
+});
+
+it("keeps a dismissed workspace warning hidden until the pending workspaces load", async () => {
+  const title = "Some workspaces couldn’t load";
+  const data: SidebarPreferences = {
+    sections: [],
+    assignments: {},
+    starred: [],
+    muted: [],
+  };
+  const pending = { ...data, workspaceMigrationPending: true as const };
+  const read = vi.fn(async (): Promise<SidebarPreferences> => pending);
+  const owner = createSidebarPreferencesStore({ read, available: true });
+  owners.push(owner);
+  const prefs = owner.queries;
+  await prefs.ensure();
+  render(fixture(prefs).view("alpha"));
+  const notice = (await screen.findByText(title)).closest("[role]");
+  assert(notice instanceof HTMLElement);
+  fireEvent.click(
+    within(notice).getByRole("button", { name: "Dismiss notification" }),
+  );
+  await waitFor(() => expect(screen.queryByText(title)).toBeNull());
+  let partial!: (value: SidebarPreferences) => void;
+  read.mockReturnValueOnce(new Promise((resolve) => (partial = resolve)));
+  let refreshing!: Promise<void>;
+  await act(async () => {
+    refreshing = prefs.refresh();
+  });
+  expect(prefs.snapshot().status).toBe("loading");
+  await act(async () => {
+    partial(pending);
+    await refreshing;
+  });
+  await expect(
+    screen.findByText(title, undefined, { timeout: 200 }),
+  ).rejects.toThrow();
+  // A background reconciliation stays ready while the workspaces load...
+  read.mockResolvedValueOnce(data);
+  await act(async () => owner.invalidate());
+  await waitFor(() =>
+    expect(prefs.snapshot().data?.workspaceMigrationPending).toBeUndefined(),
+  );
+  expect(prefs.snapshot().status).toBe("ready");
+  // ...so a later partial read warns again.
+  await act(async () => owner.invalidate());
+  expect(await screen.findByText(title)).toBeVisible();
+});
+
 it.each(["ready", "error"] as const)(
   "keeps the supplied page navigation while the relay is %s",
   (status) => {
@@ -5988,4 +6064,387 @@ it("retries a workspace's failed All filter under its saved key", async () => {
       await screen.findByRole("menu", { name: "Filter Laptop" }),
     ).getByRole("menuitemradio", { name: "All" }),
   ).toHaveAttribute("aria-checked", "true");
+});
+
+it("omits hidden plugin cards from visible order while preserving saved placement on return", async () => {
+  const stateListeners = new Set<() => void>();
+  let hidden = false;
+  const firstCard: RegisteredSidebarCard = {
+    id: "queue",
+    title: "Review queue",
+    collapsible: false,
+    state: {
+      snapshot: () => ({ hidden, metadata: hidden ? undefined : "1" }),
+      subscribe(listener) {
+        stateListeners.add(listener);
+        return () => stateListeners.delete(listener);
+      },
+    },
+    component: ({ Row }) => (
+      <Row
+        conversation={{
+          channelId: "alpha",
+          open: { threadRootId: "e".repeat(64) },
+        }}
+        subtitle="Waiting for review"
+        trailing="5m"
+      />
+    ),
+    key: "fixture/queue",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const secondCard: RegisteredSidebarCard = {
+    id: "notes",
+    title: "Quick notes",
+    component: () => <p>Saved notes</p>,
+    key: "fixture/notes",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const cards = [firstCard, secondCard];
+  const sidebarSections: SidebarSections = {
+    version: 1,
+    conversationRows: true,
+    cardLifecycle: true,
+    snapshot: () => cards,
+    subscribe: () => () => {},
+    register: () => {},
+    registerCard: () => {},
+  };
+  const h = fixture(
+    undefined,
+    "ready",
+    [
+      { id: "alpha", name: "alpha", channelType: "stream" },
+      { id: "beta", name: "beta", channelType: "stream" },
+    ],
+    sidebarSections,
+  );
+  const user = userEvent.setup();
+  render(h.view("beta"));
+
+  const sectionOrder = () =>
+    [...document.querySelectorAll("[data-sidebar-section]")].map((el) =>
+      el.getAttribute("data-sidebar-section"),
+    );
+
+  // Move Review queue above Quick notes / verify initial placement and host-drawn conversation row.
+  await screen.findByText("Review queue");
+  const initialOrder = sectionOrder();
+  const queueIndex = initialOrder.indexOf("plugin:fixture/queue");
+  const notesIndex = initialOrder.indexOf("plugin:fixture/notes");
+  expect(queueIndex).toBeGreaterThanOrEqual(0);
+  expect(notesIndex).toBeGreaterThan(queueIndex);
+
+  // Host-drawn conversation row inside ChannelInventory gets live title, subtitle, trailing, and native menu.
+  const cardRow = document.querySelector<HTMLButtonElement>(
+    '[data-sidebar-section="plugin:fixture/queue"] button[data-sidebar-row-id="alpha"]',
+  );
+  expect(cardRow).not.toBeNull();
+  expect(cardRow).toHaveAttribute("data-sidebar-channel-id", "alpha");
+  expect(cardRow).toHaveTextContent("alpha");
+  expect(cardRow).toHaveTextContent("Waiting for review");
+  expect(cardRow).toHaveTextContent("5m");
+
+  const cardOverflow = document.querySelector<HTMLButtonElement>(
+    '[data-sidebar-section="plugin:fixture/queue"] button[data-card-row-overflow]',
+  );
+  expect(cardOverflow).not.toBeNull();
+  if (!cardOverflow) throw new Error("expected card overflow button");
+  await user.click(cardOverflow);
+  expect(
+    await screen.findByRole("menuitem", { name: "Open channel" }),
+  ).toBeVisible();
+  expect(screen.getByRole("menuitem", { name: "Copy link" })).toBeVisible();
+  fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+
+  // Hide the card via state observable: omitted from DOM, then returns in its preserved slot.
+  act(() => {
+    hidden = true;
+    for (const listener of stateListeners) listener();
+  });
+  expect(screen.queryByText("Review queue")).toBeNull();
+  expect(sectionOrder()).not.toContain("plugin:fixture/queue");
+
+  act(() => {
+    hidden = false;
+    for (const listener of stateListeners) listener();
+  });
+  expect(await screen.findByText("Review queue")).toBeVisible();
+  const restoredOrder = sectionOrder();
+  expect(restoredOrder.indexOf("plugin:fixture/queue")).toBeLessThan(
+    restoredOrder.indexOf("plugin:fixture/notes"),
+  );
+});
+
+it("omits Rename from a thread-only card row menu for an editable Solo chat", async () => {
+  const card: RegisteredSidebarCard = {
+    id: "queue",
+    title: "Review queue",
+    component: ({ Row }) => (
+      <>
+        <Row
+          key="whole"
+          conversation={{ channelId: "solo-chat" }}
+          label="Solo chat"
+        />
+        <Row
+          key="thread"
+          conversation={{
+            channelId: "solo-chat",
+            threadRootId: "thread-root-1",
+          }}
+          label="Solo thread"
+        />
+      </>
+    ),
+    key: "fixture/queue",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const cards = [card];
+  const sidebarSections: SidebarSections = {
+    version: 1,
+    conversationRows: true,
+    cardLifecycle: true,
+    snapshot: () => cards,
+    subscribe: () => () => {},
+    register: () => {},
+    registerCard: () => {},
+  };
+  const h = fixture(
+    undefined,
+    "ready",
+    [{ id: "solo-chat", name: "Solo chat", channelType: "solo" }],
+    sidebarSections,
+  );
+  const idleDetails = { status: "idle" };
+  Object.assign(h.session, {
+    channelDetails: {
+      available: true,
+      snapshot: () => idleDetails,
+      subscribe: () => () => {},
+      read: async () => undefined,
+      save: async () => ({ status: "saved" }),
+    },
+  });
+  const user = userEvent.setup();
+  render(h.view("solo-chat"));
+
+  const overflowButtons = [
+    ...document.querySelectorAll<HTMLButtonElement>(
+      '[data-sidebar-section="plugin:fixture/queue"] button[data-card-row-overflow]',
+    ),
+  ];
+  expect(overflowButtons).toHaveLength(2);
+  const [wholeOverflow, threadOverflow] = overflowButtons;
+  if (!wholeOverflow || !threadOverflow)
+    throw new Error("expected whole and thread card overflow buttons");
+
+  // Whole-channel Solo card row includes Rename.
+  await user.click(wholeOverflow);
+  expect(await screen.findByRole("menuitem", { name: "Rename" })).toBeVisible();
+  fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+
+  // Thread-only Solo card row preserves its omitted onRename callback.
+  await user.click(threadOverflow);
+  expect(
+    await screen.findByRole("menuitem", { name: "Copy link" }),
+  ).toBeVisible();
+  expect(screen.queryByRole("menuitem", { name: "Rename" })).toBeNull();
+  fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+});
+
+it("excludes hidden plugin cards from sidebar slot readiness", async () => {
+  const hiddenState = { hidden: true };
+  const hiddenCard: RegisteredSidebarCard = {
+    id: "queue",
+    title: "Review queue",
+    component: () => <div>Queue body</div>,
+    state: {
+      snapshot: () => hiddenState,
+      subscribe: () => () => {},
+    },
+    key: "fixture/queue",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const cards = [hiddenCard];
+  const sidebarSections: SidebarSections = {
+    version: 1,
+    conversationRows: true,
+    cardLifecycle: true,
+    snapshot: () => cards,
+    subscribe: () => () => {},
+    register: () => {},
+    registerCard: () => {},
+  };
+  const h = fixture(undefined, "ready", undefined, sidebarSections);
+  writeView(h.session.scope, "channel-sidebar", {
+    collapsed: [],
+    contributionOrder: [],
+    scrollTop: 120,
+    location: "conversation:alpha",
+  });
+  render(h.view("alpha"));
+  expect(screen.queryByText("Review queue")).toBeNull();
+  const viewport = screen.getByRole("navigation", {
+    name: "Subscribed channels",
+  });
+  await waitFor(() => expect(viewport.scrollTop).toBe(120));
+});
+
+it("renders the Shared indicator on a shared Solo card row alongside card row actions", async () => {
+  const peerPubkey = "b".repeat(64);
+  const card: RegisteredSidebarCard = {
+    id: "queue",
+    title: "Review queue",
+    component: ({ Row }) => (
+      <Row conversation={{ channelId: "solo-chat" }} label="Shared solo" />
+    ),
+    key: "fixture/queue",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const cards = [card];
+  const sidebarSections: SidebarSections = {
+    version: 1,
+    conversationRows: true,
+    cardLifecycle: true,
+    snapshot: () => cards,
+    subscribe: () => () => {},
+    register: () => {},
+    registerCard: () => {},
+  };
+  const h = fixture(
+    undefined,
+    "ready",
+    [
+      {
+        id: "solo-chat",
+        name: "Solo chat",
+        channelType: "solo",
+        members: ["a".repeat(64), peerPubkey],
+      },
+    ],
+    sidebarSections,
+  );
+  const profiles = new Map([
+    [
+      peerPubkey,
+      {
+        pubkey: peerPubkey,
+        name: "Peer",
+        nameIsFallback: false,
+        isAgent: false,
+      },
+    ],
+  ]);
+  Object.assign(h.session, {
+    profiles: {
+      ...h.session.profiles,
+      snapshot: () => profiles,
+      subscribe: () => () => {},
+    },
+  });
+  render(h.view("solo-chat"));
+
+  const cardRow = document.querySelector<HTMLElement>(
+    '[data-sidebar-section="plugin:fixture/queue"] [data-channel-sidebar-row]',
+  );
+  expect(cardRow).not.toBeNull();
+  expect(cardRow).toHaveAttribute("data-row-action", "card");
+  expect(
+    cardRow?.querySelector("button[data-card-row-overflow]"),
+  ).not.toBeNull();
+  expect(cardRow?.querySelector("[data-solo-shared]")).not.toBeNull();
+  expect(
+    cardRow?.querySelector<HTMLButtonElement>("button[data-sidebar-row-id]"),
+  ).toHaveAccessibleDescription("Shared");
+});
+
+it("resolves card row menu sectionKey via channelSectionKey when a DM is hidden from its native section", async () => {
+  const seenSections: string[] = [];
+  const card: RegisteredSidebarCard = {
+    id: "queue",
+    title: "Review queue",
+    component: ({ Row }) => (
+      <Row conversation={{ channelId: "dm-hidden" }} label="Hidden DM" />
+    ),
+    key: "fixture/queue",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const cards = [card];
+  const sidebarSections: SidebarSections = {
+    version: 1,
+    conversationRows: true,
+    cardLifecycle: true,
+    snapshot: () => cards,
+    subscribe: () => () => {},
+    register: () => {},
+    registerCard: () => {},
+  };
+  const rowEntries = [
+    {
+      version: 1 as const,
+      id: "dm-probe",
+      key: "fixture/dm-probe",
+      pluginId: "fixture",
+      revision: "one",
+      menuItems: (row: SidebarRow) => {
+        if (row.id === "dm-hidden") seenSections.push(row.sectionKey);
+        return [
+          {
+            id: "probe",
+            label: `Section: ${row.sectionKey}`,
+            icon: <span aria-hidden="true">•</span>,
+            onSelect: () => {},
+          },
+        ];
+      },
+    },
+  ];
+  const sidebarRows: SidebarRows = {
+    version: 1,
+    snapshot: () => rowEntries,
+    subscribe: () => () => {},
+    register: () => {},
+  };
+  const h = fixture(
+    undefined,
+    "ready",
+    [
+      {
+        id: "dm-hidden",
+        name: "Peer DM",
+        channelType: "dm",
+        members: ["a".repeat(64), "b".repeat(64)],
+      },
+    ],
+    sidebarSections,
+    sidebarRows,
+  );
+  // Hide the DM from the native DMs section so `sections` no longer contains it.
+  const baseLifecycle = h.session.channelLifecycle.snapshot();
+  const hiddenLifecycle = {
+    ...baseLifecycle,
+    hidden: ["dm-hidden"],
+  };
+  h.session.channelLifecycle = {
+    ...h.session.channelLifecycle,
+    snapshot: () => hiddenLifecycle,
+  };
+  render(h.view("general"));
+
+  const user = userEvent.setup();
+  await user.click(
+    screen.getByRole("button", { name: "Actions for Hidden DM" }),
+  );
+  expect(
+    await screen.findByRole("menuitem", { name: "Section: dms" }),
+  ).toBeVisible();
+  expect(seenSections).toContain("dms");
+  expect(seenSections).not.toContain("channels");
 });

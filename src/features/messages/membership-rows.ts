@@ -106,6 +106,7 @@ export function membershipDescription(
   profiles: ReadonlyMap<string, Profile>,
   viewer?: string,
   resolveName?: (id: string, fallback: string) => string,
+  agents?: ReadonlySet<string>,
 ) {
   const latest = new Map<string, MembershipChange>();
   for (const row of rows)
@@ -162,10 +163,17 @@ export function membershipDescription(
       if (parts.length) parts.push(plain(" · "));
       parts.push(name(person, true));
       if (people.length > 1) {
+        const agentCount = people.filter((id) => agents?.has(id)).length;
+        const who =
+          agentCount === 0
+            ? "People"
+            : agentCount === people.length
+              ? "Agents"
+              : "Members";
         parts.push(plain(" and "), {
           text: `${people.length - 1} ${people.length === 2 ? "other" : "others"}`,
           preview: {
-            label: `People who were ${label}`,
+            label: `${who} who were ${label}`,
             members: people.map((id) => ({ id, name: name(id, true).text })),
           },
         });

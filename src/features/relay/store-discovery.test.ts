@@ -5,6 +5,7 @@ import {
   WORKFLOW_DEFINITION_LIMIT,
 } from "../workflows/queries";
 import { byteSize } from "./budget";
+import { RelayReadTooLarge } from "./errors";
 import { tag, type RelayEvent } from "./events";
 import { createRelaySession } from "./session";
 import type { ChannelSummary } from "./contracts";
@@ -216,14 +217,32 @@ it("discovers and names 501 same-timestamp memberships, including a workflow on 
   expect(h.pending).toHaveLength(0);
 });
 
-it.each([500, 1000])(
-  "requires an exhaustion read after exactly %i memberships",
-  async (count) => {
+it.each([
+  { count: 500, oversizedAt: undefined },
+  { count: 1000, oversizedAt: 500 },
+])(
+  "requires an exhaustion read after exactly $count memberships, even when a page shrinks",
+  async ({ count, oversizedAt }) => {
     const h = setup({ now: () => 1_000 });
     h.emit([roster(relay, "omitted", [viewer.pubkey])]);
     h.channels.ensureList();
-    for (let offset = 0; offset < count; offset += 500)
-      (await h.next(39002)).respond(memberships.slice(offset, offset + 500));
+    let limit = 500;
+    for (let offset = 0; offset < count; offset += limit) {
+      let page = await h.next(39002);
+      if (offset === oversizedAt) {
+        page.fail(new RelayReadTooLarge());
+        page = await h.next(39002);
+        limit = 250;
+      }
+      const previous = memberships[offset - 1];
+      expect(page.filters[0]).toMatchObject({
+        limit,
+        ...(previous
+          ? { until: previous.created_at, before_id: previous.id }
+          : {}),
+      });
+      page.respond(memberships.slice(offset, offset + limit));
+    }
     const exhaustion = await h.next(39002);
     expect(h.channels.list().coverage).toBe("partial");
     expect(

@@ -225,9 +225,9 @@ jobs:
           ./bin/rustup toolchain install
           ./bin/rustup default "$(./bin/rustup show active-toolchain | cut -d ' ' -f1)"
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@0fd46367812ee04360509b4169d9f659d6892bb2 # v2.79.15
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-nextest@0.9.136
+          tool: cargo-nextest@0.9.152
       - uses: $/.github/actions/rust-cache
         with:
           key: native
@@ -366,9 +366,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "RUSTUP_TOOLCHAIN=$version" >> $env:GITHUB_ENV
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@0fd46367812ee04360509b4169d9f659d6892bb2 # v2.79.15
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-nextest@0.9.136
+          tool: cargo-nextest@0.9.152
       - uses: $/.github/actions/rust-cache
         with:
           key: windows-native

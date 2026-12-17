@@ -25,7 +25,7 @@ import {
 import type { SessionSnapshot } from "../features/federated-identity/service";
 import { App } from "./App";
 import { createServices, type AppServices } from "./services";
-import { shellSnapshot } from "./navigation";
+import { pluginPageRoute, pluginPageTab, shellSnapshot } from "./navigation";
 import { createNavigationController } from "../features/navigation/controller";
 import {
   createMemoryHistory,
@@ -754,7 +754,7 @@ it("keeps a return path for addressed plugin settings through Back and Forward",
     scope: null,
   } as const;
   void current.navigation.open(list);
-  await screen.findByRole("dialog", { name: "Settings" });
+  await screen.findByRole("region", { name: "Plugins" });
   await waitFor(() =>
     expect(current.navigation.snapshot().status).toBe("opened"),
   );
@@ -777,7 +777,7 @@ it("keeps a return path for addressed plugin settings through Back and Forward",
   ).toBeVisible();
 });
 
-it("retires every visit to addressed plugin settings on Close", async () => {
+it("retires addressed plugin details on Close while keeping the Plugins page", async () => {
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -807,7 +807,7 @@ it("retires every visit to addressed plugin settings on Close", async () => {
     scope: null,
   } as const;
   void current.navigation.open(list);
-  await screen.findByRole("dialog", { name: "Settings" });
+  await screen.findByRole("region", { name: "Plugins" });
   await waitFor(() =>
     expect(current.navigation.snapshot().status).toBe("opened"),
   );
@@ -821,7 +821,12 @@ it("retires every visit to addressed plugin settings on Close", async () => {
   );
   void current.navigation.open(target);
   await screen.findByRole("complementary", { name: "Gated details" });
-  fireEvent.click(screen.getByRole("button", { name: "Close plugin details" }));
+  fireEvent.click(
+    within(screen.getByRole("dialog", { name: "Plugin details" })).getByRole(
+      "button",
+      { name: "Close" },
+    ),
+  );
   await waitFor(() =>
     expect(current.navigation.snapshot().entry.target).toEqual({
       version: 1,
@@ -1102,9 +1107,50 @@ it("focuses Community sign-ins when a link opens Settings there, and the dialog'
   expect(errors).toEqual([]);
 });
 
-it("closes Settings with a plugin import visit left behind", async () => {
+it("defaults plugin links to All when tab parameters are missing or unrecognized", () => {
+  const plugins = { version: 1, kind: "settings", section: "plugins" } as const;
+  expect(pluginPageRoute("all")).toBeUndefined();
+  for (const params of [
+    "installed",
+    { pluginTab: "unknown" },
+    { category: "unknown" },
+  ]) {
+    expect(pluginPageTab({ ...plugins, route: { version: 1, params } })).toBe(
+      "all",
+    );
+  }
+  const route = pluginPageRoute("installed");
+  expect(pluginPageTab({ ...plugins, ...(route && { route }) })).toBe(
+    "installed",
+  );
+});
+
+it("closing an older Settings visit reached from Plugins returns to its workspace", async () => {
   const { current, beneath, errors } = await startedApp();
-  const dialog = await openSettings(current, {
+  await openSettings(current, {
+    version: 1,
+    kind: "settings",
+    section: "appearance",
+  });
+  void current.navigation.open({
+    version: 1,
+    kind: "settings",
+    section: "plugins",
+  });
+  await screen.findByRole("region", { name: "Plugins" });
+  current.navigation.back();
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Close Settings" }),
+  );
+  await waitFor(() =>
+    expect(current.navigation.snapshot().entry.target).toEqual(beneath),
+  );
+  expect(errors).toEqual([]);
+});
+
+it("closes Settings back to an addressed Plugins page", async () => {
+  const { current, errors } = await startedApp();
+  const target = {
     version: 1,
     kind: "settings",
     section: "plugins",
@@ -1112,18 +1158,34 @@ it("closes Settings with a plugin import visit left behind", async () => {
       repository: "https://example.com/p.git",
       reference: "main",
     },
+  } as const;
+  void current.navigation.open(target);
+  await screen.findByRole("region", { name: "Plugins" });
+  await waitFor(() =>
+    expect(current.navigation.snapshot().status).toBe("opened"),
+  );
+  await openSettings(current, {
+    version: 1,
+    kind: "settings",
+    section: "appearance",
   });
-  fireEvent.click(within(dialog).getByRole("button", { name: "Appearance" }));
-  await waitFor(() =>
-    expect(current.navigation.snapshot().entry.target).toMatchObject({
-      section: "appearance",
-    }),
-  );
   fireEvent.click(screen.getByRole("button", { name: "Close Settings" }));
+  await waitFor(() => {
+    expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull();
+    expect(current.navigation.snapshot().entry.target).toEqual(target);
+  });
+  expect(screen.getByRole("region", { name: "Plugins" })).toBeVisible();
+  expect(current.navigation.snapshot().canGoForward).toBe(false);
+  current.navigation.back();
   await waitFor(() =>
-    expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull(),
+    expect(current.navigation.snapshot().entry.target.kind).not.toBe(
+      "settings",
+    ),
   );
-  expect(current.navigation.snapshot().entry.target).toEqual(beneath);
-  expectSettingsRetired(current);
+  current.navigation.forward();
+  await waitFor(() =>
+    expect(current.navigation.snapshot().entry.target).toEqual(target),
+  );
+  expect(current.navigation.snapshot().canGoForward).toBe(false);
   expect(errors).toEqual([]);
 });

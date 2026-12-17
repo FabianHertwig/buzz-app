@@ -160,6 +160,19 @@ export class ArtifactStorageService extends Service implements ArtifactStorage {
           valid();
           return collection.preferences.update(id, change);
         },
+        updateWithArtifacts(id, inputIds, change) {
+          valid();
+          return collection.preferences.updateWithArtifacts(
+            id,
+            inputIds,
+            (target, inputs) => {
+              valid();
+              const value = change(target, inputs);
+              valid();
+              return value;
+            },
+          );
+        },
       },
       importBatch(batch) {
         valid();

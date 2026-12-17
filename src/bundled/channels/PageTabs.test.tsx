@@ -246,7 +246,7 @@ function fixture(visits?: boolean) {
     origin: "origin",
   };
   const host = {
-    relay: { snapshot: () => connection },
+    relay: { snapshot: () => connection, subscribe: () => () => {} },
     panels: {
       snapshot: () => available,
       subscribe: () => () => {},
@@ -1134,6 +1134,39 @@ it("an embedded reader keeps its own recipient without a workspace tab strip", (
   );
   expect(screen.getByText("Composer addressed to editor")).toBeVisible();
   expect(screen.queryByRole("tablist")).toBeNull();
+});
+
+it("an ordinary embedded thread shows its loading status while connecting", () => {
+  const f = fixture();
+  cleanup();
+  const connection = {
+    ...f.host.relay.snapshot(),
+    status: "connecting" as const,
+  };
+  const host = {
+    ...f.host,
+    relay: { ...f.host.relay, snapshot: () => connection },
+  };
+  vi.useFakeTimers();
+  try {
+    render(
+      <ConversationWorkspace
+        id="embedded"
+        embedded
+        session={f.session}
+        scope="origin:viewer"
+        target={{ channelId: "pending", threadId: "root" }}
+        label="Review"
+        host={host}
+      />,
+    );
+    act(() => vi.advanceTimersByTime(1000));
+    expect(screen.getByRole("status")).toHaveTextContent(/loading thread/i);
+    f.confirmPending();
+    expect(screen.getByText(/thread in pending/)).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("an embedded channel preserves a child target on view and clears it on explicit Reply", () => {

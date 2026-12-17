@@ -92,7 +92,7 @@ function ReaderAttachments({
     session.media(url, size, message.channelId);
   const cards = attachmentCards({
     row: message,
-    attachments: groups.filter(inRail).flat(),
+    attachments: groups.filter((group) => inRail(group, renderers)).flat(),
     reader: true,
     extensions,
     renderers,
@@ -113,7 +113,7 @@ function ReaderAttachments({
       <MessageAttachments
         reader
         row={message}
-        groups={groups.filter((group) => !inRail(group))}
+        groups={groups.filter((group) => !inRail(group, renderers))}
         drawn={drawn}
         session={session}
         extensions={extensions}

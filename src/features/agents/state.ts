@@ -5,10 +5,10 @@
 // Elsewhere, as in a browser, it is this page's localStorage.
 //
 // Storage reads are synchronous, so the app reads every file once before it
-// starts, and then keeps a copy in memory. Each write changes the copy at once
-// and is then saved, in order, to its key's file. Another program's later
-// writes reach this copy only when the app starts again. `read` reads saved
-// state without changing this copy.
+// starts, but those under `UNCOPIED_PREFIXES`, and then keeps a copy in
+// memory. Each write changes the copy at once and is then saved, in order, to
+// its key's file. Another program's later writes reach this copy only when
+// the app starts again. `read` reads saved state without changing this copy.
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { CONFIG_STORAGE_KEY } from "./agent-config";
 import { CATCH_UP_KEY, CATCH_UP_PREFIX } from "./catch-up";
@@ -103,8 +103,24 @@ export function executionStorage(fallback: AgentStore): AgentStore {
   });
 }
 
+/** Session admission's records of single requests: one per admitted turn,
+ * with no end. session-admission.ts reads them only through `read` and saves
+ * them only through `add`, which both reach the files, so the start copy
+ * leaves them out. */
+export const UNCOPIED_PREFIXES = [
+  'buzz.agents.session-admission.v1:["invocation",',
+  'buzz.agents.session-admission.v1:["route",',
+] as const;
+
+const isUncopied = (key: string) =>
+  UNCOPIED_PREFIXES.some((prefix) => key.startsWith(prefix));
+
 type Native = Readonly<{
-  load(key?: string): Promise<Record<string, string>>;
+  /** `key` alone, or else every key but those that start with one of
+   * `skip`. */
+  load(key?: string, skip?: readonly string[]): Promise<Record<string, string>>;
+  /** The saved keys that start with `prefix`, read without the others. */
+  scan?(prefix: string): Promise<Record<string, string>>;
   set(key: string, value: string | null): Promise<void>;
   /** Saves `value` only if no file holds `key`, in one step; resolves with
    * what the file held when one did, else null. */
@@ -112,7 +128,8 @@ type Native = Readonly<{
 }>;
 
 const native: Native = {
-  load: (key) => invoke("app_agent_state_load", { key }),
+  load: (key, skip) => invoke("app_agent_state_load", { key, skip }),
+  scan: (prefix) => invoke("app_agent_state_load", { prefix }),
   set: async (key, value) => {
     await invoke("app_agent_state_set", { key, value });
   },
@@ -126,7 +143,8 @@ export const MOVED_KEY = "buzz.agents.state-moved.v1";
 
 /** Reads agent storage before the app starts. It moves agent state the app
  * kept in localStorage into it. Before the first move finishes, agent keys in
- * localStorage are the newer copy and replace what agent storage has. After
+ * localStorage are the newer copy and replace what agent storage has, but for
+ * the request records `UNCOPIED_PREFIXES` names, whose saved value wins. After
  * it, agent storage is the full copy: agent keys in localStorage come from a
  * start that could not use agent storage and began with none, so they fill
  * in only keys agent storage does not have. Agent keys leave localStorage
@@ -136,7 +154,7 @@ export const MOVED_KEY = "buzz.agents.state-moved.v1";
 export async function loadAgentStorage(
   local: Storage = globalThis.localStorage,
   files: Native | undefined = isTauri() ? native : undefined,
-  timeoutMs = 15_000,
+  timeoutMs = 60_000,
 ): Promise<AgentStore> {
   loaded = undefined;
   recovered = undefined;
@@ -144,7 +162,7 @@ export async function loadAgentStorage(
   let late = false;
   const move = async () => {
     const [items, recovery] = await Promise.all([
-      files.load(),
+      files.load(undefined, UNCOPIED_PREFIXES),
       files === native
         ? invoke<boolean | null>("app_agent_take_page_recovery").catch(
             (error: unknown) => {
@@ -159,12 +177,13 @@ export async function loadAgentStorage(
       files.set,
       files.add,
       async (key) => (await files.load(key))[key] ?? null,
-      async (prefix) =>
-        Object.fromEntries(
-          Object.entries(await files.load()).filter(([key]) =>
-            key.startsWith(prefix),
-          ),
-        ),
+      files.scan ??
+        (async (prefix) =>
+          Object.fromEntries(
+            Object.entries(await files.load()).filter(([key]) =>
+              key.startsWith(prefix),
+            ),
+          )),
     );
     const moved: string[] = [];
     for (let index = 0; index < local.length; index++) {
@@ -176,13 +195,21 @@ export async function loadAgentStorage(
     for (const key of moved) {
       const value = local.getItem(key);
       if (value === null || storage.get(key) === value) continue;
-      if (finished && storage.get(key) !== null) {
-        console.warn(
-          `Agent state ${key} from a start without agent storage was not kept`,
-        );
+      // A saved request record always wins: session admission only adds
+      // them, and the copy does not hold them.
+      if (!finished && !isUncopied(key)) {
+        copies.push(storage.set(key, value));
         continue;
       }
-      copies.push(storage.set(key, value));
+      // `add`, as the copy does not hold every saved key.
+      copies.push(
+        storage.add(key, value).then((kept) => {
+          if (kept !== value)
+            console.warn(
+              `Agent state ${key} from a start without agent storage was not kept`,
+            );
+        }),
+      );
     }
     await Promise.all(copies);
     if (!finished) await storage.set(MOVED_KEY, "1");
