@@ -4,7 +4,7 @@
 /// Bumped when the request format or the set of served items changes.
 /// `just desktop me` installs one helper per protocol, so checkouts on
 /// different protocols each keep a helper that understands them.
-pub const PROTOCOL: u32 = 6;
+pub const PROTOCOL: u32 = 7;
 
 /// Largest value read or written, in either direction.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -129,6 +129,7 @@ pub fn allowed(operation: Operation, service: &str, account: &str) -> bool {
                 operation != Replace
             } else {
                 plain(account, "credential-pairings.v1.")
+                    || plain(account, "credential-pairings.v2-restricted.")
             }
         }
         "xyz.block.buzz.desktop.agents" | "dev.local.buzz.foundation.agents" => {
@@ -228,6 +229,21 @@ mod tests {
                 "xyz.block.buzz.desktop.identity.debug",
                 "credential-pairings.v1.main-1",
             ),
+            (
+                Read,
+                "xyz.block.buzz.desktop.identity.debug",
+                "credential-pairings.v2-restricted.main-1",
+            ),
+            (
+                Replace,
+                "dev.local.buzz.foundation.identity.debug",
+                "credential-pairings.v2-restricted.main",
+            ),
+            (
+                Delete,
+                "xyz.block.buzz.desktop.identity.debug",
+                "credential-pairings.v2-restricted.main-1",
+            ),
             (Replace, "xyz.block.buzz.desktop.agents", "agent-bundle-v1"),
             (Read, "dev.local.buzz.foundation.agents", "agent:abc-def"),
             (
@@ -326,6 +342,16 @@ mod tests {
                 Read,
                 "xyz.block.buzz.desktop.identity",
                 "credential-pairings.v1.main",
+            ),
+            (
+                Read,
+                "xyz.block.buzz.desktop.identity",
+                "credential-pairings.v2-restricted.main",
+            ),
+            (
+                Read,
+                "xyz.block.buzz.desktop.identity.debug",
+                "credential-pairings.v2-restricted.",
             ),
             // The debug key is create-only.
             (Replace, "xyz.block.buzz.desktop.identity.debug", "human"),
