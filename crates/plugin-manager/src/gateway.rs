@@ -37,7 +37,7 @@ pub const FIELDS: [&str; 8] = [
 ];
 /// Context fields a descriptor may leave out. One it doesn't name is never
 /// sent, so a build adds one only once its gateway accepts the header.
-pub const OPTIONAL_FIELDS: [&str; 1] = ["trigger"];
+pub const OPTIONAL_FIELDS: [&str; 2] = ["trigger", "author"];
 const PREFIX_LIMIT: usize = 4;
 /// The stable capability names an upstream may be configured for.
 /// `pi-databricks` is Pi's Databricks provider, apart from `pi`'s base.

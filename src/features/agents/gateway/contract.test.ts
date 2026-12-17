@@ -5,6 +5,7 @@ import {
   identityErrors,
   inferenceBundle,
   type GatewayProfile,
+  TURN_AUTHORS,
   TURN_TRIGGERS,
   turnErrors,
   type TurnContext,
@@ -131,6 +132,8 @@ describe("validators", () => {
     ["a dropped message time", { message_created_at: 1 }],
     ["an unknown trigger", { trigger: "message" }],
     ["a null trigger", { trigger: null }],
+    ["an unknown author", { author: "unknown" }],
+    ["a null author", { author: null }],
   ])("rejects %s", (_name, change) => {
     expect(turnErrors({ ...MESSAGE, ...change })).toBeDefined();
     expect(
@@ -152,6 +155,15 @@ describe("validators", () => {
     for (const trigger of TURN_TRIGGERS)
       expect(turnErrors({ ...MESSAGE, trigger })).toBeUndefined();
     expect(turnErrors(MESSAGE)).toBeUndefined();
+  });
+
+  it("accepts either author, with or without a trigger", () => {
+    for (const author of TURN_AUTHORS) {
+      expect(turnErrors({ ...MESSAGE, author })).toBeUndefined();
+      expect(
+        turnErrors({ ...MESSAGE, trigger: "mention", author }),
+      ).toBeUndefined();
+    }
   });
 });
 
@@ -178,6 +190,30 @@ describe("bundles", () => {
     expect(untriggered.ok && Object.keys(untriggered.value)).toHaveLength(8);
     const discovery = discoveryBundle(TRIGGER_PROFILE, route, VECTOR_BINDING);
     expect(discovery.ok && discovery.value["x-gw-ctx-trigger"]).toBeUndefined();
+  });
+
+  it("send the author after the trigger, only when the profile names its header", () => {
+    const profile: GatewayProfile = {
+      ...TRIGGER_PROFILE,
+      headers: { ...TRIGGER_PROFILE.headers, author: "x-gw-ctx-author" },
+    };
+    const turn: TurnContext = {
+      ...MESSAGE,
+      trigger: "mention",
+      author: "person",
+    };
+    const named = inferenceBundle(profile, VECTOR_BINDING, turn);
+    expect(named.ok && Object.entries(named.value).slice(-2)).toEqual([
+      ["x-gw-ctx-trigger", "mention"],
+      ["x-gw-ctx-author", "person"],
+    ]);
+    const unnamed = inferenceBundle(TRIGGER_PROFILE, VECTOR_BINDING, turn);
+    expect(unnamed.ok && unnamed.value["x-gw-ctx-author"]).toBeUndefined();
+    const unsaid = inferenceBundle(profile, VECTOR_BINDING, {
+      ...MESSAGE,
+      trigger: "mention",
+    });
+    expect(unsaid.ok && Object.keys(unsaid.value)).toHaveLength(9);
   });
 
   it("fit their byte budget with every field at its largest", () => {

@@ -5613,6 +5613,7 @@ export class AgentRunners {
     placement?: MentionPlacement,
   ) {
     return turnContextFor(job.trigger, {
+      owner: agent.owner,
       channelId: job.channelId,
       wake: anchor,
       flat: (channelId) => this.host.flat(agent, channelId),

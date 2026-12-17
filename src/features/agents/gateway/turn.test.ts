@@ -1,11 +1,20 @@
 import { describe, expect, it } from "vitest";
 import type { RelayEvent } from "../../relay/events";
 import type { ConversationWake, Trigger } from "../service";
-import { turnContext, turnContextFor } from "./turn";
+import {
+  type TurnPlace,
+  turnContext,
+  turnContextFor as forOwner,
+} from "./turn";
 
 const CHANNEL = "33333333-3333-4333-8333-333333333333";
 const ROOT = "d".repeat(64);
+const OWNER = "a".repeat(64);
 const NOT_FLAT = () => false;
+/** Turns of an agent whose owner is not the test event's signer, so a
+ * mention or watch of it has no author unless a case says otherwise. */
+const turnContextFor = (trigger: Trigger, place: Omit<TurnPlace, "owner">) =>
+  forOwner(trigger, { owner: OWNER, ...place });
 const event = (tags: string[][] = []): RelayEvent =>
   ({
     id: "c".repeat(64),
@@ -88,6 +97,7 @@ describe("turnContextFor", () => {
       message_id: null,
       thread_id: ROOT,
       trigger: "attention",
+      author: "software",
     });
   });
 
@@ -156,11 +166,13 @@ describe("turnContextFor", () => {
       message_id: null,
       thread_id: ROOT,
       trigger: "attention",
+      author: "software",
     });
     const handoff = { ...wake, type: "plugin", from: {} } as unknown as Trigger;
     expect(turnContextFor(handoff, { flat: NOT_FLAT })).toMatchObject({
       message_id: null,
       trigger: "plugin",
+      author: "software",
     });
     const plugin = {
       ...wake,
@@ -173,6 +185,7 @@ describe("turnContextFor", () => {
       message_id: null,
       thread_id: null,
       trigger: "plugin",
+      author: "software",
     });
   });
 
@@ -220,6 +233,7 @@ describe("turnContextFor", () => {
         message_id: null,
         thread_id: ROOT,
         trigger: trigger.type,
+        ...(trigger.type === "catch-up" ? {} : { author: "software" }),
       });
   });
 
@@ -229,7 +243,28 @@ describe("turnContextFor", () => {
       message_id: null,
       thread_id: null,
       trigger: "timer",
+      author: "software",
     });
+  });
+
+  it("says a person wrote only the owner's own mention, and software only what an agent or workflow signed", () => {
+    const mine = { ...event(), pubkey: OWNER };
+    const author = (trigger: Trigger) =>
+      turnContextFor(trigger, { flat: NOT_FLAT }).author;
+    expect(author({ type: "mention", event: mine })).toBe("person");
+    // Someone else's mention may be a person or a script; a watch hears what
+    // nobody addressed to the agent, even its owner's message.
+    expect(author({ type: "mention", event: event() })).toBeUndefined();
+    expect(
+      author({ type: "watch", event: mine, slug: "watch/w" } as Trigger),
+    ).toBeUndefined();
+    const agent = event([["auth", OWNER, "", "f".repeat(128)]]);
+    const workflow = event([["buzz:workflow", "true"]]);
+    expect(author({ type: "mention", event: agent })).toBe("software");
+    expect(author({ type: "mention", event: workflow })).toBe("software");
+    expect(
+      author({ type: "watch", event: agent, slug: "watch/w" } as Trigger),
+    ).toBe("software");
   });
 
   it("throws rather than describe a delivery inexactly", () => {

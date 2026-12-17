@@ -36,15 +36,19 @@ export const TURN_TRIGGERS = Object.freeze([
   "catch-up",
 ] as const);
 export type TurnTrigger = (typeof TURN_TRIGGERS)[number];
+/** Who wrote what started an agent's turn, said only where Buzz knows it. */
+export const TURN_AUTHORS = Object.freeze(["person", "software"] as const);
+export type TurnAuthor = (typeof TURN_AUTHORS)[number];
 /** Where one native turn happened, the signed event that caused it, if any,
- * and what started it, frozen when it was dispatched. Tool calls,
- * continuations, retries and steering within the turn keep it. A session
- * control (compaction) has no trigger. */
+ * what started it and, where Buzz knows it, who wrote that, frozen when it
+ * was dispatched. Tool calls, continuations, retries and steering within the
+ * turn keep it. A session control (compaction) has no trigger or author. */
 export type TurnContext = Readonly<{
   channel_id: string | null;
   message_id: string | null;
   thread_id: string | null;
   trigger?: TurnTrigger;
+  author?: TurnAuthor;
 }>;
 /** The Buzz product session saved beside a harness session: its UUID and the
  * identity it was minted for. Distinct from every native session id. */
@@ -76,7 +80,10 @@ export type GatewayRole = (typeof GATEWAY_ROLES)[number];
 /** Roles a descriptor may leave out, after the required ones in wire order.
  * A role the descriptor doesn't name is never sent, so a build adds one
  * only once its gateway accepts the header. */
-export const OPTIONAL_GATEWAY_ROLES = Object.freeze(["trigger"] as const);
+export const OPTIONAL_GATEWAY_ROLES = Object.freeze([
+  "trigger",
+  "author",
+] as const);
 export type OptionalGatewayRole = (typeof OPTIONAL_GATEWAY_ROLES)[number];
 /** The build's context header profile: the launcher value, each role's
  * header name and the prefixes reserved to Buzz. Deployed values come only
@@ -116,13 +123,12 @@ export function identityErrors(identity: unknown): string | undefined {
 }
 
 export function turnErrors(turn: unknown): string | undefined {
-  if (
-    !record(turn) ||
-    !exactKeys(turn, "trigger" in turn ? TRIGGERED_TURN_KEYS : TURN_KEYS)
-  )
+  if (!record(turn) || !exactKeys(turn, turnKeys(turn)))
     return "Turn context is malformed";
   if ("trigger" in turn && !TURN_TRIGGERS.some((t) => t === turn.trigger))
     return "The turn's trigger isn't a known trigger type";
+  if ("author" in turn && !TURN_AUTHORS.some((a) => a === turn.author))
+    return "The turn's author isn't person or software";
   const nullable = (value: unknown, valid: (value: unknown) => boolean) =>
     value === null || valid(value);
   if (!nullable(turn.channel_id, isBuzzUuid))
@@ -322,7 +328,10 @@ export function bindingAdmits<Reason extends string>(
 
 const IDENTITY_KEYS = ["agent_pubkey", "community_id", "human_pubkey"];
 const TURN_KEYS = ["channel_id", "message_id", "thread_id"];
-const TRIGGERED_TURN_KEYS = [...TURN_KEYS, "trigger"];
+/** The keys `turn` must have exactly, sorted: the required ones and any
+ * optional ones it sets. */
+const turnKeys = (turn: Record<string, unknown>) =>
+  [...TURN_KEYS, ...["author", "trigger"].filter((key) => key in turn)].sort();
 const BINDING_KEYS = ["client_session_id", "identity", "v"];
 const record = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" &&
@@ -348,6 +357,7 @@ type BundleFields = Readonly<{
   message_id?: string | null;
   thread_id?: string | null;
   trigger?: TurnTrigger;
+  author?: TurnAuthor;
 }>;
 /** The wire form: lowercase names, an omitted header for null, the
  * roles' order, and the whole block within its byte budget. */
@@ -370,6 +380,7 @@ function bundle(
     message_id: fields.message_id,
     thread_id: fields.thread_id,
     trigger: fields.trigger,
+    author: fields.author,
   };
   const headers: Record<string, string> = {};
   let bytes = 0;

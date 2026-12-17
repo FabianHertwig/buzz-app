@@ -33093,6 +33093,8 @@ describe("agent gateway gate", () => {
       message_id: mention.id,
       thread_id: mention.id,
       trigger: "mention",
+      // The owner's own mention.
+      author: "person",
     });
     expect(Object.isFrozen(delivery)).toBe(true);
     expect(Object.isFrozen(delivery?.gateway)).toBe(true);
@@ -33135,6 +33137,7 @@ describe("agent gateway gate", () => {
       message_id: asked.id,
       thread_id: null,
       trigger: "mention",
+      author: "person",
     });
   });
 
@@ -33161,6 +33164,7 @@ describe("agent gateway gate", () => {
       message_id: event("b3").id,
       thread_id: null,
       trigger: "mention",
+      author: "person",
     });
   });
 
@@ -33219,6 +33223,7 @@ describe("agent gateway gate", () => {
         message_id: null,
         thread_id: null,
         trigger: "timer",
+        author: "software",
       });
       expect(Object.isFrozen(delivery?.gateway?.turn)).toBe(true);
     } finally {
@@ -33244,6 +33249,7 @@ describe("agent gateway gate", () => {
         message_id: null,
         thread_id: null,
         trigger: "timer",
+        author: "software",
       });
       expect(f.run).not.toHaveBeenCalled();
     } finally {
