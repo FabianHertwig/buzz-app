@@ -59,6 +59,8 @@ mockIPC(async (command, payload) => {
       key,
     );
   if (command === "relay_verify_signatures")
+    return ((args.claims ?? args.events) as unknown[]).map(() => true);
+  if (command === "relay_verify_events")
     return (args.events as unknown[]).map(() => true);
   if (command !== "relay_http") return undefined;
   const answer = (status: number, value?: unknown) => ({

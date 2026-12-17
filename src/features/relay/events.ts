@@ -74,17 +74,25 @@ export type SignatureVerifier = (
   signal?: AbortSignal,
 ) => Promise<readonly boolean[]>;
 
+/** Checks both NIP-01 SHA-256 `id` derivation and BIP-340 signature off the main thread. */
+export type FullEventVerifier = (
+  events: readonly Readonly<Event>[],
+  signal?: AbortSignal,
+) => Promise<readonly boolean[]>;
+
 export const SIGNATURE_CHECK_TIMEOUT_MS = 15_000;
 
 /** One owner's bounded proof memo (an HTTP connection, or a live subscription
  * across its reconnects), not an event/result cache. Only a matching content
  * hash AND exact signature can reuse a successful verification. Retains no
  * payload, authorization, freshness or caller-supplied proof symbols.
- * `prepare` does the synchronous wire/hash checks per event and `settle` sends
- * the memo misses to the host's `SignatureVerifier` in one call. */
+ * `prepare` does the synchronous wire checks (plus local SHA-256 when no full
+ * native event verifier is supplied) and `settle` sends the memo misses to the
+ * host verifier in one call. */
 export function createEventVerifier(
   signatures: SignatureVerifier,
   entries = 8192,
+  verifyEvents?: FullEventVerifier,
 ): EventVerifier {
   // Idle sessions periodically re-read the same events. An LRU smaller than that
   // working set misses on every in-order re-read, so keep it well above it.
@@ -95,9 +103,10 @@ export function createEventVerifier(
     if (event.kind < 20000 || event.kind >= 30000)
       proofs.set(event.id, event.sig, 192); // fixed ASCII id (64) + signature (128)
   };
+  const offloadsHash = verifyEvents !== undefined;
   const prepare = (value: unknown): PreparedEvent => {
     const event = wireEvent(value);
-    if (getEventHash(event) !== event.id) throw invalidEvent();
+    if (!offloadsHash && getEventHash(event) !== event.id) throw invalidEvent();
     return event as PreparedEvent;
   };
   const settle = async (
@@ -105,12 +114,23 @@ export function createEventVerifier(
     signal?: AbortSignal,
   ): Promise<(RelayEvent | undefined)[]> => {
     signal?.throwIfAborted();
-    const pending = events.filter((event) => !proven(event));
+    const pending: PreparedEvent[] = [];
+    const invalidHits = new Set<PreparedEvent>();
+    for (const event of events) {
+      if (proven(event)) {
+        if (offloadsHash && getEventHash(event) !== event.id)
+          invalidHits.add(event);
+      } else {
+        pending.push(event);
+      }
+    }
     const valid = pending.length
-      ? await signatures(
-          pending.map(({ id, pubkey, sig }) => ({ id, pubkey, sig })),
-          signal,
-        )
+      ? verifyEvents
+        ? await verifyEvents(pending, signal)
+        : await signatures(
+            pending.map(({ id, pubkey, sig }) => ({ id, pubkey, sig })),
+            signal,
+          )
       : [];
     signal?.throwIfAborted();
     if (valid.length !== pending.length) throw invalidEvent();
@@ -118,27 +138,39 @@ export function createEventVerifier(
       pending.filter((_, index) => valid[index] !== true),
     );
     return events.map((event) => {
-      if (rejected.has(event)) return undefined;
+      if (rejected.has(event) || invalidHits.has(event)) return undefined;
       remember(event);
       event[verifiedSymbol] = true;
       return admit(event as VerifiedEvent);
     });
   };
-  return { prepare, settle };
+  const admitVerified = (events: readonly PreparedEvent[]): RelayEvent[] =>
+    events.map((event) => {
+      if (offloadsHash && getEventHash(event) !== event.id)
+        throw invalidEvent();
+      remember(event);
+      event[verifiedSymbol] = true;
+      return admit(event as VerifiedEvent);
+    });
+  return { offloadsHash, prepare, settle, admitVerified };
 }
 
 declare const prepared: unique symbol;
-/** A well-formed wire copy whose id matches its hash; its signature is unchecked.
- * Only `EventVerifier.prepare` produces one. */
+/** A well-formed wire copy whose id matches its hash (or is deferred to native
+ * full-event verification); its signature is unchecked. Only `EventVerifier.prepare` produces one. */
 export type PreparedEvent = Event & { readonly [prepared]: true };
 
 export type EventVerifier = Readonly<{
+  readonly offloadsHash: boolean;
   prepare(value: unknown): PreparedEvent;
   /** One result per input; invalid signatures have no proof. Host failures reject. */
   settle(
     events: readonly PreparedEvent[],
     signal?: AbortSignal,
   ): Promise<(RelayEvent | undefined)[]>;
+  /** Admits events whose BIP-340 signature was already checked by the same-origin
+   * local host after verifying wire shape and NIP-01 SHA-256 ID locally. */
+  admitVerified(events: readonly PreparedEvent[]): RelayEvent[];
 }>;
 
 const invalidEvent = () =>

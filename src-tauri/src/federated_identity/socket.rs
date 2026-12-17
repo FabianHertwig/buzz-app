@@ -1,7 +1,7 @@
 //! Only upgrade/frame transport. The renderer retains subscriptions and reconnects.
 use super::{config::canonical_relay, FederatedIdentity};
 use crate::identity::IdentityHost;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -40,6 +40,9 @@ impl Sockets {
 pub(crate) enum SocketEvent {
     Text {
         data: String,
+    },
+    TextBatch {
+        frames: Vec<String>,
     },
     /// The relay's close code and reason, when it sent a close frame.
     Closed {
@@ -160,8 +163,33 @@ pub(crate) async fn relay_socket_connect(
                             }
                             match frame {
                                 Some(Ok(Message::Text(data))) => {
-                                    refused = missing_evidence(unsigned, &data);
-                                    if refused.is_some() || on_event.send(SocketEvent::Text {data:data.to_string()}).is_err() { break; }
+                                    let (event, pongs, batch_stop) = collect_text_batch(&mut socket, data.to_string(), unsigned).await.into_event();
+                                    if let Some(assertion) = &assertion {
+                                        if host.admit_assertion(&identity, assertion).await.is_err() { break; }
+                                    }
+                                    if let Some(event) = event {
+                                        if on_event.send(event).is_err() { break; }
+                                    }
+                                    let mut pong_failed = false;
+                                    for payload in pongs {
+                                        if socket.send(Message::Pong(payload)).await.is_err() {
+                                            pong_failed = true;
+                                            break;
+                                        }
+                                    }
+                                    if pong_failed { break; }
+                                    match batch_stop {
+                                        None => {}
+                                        Some(BatchStop::Refused(reason)) => {
+                                            refused = Some(reason);
+                                            break;
+                                        }
+                                        Some(BatchStop::Closed(frame)) => {
+                                            closing = frame;
+                                            break;
+                                        }
+                                        Some(BatchStop::Ended) => break,
+                                    }
                                 },
                                 Some(Ok(Message::Ping(data))) => { if socket.send(Message::Pong(data)).await.is_err() { break; } },
                                 Some(Ok(Message::Pong(_))) => {},
@@ -295,6 +323,135 @@ type Upgraded = (
     Option<&'static str>,
     CancellationToken,
 );
+
+const MAX_TEXT_BATCH_FRAMES: usize = 64;
+const MAX_TEXT_BATCH_BYTES: usize = 1024 * 1024;
+const TEXT_BATCH_WINDOW: Duration = Duration::from_millis(2);
+
+fn is_event_frame(data: &str) -> bool {
+    let rest = data.trim_start();
+    let Some(rest) = rest.strip_prefix('[') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let Some(rest) = rest.strip_prefix("\"EVENT\"") else {
+        return false;
+    };
+    rest.trim_start().starts_with(',')
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BatchStop {
+    Refused(&'static str),
+    Closed(Option<(u16, String)>),
+    Ended,
+}
+
+struct CollectedBatch {
+    frames: Vec<String>,
+    pongs: Vec<bytes::Bytes>,
+    stop: Option<BatchStop>,
+}
+
+impl CollectedBatch {
+    fn into_event(mut self) -> (Option<SocketEvent>, Vec<bytes::Bytes>, Option<BatchStop>) {
+        let event = match self.frames.len() {
+            0 => None,
+            1 => Some(SocketEvent::Text {
+                data: self.frames.pop().unwrap(),
+            }),
+            _ => Some(SocketEvent::TextBatch {
+                frames: self.frames,
+            }),
+        };
+        (event, self.pongs, self.stop)
+    }
+}
+
+async fn collect_text_batch<S, E>(
+    socket: &mut S,
+    first: String,
+    unsigned: Option<&'static str>,
+) -> CollectedBatch
+where
+    S: futures_util::Stream<Item = Result<Message, E>> + Unpin,
+{
+    let mut frames = Vec::new();
+    let mut pongs = Vec::new();
+    let mut stop = None;
+    if let Some(reason) = missing_evidence(unsigned, &first) {
+        return CollectedBatch {
+            frames,
+            pongs,
+            stop: Some(BatchStop::Refused(reason)),
+        };
+    }
+    let mut bytes = first.len();
+    let coalesce = is_event_frame(&first);
+    frames.push(first);
+    if !coalesce {
+        return CollectedBatch {
+            frames,
+            pongs,
+            stop,
+        };
+    }
+    let mut deadline: Option<tokio::time::Instant> = None;
+    while frames.len() < MAX_TEXT_BATCH_FRAMES && bytes < MAX_TEXT_BATCH_BYTES {
+        let next = match socket.next().now_or_never() {
+            Some(item) => item,
+            None => {
+                // Flush an isolated frame immediately so interactive single
+                // messages incur zero coalescing delay; only wait briefly once
+                // an active burst is already observed.
+                if frames.len() < 2 {
+                    break;
+                }
+                let until = *deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + TEXT_BATCH_WINDOW);
+                match tokio::time::timeout_at(until, socket.next()).await {
+                    Ok(item) => item,
+                    Err(_) => break,
+                }
+            }
+        };
+        match next {
+            Some(Ok(Message::Text(data))) => {
+                let text = data.to_string();
+                if let Some(reason) = missing_evidence(unsigned, &text) {
+                    stop = Some(BatchStop::Refused(reason));
+                    break;
+                }
+                let keep_going = is_event_frame(&text);
+                bytes += text.len();
+                frames.push(text);
+                if !keep_going {
+                    break;
+                }
+            }
+            Some(Ok(Message::Ping(payload))) => {
+                pongs.push(payload);
+            }
+            Some(Ok(Message::Pong(_))) => {}
+            Some(Ok(Message::Close(frame))) => {
+                stop =
+                    Some(BatchStop::Closed(frame.map(|frame| {
+                        (u16::from(frame.code), frame.reason.to_string())
+                    })));
+                break;
+            }
+            _ => {
+                stop = Some(BatchStop::Ended);
+                break;
+            }
+        }
+    }
+    CollectedBatch {
+        frames,
+        pongs,
+        stop,
+    }
+}
 
 /// NIP-FI's missing-evidence Nostr text: a denial after the upgrade.
 const MISSING_EVIDENCE: &str = "auth-required: authentication required";
@@ -660,5 +817,150 @@ mod tests {
             Some("Federated sign-in is required")
         );
         community.assert_uncarried(&server.heads().await[0]);
+    }
+
+    #[tokio::test]
+    async fn text_batching_flushes_single_frames_immediately_and_preserves_burst_order() {
+        struct PendingAfter<I>(I);
+        impl<I: Iterator<Item = Result<Message, ()>> + Unpin> futures_util::Stream for PendingAfter<I> {
+            type Item = Result<Message, ()>;
+            fn poll_next(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                match self.0.next() {
+                    Some(item) => std::task::Poll::Ready(Some(item)),
+                    None => std::task::Poll::Pending,
+                }
+            }
+        }
+
+        // Single EVENT on an idle socket flushes immediately without waiting for the batch window.
+        let mut idle = PendingAfter(std::iter::empty::<Result<Message, ()>>());
+        let started = std::time::Instant::now();
+        let (event, pongs, stop) =
+            collect_text_batch(&mut idle, r#"["EVENT","s",{"id":"1"}]"#.into(), None)
+                .await
+                .into_event();
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert!(pongs.is_empty());
+        assert_eq!(stop, None);
+        assert!(matches!(
+            event,
+            Some(SocketEvent::Text { data }) if data == r#"["EVENT","s",{"id":"1"}]"#
+        ));
+
+        // Ready burst of 100 EVENT frames splits at MAX_TEXT_BATCH_FRAMES (64, then 36) in exact FIFO order.
+        let total = 100;
+        let expected: Vec<String> = (0..total)
+            .map(|i| format!(r#"["EVENT","s",{{"seq":{i}}}]"#))
+            .collect();
+        let mut stream = futures_util::stream::iter(
+            expected
+                .iter()
+                .skip(1)
+                .cloned()
+                .map(|text| Ok::<Message, ()>(Message::Text(text.into()))),
+        );
+        let (first_batch, _, stop1) = collect_text_batch(&mut stream, expected[0].clone(), None)
+            .await
+            .into_event();
+        assert_eq!(stop1, None);
+        let first_frames = match first_batch {
+            Some(SocketEvent::TextBatch { frames }) => frames,
+            _ => panic!("expected TextBatch for first 64 frames"),
+        };
+        assert_eq!(first_frames.len(), MAX_TEXT_BATCH_FRAMES);
+
+        let next_first = match stream.next().await {
+            Some(Ok(Message::Text(text))) => text.to_string(),
+            _ => panic!("expected frame 64"),
+        };
+        let (second_batch, _, stop2) = collect_text_batch(&mut stream, next_first, None)
+            .await
+            .into_event();
+        assert_eq!(stop2, Some(BatchStop::Ended));
+        let second_frames = match second_batch {
+            Some(SocketEvent::TextBatch { frames }) => frames,
+            _ => panic!("expected TextBatch for remaining 36 frames"),
+        };
+        assert_eq!(second_frames.len(), total - MAX_TEXT_BATCH_FRAMES);
+        let mut combined = first_frames;
+        combined.extend(second_frames);
+        assert_eq!(combined, expected);
+
+        // EOSE terminates the current batch immediately while keeping FIFO order; trailing frames wait for next batch.
+        let mut with_eose = futures_util::stream::iter([
+            Ok::<Message, ()>(Message::Text(r#"["EVENT","s",{"seq":2}]"#.into())),
+            Ok(Message::Text(r#"["EOSE","s"]"#.into())),
+            Ok(Message::Text(r#"["EVENT","s",{"seq":3}]"#.into())),
+        ]);
+        let (eose_batch, _, stop) =
+            collect_text_batch(&mut with_eose, r#"["EVENT","s",{"seq":1}]"#.into(), None)
+                .await
+                .into_event();
+        assert_eq!(stop, None);
+        assert!(matches!(
+            eose_batch,
+            Some(SocketEvent::TextBatch { frames }) if frames == vec![
+                r#"["EVENT","s",{"seq":1}]"#,
+                r#"["EVENT","s",{"seq":2}]"#,
+                r#"["EOSE","s"]"#,
+            ]
+        ));
+        let trailing = match with_eose.next().await {
+            Some(Ok(Message::Text(text))) => text.to_string(),
+            _ => panic!("expected trailing frame after EOSE"),
+        };
+        assert_eq!(trailing, r#"["EVENT","s",{"seq":3}]"#);
+
+        // Ping and Close mid-burst preserve prior frames, capture pong payload, and surface Close.
+        let mut with_ping_close = futures_util::stream::iter([
+            Ok::<Message, ()>(Message::Ping(bytes::Bytes::from_static(b"hi"))),
+            Ok(Message::Text(r#"["EVENT","s",{"seq":2}]"#.into())),
+            Ok(Message::Close(Some(
+                tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                    code:
+                        tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+                    reason: "bye".into(),
+                },
+            ))),
+        ]);
+        let (closed_batch, pongs, stop) = collect_text_batch(
+            &mut with_ping_close,
+            r#"["EVENT","s",{"seq":1}]"#.into(),
+            None,
+        )
+        .await
+        .into_event();
+        assert_eq!(pongs, vec![bytes::Bytes::from_static(b"hi")]);
+        assert_eq!(stop, Some(BatchStop::Closed(Some((1000, "bye".into())))));
+        assert!(matches!(
+            closed_batch,
+            Some(SocketEvent::TextBatch { frames }) if frames == vec![
+                r#"["EVENT","s",{"seq":1}]"#,
+                r#"["EVENT","s",{"seq":2}]"#,
+            ]
+        ));
+
+        // Missing-evidence refusal mid-burst stops without delivering the refusal frame.
+        let mut with_refusal = futures_util::stream::iter([Ok::<Message, ()>(Message::Text(
+            r#"["NOTICE","auth-required: authentication required"]"#.into(),
+        ))]);
+        let (refused_batch, _, stop) = collect_text_batch(
+            &mut with_refusal,
+            r#"["EVENT","s",{"seq":1}]"#.into(),
+            Some("Federated sign-in is required"),
+        )
+        .await
+        .into_event();
+        assert_eq!(
+            stop,
+            Some(BatchStop::Refused("Federated sign-in is required"))
+        );
+        assert!(matches!(
+            refused_batch,
+            Some(SocketEvent::Text { data }) if data == r#"["EVENT","s",{"seq":1}]"#
+        ));
     }
 }

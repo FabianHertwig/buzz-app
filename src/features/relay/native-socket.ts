@@ -22,6 +22,7 @@ export class NativeSocket implements LiveSocket {
     try {
       const onEvent = new Channel<
         | { type: "text"; data: string }
+        | { type: "text-batch"; frames: string[] }
         | { type: "closed"; code: number | null; reason: string | null }
         // A refusal after the upgrade, ending the socket like its 401 would.
         | { type: "refused"; reason: string }
@@ -31,7 +32,12 @@ export class NativeSocket implements LiveSocket {
         if (this.closed) return;
         if (event.type === "text")
           this.onmessage?.(new MessageEvent("message", { data: event.data }));
-        else if (event.type === "refused") this.refuse(event.reason);
+        else if (event.type === "text-batch") {
+          for (const data of event.frames) {
+            if (this.closed) return;
+            this.onmessage?.(new MessageEvent("message", { data }));
+          }
+        } else if (event.type === "refused") this.refuse(event.reason);
         else if (event.type === "renew")
           this.finish(undefined, undefined, true);
         else this.finish(event.code ?? undefined, event.reason ?? undefined);

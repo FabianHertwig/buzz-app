@@ -23,6 +23,7 @@ import {
   liveGlobal,
   liveContinuous,
   type LiveCallbacks,
+  type LiveProvenance,
   type LiveSnapshot,
   type LiveRoute,
   type LiveSubscription,
@@ -248,6 +249,8 @@ export function subscribeBrokerTraffic(
         if (identity !== null && !/^[0-9a-f]{32}$/.test(identity))
           throw new Error("Invalid live broker control identity");
         streamId = identity ?? undefined;
+        const brokerVerified =
+          response.headers.get("x-buzz-live-verified") === "1";
         opened = Date.now();
         if (startingInterests !== interestRevision) sendInterests();
         if (startingPriority !== JSON.stringify(priority)) sendPriority();
@@ -260,7 +263,9 @@ export function subscribeBrokerTraffic(
         const decoder = new TextDecoder();
         let buffer = "";
         type IncomingFrame = { kind: string; data: unknown; bytes: number };
+        const spent: IncomingFrame = { kind: "", data: undefined, bytes: 0 };
         const incoming: IncomingFrame[] = [];
+        let head = 0;
         let incomingBytes = 0;
         let draining = false;
         let drainPromise: Promise<void> | undefined;
@@ -480,17 +485,29 @@ export function subscribeBrokerTraffic(
               callbacks.denied(id, (data as { reason: string }).reason);
           }
         };
+        const provenanceKey = (provenance: LiveProvenance) =>
+          `${provenance.phase}|${provenance.channelId ?? ""}|${provenance.sourceChannels?.join(",") ?? ""}`;
         const drain = async () => {
           let yielded = false;
           try {
-            while (valid() && incoming.length) {
+            while (valid() && incoming.length > head) {
               if (yielded) {
                 await yieldToHost();
                 if (!valid()) return;
               }
               yielded = true;
-              const batch = incoming.splice(0, VERIFY_BATCH_SIZE);
-              for (const frame of batch) incomingBytes -= frame.bytes;
+              const end = Math.min(head + VERIFY_BATCH_SIZE, incoming.length);
+              const batch = incoming.slice(head, end);
+              for (let index = head; index < end; index++) {
+                const entry = incoming[index];
+                if (entry) incomingBytes -= entry.bytes;
+                incoming[index] = spent;
+              }
+              head = end;
+              if (head > 1024 && head * 2 > incoming.length) {
+                incoming.splice(0, head);
+                head = 0;
+              }
               const prepared = new Map<IncomingFrame, PreparedEvent>();
               const prepareErrors = new Map<IncomingFrame, unknown>();
               for (const frame of batch) {
@@ -533,25 +550,86 @@ export function subscribeBrokerTraffic(
               }
               const events = new Map<IncomingFrame, RelayEvent | undefined>();
               if (prepared.size) {
-                const checked = await verify.settle(
-                  [...prepared.values()],
-                  owned.signal,
-                );
+                const values = [...prepared.values()];
+                const checked = brokerVerified
+                  ? verify.admitVerified(values)
+                  : await verify.settle(values, owned.signal);
                 if (!valid()) return;
                 let index = 0;
                 for (const frame of prepared.keys())
                   events.set(frame, checked[index++]);
               }
+              let pendingEvents: RelayEvent[] = [];
+              let pendingProvenance: LiveProvenance | undefined;
+              let pendingKey: string | undefined;
+              const flushPending = () => {
+                if (!pendingEvents.length) return;
+                const delivered = pendingEvents;
+                const deliveredProvenance = pendingProvenance;
+                pendingEvents = [];
+                pendingProvenance = undefined;
+                pendingKey = undefined;
+                if (deliveredProvenance)
+                  callbacks.receive(delivered, deliveredProvenance);
+                else callbacks.receive(delivered);
+              };
               for (const frame of batch) {
                 if (!valid()) return;
-                if (prepareErrors.has(frame)) throw prepareErrors.get(frame);
-                deliverFrame(
-                  frame.kind,
-                  frame.data,
-                  events.get(frame),
-                  prepared.has(frame),
-                );
+                if (prepareErrors.has(frame)) {
+                  flushPending();
+                  throw prepareErrors.get(frame);
+                }
+                if (frame.kind === "message") {
+                  const verified = events.get(frame);
+                  if (!verified) {
+                    flushPending();
+                    throw new Error(
+                      "Relay supplied a malformed or invalidly signed event",
+                    );
+                  }
+                  if (pendingKey !== "message") {
+                    flushPending();
+                    if (!valid()) return;
+                    pendingKey = "message";
+                  }
+                  pendingEvents.push(verified);
+                } else if (frame.kind === "traffic") {
+                  const { provenance, revision, scopes } = parseTraffic(
+                    frame.data,
+                  );
+                  if (
+                    prepared.has(frame) &&
+                    scopes.every((id) => currentChannel(id, revision))
+                  ) {
+                    const verified = events.get(frame);
+                    if (!verified) {
+                      flushPending();
+                      throw new Error(
+                        "Relay supplied a malformed or invalidly signed event",
+                      );
+                    }
+                    const key = provenanceKey(provenance);
+                    if (pendingKey !== key) {
+                      flushPending();
+                      if (!valid()) return;
+                      pendingKey = key;
+                      pendingProvenance = provenance;
+                    }
+                    pendingEvents.push(verified);
+                  }
+                } else {
+                  flushPending();
+                  if (!valid()) return;
+                  deliverFrame(
+                    frame.kind,
+                    frame.data,
+                    events.get(frame),
+                    prepared.has(frame),
+                  );
+                }
               }
+              if (!valid()) return;
+              flushPending();
             }
           } catch (error) {
             if (valid()) failDrain(error);
@@ -618,7 +696,7 @@ export function subscribeBrokerTraffic(
               owned.signal.throwIfAborted();
               const bytes = rawText.length * 2;
               if (
-                incoming.length >= VERIFY_QUEUE_FRAMES ||
+                incoming.length - head >= VERIFY_QUEUE_FRAMES ||
                 incomingBytes + bytes > VERIFY_QUEUE_BYTES
               )
                 throw new Error("Live event verification backlog exceeded");
@@ -637,6 +715,7 @@ export function subscribeBrokerTraffic(
         } finally {
           ended = true;
           incoming.length = 0;
+          head = 0;
           incomingBytes = 0;
           await reader.cancel().catch(() => {});
           reader.releaseLock();

@@ -114,6 +114,7 @@ import {
   eventDto,
   SIGNATURE_CHECK_TIMEOUT_MS,
   type EventVerifier,
+  type FullEventVerifier,
   type ReadFilter,
   type RelayEvent,
   type SignatureVerifier,
@@ -389,6 +390,8 @@ export interface Signer {
   media?(url: string, channel?: string | null, original?: string): string;
   /** Hosts check incoming BIP-340 signatures off the main thread. */
   verifySignatures: SignatureVerifier;
+  /** Optional native full-event verifier checking NIP-01 SHA-256 ID and BIP-340 signature in parallel. */
+  verifyEvents?: FullEventVerifier;
 }
 
 /** The host's explicit HTTP base wins; otherwise translate the ws(s) relay URL's scheme. */
@@ -425,17 +428,18 @@ export async function parseEvents(
       "invalid-response",
       "Relay response is not an event array",
     );
-  // Hashing and shape validation are CPU work too. Yield between small batches so
+  // Hashing and shape validation are CPU work too. Yield between batches so
   // speculative head/profile responses cannot monopolize input and rendering; the
-  // host verifies uncached BIP-340 signatures off the main thread in `settle`.
+  // host verifies uncached events off the main thread in `settle`.
+  const sliceSize = verify.offloadsHash ? 256 : 64;
   const prepared = [];
-  for (let index = 0; index < raw.length; index += 12) {
+  for (let index = 0; index < raw.length; index += sliceSize) {
     if (signal?.aborted) throw new DOMException("Read cancelled", "AbortError");
     const started = performance.now();
-    const batch = raw.slice(index, index + 12).map(verify.prepare);
+    const batch = raw.slice(index, index + sliceSize).map(verify.prepare);
     clientMetrics.cpu("verify.read", performance.now() - started, batch.length);
     prepared.push(...batch);
-    if (index + 12 < raw.length) await yieldToHost();
+    if (index + sliceSize < raw.length) await yieldToHost();
   }
   const events = await verify.settle(prepared, signal);
   if (signal?.aborted) throw new DOMException("Read cancelled", "AbortError");
@@ -1346,6 +1350,7 @@ export async function connectBrokerTransport(
                 session.viewer as string,
                 session.readStateCommunity as string,
                 signal,
+                verify,
               );
             });
           },
@@ -1762,7 +1767,11 @@ export async function connectSignedTransport(
   const viewer = await signer.getPublicKey();
   const principal = () => signedAdmissions(httpOrigin, viewer);
   const profiling = createRelayProfiler();
-  const verify = createEventVerifier(signer.verifySignatures);
+  const verify = createEventVerifier(
+    signer.verifySignatures,
+    undefined,
+    signer.verifyEvents,
+  );
   const presence = presenceObservation();
   const upload = signer.upload?.bind(signer);
   return {
@@ -1829,6 +1838,7 @@ export async function connectSignedTransport(
           undefined,
           undefined,
           liveLag,
+          signer.verifyEvents,
         );
       } catch (error) {
         owner.streams--;

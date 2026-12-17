@@ -5396,6 +5396,147 @@ async fn native_signature_checks_reject_tampered_and_malformed_claims() {
 }
 
 #[tokio::test]
+async fn parallel_native_signature_and_event_verification_preserve_order_and_reject_tampering() {
+    use nostr::event::{EventBuilder, FinalizeEvent, Kind, Tag};
+    use nostr::key::Keys;
+
+    let keys = Keys::generate();
+    let tricky_contents = [
+        "plain ascii",
+        "quotes \" and backslash \\ and newline \n and tab \t and cr \r",
+        "controls \x00 \x08 \x0c \x1f",
+        "unicode café 日本語 🚀",
+    ];
+    let mut events = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..96usize {
+        let content = tricky_contents[i % tricky_contents.len()];
+        let signed = EventBuilder::new(Kind::Custom(9), content)
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_000 + i as u64))
+            .tags([
+                Tag::parse(["h", &format!("channel-{}", i % 4)]).unwrap(),
+                Tag::parse(["t", "tag\"\\\n"]).unwrap(),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let value = serde_json::to_value(&signed).unwrap();
+        let mut claim: EventClaim = serde_json::from_value(value).unwrap();
+        let valid = match i % 7 {
+            1 => {
+                claim.content.push('!');
+                false
+            }
+            2 => {
+                claim.tags.push(vec!["x".into(), "tampered".into()]);
+                false
+            }
+            3 => {
+                claim.sig = "0".repeat(128);
+                false
+            }
+            4 => {
+                claim.id = claim.id.to_ascii_uppercase();
+                false
+            }
+            5 => {
+                claim.created_at += 1;
+                false
+            }
+            _ => true,
+        };
+        events.push(claim);
+        expected.push(valid);
+    }
+
+    let sig_claims: Vec<SignatureClaim> = events
+        .iter()
+        .map(|event| SignatureClaim {
+            id: event.id.clone(),
+            pubkey: event.pubkey.clone(),
+            sig: event.sig.clone(),
+        })
+        .collect();
+    let sig_results = relay_verify_signatures(sig_claims).await.unwrap();
+    // Signature-only checks accept valid (id, pubkey, sig) even when content/tags/created_at changed.
+    let expected_sigs: Vec<bool> = (0..96).map(|i| i % 7 != 3).collect();
+    assert_eq!(sig_results, expected_sigs);
+
+    let event_results = relay_verify_events(events).await.unwrap();
+    assert_eq!(event_results, expected);
+}
+
+#[test]
+#[ignore = "benchmark: run with cargo test --release bench_parallel_native_verification -- --ignored --nocapture"]
+fn bench_parallel_native_verification() {
+    use nostr::event::{EventBuilder, FinalizeEvent, Kind, Tag};
+    use nostr::key::Keys;
+
+    let keys = Keys::generate();
+    let cores = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    for count in [512usize, 4096usize] {
+        let events: Vec<EventClaim> = (0..count)
+            .map(|i| {
+                let signed = EventBuilder::new(
+                    Kind::Custom(9),
+                    format!("benchmark message payload #{i} with some realistic chat content"),
+                )
+                .custom_created_at(nostr::types::Timestamp::from(1_700_000_000 + i as u64))
+                .tags([
+                    Tag::parse(["h", &format!("channel-{}", i % 8)]).unwrap(),
+                    Tag::parse(["p", &keys.public_key().to_hex()]).unwrap(),
+                ])
+                .finalize(&keys)
+                .unwrap();
+                serde_json::from_value(serde_json::to_value(&signed).unwrap()).unwrap()
+            })
+            .collect();
+        let sig_claims: Vec<SignatureClaim> = events
+            .iter()
+            .map(|e| SignatureClaim {
+                id: e.id.clone(),
+                pubkey: e.pubkey.clone(),
+                sig: e.sig.clone(),
+            })
+            .collect();
+
+        // Warmup
+        assert!(verify_parallel(&events[..16], verify_event_claim)
+            .iter()
+            .all(|v| *v));
+
+        let t0 = Instant::now();
+        let serial_events: Vec<bool> = events.iter().map(verify_event_claim).collect();
+        let serial_event_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(serial_events.iter().all(|v| *v));
+
+        let t1 = Instant::now();
+        let parallel_events = verify_parallel(&events, verify_event_claim);
+        let parallel_event_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(parallel_events, serial_events);
+
+        let t2 = Instant::now();
+        let serial_sigs: Vec<bool> = sig_claims.iter().map(signs).collect();
+        let serial_sig_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        assert!(serial_sigs.iter().all(|v| *v));
+
+        let t3 = Instant::now();
+        let parallel_sigs = verify_parallel(&sig_claims, signs);
+        let parallel_sig_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(parallel_sigs, serial_sigs);
+
+        eprintln!(
+            "[RUST BENCH cores={cores} N={count}] full(SHA256+BIP340): serial={serial_event_ms:.2}ms ({:.0} ev/s) parallel={parallel_event_ms:.2}ms ({:.0} ev/s) speedup={:.2}x | sig-only(BIP340): serial={serial_sig_ms:.2}ms parallel={parallel_sig_ms:.2}ms speedup={:.2}x",
+            count as f64 / (serial_event_ms / 1000.0),
+            count as f64 / (parallel_event_ms / 1000.0),
+            serial_event_ms / parallel_event_ms,
+            serial_sig_ms / parallel_sig_ms,
+        );
+    }
+}
+
+#[tokio::test]
 async fn finished_native_reads_release_their_cancel_slot() {
     // More completed reads than the registry holds, some failing: each frees its id.
     for read in 0..100 {

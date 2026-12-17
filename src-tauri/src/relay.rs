@@ -578,6 +578,48 @@ async fn admit_app_data(
     Ok(())
 }
 
+const PARALLEL_VERIFY_MIN: usize = 16;
+const MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
+
+fn verify_parallel<T: Sync, F: Fn(&T) -> bool + Sync>(items: &[T], check: F) -> Vec<bool> {
+    let len = items.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let cores = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    if len < PARALLEL_VERIFY_MIN || cores <= 1 {
+        return items.iter().map(&check).collect();
+    }
+    let workers = cores.min(len.div_ceil(PARALLEL_VERIFY_MIN / 2));
+    if workers <= 1 {
+        return items.iter().map(&check).collect();
+    }
+    let chunk_size = len.div_ceil(workers);
+    let mut results = vec![false; len];
+    let mut input_chunks = items.chunks(chunk_size);
+    let mut output_chunks = results.chunks_mut(chunk_size);
+    let first_in = input_chunks.next();
+    let first_out = output_chunks.next();
+    std::thread::scope(|scope| {
+        for (input_chunk, output_chunk) in input_chunks.zip(output_chunks) {
+            let check = &check;
+            scope.spawn(move || {
+                for (item, slot) in input_chunk.iter().zip(output_chunk.iter_mut()) {
+                    *slot = check(item);
+                }
+            });
+        }
+        if let (Some(input_chunk), Some(output_chunk)) = (first_in, first_out) {
+            for (item, slot) in input_chunk.iter().zip(output_chunk.iter_mut()) {
+                *slot = check(item);
+            }
+        }
+    });
+    results
+}
+
 /// An incoming event's signature claim: the webview checks shape and that `id`
 /// hashes the event, then asks libsecp256k1 whether `sig` signs `id` for `pubkey`.
 #[derive(serde::Deserialize)]
@@ -590,7 +632,7 @@ pub(crate) struct SignatureClaim {
 /// BIP-340 checks off the webview's main thread; one result per claim, in order.
 #[tauri::command]
 pub(crate) async fn relay_verify_signatures(claims: Vec<SignatureClaim>) -> Result<Vec<bool>> {
-    tauri::async_runtime::spawn_blocking(move || claims.iter().map(signs).collect())
+    tauri::async_runtime::spawn_blocking(move || verify_parallel(&claims, signs))
         .await
         .map_err(|_| "Signature verification could not complete".into())
 }
@@ -604,6 +646,87 @@ fn signs(claim: &SignatureClaim) -> bool {
         return false;
     };
     sig.verify(id.as_bytes(), &pubkey).is_ok()
+}
+
+/// Full NIP-01 wire event verified off the main thread (SHA-256 ID + BIP-340 signature).
+#[derive(serde::Deserialize)]
+pub(crate) struct EventClaim {
+    id: String,
+    pubkey: String,
+    created_at: u64,
+    kind: u16,
+    tags: Vec<Vec<String>>,
+    content: String,
+    sig: String,
+}
+
+struct HashWriter(Sha256);
+
+impl std::io::Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hex_sig(value: &str) -> bool {
+    value.len() == 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn verify_event_claim(claim: &EventClaim) -> bool {
+    if claim.created_at > MAX_SAFE_INTEGER
+        || !hex_key(&claim.id)
+        || !hex_key(&claim.pubkey)
+        || !hex_sig(&claim.sig)
+    {
+        return false;
+    }
+    let mut id_bytes = [0u8; 32];
+    if hex::decode_to_slice(&claim.id, &mut id_bytes).is_err() {
+        return false;
+    }
+    let mut writer = HashWriter(Sha256::new());
+    if serde_json::to_writer(
+        &mut writer,
+        &(
+            0u8,
+            &claim.pubkey,
+            claim.created_at,
+            claim.kind,
+            &claim.tags,
+            &claim.content,
+        ),
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let digest = writer.0.finalize();
+    if digest.as_slice() != id_bytes {
+        return false;
+    }
+    let (Ok(pubkey), Ok(sig)) = (
+        claim.pubkey.parse::<secp256k1::XOnlyPublicKey>(),
+        claim.sig.parse::<secp256k1::schnorr::Signature>(),
+    ) else {
+        return false;
+    };
+    sig.verify(&id_bytes, &pubkey).is_ok()
+}
+
+/// NIP-01 SHA-256 ID and BIP-340 checks off the webview's main thread; one result per event, in order.
+#[tauri::command]
+pub(crate) async fn relay_verify_events(events: Vec<EventClaim>) -> Result<Vec<bool>> {
+    tauri::async_runtime::spawn_blocking(move || verify_parallel(&events, verify_event_claim))
+        .await
+        .map_err(|_| "Event verification could not complete".into())
 }
 
 fn verify_signature(event: &serde_json::Value) -> Result<()> {

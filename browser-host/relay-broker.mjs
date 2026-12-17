@@ -2525,6 +2525,7 @@ export function relayBrokerPlugin({
             res.useChunkedEncodingByDefault = false;
             res.writeHead(200, {
               "X-Buzz-Live-ID": streamId,
+              "X-Buzz-Live-Verified": "1",
               "Content-Type": "text/event-stream",
               "Cache-Control": "no-store",
               Connection: "close",

@@ -61,6 +61,10 @@ test("mocked native IPC admission and uncertain delivery survive page reload wit
         return payload.claims.map(({ id, pubkey, sig }) =>
           schnorr.verify(hexToBytes(sig), hexToBytes(id), hexToBytes(pubkey)),
         );
+      if (command === "relay_verify_events")
+        return payload.events.map(({ id, pubkey, sig }) =>
+          schnorr.verify(hexToBytes(sig), hexToBytes(id), hexToBytes(pubkey)),
+        );
       expect(command).toBe("relay_http");
       expect(payload.community).toBe(community);
       const body = payload.body ? JSON.parse(payload.body) : undefined;

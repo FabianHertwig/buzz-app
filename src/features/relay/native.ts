@@ -43,6 +43,7 @@ import {
 import {
   createEventVerifier,
   eventDto,
+  type FullEventVerifier,
   type RelayEvent,
   type SignatureVerifier,
 } from "./events";
@@ -440,15 +441,22 @@ export function nativeRelaySigner(community: string): Signer {
       nativeUpload(origin, file, signal, undefined, progress, usage),
     media: nativeMediaUrl,
     verifySignatures: verifyNativeSignatures,
+    verifyEvents: verifyNativeEvents,
   };
 }
 
 export const verifyNativeSignatures: SignatureVerifier = (claims) =>
   nativeReadInvoke<boolean[]>("relay_verify_signatures", { claims });
 
+export const verifyNativeEvents: FullEventVerifier = (events) =>
+  nativeReadInvoke<boolean[]>("relay_verify_events", { events });
+
 /** Device evidence can be verified before any relay connection exists. */
 export function verifyNativeStored(values: readonly unknown[]) {
-  return parseEvents(values, createEventVerifier(verifyNativeSignatures));
+  return parseEvents(
+    values,
+    createEventVerifier(verifyNativeSignatures, undefined, verifyNativeEvents),
+  );
 }
 
 export const NOT_A_COMMUNITY_ERROR =
@@ -566,6 +574,9 @@ export async function connectNativeTransport(
   signal?.throwIfAborted();
   const writer = transport.writer;
   const readCommunity = readSnapshotCommunity(info.read_state_snapshot);
+  const readSnapshotVerify = readCommunity
+    ? createEventVerifier(verifyNativeSignatures, undefined, verifyNativeEvents)
+    : undefined;
   const activityApi = activityApiSupported(info);
   if (!writer) throw new Error("Native relay writer is unavailable");
   const commandWriter = (
@@ -1186,6 +1197,7 @@ export async function connectNativeTransport(
               transport.viewer,
               readCommunity,
               signal,
+              readSnapshotVerify,
             );
           },
         }

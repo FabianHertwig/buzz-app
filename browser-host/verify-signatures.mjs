@@ -3,12 +3,12 @@ import { Worker } from "node:worker_threads";
 import { schnorr } from "@noble/curves/secp256k1.js";
 
 export const VERIFY_YIELD_CHUNK = 64;
-const MIN_SHARD_CHUNK = 12;
+const MIN_SHARD_CHUNK = 8;
 const WORKER_URL = new URL("./verify-signatures-worker.mjs", import.meta.url);
 const DEFAULT_THREADS = Math.max(
   1,
   Math.min(
-    4,
+    8,
     (typeof availableParallelism === "function"
       ? availableParallelism()
       : cpus().length) - 1 || 1,

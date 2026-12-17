@@ -23,7 +23,13 @@ import {
 } from "./native";
 import { ApiPaused } from "./http-admission";
 import { RelayReadTooLarge } from "./errors";
-import { keypair, message, nativeSignatureChecks, signed } from "./testing";
+import {
+  keypair,
+  message,
+  nativeEventChecks,
+  nativeSignatureChecks,
+  signed,
+} from "./testing";
 import { createOutbox, type OutgoingEvent, PublishRejected } from "./outbox";
 import { createMessages } from "./messages";
 import { createRelaySession } from "./session";
@@ -100,6 +106,7 @@ beforeEach(() => {
     if (command === "identity_restore") return viewer.pubkey;
     if (command === "relay_verify_signatures")
       return nativeSignatureChecks(args);
+    if (command === "relay_verify_events") return nativeEventChecks(args);
     if (command === "relay_sign") {
       expect(
         Object.keys((args as { event: EventTemplate }).event).sort(),
@@ -178,7 +185,7 @@ it("verifies stored events through native signature checks without connecting", 
   ]);
   expect(restored.map((event) => event.id)).toEqual([profile.id]);
   expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual([
-    "relay_verify_signatures",
+    "relay_verify_events",
   ]);
   await expect(
     verifyNativeStored([{ ...profile, content: "changed" }]),
@@ -585,11 +592,9 @@ it("authenticates live traffic with the native signer and verifies incoming chan
       channelId: "channel",
     });
     expect(vi.mocked(invoke).mock.calls).toContainEqual([
-      "relay_verify_signatures",
+      "relay_verify_events",
       {
-        claims: [
-          { id: incoming.id, pubkey: incoming.pubkey, sig: incoming.sig },
-        ],
+        events: [incoming],
       },
     ]);
     expect(
@@ -1009,6 +1014,7 @@ it("routes lifecycle sign/publish separately from the message writer and preserv
     if (command === "identity_restore") return viewer.pubkey;
     if (command === "relay_verify_signatures")
       return nativeSignatureChecks(args);
+    if (command === "relay_verify_events") return nativeEventChecks(args);
     if (command === "relay_http")
       return {
         status: 200,

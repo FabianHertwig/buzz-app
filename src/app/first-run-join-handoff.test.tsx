@@ -19,6 +19,7 @@ import type { JoinPolicy } from "../features/communities/join-policy";
 import type { RelayEvent } from "../features/relay/events";
 import {
   keypair,
+  nativeEventChecks,
   nativeSignatureChecks,
   profile,
   signed,
@@ -148,6 +149,7 @@ beforeEach(() => {
     if (command === "relay_http") return relayAnswer(args);
     if (command === "relay_verify_signatures")
       return nativeSignatureChecks(args);
+    if (command === "relay_verify_events") return nativeEventChecks(args);
     if (command === "plugin_catalog")
       return {
         status: "ready",

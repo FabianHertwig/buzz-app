@@ -18,7 +18,12 @@ import { createCommunities } from "./service";
 import { createJoinJournal } from "./join-journal";
 import type { JoinForm } from "./invite-intent";
 import { connectNativeTransport } from "../relay/native";
-import { keypair, nativeSignatureChecks, signed } from "../relay/testing";
+import {
+  keypair,
+  nativeEventChecks,
+  nativeSignatureChecks,
+  signed,
+} from "../relay/testing";
 import type { RelayEvent } from "../relay/events";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -67,6 +72,7 @@ beforeEach(() => {
     if (command === "identity_restore") return viewer.pubkey;
     if (command === "relay_verify_signatures")
       return nativeSignatureChecks(args);
+    if (command === "relay_verify_events") return nativeEventChecks(args);
     if (command === "relay_sign")
       return signed(viewer, (args as { event: EventTemplate }).event);
     if (command !== "relay_http")
