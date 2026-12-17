@@ -3312,15 +3312,19 @@ export function EditableInput({
             // Unformatted prose takes the text path: it inherits the caret's
             // marks and the link spacing below. Structure pastes as nodes.
             const paragraph = copy?.childCount === 1 ? copy.firstChild : null;
-            const prose =
+            const plainProse =
               paragraph?.type === composerSchema.nodes.paragraph &&
               paragraph.childCount <= 1 &&
               (paragraph.firstChild?.isText ?? true) &&
-              !paragraph.firstChild?.marks.length
-                ? paragraph.textContent
-                : copy && markdownAsTyped()
-                  ? flattenedSource(copy)
-                  : undefined;
+              !paragraph.firstChild?.marks.length;
+            const prose = plainProse
+              ? paragraph.textContent
+              : copy && markdownAsTyped()
+                ? flattenedSource(copy)
+                : undefined;
+            // Another app's formatting flattened to Markdown is optional too:
+            // when its source is too long, the copied plain text can still fit.
+            const flattenedRich = !!rich && !plainProse && prose !== undefined;
             const { $from, $to } = editor.state.selection;
             if (
               current.current.markdownMode === "document" &&
@@ -3371,7 +3375,7 @@ export function EditableInput({
             const text = (!code && (prose ?? external)) || plain || "";
             if (!text) return true;
             const fallbackPlain =
-              external && hasPlain && plain && external !== plain
+              (external || flattenedRich) && hasPlain && plain && text !== plain
                 ? plain
                 : undefined;
             // A bare URL pasted over selected text links the selection, as other

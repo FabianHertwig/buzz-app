@@ -5522,6 +5522,37 @@ it("pastes a Slack message's emphasis, code, list and links as formatting", () =
   expect(h.markdown()).toBe("");
 });
 
+it("falls back to the plain text when flattened rich paste is too long", () => {
+  act(() => setMarkdownAsTypedPreference(true));
+  try {
+    const onPasteTooLong = vi.fn();
+    const h = mount("abc", { maxLength: 5, onPasteTooLong });
+    act(() => h.input.setSelectionRange(3, 3));
+    paste(h.input, "OK", "<p><b>OK</b></p>");
+    expect(h.markdown()).toBe("abcOK");
+    expect(onPasteTooLong).not.toHaveBeenCalled();
+  } finally {
+    act(() => setMarkdownAsTypedPreference(false));
+    localStorage.removeItem("buzz-message-markdown-as-typed.v1");
+  }
+});
+
+it("keeps blank lines between paragraphs wrapped in a div", () => {
+  const h = mount();
+  paste(h.input, "one\n\ntwo", "<div><p><b>one</b></p><p>two</p></div>");
+  expect(h.markdown()).toBe("**one**\n\ntwo");
+});
+
+it("leaves a normal-weight span inside bold text unbolded", () => {
+  const h = mount();
+  paste(
+    h.input,
+    "bold plain bold",
+    '<p><b>bold <span style="font-weight:normal">plain</span> bold</b></p>',
+  );
+  expect(h.markdown()).toBe("**bold** plain **bold**");
+});
+
 it("pastes Google Docs styled text as formatting, not its whole-copy bold wrapper", () => {
   const h = mount();
   paste(

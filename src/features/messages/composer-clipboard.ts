@@ -830,18 +830,57 @@ const externalBlocks =
 const externalLayout =
   /^(DIV|SECTION|ARTICLE|HEADER|FOOTER|MAIN|ASIDE|NAV|DL|DT|DD|FIGCAPTION)$/;
 
+/** Whether an element's inline style makes it bold, or `undefined` when it
+ * states no weight. */
+function styleBold(element: Element): boolean | undefined {
+  const weight = /(?:^|;)\s*font-weight\s*:\s*([^;!]+)/i
+    .exec(element.getAttribute("style") ?? "")?.[1]
+    ?.trim()
+    .toLowerCase();
+  return weight
+    ? weight === "bold" || weight === "bolder" || Number(weight) >= 600
+    : undefined;
+}
+
+/** Marks text whose own style sets a normal weight inside bold text, so the
+ * bold around it splits; removed once the copy is built. */
+const normalWeight = "data-normal-weight";
+
+/** `nodes` in bold, except text a normal-weight style takes back out: the bold
+ * splits around it, as the source showed. */
+function boldRuns(html: Document, nodes: Node[]): Node[] {
+  const out: Node[] = [];
+  let run: Node[] = [];
+  const flush = () => {
+    if (run.some((node) => node.textContent?.trim())) {
+      const strong = html.createElement("strong");
+      strong.append(...run);
+      out.push(strong);
+    } else out.push(...run);
+    run = [];
+  };
+  for (const node of nodes) {
+    if (
+      node instanceof Element &&
+      (node.hasAttribute(normalWeight) ||
+        node.querySelector(`[${normalWeight}]`))
+    ) {
+      flush();
+      if (!node.hasAttribute(normalWeight))
+        node.replaceChildren(...boldRuns(html, [...node.childNodes]));
+      out.push(node);
+    } else run.push(node);
+  }
+  flush();
+  return out;
+}
+
 /** The marks an element's inline style states, as Google Docs and other web
  * editors write them; `null` for a bold tag whose style cancels it, as the
  * wrapper Docs puts around a whole copy does. */
 function styleMarks(element: Element): string[] | null {
   const style = element.getAttribute("style") ?? "";
-  const weight = /(?:^|;)\s*font-weight\s*:\s*([^;!]+)/i
-    .exec(style)?.[1]
-    ?.trim()
-    .toLowerCase();
-  const bold = weight
-    ? weight === "bold" || weight === "bolder" || Number(weight) >= 600
-    : undefined;
+  const bold = styleBold(element);
   if (/^(B|STRONG)$/.test(element.tagName) && bold === false) return null;
   const marks: string[] = [];
   if (bold) marks.push("strong");
@@ -878,16 +917,19 @@ function externalSemantic(node: Node, mode: ComposerMarkdownMode): Node[] {
     created.append(...children);
     return created;
   };
+  const wrap = (mark: string) => {
+    children = mark === "strong" ? boldRuns(html, children) : [element(mark)];
+  };
   // A block's own style marks its text, as a paragraph styled bold in Docs.
   const styleText = () => {
     if (!node.textContent?.trim() || node.querySelector(externalBlockChild))
       return;
-    for (const mark of styleMarks(node) ?? []) children = [element(mark)];
+    for (const mark of styleMarks(node) ?? []) wrap(mark);
   };
   if (/^H[1-6]$/.test(tag)) {
     // Chat has no headings; a heading reads as its bold line.
     if (mode === "document") return [element(tag.toLowerCase())];
-    children = [element("strong")];
+    wrap("strong");
     return [element("p")];
   }
   if (externalBlocks.test(tag)) {
@@ -926,7 +968,14 @@ function externalSemantic(node: Node, mode: ComposerMarkdownMode): Node[] {
   const marks = styleMarks(node);
   if (marks === null) return children;
   const own = externalMarks[tag];
-  for (const mark of own ? [own, ...marks] : marks) children = [element(mark)];
+  for (const mark of own ? [own, ...marks] : marks) wrap(mark);
+  // A normal weight inside bold text takes its text back out of the bold.
+  if (!own && styleBold(node) === false) {
+    const span = html.createElement("span");
+    span.setAttribute(normalWeight, "");
+    span.append(...children);
+    return [span];
+  }
   return children;
 }
 
@@ -1128,6 +1177,26 @@ function showsPlain(
   return true;
 }
 
+/** A layout wrapper that holds only blocks, as a web page's `<div>` around
+ * its paragraphs, gives way to them, so the paragraphs and the blank lines
+ * between them read as they would unwrapped. */
+function unwrapLayout(copy: Element) {
+  for (;;) {
+    const wrapper = [...copy.children].find(
+      (child) =>
+        child.tagName === "DIV" &&
+        child.children.length > 0 &&
+        [...child.childNodes].every((node) =>
+          node instanceof Element
+            ? /^(P|DIV|UL|OL|BLOCKQUOTE|PRE|TABLE|H[1-6])$/.test(node.tagName)
+            : !node.textContent?.trim(),
+        ),
+    );
+    if (!wrapper) return;
+    wrapper.replaceWith(...wrapper.childNodes);
+  }
+}
+
 const externalFormatting =
   "strong, em, s, code, blockquote, pre, ul, ol, h1, h2, h3, h4, h5, h6";
 
@@ -1157,6 +1226,9 @@ export function externalCopyDocument(
   copy.append(
     ...[...body.childNodes].flatMap((child) => externalSemantic(child, mode)),
   );
+  for (const span of copy.querySelectorAll(`[${normalWeight}]`))
+    span.replaceWith(...span.childNodes);
+  unwrapLayout(copy);
   if (!copy.querySelector(externalFormatting)) return;
   if (plain !== undefined && !showsPlain(copy, plain, mode)) return;
   return buzzCopyDocument(copy.outerHTML, mode, renderImages);
