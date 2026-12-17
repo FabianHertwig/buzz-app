@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import {
   FutureTimePicker,
   FutureTimeSummary,
@@ -15,6 +15,96 @@ export type ItemChange = Readonly<{
   notBefore: number;
   note: string;
 }>;
+
+/** A form that saves a saved item's fields, with Cancel and Save. */
+function EditorForm({
+  valid,
+  save,
+  close,
+  children,
+}: {
+  valid: boolean;
+  /** Closes on success; a thrown error stays in the form. */
+  save(): Promise<unknown>;
+  close(): void;
+  /** The fields, disabled while `pending`; `changed` clears a shown error. */
+  children(state: { pending: boolean; changed(): void }): ReactNode;
+}) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string>();
+  const submit = async () => {
+    if (!valid || pending) return;
+    setPending(true);
+    setError(undefined);
+    try {
+      await save();
+      close();
+    } catch {
+      setError("The item could not be saved. Try again.");
+      setPending(false);
+    }
+  };
+  return (
+    <form
+      className={styles.editor}
+      onSubmit={(event) => {
+        event.preventDefault();
+        void submit();
+      }}
+      // Enter adds a line to a note, so ⌘Enter saves from any field.
+      onKeyDown={(event) => {
+        if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+          event.preventDefault();
+          void submit();
+        }
+      }}
+    >
+      {children({ pending, changed: () => setError(undefined) })}
+      {error && (
+        <p role="alert" className="text-body-sm text-danger">
+          {error}
+        </p>
+      )}
+      <div className={styles.editorActions}>
+        <Button size="sm" disabled={pending} onClick={close}>
+          Cancel
+        </Button>
+        <Button
+          type="submit"
+          size="sm"
+          variant="prominent"
+          loading={pending}
+          disabled={pending || !valid}
+        >
+          Save
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+function NoteField({
+  value,
+  optional,
+  disabled,
+  onChange,
+}: {
+  value: string;
+  optional: boolean;
+  disabled: boolean;
+  onChange(value: string): void;
+}) {
+  return (
+    <Field label="Note" optional={optional}>
+      <Textarea
+        value={value}
+        maxLength={NOTE_MAX_LENGTH}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </Field>
+  );
+}
 
 /** When to be reminded of a saved item, and its note.
  * Opens with the item's own values; a due time that has passed stays as it is
@@ -37,80 +127,36 @@ export function ItemEditor({
     keepInitial: true,
   });
   const [note, setNote] = useState(initialNote);
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string>();
-  const valid = time.valid;
-  const submit = async () => {
-    if (!valid || pending) return;
-    setPending(true);
-    setError(undefined);
-    try {
-      await save({
-        notBefore: time.at,
-        note,
-      });
-      close();
-    } catch {
-      setError("The item could not be saved. Try again.");
-      setPending(false);
-    }
-  };
   return (
-    <form
-      className={styles.editor}
-      onSubmit={(event) => {
-        event.preventDefault();
-        void submit();
-      }}
-      // Enter adds a line to the note, so ⌘Enter saves from any field.
-      onKeyDown={(event) => {
-        if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-          event.preventDefault();
-          void submit();
-        }
-      }}
+    <EditorForm
+      valid={time.valid}
+      save={() => save({ notBefore: time.at, note })}
+      close={close}
     >
-      <Field label="Note" optional>
-        <Textarea
-          value={note}
-          maxLength={NOTE_MAX_LENGTH}
-          disabled={pending}
-          onChange={(event) => {
-            setNote(event.target.value);
-            setError(undefined);
-          }}
-        />
-      </Field>
-      <Field label="Remind me" nativeLabel={false}>
-        <FutureTimePicker
-          time={time}
-          label="Remind me"
-          layout="compact"
-          disabled={pending}
-          onChange={() => setError(undefined)}
-        />
-      </Field>
-      {/* Last, just above Save, so it reads as what Save sets. */}
-      <FutureTimeSummary time={time} verb="Due" />
-      {error && (
-        <p role="alert" className="text-body-sm text-danger">
-          {error}
-        </p>
+      {({ pending, changed }) => (
+        <>
+          <NoteField
+            value={note}
+            optional
+            disabled={pending}
+            onChange={(next) => {
+              setNote(next);
+              changed();
+            }}
+          />
+          <Field label="Remind me" nativeLabel={false}>
+            <FutureTimePicker
+              time={time}
+              label="Remind me"
+              layout="compact"
+              disabled={pending}
+              onChange={changed}
+            />
+          </Field>
+          {/* Last, just above Save, so it reads as what Save sets. */}
+          <FutureTimeSummary time={time} verb="Due" />
+        </>
       )}
-      <div className={styles.editorActions}>
-        <Button size="sm" disabled={pending} onClick={close}>
-          Cancel
-        </Button>
-        <Button
-          type="submit"
-          size="sm"
-          variant="prominent"
-          loading={pending}
-          disabled={pending || !valid}
-        >
-          Save
-        </Button>
-      </div>
-    </form>
+    </EditorForm>
   );
 }
