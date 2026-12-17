@@ -1,5 +1,11 @@
 import { useState } from "react";
+import { Button } from "../../shared/design-system/ui/Button";
 import { DateTimePicker } from "../../shared/design-system/ui/DateTimePicker";
+import {
+  PopoverPopup,
+  PopoverRoot,
+  PopoverTitle,
+} from "../../shared/design-system/ui/Popover";
 import styles from "./FutureTime.module.css";
 
 const nowSeconds = () => Math.floor(Date.now() / 1000);
@@ -136,5 +142,139 @@ export function FutureTimeSummary({
           ? "Choose a time in the future."
           : `Choose a time in the future, within ${Math.floor(maxAhead / 86_400)} days.`}
     </p>
+  );
+}
+
+/** Choose a future time, inside a popover anchored to the control that asked. */
+export function FutureTimePopover({
+  anchor,
+  side = "top",
+  align = side === "top" ? "start" : "center",
+  open,
+  onOpenChange,
+  title,
+  label,
+  verb,
+  confirmLabel,
+  initial,
+  maxAhead,
+  confirm,
+}: {
+  anchor: Element | null;
+  /** Where it opens from its anchor: above a composer, beside a row, below a
+   * button. */
+  side?: "top" | "left" | "bottom";
+  align?: "start" | "center" | "end";
+  open: boolean;
+  onOpenChange(open: boolean): void;
+  title: string;
+  /** Names the calendar and time controls, such as "Send". */
+  label: string;
+  /** Leads the summary line, such as "Sends". */
+  verb: string;
+  confirmLabel: string;
+  /** Kept to the second when it is still in range and left untouched. */
+  initial?: number | undefined;
+  maxAhead?: number | undefined;
+  /** Closes on success; a thrown error stays in the popover. */
+  confirm(at: number): Promise<void> | void;
+}) {
+  return (
+    <PopoverRoot open={open} onOpenChange={onOpenChange}>
+      <PopoverPopup
+        anchor={anchor}
+        side={side}
+        align={align}
+        size="fit"
+        data-future-time-popover=""
+      >
+        <FutureTimeForm
+          title={title}
+          label={label}
+          verb={verb}
+          confirmLabel={confirmLabel}
+          initial={initial}
+          maxAhead={maxAhead}
+          close={() => onOpenChange(false)}
+          confirm={confirm}
+        />
+      </PopoverPopup>
+    </PopoverRoot>
+  );
+}
+
+function FutureTimeForm({
+  title,
+  label,
+  verb,
+  confirmLabel,
+  initial,
+  maxAhead,
+  close,
+  confirm,
+}: {
+  title: string;
+  label: string;
+  verb: string;
+  confirmLabel: string;
+  initial?: number | undefined;
+  maxAhead?: number | undefined;
+  close(): void;
+  confirm(at: number): Promise<void> | void;
+}) {
+  const time = useFutureTime({ initial, maxAhead });
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string>();
+  const { at, valid } = time;
+  const submit = async () => {
+    if (!valid || pending) return;
+    setPending(true);
+    setError(undefined);
+    try {
+      await confirm(at);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+      setPending(false);
+    }
+  };
+  return (
+    <form
+      className={styles.popover}
+      onSubmit={(event) => {
+        event.preventDefault();
+        // Opened from inside another form, such as a composer, its submit
+        // must not reach that form through the portal.
+        event.stopPropagation();
+        void submit();
+      }}
+    >
+      <PopoverTitle>{title}</PopoverTitle>
+      <FutureTimePicker
+        time={time}
+        label={label}
+        disabled={pending}
+        onChange={() => setError(undefined)}
+      />
+      <FutureTimeSummary time={time} verb={verb} />
+      {error && (
+        <p role="alert" className="text-body-sm text-danger">
+          {error}
+        </p>
+      )}
+      <div className={styles.popoverActions}>
+        <Button size="sm" disabled={pending} onClick={close}>
+          Cancel
+        </Button>
+        <Button
+          type="submit"
+          size="sm"
+          variant="prominent"
+          loading={pending}
+          disabled={pending || !valid}
+        >
+          {confirmLabel}
+        </Button>
+      </div>
+    </form>
   );
 }

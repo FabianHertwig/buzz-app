@@ -255,10 +255,10 @@ import {
   StillHeld,
   useReplyHold,
 } from "./reply-hold";
+import { FutureTimePopover } from "./FutureTime";
 import {
   ComposerScheduledBar,
   requestScheduledEdit,
-  SchedulePopover,
   ScheduleSend,
   sendTimePhrase,
   useScheduledEditRequest,
@@ -5294,11 +5294,13 @@ function Composer({
                   </Button>
                 </div>
                 {retimeable && (
-                  <SchedulePopover
+                  <FutureTimePopover
                     anchor={replacingTime}
                     open={retiming}
                     onOpenChange={setRetiming}
                     title="Change time"
+                    label="Send"
+                    verb="Sends"
                     confirmLabel="Save"
                     initial={
                       replacing.at > Date.now() / 1000

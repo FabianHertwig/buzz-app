@@ -35,18 +35,9 @@ import {
 } from "../../shared/design-system/ui/Menu";
 import { NavigationCard } from "../../shared/design-system/ui/NavigationItem";
 import { Tooltip } from "../../shared/design-system/ui/Tooltip";
-import {
-  PopoverPopup,
-  PopoverRoot,
-  PopoverTitle,
-} from "../../shared/design-system/ui/Popover";
 import type { RelaySession } from "../relay/session";
 import { ComposerSheet } from "./ComposerSheet";
-import {
-  FutureTimePicker,
-  FutureTimeSummary,
-  useFutureTime,
-} from "./FutureTime";
+import { FutureTimePopover } from "./FutureTime";
 import { useComposerHost, useComposerScope } from "./composer-overlay";
 import { MessageListRow } from "./MessageListRow";
 import { schedulePresets } from "./schedule-presets";
@@ -69,125 +60,6 @@ export function sendTimePhrase(at: number, now = nowSeconds()) {
   return /^(Today|Tomorrow|Yesterday) /.test(label)
     ? `${label[0]?.toLowerCase() ?? ""}${label.slice(1)}`
     : label;
-}
-
-/** Choose a send time, inside a popover anchored to the control that asked. */
-export function SchedulePopover({
-  anchor,
-  side = "top",
-  open,
-  onOpenChange,
-  title,
-  confirmLabel,
-  initial,
-  maxAhead,
-  confirm,
-}: {
-  anchor: Element | null;
-  /** Where it opens from its anchor: above the composer, beside a row. */
-  side?: "top" | "left";
-  open: boolean;
-  onOpenChange(open: boolean): void;
-  title: string;
-  confirmLabel: string;
-  /** Kept to the second when it is still in range and left untouched. */
-  initial?: number | undefined;
-  maxAhead: number;
-  /** Closes on success; a thrown error stays in the popover. */
-  confirm(at: number): Promise<void> | void;
-}) {
-  return (
-    <PopoverRoot open={open} onOpenChange={onOpenChange}>
-      <PopoverPopup
-        anchor={anchor}
-        side={side}
-        align={side === "top" ? "start" : "center"}
-        size="fit"
-        data-schedule-popover=""
-      >
-        <ScheduleTimeForm
-          title={title}
-          confirmLabel={confirmLabel}
-          initial={initial}
-          maxAhead={maxAhead}
-          close={() => onOpenChange(false)}
-          confirm={confirm}
-        />
-      </PopoverPopup>
-    </PopoverRoot>
-  );
-}
-
-function ScheduleTimeForm({
-  title,
-  confirmLabel,
-  initial,
-  maxAhead,
-  close,
-  confirm,
-}: {
-  title: string;
-  confirmLabel: string;
-  initial?: number | undefined;
-  maxAhead: number;
-  close(): void;
-  confirm(at: number): Promise<void> | void;
-}) {
-  const time = useFutureTime({ initial, maxAhead });
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string>();
-  const { at, valid } = time;
-  const submit = async () => {
-    if (!valid || pending) return;
-    setPending(true);
-    setError(undefined);
-    try {
-      await confirm(at);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
-      setPending(false);
-    }
-  };
-  return (
-    <form
-      className={styles.picker}
-      onSubmit={(event) => {
-        event.preventDefault();
-        // Opened from inside a composer, its submit must not reach the
-        // composer's form through the portal and send the draft.
-        event.stopPropagation();
-        void submit();
-      }}
-    >
-      <PopoverTitle>{title}</PopoverTitle>
-      <FutureTimePicker
-        time={time}
-        label="Send"
-        disabled={pending}
-        onChange={() => setError(undefined)}
-      />
-      <FutureTimeSummary time={time} verb="Sends" />
-      {error && (
-        <p role="alert" className="text-body-sm text-danger">
-          {error}
-        </p>
-      )}
-      <div className={styles.pickerActions}>
-        <Button size="sm" disabled={pending} onClick={close}>
-          Cancel
-        </Button>
-        <Button
-          type="submit"
-          size="sm"
-          variant="prominent"
-          loading={pending}
-          disabled={pending || !valid}
-        >
-          {confirmLabel}
-        </Button>
-      </div>
-    </form>
-  );
 }
 
 export function useScheduled(scheduled: ScheduledSends) {
@@ -442,11 +314,13 @@ export function ScheduleSend({
           </MenuSection>
         </MenuPopup>
       </MenuRoot>
-      <SchedulePopover
+      <FutureTimePopover
         anchor={trigger}
         open={custom}
         onOpenChange={setCustom}
         title="Schedule send"
+        label="Send"
+        verb="Sends"
         confirmLabel="Schedule"
         maxAhead={limits.maxAhead}
         confirm={(scheduledAt) => {
@@ -963,12 +837,14 @@ function ScheduledRow({
           )}
         </span>
       </NavigationCard>
-      <SchedulePopover
+      <FutureTimePopover
         anchor={more}
         side="left"
         open={!!picking}
         onOpenChange={(next) => !next && setPicking(undefined)}
         title={picking === "again" ? "Schedule again" : "Change time"}
+        label="Send"
+        verb="Sends"
         confirmLabel={picking === "again" ? "Schedule" : "Save"}
         initial={
           item.sendAt !== undefined && item.sendAt > now

@@ -1,3 +1,17 @@
 .summary {
   margin: 0;
 }
+
+/* The time picker beside the control that opened it. */
+.popover {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: min(20rem, calc(100vw - var(--space-8)));
+}
+
+.popoverActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
