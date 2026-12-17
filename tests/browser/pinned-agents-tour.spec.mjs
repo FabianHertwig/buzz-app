@@ -106,10 +106,9 @@ for (const dismissal of ["Close", "Escape"]) {
   }) => {
     await page.goto(app.origin);
     const tour = page.getByRole("dialog", { name: "Pinned agents tour" });
+    const ask = page.getByRole("button", { name: "Ask an agent", exact: true });
     await expect(tour).toBeVisible();
-    await page
-      .getByRole("button", { name: "Ask an agent", exact: true })
-      .click();
+    await ask.click();
     const dialog = page.getByRole("dialog", {
       name: "Ask an agent",
       exact: true,
@@ -118,9 +117,25 @@ for (const dismissal of ["Close", "Escape"]) {
     await expect(tour).toHaveCount(0);
     await page.keyboard.press("Escape");
     await expect(tour).toBeVisible();
-    const close = tour.getByRole("button", { name: "Close" });
-    if (dismissal === "Close") await close.click();
-    else await close.press("Escape");
+    if (dismissal === "Close") {
+      await tour.getByRole("button", { name: "Close" }).click();
+    } else {
+      await tour
+        .getByRole("button", { name: "Choose your agents" })
+        .press("Enter");
+      await page.keyboard.press("Tab");
+      await expect(
+        tour.getByRole("searchbox", { name: "Search agents" }),
+      ).toBeFocused();
+      await page.keyboard.press("Tab");
+      const first = tour.getByRole("checkbox").first();
+      await expect(first).toBeFocused();
+      await expect(first).toBeChecked();
+      await page.keyboard.press("Space");
+      await expect(first).not.toBeChecked();
+      await page.keyboard.press("Escape");
+      await expect(ask).toBeFocused();
+    }
     await expect(tour).toHaveCount(0);
   });
 }

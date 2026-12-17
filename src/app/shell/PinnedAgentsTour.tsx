@@ -133,6 +133,7 @@ export function PinnedAgentsTour({
       label="Pinned agents tour"
       layout="overview"
       anchor={anchor}
+      restoreAnchorFocus
       side="bottom"
       align="start"
       pages={pages}
@@ -164,6 +165,8 @@ export function PinnedAgentsIntroduction({
   const agents = choices.selectable.filter(
     ({ pubkey }) => !archived.includes(pubkey),
   );
+  const archivesReady =
+    status === "unavailable" || status === "ready" || readAt !== undefined;
   const ready =
     connection.status === "ready" &&
     saved.read &&
@@ -171,7 +174,7 @@ export function PinnedAgentsIntroduction({
     list.status === "ready" &&
     !choices.pending &&
     choices.complete &&
-    ((status !== "idle" && status !== "loading") || readAt !== undefined) &&
+    archivesReady &&
     agents.length > 0;
   useLayoutEffect(() => {
     if (!ready || !scope) {

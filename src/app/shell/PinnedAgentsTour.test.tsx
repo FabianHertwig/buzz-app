@@ -50,7 +50,7 @@ it.each([false, true])(
       await act(async () => {
         choices = next;
         for (const listener of listeners) listener();
-        vi.advanceTimersByTime(1000);
+        if (vi.isFakeTimers()) vi.advanceTimersByTime(1000);
       });
     };
     for (const choice of ready.selectable) choice.managed = false;
@@ -94,6 +94,13 @@ it.each([false, true])(
     render(
       <PinnedAgentsIntroduction relay={relay} tours={tours} pages={pages} />,
     );
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await publish({ ...ready, archives: { status: "loading", archived: [] } });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await publish({ ...ready, archives: { status: "error", archived: [] } });
     await act(async () => {
       vi.advanceTimersByTime(1000);
     });
@@ -146,6 +153,14 @@ it.each([false, true])(
     expect(
       screen.getByRole("checkbox", { name: "Second agent" }),
     ).not.toBeChecked();
+    const archive = { archived: [agent], readAt: Date.now() };
+    for (const status of ["ready", "loading", "error"] as const) {
+      await publish({ ...ready, archives: { ...archive, status } });
+      expect(screen.queryByRole("checkbox", { name: "Agent" })).toBeNull();
+      expect(
+        screen.getByRole("checkbox", { name: "Second agent" }),
+      ).not.toBeChecked();
+    }
     await user.click(screen.getByRole("button", { name: "Done" }));
     expect(seen.has(pinnedAgentsTourKey)).toBe(true);
     expect(

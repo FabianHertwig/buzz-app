@@ -44,6 +44,8 @@ type TourProps = {
   label: string;
   /** A wider introduction with a bounded content region and persistent actions. */
   layout?: "pages" | "overview";
+  /** Return focus to the anchor when the person dismisses from inside the tour. */
+  restoreAnchorFocus?: boolean;
   /** A looping video behind every page's illustration. It keeps playing
    * across pages, and reduced motion holds its poster frame. */
   backdrop?: { src: string; poster?: string };
@@ -68,6 +70,7 @@ export function Tour({
   label,
   backdrop,
   layout = "pages",
+  restoreAnchorFocus = false,
   side = "right",
   align = "end",
   sideOffset = 12,
@@ -139,6 +142,17 @@ export function Tour({
       focused.current && target !== index && pages[target]?.content != null;
     setIndex(target);
   };
+  const dismiss: TourProps["onDismiss"] = (reason) => {
+    if (
+      restoreAnchorFocus &&
+      anchor instanceof HTMLElement &&
+      anchor.isConnected &&
+      tour.current?.contains(anchor.ownerDocument.activeElement)
+    ) {
+      anchor.focus({ preventScroll: true });
+    }
+    onDismiss(reason);
+  };
   const change = (
     next: boolean,
     details: BasePopoverRoot.ChangeEventDetails,
@@ -158,7 +172,7 @@ export function Tour({
       details.allowPropagation();
       return;
     }
-    onDismiss("dismissed");
+    dismiss("dismissed");
   };
   const header = (
     <>
@@ -170,7 +184,7 @@ export function Tour({
           icon={<XIcon />}
           variant={backdrop && page.visual != null ? "media" : "ghost"}
           size="xs"
-          onClick={() => onDismiss("dismissed")}
+          onClick={() => dismiss("dismissed")}
         />
       </span>
       {/* The page change is announced through the title and step count.
@@ -280,14 +294,14 @@ export function Tour({
               <Button
                 variant="subtle"
                 size="sm"
-                onClick={() => onDismiss("declined")}
+                onClick={() => dismiss("declined")}
               >
                 {declineLabel}
               </Button>
               <Button
                 variant="prominent"
                 size="sm"
-                onClick={() => onDismiss("finished")}
+                onClick={() => dismiss("finished")}
               >
                 {finishLabel}
               </Button>
@@ -318,7 +332,7 @@ export function Tour({
                   ref={forward}
                   variant="prominent"
                   size="sm"
-                  onClick={() => (last ? onDismiss("finished") : go(index + 1))}
+                  onClick={() => (last ? dismiss("finished") : go(index + 1))}
                 >
                   {last ? finishLabel : (page.forwardLabel ?? "Next")}
                 </Button>
