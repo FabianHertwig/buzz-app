@@ -57,7 +57,6 @@ export function parseObserverFrame(value: unknown): ParsedObserverFrame {
   const byteLength = UTF8_ENCODER.encode(frame.plaintext).length;
   if (byteLength > OBSERVER_PLAINTEXT_BYTES)
     throw new Error("Invalid observer frame");
-  // Validate JSON once here; unknown fields and event kinds remain inert raw evidence.
   const payload: unknown = JSON.parse(frame.plaintext);
   const envelope =
     frame.envelope === undefined ? undefined : eventDto(frame.envelope);

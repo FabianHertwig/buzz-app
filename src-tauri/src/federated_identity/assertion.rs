@@ -3294,8 +3294,6 @@ mod tests {
             server: Arc::downgrade(&host.0),
         };
 
-        // BEFORE model: single global Mutex<Identity> held across NIP-44 decrypt batches
-        // while every admit_assertion / viewer() hops through spawn_blocking on that same Mutex.
         let legacy_lock = Arc::new(std::sync::Mutex::new(viewer.clone()));
         let stop_before = Arc::new(AtomicBool::new(false));
         let before_worker = {
@@ -3335,8 +3333,6 @@ mod tests {
         before_worker.await.unwrap();
         before_ns.sort_unstable();
 
-        // AFTER: real IdentityHost shared snapshot + lock-free admit_assertion under concurrent
-        // IdentityHost::with_conversations NIP-44 decryption load.
         let stop_after = Arc::new(AtomicBool::new(false));
         let after_worker = {
             let identity = identity.clone();

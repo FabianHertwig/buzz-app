@@ -717,8 +717,6 @@ impl Drop for ReadEnd {
     }
 }
 
-/// Decodes `records` into `decoder` using the cached conversation key, stopping
-/// at `stop`, once `ended` is set, or if the identity generation changes.
 fn decode_page<'a>(
     host: &'a IdentityHost,
     viewer: &str,
@@ -2497,7 +2495,6 @@ mod tests {
         let events_before = make_batch(0);
         let events_after = make_batch(10_000);
 
-        // BEFORE (decrypt only): uncached nip44::decrypt per frame
         let start_uncached_decrypt = Instant::now();
         for event in &events_before {
             let agent_public = NostrPublicKey::from_hex(&event.pubkey).unwrap();
@@ -2507,7 +2504,6 @@ mod tests {
         }
         let uncached_decrypt_ms = start_uncached_decrypt.elapsed().as_secs_f64() * 1000.0;
 
-        // AFTER (decrypt only): cached ConversationKey via IdentityHost::with_conversations
         let events_for_cached = events_before.clone();
         let start_cached_decrypt = Instant::now();
         host.with_conversations(move |conversations, _, _| {
@@ -2522,7 +2518,6 @@ mod tests {
         .unwrap();
         let cached_decrypt_ms = start_cached_decrypt.elapsed().as_secs_f64() * 1000.0;
 
-        // BEFORE (full observer decode): uncached ECDH + first-time BIP-340 verify on batch A
         let start_uncached_full = Instant::now();
         for event in &events_before {
             let decoded = decode_archive(&viewer_secret, &viewer, event, false).unwrap();
@@ -2530,7 +2525,6 @@ mod tests {
         }
         let uncached_full_ms = start_uncached_full.elapsed().as_secs_f64() * 1000.0;
 
-        // AFTER (full observer decode, fresh events): cached ECDH + first-time BIP-340 verify on distinct batch B
         let events_for_fresh = events_after.clone();
         let start_cached_fresh = Instant::now();
         host.with_conversations(move |conversations, current, _| {
@@ -2545,7 +2539,6 @@ mod tests {
         .unwrap();
         let cached_fresh_ms = start_cached_fresh.elapsed().as_secs_f64() * 1000.0;
 
-        // AFTER (full decode on repeat/archive read): cached ECDH + cached BIP-340 verify on batch B
         let events_for_repeat = events_after;
         let start_cached_repeat = Instant::now();
         host.with_conversations(move |conversations, current, _| {

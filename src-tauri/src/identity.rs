@@ -2027,9 +2027,6 @@ impl ConversationResolver {
 }
 
 impl IdentityHost {
-    /// Close signing for the rest of this process. Immediately fences snapshot
-    /// readers and clears cached derived keys, then closes the signing mutex so
-    /// queued operations refuse too.
     pub(crate) fn close(&self) {
         {
             let mut admission = self.1.write().unwrap_or_else(|e| e.into_inner());
