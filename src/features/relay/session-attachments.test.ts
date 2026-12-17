@@ -257,7 +257,7 @@ it("keeps a forward's chips bound to the text its attachment caption made", asyn
     id: "plan",
     label: "Launch plan",
     owner: "example/plans",
-    context: "Hidden notes",
+    items: [{ id: "i", text: "Hidden notes" }],
   };
   signMessageTokens([plan], () =>
     h.session.messages.forward(

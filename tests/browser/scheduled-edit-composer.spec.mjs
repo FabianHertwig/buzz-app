@@ -246,7 +246,7 @@ test.describe("a scheduled message with a chip", () => {
     ["keeps the chip", true],
     ["deletes the chip", false],
   ])
-    test(`signs its chip, without its context, only while an edit ${edit}`, async ({
+    test(`signs its chip, without its items, only while an edit ${edit}`, async ({
       page,
       app,
     }) => {
@@ -265,7 +265,7 @@ test.describe("a scheduled message with a chip", () => {
       const editor = page.getByRole("textbox", { name: /^Message/ });
       // The edit shows the chip as a chip again.
       await expect(
-        editor.getByRole("img", { name: "**Launch** plan" }),
+        editor.getByRole("button", { name: "**Launch** plan" }),
       ).toBeVisible();
       await editor.click();
       await page.keyboard.press("ControlOrMeta+End");
@@ -284,8 +284,7 @@ test.describe("a scheduled message with a chip", () => {
       expect(inner.content).toBe(
         kept ? "Ship \\*\\*Launch\\*\\* plan tomorrow" : "Ship it tomorrow",
       );
-      // A kept chip stays, but a scheduled message never carries its hidden
-      // context.
+      // A kept chip stays, but a scheduled message never carries its items.
       expect(JSON.stringify(inner.tags).includes("fixture.chips/plans")).toBe(
         kept,
       );

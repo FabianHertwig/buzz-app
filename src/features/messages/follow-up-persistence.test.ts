@@ -2804,7 +2804,7 @@ it("saves only the chips an edit kept, and ignores chips an older build's edit l
     id: "plan",
     label: "Launch plan",
     owner: "example/plans",
-    context: "Hidden notes",
+    items: [{ id: "i", text: "Hidden notes" }],
   };
   const first = fixture();
   const id = first.enqueue({
@@ -2855,7 +2855,7 @@ it("loads a queued message whose chips fit only the limit older builds wrote wit
     id,
     label: `Plan ${id}`,
     owner: "example/plans",
-    context: '"'.repeat(3_900),
+    items: [{ id: "i", text: '"'.repeat(3_900) }],
   }));
   const id = "older-large";
   writeView(scope, `follow-up:${id}`, {
@@ -2876,7 +2876,7 @@ it("keeps the chips of a queued message an older build saved", () => {
     id: "plan",
     label: "Launch plan",
     owner: "example/plans",
-    context: "Hidden notes",
+    items: [{ id: "i", text: "Hidden notes" }],
   };
   const id = "older";
   writeView(scope, `follow-up:${id}`, {
@@ -2895,7 +2895,7 @@ it("keeps a held row's chips bound to its text", () => {
     id: "plan",
     label: "Launch plan",
     owner: "example/plans",
-    context: "Hidden notes",
+    items: [{ id: "i", text: "Hidden notes" }],
   };
   const id = fixture().enqueue({
     ...structuredClone(message),

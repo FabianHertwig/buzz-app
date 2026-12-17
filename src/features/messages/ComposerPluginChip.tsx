@@ -2,16 +2,25 @@ import { useRef, useState, useSyncExternalStore } from "react";
 import {
   PopoverPopup,
   PopoverRoot,
+  PopoverTitle,
   PopoverTrigger,
 } from "../../shared/design-system/ui/Popover";
 import { InlineChipFrame } from "../../shared/design-system/ui/InlineChip";
+import { CountBadge } from "../../shared/design-system/ui/CountBadge";
+import { Button } from "../../shared/design-system/ui/Button";
+import { IconButton } from "../../shared/design-system/ui/IconButton";
+import { XIcon } from "../../shared/design-system/icons";
 import type {
   ComposerAccessory,
   ComposerChip,
+  ComposerChipItem,
   ContributionReader,
 } from "../conversation/contracts";
 import { ContributionBoundary } from "../conversation/ContributionBoundary";
 import type { ComposerToken } from "./composer-token";
+import { readMessageTokens } from "./message-tokens";
+import type { ChannelMessage } from "../relay/contracts";
+import styles from "./PluginChip.module.css";
 
 type PluginToken = Extract<ComposerToken, { kind: "plugin" }>;
 
@@ -19,22 +28,34 @@ export const pluginChip = (token: PluginToken): ComposerChip =>
   Object.freeze({
     id: token.id,
     label: token.label,
-    ...(token.context !== undefined ? { context: token.context } : {}),
+    ...(token.items !== undefined
+      ? { items: token.items.map(({ id, text }) => ({ id, text })) }
+      : {}),
   });
 
-/** A plugin's chip in the draft. The host draws the chip; pressing it opens
- * the owning accessory's chip `component` in a popover, or calls its `open`.
- * A chip whose owner is gone (disabled, removed) still shows its label. */
-export function ComposerPluginChip({
+/** What a chip in the draft can do to itself; absent in a sent message. */
+export type PluginChipEdit = Readonly<{
+  /** Deletes this chip only; false once it has left the draft. */
+  remove(): boolean;
+  /** Replaces this chip in place; false once it has left the draft. */
+  update(token: ComposerToken): boolean;
+  /** Puts the editor's caret right after this chip; false if it cannot. */
+  returnCaret(): boolean;
+}>;
+
+/** A plugin's chip, drawn by the host in the draft and in sent messages.
+ * Pressing it opens the host's list of what it carries: each item drawn by
+ * the owning plugin's `renderItem`, or as its text. In the draft each row has
+ * a remove control; a sent message's list is read-only. A chip whose owner is
+ * gone still shows its label and its items' text. */
+export function PluginChip({
   token,
   registry,
-  remove,
-  returnCaret,
+  edit,
 }: {
   token: PluginToken;
   registry: ContributionReader<ComposerAccessory> | undefined;
-  remove(): boolean;
-  returnCaret(): boolean;
+  edit?: PluginChipEdit | undefined;
 }) {
   const entries = useSyncExternalStore(
     registry?.subscribe ?? noSubscribe,
@@ -46,7 +67,11 @@ export function ComposerPluginChip({
   const trigger = useRef<HTMLButtonElement>(null);
   const popup = useRef<HTMLDivElement>(null);
   const chip = pluginChip(token);
+  const items = chip.items ?? [];
   const Icon = owner?.chip?.icon;
+  const RenderItem = owner?.chip?.renderItem;
+  const label =
+    items.length > 1 ? `${token.label}, ${items.length} items` : token.label;
   const frame = {
     kind: "plugin" as const,
     label: token.label,
@@ -55,9 +80,15 @@ export function ComposerPluginChip({
         <Icon chip={chip} />
       </ContributionBoundary>
     ) : undefined,
-    "aria-label": token.label,
+    trailing:
+      items.length > 1 ? (
+        <CountBadge count={items.length} label={`${items.length} items`} />
+      ) : undefined,
+    "aria-label": label,
   };
-  /** Whether focus still belongs to the chip: on its trigger or details, or
+  // A sent chip with nothing to list only shows.
+  if (!edit && !items.length) return <InlineChipFrame {...frame} />;
+  /** Whether focus still belongs to the chip: on its trigger or list, or
    * nowhere. */
   const focusReturning = () => {
     const active = trigger.current?.ownerDocument.activeElement;
@@ -68,68 +99,124 @@ export function ComposerPluginChip({
       !!popup.current?.contains(active)
     );
   };
-  const Component = owner?.chip?.component;
-  if (Component)
-    return (
-      <PopoverRoot open={open} onOpenChange={setOpen}>
-        <PopoverTrigger
-          ref={trigger}
-          render={<InlineChipFrame {...frame} as="button" />}
-        />
-        <PopoverPopup
-          ref={popup}
-          aria-label={token.label}
-          // Focus bound for the chip goes on to the text after it. Focus the
-          // user moved elsewhere stays there.
-          finalFocus={() => {
-            // A function here replaces Base UI's own check, so focus moved
-            // elsewhere must be left alone explicitly.
-            if (!focusReturning()) return false;
-            return !returnCaret();
-          }}
-        >
-          <ContributionBoundary
-            fallback={<p role="status">{owner.title} unavailable</p>}
-          >
-            <Component
-              chip={chip}
-              // The chip goes with its details; the caret takes its place.
-              // A remove kept past a disabled or reloaded owner does nothing.
-              remove={() => {
-                if (
-                  registry?.snapshot().find((e) => e.key === token.owner) !==
-                  owner
-                )
-                  return false;
-                // Read before the trigger goes: a remove that finishes after
-                // the user typed elsewhere leaves their caret alone.
-                const returning = focusReturning();
-                const removed = remove();
-                if (removed && returning) returnCaret();
-                return removed;
-              }}
-              close={() => setOpen(false)}
-            />
-          </ContributionBoundary>
-        </PopoverPopup>
-      </PopoverRoot>
-    );
-  const onOpen = owner?.chip?.open;
-  if (onOpen)
-    return (
-      <InlineChipFrame
-        {...frame}
-        as="button"
-        onClick={() => {
-          try {
-            onOpen(chip);
-          } catch (error) {
-            console.warn(`Chip ${owner.key} failed to open`, error);
-          }
-        }}
+  /** The chip goes with its last item, and the caret takes its place. The
+   * owner hears of each removal; removing works whether or not it is still
+   * installed, since the draft is the sender's. */
+  const removeItem = (item: ComposerChipItem) => {
+    if (!edit) return;
+    const returning = focusReturning();
+    const rest = items.filter((each) => each.id !== item.id);
+    const done = rest.length
+      ? edit.update({ ...token, items: rest })
+      : edit.remove();
+    if (!done) return;
+    if (!rest.length && returning) edit.returnCaret();
+    const current = registry
+      ?.snapshot()
+      .find((entry) => entry.key === token.owner);
+    try {
+      current?.chip?.onRemoveItem?.(chip, item.id);
+    } catch (error) {
+      console.warn(`Chip ${token.owner} failed to hear a removal`, error);
+    }
+  };
+  return (
+    <PopoverRoot open={open} onOpenChange={setOpen}>
+      <PopoverTrigger
+        ref={trigger}
+        render={<InlineChipFrame {...frame} as="button" />}
       />
-    );
-  return <InlineChipFrame {...frame} />;
+      <PopoverPopup
+        ref={popup}
+        aria-label={token.label}
+        // The list takes focus, never a remove control.
+        initialFocus={popup}
+        // Focus bound for the chip goes on to the text after it. Focus the
+        // user moved elsewhere stays there.
+        finalFocus={() => {
+          // A function here replaces Base UI's own check, so focus moved
+          // elsewhere must be left alone explicitly.
+          if (!edit || !focusReturning()) return false;
+          return !edit.returnCaret();
+        }}
+      >
+        <PopoverTitle>{token.label}</PopoverTitle>
+        {items.length > 0 && (
+          <ul className={styles.items}>
+            {items.map((item) => (
+              <li key={item.id} className={styles.item}>
+                <div className={styles.itemContent}>
+                  {RenderItem ? (
+                    <ContributionBoundary fallback={item.text}>
+                      <RenderItem chip={chip} item={item} />
+                    </ContributionBoundary>
+                  ) : (
+                    item.text
+                  )}
+                </div>
+                {edit && (
+                  <IconButton
+                    icon={<XIcon />}
+                    size="xs"
+                    aria-label={`Remove ${item.text.slice(0, 80) || "item"}`}
+                    onClick={() => removeItem(item)}
+                  />
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+        {edit && !items.length && (
+          <div className={styles.actions}>
+            <Button
+              size="sm"
+              onClick={() => {
+                const returning = focusReturning();
+                if (edit.remove() && returning) edit.returnCaret();
+              }}
+            >
+              Remove {token.label}
+            </Button>
+          </div>
+        )}
+      </PopoverPopup>
+    </PopoverRoot>
+  );
+}
+
+/** A sent message's plugin chips, drawn as they were in the composer with
+ * their lists read-only, so every reader sees what the message carries.
+ * Chips that no longer match the message's text, or that don't parse, draw
+ * nothing: the text keeps their labels. */
+export function MessageChips({
+  row,
+  registry,
+}: {
+  row: Pick<ChannelMessage, "chips">;
+  registry: ContributionReader<ComposerAccessory> | undefined;
+}) {
+  if (!row.chips) return null;
+  let tokens: readonly ComposerToken[];
+  try {
+    tokens = readMessageTokens(row.chips);
+  } catch {
+    return null;
+  }
+  const plugins = tokens.filter(
+    (token): token is PluginToken => token.kind === "plugin",
+  );
+  if (!plugins.length) return null;
+  return (
+    <div className={styles.messageChips}>
+      {plugins.map((token) => (
+        <PluginChip
+          key={`${token.owner}\n${token.id}`}
+          token={token}
+          registry={registry}
+        />
+      ))}
+    </div>
+  );
 }
 
 const none = () => noEntries;

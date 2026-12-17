@@ -473,12 +473,14 @@ export type EditableInputProps = Omit<
   /** Register resolvers for plain handles held in the paste's own undo step. */
   onPastedMentions?: ((chips: readonly PendingChip[]) => void) | undefined;
   /** Draws a plugin's chip (`kind: "plugin"`); without it the host draws its label.
-   * `remove` deletes this chip only, and returns false once it has left the draft. */
+   * `remove` deletes this chip only, and `update` replaces it in place; both
+   * return false once it has left the draft. */
   renderChip?:
     | ((
         token: Extract<ComposerToken, { kind: "plugin" }>,
         returnCaret: () => boolean,
         remove: () => boolean,
+        update: (token: ComposerToken) => boolean,
       ) => ReactNode)
     | undefined;
   /** Right-click or Mod+. on a shown annotation. Without it, marks are inert. */
@@ -684,6 +686,9 @@ export function EditableInput({
     settleHeld(): void;
     /** Nests the caret's list item, or outdents it; false outside a list. */
     indent(outdent: boolean): boolean;
+    /** Replaces the chip at a position, as `updateChips` does: refused when
+     * the draft couldn't take it. */
+    replaceChip(position: number, token: ComposerToken): boolean;
   } | null>(null);
 
   useLayoutEffect(() => {
@@ -4500,6 +4505,21 @@ export function EditableInput({
       return true;
     };
     api.current = {
+      replaceChip(position, value) {
+        if (!editable() || composing.current || editor.composing) return false;
+        const token = composerToken(value);
+        const node = editor.state.doc.nodeAt(position);
+        if (!token || node?.type.name !== "token") return false;
+        const tr = closeHistory(editor.state.tr).setNodeMarkup(
+          position,
+          undefined,
+          { ...node.attrs, source: composerTokenText(token), semantic: token },
+        );
+        if (!accepts(tr.doc)) return false;
+        editor.dispatch(tr);
+        separateHistory = true;
+        return true;
+      },
       settleHeld() {
         // ProseMirror skips its own compositionend handler while the view is
         // not editable, as during a send, and leaves its `composing` set until
@@ -4652,6 +4672,18 @@ export function EditableInput({
     // Typing right after is an undo step of its own, as after an insert.
     editor.dispatch(closeHistory(editor.state.tr));
     return true;
+  };
+  // A chip's own details change that chip, under the same rule as removing
+  // it: never one a replaced document or a destroyed host holds now.
+  const updateHost = (
+    element: HTMLElement,
+    epoch: number,
+    token: ComposerToken,
+  ) => {
+    const host = hosts.current.get(element);
+    if (!host || epoch !== documentEpoch.current) return false;
+    const pos = host.position();
+    return pos !== undefined && (api.current?.replaceChip(pos, token) ?? false);
   };
   // Closing a chip's details returns the caret to right after the chip. A
   // chip its own details just removed leaves the caret where it was.
@@ -4841,6 +4873,7 @@ export function EditableInput({
                 epoch === documentEpoch.current &&
                 caretAfter(host.position, position),
               () => removeHost(element, epoch),
+              (next) => updateHost(element, epoch, next),
             )
           ) : host.semantic ? (
             <InlineChipFrame

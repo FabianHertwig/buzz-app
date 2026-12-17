@@ -127,7 +127,7 @@ it("skips chips of kinds a newer build writes and keeps the rest", () => {
     id: "plan",
     label: "Launch plan",
     owner: "example/plans",
-    context: "Ship it",
+    items: [{ id: "i", text: "Ship it" }],
   };
   const tag = (tokens: unknown[]) => [
     [MESSAGE_TOKENS_TAG, JSON.stringify(tokens)],
@@ -201,13 +201,13 @@ it("gives the chips being signed only to the first send inside it", () => {
   expect(signedMessageTokenTags("Use /notes")).toEqual([]);
 });
 
-it("carries a plugin chip's label in the text and its owner and context in the tag", () => {
+it("carries a plugin chip's label in the text and its owner and items in the tag", () => {
   const chip: ComposerToken = {
     kind: "plugin",
     id: "c1",
     label: "“to their passage”",
     owner: "genui:plan-review",
-    context: "> to their passage\n\nTighten this.",
+    items: [{ id: "i", text: "> to their passage\n\nTighten this." }],
   };
   expect(composerTokenText(chip)).toBe(chip.label);
   expect(readTags(messageTokenTags([chip]))).toEqual([chip]);
@@ -219,8 +219,23 @@ it("carries a plugin chip's label in the text and its owner and context in the t
   for (const bad of [
     { ...chip, owner: "" },
     { ...chip, owner: 1 },
-    { ...chip, context: 2 },
-    { ...chip, context: "x".repeat(4097) },
+    // Free-form hidden context was never released.
+    { ...chip, context: "hidden" },
+    { ...chip, items: [{ id: "i", text: "x".repeat(4097) }] },
+    {
+      ...chip,
+      items: [
+        { id: "i", text: "a" },
+        { id: "i", text: "b" },
+      ],
+    },
+    { ...chip, items: [{ id: "", text: "a" }] },
+    { ...chip, items: [{ id: "i", text: 2 }] },
+    { ...chip, items: [{ id: "i", text: "a", extra: true }] },
+    {
+      ...chip,
+      items: Array.from({ length: 33 }, (_, i) => ({ id: `${i}`, text: "" })),
+    },
   ])
     expect(() => messageTokenTags([bad as ComposerToken])).toThrow();
 });
@@ -231,7 +246,7 @@ it("measures chips as the signed event holds them, and the text and chips togeth
     id,
     label: id,
     owner: "example/plans",
-    context: '"'.repeat(size),
+    items: [{ id: "i", text: '"'.repeat(size) }],
   });
   // 2,100 quotes take 4,200 bytes in the tag and 8,400 in the event.
   expect(() => messageTokenTags([quoted("a", 2100)])).not.toThrow();

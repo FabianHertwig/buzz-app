@@ -297,6 +297,16 @@ it("is unavailable while the community is not accepting schedules, while cancel 
   expect(s.cancel).toHaveBeenCalledWith("a".repeat(32));
 });
 
+it("says on the control why a draft can't be scheduled", async () => {
+  const user = userEvent.setup();
+  const s = scheduler([]);
+  render(<Schedule scheduled={s} unavailable="No chips, please." />);
+  const button = screen.getByRole("button", { name: "Schedule send" });
+  expect(button).toHaveAttribute("aria-disabled", "true");
+  await user.hover(button);
+  expect(await screen.findByText("No chips, please.")).toBeInTheDocument();
+});
+
 it("hides cancel when the relay stops serving the send-later descriptor while keeping copy available", async () => {
   const user = userEvent.setup();
   const unavailableState: ScheduledSendsState = {

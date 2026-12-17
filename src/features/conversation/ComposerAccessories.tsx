@@ -181,19 +181,30 @@ function useOwnedChips(
   });
   const mine = (draft?.list ?? []).filter((chip) => chip.owner === owner);
   const signature = JSON.stringify(
-    mine.map(({ id, label, context }) => [id, label, context ?? null]),
+    mine.map(({ id, label, items }) => [id, label, items ?? null]),
   );
   // Parsed back from the signature, so the list changes only when it does.
   const list = useMemo(
     () =>
       Object.freeze(
-        (JSON.parse(signature) as [string, string, string | null][]).map(
-          ([id, label, context]) =>
-            Object.freeze({
-              id,
-              label,
-              ...(context !== null ? { context } : {}),
-            }),
+        (
+          JSON.parse(signature) as [
+            string,
+            string,
+            ComposerChip["items"] | null,
+          ][]
+        ).map(([id, label, items]) =>
+          Object.freeze({
+            id,
+            label,
+            ...(items !== null
+              ? {
+                  items: Object.freeze(
+                    (items ?? []).map((item) => Object.freeze(item)),
+                  ),
+                }
+              : {}),
+          }),
         ),
       ),
     [signature],

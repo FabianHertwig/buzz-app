@@ -25901,7 +25901,69 @@ function mountAccessory(component: ComponentType<ComposerAccessoryProps>) {
   return h;
 }
 
-it("keeps a chip command to the message it was given for, across a scheduled edit", () => {
+it("offers no scheduling for a draft with plugin chips, and says why", async () => {
+  let chips: ComposerAccessoryProps["chips"];
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  const accessories: readonly Contribution<ComposerAccessory>[] = [
+    {
+      id: "fixture",
+      key: "test/fixture",
+      pluginId: "test",
+      revision: "1",
+      title: "Fixture",
+      component: (props: ComposerAccessoryProps) => {
+        chips = props.chips;
+        return null;
+      },
+      chip: {},
+    },
+  ];
+  const schedules = { schedules: [] };
+  const schedule = vi.fn(async () => "id");
+  const h = mount();
+  h.retarget({
+    extensions: {
+      tools: none,
+      inline: none,
+      completions: none,
+      accessories: { snapshot: () => accessories, subscribe: () => () => {} },
+    },
+    session: {
+      ...h.session,
+      scheduledSends: {
+        schedule,
+        edit: vi.fn(async () => {}),
+        snapshot: () => schedules,
+        subscribe: () => () => {},
+        refresh: async () => {},
+        limits: { accepting: true, maxPending: 10, maxAhead: 86_400 * 30 },
+      },
+    } as unknown as RelaySession,
+  });
+  h.fill("See ");
+  const button = () => screen.getByRole("button", { name: "Schedule send" });
+  expect(button()).not.toHaveAttribute("aria-disabled", "true");
+  act(() => {
+    expect(
+      chips?.insert({
+        id: "a",
+        label: "Plan",
+        items: [{ id: "i", text: "notes" }],
+      }),
+    ).toBe(true);
+  });
+  expect(button()).toHaveAttribute("aria-disabled", "true");
+  await userEvent.hover(button());
+  expect(
+    await screen.findByText(
+      "Messages with plugin chips can't be scheduled. Send it now, or remove the chips.",
+    ),
+  ).toBeInTheDocument();
+  expect(schedule).not.toHaveBeenCalled();
+});
+
+it("offers no chips while a scheduled message is edited, and keeps the draft's own commands to the draft", () => {
   let chips: ComposerAccessoryProps["chips"];
   const empty: [] = [];
   const none = { snapshot: () => empty, subscribe: () => () => {} };
@@ -25941,9 +26003,14 @@ it("keeps a chip command to the message it was given for, across a scheduled edi
   });
   act(() => {
     expect(
-      chips?.insert({ id: "a", label: "Plan", context: "draft notes" }),
+      chips?.insert({
+        id: "a",
+        label: "Plan",
+        items: [{ id: "i", text: "draft notes" }],
+      }),
     ).toBe(true);
   });
+  const draft = chips;
   const plan = {
     kind: "plugin" as const,
     id: "a",
@@ -25970,18 +26037,21 @@ it("keeps a chip command to the message it was given for, across a scheduled edi
       },
     }),
   );
-  // A slow update the plugin started during the scheduled edit...
-  const scheduled = chips;
-  expect(scheduled?.list).toEqual([{ id: "a", label: "Plan" }]);
-  fireEvent.click(screen.getByRole("button", { name: "Cancel edit" }));
-  // ...finishes after Cancel, and leaves the restored draft's chip alone.
+  // A scheduled message can't carry items, so the edit takes no chips...
+  expect(chips).toBeUndefined();
+  // ...and a slow update the plugin started for the draft misses it.
   act(() => {
     expect(
-      scheduled?.update({ id: "a", label: "Plan", context: "late notes" }),
+      draft?.update({
+        id: "a",
+        label: "Plan",
+        items: [{ id: "i", text: "late notes" }],
+      }),
     ).toBe(false);
   });
+  fireEvent.click(screen.getByRole("button", { name: "Cancel edit" }));
   expect(chips?.list).toEqual([
-    { id: "a", label: "Plan", context: "draft notes" },
+    { id: "a", label: "Plan", items: [{ id: "i", text: "draft notes" }] },
   ]);
 });
 
@@ -26013,9 +26083,13 @@ it("keeps a chip command from the sent message out of the next draft", async () 
     },
   });
   act(() => {
-    expect(chips?.insert({ id: "a", label: "Plan", context: "first" })).toBe(
-      true,
-    );
+    expect(
+      chips?.insert({
+        id: "a",
+        label: "Plan",
+        items: [{ id: "i", text: "first" }],
+      }),
+    ).toBe(true);
   });
   // A slow update the plugin started for the message that is then sent...
   const sent = chips;
@@ -26024,22 +26098,38 @@ it("keeps a chip command from the sent message out of the next draft", async () 
   await waitFor(() => expect(h.input()).toHaveValue(""));
   // ...and the same plan attached again to the next draft, with new notes.
   act(() => {
-    expect(chips?.insert({ id: "a", label: "Plan", context: "second" })).toBe(
-      true,
-    );
+    expect(
+      chips?.insert({
+        id: "a",
+        label: "Plan",
+        items: [{ id: "i", text: "second" }],
+      }),
+    ).toBe(true);
   });
   act(() => {
-    expect(sent?.update({ id: "a", label: "Plan", context: "late" })).toBe(
-      false,
-    );
+    expect(
+      sent?.update({
+        id: "a",
+        label: "Plan",
+        items: [{ id: "i", text: "late" }],
+      }),
+    ).toBe(false);
   });
-  expect(chips?.list).toEqual([{ id: "a", label: "Plan", context: "second" }]);
+  expect(chips?.list).toEqual([
+    { id: "a", label: "Plan", items: [{ id: "i", text: "second" }] },
+  ]);
   act(() => {
-    expect(chips?.update({ id: "a", label: "Plan", context: "third" })).toBe(
-      true,
-    );
+    expect(
+      chips?.update({
+        id: "a",
+        label: "Plan",
+        items: [{ id: "i", text: "third" }],
+      }),
+    ).toBe(true);
   });
-  expect(chips?.list).toEqual([{ id: "a", label: "Plan", context: "third" }]);
+  expect(chips?.list).toEqual([
+    { id: "a", label: "Plan", items: [{ id: "i", text: "third" }] },
+  ]);
 });
 
 it("returns focus to the composer when a focused accessory control goes away", () => {

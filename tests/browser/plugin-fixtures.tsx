@@ -263,22 +263,19 @@ const chipsFixture: BundledPlugin = {
   module: {
     inject: ["conversation"],
     apply(ctx) {
+      // Removals the host reports, for the spec to read.
+      const removed: string[] = [];
+      (globalThis as { planItemsRemoved?: string[] }).planItemsRemoved =
+        removed;
       ctx.conversation.registerAccessory({
         id: "plans",
         title: "Plans",
         chip: {
           icon: () => <NoteIcon size={14} />,
-          component: ({ chip, remove, close }) => (
-            <div data-chip-popover>
-              <p>{chip.context}</p>
-              <button type="button" onClick={close}>
-                Done
-              </button>
-              <button type="button" onClick={() => void remove()}>
-                Remove plan
-              </button>
-            </div>
-          ),
+          renderItem: ({ item }) => <span data-plan-item>{item.text}</span>,
+          onRemoveItem: (_chip, itemId) => {
+            removed.push(itemId);
+          },
         },
         component: ({ chips }) =>
           chips ? (
@@ -289,12 +286,16 @@ const chipsFixture: BundledPlugin = {
                   ? chips.update({
                       id: "launch",
                       label: "Launch plan v2",
-                      context: "Revised launch plan",
+                      items: [
+                        { id: "ship", text: "Ship the revised launch plan" },
+                        { id: "notify", text: "Notify partners on Monday" },
+                        { id: "docs", text: "Publish the release notes" },
+                      ],
                     })
                   : chips.insert({
                       id: "launch",
                       label: "Launch plan",
-                      context: "Ship the launch plan",
+                      items: [{ id: "ship", text: "Ship the launch plan" }],
                     })
               }
             >

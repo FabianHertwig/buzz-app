@@ -987,7 +987,7 @@ describe("NIP-SL status trust, NIP-11 refresh, live delivery & refusals", () => 
     ]);
   });
 
-  it("schedules plugin chips without their hidden context, and takes an edit's chips from the edit", async () => {
+  it("schedules plugin chips without their items, and takes an edit's chips from the edit", async () => {
     const h = makeHarness();
     const id = "f".repeat(32);
     const chip = (id: string, context: string) => ({
@@ -995,7 +995,7 @@ describe("NIP-SL status trust, NIP-11 refresh, live delivery & refusals", () => 
       id,
       label: id,
       owner: "example/plans",
-      context,
+      items: [{ id: "i", text: context }],
     });
     const inner = signAs(authorSk, {
       kind: 9,
@@ -1012,7 +1012,7 @@ describe("NIP-SL status trust, NIP-11 refresh, live delivery & refusals", () => 
 
     // An older build keeps a scheduled message's chip tag when it replaces
     // the text, so a scheduled message never carries hidden context.
-    const { context: _hidden, ...labelOnly } = chip("B", "secret B");
+    const { items: _hidden, ...labelOnly } = chip("B", "secret B");
     const folder = { kind: "folder", id: "/notes", label: "notes" };
     const created = await h.client.schedule(
       {

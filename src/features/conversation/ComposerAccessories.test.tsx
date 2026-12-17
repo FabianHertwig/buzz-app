@@ -252,7 +252,12 @@ it("gives a chip-owning accessory only its own chips, with commands that end wit
         document,
         current: () => document,
         list: [
-          { id: "a", label: "A", context: "ctx", owner: "test:owner" },
+          {
+            id: "a",
+            label: "A",
+            items: [{ id: "i", text: "ctx" }],
+            owner: "test:owner",
+          },
           { id: "b", label: "B", owner: "test:someone-else" },
         ],
         insert,
@@ -263,7 +268,9 @@ it("gives a chip-owning accessory only its own chips, with commands that end wit
   );
   const chips = seen.get("owner");
   expect(seen.get("plain")).toBeUndefined();
-  expect(chips?.list).toEqual([{ id: "a", label: "A", context: "ctx" }]);
+  expect(chips?.list).toEqual([
+    { id: "a", label: "A", items: [{ id: "i", text: "ctx" }] },
+  ]);
   expect(chips?.insert({ id: "c", label: "C" })).toBe(true);
   expect(insert).toHaveBeenCalledWith("test:owner", { id: "c", label: "C" });
   expect(chips?.remove("a")).toBe(true);
@@ -359,12 +366,18 @@ it("retires chip commands when the composer moves to another message", () => {
   const scheduled = chips;
   // ...finishes after the composer moved to another, still mounted.
   view.rerender(draft({}));
-  expect(scheduled?.update({ id: "a", label: "A", context: "late" })).toBe(
-    false,
-  );
+  expect(
+    scheduled?.update({
+      id: "a",
+      label: "A",
+      items: [{ id: "i", text: "late" }],
+    }),
+  ).toBe(false);
   expect(update).not.toHaveBeenCalled();
   // The new message's own commands work.
-  expect(chips?.update({ id: "a", label: "A", context: "now" })).toBe(true);
+  expect(
+    chips?.update({ id: "a", label: "A", items: [{ id: "i", text: "now" }] }),
+  ).toBe(true);
   expect(update).toHaveBeenCalledOnce();
 });
 

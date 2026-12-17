@@ -439,9 +439,9 @@ export type ComposerAccessoryProps = Readonly<{
   /** Return keyboard focus to a stable host control when a focused accessory retires. */
   onFocusedRemoval?: (() => void) | undefined;
   /** A composer accessory that registered `chip`: its own chips in this
-   * draft, in draft order. They ride with the sent message (their `context`
-   * in its signed chip tag, for agents) and leave the draft when it sends.
-   * The commands return false once the draft can't take the edit. */
+   * draft, in draft order. They ride with the sent message (their `items` in
+   * its signed chip tag, for readers and agents) and leave the draft when it
+   * sends. The commands return false once the draft can't take the edit. */
   chips?: ComposerChips | undefined;
   /** Presentation only; the host re-resolves targets. No editor or access grant. */
   canOpen(target: string): boolean;
@@ -450,15 +450,20 @@ export type ComposerAccessoryProps = Readonly<{
    * a link in its body. */
   open(target: string): boolean;
 }>;
+/** One row a chip carries. `text` is exactly what is sent; a plugin may draw
+ * the row richer with `renderItem`, and readers without it see the text. */
+export type ComposerChipItem = Readonly<{ id: string; text: string }>;
 /** A chip a plugin puts in the composer draft. `label` shows in the chip and
- * stands in the message text; `context` (up to 4 KB of UTF-8, and the whole
- * chip, JSON-escaped, within 8 KB) rides with the message, unshown, in its
- * signed chip tag, which channel readers can see. A scheduled message carries
- * the chip's label but not its context. */
+ * stands in the message text. `items` (at most 32 with unique ids, their text
+ * up to 4 KB of UTF-8 together, and the whole chip, JSON-escaped, within 8 KB)
+ * ride with the message in its signed chip tag. The host lists them in the
+ * chip's popover, in the draft and in the sent message, so the sender and
+ * every reader see what it carries. A draft with plugin chips can't be
+ * scheduled. */
 export type ComposerChip = Readonly<{
   id: string;
   label: string;
-  context?: string | undefined;
+  items?: readonly ComposerChipItem[] | undefined;
 }>;
 export type ComposerChips = Readonly<{
   list: readonly ComposerChip[];
@@ -466,15 +471,13 @@ export type ComposerChips = Readonly<{
    * the message's chips would outgrow its 16 KB chip tag. */
   insert(chip: ComposerChip): boolean;
   remove(id: string): boolean;
-  /** Change a chip's label or context in place; false when it isn't there
+  /** Change a chip's label or items in place; false when it isn't there
    * or the change wouldn't fit. */
   update(chip: ComposerChip): boolean;
 }>;
-export type ComposerChipProps = Readonly<{
+export type ComposerChipItemProps = Readonly<{
   chip: ComposerChip;
-  remove(): boolean;
-  /** Close the chip's popover and put the caret after the chip. */
-  close(): void;
+  item: ComposerChipItem;
 }>;
 export type ComposerAccessory = Readonly<{
   /** Defaults to the composer. Message accessories sit beside reactions;
@@ -491,14 +494,21 @@ export type ComposerAccessory = Readonly<{
   order?: number;
   component: ComponentType<ComposerAccessoryProps>;
   /** Composer accessories only: this accessory owns chips in the draft
-   * (`props.chips`). Pressing one opens `component` in a popover from the
-   * chip, or calls `open` instead. With neither, the chip only shows. */
+   * (`props.chips`). Pressing a chip opens the host's popover listing its
+   * items, with a remove control on each in the draft; sent messages show the
+   * same list, read-only, to every reader. */
   chip?:
     | Readonly<{
-        component?: ComponentType<ComposerChipProps> | undefined;
-        open?: ((chip: ComposerChip) => void) | undefined;
         /** Drawn before each chip's label, scaled to the chip's icon box. */
         icon?: ComponentType<{ chip: ComposerChip }> | undefined;
+        /** Draws one item's row in the popover; the host draws `item.text`
+         * without it, and where the plugin is absent or fails. */
+        renderItem?: ComponentType<ComposerChipItemProps> | undefined;
+        /** Called after the user removes an item in the draft; the host has
+         * already removed it, and the chip with its last item. */
+        onRemoveItem?:
+          | ((chip: ComposerChip, itemId: string) => void)
+          | undefined;
       }>
     | undefined;
 }>;

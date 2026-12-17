@@ -422,7 +422,7 @@ export const test = base.extend({
                     id: "plan",
                     label: "**Launch** plan",
                     owner: "fixture.chips/plans",
-                    context: "Hidden launch context",
+                    items: [{ id: "ship", text: "Hidden launch context" }],
                   },
                 ]),
               ],

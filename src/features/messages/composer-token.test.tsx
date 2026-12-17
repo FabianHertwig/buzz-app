@@ -158,7 +158,7 @@ it("keeps typing right after a chip out of the chip's undo step", async () => {
     id: "plan",
     label: "Launch plan",
     owner: "example/plans",
-    context: "Ship it",
+    items: [{ id: "i", text: "Ship it" }],
   };
   // History joins edits less than 500ms apart; hold the clock still.
   const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
@@ -185,7 +185,7 @@ it("keeps typing right after a chip's update or removal out of that undo step", 
     id: "plan",
     label: "Launch plan",
     owner: "example/plans",
-    context: "Ship it",
+    items: [{ id: "i", text: "Ship it" }],
   };
   const removers: (() => boolean)[] = [];
   const f = mount("Use ", 16000, (_token, _returnCaret, remove) => {
@@ -195,7 +195,7 @@ it("keeps typing right after a chip's update or removal out of that undo step", 
   act(() => {
     expect(f.input.insertChip(chip)).toBe(true);
   });
-  const cleared = { ...chip, context: "" };
+  const cleared = { ...chip, items: [] };
   const typeAfter = async (change: () => boolean) => {
     // History joins edits less than 500ms apart; hold the clock still.
     const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
@@ -235,14 +235,14 @@ it("keeps a chip update's undo boundary when the next edit is refused", async ()
     id: "plan",
     label: "Launch plan",
     owner: "example/plans",
-    context: "Ship it",
+    items: [{ id: "i", text: "Ship it" }],
   };
   // One UTF-16 unit left once the chip is in: a two-unit edit is refused.
   const f = mount("Use ", "Use Launch plan ".length + 1);
   act(() => {
     expect(f.input.insertChip(chip)).toBe(true);
   });
-  const cleared = { ...chip, context: "" };
+  const cleared = { ...chip, items: [] };
   act(() => f.input.setSelectionRange(4, 4));
   const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
   try {
@@ -275,13 +275,15 @@ it("keeps a chip's details to the document they opened in, across a restored che
     id: "plan",
     label: "Plan",
     owner: "example/plans",
-    context,
+    items: [{ id: "i", text: context }],
   });
   let remove: (() => boolean) | undefined;
   let caret: (() => boolean) | undefined;
-  const f = mount("", 16000, (_token, returnCaret, next) => {
+  let update: ((token: ComposerToken) => boolean) | undefined;
+  const f = mount("", 16000, (_token, returnCaret, next, change) => {
     remove = next;
     caret = returnCaret;
+    update = change;
     return null;
   });
   act(() => {
@@ -299,6 +301,7 @@ it("keeps a chip's details to the document they opened in, across a restored che
   // A slow removal from the edit's details...
   const late = remove;
   const lateCaret = caret;
+  const lateUpdate = update;
   // ...finishes after Cancel brought the draft back.
   act(() => restore?.());
   // Restoring doesn't report a change: the host already holds that draft.
@@ -307,6 +310,8 @@ it("keeps a chip's details to the document they opened in, across a restored che
     expect(late?.()).toBe(false);
     // Closing those details later leaves the restored draft's caret alone.
     expect(lateCaret?.()).toBe(false);
+    // Nor can a row removed from them change the restored draft's chip.
+    expect(lateUpdate?.(plan("edit, one row fewer"))).toBe(false);
   });
   expect(f.draft()).toBe(before);
   expect(f.input).toHaveValue("Plan ");
@@ -319,6 +324,11 @@ it("keeps a chip's details to the document they opened in, across a restored che
       ),
     ).toBe(true);
   });
+  // Removing a row from the current details changes the chip in place.
+  act(() => {
+    expect(update?.(plan("one row fewer"))).toBe(true);
+  });
+  expect(chips(f.draft()).map((c) => c.token)).toEqual([plan("one row fewer")]);
   act(() => {
     expect(remove?.()).toBe(true);
   });
@@ -331,7 +341,7 @@ it("restores a reopened message's chips from their text only where it is unambig
     id,
     label,
     owner: "example/docs",
-    context: `notes ${id}`,
+    items: [{ id: "i", text: `notes ${id}` }],
   });
   const a = notes("a", "3 comments");
   const bold = notes("b", "**Launch** plan");
@@ -404,7 +414,7 @@ it("keeps a plugin's chips signable: inserts, updates and removes in place, refu
     id,
     label: `Plan ${id}`,
     owner: "example/plans",
-    context,
+    items: [{ id: "i", text: context }],
   });
   const isPlan = (id: string) => (token: ComposerToken) =>
     token.kind === "plugin" && token.id === id;
@@ -466,7 +476,7 @@ it("keeps a draft sendable whichever path adds the chip", () => {
     id,
     label: id,
     owner: "example/plans",
-    context,
+    items: [{ id: "i", text: context }],
   });
   const f = mount("Use /no", 40_000);
   // Fill the 16 KB chip tag with plugin chips until no more fit.
@@ -702,7 +712,7 @@ it("restores a chip only from chip data its snapshot keeps", () => {
             id: "plan",
             label: "**Launch**",
             owner: "example/plans",
-            context: "Ship it",
+            items: [{ id: "i", text: "Ship it" }],
           },
         },
       },

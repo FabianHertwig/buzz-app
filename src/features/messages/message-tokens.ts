@@ -92,9 +92,10 @@ export function savedTokens(tokens: readonly unknown[]) {
   return known;
 }
 
-/** A scheduled message's tags with its plugin chips' hidden context left
- * out. Older builds keep a scheduled message's chip tag when they replace its
- * text, so context there could outlive the chip; labels and ids stay. */
+/** A scheduled message's tags with its plugin chips' rows left out. Older
+ * builds keep a scheduled message's chip tag when they replace its text, so
+ * rows there could outlive the chip; labels and ids stay. The composer offers
+ * no scheduling for a draft with plugin chips; this guards the rest. */
 export function withoutChipContext(
   tags: readonly (readonly string[])[],
 ): string[][] {
@@ -113,10 +114,11 @@ export function withoutChipContext(
         JSON.stringify(
           tokens.map((token) => {
             if (!token || typeof token !== "object") return token;
-            const { context: _hidden, ...rest } = token as Record<
-              string,
-              unknown
-            >;
+            const {
+              context: _context,
+              items: _items,
+              ...rest
+            } = token as Record<string, unknown>;
             return rest;
           }),
         ),

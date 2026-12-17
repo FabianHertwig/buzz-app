@@ -430,6 +430,11 @@ if that desktop app is up and running.
   **Dismiss** in their menu clears one from the list on this device.
   **Scheduled** in the sidebar lists them from every conversation: click one
   to open its conversation. Its count is how many didn't send.
+- **Plugin chips.** A plugin can attach content to your message as a chip in the
+  message box. Click the chip to see each item it attaches, and remove any with
+  its **×**. Everyone in the conversation sees the same chip on the sent message
+  and can click it to read what was attached. A message with plugin chips can't
+  be scheduled.
 - **Drafts.** Every message box open on a conversation shares its draft. A box
   you aren't working in follows a draft edited, sent or cleared elsewhere. If
   that could lose your work, **This draft changed elsewhere** offers **Keep my
