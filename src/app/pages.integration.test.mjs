@@ -610,6 +610,5 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
     else delete globalThis.localStorage;
   }
   // A real Vite server, the whole service graph and every page render take
-  // seconds alone, so the default budget expires under a parallel suite. In a
-  // pre-push run of 86 related test files on a loaded laptop it took 34-36 s.
-}, 60_000);
+  // seconds alone, so the default budget expires under a parallel suite.
+}, 30_000);
