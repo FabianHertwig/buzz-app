@@ -1610,6 +1610,45 @@ it("Inbox rows carry their preview message's signed mentions and edit state", ()
   expect(preview()?.edited).toBe(true);
 });
 
+it("Inbox previews apply each channel's own edits and deletions across several channels", () => {
+  const h = setup();
+  for (const channel of ["room", "side", "calm"]) h.grant(channel);
+  const mention = (channel: string, text: string, at: number) =>
+    message(h.alice, channel, `@viewer ${text}`, at, [["p", h.viewer.pubkey]]);
+  const roomOne = mention("room", "room one", 12);
+  const roomTwo = mention("room", "room two", 20);
+  const sideOne = mention("side", "side one", 13);
+  const sideTwo = mention("side", "side two", 21);
+  const calmOne = mention("calm", "calm one", 14);
+  const calmTwo = mention("calm", "calm two", 22);
+  h.emit([roomOne, roomTwo, sideOne, sideTwo, calmOne, calmTwo]);
+  const edit = (target: RelayEvent, content: string) =>
+    signed(h.alice, { kind: 40003, content, tags: [["e", target.id]] });
+  const remove = (target: RelayEvent) =>
+    signed(h.alice, { kind: 5, content: "", tags: [["e", target.id]] });
+  const roomEdit = edit(roomTwo, "@viewer room edited");
+  const calmEdit = edit(calmOne, "@viewer calm edited");
+  h.emit([roomEdit, calmEdit]);
+  // An edit that is itself deleted no longer applies, and a deletion in one
+  // channel leaves the others alone.
+  h.emit([remove(calmEdit), remove(sideTwo)]);
+  const item = (target: RelayEvent) =>
+    h.session.unread
+      .inbox()
+      .items.find((row) => row.previewMessageId === target.id);
+  expect(item(roomTwo)).toMatchObject({
+    preview: "@viewer room edited",
+    previewMentions: { edited: true },
+  });
+  expect(item(roomOne)?.preview).toBe("@viewer room one");
+  expect(item(roomOne)?.previewMentions?.edited).toBeUndefined();
+  expect(item(calmOne)?.preview).toBe("@viewer calm one");
+  expect(item(calmOne)?.previewMentions?.edited).toBeUndefined();
+  expect(item(calmTwo)?.preview).toBe("@viewer calm two");
+  expect(item(sideTwo)).toBeUndefined();
+  expect(item(sideOne)?.preview).toBe("@viewer side one");
+});
+
 it("activity attachment labels follow edits and notify preview subscribers", () => {
   const h = setup();
   h.grant("room");
@@ -2083,7 +2122,9 @@ it("late reading leases cannot clear a newer manual unread action", async () => 
   h.emit([row]);
   const handle = h.session.unread.reading("room");
   await h.session.unread.markUnreadLocal(h.target);
-  await handle.observe([row.id]);
+  // Each call says it read nothing, so no relay mark follows it.
+  expect(await handle.observe([row.id])).toEqual([]);
+  expect(await handle.catchUp(row.id)).toBe(false);
   expect(h.journal()?.state.frontiers).toEqual({});
   expect(h.snapshot().manual).toBe("local-only");
 });
@@ -3692,6 +3733,34 @@ it("channel read atomically clears owned marks through the click, preserving oth
   expect(h.session.channels.window("room").rows).toHaveLength(0);
 });
 
+it("mark all limited to channel ids reads only those it may", async () => {
+  const h = setup();
+  h.grant("room");
+  h.grant("other");
+  h.grant("revoked");
+  h.emit([
+    message(h.alice, "room", "one", 11),
+    message(h.alice, "other", "two", 12),
+    message(h.alice, "revoked", "three", 13),
+  ]);
+  clock(0);
+  const unread = h.session.unread;
+  await unread.ensure();
+  h.emit([roster(h.relay, "revoked", [], 20)]);
+  const revision = h.journal()?.revision;
+  // An empty workspace marks nothing rather than the whole community.
+  expect(await unread.markAllChannelsRead(new Set())).toEqual([]);
+  expect(
+    await unread.markAllChannelsRead(new Set(["revoked", "unknown"])),
+  ).toEqual([]);
+  expect(h.journal()?.revision).toBe(revision);
+  expect(await unread.markAllChannelsRead(new Set(["room"]))).toHaveLength(1);
+  expect(h.journal()?.state.frontiers).toEqual({ room: 11 });
+  expect(
+    unread.snapshot({ kind: "channel", channelId: "other" }),
+  ).toMatchObject({ observedCount: 1 });
+});
+
 it("mark all serialises channel reads over listed channels, skips read ones and finishes the sweep past a failure", async () => {
   const h = setup();
   h.grant("room");
@@ -4398,7 +4467,7 @@ it("catch-up rejects historical heads, failed storage and expired leases without
   const bottom = message(h.alice, "room", "bottom", 20);
   h.emit([old, bottom]);
   const lease = h.session.unread.reading("room");
-  await lease.catchUp(old.id);
+  expect(await lease.catchUp(old.id)).toBe(false);
   expect(h.journal()?.state.frontiers ?? {}).toEqual({});
   await flush();
   h.failSave();
@@ -4981,6 +5050,32 @@ it.each([
     expect(unread.attention("dm", marked.id).unread).toBe(true);
   },
 );
+
+it("a DM reading lease reports nothing read for a message it never retained", async () => {
+  const h = setup();
+  h.grant("dm");
+  h.emit([metadata(h.relay, "dm", "DM", 11, [["t", "dm"]])]);
+  const unread = h.session.unread;
+  const shown = message(h.alice, "dm", "Retained", 20);
+  h.emit([shown]);
+  // Never emitted, so no evidence verifies it.
+  const missing = message(h.alice, "dm", "Not retained", 21);
+  const lease = unread.reading("dm");
+  expect(await lease.catchUp(missing.id)).toBe(false);
+  expect(await lease.observe([missing.id])).toEqual([]);
+  expect(h.journal()?.state.frontiers.dm).toBeUndefined();
+  // A retained one still reads, and only it is reported.
+  expect(await lease.observe([shown.id, missing.id])).toEqual([shown.id]);
+  expect(h.journal()?.state.frontiers.dm).toBe(20);
+  expect(await lease.catchUp(shown.id)).toBe(true);
+  // One lease shares its first cutoff: a later message is not reported.
+  const later = message(h.alice, "dm", "Later", 30);
+  h.emit([later]);
+  expect(await lease.observe([later.id])).toEqual([]);
+  expect(await lease.catchUp(later.id)).toBe(false);
+  expect(h.journal()?.state.frontiers.dm).toBe(20);
+  lease.dispose();
+});
 
 it("a DM thread's explicit read stops where its reader would", async () => {
   const h = setup();
@@ -8570,4 +8665,228 @@ it("marking a reply unread follows its thread, for good, unless agents coordinat
   });
   await flush();
   expect(unread.following("room", agents.id)).toBe(false);
+});
+
+it("shadowState matches capability.snapshot() and capability.activity() across channel and thread states without issuing relay lookups", async () => {
+  const viewer = keypair();
+  const peer = keypair();
+  let journal: ReadJournal | undefined;
+  const readerRead = vi.fn(async () => []);
+  const channels = {
+    list: () => ({
+      channels: [
+        {
+          id: "room",
+          name: "room",
+          channelType: "stream" as const,
+          members: [viewer.pubkey, peer.pubkey],
+        },
+      ],
+    }),
+    byId: (id: string) =>
+      id === "room"
+        ? {
+            id: "room",
+            name: "room",
+            channelType: "stream" as const,
+            members: [viewer.pubkey, peer.pubkey],
+          }
+        : undefined,
+    subscribeList: () => () => {},
+  };
+  const reads = createReadState({
+    viewer: viewer.pubkey,
+    reader: { read: async () => [] },
+    host: {
+      decode: async () => [],
+      sign: async () => {
+        throw new Error("Not signed here");
+      },
+      publish: async () => {},
+    },
+    lock: async (_signal, work) => work(),
+    storage: {
+      capture: async () => journal,
+      close() {},
+      async update(change) {
+        journal = readJournal(change(journal), viewer.pubkey);
+        return journal;
+      },
+    },
+    floor: () => 0,
+    now: () => 100,
+    debounceMs: 60_000,
+  });
+  const unread = createUnread({
+    viewer: viewer.pubkey,
+    reader: { read: readerRead } as never,
+    reads,
+    channels: channels as never,
+  });
+  try {
+    await reads.ready;
+    // Unobserved channel with no marks returns undefined without touching reader.
+    expect(unread.shadowState("room")).toBeUndefined();
+    expect(readerRead).not.toHaveBeenCalled();
+
+    const ownRoot = message(viewer, "room", "my root", 10);
+    const reply = message(peer, "room", "reply to me", 11, [
+      ["e", ownRoot.id, "", "root"],
+    ]);
+    const mention = message(peer, "room", "ping", 12, [["p", viewer.pubkey]]);
+    const plain = message(peer, "room", "plain", 13);
+    unread.accept([ownRoot, reply, mention, plain]);
+
+    const assertParity = () => {
+      const shadow = unread.shadowState("room");
+      const snap = unread.capability.snapshot({
+        kind: "channel",
+        channelId: "room",
+      });
+      const act = unread.capability.activity("room");
+      expect(shadow).toBeDefined();
+      expect(shadow?.snapshot.observedCount).toBe(snap.observedCount);
+      expect(shadow?.snapshot.attentionCount).toBe(snap.attentionCount);
+      expect(shadow?.snapshot.coverage).toBe(snap.coverage);
+      expect(shadow?.snapshot.manual).toBe(snap.manual);
+      expect(shadow?.snapshot.row).toEqual(snap.row);
+      const actThreads = new Set(
+        (act.items ?? [])
+          .filter((item) => item.unreadCount > 0 || !!item.marked)
+          .map((item) => item.rootId),
+      );
+      const shadowThreads = new Set(
+        [...(shadow?.threads.entries() ?? [])]
+          .filter(([, info]) => info.unread)
+          .map(([id]) => id),
+      );
+      expect(shadowThreads).toEqual(actThreads);
+    };
+
+    // 1. Unread channel with mention + unread reply in viewer's thread.
+    assertParity();
+    expect(readerRead).not.toHaveBeenCalled();
+
+    // 2. Caught up to all messages (all read).
+    await reads.read("room", 13, () => true);
+    await reads.read(`thread:${ownRoot.id}`, 11, () => true);
+    assertParity();
+
+    // 3. Device-marked read message.
+    await unread.capability.markUnreadLocal({
+      kind: "message",
+      channelId: "room",
+      messageId: plain.id,
+    });
+    assertParity();
+
+    // 4. Manual channel unread mark.
+    await unread.capability.clearUnreadLocal({
+      kind: "message",
+      channelId: "room",
+      messageId: plain.id,
+    });
+    await unread.capability.markUnreadLocal({
+      kind: "channel",
+      channelId: "room",
+    });
+    assertParity();
+
+    // 5. Device mark on an ALREADY-UNREAD ordinary message (must keep row.markedCount === 1
+    // so muted-stream rowUnread parity with compute() holds).
+    await unread.capability.clearUnreadLocal({
+      kind: "channel",
+      channelId: "room",
+    });
+    const freshUnread = message(peer, "room", "fresh unread", 20);
+    unread.accept([freshUnread]);
+    await unread.capability.markUnreadLocal({
+      kind: "message",
+      channelId: "room",
+      messageId: freshUnread.id,
+    });
+    assertParity();
+    expect(unread.shadowState("room")?.snapshot.row?.markedCount).toBe(1);
+  } finally {
+    unread.dispose();
+  }
+});
+
+it("subscribeShadowDirty invalidates only cached channels whose messages cross the read floor", async () => {
+  const viewer = keypair();
+  const peer = keypair();
+  let floor = 0;
+  let journal: ReadJournal | undefined;
+  const reads = createReadState({
+    viewer: viewer.pubkey,
+    reader: { read: async () => [] },
+    host: {
+      decode: async () => [],
+      sign: async () => {
+        throw new Error("Not signed here");
+      },
+      publish: async () => {},
+    },
+    lock: async (_signal, work) => work(),
+    storage: {
+      capture: async () => journal,
+      close() {},
+      async update(change) {
+        journal = readJournal(change(journal), viewer.pubkey);
+        return journal;
+      },
+    },
+    floor: () => floor,
+    now: () => 100,
+    debounceMs: 60_000,
+  });
+  const channels = {
+    list: () => ({
+      status: "ready" as const,
+      channels: ["room-a", "room-b", "room-c"].map((id) => ({
+        id,
+        channelType: "stream" as const,
+        members: [viewer.pubkey],
+      })),
+    }),
+    subscribeList: () => () => {},
+  };
+  const unread = createUnread({
+    viewer: viewer.pubkey,
+    reader: { read: async () => [] } as never,
+    reads,
+    channels: channels as never,
+  });
+  try {
+    await reads.ready;
+    unread.accept([
+      message(peer, "room-a", "in a", 10),
+      message(peer, "room-b", "in b", 15),
+      message(peer, "room-c", "in c", 30),
+    ]);
+    const dirtySets: (ReadonlySet<string> | undefined)[] = [];
+    const stop = unread.subscribeShadowDirty((ids) => dirtySets.push(ids));
+    // Warm shadowState for all three channels so their floor bounds are recorded.
+    expect(unread.shadowState("room-a")?.snapshot.observedCount).toBe(1);
+    expect(unread.shadowState("room-b")?.snapshot.observedCount).toBe(1);
+    expect(unread.shadowState("room-c")?.snapshot.observedCount).toBe(1);
+
+    // Raise retention floor past room-b's post (15) while reading room-a; room-c (30) stays unaffected.
+    floor = 20;
+    await reads.read("room-a", 20, () => true);
+
+    const dirtyChannels = new Set<string>();
+    for (const set of dirtySets) {
+      expect(set).toBeDefined();
+      for (const id of set ?? []) dirtyChannels.add(id);
+    }
+    expect(dirtyChannels.has("room-a")).toBe(true);
+    expect(dirtyChannels.has("room-b")).toBe(true);
+    expect(dirtyChannels.has("room-c")).toBe(false);
+    expect(unread.shadowState("room-b")?.snapshot.observedCount).toBe(0);
+    expect(unread.shadowState("room-c")?.snapshot.observedCount).toBe(1);
+    stop();
+  } finally {
+    unread.dispose();
+  }
 });

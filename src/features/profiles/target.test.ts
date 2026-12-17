@@ -1,5 +1,6 @@
 import { profileHistoryTarget, profileHistoryRoute } from "./target";
 import { expect, it } from "vitest";
+import { npubEncode } from "nostr-tools/nip19";
 import {
   claimProfileTranscript,
   claimTranscriptFocus,
@@ -28,6 +29,8 @@ it("round-trips only exact public identity locators", () => {
     `${target}x`,
     key,
     "nostr:npub1abc",
+    // A checksummed npub whose payload is not a 32-byte key.
+    `nostr:${npubEncode("ab".repeat(20))}`,
   ])
     expect(profileKey(invalid)).toBeUndefined();
 });

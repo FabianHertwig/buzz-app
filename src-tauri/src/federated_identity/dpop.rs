@@ -158,11 +158,21 @@ impl DeviceKey {
     ) -> Result<Self, &'static str> {
         use core_foundation::{
             base::{TCFType, ToVoid},
+            dictionary::CFDictionary,
             string::CFString,
         };
-        use security_framework_sys::item::{kSecAttrTokenID, kSecAttrTokenIDSecureEnclave};
-        let token = key
-            .attributes()
+        use security_framework_sys::{
+            item::{kSecAttrTokenID, kSecAttrTokenIDSecureEnclave},
+            key::SecKeyCopyAttributes,
+        };
+        // A key deleted after the search found it has no attributes, and
+        // `SecKey::attributes` panics on that NULL.
+        let attributes = unsafe { SecKeyCopyAttributes(key.as_concrete_TypeRef()) };
+        if attributes.is_null() {
+            return Err("device-key-unavailable");
+        }
+        let attributes: CFDictionary = unsafe { CFDictionary::wrap_under_create_rule(attributes) };
+        let token = attributes
             .find(unsafe { kSecAttrTokenID.to_void() })
             .map(|value| unsafe { CFString::wrap_under_get_rule(value.cast()) }.to_string());
         let enclave =
@@ -288,11 +298,6 @@ pub(super) fn retire_stored(handle: &str, mode: DpopMode) -> Result<(), &'static
         return Ok(());
     }
     delete_key(handle, mode)
-}
-/// No key can have been created here, so none is stored.
-#[cfg(not(target_os = "macos"))]
-pub(super) fn retire_stored(_: &str, _: DpopMode) -> Result<(), &'static str> {
-    Ok(())
 }
 impl Drop for DeviceKey {
     /// Best effort for a key no stored record adopted. On an async runtime the

@@ -18,7 +18,7 @@ test.use({
 test("thread stays beside the channel whenever both panes fit", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await open(page, app);
   await page.getByRole("separator", { name: "Resize sidebar" }).press("Home");
   // A narrow thread covers the channel, removing it from the accessibility
@@ -93,9 +93,6 @@ test("thread stays beside the channel whenever both panes fit", async ({
     await channel
       .getByRole("button", { name: "Send message", exact: true })
       .click({ trial: true });
-    await page.screenshot({
-      path: testInfo.outputPath(`thread-layout-${width}-${scale}-${mode}.png`),
-    });
   }
 
   // At the physical navigation breakpoint the thread still fills the page,
@@ -558,17 +555,16 @@ test.describe("exact history resize ownership", () => {
     let release, intercepted;
     const held = new Promise((r) => (release = r)),
       seen = new Promise((r) => (intercepted = r));
-    let first = true;
+    // Hold every window read: a thread hint and StrictMode's probe run each
+    // start one before the read that reveals the thread.
     await page.route("**/api/relay/primary/query", async (route) => {
       if (
-        !first ||
         !route
           .request()
           .postDataJSON()
           .some((f) => f.thread_window)
       )
         return route.continue();
-      first = false;
       intercepted();
       await held;
       await route.continue().catch(() => {});
@@ -675,15 +671,13 @@ test.describe("exact history resize ownership", () => {
       }
       if (shift === "contraction after reading") {
         // Above the original message and every reply, where it is part of
-        // the scroll range at once.
-        await history
-          .locator(`[data-message-id="${app.exact.root.id}"]`)
-          .evaluate((el) => {
-            const spacer = document.createElement("div");
-            spacer.dataset.contraction = "";
-            spacer.style.height = "700px";
-            el.before(spacer);
-          });
+        // the scroll range at once, even while the root is held.
+        await history.locator("[data-thread-rows]").evaluate((el) => {
+          const spacer = document.createElement("div");
+          spacer.dataset.contraction = "";
+          spacer.style.height = "1200px";
+          el.prepend(spacer);
+        });
         await settle(page, history);
       }
       const y = () =>

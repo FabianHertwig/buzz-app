@@ -23,7 +23,7 @@ const handleHolders = new WeakMap<
   ReadonlyMap<string, Profile>,
   ReadonlyMap<string, number>
 >();
-function holdersOf(profiles: ReadonlyMap<string, Profile>) {
+export function holdersOf(profiles: ReadonlyMap<string, Profile>) {
   let holders = handleHolders.get(profiles);
   if (!holders) {
     const counts = new Map<string, number>();
@@ -305,8 +305,9 @@ export function useReferenceDirectory(
 export function channelForLink(
   url: string,
   channels: readonly ReferenceChannel[],
+  communityOrigin?: string,
 ) {
-  const parsed = parseBuzzLink(url);
+  const parsed = parseBuzzLink(url, communityOrigin);
   const target = parsed?.format === "legacy" ? parsed : undefined;
   return target && channels.find((item) => item.id === target.channelId);
 }
@@ -314,9 +315,10 @@ export function channelForLink(
 export function channelLinkLabel(
   url: string,
   channels: readonly ReferenceChannel[],
+  communityOrigin?: string,
 ) {
-  const channel = channelForLink(url, channels);
-  const parsed = parseBuzzLink(url);
+  const channel = channelForLink(url, channels, communityOrigin);
+  const parsed = parseBuzzLink(url, communityOrigin);
   const target = parsed?.format === "legacy" ? parsed : undefined;
   return channel
     ? `${channel.channelType === "dm" || target?.messageId ? "" : "#"}${channel.name}`

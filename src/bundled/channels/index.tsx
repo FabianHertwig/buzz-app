@@ -18,7 +18,10 @@ import { ChatCircleIcon, CopyIcon } from "../../shared/design-system/icons";
 import { isApplePlatform } from "../../features/shortcuts/format";
 import type { ArchiveShortcut, ReadShortcut } from "./ChannelsPage";
 import { createConversationFocus } from "./conversation-focus";
-import { claimsMessageLinks } from "../../features/pages/message-link";
+import {
+  claimsMessageLinks,
+  claimsThreadOpens,
+} from "../../features/pages/message-link";
 import {
   conversationRows,
   inFieldOutsideComposer,
@@ -100,15 +103,23 @@ export const apply: PluginModule["apply"] = (ctx) => {
   ));
   extensions.registerWorkspace(
     (props) => (
-      <ConversationWorkspace {...props} host={ctx} extensions={extensions} />
+      <ConversationWorkspace
+        {...props}
+        host={ctx}
+        extensions={extensions}
+        seen={ctx.reflect.get("seen")}
+      />
     ),
     {
       slots: {
+        body: true,
         headerActions: true,
         trailing: true,
         aside: true,
         replyHold: true,
+        heldThreadReads: true,
         composerDefault: true,
+        openMessage: true,
       },
     },
   );
@@ -227,6 +238,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
         membership={membership}
         seen={ctx.reflect.get("seen")}
         claimsMessageLinks={() => claimsMessageLinks(ctx.pages)}
+        claimsThreadOpens={() => claimsThreadOpens(ctx.pages)}
       />
     ),
   });

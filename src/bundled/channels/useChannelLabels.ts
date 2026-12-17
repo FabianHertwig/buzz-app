@@ -7,6 +7,7 @@ import { selectProfiles } from "../../features/relay/profile-selection";
 import { useProfileGeneration } from "../../features/relay/react";
 import {
   dmNamedParticipants,
+  dmUnnamedAgents,
   sortParticipantNames,
 } from "../../features/identity-names/participant-order";
 
@@ -23,6 +24,7 @@ export function useChannelLabels(
   queries: ProfileQueries,
   names?: IdentityNameView,
   nameCandidates?: readonly string[],
+  enrich = true,
 ) {
   const resolveName = useIdentityNames(names);
   const channels = useMemo(() => roster.filter(listed), [roster]);
@@ -59,13 +61,13 @@ export function useChannelLabels(
   );
   const generation = useProfileGeneration(queries);
   useEffect(() => {
-    if (!membership) return;
+    if (!membership || !enrich) return;
     void generation;
     const loaded = queries.snapshot();
     const missing = ids.filter((id) => !loaded.has(id));
     if (missing.length)
       void queries.ensure(missing, "background").catch(() => {});
-  }, [queries, ids, membership, generation]);
+  }, [queries, ids, membership, generation, enrich]);
   const labelled = useRef(
     new WeakMap<
       ChannelSummary,
@@ -116,5 +118,27 @@ export function useChannelLabels(
     [roster, profiles, resolveName, nameCandidates],
   );
   const labelledChannels = useMemo(() => joined.filter(listed), [joined]);
-  return { channels: labelledChannels, joined, profiles };
+  // The agents each DM's name leaves out, keyed by channel, for its row.
+  const dmAgents = useMemo(() => {
+    const labels = new Map<string, string>();
+    for (const channel of roster) {
+      if (channel.channelType !== "dm" || !channel.participants) continue;
+      const agents = dmUnnamedAgents(channel.participants, profiles);
+      if (!agents.length) continue;
+      labels.set(
+        channel.id,
+        sortParticipantNames(
+          agents.map((id) =>
+            resolveName(
+              id,
+              profiles.get(id)?.name ?? id.slice(0, 10),
+              nameCandidates ?? channel.participants,
+            ),
+          ),
+        ).join(", "),
+      );
+    }
+    return labels;
+  }, [roster, profiles, resolveName, nameCandidates]);
+  return { channels: labelledChannels, joined, profiles, dmAgents };
 }

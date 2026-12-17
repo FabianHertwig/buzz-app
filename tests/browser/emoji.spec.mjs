@@ -1,32 +1,21 @@
-import { test, expect } from "./playwright-test.mjs";
-import { createServer } from "./vite-server.mjs";
-import react from "@vitejs/plugin-react";
-import { fileURLToPath } from "node:url";
+import { test, expect } from "./source-fixture.mjs";
 import { watchPageErrors } from "./page-errors.mjs";
 
 test("community picker uses keyboard, proxy thumbnails, event-local history and scoped send/reply tags", async ({
   browserName,
   page,
 }) => {
-  let server;
   let releaseHistoric;
   const historicFailure = new Promise((resolve) => {
     releaseHistoric = resolve;
   });
   try {
-    server = await createServer({
-      root: fileURLToPath(new URL("../../", import.meta.url)),
-      configFile: false,
-      envFile: false,
-      plugins: [react()],
-      logLevel: "error",
-      server: { host: "127.0.0.1", port: 0, strictPort: false },
-    });
     const errors = watchPageErrors(page);
     let historicRequests = 0;
     await page.route("**/emoji-media/**", async (route) => {
       if (
         route.request().url().includes("original.png") &&
+        route.request().resourceType() === "image" &&
         ++historicRequests === 1
       ) {
         await historicFailure;
@@ -39,12 +28,9 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
         body: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22"><circle cx="11" cy="11" r="10" fill="purple"/></svg>',
       });
     });
-    await server.listen();
     // The host selection, not the operating system, chooses the widget mode.
     await page.emulateMedia({ colorScheme: "dark" });
-    await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/emoji.html`,
-    );
+    await page.goto(`/tests/fixtures/emoji.html`);
     const draft = () =>
       page.getByRole("textbox", { name: /Message #general|Reply to thread/ });
     const picker = page.getByRole("button", {
@@ -888,7 +874,7 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
       ),
     ).toBe("😀 🙏 👏 hello");
     // A failed passive warm-up must recover when the user requests custom emoji.
-    const cold = `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/emoji.html?cold-error`;
+    const cold = `/tests/fixtures/emoji.html?cold-error`;
     await page.goto(cold);
     await expect
       .poll(() => page.evaluate(() => window.emojiFixture.status("a")))
@@ -938,262 +924,207 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
     expect(errors.unexplained()).toEqual([]);
   } finally {
     releaseHistoric();
-    await server?.close();
   }
 });
 
 test("emoji picker recovers from repeated catalog timeouts in place and across reopening", async ({
   page,
 }) => {
-  let server;
+  const errors = watchPageErrors(page);
+  await page.route("**/emoji-media/**", (route) =>
+    route.fulfill({
+      contentType: "image/svg+xml",
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22"><circle cx="11" cy="11" r="10" fill="purple"/></svg>',
+    }),
+  );
+  // The passive read and its foreground promotion are held, then time out;
+  // the automatic retry is held until the close/reopen assertions finish.
+  await page.goto(`/tests/fixtures/emoji.html?catalog-timeouts=2&hold-catalog`);
+  await page.evaluate(() => {
+    window.sawTimeout = false;
+    new MutationObserver(() => {
+      if (document.body.textContent?.includes("timed out"))
+        window.sawTimeout = true;
+    }).observe(document.body, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+    });
+  });
+  const picker = page.getByRole("button", {
+    name: "Emoji and GIFS",
+    exact: true,
+  });
+  const region = page.getByRole("dialog", { name: "Emoji picker" });
+  const loading = region.getByRole("status").filter({
+    hasText: "Loading community emoji…",
+  });
+  const reads = () =>
+    page.evaluate(() => window.emojiFixture.report.reads.length);
   try {
-    server = await createServer({
-      root: fileURLToPath(new URL("../../", import.meta.url)),
-      configFile: false,
-      envFile: false,
-      plugins: [react()],
-      logLevel: "error",
-      server: { host: "127.0.0.1", port: 0, strictPort: false },
-    });
-    const errors = watchPageErrors(page);
-    await page.route("**/emoji-media/**", (route) =>
-      route.fulfill({
-        contentType: "image/svg+xml",
-        body: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22"><circle cx="11" cy="11" r="10" fill="purple"/></svg>',
-      }),
-    );
-    await server.listen();
-    // The passive read and its foreground promotion are held, then time out;
-    // the automatic retry is held until the close/reopen assertions finish.
-    await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/emoji.html?catalog-timeouts=2&hold-catalog`,
-    );
+    await picker.click();
+    await expect.poll(reads).toBe(2);
+    await expect(loading).toBeVisible();
+    // Time out the held reads and hold the automatic retry.
     await page.evaluate(() => {
-      window.sawTimeout = false;
-      new MutationObserver(() => {
-        if (document.body.textContent?.includes("timed out"))
-          window.sawTimeout = true;
-      }).observe(document.body, {
-        subtree: true,
-        childList: true,
-        characterData: true,
-      });
+      window.emojiFixture.releaseCatalog();
+      window.emojiFixture.holdCatalog();
     });
-    const picker = page.getByRole("button", {
-      name: "Emoji and GIFS",
-      exact: true,
-    });
-    const region = page.getByRole("dialog", { name: "Emoji picker" });
-    const loading = region.getByRole("status").filter({
-      hasText: "Loading community emoji…",
-    });
-    const reads = () =>
-      page.evaluate(() => window.emojiFixture.report.reads.length);
-    try {
-      await picker.click();
-      await expect.poll(reads).toBe(2);
-      await expect(loading).toBeVisible();
-      // Time out the held reads and hold the automatic retry.
-      await page.evaluate(() => {
-        window.emojiFixture.releaseCatalog();
-        window.emojiFixture.holdCatalog();
-      });
-      await expect.poll(reads).toBe(3);
-      await expect(loading).toBeVisible();
-      await expect(region.getByRole("alert")).toHaveCount(0);
-      // Closing and reopening mid-recovery neither shows the error nor stops recovery.
-      await page.keyboard.press("Escape");
-      await expect(region).toHaveCount(0);
-      await picker.click();
-      await expect(loading).toBeVisible();
-      await expect(region.getByRole("alert")).toHaveCount(0);
-    } finally {
-      await page.evaluate(() => window.emojiFixture.releaseCatalog());
-    }
-    await expect(
-      page.locator('em-emoji-picker [data-id="buzz-custom"]'),
-    ).toHaveCount(1);
-    await expect(loading).toHaveCount(0);
+    await expect.poll(reads).toBe(3);
+    await expect(loading).toBeVisible();
     await expect(region.getByRole("alert")).toHaveCount(0);
-    expect(await reads()).toBe(3);
-    expect(await page.evaluate(() => window.sawTimeout)).toBe(false);
-    expect(errors.unexplained()).toEqual([]);
+    // Closing and reopening mid-recovery neither shows the error nor stops recovery.
+    await page.keyboard.press("Escape");
+    await expect(region).toHaveCount(0);
+    await picker.click();
+    await expect(loading).toBeVisible();
+    await expect(region.getByRole("alert")).toHaveCount(0);
   } finally {
-    await server?.close();
+    await page.evaluate(() => window.emojiFixture.releaseCatalog());
   }
+  await expect(
+    page.locator('em-emoji-picker [data-id="buzz-custom"]'),
+  ).toHaveCount(1);
+  await expect(loading).toHaveCount(0);
+  await expect(region.getByRole("alert")).toHaveCount(0);
+  expect(await reads()).toBe(3);
+  expect(await page.evaluate(() => window.sawTimeout)).toBe(false);
+  expect(errors.unexplained()).toEqual([]);
 });
 
 test("the first toned pick asks for a default skin tone", async ({ page }) => {
-  let server;
-  try {
-    server = await createServer({
-      root: fileURLToPath(new URL("../../", import.meta.url)),
-      configFile: false,
-      envFile: false,
-      plugins: [react()],
-      logLevel: "error",
-      server: { host: "127.0.0.1", port: 0, strictPort: false },
-    });
-    const errors = watchPageErrors(page);
-    await server.listen();
-    await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/emoji.html`,
+  const errors = watchPageErrors(page);
+  await page.goto(`/tests/fixtures/emoji.html`);
+  const draft = page.getByRole("textbox", { name: /Message #general/ }).first();
+  const picker = page
+    .getByRole("button", { name: "Emoji and GIFS", exact: true })
+    .first();
+  const openPicker = async () => {
+    await picker.click();
+    await expect(
+      page.getByRole("searchbox", { name: "Search emoji" }),
+    ).toBeVisible();
+  };
+  const savedTone = () =>
+    page.evaluate(() => localStorage.getItem("emoji-mart.skin"));
+  const usage = () =>
+    page.evaluate(() =>
+      JSON.parse(localStorage.getItem("buzz.emoji-usage.v1") ?? "{}"),
     );
-    const draft = page
-      .getByRole("textbox", { name: /Message #general/ })
+  const grid = (label) =>
+    page
+      .locator(`em-emoji-picker .category button[aria-label="${label}"]`)
       .first();
-    const picker = page
-      .getByRole("button", { name: "Emoji and GIFS", exact: true })
-      .first();
-    const openPicker = async () => {
-      await picker.click();
-      await expect(
-        page.getByRole("searchbox", { name: "Search emoji" }),
-      ).toBeVisible();
-    };
-    const savedTone = () =>
-      page.evaluate(() => localStorage.getItem("emoji-mart.skin"));
-    const usage = () =>
-      page.evaluate(() =>
-        JSON.parse(localStorage.getItem("buzz.emoji-usage.v1") ?? "{}"),
-      );
-    const grid = (label) =>
-      page
-        .locator(`em-emoji-picker .category button[aria-label="${label}"]`)
-        .first();
-    const toneMenu = page.locator("em-emoji-picker #root > .menu");
-    await draft.fill("");
-    await openPicker();
-    expect(await savedTone()).toBeNull();
-    // Emoji without tones insert straight away.
-    await grid("😀").click();
-    await expect(draft).toContainText("😀");
-    await draft.fill("");
-    await openPicker();
-    // The first toned pick opens the tone menu, showing that emoji's tones.
-    await grid("👍").click();
-    await expect(toneMenu).toBeVisible();
-    expect(
-      await toneMenu
-        .locator(".option .skin-tone-4")
-        .evaluate((tone) => getComputedStyle(tone, "::before").content),
-    ).toBe('"👍🏽"');
-    // Dismissing inserts nothing and saves nothing; the hand shows tones again.
-    await expect(toneMenu.locator('input[value="1"]')).toBeFocused();
-    await page.keyboard.press("Escape");
-    await expect(toneMenu).toHaveCount(0);
-    await expect(draft).not.toContainText("👍");
-    expect(await savedTone()).toBeNull();
-    // Nor does it count as a use.
-    expect(await usage()).toEqual({ grinning: 1 });
-    await page
-      .getByRole("button", { name: "Choose default skin tone" })
-      .click();
-    await expect(toneMenu.locator('input[value="1"]')).toBeFocused();
-    expect(
-      await toneMenu
-        .locator(".option .skin-tone-4")
-        .evaluate((tone) => getComputedStyle(tone, "::before").content),
-    ).toBe('"🤙🏽"');
-    await page.keyboard.press("Escape");
-    // Choosing a tone inserts the emoji in it and makes it the default.
-    await grid("👍").click();
-    await toneMenu.locator(".option").nth(3).click();
-    await expect(draft).toContainText("👍🏽");
-    expect(await savedTone()).toBe("4");
-    expect(await usage()).toEqual({ grinning: 1, "+1": 1 });
-    await draft.fill("");
-    await openPicker();
-    await grid("👍🏽").click();
-    await expect(toneMenu).toHaveCount(0);
-    await expect(draft).toContainText("👍🏽");
-    expect(errors.unexplained()).toEqual([]);
-  } finally {
-    await server?.close();
-  }
+  const toneMenu = page.locator("em-emoji-picker #root > .menu");
+  await draft.fill("");
+  await openPicker();
+  expect(await savedTone()).toBeNull();
+  // Emoji without tones insert straight away.
+  await grid("😀").click();
+  await expect(draft).toContainText("😀");
+  await draft.fill("");
+  await openPicker();
+  // The first toned pick opens the tone menu, showing that emoji's tones.
+  await grid("👍").click();
+  await expect(toneMenu).toBeVisible();
+  expect(
+    await toneMenu
+      .locator(".option .skin-tone-4")
+      .evaluate((tone) => getComputedStyle(tone, "::before").content),
+  ).toBe('"👍🏽"');
+  // Dismissing inserts nothing and saves nothing; the hand shows tones again.
+  await expect(toneMenu.locator('input[value="1"]')).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(toneMenu).toHaveCount(0);
+  await expect(draft).not.toContainText("👍");
+  expect(await savedTone()).toBeNull();
+  // Nor does it count as a use.
+  expect(await usage()).toEqual({ grinning: 1 });
+  await page.getByRole("button", { name: "Choose default skin tone" }).click();
+  await expect(toneMenu.locator('input[value="1"]')).toBeFocused();
+  expect(
+    await toneMenu
+      .locator(".option .skin-tone-4")
+      .evaluate((tone) => getComputedStyle(tone, "::before").content),
+  ).toBe('"🤙🏽"');
+  await page.keyboard.press("Escape");
+  // Choosing a tone inserts the emoji in it and makes it the default.
+  await grid("👍").click();
+  await toneMenu.locator(".option").nth(3).click();
+  await expect(draft).toContainText("👍🏽");
+  expect(await savedTone()).toBe("4");
+  expect(await usage()).toEqual({ grinning: 1, "+1": 1 });
+  await draft.fill("");
+  await openPicker();
+  await grid("👍🏽").click();
+  await expect(toneMenu).toHaveCount(0);
+  await expect(draft).toContainText("👍🏽");
+  expect(errors.unexplained()).toEqual([]);
 });
 
 test("a tone chosen at the first toned pick inserts even when it cannot be saved", async ({
   page,
 }) => {
-  let server;
-  try {
-    server = await createServer({
-      root: fileURLToPath(new URL("../../", import.meta.url)),
-      configFile: false,
-      envFile: false,
-      plugins: [react()],
-      logLevel: "error",
-      server: { host: "127.0.0.1", port: 0, strictPort: false },
-    });
-    const errors = watchPageErrors(page);
-    await server.listen();
-    // Storage reads work, but saving the tone is refused (a full quota).
-    await page.addInitScript(() => {
-      const storage = window.localStorage;
-      const refuse = (key) => {
-        if (key === "emoji-mart.skin")
-          throw new DOMException("full", "QuotaExceededError");
-      };
-      const proxy = new Proxy(storage, {
-        get(target, key) {
-          if (key === "setItem")
-            return (name, value) => {
-              refuse(name);
-              target.setItem(name, value);
-            };
-          const value = Reflect.get(target, key);
-          return typeof value === "function" ? value.bind(target) : value;
-        },
-        set(target, key, value) {
-          refuse(key);
-          target.setItem(key, value);
-          return true;
-        },
-      });
-      Object.defineProperty(window, "localStorage", { value: proxy });
-    });
-    await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/emoji.html`,
-    );
-    const draft = page
-      .getByRole("textbox", { name: /Message #general/ })
-      .first();
-    const openPicker = async () => {
-      await page
-        .getByRole("button", { name: "Emoji and GIFS", exact: true })
-        .first()
-        .click();
-      await expect(
-        page.getByRole("searchbox", { name: "Search emoji" }),
-      ).toBeVisible();
+  const errors = watchPageErrors(page);
+  // Storage reads work, but saving the tone is refused (a full quota).
+  await page.addInitScript(() => {
+    const storage = window.localStorage;
+    const refuse = (key) => {
+      if (key === "emoji-mart.skin")
+        throw new DOMException("full", "QuotaExceededError");
     };
-    const toneMenu = page.locator("em-emoji-picker #root > .menu");
-    await draft.fill("");
-    await openPicker();
+    const proxy = new Proxy(storage, {
+      get(target, key) {
+        if (key === "setItem")
+          return (name, value) => {
+            refuse(name);
+            target.setItem(name, value);
+          };
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+      set(target, key, value) {
+        refuse(key);
+        target.setItem(key, value);
+        return true;
+      },
+    });
+    Object.defineProperty(window, "localStorage", { value: proxy });
+  });
+  await page.goto(`/tests/fixtures/emoji.html`);
+  const draft = page.getByRole("textbox", { name: /Message #general/ }).first();
+  const openPicker = async () => {
     await page
-      .locator('em-emoji-picker .category button[aria-label="👍"]')
+      .getByRole("button", { name: "Emoji and GIFS", exact: true })
       .first()
       .click();
-    // Mart focuses the current tone once the menu has opened.
-    await expect(toneMenu.locator('input[value="1"]')).toBeFocused();
-    await toneMenu.locator('input[value="4"]').focus();
-    await page.keyboard.press("Enter");
-    await expect(draft).toContainText("👍🏽");
-    expect(
-      await page.evaluate(() => localStorage.getItem("emoji-mart.skin")),
-    ).toBeNull();
-    // Chosen once this session: the next toned pick inserts without asking.
-    await draft.fill("");
-    await openPicker();
-    await page
-      .locator('em-emoji-picker .category button[aria-label="👍🏽"]')
-      .first()
-      .click();
-    await expect(toneMenu).toHaveCount(0);
-    await expect(draft).toContainText("👍🏽");
-    expect(errors.unexplained()).toEqual([]);
-  } finally {
-    await server?.close();
-  }
+    await expect(
+      page.getByRole("searchbox", { name: "Search emoji" }),
+    ).toBeVisible();
+  };
+  const toneMenu = page.locator("em-emoji-picker #root > .menu");
+  await draft.fill("");
+  await openPicker();
+  await page
+    .locator('em-emoji-picker .category button[aria-label="👍"]')
+    .first()
+    .click();
+  // Mart focuses the current tone once the menu has opened.
+  await expect(toneMenu.locator('input[value="1"]')).toBeFocused();
+  await toneMenu.locator('input[value="4"]').focus();
+  await page.keyboard.press("Enter");
+  await expect(draft).toContainText("👍🏽");
+  expect(
+    await page.evaluate(() => localStorage.getItem("emoji-mart.skin")),
+  ).toBeNull();
+  // Chosen once this session: the next toned pick inserts without asking.
+  await draft.fill("");
+  await openPicker();
+  await page
+    .locator('em-emoji-picker .category button[aria-label="👍🏽"]')
+    .first()
+    .click();
+  await expect(toneMenu).toHaveCount(0);
+  await expect(draft).toContainText("👍🏽");
+  expect(errors.unexplained()).toEqual([]);
 });

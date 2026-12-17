@@ -282,7 +282,7 @@ test("media review hands off the thread draft, contains focus and keeps narrow c
 
 test("shared thread UI auto-loads, follows live replies, retries and isolates retargeted drafts", async ({
   page,
-}, testInfo) => {
+}) => {
   const server = await createMessagesServer();
   const errors = watchPageErrors(page);
   try {
@@ -322,8 +322,11 @@ test("shared thread UI auto-loads, follows live replies, retries and isolates re
       exact: true,
     });
     const history = panel.getByRole("region", { name: "Thread messages" });
+    await feed.evaluate((el) => {
+      el.scrollTop = 0;
+    });
     const feedAuthorAvatar = feed.locator(
-      '[data-message-id="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"] [data-avatar-shape]',
+      '[data-message-id="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"] [data-avatar-shape]',
     );
     await expect(feedAuthorAvatar).toHaveAttribute(
       "data-avatar-shape",
@@ -396,37 +399,8 @@ test("shared thread UI auto-loads, follows live replies, retries and isolates re
       "data-avatar-shape",
       "squircle",
     );
-    // Replies still group together, with the avatar on their final human row.
-    const threadHumanAvatar = history
-      .getByRole("heading", { name: "Markdown reply", level: 2 })
-      .locator("xpath=ancestor::*[@data-message-id][1]")
-      .locator("[data-avatar-shape]")
-      .first();
-    await expect(threadHumanAvatar).toHaveAttribute(
-      "data-avatar-shape",
-      "circle",
-    );
     await page.evaluate(() => {
       document.documentElement.dataset.colorMode = "dark";
-    });
-    const evidence = testInfo.outputPath("human-agent-thread-avatars.png");
-    const humanBox = await threadHumanAvatar.boundingBox();
-    const agentBox = await threadAgentAvatar.boundingBox();
-    const panelBox = await panel.boundingBox();
-    if (!humanBox || !agentBox || !panelBox)
-      throw new Error("Missing avatar evidence bounds");
-    const top = Math.max(0, Math.min(humanBox.y, agentBox.y) - panelBox.y - 36);
-    const bottom =
-      Math.max(humanBox.y + humanBox.height, agentBox.y + agentBox.height) -
-      panelBox.y +
-      72;
-    await panel.screenshot({
-      path: evidence,
-      clip: { x: 0, y: top, width: 440, height: bottom - top },
-    });
-    await testInfo.attach("human-agent-thread-avatars", {
-      path: evidence,
-      contentType: "image/png",
     });
     await expect(
       history.getByText("Rendered from an agent envelope", { exact: true }),
@@ -576,6 +550,10 @@ test("shared thread UI auto-loads, follows live replies, retries and isolates re
     await expect(firstReply.locator("[data-layout]")).not.toHaveAttribute(
       "data-stack-previous",
     );
+    // Replies still group together, with the avatar on their first human row.
+    await expect(
+      firstReply.locator("[data-avatar-shape]").first(),
+    ).toHaveAttribute("data-avatar-shape", "circle");
     await history.evaluate((el) => {
       el.scrollTop = 100;
       el.dispatchEvent(new Event("scroll"));
@@ -1114,14 +1092,11 @@ for (const privateSource of [false, true]) {
         const descBox = await description.boundingBox();
         const toBox = await to.boundingBox();
         expect(toBox.y - descBox.y - descBox.height).toBeLessThan(40);
-        await expect(
-          dialog.getByRole("textbox", { name: "Note (optional)" }),
-        ).toHaveAttribute("rows", "2");
         const preview = dialog.getByRole("group", {
           name: /Forwarded message from/,
         });
         const noteBox = await dialog
-          .getByRole("textbox", { name: "Note (optional)" })
+          .locator("[data-composer-dock]")
           .boundingBox();
         const previewBox = await preview.boundingBox();
         expect(Math.abs(previewBox.width - noteBox.width)).toBeLessThan(1);
@@ -1275,9 +1250,6 @@ for (const privateSource of [false, true]) {
             await expect(notice).toBeVisible();
             const box = await notice.boundingBox();
             expect(box.x + box.width).toBeLessThanOrEqual(480);
-            await form.screenshot({
-              path: test.info().outputPath(`paste-notice-${mode}.png`),
-            });
           }
         }
         await form.getByRole("button", { name: "Send message" }).click();

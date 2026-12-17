@@ -43,7 +43,11 @@ import {
   InfoIcon,
 } from "../../shared/design-system/icons";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
-import { parseBuzzLink } from "../../features/navigation/buzz-links";
+import {
+  canonicalBuzzLink,
+  parseBuzzLink,
+} from "../../features/navigation/buzz-links";
+import { splitPartition } from "../../features/relay/partition";
 import { useIdentityNames } from "../../features/identity-names/react";
 import {
   gfmPlainText,
@@ -346,7 +350,11 @@ export function useConversationTabs({
       fallbackFocus?.current?.focus({ preventScroll: true });
   }, [inlinePanelKey, fallbackFocus]);
   const mounted = useRef(false);
-  const visit = useMemo(() => ({ queries, currentId }), [queries, currentId]);
+  const { storeKey } = tabState;
+  const visit = useMemo(
+    () => ({ queries, currentId, storeKey }),
+    [queries, currentId, storeKey],
+  );
   const liveVisit = useRef(visit);
   useLayoutEffect(() => {
     mounted.current = true;
@@ -378,12 +386,10 @@ export function useConversationTabs({
   );
   const entryList = useRef<Opening[]>(entries);
   const opening = useRef<Opening | undefined>(opened);
-  const renderedChannel = useRef({ currentId, queries });
-  if (
-    renderedChannel.current.currentId !== currentId ||
-    renderedChannel.current.queries !== queries
-  ) {
-    renderedChannel.current = { currentId, queries };
+  // Page workspaces can switch tab stores without changing channels.
+  const renderedVisit = useRef(visit);
+  if (renderedVisit.current !== visit) {
+    renderedVisit.current = visit;
     entryList.current = entries;
     opening.current = opened;
   }
@@ -849,7 +855,8 @@ export function useConversationTabs({
       connection.session !== queries
     )
       return false;
-    const parsed = parseBuzzLink(url);
+    const communityOrigin = splitPartition(scope)?.communityOrigin;
+    const parsed = parseBuzzLink(url, communityOrigin);
     if (
       parsed?.format === "legacy" &&
       !parsed.messageId &&
@@ -860,7 +867,14 @@ export function useConversationTabs({
         )
     )
       return openLink(url);
-    const next = panelOpening(panels, channelId, url, origin?.rootId);
+    // Panels see an HTTPS `/open/` link as its `buzz://` form, so one that
+    // claims web pages can't take over a link Buzz shows as its own.
+    const next = panelOpening(
+      panels,
+      channelId,
+      canonicalBuzzLink(url, communityOrigin) ?? url,
+      origin?.rootId,
+    );
     if (
       next &&
       origin?.view &&

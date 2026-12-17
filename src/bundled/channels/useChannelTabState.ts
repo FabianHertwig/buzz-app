@@ -5,6 +5,7 @@ import {
   useCallback,
   useLayoutEffect,
   useMemo,
+  useRef,
   useSyncExternalStore,
 } from "react";
 import type { RelaySession } from "../../features/relay/session";
@@ -41,6 +42,8 @@ export type ConversationTab =
       focusRequest?: number | undefined;
       /** Each new value reveals `messageId` again; set only by openings at it. */
       revealRequest?: number | undefined;
+      /** Counts the tab's reveals and never resets, so each one is new. */
+      revealSequence?: number | undefined;
       /** Transient visual cue when an opening reuses this tab. */
       attentionRequest?: number | undefined;
       /** Each opening that names a read time asks for its divider anew. */
@@ -154,6 +157,43 @@ const sideEntries = (state: State) =>
   state.entries.filter(
     (entry) => entryPane(state.mainEntries, entry) === "side",
   );
+// A side pane with nothing in it stays closed when a tab lands there unasked;
+// its toggle offers the new tab.
+const sideEmpty = (state: State) =>
+  !state.sidePanel &&
+  !state.sideDrawer &&
+  !state.settings &&
+  !sideEntries(state).length &&
+  !state.tabs.some((tab) => tabPane(tab) === "side");
+/** What the person has chosen to see in a channel's panes. */
+export type TabSelection = Readonly<{
+  side: string;
+  /** The side tab shown, which may stand in for a selection that is gone. */
+  sideShown: string;
+  main: string | undefined;
+  /** Whether the side pane shows anything: open, and with something in it. */
+  paneShown: boolean;
+  sidePanel: boolean;
+  sideDrawer: ChannelDrawerOpening | undefined;
+}>;
+const selectionOf = (state: State): TabSelection => ({
+  side: state.selected,
+  sideShown: sideSelection(state) || state.selected,
+  main: state.mainSelected,
+  paneShown: state.paneOpen && !sideEmpty(state),
+  sidePanel: !!state.sidePanel,
+  sideDrawer: state.sideDrawer,
+});
+/** Whether the person chose something else to see since `from`: another
+ * tab, the side pane shown or hidden, or a side launcher. A selection that
+ * settles on the tab already shown in its place, as when a tab opens into a
+ * pane whose selection was gone, is no choice. */
+export const choseSince = (from: TabSelection, now: TabSelection) =>
+  (now.side !== from.side && now.side !== from.sideShown) ||
+  now.main !== from.main ||
+  now.paneShown !== from.paneShown ||
+  now.sidePanel !== from.sidePanel ||
+  now.sideDrawer !== from.sideDrawer;
 export const selectedTabId = (selected: string, ids: readonly string[]) =>
   ids.includes(selected) ? selected : (ids[0] ?? "");
 const sideSelection = (state: State) =>
@@ -203,6 +243,10 @@ function withThread(
       ? `${baseId}:${crypto.randomUUID()}`
       : baseId);
   const prior = existing?.kind === "thread" ? existing : undefined;
+  const revealSequence =
+    intent === "reveal"
+      ? Math.max(prior?.revealSequence ?? 0, prior?.revealRequest ?? 0) + 1
+      : prior?.revealSequence;
   const next: ConversationTab = {
     id,
     kind: "thread",
@@ -224,13 +268,15 @@ function withThread(
       intent === "focus" || (attention && intent === undefined)
         ? (prior?.focusRequest ?? 0) + 1
         : prior?.focusRequest,
-    // An opening at a read time asks for its line, not an earlier reveal.
+    // An earlier reveal belongs to its message: an opening at another message,
+    // or at a read time, does not carry it.
     revealRequest:
       intent === "reveal"
-        ? (prior?.revealRequest ?? 0) + 1
-        : unreadSince === undefined
+        ? revealSequence
+        : unreadSince === undefined && prior?.messageId === messageId
           ? prior?.revealRequest
           : undefined,
+    revealSequence,
     // Detail visits need the source thread in the other pane.
     pane: prior && !relocate ? tabPane(prior) : pane,
     rootId: prior?.rootId,
@@ -531,18 +577,12 @@ export function channelTabs(session: RelaySession, navigation?: Navigation) {
           undefined,
           pane,
         );
-        // An empty side pane stays closed; its toggle offers the new tab.
-        const sideEmpty =
-          !state.sidePanel &&
-          !state.sideDrawer &&
-          !state.settings &&
-          !sideEntries(state).length &&
-          !state.tabs.some((tab) => tabPane(tab) === "side");
         return {
           ...opened,
           selected: sideSelection(state) || state.selected,
           mainSelected: state.mainSelected,
-          paneOpen: pane === "side" && sideEmpty ? false : state.paneOpen,
+          paneOpen:
+            pane === "side" && sideEmpty(state) ? false : state.paneOpen,
         };
       });
       return true;
@@ -591,6 +631,7 @@ export function useChannelTabState(
   channelId: string | undefined,
   page = "messages",
   navigation?: Navigation,
+  cached = false,
 ) {
   const store = storeOf(session);
   const channels = useSyncExternalStore(store.subscribe, store.snapshot);
@@ -605,6 +646,51 @@ export function useChannelTabState(
   }, [navigation, store]);
   const snapshot = store.snapshot;
   const key = keyOf(page, channelId ?? "");
+  const presented = useRef<{
+    session: RelaySession;
+    cached: boolean;
+    key: string;
+  }>(undefined);
+  useLayoutEffect(() => {
+    const previous = presented.current;
+    presented.current = { session, cached, key };
+    // The workspace stays mounted during cached-to-live hydration, but data
+    // sessions (and their callbacks/editors) do not. Reopen only declarative
+    // Settings intent against the live session, never across an account,
+    // community, channel or deliberate workspace reset.
+    if (
+      !previous?.cached ||
+      cached ||
+      previous.session === session ||
+      previous.key !== key ||
+      !session.viewer ||
+      !session.scope ||
+      previous.session.viewer !== session.viewer ||
+      previous.session.scope !== session.scope
+    )
+      return;
+    const prior = storeOf(previous.session).snapshot()[key];
+    const settings = prior?.settings;
+    if (!settings) return;
+    store.update(key, (state) =>
+      state.settings
+        ? state
+        : {
+            ...state,
+            settings: {
+              id: crypto.randomUUID(),
+              channelId: settings.channelId,
+            },
+            ...(prior.selected === "settings"
+              ? { selected: "settings", paneOpen: prior.paneOpen }
+              : // Settings retained behind a hidden pane must not become
+                // the only tab of a pane that opens over the conversation.
+                !prior.paneOpen && sideEmpty(state)
+                ? { paneOpen: false }
+                : {}),
+          },
+    );
+  }, [session, store, key, cached]);
   // Retain descriptors across navigation, but protect only a mounted workspace.
   useLayoutEffect(() => store.mount(key), [key, store]);
   const state = channels[key] ?? empty;
@@ -712,6 +798,8 @@ export function useChannelTabState(
         messageId: string;
         rootId: string;
         pane?: TabPane | undefined;
+        /** Open its tab behind the selection the person has since chosen. */
+        behind?: boolean | undefined;
       },
       /** A new visit keeps the current selection instead of the conversation. */
       keep = false,
@@ -771,6 +859,18 @@ export function useChannelTabState(
             : keep || host
               ? next
               : { ...next, mainSelected: undefined };
+        if (routed?.behind)
+          return {
+            ...entered,
+            // The side tab shown now, which may be a fallback for a selection
+            // that is gone.
+            selected: sideSelection(state) || state.selected,
+            mainSelected: state.mainSelected,
+            paneOpen:
+              (thread?.pane ?? threadTabPane()) === "side" && sideEmpty(state)
+                ? false
+                : state.paneOpen,
+          };
         return host
           ? withThread(
               entered,
@@ -1083,14 +1183,21 @@ export function useChannelTabState(
     () => snapshot()[key]?.mainSelected,
     [key, snapshot],
   );
+  const getSelection = useCallback(
+    () => selectionOf(snapshot()[key] ?? empty),
+    [key, snapshot],
+  );
   // Workspace callbacks list this object as a dependency; a fresh object per
   // render would recreate them and re-render every memoized message row.
   return useMemo(
     () => ({
       ...state,
+      storeKey: key,
+      selection: selectionOf(state),
       // Synchronous actions need the selection before React rerenders.
       getSelected,
       getMainSelected,
+      getSelection,
       threadVisits,
       detailVisits,
       setEntries,
@@ -1115,8 +1222,10 @@ export function useChannelTabState(
     }),
     [
       state,
+      key,
       getSelected,
       getMainSelected,
+      getSelection,
       threadVisits,
       detailVisits,
       setEntries,

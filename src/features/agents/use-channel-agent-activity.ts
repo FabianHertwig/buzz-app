@@ -7,13 +7,14 @@ const noop = () => {};
 export function useChannelActivitySubscription(
   activity: Activity | undefined,
   channelId: string | undefined,
+  changes?: "requests",
 ) {
   return useCallback(
     (listener: () => void) =>
       channelId === undefined
         ? noop
-        : (activity?.subscribe(listener, channelId) ?? noop),
-    [activity, channelId],
+        : (activity?.subscribe(listener, channelId, changes) ?? noop),
+    [activity, channelId, changes],
   );
 }
 

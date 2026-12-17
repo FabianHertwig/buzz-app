@@ -6,6 +6,7 @@ import {
   detailsDraftErrors,
 } from "../relay/channel-details-protocol";
 import { startingChatTitle } from "./chat-title";
+import { splitPartition } from "../relay/partition";
 import { ChatNotStarted } from "../relay/channel-writes";
 import { DraftSettings } from "./DraftSettings";
 import {
@@ -40,6 +41,7 @@ import {
   viewRevision,
 } from "../../shared/view-state";
 import { MessageComposer } from "../messages/MessageComposer";
+import { holdUnsavedEdits } from "../messages/unsaved-edits";
 import {
   parseSoloModelPicks,
   soloModelPicksKey,
@@ -51,7 +53,7 @@ import {
 } from "../messages/solo-model-picks-storage";
 import type { DraftPicks } from "../messages/ComposerModels";
 import type { MentionPicks } from "../relay/messages";
-import { useDefaultAgent } from "./default-agent";
+import { rememberStartedAgent, useDefaultAgent } from "./default-agent";
 import { draftLifetime } from "./default-lifetime";
 import { WorkspaceControl } from "./WorkspaceControl";
 import { rememberedMentions } from "../messages/remembered-mentions";
@@ -221,7 +223,13 @@ type SoloDraftProps = {
    * begun there since (an earlier refused prompt included) or it can't be
    * saved on this device; its settings may be saved only in part. */
   onFailed?:
-    | ((id: string, message: string, retry?: () => Promise<void>) => void)
+    | ((
+        id: string,
+        message: string,
+        retry?: () => Promise<void>,
+        /** The person gave up the retry: its message is dropped. */
+        abandon?: () => void,
+      ) => void)
     | undefined;
   projectId?: string | undefined;
   /** File the started chat in Favorites. */
@@ -454,7 +462,8 @@ function SoloDraftEditor({
       !!canonicalDetailsName(draftSettings.name);
     const name =
       typeof draftSettings.name === "string"
-        ? canonicalDetailsName(draftSettings.name) || startingChatTitle(draft)
+        ? canonicalDetailsName(draftSettings.name) ||
+          startingChatTitle(draft, splitPartition(scope)?.communityOrigin)
         : draftSettings.name;
     const ttlSeconds = draftLifetime(scope, draftSettings);
     const project = selectedProject;
@@ -660,8 +669,22 @@ function SoloDraftEditor({
       }
       admitted.current = true;
       const { ready } = starting;
+      // Once the relay takes it, later new chats start with this one's agent.
+      const startedWith = recipients[0];
+      if (startedWith) {
+        const at = Date.now();
+        void ready.then(
+          () => rememberStartedAgent(scope, startedWith, at),
+          () => {},
+        );
+      }
       // Observe admission immediately, even while local persistence awaits ownership.
-      void ready.catch(() => {});
+      // A refusal can withdraw the send while this start still waits for the
+      // model lock below, so the restart hold starts with the refusal itself.
+      let refusalHold: (() => void) | undefined;
+      void ready.catch((reason: unknown) => {
+        if (reason instanceof ChatNotStarted) refusalHold = holdUnsavedEdits();
+      });
       const firstPicks: MentionPicks = Object.fromEntries(
         Object.entries(picks ?? {}).filter(([pubkey]) =>
           recipients.includes(pubkey),
@@ -781,6 +804,13 @@ function SoloDraftEditor({
         let restoring = false;
         let restored = false;
         let prepared: { before: string | null; written: string } | undefined;
+        // Until the message is back in New chat or given up, this closure
+        // holds its only copy, so the automatic restart waits.
+        let releaseHold = refusalHold;
+        const release = () => {
+          releaseHold?.();
+          releaseHold = undefined;
+        };
         const restore = async () => {
           if (restoring || restored) return;
           restoring = true;
@@ -888,11 +918,14 @@ function SoloDraftEditor({
                   !writeView(scope, `${draftKey}:new-draft:agents`, pill)
                 )
                   missing.push("agents");
+                // The New chat composer reuses this store, so it takes the
+                // composer's saved place and keeps the files across a restart.
                 attachmentDraft(
                   session,
                   `${scope}:${draftKey}:new-draft`,
                   channelId,
                   true,
+                  [scope, `${draftKey}:new-draft:files`],
                 ).adopt(attached);
                 for (const chat of open()) chat.restored();
               }
@@ -912,6 +945,7 @@ function SoloDraftEditor({
                   ? "New chat holds an earlier message that couldn't be sent, so this one was not restored."
                   : "New chat has a newer draft, so your message was not restored.";
               restored = true;
+              release();
               onFailed?.(
                 channelId,
                 `Couldn't start "${name}": ${why} ${outcome}`,
@@ -925,6 +959,7 @@ function SoloDraftEditor({
               channelId,
               `Couldn't start "${name}": ${reason.message}. ${unavailable} Retry to restore your message.`,
               restore,
+              release,
             );
           } finally {
             restoring = false;

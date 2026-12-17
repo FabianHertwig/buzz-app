@@ -43,6 +43,9 @@ struct Session;
 #[derive(Default)]
 struct Registry {
     stopped: bool,
+    /// `stopped` is held for an unattended update's restart, which the main
+    /// page that took it may still call off.
+    update_reserved: bool,
     owners: HashMap<String, Owner>,
 }
 
@@ -110,6 +113,9 @@ impl Terminals {
         // return before an admitted spawn is accounted for and terminated, and
         // an already revoked owner cannot create another process.
         let mut state = self.lock()?;
+        if state.stopped {
+            return Err("Terminal service has stopped".into());
+        }
         if state.owners.get(owner).is_none_or(|owner| owner.closed) {
             return Err("Terminal owner has closed".into());
         }
@@ -176,10 +182,56 @@ impl Terminals {
         self.stop_sessions(sessions)
     }
 
+    /// Reserve an automatic relaunch without letting a terminal spawn race it.
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    pub(crate) fn stop_admission_if_idle(&self) -> bool {
+        self.stop_if_idle(false)
+    }
+
+    /// Reserve an unattended update's restart the same way. Unlike a recovery
+    /// relaunch, its page can call it off, and a new main page always does.
+    pub(crate) fn reserve_update_restart(&self) -> bool {
+        self.stop_if_idle(true)
+    }
+
+    fn stop_if_idle(&self, update: bool) -> bool {
+        let Ok(mut state) = self.lock() else {
+            return false;
+        };
+        if state.stopped
+            || state
+                .owners
+                .values()
+                .any(|owner| !owner.sessions.is_empty())
+        {
+            return false;
+        }
+        state.stopped = true;
+        state.update_reserved = update;
+        true
+    }
+
+    /// Admits terminals again after an update's restart is called off. A
+    /// recovery relaunch or a shutdown keeps them stopped.
+    pub(crate) fn release_update_restart(&self) {
+        if let Ok(mut state) = self.lock() {
+            if std::mem::take(&mut state.update_reserved) {
+                state.stopped = false;
+            }
+        }
+    }
+
+    /// A new main document has no install waiting to restart: the page that
+    /// reserved one is gone, by a reload or a web process recovery.
+    pub(crate) fn page_load(&self) {
+        self.release_update_restart();
+    }
+
     pub(crate) fn shutdown(&self) -> Result<(), String> {
         let sessions = {
             let mut state = self.lock()?;
             state.stopped = true;
+            state.update_reserved = false;
             let mut sessions = Vec::new();
             for (id, owner) in &mut state.owners {
                 owner.closed = true;

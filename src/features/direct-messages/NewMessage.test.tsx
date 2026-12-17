@@ -38,7 +38,9 @@ import {
   abbreviatedPublicKey,
   publicKeyLabels,
 } from "../../shared/identity/public-key";
-import type { RelaySession } from "../relay/session";
+import { createRelaySession, type RelaySession } from "../relay/session";
+import { keypair, profile, signed } from "../relay/testing";
+import { eventDto } from "../relay/events";
 import { NewMessage } from "./NewMessage";
 import { readView, writeView } from "../../shared/view-state";
 import { mentionDraft } from "../messages/mention-draft";
@@ -187,6 +189,7 @@ function setup({ archived = [] as string[] } = {}) {
     agentLibrary: {
       snapshot: () => agents,
       subscribe: () => () => {},
+      retain: () => () => {},
       refresh: async () => {},
     },
     emoji: {
@@ -1042,6 +1045,70 @@ it("shows selected recipient artwork without opening or sending, and updates it 
   expect(t.directMessages.open).not.toHaveBeenCalled();
   expect(t.messages.send).not.toHaveBeenCalled();
   expect(t.onOpenThread).not.toHaveBeenCalled();
+});
+
+it("shows the profile picture of a person messaged from their profile and of a restored recipient", async () => {
+  const t = setup();
+  const [person] = people;
+  if (!person) throw new Error("No person");
+  const ensure = vi.spyOn(t.session.profiles, "ensure");
+  t.profiles.set(person.pubkey, {
+    name: person.name,
+    picture: "https://media.example/person-1.png",
+  });
+  const picture = (view: ReturnType<typeof t.mount>) =>
+    view.container.querySelector(
+      '[data-new-message-body] [title="Person 1"] img',
+    );
+  const opened = t.mount(undefined, person.pubkey);
+  await waitFor(() =>
+    expect(picture(opened)).toHaveAttribute(
+      "src",
+      "https://media.example/person-1.png",
+    ),
+  );
+  opened.unmount();
+  ensure.mockClear();
+  const restored = t.mount();
+  expect(ensure).toHaveBeenCalledWith([person.pubkey]);
+  expect(picture(restored)).toHaveAttribute(
+    "src",
+    "https://media.example/person-1.png",
+  );
+});
+
+it.each([
+  ["keeps the search photo while only a verified name is loaded", false, true],
+  ["clears the search photo once a loaded profile has none", true, false],
+])("%s", async (_case, described, photo) => {
+  const t = setup();
+  const [person] = people;
+  if (!person) throw new Error("No person");
+  t.directMessages.people.mockResolvedValue({
+    people: [{ ...person, picture: "https://media.example/search.png" }],
+    hasMore: false,
+  });
+  t.profiles.set(person.pubkey, {
+    name: "person1",
+    verified: verifiedAs("person1", "person1", "Person One"),
+  });
+  Object.assign(t.session.profiles, {
+    event: (pubkey: string) =>
+      described && pubkey === person.pubkey ? {} : undefined,
+  });
+  const view = t.mount();
+  await t.user.click(await screen.findByRole("option", { name: /^person1/ }));
+  const artwork = () =>
+    [
+      ...view.container.querySelectorAll(
+        '[data-new-message-body] [title="person1"], button[aria-label="Remove person1"]',
+      ),
+    ].map((avatar) => avatar.querySelector("img")?.getAttribute("src"));
+  expect(artwork()).toEqual(
+    photo
+      ? ["https://media.example/search.png", "https://media.example/search.png"]
+      : [undefined, undefined],
+  );
 });
 
 it("addresses the draft to the person it was opened from, creating the DM only on send", async () => {
@@ -2459,6 +2526,94 @@ it("labels people by verified identity, never an editable handle, and opens the 
     true,
   );
 });
+
+it.each([
+  ["display name", "sco", 15, false],
+  ["handle", "rva", 15, false],
+  ["full name", "rowan", 15, false],
+  ["full name, after the browse ended", "rowan", 1, false],
+  ["handle, until a newer head replaces it", "rva", 15, true],
+])(
+  "finds and picks a person found only by their verified %s, on a cold cache",
+  async (_name, text, browsed, replaced) => {
+    const t = setup();
+    const relay = keypair(),
+      rowan = keypair();
+    const head = signed(relay, {
+      kind: 30382,
+      created_at: 1_000,
+      content: "",
+      tags: [
+        ["d", rowan.pubkey],
+        ["p", rowan.pubkey],
+        ["active", "true"],
+        ["display_name", "Scout"],
+        ["username", "rvale"],
+        ["full_name", "Rowan Vale"],
+        ["issuer_label", "Example"],
+        ["verified_at", "1000"],
+      ],
+    });
+    // The real directory over a relay whose search finds Rowan by the verified
+    // head alone: Rowan has no kind:0, and nothing has named Rowan before. The
+    // browse lists other people: a full first page, or all of them.
+    const others = Array.from({ length: browsed }, (_, index) =>
+      eventDto(profile(keypair(), { name: `Other ${index}` })),
+    );
+    const owner = createRelaySession({
+      viewer: keypair().pubkey,
+      relayAuthor: relay.pubkey,
+      media: () => undefined,
+      query: async () => others,
+      searchProfiles: async () => [eventDto(head)],
+      verifiedProfiles: {
+        pubkey: relay.pubkey,
+        multipleIssuers: false,
+        searchable: true,
+      },
+    });
+    onTestFinished(() => owner.dispose());
+    const real = owner.session.directMessages;
+    t.directMessages.people.mockImplementation(real.people);
+    Object.assign(t.directMessages, { verified: real.verified });
+    const listeners = new Set<() => void>();
+    Object.assign(t.session.profiles, {
+      verifiedAuthority: owner.session.profiles.verifiedAuthority,
+      subscribe(listener: () => void) {
+        listeners.add(listener);
+        return () => void listeners.delete(listener);
+      },
+    });
+    t.mount();
+    await waitFor(() => expect(recipient()).toBeEnabled());
+    await t.user.click(recipient());
+    await screen.findByRole("option", { name: /Other 0/ });
+    await t.user.type(recipient(), text);
+    const row = await screen.findByRole("option", { name: /Rowan Vale/ });
+    if (replaced) {
+      // A newer shared head (inactive) arrives while the search is open.
+      act(() => {
+        Object.assign(t.session.profiles, {
+          verifiedHeld: (pubkey: string) => pubkey === rowan.pubkey,
+          verifiedRevision: () => 1,
+          verifiedSince: (pubkey: string) => pubkey === rowan.pubkey,
+        });
+        for (const listener of listeners) listener();
+      });
+      await waitFor(() => expect(row).not.toBeInTheDocument());
+      return;
+    }
+    await t.user.click(row);
+    await t.user.type(screen.getByRole("textbox"), "Hello");
+    await t.user.click(send());
+    await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
+    expect(t.directMessages.open).toHaveBeenCalledWith(
+      [rowan.pubkey],
+      expect.any(AbortSignal),
+      true,
+    );
+  },
+);
 
 it.each([
   ["the shared profiles", true],

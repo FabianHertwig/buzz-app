@@ -94,9 +94,6 @@ test("pans and zooms an uploaded agent avatar into the saved artwork", async ({
   await page.getByRole("slider", { name: "Zoom" }).fill("2");
   // Drag the image right until its red half fills the frame.
   await drag(page, frame, 1.5, 0);
-  await page.screenshot({
-    path: test.info().outputPath("agent-avatar-crop.png"),
-  });
   await page.getByRole("button", { name: "Save", exact: true }).click();
   const { size, left, right } = await paintedArtwork(page);
   expect({ size, left, right }).toEqual({
@@ -160,9 +157,6 @@ test("pans and zooms an emoji over its background", async ({ page }) => {
   await expect(page.getByRole("dialog", { name: "Choose emoji" })).toHaveCount(
     0,
   );
-  await page.screenshot({
-    path: test.info().outputPath("agent-avatar-emoji.png"),
-  });
   await page.getByRole("button", { name: "Save", exact: true }).click();
   const { size, painted } = await paintedArtwork(page);
   expect(size).toEqual([512, 512]);

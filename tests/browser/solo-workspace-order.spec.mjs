@@ -17,7 +17,7 @@ async function createWorkspace(page, id, name) {
   await page
     .locator(`[data-solo-destination-id="${id}"]`)
     .click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Move to…", exact: true }).hover();
+  await page.getByRole("menuitem", { name: "Move to", exact: true }).hover();
   await page
     .getByRole("menuitem", { name: "Create new…", exact: true })
     .click();
@@ -121,7 +121,7 @@ test("ordinary and composed workspace headers reorder, cancel and restore", asyn
         .evaluateAll((nodes) => nodes.map((node) => node.textContent.trim()));
     await expect.poll(order).toEqual(["Work", "Home"]);
     const disclosure = composed
-      ? home.getByRole("button", { name: /tasks and chats in Home/ })
+      ? home.getByRole("button", { name: /docs and chats in Home/ })
       : heading("Home");
     const isOpen = () =>
       composed
@@ -136,7 +136,7 @@ test("ordinary and composed workspace headers reorder, cancel and restore", asyn
     await disclosure.click();
     const expanded = () =>
       composed
-        ? home.getByRole("button", { name: "Show tasks and chats in Home" })
+        ? home.getByRole("button", { name: "Show docs and chats in Home" })
         : heading("Home");
     const expectClosed = async () => {
       if (composed)
