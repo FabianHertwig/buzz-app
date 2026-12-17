@@ -6,14 +6,18 @@
 // finds the channel, decides which agents use it and keeps the device record
 // as their mirror.
 import {
-  nextOccurrence,
   OBJECT_LIMIT,
-  validateObject,
-  zoneProblem,
   type AttentionObject,
   type AttentionValue,
-  type TimerWatch,
 } from "./attention";
+import {
+  ATTENTION_SCHEMA_V2,
+  calendar,
+  CONTENT_BYTES,
+  recordProblem,
+  settleRecords,
+  unstorable,
+} from "./attention-records";
 import {
   ARTIFACT_KIND,
   deliver,
@@ -35,10 +39,7 @@ import type {
 
 export const ATTENTION_TYPE = "buzz.agent-attention";
 export const ATTENTION_SCHEMA = "agent-attention/v1";
-/** v1 plus calendar timers (a timer's `schedule`). Read, not yet written. */
-export const ATTENTION_SCHEMA_V2 = "agent-attention/v2";
-/** The largest record content (`validateObject`'s storage bound). */
-const CONTENT_BYTES = 65_535;
+export { ATTENTION_SCHEMA_V2 };
 /** Heads of the type a writer lets the channel hold, valid or not: the
  * relay's sync limit counts every one. */
 export const HEAD_LIMIT = 2 * OBJECT_LIMIT;
@@ -110,45 +111,6 @@ export const emptySet = (channel: string): AttentionSet => ({
   count: 0,
 });
 
-/** A record's problem, or undefined; a check that throws is one too, so
- * one record never stops the others. */
-const checked = (check: () => string | undefined) => {
-  try {
-    return check();
-  } catch (error) {
-    return `Record could not be read: ${String(error instanceof Error ? error.message : error)}`;
-  }
-};
-
-const calendar = (value: unknown) =>
-  !!value &&
-  typeof value === "object" &&
-  (value as { type?: unknown }).type === "timer" &&
-  (value as { schedule?: unknown }).schedule !== undefined;
-
-/** Why `value` has no `agent-attention/v1` form, or undefined: v1 defines
- * interval timers only. Calendar timers are `agent-attention/v2`, which this
- * build reads but does not write yet, so builds without a v2 reader never
- * meet one. */
-const unstorable = (value: unknown) =>
-  calendar(value)
-    ? `Calendar timers are not part of ${ATTENTION_SCHEMA}`
-    : undefined;
-
-/** Why a valid calendar timer can't run here, or undefined. NIP-AP lets
- * `armed_at` reach the last second a `Date` holds, and a first occurrence
- * past that has no date, so the record is skipped (and stays removable)
- * rather than throwing where the whole set applies. */
-const unschedulable = (value: unknown) => {
-  if (!calendar(value)) return undefined;
-  try {
-    nextOccurrence(value as TimerWatch, (value as TimerWatch).armed_at);
-    return undefined;
-  } catch {
-    return "The timer's first scheduled time is past the last date this build can hold";
-  }
-};
-
 /** Throws when `value` can't be written as an `agent-attention/v1` record.
  * `existing` says whether the record it replaces is a calendar timer, which
  * this build can remove or change to an interval timer, but not save. */
@@ -163,9 +125,6 @@ const assertStorable = (
       `${slug}: This build can't save calendar timers in a community yet.${existing ? " Remove it, or change it from a newer build." : ""}`,
     );
 };
-
-const group = (value: AttentionValue) =>
-  value.type === "interest" ? "Interests" : "watches";
 
 /** The set that `events`, the channel's current heads, describe (Reading
  * attention, step 3): a record that fails its checks is skipped and reported, the others
@@ -204,29 +163,10 @@ export async function attentionSet(
     // another slug is kept under its own `d`, so it can't hide that slug.
     const slug =
       named && (await attentionD(channel, named)) === d ? named : undefined;
-    const problem = checked(() =>
+    const problem =
       tag(event, "ar") !== "1"
         ? "Unsupported artifact envelope"
-        : !fields
-          ? "Record content is not a JSON object"
-          : !slug
-            ? "Record identity does not match its slug"
-            : fields.schema !== ATTENTION_SCHEMA &&
-                fields.schema !== ATTENTION_SCHEMA_V2
-              ? // Untrusted JSON: never coerced, as an object can throw.
-                typeof fields.schema === "string"
-                ? `Unknown schema ${fields.schema}`
-                : "Record schema is not a string"
-              : Object.keys(fields).sort().join() !== "schema,slug,value"
-                ? "Record content has other fields than schema, slug and value"
-                : encoder.encode(event.content).length > CONTENT_BYTES
-                  ? "Record content is too large"
-                  : (validateObject(slug, fields.value) ??
-                    (fields.schema === ATTENTION_SCHEMA
-                      ? unstorable(fields.value)
-                      : (zoneProblem(fields.value) ??
-                        unschedulable(fields.value)))),
-    );
+        : recordProblem(body, slug, event.content);
     const key = slug ?? `invalid/${d}`;
     if (key in heads) continue;
     heads[key] = headOf(event, d);
@@ -244,30 +184,8 @@ export async function attentionSet(
         modifiedAt,
       });
   }
-  const attention: Record<string, AttentionObject> = {};
-  const counts = { Interests: 0, watches: 0 };
-  // By slug, every Interest comes before every watch, so a watch sees whether
-  // its Interest was skipped, including over the limit.
-  for (const object of valid.sort((a, b) => (a.slug < b.slug ? -1 : 1))) {
-    const kind = group(object.value);
-    const parent =
-      object.value.type === "interest"
-        ? undefined
-        : `interest/${object.value.interest_id}`;
-    // A skipped Interest could be paused, so its watches do not run either.
-    if (parent && skipped[parent])
-      skipped[object.slug] = {
-        ...object,
-        problem: `Its Interest ${parent} is skipped`,
-      };
-    else if (++counts[kind] > OBJECT_LIMIT)
-      skipped[object.slug] = {
-        ...object,
-        problem: `Over the limit of ${OBJECT_LIMIT} ${kind}`,
-      };
-    else attention[object.slug] = object;
-  }
-  return { channel, attention, skipped, heads, count };
+  const settled = settleRecords(valid, skipped);
+  return { channel, ...settled, heads, count };
 }
 
 const sameValue = (a: unknown, b: unknown) =>
@@ -379,6 +297,7 @@ export async function publishChanges(
   io: Readonly<{ send: RevisionSender; read: SnapshotRead }>,
   set: AttentionSet,
   changes: readonly AttentionEdit[],
+  removed?: (slug: string, revision: string) => Promise<void>,
 ): Promise<Replaced> {
   const replaced = new Map<
     string,
@@ -391,7 +310,12 @@ export async function publishChanges(
   let current = set;
   for (const change of changes) {
     const prior = current.heads[change.slug];
-    const head = await publishChange(io, current, change);
+    const head = await publishChange(
+      io,
+      current,
+      change,
+      removed && ((revision) => removed(change.slug, revision)),
+    );
     replaced.set(change.slug, { prior: prior?.id, head: head?.id });
     const { [change.slug]: _, ...heads } = current.heads;
     current = {
@@ -545,6 +469,7 @@ export async function publishChange(
   io: Readonly<{ send: RevisionSender; read: SnapshotRead }>,
   set: AttentionSet,
   change: Readonly<{ slug: string; value: AttentionValue | null }>,
+  removed?: (revision: string) => Promise<void>,
 ): Promise<RelayHead | null> {
   const { slug, value } = change;
   // It can't check what a record it skipped holds, so only a removal may
@@ -599,7 +524,10 @@ export async function publishChange(
       }),
       head.id,
     );
-    if (sent.status === "accepted") return null;
+    if (sent.status === "accepted") {
+      await removed?.(sent.id);
+      return null;
+    }
     if (sent.refusal === "conflict") throw changed();
     throw new Error(`${slug} was not removed: ${sent.message}`);
   }

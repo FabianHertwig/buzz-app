@@ -21,6 +21,7 @@ import {
 import { BESTIE_TOOLS, callBestieTool, isBestieTool } from "./bestie";
 import type { BuzzClient, Context } from "./client";
 import {
+  callAddedTool,
   callToolOperation,
   type AgentToolOperation,
   type AgentToolProof,
@@ -49,6 +50,10 @@ export type AddedTool = Readonly<{
   inputSchema: Readonly<Record<string, unknown>>;
   /** A provider operation checked with these exact tool arguments. */
   operation?: AgentToolOperation;
+  /** Lets a hosted agent call it too, where its provider names it (see
+   * `RemoteAgentType.tools`). Its client then has no device-only parts, and
+   * `context.hosted` names the call and turn its provider reports. */
+  hosted?: true;
   /** Runs as the agent in `context`. Use `client.signal` to cancel waits and
    * check it before external writes. A throw is a tool error for the agent. */
   call(
@@ -286,12 +291,7 @@ async function dispatchSessionTool(
   added: readonly AddedTool[],
 ): Promise<Reply> {
   const tool = added.find((tool) => tool.name === name);
-  if (tool) {
-    // A plugin's tool doesn't get the agent's device settings, Bestie or
-    // the owner's workspaces.
-    const { settings: _, bestie: __, workspaces: ___, ...plugin } = client;
-    return tool.call(plugin, context, args);
-  }
+  if (tool) return callAddedTool(client, context, tool, { args });
   if (isSoloWorkerTool(name)) return callSoloWorkerTool(client, name, args);
   if (isPluginTool(name)) return callPluginTool(client, context, name, args);
   if (isSettingsTool(name)) return callSettingsTool(client, name, args);
@@ -304,5 +304,5 @@ async function dispatchSessionTool(
     throw new Error(
       `Attention is off for you on this device, so these tools do nothing now.\n(classifier: ${attention.classifier()})`,
     );
-  return callAttentionTool(attention, name, args);
+  return callAttentionTool(attention, name, args, context);
 }

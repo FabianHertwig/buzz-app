@@ -1,5 +1,5 @@
 import { setThreadTitlePresentation } from "./thread-title-preference";
-import { cloneElement, type ReactNode } from "react";
+import { cloneElement, useState, type ReactNode } from "react";
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import {
@@ -13,13 +13,27 @@ import {
 import { afterEach, expect, it, vi } from "vitest";
 import { stubAvatarBrowserApis } from "../agents/avatar-testing";
 stubAvatarBrowserApis();
+import { Context } from "@deepseek-ai/cordis";
+import { PluginRuntime } from "../../plugins/runtime";
 import { ChannelTimeline } from "./ChannelTimeline";
+import type { MessageLinkOrigin } from "./MessageRow";
+import { PluginMarkdown } from "./PluginMarkdown";
 import { TypingIndicator } from "./TypingIndicator";
+import {
+  ConversationHost,
+  type ConversationHostServices,
+} from "../conversation/ConversationHost";
+import { ComposerScopeProvider } from "./composer-overlay";
+import {
+  panelOpening,
+  PanelsService,
+  type PanelOpening,
+} from "../panels/service";
 import styles from "./Messages.module.css";
 import { createRelaySession } from "../relay/session";
 import { writeView } from "../../shared/view-state";
 import { foldMessages } from "../relay/fold";
-import { keypair, message } from "../relay/testing";
+import { flush, keypair, message } from "../relay/testing";
 import type { ChannelMessage, ChannelWindow } from "../relay/contracts";
 import {
   ActivityIndicatorPresentation,
@@ -61,6 +75,7 @@ function LiveBubble({
 }
 
 const viewport = vi.hoisted(() => ({
+  wrapItems: false,
   size: 0,
   start: 0,
   caches: [] as unknown[],
@@ -69,7 +84,7 @@ const viewport = vi.hoisted(() => ({
 // Control the independent virtualizer's public measurement/shift contract.
 // React itself owns the real timeline's refs, render and effect ordering.
 vi.mock("virtua", async () => {
-  const { forwardRef, useImperativeHandle } = await import("react");
+  const { Children, forwardRef, useImperativeHandle } = await import("react");
   return {
     Virtualizer: forwardRef(function Virtualizer(
       {
@@ -102,9 +117,13 @@ vi.mock("virtua", async () => {
         }),
         [],
       );
+      const items =
+        typeof children === "function" ? data.map(children) : children;
       return (
         <ol aria-label="Virtualized messages" data-shift={shift}>
-          {typeof children === "function" ? data.map(children) : children}
+          {viewport.wrapItems
+            ? Children.map(items, (item) => <li>{item}</li>)
+            : items}
         </ol>
       );
     }),
@@ -614,6 +633,134 @@ it("wakes reading when the trailing card's layer scrolls", () => {
     .closest(`.${styles.trailingSheet}`);
   fireEvent.scroll(layer as Element);
   expect(positioned).toHaveBeenCalled();
+});
+
+it("opens matching PluginMarkdown links from the trailing slot in the conversation view panel and opens desktop modified clicks in the browser", async () => {
+  const { owner, updates, content } = activityFixture();
+  const root = new Context();
+  const runtime = new PluginRuntime(root, async () => ({
+    apply(ctx: Context) {
+      ctx.panels.register({
+        id: "issues",
+        title: "Issue",
+        matches: (url) => url.startsWith("https://example.org/issues/"),
+        component: ({ target }) => <p>Issue panel: {target}</p>,
+      });
+    },
+  }));
+  const panels = new PanelsService(root);
+  runtime.reconcile([
+    {
+      manifest: { id: "example.issues", name: "Issues", apiVersion: 1 },
+      enabled: true,
+      source: "bundled",
+      revision: "1",
+      previous: null,
+      reloadable: false,
+      error: null,
+    },
+  ]);
+  await flush();
+  const invoke = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("isTauri", true);
+  vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  const scope = `https://community.example:${owner.session.viewer}`;
+  const host: ConversationHostServices = {
+    panels,
+    relay: {
+      snapshot: () => ({ status: "ready", session: owner.session, scope }),
+    } as unknown as ConversationHostServices["relay"],
+    navigation: {
+      open: async () => ({ status: "opened" as const }),
+    } as unknown as ConversationHostServices["navigation"],
+  };
+  function ChannelViewHarness() {
+    const [viewPanel, setViewPanel] = useState<PanelOpening>();
+    const PanelComponent = viewPanel?.panel.component;
+    return (
+      <ConversationHost
+        host={host}
+        session={owner.session}
+        scope={scope}
+        channelId="alpha"
+        channelName="Alpha"
+      >
+        {({ onOpenLink, canOpenLink }) => (
+          <ComposerScopeProvider local shown>
+            {cloneElement(content(updates(2)), {
+              scope,
+              onOpenLink: (url: string, origin?: MessageLinkOrigin) => {
+                const next = panelOpening(panels, "alpha", url, origin?.rootId);
+                if (next && origin?.view && origin.view.rootId === undefined) {
+                  setViewPanel(next);
+                  return true;
+                }
+                return onOpenLink(url, origin);
+              },
+              canOpenLink,
+              trailing: {
+                restHeight: 124,
+                content: () => (
+                  <PluginMarkdown content="[Issue #7](https://example.org/issues/7) [Issue #8](https://example.org/issues/8)" />
+                ),
+              },
+            })}
+            {viewPanel && PanelComponent && (
+              <section role="dialog" aria-label="Conversation view panel">
+                <PanelComponent
+                  target={viewPanel.target}
+                  close={() => setViewPanel(undefined)}
+                />
+                <button type="button" onClick={() => setViewPanel(undefined)}>
+                  Close
+                </button>
+              </section>
+            )}
+          </ComposerScopeProvider>
+        )}
+      </ConversationHost>
+    );
+  }
+  try {
+    render(<ChannelViewHarness />);
+    fireEvent.click(screen.getByRole("link", { name: "Issue #7" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Conversation view panel",
+    });
+    expect(
+      within(dialog).getByText("Issue panel: https://example.org/issues/7"),
+    ).toBeVisible();
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "plugin:opener|open_url"),
+    ).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+
+    const modified = new MouseEvent("click", {
+      bubbles: true,
+      cancelable: true,
+      ctrlKey: true,
+    });
+    fireEvent(screen.getByRole("link", { name: "Issue #8" }), modified);
+    expect(modified.defaultPrevented).toBe(true);
+    expect(
+      screen.queryByText("Issue panel: https://example.org/issues/8"),
+    ).not.toBeInTheDocument();
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "plugin:opener|open_url"),
+    ).toEqual([
+      [
+        "plugin:opener|open_url",
+        { url: "https://example.org/issues/8" },
+        undefined,
+      ],
+    ]);
+  } finally {
+    cleanup();
+    await runtime.dispose();
+    await root.fiber.dispose();
+    owner.dispose();
+  }
 });
 
 it("starts visible and retained steps with author artwork after a hidden predecessor", () => {
@@ -1905,49 +2052,91 @@ it("keeps verified relayed titles in their own disclosure next to a gutter mark"
   }
 });
 
-it("restores the exact title's offset inside a measured gutter run", () => {
-  const { owner, updates, content } = activityFixture();
-  const frames: FrameRequestCallback[] = [];
-  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
-    frames.push(callback);
-    return frames.length;
-  });
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
-    function (this: HTMLElement) {
-      return {
-        top: this.dataset.messageId === "activity-4" ? 240 : 0,
-        left: 0,
-        right: 800,
-        bottom: 0,
-        width: 800,
-        height: 0,
-        x: 0,
-        y: 0,
-        toJSON() {},
-      };
-    },
-  );
-  setThreadTitlePresentation("activity-folding", "alpha", "gutter");
-  writeView("activity-folding", "scroll:alpha", {
-    bottom: false,
-    anchor: { id: "activity-4", y: 20 },
-  });
-  const rows = updates(6).map(({ audience: _audience, ...row }) => ({
-    ...row,
-    threadTitle: true as const,
-  }));
-  try {
-    render(content(rows, undefined, false, owner.session, true));
-    expect(screen.getByText("Update 4")).toBeVisible();
-    viewport.scrollToIndex.mockClear();
-    act(() => {
-      for (const callback of frames.splice(0)) callback(0);
+it.each(["title", "notice"])(
+  "restores the %s at its rendered offset inside a measured gutter run",
+  async (anchor) => {
+    viewport.wrapItems = anchor === "notice";
+    const { owner, updates, content } = activityFixture();
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      frames.push(callback);
+      return frames.length;
     });
-    expect(viewport.scrollToIndex).toHaveBeenCalledWith(0, {
-      align: "start",
-      offset: 220,
+    let history: HTMLElement | undefined;
+    const offsets = new Map([
+      ["activity-4", 240],
+      ["activity-6", 260],
+      ["activity-8", 280],
+    ]);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        const offset =
+          offsets.get(this.dataset.messageId ?? "") ??
+          (this.tagName === "LI" ? 0 : undefined);
+        const top =
+          offset === undefined ? 0 : offset - (history?.scrollTop ?? 0);
+        return new DOMRect(0, top, 800, 0);
+      },
+    );
+    setThreadTitlePresentation("activity-folding", "alpha", "gutter");
+    writeView("activity-folding", "scroll:alpha", {
+      bottom: false,
+      anchor: { id: anchor === "notice" ? "activity-1" : "activity-4", y: 20 },
     });
-  } finally {
-    owner.dispose();
-  }
-});
+    const rows = updates(9).map(({ audience: _audience, ...row }, index) =>
+      anchor === "notice" && [1, 4, 6, 8].includes(index)
+        ? {
+            ...row,
+            membership: {
+              type: "member_joined" as const,
+              actor: "author",
+              target: row.id,
+            },
+          }
+        : { ...row, threadTitle: true as const },
+    );
+    try {
+      const timeline = (count: number) =>
+        content(rows.slice(0, count), undefined, false, owner.session, true);
+      const { rerender } = render(timeline(6));
+      history = screen.getByRole("region", { name: "Channel message history" });
+      if (anchor === "notice") {
+        expect(
+          screen.getByRole("button", { name: "4 updates" }),
+        ).toHaveAttribute("aria-expanded", "false");
+        expect(screen.getByText(/activity-1.*activity-4/)).toBeVisible();
+      } else expect(screen.getByText("Update 4")).toBeVisible();
+      viewport.scrollToIndex.mockClear();
+      act(() => {
+        for (const callback of frames.splice(0)) callback(0);
+      });
+      expect(viewport.scrollToIndex).toHaveBeenCalledWith(0, {
+        align: "start",
+        offset: 220,
+      });
+      if (anchor === "notice") {
+        // Apply the initial scroll and park the reader on the visible summary.
+        Object.defineProperty(history, "scrollHeight", { value: 1200 });
+        history.scrollTop = 220;
+        fireEvent.pointerDown(history);
+        fireEvent.pointerUp(history);
+        // Each arrival replaces the summary. Keep the original 20px offset
+        // across both replacements and the virtualizer's later measurement.
+        rerender(timeline(7));
+        expect(history.scrollTop).toBe(240);
+        rerender(timeline(9));
+        expect(history.scrollTop).toBe(260);
+        await act(async () => {
+          offsets.set("activity-8", 320);
+          screen.getByRole("list", {
+            name: "Virtualized messages",
+          }).style.height = "1240px";
+        });
+        expect(history.scrollTop).toBe(300);
+      }
+    } finally {
+      viewport.wrapItems = false;
+      owner.dispose();
+    }
+  },
+);

@@ -63,7 +63,7 @@ test("scrolling a reaction preview loads previously uncached names", async ({
 // Browser-only: real wrapping, bounded scrolling, and portal focus/dismissal.
 test("all reactor names wrap and remain reachable with pointer and keyboard", async ({
   page,
-}, testInfo) => {
+}) => {
   for (const { count, width, height, scale, longNames } of [
     { count: 40, width: 1440, height: 700, scale: 2, longNames: false },
     { count: 40, width: 520, height: 400, scale: 1, longNames: false },
@@ -168,11 +168,6 @@ test("all reactor names wrap and remain reachable with pointer and keyboard", as
       );
       const label = await preview.locator("span").last().boundingBox();
       expect(label.y + label.height).toBeLessThanOrEqual(card.y + card.height);
-      await page.screenshot({
-        path: testInfo.outputPath(
-          `all-reactors-${count}-${width}x${height}-${theme}.png`,
-        ),
-      });
     }
     await page.keyboard.press("Escape");
     await expect(preview).toHaveCount(0);

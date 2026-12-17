@@ -132,6 +132,7 @@ import {
 import {
   buzzCopyDocument,
   externalLinkMarkdown,
+  externalTableMarkdown,
   composerClipboard,
   hasProtectedClipboardMentions,
   identityLink,
@@ -184,6 +185,14 @@ const arrowDirections: Partial<
   ArrowUp: "up",
   ArrowDown: "down",
 };
+/** An empty inline image, as ProseMirror's own separator, that gives the
+ * browser a caret position before a token that starts a line. */
+function lineStartSeparator() {
+  const separator = document.createElement("img");
+  separator.className = "ProseMirror-separator";
+  separator.alt = "";
+  return separator;
+}
 /** The source offsets of the line edges, between line breaks, around `offset`. */
 function lineBounds(text: string, offset: number) {
   const end = text.indexOf("\n", offset);
@@ -649,14 +658,18 @@ export function EditableInput({
     return () => document.removeEventListener("selectionchange", track);
   }, []);
 
+  const pendingDestroy = useRef<(() => void) | undefined>(undefined);
   useLayoutEffect(() => {
     if (!mount.current) return;
+    // React can replay this effect on the same node.
+    pendingDestroy.current?.();
     const initial = readComposerDocument(
       current.current.draft,
       current.current.decorationsFor(current.current.draft),
       current.current.markdownMode,
     );
     let editor: EditorView;
+    let released = false;
     // Retained by the pending token/history, including mixed inline marks.
     const pastedMentionFragments = new WeakMap<object, Fragment>();
     const literalMention = (token: EditorNode): EditorNode | Fragment => {
@@ -678,6 +691,9 @@ export function EditableInput({
     };
     const maxPendingPastedHandles = 128;
     let separateHistory = false;
+    // A block's source, such as a table, pasted with no marks at all: the
+    // caret's or a replaced selection's would wrap each line in delimiters.
+    let pastingUnmarked = false;
     // WebKit saves the caret as a character count before a system text
     // replacement (smart quotes, autocorrect) and restores it by that count
     // afterwards. Beside an uneditable chip that restore can fail, and WebKit
@@ -689,7 +705,7 @@ export function EditableInput({
     const restoreReplacedCaret = () => {
       const head = replacedCaret;
       replacedCaret = undefined;
-      if (head === undefined || editor.isDestroyed) return;
+      if (head === undefined || released) return;
       const { selection, doc } = editor.state;
       if (
         !selection.empty ||
@@ -733,7 +749,9 @@ export function EditableInput({
     const projection = () => projectComposerDocument(editor.state.doc);
     const isEmptyForShortcuts = () =>
       current.current.isEmptyForShortcuts?.() ?? false;
-    const tokenViews = () => refresh((revision) => revision + 1);
+    const tokenViews = () => {
+      if (!released) refresh((revision) => revision + 1);
+    };
     const { markdown_table: table, paragraph } = composerSchema.nodes;
     const endsWithTable = (doc: EditorNode) => doc.lastChild?.type === table;
     const preserveTableSources = (tr: Transaction, overBudget = false) => {
@@ -842,8 +860,7 @@ export function EditableInput({
         .filter(({ from, to }) => from < to);
     };
     const flushTokens = () => {
-      if (editor.isDestroyed || editor.composing || !pendingTokens.length)
-        return;
+      if (released || editor.composing || !pendingTokens.length) return;
       pendingTokens = [];
       const tr = editor.state.tr
         .setMeta("composer-decorations", true)
@@ -1070,16 +1087,28 @@ export function EditableInput({
               }),
             );
           }
-          state.doc.descendants((node, pos) => {
-            if (
-              node.type.name === "token" &&
-              from < to &&
-              from <= pos &&
-              to >= pos + node.nodeSize
-            )
+          state.doc.descendants((node, pos, parent, index) => {
+            if (node.type.name !== "token") return;
+            if (from < to && from <= pos && to >= pos + node.nodeSize)
               ranges.push(
                 Decoration.node(pos, pos + node.nodeSize, {
                   "data-editor-selected": "",
+                }),
+              );
+            // Browsers have no caret position between a line break and an
+            // uneditable node: a caret before a token that starts a line is
+            // drawn and typed into on the line above in WebKit, and after the
+            // token in Chromium. ProseMirror gives a token that ends a line
+            // the same separator.
+            const before = index > 0 ? parent?.child(index - 1) : undefined;
+            if (
+              before?.type === composerSchema.nodes.hard_break ||
+              before?.text?.endsWith("\n")
+            )
+              ranges.push(
+                Decoration.widget(pos, lineStartSeparator, {
+                  side: -1,
+                  key: "line-start-separator",
                 }),
               );
           });
@@ -1238,9 +1267,14 @@ export function EditableInput({
         ? source.position(range.end, -1)
         : editor.state.selection.to;
       const $from = editor.state.doc.resolve(from);
-      const marks = $from.parent.type
-        .allowedMarks(editor.state.storedMarks ?? $from.marks())
-        .filter((mark) => mark.type !== composerSchema.marks.recipient);
+      // An automatic edit lands away from the caret, so it neither takes nor
+      // clears the caret's typing mode.
+      const typing = editor.state.storedMarks;
+      const marks = pastingUnmarked
+        ? []
+        : $from.parent.type
+            .allowedMarks((focus ? typing : null) ?? $from.marks())
+            .filter((mark) => mark.type !== composerSchema.marks.recipient);
       text = text.replace(/\r\n?/g, "\n");
       const tr = closeHistory(editor.state.tr);
       if (recipient) {
@@ -1287,10 +1321,8 @@ export function EditableInput({
         projectComposerDocument(tr.doc).draft.recipients.length > 32
       )
         return false;
-      if (
-        text &&
-        composerSchema.marks.code.isInSet(editor.state.storedMarks ?? [])
-      )
+      if (!focus) tr.setStoredMarks(typing);
+      else if (text && composerSchema.marks.code.isInSet(typing ?? []))
         tr.setStoredMarks(marks);
       if (
         current.current.serializeDraft(projectComposerDocument(tr.doc).draft)
@@ -1318,6 +1350,14 @@ export function EditableInput({
       text: string,
       onTooLong: (() => void) | undefined = current.current.onPasteTooLong,
     ) => insert(text, undefined, undefined, undefined, true, onTooLong);
+    const pasteUnmarked = (paste: () => boolean) => {
+      pastingUnmarked = true;
+      try {
+        return paste();
+      } finally {
+        pastingUnmarked = false;
+      }
+    };
     /** Without formatting, this app's copy pastes as its Markdown source. Its
      * identity links stay source, so they become recipients as typed ones do. */
     const flattenedSource = (copy: EditorNode) => {
@@ -1327,9 +1367,12 @@ export function EditableInput({
       const single =
         copy.childCount === 1 &&
         copy.firstChild?.type === composerSchema.nodes.paragraph;
-      if (single || !markdown) return markdown;
-      // A blank line keeps neighbouring text out of the block: a lazy line
-      // would join a quote or list, and some lists cannot interrupt prose.
+      return single || !markdown ? markdown : ownBlockSource(markdown);
+    };
+    /** A blank line keeps neighbouring text out of a pasted block's source: a
+     * lazy line would join a quote, list or table, and some lists cannot
+     * interrupt prose. */
+    const ownBlockSource = (markdown: string) => {
       const source = projection();
       const { from, to } = editor.state.selection;
       const before = source.draft.text.slice(0, source.source(from));
@@ -1617,7 +1660,7 @@ export function EditableInput({
       id: string,
       recipient: MentionRecipient | null,
     ): boolean | Promise<boolean> => {
-      if (!pendingToken(id)) return false;
+      if (released || !pendingToken(id)) return false;
       // A document change under a composition can drop or commit it early,
       // and this runs from a promise at any time. Hold it until compositionend
       // and answer with the replay's outcome, so the host does not treat a
@@ -1671,7 +1714,7 @@ export function EditableInput({
       id: string,
       remainder: string,
     ): boolean | Promise<boolean> => {
-      if (!remainder || !pendingToken(id)) return false;
+      if (released || !remainder || !pendingToken(id)) return false;
       if (composing.current) return hold(() => applyExtend(id, remainder));
       return applyExtend(id, remainder);
     };
@@ -2670,6 +2713,7 @@ export function EditableInput({
           writingsuggestions: "false",
         }),
         dispatchTransaction(tr: Transaction) {
+          if (released) return;
           if (tr.docChanged && current.current.markdownMode === "document") {
             if (current.current.images) limitDocumentImageAtoms(tr);
             preserveTableSources(tr);
@@ -3294,14 +3338,25 @@ export function EditableInput({
             const source = projection(),
               start = source.source(editor.state.selection.from),
               end = source.source(editor.state.selection.to);
-            const externalLinks =
-              !code && prose === undefined
-                ? externalLinkMarkdown(html, hasPlain ? plain : undefined)
-                : undefined;
-            const text = (!code && (prose ?? externalLinks)) || plain || "";
+            const copiedPlain = hasPlain ? plain : undefined;
+            const convertsHtml = !code && prose === undefined;
+            const tableMarkdown =
+              convertsHtml &&
+              externalTableMarkdown(
+                html,
+                copiedPlain,
+                current.current.maxLength,
+              );
+            const table = tableMarkdown
+              ? ownBlockSource(tableMarkdown)
+              : undefined;
+            const external = convertsHtml
+              ? (table ?? externalLinkMarkdown(html, copiedPlain))
+              : undefined;
+            const text = (!code && (prose ?? external)) || plain || "";
             if (!text) return true;
             const fallbackPlain =
-              externalLinks && hasPlain && plain && externalLinks !== plain
+              external && hasPlain && plain && external !== plain
                 ? plain
                 : undefined;
             // A bare URL pasted over selected text links the selection, as other
@@ -3404,11 +3459,13 @@ export function EditableInput({
             const silentTooLong = current.current.onPasteTooLong
               ? () => {}
               : undefined;
-            if (
-              !pasteText(
+            const pasteConverted = () =>
+              pasteText(
                 text,
                 fallbackPlain ? silentTooLong : current.current.onPasteTooLong,
-              ) &&
+              );
+            if (
+              !(table ? pasteUnmarked(pasteConverted) : pasteConverted()) &&
               fallbackPlain
             )
               pasteText(fallbackPlain, current.current.onPasteTooLong);
@@ -3776,12 +3833,22 @@ export function EditableInput({
     tokenViews();
     selected();
     return () => {
+      released = true;
       ref.current = null;
       view.current = null;
       api.current = null;
       openAnnotation.current = undefined;
+      composing.current = false;
       for (const held of heldSettles.current.splice(0)) held.resolve(false);
-      editor.destroy();
+      // Destroy removes editing attributes. Wait until React detaches the
+      // focused node so this does not trigger layout during the commit.
+      const destroy = () => {
+        if (pendingDestroy.current !== destroy) return;
+        pendingDestroy.current = undefined;
+        editor.destroy();
+      };
+      pendingDestroy.current = destroy;
+      queueMicrotask(destroy);
     };
   }, [ref]);
 
@@ -3960,7 +4027,10 @@ export function EditableInput({
           // microtask queued by its own compositionend handler, which ran
           // first; a settle dispatched before that flush would rewrite the
           // text node those records point at and lose the committed text.
-          queueMicrotask(() => api.current?.settleHeld());
+          const composingEditor = api.current;
+          queueMicrotask(() => {
+            if (api.current === composingEditor) composingEditor?.settleHeld();
+          });
           events.onCompositionEnd?.(event as never);
         }}
       />

@@ -20,7 +20,11 @@ import {
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import type { ChannelSummary, Profile } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
-import { useLiveChannelSummary } from "../../features/relay/react";
+import type { ThreadActivityItem } from "../../features/relay/unread";
+import {
+  sameRosterChannel,
+  useLiveChannelSummary,
+} from "../../features/relay/react";
 import {
   ClockIcon,
   DotsThreeIcon,
@@ -64,6 +68,8 @@ type ItemProps = {
   rowContributions?: readonly RegisteredSidebarRows[] | undefined;
   onHiddenChange?: ((id: string, hidden: boolean) => () => void) | undefined;
   channel: ChannelSummary;
+  /** The agents a DM's name leaves out, listed after it. */
+  dmAgents?: string | undefined;
   profile?: Profile | undefined;
   session: RelaySession;
   working: boolean;
@@ -76,7 +82,7 @@ type ItemProps = {
   pendingClick?:
     | RefObject<ReturnType<typeof setTimeout> | undefined>
     | undefined;
-  onOpenThread: (channelId: string, rootId: string) => void;
+  onOpenThread: (item: ThreadActivityItem) => void;
   onOpenMessage: (channelId: string, messageId: string) => void;
   onOpenWorkingAgent?: (
     channelId: string,
@@ -142,7 +148,20 @@ export const ChannelSidebarItem = memo(function ChannelSidebarItem(
       muted={muted}
     />
   );
-});
+}, sameChannelSidebarItemProps);
+
+function sameChannelSidebarItemProps(prev: ItemProps, next: ItemProps) {
+  const keys = Object.keys(next) as (keyof ItemProps)[];
+  if (keys.length !== Object.keys(prev).length) return false;
+  for (const key of keys) {
+    if (key === "channel") {
+      if (!sameRosterChannel(prev.channel, next.channel)) return false;
+    } else if (!Object.is(prev[key], next[key])) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** Only the boolean the row styles on; counts and thread activity stay in the badge. */
 function useOrdinaryUnread(
@@ -171,6 +190,7 @@ function ChannelSidebarItemCore({
   chatIcon: ChatIconComponent,
   onHiddenChange,
   channel,
+  dmAgents,
   profile,
   session,
   selected,
@@ -255,6 +275,12 @@ function ChannelSidebarItemCore({
   const Icon = channelIcon(channel);
   const tiled = useContext(SidebarCardDisplayContext) === "icons";
   const solo = channel.channelType === "solo";
+  // The row greys the agents after the name, which plain text can't, so its
+  // accessible name and its tile's tooltip say so in words.
+  const dmAgentsLabel =
+    channel.channelType === "dm" && dmAgents
+      ? `${channel.name}, with agents ${dmAgents}`
+      : undefined;
   const plainRow = (
     <ChannelSidebarRow
       channel={channel}
@@ -277,8 +303,17 @@ function ChannelSidebarItemCore({
             title={channel.name}
             details={session.channelDetails}
           />
+        ) : dmAgentsLabel ? (
+          <>
+            <span className="sr-only">{dmAgentsLabel}</span>
+            <span aria-hidden="true">
+              {channel.name}
+              <span className={styles.dmAgents}>, {dmAgents}</span>
+            </span>
+          </>
         ) : undefined
       }
+      tooltip={dmAgentsLabel}
       menuAction={menuAction}
       rowActionKind={rowActionKind}
       actionMenuOpen={actionsMenuOpen}
@@ -400,7 +435,7 @@ function ChannelSidebarItemCore({
             agentProfiles={agentProfiles}
             {...(onOpenWorkingAgent ? { onOpenWorkingAgent } : {})}
             {...(onOpenAgentActivity ? { onOpenAgentActivity } : {})}
-            onOpenThread={(item) => onOpenThread(item.channelId, item.rootId)}
+            onOpenThread={onOpenThread}
             onOpenMention={(item) =>
               onOpenMessage(item.channelId, item.messageId)
             }
@@ -495,6 +530,33 @@ function ChannelSidebarItemCore({
   return rendered;
 }
 
+export function useContributedSidebarRow(
+  session: RelaySession,
+  channel: ChannelSummary,
+  sectionKey: string,
+  selected: boolean,
+) {
+  const target = useMemo(
+    () => ({ kind: "channel" as const, channelId: channel.id }),
+    [channel.id],
+  );
+  const subscribe = useCallback(
+    (listener: () => void) => session.unread.subscribe(target, listener),
+    [session, target],
+  );
+  const snapshot = useCallback(
+    () => session.unread.snapshot(target),
+    [session, target],
+  );
+  const unread = useSyncExternalStore(subscribe, snapshot, snapshot);
+  const live = useLiveChannelSummary(session.channels, channel);
+  const pluginSection = pluginRowSectionKey(channel, sectionKey);
+  return useMemo(
+    () => sidebarRow(live, pluginSection, unread, selected),
+    [live, pluginSection, unread, selected],
+  );
+}
+
 function ContributedChannelRow({
   channel,
   sectionKey,
@@ -512,25 +574,7 @@ function ContributedChannelRow({
   children: ReactElement;
   onHiddenChange?: ((id: string, hidden: boolean) => () => void) | undefined;
 }) {
-  const target = useMemo(
-    () => ({ kind: "channel" as const, channelId: channel.id }),
-    [channel.id],
-  );
-  const subscribe = useCallback(
-    (listener: () => void) => session.unread.subscribe(target, listener),
-    [session, target],
-  );
-  const snapshot = useCallback(
-    () => session.unread.snapshot(target),
-    [session, target],
-  );
-  const unread = useSyncExternalStore(subscribe, snapshot, snapshot);
-  const live = useLiveChannelSummary(session.channels, channel);
-  const pluginSection = pluginRowSectionKey(channel, sectionKey);
-  const row = useMemo(
-    () => sidebarRow(live, pluginSection, unread, selected),
-    [live, pluginSection, unread, selected],
-  );
+  const row = useContributedSidebarRow(session, channel, sectionKey, selected);
   return (
     <SidebarRowRenderer
       row={row}

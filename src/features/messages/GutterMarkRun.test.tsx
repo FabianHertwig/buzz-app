@@ -15,8 +15,15 @@ import { createRelaySession } from "../relay/session";
 import type { ChannelMessage } from "../relay/contracts";
 import type { GutterMark } from "../conversation/contracts";
 import type { Contribution } from "../../plugins/contributions";
-import { SubtaskIcon } from "../../shared/design-system/icons";
+import { FlagIcon } from "../../shared/design-system/icons";
+import { gutterRuns } from "./message-grouping";
 import { GutterMarkRun } from "./GutterMarkRun";
+
+function runFor(rows: readonly ChannelMessage[]) {
+  const [run] = gutterRuns(rows, (entry) => !!entry.threadTitle);
+  if (!run) throw new Error("Expected a title run");
+  return run;
+}
 
 stubAvatarBrowserApis();
 afterEach(() => {
@@ -58,9 +65,9 @@ it("keeps the matching mark stable across reactivation and falls back after refu
     key: `example/${id}`,
     pluginId: "example",
     revision: "one",
-    title: "Task",
+    title: "Review",
     matches: () => true,
-    badge: SubtaskIcon,
+    badge: FlagIcon,
     open,
     ...value,
   });
@@ -91,7 +98,8 @@ it("keeps the matching mark stable across reactivation and falls back after refu
       <ol>
         <li>
           <GutterMarkRun
-            rows={rows}
+            run={runFor(rows)}
+            renderMembership={(entry) => entry.content}
             session={owner.session}
             profiles={new Map([["author", { name: "Avery" }]])}
             agentPubkeys={new Set()}
@@ -107,13 +115,13 @@ it("keeps the matching mark stable across reactivation and falls back after refu
     );
     const result = render(view());
     const button = screen.getByRole("button", {
-      name: "Avery Task: Plan the launch",
+      name: "Avery Review: Plan the launch",
     });
     const user = userEvent.setup();
     await user.hover(button);
     await user.click(
       await screen.findByRole("button", {
-        name: "Task: Plan the launch by Avery",
+        name: "Review: Plan the launch by Avery",
       }),
     );
     // A hover row opens the mark's destination, like a modified click.
@@ -135,7 +143,7 @@ it("keeps the matching mark stable across reactivation and falls back after refu
       entries = [...entries, winner];
       for (const listener of listeners) listener();
     });
-    expect(button).toHaveAccessibleName("Avery Task: Plan the launch");
+    expect(button).toHaveAccessibleName("Avery Review: Plan the launch");
     fireEvent.click(button, { metaKey: true });
     expect(losingOpen).not.toHaveBeenCalled();
     open.mockReturnValue(false);
@@ -182,13 +190,13 @@ it("shows one face per author, counts the threads without one, and opens rows an
   const fallback = vi.fn();
   const entries: readonly Contribution<GutterMark>[] = [
     {
-      id: "task",
-      key: "example/task",
+      id: "review",
+      key: "example/review",
       pluginId: "example",
       revision: "one",
-      title: "Task",
+      title: "Review",
       matches: (message) => message.id !== "unmatched",
-      badge: SubtaskIcon,
+      badge: FlagIcon,
       open,
     },
   ];
@@ -203,7 +211,8 @@ it("shows one face per author, counts the threads without one, and opens rows an
     <ol>
       <li>
         <GutterMarkRun
-          rows={rows}
+          run={runFor(rows)}
+          renderMembership={(entry) => entry.content}
           session={owner.session}
           profiles={
             new Map([
@@ -251,13 +260,29 @@ it("shows one face per author, counts the threads without one, and opens rows an
     result.rerender(view([thread("a", "avery"), thread("b", "blake")]));
     expect(shown()).toEqual({ faces: 2, chip: undefined });
 
-    const rows = [thread("a", "avery"), thread("unmatched", "blake")];
+    const rows = [
+      thread("a", "avery"),
+      {
+        ...row,
+        id: "notice",
+        content: "Casey joined",
+        membership: {
+          type: "member_joined" as const,
+          actor: "blake",
+          target: "casey",
+        },
+      },
+      thread("unmatched", "blake"),
+    ];
     result.rerender(view(rows));
     const user = userEvent.setup();
     await user.hover(screen.getByRole("button", { name: "2 updates" }));
+    expect(screen.getByText("Casey joined")).toBeVisible();
     // A row the mark opens is named for its destination.
     const hoverRow = (name: string) => screen.findByRole("button", { name });
-    await user.click(await hoverRow("Task: Thread a by Avery"));
+    const preview = await hoverRow("Review: Thread a by Avery");
+    expect(screen.getAllByText("Casey joined")).toHaveLength(1);
+    await user.click(preview);
     expect(open).toHaveBeenLastCalledWith(rows[0]);
     expect(fallback).not.toHaveBeenCalled();
     for (const refuse of [
@@ -268,7 +293,7 @@ it("shows one face per author, counts the threads without one, and opens rows an
     ]) {
       open.mockImplementationOnce(refuse);
       await user.hover(screen.getByRole("button", { name: "2 updates" }));
-      await user.click(await hoverRow("Task: Thread a by Avery"));
+      await user.click(await hoverRow("Review: Thread a by Avery"));
       expect(fallback).toHaveBeenLastCalledWith("a", "a");
     }
     fallback.mockClear();
@@ -303,24 +328,25 @@ it("expands a single mark on a plain click or Enter, even when its mark has a de
   const open = vi.fn((_message: ChannelMessage) => true);
   const fallback = vi.fn();
   const toggle = vi.fn();
-  const task: Contribution<GutterMark> = {
-    id: "task",
-    key: "example/task",
+  const review: Contribution<GutterMark> = {
+    id: "review",
+    key: "example/review",
     pluginId: "example",
     revision: "one",
-    title: "Task",
+    title: "Review",
     matches: () => true,
-    badge: SubtaskIcon,
+    badge: FlagIcon,
     open,
   };
   const view = (
     rows: readonly ChannelMessage[],
-    entries: readonly Contribution<GutterMark>[] = [task],
+    entries: readonly Contribution<GutterMark>[] = [review],
   ) => (
     <ol>
       <li>
         <GutterMarkRun
-          rows={rows}
+          run={runFor(rows)}
+          renderMembership={(entry) => entry.content}
           session={owner.session}
           profiles={new Map([["author", { name: "Avery" }]])}
           agentPubkeys={new Set()}
@@ -338,7 +364,7 @@ it("expands a single mark on a plain click or Enter, even when its mark has a de
     const user = userEvent.setup();
     const result = render(view([row]));
     const mark = screen.getByRole("button", {
-      name: "Avery Task: Plan the launch",
+      name: "Avery Review: Plan the launch",
     });
     // Every mark announces its tray, destination or not.
     expect(mark).toHaveAttribute("aria-expanded", "false");
@@ -364,7 +390,7 @@ it("expands a single mark on a plain click or Enter, even when its mark has a de
 
     toggle.mockClear();
     open.mockClear();
-    const { open: _open, ...plain } = task;
+    const { open: _open, ...plain } = review;
     result.rerender(view([row], [plain]));
     expect(mark).toHaveAttribute("aria-expanded", "false");
     await user.click(mark);
@@ -393,7 +419,7 @@ it("expands a single mark on a plain click or Enter, even when its mark has a de
     };
     result.rerender(view([fileOnly], [plain]));
     expect(
-      screen.getByRole("button", { name: "Avery Task: shot.png" }),
+      screen.getByRole("button", { name: "Avery Review: shot.png" }),
     ).toBeInTheDocument();
   } finally {
     owner.dispose();

@@ -169,14 +169,18 @@ it("steps into rows past a card's edge, but not past a collapsed section or into
     <div data-card-rows="">
       <div data-card-row=""><button data-channel-id="a" aria-current="page"></button></div>
       <div data-card-row="" data-card-clipped="" inert><button data-channel-id="b"></button></div>
+      <div data-card-row="" data-card-stub="" data-card-clipped="" inert aria-hidden="true" style="display: none"><button data-channel-id="stub"></button></div>
       <div data-card-row="" data-card-clipped="" inert><button data-channel-id="c">${needs}</button></div>
       <div data-card-row="" data-card-clipped="" data-card-leaving="" inert aria-hidden="true"><button data-channel-id="gone">${needs}</button></div>
     </div>
-    <div inert><div data-card-row="" data-card-clipped="" inert><button data-channel-id="closed"></button></div></div>
+    <div inert>
+      <div data-card-row="" data-card-clipped="" inert><button data-channel-id="closed"></button></div>
+      <div data-card-row="" data-card-stub="" data-card-clipped="" inert aria-hidden="true" style="display: none"><button data-channel-id="closed-stub"></button></div>
+    </div>
     <div hidden data-card-clipped=""><button data-channel-id="pane"></button></div>
     <button data-channel-id="d"></button>
   </nav>`;
-  expect(conversationRows().map(id)).toEqual(["a", "b", "c", "d"]);
+  expect(conversationRows().map(id)).toEqual(["a", "b", "stub", "c", "d"]);
   expect(step("next")).toBe("b");
   expect(step("next", true)).toBe("c");
 });
@@ -291,6 +295,35 @@ it("steps unread from a plugin row's position and visits plugin rows only when m
     <button type="button" data-channel-id="other">other${needs}</button>
   </nav>`;
   expect(step("next", true)).toBe("other");
+});
+
+it("skips a whole-channel deep-link row with the same activation target as the current thread while preserving stepping back to a channel's top level", () => {
+  // Thread R, then whole-channel row for the same channel deep-linking to thread R, then beta.
+  document.body.innerHTML = `<nav aria-label="Subscribed channels">
+    <button type="button" data-sidebar-row-id="thread-r" data-sidebar-target="thread:alpha:r" aria-current="page"></button>
+    <button type="button" data-sidebar-row-id="alpha" data-sidebar-channel-id="alpha" data-sidebar-target="thread:alpha:r" aria-current="page"></button>
+    <button type="button" data-channel-id="beta"></button>
+  </nav>`;
+  expect(step("next")).toBe("beta");
+  expect(step("previous")).toBeUndefined();
+
+  // Reverse order: Previous skips the equivalent deep-link row and lands on gamma.
+  document.body.innerHTML = `<nav aria-label="Subscribed channels">
+    <button type="button" data-channel-id="gamma"></button>
+    <button type="button" data-sidebar-row-id="alpha" data-sidebar-channel-id="alpha" data-sidebar-target="thread:alpha:r" aria-current="page"></button>
+    <button type="button" data-sidebar-row-id="thread-r" data-sidebar-target="thread:alpha:r" aria-current="page"></button>
+  </nav>`;
+  expect(step("previous")).toBe("gamma");
+  expect(step("next")).toBeUndefined();
+
+  // Whole-channel top-level row (no deep link) still allows stepping back to the channel's top level.
+  document.body.innerHTML = `<nav aria-label="Subscribed channels">
+    <button type="button" data-channel-id="alpha" aria-current="page"></button>
+    <button type="button" data-sidebar-row-id="thread-r" data-sidebar-target="thread:alpha:r" aria-current="page"></button>
+    <button type="button" data-channel-id="beta"></button>
+  </nav>`;
+  expect(step("previous")).toBe("alpha");
+  expect(step("next")).toBe("beta");
 });
 
 it("scrolls to where a row past a card's edge pins", () => {

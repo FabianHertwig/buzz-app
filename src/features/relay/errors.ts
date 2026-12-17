@@ -2,6 +2,7 @@ export type ReadErrorKind =
   | "cancelled"
   | "denied"
   | "unavailable"
+  | "invalid-request"
   | "invalid-response";
 export class ReadError extends Error {
   constructor(
@@ -13,6 +14,11 @@ export class ReadError extends Error {
   ) {
     super(message);
     this.name = "ReadError";
+  }
+}
+export class RelayReadTooLarge extends ReadError {
+  constructor() {
+    super("invalid-response", "Relay response exceeds the read budget");
   }
 }
 /** A request the relay or a validator refused as written: sending it again

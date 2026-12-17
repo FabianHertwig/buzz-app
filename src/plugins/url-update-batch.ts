@@ -1,3 +1,4 @@
+import { comparePackagePin } from "./installed-packages";
 import type { PluginInstallOrigin, UrlPluginInstallSource } from "./installer";
 import type { PluginManager } from "./manager";
 import type {
@@ -14,6 +15,10 @@ export type PluginUpdateBatchOutcome =
   | "completed"
   | "cancelled"
   | "unavailable";
+/** A review outcome and, after confirmation, only the package updates Buzz confirmed. */
+export type PluginUpdateBatchResult =
+  | Readonly<{ outcome: "completed"; updatedIds: readonly string[] }>
+  | Readonly<{ outcome: Exclude<PluginUpdateBatchOutcome, "completed"> }>;
 type Plugins = Pick<
   PluginManager,
   "snapshot" | "imports" | "installImport" | "readCurrentConfiguration"
@@ -93,27 +98,22 @@ async function reviewRow(
       reason: "A plugin can't request its own update in a batch.",
     };
   const installed = installedById(plugins.snapshot().configuration, offer.id);
-  const saved = installed?.updateSource;
+  const pin = comparePackagePin(installed, offer.sha256);
   const name = installed?.manifest.name ?? offer.id;
-  if (
-    installed?.source !== "external" ||
-    installed.error ||
-    !saved ||
-    !("url" in saved) ||
-    saved.sha256 !== offer.installedSha256 ||
-    installed.revision !== offer.installedSha256
-  )
+  if (!installed || pin?.installed.sha256 !== offer.installedSha256)
     return {
       offer,
       name,
       reason:
-        "The installed plugin changed or isn't a pinned package. Check for updates again.",
+        installed?.hasSignature || installed?.publisher != null
+          ? "This download is unsigned and can't replace a signed plugin."
+          : "The installed plugin changed or isn't a pinned package. Check for updates again.",
     };
-  if (saved.sha256 === offer.sha256)
+  if (pin.current)
     return { offer, name, reason: "This package is already installed." };
   const baseline = {
     id: offer.id,
-    installed: { ...saved },
+    installed: { ...pin.installed },
     sha256: offer.sha256,
   };
   try {
@@ -124,7 +124,7 @@ async function reviewRow(
       (candidate) => candidate,
     );
     // Also validate the stored URL before the UI presents the old origin.
-    new URL(saved.url);
+    new URL(pin.installed.url);
     return { offer, installed, baseline, candidate };
   } catch (error) {
     return { offer, name, reason: reasonOf(error) };
@@ -163,18 +163,9 @@ async function applyRow(
             await plugins.readCurrentConfiguration(),
             row.offer.id,
           );
-          const source = installed?.updateSource;
           const old = row.baseline.installed;
-          const unchanged =
-            installed?.source === "external" &&
-            !installed.error &&
-            !installed.hasSignature &&
-            installed.publisher == null &&
-            installed.revision === old.sha256 &&
-            source &&
-            "url" in source &&
-            source.url === old.url &&
-            source.sha256 === old.sha256;
+          const pin = comparePackagePin(installed, old.sha256);
+          const unchanged = pin?.current && pin.installed.url === old.url;
           return {
             row,
             status: unchanged ? "not-updated" : "unconfirmed",
@@ -185,14 +176,8 @@ async function applyRow(
           plugins.snapshot().configuration,
           row.offer.id,
         );
-        const source = installed?.updateSource;
-        if (
-          installed?.revision !== row.offer.sha256 ||
-          !source ||
-          !("url" in source) ||
-          source.sha256 !== row.offer.sha256 ||
-          source.url !== new URL(row.offer.url).href
-        )
+        const pin = comparePackagePin(installed, row.offer.sha256);
+        if (!pin?.current || pin.installed.url !== new URL(row.offer.url).href)
           throw new Error("Check Manage plugins for the installed version.");
         return { row, status: "updated" };
       },
@@ -247,12 +232,12 @@ export function createUrlUpdateBatchRequests(
       offers: readonly UrlPluginUpdateOffer[],
       origin: PluginInstallOrigin,
       lifetime: (end: () => void) => () => void,
-    ): Promise<PluginUpdateBatchOutcome> {
+    ): Promise<PluginUpdateBatchResult> {
       const imports = plugins.imports;
       if (!imports || !listeners.size || plugins.snapshot().busy)
-        return Promise.resolve("unavailable");
+        return Promise.resolve({ outcome: "unavailable" });
       const release = hold();
-      if (!release) return Promise.resolve("unavailable");
+      if (!release) return Promise.resolve({ outcome: "unavailable" });
       const revision = reviewRevision();
       const isCurrent = () => revision === reviewRevision();
       const focused = document.activeElement;
@@ -261,6 +246,7 @@ export function createUrlUpdateBatchRequests(
         focus: focused instanceof HTMLElement ? focused : null,
       };
       return new Promise((resolve) => {
+        const results: Result[] = [];
         let stop: (() => void) | undefined;
         let preparing = true;
         let cancelled = false;
@@ -280,7 +266,16 @@ export function createUrlUpdateBatchRequests(
               console.error("Plugin update review cleanup failed", error);
             }
           }
-          resolve(outcome);
+          resolve(
+            outcome === "completed"
+              ? {
+                  outcome,
+                  updatedIds: results.flatMap(({ row, status }) =>
+                    status === "updated" ? [row.offer.id] : [],
+                  ),
+                }
+              : { outcome },
+          );
         };
         const fail = (error: unknown) => {
           console.error("Plugin update review failed", error);
@@ -346,7 +341,6 @@ export function createUrlUpdateBatchRequests(
             if (!targets.length || chosen.size !== targets.length) return;
             confirmed = true;
             void (async () => {
-              const results: Result[] = [];
               for (const [index, row] of targets.entries()) {
                 show({
                   ...chrome,

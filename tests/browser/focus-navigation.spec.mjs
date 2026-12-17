@@ -193,7 +193,7 @@ test("search, composer and split-pane keyboard focus preserve both drafts", asyn
 
 test.extend({ companionFixture: true })(
   "companion overlays exclude the covered main focus targets",
-  async ({ page, app }, testInfo) => {
+  async ({ page, app }) => {
     await page.setViewportSize({ width: 600, height: 900 });
     await open(page, app);
     const keys = await focusKeys(page);
@@ -321,10 +321,6 @@ test.extend({ companionFixture: true })(
         await expect(tab).toBeFocused();
         await expect(tab).toHaveCSS("outline-style", "solid");
         await expect(tab).toHaveCSS("outline-width", "2px");
-        if (testInfo.project.name === "chromium")
-          await page.screenshot({
-            path: testInfo.outputPath(`focus-${mode}-${scale}x-${width}.png`),
-          });
       }
     }
     // Both branches ran: from main beside the pane, and from Search over it.

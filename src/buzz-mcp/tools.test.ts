@@ -1,3 +1,5 @@
+import type { AgentHandle } from "../features/agents/service";
+import { appClient } from "./app-client";
 import { LIVE_CANVAS_BYTES } from "../features/channel-templates/model";
 import {
   CANVAS_HISTORY_PAGE,
@@ -1035,8 +1037,8 @@ it("stamps the context size only on the session's own conversation", async () =>
   ).toBe(true);
 });
 
-it("stamps a subthread reply anywhere in the session's task subthread", async () => {
-  const inTask = event({
+it("stamps a subthread reply anywhere in the session's routed subthread", async () => {
+  const inSubthread = event({
     id: "3".repeat(64),
     tags: [
       ["h", "chan"],
@@ -1051,10 +1053,10 @@ it("stamps a subthread reply anywhere in the session's task subthread", async ()
       ["e", root, "", "reply"],
     ],
   });
-  const { client, published } = fake([...community, inTask, sibling]);
+  const { client, published } = fake([...community, inSubthread, sibling]);
   const stamped = { ...client, contextTokens: () => 435_123 };
   const context = { channel: "chan", root: nested, sourceRoot: root };
-  for (const parent of [nested, inTask.id, sibling.id])
+  for (const parent of [nested, inSubthread.id, sibling.id])
     await callTool(stamped, context, "reply_in_subthread", {
       parent,
       text: "x",
@@ -1068,7 +1070,7 @@ it("stamps a subthread reply anywhere in the session's task subthread", async ()
   expect(published[1]?.tags.slice(0, 3)).toEqual([
     ["h", "chan"],
     ["e", root, "", "root"],
-    ["e", inTask.id, "", "reply"],
+    ["e", inSubthread.id, "", "reply"],
   ]);
 });
 
@@ -3823,6 +3825,43 @@ it("reports uncertainty after a gated durable placement loses its app lifetime",
   expect(answer).toContain("Check your owner's sidebar");
   expect(answer).not.toContain("not filed");
 });
+
+it.each([
+  ["workspace_list", {}],
+  ["workspace_conversations", { workspace: "work" }],
+  ["conversation_workspace", {}],
+  ["channel_move", { workspace: "work" }],
+  ["channel_create", { name: "Triage", visibility: "open", workspace: "work" }],
+  ["workspace_create", { name: "Triage" }],
+  ["workspace_rename", { workspace: "work", name: "Triage" }],
+  ["workspace_remove", { workspace: "work" }],
+  ["workspace_order", {}],
+] as const)(
+  "explains denied workspace access through %s",
+  async (tool, args) => {
+    const { client } = relay();
+    await expect(
+      callTool(client, { channel: "chat" }, tool, args),
+    ).rejects.toThrow("Workspaces are unavailable on this host");
+    const denial =
+      "Workspace tools are available in your owner’s private chat with you";
+    const guarded = appClient(
+      {
+        workspaces: () => {
+          throw new Error(denial);
+        },
+      } as unknown as AgentHandle,
+      {
+        workspaceContext: {},
+        read: async () => new Uint8Array(),
+        memories: async () => ({ entries: [], partial: false }),
+      },
+    );
+    await expect(
+      callTool(guarded, { channel: "chat" }, tool, args),
+    ).rejects.toThrow(denial);
+  },
+);
 
 it("starts a team channel with its members and the workspace's defaults", async () => {
   const { client, published } = relay();
@@ -7009,7 +7048,7 @@ it("validates creation inputs and reports hosts without agent creation", async (
   });
 });
 
-it("hands off between saved tasks in one source thread", async () => {
+it("hands off between saved routed subthreads in one source thread", async () => {
   const second = "3".repeat(64);
   const { client } = fake([
     event({ kind: 39000, tags: [["d", "chan"]] }),
@@ -7026,7 +7065,7 @@ it("hands off between saved tasks in one source thread", async () => {
   const handoff = vi.fn();
   Object.assign(client, {
     handoff,
-    isTaskThread: (_channel: string, id: string) => id === second,
+    isRoutedSubthread: (_channel: string, id: string) => id === second,
   });
   const context: import("./client").Context = {
     channel: "chan",
@@ -7344,6 +7383,85 @@ it.each(["send", "reply_in_subthread"])(
     expect(published).toHaveLength(1);
   },
 );
+
+it.each(["send", "reply_in_subthread"])(
+  "%s refuses an owner mention where agents' mentions of the owner stay quiet",
+  async (name) => {
+    const { client, published } = fake(community);
+    const asked: unknown[][] = [];
+    const quiet = {
+      ...client,
+      owner: alice,
+      quietOwnerMentions: (channel: string, rootId?: string) => {
+        asked.push([channel, rootId]);
+        return { hint: "Ask in the decision panel instead." };
+      },
+    };
+    const context = { channel: "chan", root };
+    const input = { audience: "everyone", parent: root };
+    const refused = callTool(quiet, context, name, {
+      ...input,
+      text: "@Alice Smith please approve",
+    });
+    await expect(refused).rejects.toThrow("would not notify them");
+    await expect(refused).rejects.toThrow("Ask in the decision panel instead.");
+    expect(published).toEqual([]);
+    expect(asked).toContainEqual(["chan", root]);
+
+    await callTool(quiet, context, name, { ...input, text: "@Bob run it" });
+    await callTool({ ...client, owner: alice }, context, name, {
+      ...input,
+      text: "@Alice Smith please approve",
+    });
+    expect(published.map((event) => event.content)).toEqual([
+      "@Bob run it",
+      "@Alice Smith please approve",
+    ]);
+  },
+);
+
+it("refuses an edit that adds an owner mention where it stays quiet, not one the message had", async () => {
+  const asked = "4".repeat(64);
+  const { client, published } = fake([
+    ...community,
+    event({
+      id: asked,
+      content: "@Alice Smith can you check this?",
+      tags: [
+        ["h", "chan"],
+        ["p", alice],
+      ],
+    }),
+  ]);
+  const quiet = {
+    ...client,
+    owner: alice,
+    quietOwnerMentions: () => ({ hint: "Example hint." }),
+  };
+  const context = { channel: "chan", root };
+  // Fifty other people named first don't push the owner out of the check.
+  const crowd = Array.from(
+    { length: 50 },
+    (_, index) => `nostr:${npubEncode(index.toString(16).padStart(64, "c"))}`,
+  ).join(" ");
+  for (const text of [
+    "@Alice Smith please approve",
+    // A name no one holds beside it doesn't hide the owner.
+    "@Alice Smith please check with @nobody-here",
+    `${crowd} @Alice Smith please approve`,
+    `${crowd} nostr:${npubEncode(alice)} please approve`,
+  ])
+    await expect(
+      callTool(quiet, context, "edit", { id: root, text }),
+    ).rejects.toThrow("would not notify them");
+  expect(published).toEqual([]);
+  // Fixing a typo keeps the mention the message already had.
+  await callTool(quiet, context, "edit", {
+    id: asked,
+    text: "@Alice Smith can you check this one?",
+  });
+  expect(published).toHaveLength(1);
+});
 
 it.each(["everyone", "agents"])(
   "replies under a thread's root as send does, for audience %s",
@@ -7827,7 +7945,7 @@ it("preserves ordinary attachment sends when snapshot hashing is unavailable", a
   }
 });
 
-it("keeps ordinary routed sends in the task branch and preserves an explicit source reply", async () => {
+it("keeps ordinary routed sends in the subthread branch and preserves an explicit source reply", async () => {
   const { client, published } = fake(community);
   const context = { channel: "chan", root: nested, sourceRoot: root };
   await callTool(client, context, "send", {
@@ -7852,7 +7970,7 @@ it("keeps ordinary routed sends in the task branch and preserves an explicit sou
   ]);
 });
 
-it("reads nested task replies when their parents are on later pages", async () => {
+it("reads nested routed-subthread replies when their parents are on later pages", async () => {
   const parent = event({
     id: "3".repeat(64),
     content: "Task parent",
@@ -7917,7 +8035,7 @@ it("reads nested task replies when their parents are on later pages", async () =
   ).rejects.toThrow("different channel");
 });
 
-it("keeps an explicit flat reply to a nested task message in the task", async () => {
+it("keeps an explicit flat reply to a nested routed-subthread message in the subthread", async () => {
   const parent = event({
     id: "3".repeat(64),
     tags: [

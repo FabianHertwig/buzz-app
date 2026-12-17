@@ -3,6 +3,7 @@ import type {
   LocalDecline,
   LocalWork,
 } from "./local-activity";
+import { sameRequestState } from "./request-activity";
 import { activityPromptThread } from "./activity-transcript";
 import type { EventData } from "../relay/events";
 import { threadReference } from "../relay/thread-reference";
@@ -64,7 +65,7 @@ type Typing = Readonly<{
   expiresAt: number;
 }>;
 const TYPING_FRESH_MS = 8000;
-type Snapshot = Readonly<{
+export type ActivitySnapshot = Readonly<{
   status:
     | "unavailable"
     | "disabled"
@@ -171,7 +172,9 @@ export function createAgentActivity(
     generation = 0,
     epoch = 0;
   const liveAgents = new Set<string>();
-  let status: Snapshot["status"] = available ? "disabled" : "unavailable";
+  let status: ActivitySnapshot["status"] = available
+    ? "disabled"
+    : "unavailable";
   let records: RawRecord[] = [],
     recordIds = new Set<string>(),
     bytes = 0,
@@ -188,13 +191,20 @@ export function createAgentActivity(
   const listeners = new Set<() => void>();
   const workingListeners = new Set<() => void>();
   const controlListeners = new Set<(result: ControlResult) => void>();
-  const channelListeners = new Map<string, Set<() => void>>();
-  let channels = new Map<string, Snapshot>();
+  const channelListeners = new Map<
+    string,
+    {
+      all: Set<() => void>;
+      requests: Set<() => void>;
+      requestsChanged: boolean;
+    }
+  >();
+  let channels = new Map<string, ActivitySnapshot>();
   const projectedTurns = new WeakMap<Turn, ActivityTurn>();
   let nextExpiry = Infinity;
   let lastCheck = -Infinity;
   let workingChannels = "[]";
-  let snapshot: Snapshot = Object.freeze({
+  let snapshot: ActivitySnapshot = Object.freeze({
     status,
     records: [],
     turns: [],
@@ -205,7 +215,7 @@ export function createAgentActivity(
   function channelSnapshot(channelId: string) {
     return channels.get(channelId) ?? emptyChannel;
   }
-  function indexChannels(next: Snapshot) {
+  function indexChannels(next: ActivitySnapshot) {
     const evidence = new Map<string, ChannelEvidence>();
     function bucket(id: string) {
       let entry = evidence.get(id);
@@ -228,7 +238,7 @@ export function createAgentActivity(
     if (before.status !== next.status)
       emptyChannel = Object.freeze({ ...before, status: next.status });
     const previous = channels;
-    const indexed = new Map<string, Snapshot>();
+    const indexed = new Map<string, ActivitySnapshot>();
     const changed = new Set<string>();
     for (const [id, entry] of evidence) {
       const prior = channelSnapshot(id);
@@ -271,6 +281,17 @@ export function createAgentActivity(
     if (before !== emptyChannel)
       for (const id of channelListeners.keys())
         if (!indexed.has(id)) changed.add(id);
+    // A read may fold several background updates before the next announcement.
+    // Keep a state change owed even if a later update is only progress.
+    for (const id of changed) {
+      const listeners = channelListeners.get(id);
+      if (listeners?.requests.size)
+        listeners.requestsChanged ||= !sameRequestState(
+          previous.get(id) ?? before,
+          channelSnapshot(id),
+          id,
+        );
+    }
     return changed;
   }
   function associate(turn: Turn) {
@@ -440,8 +461,15 @@ export function createAgentActivity(
     owed.all = owed.working = false;
     owed.channels.clear();
     for (const listener of listeners) notify(listener);
-    for (const id of changedChannels)
-      for (const listener of channelListeners.get(id) ?? []) notify(listener);
+    for (const id of changedChannels) {
+      const group = channelListeners.get(id);
+      if (!group) continue;
+      const requestsChanged = group.requestsChanged;
+      group.requestsChanged = false;
+      for (const listener of group.all) notify(listener);
+      if (requestsChanged)
+        for (const listener of group.requests) notify(listener);
+    }
     if (workingChanged)
       for (const listener of workingListeners) notify(listener);
   }
@@ -727,23 +755,36 @@ export function createAgentActivity(
         workingListeners.add(listener);
         return () => workingListeners.delete(listener);
       },
-      subscribe(listener: () => void, channelId?: string) {
+      /** With a channel, "requests" follows request membership and outcomes.
+       * Live steps, typing and Stop targets need the full subscription. */
+      subscribe(
+        listener: () => void,
+        channelId?: string,
+        changes?: "requests",
+      ) {
         if (closed) return () => {};
         if (channelId === undefined) {
           listeners.add(listener);
           return () => listeners.delete(listener);
         }
-        let subscriptions = channelListeners.get(channelId);
-        if (!subscriptions) {
-          subscriptions = new Set();
-          channelListeners.set(channelId, subscriptions);
+        let group = channelListeners.get(channelId);
+        if (!group) {
+          group = {
+            all: new Set(),
+            requests: new Set(),
+            requestsChanged: false,
+          };
+          channelListeners.set(channelId, group);
         }
+        const subscriptions =
+          changes === "requests" ? group.requests : group.all;
         subscriptions.add(listener);
         return () => {
           subscriptions.delete(listener);
           if (
-            !subscriptions.size &&
-            channelListeners.get(channelId) === subscriptions
+            !group.all.size &&
+            !group.requests.size &&
+            channelListeners.get(channelId) === group
           )
             channelListeners.delete(channelId);
         };

@@ -43,7 +43,7 @@
   padding-inline-end: var(--space-half);
 }
 
-/* A Team row heads its group: the row, its disclosure and task action share a
+/* A Team row heads its group: the row, its disclosure and create action share a
    line, with the group's content beneath. */
 .teamRow {
   display: grid;
@@ -60,7 +60,7 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  /* The row keeps the full width: its disclosure and task action sit on it. */
+  /* The row keeps the full width: its disclosure and create action sit on it. */
   .teamRow {
     position: relative;
     grid-template-columns: minmax(0, 1fr);
@@ -83,7 +83,7 @@
         background-color var(--duration-state) var(--easing-state),
         color var(--duration-state) var(--easing-state),
         opacity
-        var(--team-row-task-fade-duration, var(--team-row-accessory-hold, 0s))
+        var(--team-row-action-fade-duration, var(--team-row-accessory-hold, 0s))
         var(--easing-state);
     }
   }
@@ -131,6 +131,12 @@
       background: var(--affordance-panel-hover);
     }
 
+    &:not([data-selected]):has(
+        > .controlSlot [data-team-row-control][aria-current]
+      )::before {
+      background: var(--affordance-sidebar-row-active-hover);
+    }
+
     & > [data-channel-row-action] {
       opacity: 1;
       pointer-events: auto;
@@ -160,7 +166,7 @@
     :focus-visible
   ) {
     & > .teamRowSlot > [data-solo-channel-create-action] {
-      --team-row-task-fade-duration: 0s;
+      --team-row-action-fade-duration: 0s;
       opacity: 1;
     }
 
@@ -284,6 +290,9 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-row-gap);
+  /* Reserve room for the semibold active state so toggling selection never
+     shifts the channel label or crowds revealed row actions. */
+  font-weight: var(--type-weight-semibold);
 }
 
 .controlIcon {
@@ -312,43 +321,6 @@
 
 .controlWrap {
   display: flex;
-}
-
-/* A translucent pill in the row's ink reads on its rest, hover and selected
-   fills alike. */
-.controlSlot [data-team-row-control] {
-  --control-ink: var(--text-standard);
-  --interaction-fill: color-mix(in srgb, var(--control-ink) 8%, transparent);
-  --interaction-hover: color-mix(in srgb, var(--control-ink) 14%, transparent);
-  --interaction-pressed: color-mix(
-    in srgb,
-    var(--control-ink) 20%,
-    transparent
-  );
-
-  /* The control's destination is open: it takes the selected fill. */
-  &[aria-current] {
-    --text-standard: var(--text-sidebar-selected);
-    --interaction-fill: var(--surface-sidebar-selected);
-    --interaction-hover: var(--affordance-accent-prominent-hover);
-    --interaction-pressed: var(--affordance-accent-prominent-pressed);
-  }
-}
-
-/* On the selected row's fill the controls stay pills in the fill's ink. */
-
-[data-channel-sidebar-row][data-selected]
-  > .controlSlot
-  [data-team-row-control] {
-  --control-ink: var(--text-sidebar-selected);
-  --text-standard: var(--text-sidebar-selected);
-  --interaction-fill: color-mix(in srgb, var(--control-ink) 16%, transparent);
-  --interaction-hover: color-mix(in srgb, var(--control-ink) 24%, transparent);
-  --interaction-pressed: color-mix(
-    in srgb,
-    var(--control-ink) 32%,
-    transparent
-  );
 }
 
 /* A narrow row keeps a control's icon and drops its text; the label still

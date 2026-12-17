@@ -6,6 +6,7 @@ import {
 } from "../conversation/GutterMark";
 import { SurfaceButton } from "../../shared/design-system/ui/SurfaceButton";
 import {
+  Fragment,
   useId,
   useLayoutEffect,
   useRef,
@@ -14,6 +15,8 @@ import {
   type ReactNode,
 } from "react";
 import type { ChannelMessage, Profile } from "../relay/contracts";
+import type { GutterRun } from "./message-grouping";
+import type { TimelineRow } from "./membership-rows";
 import type { RelaySession } from "../relay/session";
 import { useChannelIdentityNames } from "../identity-names/react";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
@@ -22,6 +25,12 @@ import { avatarMedia } from "../../shared/avatar-source";
 import { formatTime } from "../../shared/datetime";
 import { useMessageDensity } from "../../shared/theme/message-density";
 import { threadTitleText } from "./thread-title-line";
+import type {
+  GutterArrivalSide,
+  GutterArrivalState,
+} from "./gutter-arrival-preview";
+import type { ArrivalPauseSource } from "./use-gutter-arrival-preview";
+import { GutterArrivalCallout } from "./GutterArrivalCallout";
 import styles from "./GutterMarkRun.module.css";
 
 /** Text boxes at the edge of a compact row, rather than its full-width block.
@@ -58,6 +67,10 @@ function textEdge(row: HTMLElement, last: boolean) {
 }
 
 type Gap = { before: number; after: number; left: number; right: number };
+type NextEdges = Record<
+  "left" | "right",
+  { face?: number | undefined; paint?: number | undefined }
+>;
 
 const clips = (style: CSSStyleDeclaration) =>
   style.overflowX !== "visible" ||
@@ -173,18 +186,18 @@ function paintedEdge(
  * messages line. The seam measurement places marks first; this only moves a
  * mark that would overlap, so other placements are unchanged. */
 function clearObstacles(
-  list: HTMLElement,
+  line: DOMRect | undefined,
   node: HTMLElement,
   before: HTMLElement | undefined,
   after: HTMLElement | undefined,
+  nextEdges: NextEdges,
   y: number,
   total: number,
+  height: number,
+  expanded: boolean,
   gap: Gap,
 ) {
   const clear = 2;
-  const line = list
-    .querySelector("[data-new-messages-boundary]")
-    ?.getBoundingClientRect();
   // Dividers draw their rules with pseudo elements, so they count whole.
   const siblings = [...(node.parentElement?.children ?? [])];
   const dividers = siblings
@@ -216,32 +229,44 @@ function clearObstacles(
         .map((box) => box.bottom),
       line && line.top < y ? line.bottom : undefined,
     ].filter((edge): edge is number => edge !== undefined);
-    const belowEdges = [
-      after && paintedEdge(after, band, false),
-      line && line.top >= y ? line.top : undefined,
-    ].filter((edge): edge is number => edge !== undefined);
     const above = aboveEdges.length ? Math.max(...aboveEdges) - y : undefined;
-    const below = belowEdges.length
-      ? Math.min(...belowEdges) - y - total
-      : undefined;
-    let at = gap.before + gap[side];
+    if (expanded) {
+      // The tray separates the mark from the row below. Its top edge
+      // still needs room for the mark above the first title.
+      if (above !== undefined)
+        gap.before = Math.max(gap.before, Math.ceil(above + clear + up));
+      continue;
+    }
+    if (after) {
+      const edge = paintedEdge(after, band, false);
+      nextEdges[side].paint = edge === undefined ? undefined : edge - y - total;
+    }
+    const belowEdges = [
+      nextEdges[side].paint,
+      line && line.top >= y ? line.top - y - total : undefined,
+    ].filter((edge): edge is number => edge !== undefined);
+    const below = belowEdges.length ? Math.min(...belowEdges) : undefined;
+    const origin = gap.before + height / 2;
+    let at = origin + gap[side];
     if (above !== undefined && at - up < above + clear)
       at = Math.ceil(above + clear + up);
     if (
       below !== undefined &&
-      at + down > gap.before + gap.after + below - clear
+      at + down > gap.before + height + gap.after + below - clear
     ) {
-      const raised = Math.floor(gap.before + gap.after + below - clear - down);
+      const raised = Math.floor(
+        gap.before + height + gap.after + below - clear - down,
+      );
       at =
         above === undefined || raised - up >= above + clear
           ? raised
           : Math.ceil(above + clear + up);
       gap.after = Math.max(
         gap.after,
-        Math.ceil(at + down + clear - gap.before - below),
+        Math.ceil(at + down + clear - gap.before - height - below),
       );
     }
-    gap[side] = at - gap.before;
+    gap[side] = at - origin;
   }
 }
 const emptyGap: Gap = { before: 0, after: 0, left: 0, right: 0 };
@@ -265,8 +290,35 @@ const gutterOverflow = (
   faces: readonly ChannelMessage[],
 ) => rows.length - faces.length;
 
+export type GutterRunArrivalProps = Readonly<{
+  active?: GutterArrivalState | undefined;
+  exiting?: GutterArrivalState | undefined;
+  pulseSide?: GutterArrivalSide | undefined;
+  reducedMotion: boolean;
+  getProgress(): number;
+  subscribeProgress(listener: (ratio: number) => void): () => void;
+  onDismiss(): void;
+  onPauseChange(
+    source: ArrivalPauseSource,
+    paused: boolean,
+    version?: number,
+  ): void;
+}>;
+
+function combinedNotice(memberships: readonly TimelineRow[]) {
+  const first = memberships[0];
+  const last = memberships.at(-1);
+  if (!first || !last || first === last) return first;
+  return {
+    ...last,
+    createdAt: first.createdAt,
+    membershipRows: memberships.flatMap((row) => row.membershipRows ?? [row]),
+  };
+}
+
 export function GutterMarkRun({
-  rows,
+  run: { gutter: rows, items, memberships },
+  renderMembership,
   session,
   profiles,
   agentPubkeys,
@@ -277,13 +329,17 @@ export function GutterMarkRun({
   onOpenThread,
   previousId,
   nextId,
+  unreadAfter = false,
   onReveal,
   gutterMarks,
+  arrival,
 }: {
   /** Place the mark and report whether its virtual neighbors have measured. */
   onReveal?(target: HTMLElement): boolean;
   gutterMarks?: ConversationExtensions["gutterMarks"] | undefined;
-  rows: readonly ChannelMessage[];
+  arrival?: GutterRunArrivalProps | undefined;
+  run: GutterRun;
+  renderMembership(row: TimelineRow): ReactNode;
   session: RelaySession;
   profiles: ReadonlyMap<string, Profile>;
   agentPubkeys: ReadonlySet<string>;
@@ -297,12 +353,17 @@ export function GutterMarkRun({
   onOpenThread?: OpenThread | undefined;
   previousId?: string | undefined;
   nextId?: string | undefined;
+  /** The virtual item immediately after this run starts with New messages. */
+  unreadAfter?: boolean;
 }) {
   const contributions = useGutterMarks(gutterMarks);
   const density = useMessageDensity();
   const compact = density === "compact";
   const resolveName = useChannelIdentityNames(session, rows[0]?.channelId);
   const root = useRef<HTMLDivElement>(null);
+  const notice = expanded ? undefined : combinedNotice(memberships);
+  const noticeRef = useRef<HTMLDivElement>(null);
+  const hasNotice = memberships.length > 0;
   const [gap, setGap] = useState(emptyGap);
   const appliedGap = useRef(emptyGap);
   const refreshGap = useRef<() => boolean>(() => true);
@@ -310,6 +371,12 @@ export function GutterMarkRun({
   const dismissedHover = useRef<AbortController | undefined>(undefined);
   const trayId = useId();
   const opener = useRef<HTMLButtonElement>(null);
+  const leftMarkRef = useRef<HTMLButtonElement>(null);
+  const rightMarkRef = useRef<HTMLButtonElement>(null);
+  const hoveredMarks = useRef<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false,
+  });
   const focusAfterCollapse = useRef(false);
   const name = (row: ChannelMessage) =>
     resolveName(
@@ -391,12 +458,16 @@ export function GutterMarkRun({
     const node = root.current;
     const list = node?.closest("ol");
     if (!node || !list) return;
-    const find = (id: string | undefined) =>
-      id
-        ? [...list.querySelectorAll<HTMLElement>("[data-message-id]")].find(
-            (row) => row.dataset.messageId === id,
-          )
-        : undefined;
+    const find = (id: string | undefined, current: HTMLElement | undefined) => {
+      if (!id) return;
+      if (current?.dataset.messageId === id && list.contains(current))
+        return current;
+      return (
+        list.querySelector<HTMLElement>(
+          `[data-message-id="${CSS.escape(id)}"]`,
+        ) ?? undefined
+      );
+    };
     let before: HTMLElement | undefined, after: HTMLElement | undefined;
     let observer: ResizeObserver | undefined;
     let mutations: MutationObserver | undefined;
@@ -406,10 +477,14 @@ export function GutterMarkRun({
       mutations.observe(list, { childList: true, subtree: true });
       // A text edit can change the seam clearance without resizing the row,
       // such as a one-line bubble or pill growing beside the mark.
-      if (before)
-        mutations.observe(before, { characterData: true, subtree: true });
-      if (after)
-        mutations.observe(after, { characterData: true, subtree: true });
+      for (const local of [before, after, node.parentElement]) {
+        if (local)
+          mutations.observe(local, {
+            characterData: true,
+            subtree: true,
+            attributes: true,
+          });
+      }
     };
     const watch = (
       old: HTMLElement | undefined,
@@ -421,20 +496,68 @@ export function GutterMarkRun({
       }
       return next;
     };
+    // Scrolling up can unmount the next row while its mark is still visible.
+    // Dropping its clearance would bring that row back, over and over. Keep
+    // its edges relative to the run's bottom until it returns or its ID changes.
+    const nextEdges: NextEdges = { left: {}, right: {} };
+    let measured: (number | string | undefined)[] | undefined;
     const update = () => {
-      if (expanded) return true;
-      const previous = find(previousId);
-      const next = find(nextId);
+      if (expanded && !hasNotice) return true;
+      const previous = find(previousId, before);
+      const next = find(nextId, after);
       if (previous !== before || next !== after) {
+        measured = undefined;
         before = watch(before, previous);
         after = watch(after, next);
         observeMutations();
       }
-      // Read committed padding: a second measurement can precede React's
-      // commit of the result from the first one.
-      const { top: y, height: total } = node.getBoundingClientRect();
+      const {
+        top: y,
+        height: runHeight,
+        width,
+        left,
+      } = node.getBoundingClientRect();
+      const boundary = list.querySelector("[data-new-messages-boundary]");
+      // Virtua can still place the unread divider using the old tray height
+      // after React commits new padding. When the divider follows this run,
+      // measure from its item's top so the pending change can't feed back
+      // into the gap.
+      const nextItem = unreadAfter ? boundary?.closest("li") : undefined;
+      const total = nextItem
+        ? nextItem.getBoundingClientRect().top - y
+        : runHeight;
+      const line = boundary?.getBoundingClientRect();
+      // Virtua changes list height and mounts unrelated rows as we scroll.
+      // Only walk painted descendants when something changed at this seam.
+      // Use relative positions so moving the entire group costs no text ranges.
+      const geometry: (number | string | undefined)[] = [
+        width,
+        total,
+        line && line.top - y,
+        line?.height,
+      ];
+      for (const row of [before, after]) {
+        if (!row) continue;
+        const box = row.getBoundingClientRect();
+        // Virtua hides items until measured. Their paint changes on reveal
+        // even if their estimated size was right.
+        geometry.push(
+          box.left - left,
+          box.top - y,
+          box.width,
+          box.height,
+          row.closest("li")?.style.visibility,
+        );
+      }
+      if (measured?.every((value, i) => geometry[i] === value)) return true;
+      measured = geometry;
       const result = { ...emptyGap };
-      for (const side of sides.split(",") as ("left" | "right")[]) {
+      const height = noticeRef.current?.getBoundingClientRect().height ?? 0;
+      // A visible notice supplies its own center instead of a seam.
+      const seamSides = hasNotice
+        ? []
+        : (sides.split(",") as ("left" | "right")[]);
+      for (const side of seamSides) {
         const faceEdge = (row: HTMLElement | undefined, last: boolean) => {
           if (!row) return;
           if (compact) {
@@ -456,8 +579,9 @@ export function GutterMarkRun({
             ?.getBoundingClientRect();
           return face ? (last ? face.bottom : face.top - total) - y : undefined;
         };
-        const p = faceEdge(before, true),
-          n = faceEdge(after, false);
+        if (after) nextEdges[side].face = faceEdge(after, false);
+        const p = faceEdge(before, true);
+        const n = nextEdges[side].face;
         const nearP = p !== undefined && -p < 14;
         const nearN = n !== undefined && n < 14;
         result.before = Math.max(result.before, nearP ? 6 : 0);
@@ -470,22 +594,31 @@ export function GutterMarkRun({
               ? Math.min(0, (n ?? 0) - 16 + result.after)
               : 0;
       }
-      clearObstacles(list, node, before, after, y, total, result);
+      clearObstacles(
+        line,
+        node,
+        before,
+        after,
+        nextEdges,
+        y,
+        total,
+        height,
+        expanded,
+        result,
+      );
       const unchanged = Object.keys(result).every(
         (key) =>
           appliedGap.current[key as keyof Gap] === result[key as keyof Gap],
       );
+      if (unchanged) return true;
       appliedGap.current = result;
-      setGap((current) =>
-        Object.keys(result).every(
-          (key) => current[key as keyof Gap] === result[key as keyof Gap],
-        )
-          ? current
-          : result,
-      );
-      return unchanged;
+      setGap(result);
+      return false;
     };
-    refreshGap.current = update;
+    refreshGap.current = () => {
+      measured = undefined;
+      return update();
+    };
     update();
     if (typeof ResizeObserver === "undefined") return;
     let frame: number | undefined;
@@ -497,9 +630,22 @@ export function GutterMarkRun({
       });
     };
     observer = new ResizeObserver(schedule);
-    mutations = new MutationObserver(schedule);
+    mutations = new MutationObserver((records) => {
+      // Same-size text edits, badges and divider changes can alter clearance.
+      if (
+        records.some(
+          ({ target }) =>
+            node.parentElement?.contains(target) ||
+            before?.contains(target) ||
+            after?.contains(target),
+        )
+      )
+        measured = undefined;
+      schedule();
+    });
     observeMutations();
     observer.observe(list);
+    if (noticeRef.current) observer.observe(noticeRef.current);
     if (before) observer.observe(before);
     if (after) observer.observe(after);
     return () => {
@@ -507,7 +653,7 @@ export function GutterMarkRun({
       mutations?.disconnect();
       if (frame !== undefined) cancelAnimationFrame(frame);
     };
-  }, [compact, sides, previousId, nextId, expanded]);
+  }, [compact, sides, previousId, nextId, expanded, hasNotice, unreadAfter]);
   useLayoutEffect(() => {
     if (expanded) {
       focusAfterCollapse.current = false;
@@ -622,7 +768,44 @@ export function GutterMarkRun({
     setPreview(undefined);
     onToggle();
   };
-  const first = rows[0];
+  const activeArrivalSide = !expanded ? arrival?.active?.side : undefined;
+  const activeArrivalVersion = !expanded ? arrival?.active?.version : undefined;
+  const onArrivalPauseChange = arrival?.onPauseChange;
+  // Seed mark hover/focus pause state when a new arrival opens on a mark that
+  // is already hovered or focused before the arrival landed.
+  useLayoutEffect(() => {
+    if (
+      !activeArrivalSide ||
+      activeArrivalVersion === undefined ||
+      !onArrivalPauseChange
+    )
+      return;
+    const mark =
+      activeArrivalSide === "left" ? leftMarkRef.current : rightMarkRef.current;
+    const markFocused =
+      !!mark &&
+      (document.activeElement === mark ||
+        mark.contains(document.activeElement));
+    const markHovered =
+      hoveredMarks.current[activeArrivalSide] ||
+      (() => {
+        try {
+          return !!mark?.matches(":hover");
+        } catch {
+          return false;
+        }
+      })();
+    if (markFocused)
+      onArrivalPauseChange("mark-focus", true, activeArrivalVersion);
+    if (markHovered)
+      onArrivalPauseChange("mark-hover", true, activeArrivalVersion);
+    return () => {
+      onArrivalPauseChange("mark-focus", false, activeArrivalVersion);
+      onArrivalPauseChange("mark-hover", false, activeArrivalVersion);
+    };
+  }, [activeArrivalSide, activeArrivalVersion, onArrivalPauseChange]);
+
+  const first = items[0];
   if (!first) return null;
   const updatesLabel = `${rows.length} ${rows.length === 1 ? "update" : "updates"}`;
   return (
@@ -632,6 +815,7 @@ export function GutterMarkRun({
       className={styles.run}
       data-gutter-run={first.id}
       data-gutter-next-message={nextId}
+      data-with-notice={!!notice || undefined}
       data-expanded={expanded || undefined}
       style={
         {
@@ -658,117 +842,233 @@ export function GutterMarkRun({
         const contribution = matchingGutterMark(contributions, item);
         const faces = gutterFaces(items);
         const overflow = gutterOverflow(items, faces);
+        const activeArrival =
+          !expanded && arrival?.active?.side === side
+            ? arrival.active
+            : undefined;
+        const exitingArrival =
+          !expanded && arrival?.exiting?.side === side
+            ? arrival.exiting
+            : undefined;
+        const markRef = side === "left" ? leftMarkRef : rightMarkRef;
+        const arrivalRows = (state: GutterArrivalState) => {
+          const wanted = new Set(state.rowIds);
+          return items.filter((entry) => wanted.has(entry.id));
+        };
         return (
-          <PreviewCard
-            key={side}
-            className={styles.preview}
-            pointerActions
-            aria-label={
-              items.length === 1
-                ? `Thread by ${name(item)}`
-                : `${items.length} updates`
-            }
-            intent="gutter"
-            side={side === "left" ? "right" : "left"}
-            align="start"
-            open={!expanded && preview === side}
-            onOpenChange={(open, details) => {
-              if (open && (expanded || dismissedHover.current)) {
-                details.cancel();
-                return;
+          <Fragment key={side}>
+            <PreviewCard
+              className={styles.preview}
+              pointerActions
+              aria-label={
+                items.length === 1
+                  ? `Thread by ${name(item)}`
+                  : `${items.length} updates`
               }
-              setPreview(open ? side : undefined);
-            }}
-            trigger={
-              <SurfaceButton
-                type="button"
-                data-buzz-ui=""
-                data-gutter-side={side}
-                data-preview-message-id={
-                  expanded ? undefined : items.at(-1)?.id
+              intent="gutter"
+              side={side === "left" ? "right" : "left"}
+              align="start"
+              open={!expanded && !activeArrival && preview === side}
+              onOpenChange={(open, details) => {
+                if (
+                  open &&
+                  (expanded || dismissedHover.current || activeArrival)
+                ) {
+                  details.cancel();
+                  return;
                 }
-                className={styles.mark}
-                style={{ "--gutter-slide": `${gap[side]}px` } as CSSProperties}
-                aria-expanded={expanded}
-                aria-controls={expanded ? trayId : undefined}
-                aria-label={
-                  items.length === 1
-                    ? `${name(item)} ${contribution?.title ?? "thread"}: ${title(item)}`
-                    : `${items.length} updates`
-                }
-                onClick={(event) => {
-                  opener.current = event.currentTarget;
-                  if ((event.metaKey || event.ctrlKey) && items.length === 1) {
-                    setPreview(undefined);
-                    openRow(item);
-                    return;
-                  }
-                  if (expanded) {
-                    collapse(event.detail > 0 ? event : undefined);
-                    return;
-                  }
-                  setPreview(undefined);
-                  onToggle();
-                }}
-              >
-                <span className={styles.faces} aria-hidden="true">
-                  {faces.map((row) => (
-                    <span key={row.id} className={styles.face}>
-                      {avatar(row, "fill")}
-                    </span>
-                  ))}
-                </span>
-                {items.length === 1 && (
-                  <span className={styles.badge} aria-hidden="true">
-                    <GutterMarkBadge mark={contribution} />
-                  </span>
-                )}
-                {overflow > 0 && (
-                  <span className={styles.count} aria-hidden="true">
-                    +{overflow}
-                  </span>
-                )}
-              </SurfaceButton>
-            }
-          >
-            {items.map((row) => {
-              const mark = matchingGutterMark(contributions, row);
-              return (
+                setPreview(open ? side : undefined);
+              }}
+              trigger={
                 <SurfaceButton
-                  key={row.id}
+                  ref={markRef}
                   type="button"
-                  tabIndex={-1}
-                  className={styles.previewRow}
-                  aria-label={`${mark?.open ? mark.title : "Open thread"}: ${title(row)} by ${name(row)}`}
-                  onClick={() => {
-                    // Thread navigation remembers the opener for return focus.
-                    root.current
-                      ?.querySelector<HTMLButtonElement>(
-                        `[data-gutter-side="${side}"]`,
-                      )
-                      ?.focus({ preventScroll: true });
+                  data-buzz-ui=""
+                  data-gutter-side={side}
+                  data-arrival-pulse={
+                    arrival?.pulseSide === side ? "" : undefined
+                  }
+                  data-preview-message-id={
+                    expanded ? undefined : items.at(-1)?.id
+                  }
+                  className={styles.mark}
+                  style={
+                    { "--gutter-slide": `${gap[side]}px` } as CSSProperties
+                  }
+                  aria-expanded={expanded}
+                  aria-controls={expanded ? trayId : undefined}
+                  aria-label={
+                    items.length === 1
+                      ? `${name(item)} ${contribution?.title ?? "thread"}: ${title(item)}`
+                      : `${items.length} updates`
+                  }
+                  onPointerEnter={() => {
+                    hoveredMarks.current[side] = true;
+                    if (activeArrival)
+                      arrival?.onPauseChange(
+                        "mark-hover",
+                        true,
+                        activeArrival.version,
+                      );
+                  }}
+                  onPointerLeave={() => {
+                    hoveredMarks.current[side] = false;
+                    if (activeArrival)
+                      arrival?.onPauseChange(
+                        "mark-hover",
+                        false,
+                        activeArrival.version,
+                      );
+                  }}
+                  onFocus={() => {
+                    if (activeArrival)
+                      arrival?.onPauseChange(
+                        "mark-focus",
+                        true,
+                        activeArrival.version,
+                      );
+                  }}
+                  onBlur={() => {
+                    if (activeArrival)
+                      arrival?.onPauseChange(
+                        "mark-focus",
+                        false,
+                        activeArrival.version,
+                      );
+                  }}
+                  onClick={(event) => {
+                    opener.current = event.currentTarget;
+                    if (activeArrival) arrival?.onDismiss();
+                    if (
+                      (event.metaKey || event.ctrlKey) &&
+                      items.length === 1
+                    ) {
+                      setPreview(undefined);
+                      openRow(item);
+                      return;
+                    }
+                    if (expanded) {
+                      collapse(event.detail > 0 ? event : undefined);
+                      return;
+                    }
                     setPreview(undefined);
-                    openRow(row);
+                    onToggle();
                   }}
                 >
-                  {avatar(row, "tiny")}
-                  <span className={styles.previewBadge} aria-hidden="true">
-                    <GutterMarkBadge mark={mark} />
+                  <span className={styles.faces} aria-hidden="true">
+                    {faces.map((row) => (
+                      <span key={row.id} className={styles.face}>
+                        {avatar(row, "fill")}
+                      </span>
+                    ))}
                   </span>
-                  <span className={styles.previewTitle}>{title(row)}</span>
-                  <span className={styles.previewTime}>
-                    {formatTime(row.createdAt)}
-                  </span>
+                  {items.length === 1 && (
+                    <span className={styles.badge} aria-hidden="true">
+                      <GutterMarkBadge mark={contribution} />
+                    </span>
+                  )}
+                  {overflow > 0 && (
+                    <span className={styles.count} aria-hidden="true">
+                      +{overflow}
+                    </span>
+                  )}
                 </SurfaceButton>
-              );
-            })}
-          </PreviewCard>
+              }
+            >
+              {items.map((row) => {
+                const mark = matchingGutterMark(contributions, row);
+                return (
+                  <SurfaceButton
+                    key={row.id}
+                    type="button"
+                    tabIndex={-1}
+                    className={styles.previewRow}
+                    aria-label={`${mark?.open ? mark.title : "Open thread"}: ${title(row)} by ${name(row)}`}
+                    onClick={() => {
+                      // Thread navigation remembers the opener for return focus.
+                      root.current
+                        ?.querySelector<HTMLButtonElement>(
+                          `[data-gutter-side="${side}"]`,
+                        )
+                        ?.focus({ preventScroll: true });
+                      setPreview(undefined);
+                      openRow(row);
+                    }}
+                  >
+                    {avatar(row, "tiny")}
+                    <span className={styles.previewBadge} aria-hidden="true">
+                      <GutterMarkBadge mark={mark} />
+                    </span>
+                    <span className={styles.previewTitle}>{title(row)}</span>
+                    <span className={styles.previewTime}>
+                      {formatTime(row.createdAt)}
+                    </span>
+                  </SurfaceButton>
+                );
+              })}
+            </PreviewCard>
+            {arrival &&
+              [
+                activeArrival
+                  ? { state: activeArrival, interactive: true as const }
+                  : null,
+                exitingArrival
+                  ? { state: exitingArrival, interactive: false as const }
+                  : null,
+              ]
+                .filter(
+                  (
+                    entry,
+                  ): entry is {
+                    state: GutterArrivalState;
+                    interactive: boolean;
+                  } => entry !== null,
+                )
+                .map(({ state, interactive }) => (
+                  <GutterArrivalCallout
+                    key={`arrival:${state.version}`}
+                    version={state.version}
+                    anchorRef={markRef}
+                    side={side}
+                    phase={state.phase}
+                    rows={arrivalRows(state)}
+                    contributions={contributions}
+                    session={session}
+                    profiles={profiles}
+                    agentPubkeys={agentPubkeys}
+                    resolveName={resolveName}
+                    initialProgress={interactive ? arrival.getProgress() : 0}
+                    subscribeProgress={
+                      interactive ? arrival.subscribeProgress : undefined
+                    }
+                    reducedMotion={arrival.reducedMotion}
+                    interactive={interactive}
+                    onOpenRow={openRow}
+                    onDismiss={arrival.onDismiss}
+                    onPauseChange={arrival.onPauseChange}
+                  />
+                ))}
+          </Fragment>
         );
       })}
+      {notice && (
+        <div ref={noticeRef} className={styles.notice} data-gutter-notice="">
+          {renderMembership(notice)}
+        </div>
+      )}
       {expanded && (
-        <section id={trayId} className={styles.tray} aria-label={updatesLabel}>
-          {rows.map((row) => (
-            <div key={row.id}>{renderHistory(row, titleOpener(row.id))}</div>
+        <section
+          id={trayId}
+          className={styles.tray}
+          data-gutter-tray=""
+          aria-label={updatesLabel}
+        >
+          {items.map((row) => (
+            <div key={row.id}>
+              {row.membership
+                ? renderMembership(row)
+                : renderHistory(row, titleOpener(row.id))}
+            </div>
           ))}
         </section>
       )}

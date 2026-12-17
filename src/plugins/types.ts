@@ -97,6 +97,11 @@ export type StorageResult =
     }
   | { status: "recovery"; reason: string; canReset: boolean };
 export type ConfigurationState = { status: "loading" } | StorageResult;
+/** A catalog read: the result with its `key`, or `unchanged` while the key it
+ * was given still holds. */
+export type CatalogRead =
+  | (StorageResult & { key?: string })
+  | { status: "unchanged" };
 
 export type ImportPreview = {
   token: string;
@@ -120,6 +125,9 @@ export type ImportFile = { path: string } & (
 export type GitScope = {
   commit?: string | undefined;
   path?: string | undefined;
+  /** With `commit`: the reference must be at that commit, and the installed
+   * source follows the reference rather than saving the commit. */
+  follow?: boolean | undefined;
 };
 /** Update-only precondition read and enforced by the native plugin registry. */
 export type ReviewedUrlUpdate = Readonly<{

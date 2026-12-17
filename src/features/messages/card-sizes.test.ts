@@ -2,24 +2,20 @@ import { describe, expect, it, vi } from "vitest";
 import type { LinkPreviewRenderer } from "../conversation/contracts";
 import { type CardChoice, cardChoice, cardSize } from "./card-sizes";
 
-const renderer = (
-  sizes: LinkPreviewRenderer["sizes"],
-  rail = true,
-): LinkPreviewRenderer =>
+const renderer = (sizes: LinkPreviewRenderer["sizes"]): LinkPreviewRenderer =>
   ({
     id: "frames",
     title: "Frames",
     matches: () => true,
     component: () => null,
     sizes,
-    ...(rail ? { rail: true } : {}),
   }) as LinkPreviewRenderer;
 const url = "https://frames.example/1";
 const choose = (sizes: LinkPreviewRenderer["sizes"]) =>
-  cardChoice(renderer(sizes), url);
+  cardChoice(renderer(sizes), url, url);
 
 describe("cardChoice", () => {
-  it("reads what a rail renderer declares, holding the aspect", () => {
+  it("reads what a renderer declares without opting in, holding the aspect", () => {
     expect(choose(() => ({ large: { aspect: 9 } }))).toEqual({
       small: false,
       large: 2,
@@ -48,13 +44,11 @@ describe("cardChoice", () => {
       });
   });
 
-  it("asks once per link, and only a rail renderer", () => {
+  it("asks once per link", () => {
     const sizes = vi.fn(() => ({ large: { aspect: 1 } }));
     const frames = renderer(sizes);
-    cardChoice(frames, url);
-    cardChoice(frames, url);
-    expect(sizes).toHaveBeenCalledTimes(1);
-    expect(cardChoice(renderer(sizes, false), url)).toBeUndefined();
+    cardChoice(frames, url, url);
+    cardChoice(frames, url, url);
     expect(sizes).toHaveBeenCalledTimes(1);
   });
 });

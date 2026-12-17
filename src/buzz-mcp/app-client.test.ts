@@ -594,14 +594,34 @@ it("offers the handle's settings, checking the turn before each call", () => {
   expect(settings.get).not.toHaveBeenCalled();
 });
 
+it("answers routed-subthread checks under the current and deprecated names", () => {
+  const memories = async () => ({ entries: [], partial: false });
+  for (const agent of [
+    {
+      pubkey: "agent",
+      isRoutedSubthread: (_c: string, r: string) => r === "a",
+    },
+    { pubkey: "agent", isTaskThread: (_c: string, r: string) => r === "a" },
+  ]) {
+    const client = appClient(agent as unknown as AgentHandle, {
+      read: vi.fn(),
+      memories,
+    });
+    expect(client.isRoutedSubthread?.("c", "a")).toBe(true);
+    expect(client.isTaskThread?.("c", "a")).toBe(true);
+    expect(client.isRoutedSubthread?.("c", "b")).toBe(false);
+  }
+});
+
 it("forwards workspace discovery and one-use filing only while the app client is live", async () => {
   let live = true;
   const file = vi.fn(async () => {});
   const list = vi.fn(async () => [{ id: "work", name: "Work" }]);
   const prepare = vi.fn(async () => file);
   const client = appClient(
-    { workspaces: { list, prepare } } as unknown as AgentHandle,
+    { workspaces: () => ({ list, prepare }) } as unknown as AgentHandle,
     {
+      workspaceContext: { channel: "private-chat" },
       read: async () => new Uint8Array(),
       memories: async () => ({ entries: [], partial: false }),
       check: () => {
@@ -639,9 +659,10 @@ it("rejects app retirement after a completed placement without undoing it", asyn
   });
   const client = appClient(
     {
-      workspaces: { list: async () => [], prepare: async () => file },
+      workspaces: () => ({ list: async () => [], prepare: async () => file }),
     } as unknown as AgentHandle,
     {
+      workspaceContext: { channel: "private-chat" },
       read: async () => new Uint8Array(),
       memories: async () => ({ entries: [], partial: false }),
       check: () => {
@@ -671,6 +692,7 @@ it("rejects app retirement after a completed placement without undoing it", asyn
 it("does not expose workspace capability on unsupported handles", () => {
   expect(
     appClient({} as AgentHandle, {
+      workspaceContext: { channel: "private-chat" },
       read: async () => new Uint8Array(),
       memories: async () => ({ entries: [], partial: false }),
     }).workspaces,

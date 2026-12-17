@@ -505,6 +505,40 @@ it("places plugin tabs after Activity and before Settings", () => {
   ]);
 });
 
+it("keeps the section shown instead of a tab that went away, and its draft, when the tab returns", async () => {
+  const { props } = editingFixture(true);
+  let visible = true;
+  const Page = () => <p>Watching page</p>;
+  const agents = {
+    ...props.agents,
+    addedTabs: () => [
+      {
+        id: "watching",
+        key: "buzz.watching/watching",
+        pluginId: "buzz.watching",
+        revision: "1",
+        title: "Watching",
+        component: Page,
+        when: () => visible,
+      },
+    ],
+  } as unknown as Agents;
+  const view = render(<AgentTabs {...props} agents={agents} />);
+  await userEvent.click(screen.getByRole("tab", { name: "Watching" }));
+  expect(screen.getByText("Watching page")).toBeInTheDocument();
+  visible = false;
+  view.rerender(<AgentTabs {...props} agents={agents} />);
+  await userEvent.type(screen.getByLabelText("Instructions"), " edited");
+  visible = true;
+  view.rerender(<AgentTabs {...props} agents={agents} />);
+  expect(screen.getByRole("tab", { name: "Identity" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(screen.getByLabelText("Instructions")).toHaveValue("Saved edited");
+  expect(screen.queryByText("Watching page")).toBeNull();
+});
+
 it("restores Settings on the first commit without briefly selecting Identity", () => {
   const { props } = editingFixture(false);
   const selected: string[] = [];

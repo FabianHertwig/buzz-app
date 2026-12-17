@@ -1,7 +1,8 @@
-import { pluginAction } from "./plugin-settings.mjs";
+import { setPluginEnabled } from "./plugin-settings.mjs";
 import {
   closeSettings,
   newChat,
+  openExplorePlugins,
   openPage,
   openSettings,
   selectSettingsSection,
@@ -48,14 +49,14 @@ test("a second plugin uses the same launcher slot without remounting a legacy pa
   await button(page, "Notes").click();
   await openSettings(page);
   await selectSettingsSection(page, "Manage plugins");
-  await pluginAction(page, "Notes fixture").click();
+  await setPluginEnabled(page, "Notes fixture", false);
   // The workspace behind Settings is hidden; inspect it after closing.
   await closeSettings(page);
   await expect(button(page, "Notes")).toHaveCount(0);
   await expect(card(page, "Notes")).toHaveCount(0);
   await openSettings(page);
   await selectSettingsSection(page, "Manage plugins");
-  await pluginAction(page, "Notes fixture").click();
+  await setPluginEnabled(page, "Notes fixture", true);
   await closeSettings(page);
   await expect(button(page, "Notes")).toBeVisible();
   await expect(card(page, "Notes")).toHaveCount(0);
@@ -96,6 +97,17 @@ test("the launched card works with an empty Channels roster", async ({
   ).toBeVisible();
   await companionLauncher(page, "Companion fixture").click();
   await expect(card(page, "Companion fixture")).toHaveCount(1);
+  await openExplorePlugins(page);
+  await expect(companionLauncher(page, "Companion fixture")).toHaveCount(0);
+  await page.goBack();
+  await expect(card(page, "Companion fixture")).toBeVisible();
+  await expect(companionLauncher(page, "Companion fixture")).toHaveAttribute(
+    "aria-expanded",
+    "true",
+  );
+  await button(page, "Close Companion fixture panel").click();
+  await expect(companionLauncher(page, "Companion fixture")).toBeFocused();
+  await companionLauncher(page, "Companion fixture").click();
   await button(page, "Notes").click();
   await expect(card(page, "Notes")).toHaveCount(1);
   await expect(card(page, "Companion fixture")).toHaveCount(0);
@@ -180,7 +192,7 @@ test("A new Solo chat places companion plugins in its draft state and removes di
   await button(page, "Notes").click();
   await openSettings(page);
   await selectSettingsSection(page, "Manage plugins");
-  await pluginAction(page, "Notes fixture").click();
+  await setPluginEnabled(page, "Notes fixture", false);
   await closeSettings(page);
   await newChat(page);
   await expect(card(page, "Notes")).toHaveCount(0);

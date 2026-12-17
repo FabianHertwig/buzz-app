@@ -275,11 +275,12 @@ export function SearchChoices({
   inlineSettings,
   open = true,
   pending = false,
-  holdFirst = false,
+  holdFirst,
   isAction,
   views,
   highlightEmpty = false,
   onRowsShown,
+  onCancelPendingChoice,
   peek,
   completing = false,
   completionPending = false,
@@ -298,7 +299,7 @@ export function SearchChoices({
    * text, so Enter that no one moved waits like `pending`, even with rows
    * showing. One group shown whole keeps its order, so its Enter never
    * waits. */
-  holdFirst?: boolean;
+  holdFirst?: ((key: string) => boolean) | undefined;
   /** Whether a row acts on the search rather than being a result, so Enter
    * on it can wait for `pending` like Enter before any row. */
   isAction?: (key: string) => boolean;
@@ -309,6 +310,9 @@ export function SearchChoices({
   /** Hears the keys of rows scrolled into (or near) view, for details worth
    * reading only for the rows someone can see. */
   onRowsShown?: ((keys: readonly string[]) => void) | undefined;
+  /** Drops a choice the caller is holding when the user changes groups or
+   * changes their choice within a group. */
+  onCancelPendingChoice?: (() => void) | undefined;
   peek?: SearchPeek | undefined;
   /** The rows complete an unfinished filter, such as `in:` or `from:`, so
    * Tab chooses the highlighted one as Enter does. */
@@ -469,6 +473,7 @@ export function SearchChoices({
             };
           });
   const showScope = (label: string | undefined, focusInput = true) => {
+    onCancelPendingChoice?.();
     setPeekScope(label);
     const first = (
       label ? ranked.find((group) => group.label === label) : ranked[0]
@@ -512,6 +517,7 @@ export function SearchChoices({
     // waiting for results never runs one of its rows.
     query: onBack ? `\u0000${query}` : query,
     keys,
+    onCancelPendingChoice,
     onChoose: (key) => {
       // Choosing acts on the order shown: a later rerank must not move it.
       peek?.onMove?.();
@@ -519,7 +525,7 @@ export function SearchChoices({
     },
     open,
     pending,
-    holdFirst: holdFirst && !scoped,
+    holdFirst: scoped ? undefined : holdFirst,
     isAction,
     passOver: (key) => passed.has(key),
     highlightEmpty,
@@ -579,7 +585,10 @@ export function SearchChoices({
       ?.querySelector("[data-search-cut]")
       ?.getBoundingClientRect();
     const top = Math.max(view.top, heading?.bottom ?? view.top);
-    return box.bottom > top && box.top < view.bottom;
+    // The scrollport ends above the bottom border, at a fractional edge.
+    const bottom =
+      view.bottom - parseFloat(getComputedStyle(content).borderBottomWidth);
+    return box.bottom > top && box.top < bottom;
   };
   const keepPlace = () => {
     const content = resultsContent.current;

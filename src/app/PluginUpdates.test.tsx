@@ -21,7 +21,7 @@ import {
 import {
   PluginUpdateAction,
   PluginUpdateFailure,
-  PluginUpdateNoticeSetting,
+  PluginUpdateNoticeMenu,
   PluginUpdates,
   PluginUpdatesMenu,
 } from "./PluginUpdates";
@@ -599,15 +599,20 @@ it("shows a new update in the top bar at most every 2 hours by default, then off
 
 it("saves the update notice interval chosen in Manage plugins", async () => {
   const user = userEvent.setup();
-  const setting = () =>
-    screen.getByRole("combobox", { name: "Update notices" });
-  const view = render(<PluginUpdateNoticeSetting />);
-  expect(setting()).toHaveTextContent("Every 2 hours");
-  await user.click(setting());
-  await user.click(await screen.findByRole("option", { name: "Every hour" }));
+  const open = () =>
+    user.click(screen.getByRole("button", { name: "Top bar update notices" }));
+  const view = render(<PluginUpdateNoticeMenu />);
+  await open();
+  expect(
+    await screen.findByRole("menuitemradio", { checked: true }),
+  ).toHaveAccessibleName("Every 2 hours");
+  await user.click(screen.getByRole("menuitemradio", { name: "Every hour" }));
   view.unmount();
-  render(<PluginUpdateNoticeSetting />);
-  expect(setting()).toHaveTextContent("Every hour");
+  render(<PluginUpdateNoticeMenu />);
+  await open();
+  expect(
+    await screen.findByRole("menuitemradio", { checked: true }),
+  ).toHaveAccessibleName("Every hour");
 });
 
 it("keeps a release waiting after a reload until the saved interval ends, and a shown one through restarts", async () => {
@@ -946,6 +951,7 @@ it("offers several plugin updates from one top-bar menu", async () => {
     version: 1,
     kind: "settings",
     section: "plugins",
+    route: { version: 1, params: { pluginTab: "installed" } },
   });
 
   await user.click(action);
@@ -3264,5 +3270,6 @@ it("notes once what the policy installed or updated automatically", async () => 
     version: 1,
     kind: "settings",
     section: "plugins",
+    route: { version: 1, params: { pluginTab: "installed" } },
   });
 });

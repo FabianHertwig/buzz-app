@@ -82,7 +82,7 @@
 .card[data-settled] .title {
   color: var(--text-metadata);
 }
-.title a:any-link {
+.title a {
   color: inherit;
   text-decoration: none;
 }
@@ -109,7 +109,7 @@
   font-weight: var(--text-label--font-weight);
 }
 .actionStatus a:any-link,
-.details dd a:any-link,
+.details dd a,
 .toggle {
   color: var(--text-link);
   text-decoration: underline;
@@ -289,6 +289,22 @@ html[data-keyboard-navigation] .card :is(a, button):focus-visible {
 .rowName {
   font-weight: var(--font-weight-semibold);
 }
+/* A leading avatar spans the name and hint lines. */
+.row[data-avatar] {
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: var(--space-2);
+  align-items: center;
+}
+.rowAvatar {
+  display: flex;
+  grid-row: span 2;
+}
+.identity {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  vertical-align: bottom;
+}
 .empty {
   padding-inline: var(--space-3);
 }
@@ -330,6 +346,13 @@ html[data-keyboard-navigation] .card :is(a, button):focus-visible {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
+}
+.cardPreview {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+.cardPreview [aria-live] {
+  min-inline-size: 0;
 }
 .preview {
   display: block;
