@@ -22965,20 +22965,20 @@ it("restores a file send whose rewritten message fails to publish, after the gat
 
 it("sends a send gate's rewrite down the composer's own path, notifying only who it still addresses", async () => {
   const quiet = "c".repeat(64);
-  let ada = "";
-  let answer: GateAnswer = () => ({
-    rewrite: { text: "Hi @Ada and @Quiet", references: [ada, quiet] },
+  let bea = "";
+  // It quiets everyone it's told is notified but Bea, so a gate handed the
+  // wrong recipients would show in the event.
+  let answer: GateAnswer = ({ recipients }) => ({
+    rewrite: {
+      text: "Hi @Ada and @Quiet",
+      references: [...recipients.filter((key) => key !== bea), quiet],
+    },
   });
-  const offered: OutgoingMessage[] = [];
-  const h = await mountGatedComposer((message) => {
-    offered.push(message);
-    return answer(message);
-  });
-  ada = h.ada.pubkey;
+  const h = await mountGatedComposer((message) => answer(message));
+  bea = h.bea.pubkey;
   await h.tag();
   fireEvent.click(h.send());
   await waitFor(() => expect(h.sent()).toHaveLength(1));
-  expect(offered[0]?.recipients).toEqual([h.ada.pubkey, h.bea.pubkey]);
   // A reference is no longer notified; the gate can't notify anyone new.
   const [event] = h.sent();
   expect(event?.content).toBe("Hi @Ada and @Quiet");
@@ -23113,26 +23113,29 @@ it("remembers only the agents a rewrite still addresses when a later send gate h
 it("chains send gates' rewrites, so a later gate rewrites the earlier result and never re-notifies anyone", async () => {
   const quiet = "c".repeat(64);
   let ada = "";
-  const offered: OutgoingMessage[] = [];
+  let bea = "";
   const h = await mountGatedComposer([
     () => ({
       rewrite: { text: "Hi @Ada and @Quiet", references: [ada, quiet] },
     }),
-    (message) => {
-      offered.push(message);
-      // A later gate's references replace the earlier ones.
-      return { rewrite: { text: `${message.text}!`, references: [quiet] } };
-    },
+    // A later gate's references replace the earlier ones. This one builds on
+    // what it's handed: it drops Ada's reference and quiets anyone notified
+    // but Bea, so a stale text, recipient or reference would show in the event.
+    ({ text, recipients, references }) => ({
+      rewrite: {
+        text: `${text}!`,
+        references: [
+          ...references.filter((key) => key !== ada),
+          ...recipients.filter((key) => key !== bea),
+        ],
+      },
+    }),
   ]);
   ada = h.ada.pubkey;
+  bea = h.bea.pubkey;
   await h.tag();
   fireEvent.click(h.send());
   await waitFor(() => expect(h.sent()).toHaveLength(1));
-  expect(offered[0]).toMatchObject({
-    text: "Hi @Ada and @Quiet",
-    recipients: [h.bea.pubkey],
-    references: [h.ada.pubkey, quiet],
-  });
   // The first gate dropped Ada from the recipients; the second gate leaving
   // them out of its references doesn't notify them again.
   const [event] = h.sent();

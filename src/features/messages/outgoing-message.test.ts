@@ -55,41 +55,27 @@ const gates = (...holds: SendGate["hold"][]) => {
 };
 
 describe("heldBySendGate", () => {
-  it("chains rewrites in key order, each gate seeing the one before's result", () => {
-    let seen: OutgoingMessage | undefined;
-    const second: SendGate["hold"] = (message) => {
-      seen = message;
-      return { rewrite: { text: `${message.text}!`, references: [cat] } };
-    };
-    const answer = heldBySendGate(
-      gates(
-        () => ({ rewrite: { text: "Hi Ann and @Bob", references: [bob] } }),
-        second,
-      ),
-      message,
-      session,
-    );
-    // The next gate is handed the rewritten message, frozen.
-    expect(seen).toMatchObject({
-      text: "Hi Ann and @Bob",
-      recipients: [ann],
-      references: [bob],
-    });
-    expect(Object.isFrozen(seen)).toBe(true);
-    // The later references replace the earlier ones, and recipients only shrink.
-    expect(answer).toEqual({
-      rewrite: {
-        text: "Hi Ann and @Bob!",
-        references: [cat],
-        recipients: [ann],
-      },
-    });
-  });
-
-  it("lets a later gate keep or refuse a rewritten message, and a kept copy publishes as rewritten", async () => {
+  it("chains rewrites in key order, and a later gate can keep or refuse the result, a kept copy publishing as rewritten", async () => {
     const rewrite = () => ({
       rewrite: { text: "Hi Ann and @Bob", references: [bob] },
     });
+    // Builds on the frozen message it's handed: anyone it's told is notified
+    // besides Ann becomes a reference, and a write to it would notify Cat, so
+    // a stale or writable message would show in the event.
+    const amend: SendGate["hold"] = ({ text, recipients, references }) => {
+      try {
+        (recipients as string[]).push(cat);
+      } catch {}
+      return {
+        rewrite: {
+          text: `${text}!`,
+          references: [
+            ...references,
+            ...recipients.filter((key) => key !== ann && key !== cat),
+          ],
+        },
+      };
+    };
     let kept: OutgoingMessage | undefined;
     const keep: SendGate["hold"] = (message) => {
       kept = message;
@@ -100,15 +86,15 @@ describe("heldBySendGate", () => {
       picks: { [ann]: { effort: "high" }, [bob]: { effort: "low" } },
     };
     // The answer says who the kept copy still addresses.
-    expect(heldBySendGate(gates(rewrite, keep), picked, session)).toEqual({
-      kept: [ann],
-    });
-    // The kept copy publishes as the rewrite: Bob is named, not notified, and
-    // only Ann keeps a pick.
+    expect(
+      heldBySendGate(gates(rewrite, amend, keep), picked, session),
+    ).toEqual({ kept: [ann] });
+    // The kept copy publishes as the last rewrite: Bob is named, not
+    // notified, and only Ann keeps a pick.
     const { session: publishing, sent } = publishingSession();
     await publishOutgoing(publishing, kept as OutgoingMessage);
     expect(sent).toHaveLength(1);
-    expect(sent[0]?.content).toBe("Hi Ann and @Bob");
+    expect(sent[0]?.content).toBe("Hi Ann and @Bob!");
     expect(sent[0]?.tags.filter(([name]) => name !== "h")).toEqual([
       ["p", ann],
       ["mention", bob],
