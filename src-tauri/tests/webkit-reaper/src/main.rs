@@ -1,4 +1,8 @@
 #[cfg(target_os = "macos")]
+#[expect(
+    dead_code,
+    reason = "the fixture skips the packaged app's storage paths"
+)]
 #[path = "../../../src/webkit_reaper.rs"]
 mod webkit_reaper;
 
@@ -50,11 +54,7 @@ fn main() {
             // SAFETY: these main-thread calls capture and restore NSTimer's factory.
             let capture = || {
                 unsafe { storage_probe_capture_begin() };
-                if restart {
-                    webkit_reaper::install_with_recovery(app.handle(), Some(paths.clone()));
-                } else {
-                    webkit_reaper::install(app.handle());
-                }
+                webkit_reaper::install_with_recovery(app.handle(), restart.then(|| paths.clone()));
                 unsafe { storage_probe_capture_end() as usize }
             };
             let timer = capture();

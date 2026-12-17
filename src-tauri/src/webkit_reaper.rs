@@ -327,6 +327,21 @@ mod macos {
             }
         }
 
+        pub(super) fn finish_discovery(&mut self, recovered: Self) {
+            self.file = recovered.file;
+            // Live observations take precedence over the previous launch's snapshot.
+            for (process, dir) in recovered.restored {
+                if !self.seen.iter().any(|entry| entry.process == process) {
+                    self.restored.push((process, dir));
+                    self.seen.push(Seen {
+                        process,
+                        unreported: 0,
+                    });
+                }
+            }
+            self.dirty = true;
+        }
+
         pub(super) fn check(
             &mut self,
             content: i32,
@@ -379,24 +394,20 @@ mod macos {
     fn network_checks(recovery: Option<(PathBuf, PathBuf)>) -> impl Fn(i32, i32) {
         let identity = |pid| process(pid, NETWORK_BINARY);
         let (send, ready) = std::sync::mpsc::channel();
-        let watcher = RefCell::new(None);
+        let watcher = RefCell::new(NetworkWatcher::new(None, identity));
         if recovery.is_some() {
             std::thread::spawn(move || {
                 let _ = send.send(NetworkWatcher::new(recovery, identity));
             });
-        } else {
-            watcher.replace(Some(NetworkWatcher::new(None, identity)));
         }
         move |content, network| {
-            let mut state = watcher.borrow_mut();
-            if state.is_none() {
-                *state = ready.try_recv().ok();
+            let mut active = watcher.borrow_mut();
+            if let Ok(recovered) = ready.try_recv() {
+                active.finish_discovery(recovered);
             }
-            if let Some(active) = state.as_mut() {
-                active.check(content, network, |helper| {
-                    kill(helper, NETWORK_BINARY, "Networking")
-                });
-            }
+            active.check(content, network, |helper| {
+                kill(helper, NETWORK_BINARY, "Networking")
+            });
         }
     }
 
@@ -505,6 +516,32 @@ mod tests {
             [OLD]
         );
         assert_eq!(pids(&restarted), [NEW.pid]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_helper_seen_only_during_discovery_still_gets_its_full_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("helpers");
+        let lookup = |pid| [OLD, NEW].into_iter().find(|p| p.pid == pid);
+        let mut watcher = macos::NetworkWatcher::new(None, lookup);
+        watcher.check(7, OLD.pid, |_| panic!("active helper"));
+        let recovered =
+            macos::NetworkWatcher::new(Some((file.clone(), dir.path().to_owned())), lookup);
+        watcher.finish_discovery(recovered);
+        for _ in 1..NETWORK_GRACE {
+            watcher.check(7, NEW.pid, |_| panic!("within grace"));
+        }
+        assert_eq!(
+            pids(&macos::restore_helpers(&file, lookup, |_| true)),
+            [OLD.pid, NEW.pid]
+        );
+        let mut signaled = Vec::new();
+        watcher.check(7, NEW.pid, |helper| {
+            signaled.push(helper);
+            true
+        });
+        assert_eq!(signaled, [OLD]);
     }
 
     #[cfg(target_os = "macos")]
