@@ -133,8 +133,7 @@ pub(crate) async fn relay_socket_connect(
             }
         };
         tokio::pin!(expiry);
-        let mut closing: Option<(u16, String)> = None;
-        let mut refused = None;
+        let mut outcome = PumpOutcome::default();
         let mut renew = false;
         let ready = tokio::select! {
             result = tokio::time::timeout(Duration::from_secs(10), started) => result.is_ok_and(|value| value.is_ok()),
@@ -143,71 +142,20 @@ pub(crate) async fn relay_socket_connect(
             _ = &mut expiry => { renew = true; false },
         };
         if ready {
-            let pump = async {
-                loop {
-                    tokio::select! {
-                        data = outgoing.recv() => {
-                            let Some(data) = data else { break; };
-                            if let Some(assertion) = &assertion {
-                                if host.admit_assertion(&identity, assertion).await.is_err() { break; }
-                                // FI and NIP-42 must bind the same native key.
-                                if let Ok(serde_json::Value::Array(frame)) = serde_json::from_str::<serde_json::Value>(&data) {
-                                    if frame.first().and_then(|v| v.as_str()) == Some("AUTH") && frame.get(1).and_then(|v| v.get("pubkey")).and_then(|v| v.as_str()) != Some(assertion.viewer.as_str()) { break; }
-                                }
-                            }
-                            if socket.send(Message::Text(data.into())).await.is_err() { break; }
-                        }
-                        frame = socket.next() => {
-                            if let Some(assertion) = &assertion {
-                                if host.admit_assertion(&identity, assertion).await.is_err() { break; }
-                            }
-                            match frame {
-                                Some(Ok(Message::Text(data))) => {
-                                    let (event, pongs, batch_stop) = collect_text_batch(&mut socket, data.to_string(), unsigned).await.into_event();
-                                    if let Some(assertion) = &assertion {
-                                        if host.admit_assertion(&identity, assertion).await.is_err() { break; }
-                                    }
-                                    if let Some(event) = event {
-                                        if on_event.send(event).is_err() { break; }
-                                    }
-                                    let mut pong_failed = false;
-                                    for payload in pongs {
-                                        if socket.send(Message::Pong(payload)).await.is_err() {
-                                            pong_failed = true;
-                                            break;
-                                        }
-                                    }
-                                    if pong_failed { break; }
-                                    match batch_stop {
-                                        None => {}
-                                        Some(BatchStop::Refused(reason)) => {
-                                            refused = Some(reason);
-                                            break;
-                                        }
-                                        Some(BatchStop::Closed(frame)) => {
-                                            closing = frame;
-                                            break;
-                                        }
-                                        Some(BatchStop::Ended) => break,
-                                    }
-                                },
-                                Some(Ok(Message::Ping(data))) => { if socket.send(Message::Pong(data)).await.is_err() { break; } },
-                                Some(Ok(Message::Pong(_))) => {},
-                                Some(Ok(Message::Close(frame))) => {
-                                    closing = frame.map(|frame| (u16::from(frame.code), frame.reason.to_string()));
-                                    break;
-                                }
-                                _ => break,
-                            }
-                        }
-                    }
-                }
-            };
+            let pump = pump_socket(
+                &mut socket,
+                &mut outgoing,
+                &host,
+                &identity,
+                assertion.as_ref(),
+                unsigned,
+                |event| on_event.send(event).is_ok(),
+            );
             tokio::select! {
                 _ = cancel.cancelled() => {},
                 _ = stop.cancelled() => {},
                 _ = &mut expiry => renew = true,
-                _ = pump => {},
+                result = pump => outcome = result,
             }
         }
         // Do not flush queued protected frames after expiry or retirement.
@@ -217,17 +165,19 @@ pub(crate) async fn relay_socket_connect(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&id);
         // A policy close may end an expired or refused assertion: never reuse it.
-        if let Some(assertion) = assertion
-            .as_ref()
-            .filter(|_| closing.as_ref().is_some_and(|(code, _)| *code == 1008))
-        {
+        if let Some(assertion) = assertion.as_ref().filter(|_| {
+            outcome
+                .closing
+                .as_ref()
+                .is_some_and(|(code, _)| *code == 1008)
+        }) {
             host.reject_assertion(assertion).await;
         }
-        let (code, reason) = match closing {
+        let (code, reason) = match outcome.closing {
             Some((code, reason)) => (Some(code), Some(reason)),
             None => (None, None),
         };
-        let _ = on_event.send(match refused {
+        let _ = on_event.send(match outcome.refused {
             Some(reason) => SocketEvent::Refused {
                 reason: reason.into(),
             },
@@ -324,8 +274,94 @@ type Upgraded = (
     CancellationToken,
 );
 
+#[derive(Default, Debug, PartialEq, Eq)]
+struct PumpOutcome {
+    closing: Option<(u16, String)>,
+    refused: Option<&'static str>,
+}
+
+async fn pump_socket<S, E, F>(
+    socket: &mut S,
+    outgoing: &mut mpsc::Receiver<String>,
+    host: &FederatedIdentity,
+    identity: &IdentityHost,
+    assertion: Option<&super::assertion::Assertion>,
+    unsigned: Option<&'static str>,
+    mut emit: F,
+) -> PumpOutcome
+where
+    S: futures_util::Stream<Item = Result<Message, E>>
+        + futures_util::Sink<Message, Error = E>
+        + Unpin,
+    F: FnMut(SocketEvent) -> bool,
+{
+    let mut closing: Option<(u16, String)> = None;
+    let mut refused = None;
+    loop {
+        tokio::select! {
+            data = outgoing.recv() => {
+                let Some(data) = data else { break; };
+                if let Some(assertion) = assertion {
+                    if host.admit_assertion(identity, assertion).await.is_err() { break; }
+                    if let Ok(serde_json::Value::Array(frame)) = serde_json::from_str::<serde_json::Value>(&data) {
+                        if frame.first().and_then(|v| v.as_str()) == Some("AUTH")
+                            && frame.get(1).and_then(|v| v.get("pubkey")).and_then(|v| v.as_str()) != Some(assertion.viewer.as_str())
+                        {
+                            break;
+                        }
+                    }
+                }
+                if socket.send(Message::Text(data.into())).await.is_err() { break; }
+            }
+            frame = socket.next() => {
+                if let Some(assertion) = assertion {
+                    if host.admit_assertion(identity, assertion).await.is_err() { break; }
+                }
+                match frame {
+                    Some(Ok(Message::Text(data))) => {
+                        let (event, pongs, batch_stop) = collect_text_batch(socket, data.to_string(), unsigned).await.into_event();
+                        if let Some(assertion) = assertion {
+                            if host.admit_assertion(identity, assertion).await.is_err() { break; }
+                        }
+                        if let Some(event) = event {
+                            if !emit(event) { break; }
+                        }
+                        if let Some(stop) = batch_stop {
+                            match stop {
+                                BatchStop::Refused(reason) => refused = Some(reason),
+                                BatchStop::Closed(frame) => closing = frame,
+                                BatchStop::Ended => {}
+                            }
+                            break;
+                        }
+                        let mut pong_failed = false;
+                        for payload in pongs {
+                            if socket.send(Message::Pong(payload)).await.is_err() {
+                                pong_failed = true;
+                                break;
+                            }
+                        }
+                        if pong_failed { break; }
+                    }
+                    Some(Ok(Message::Ping(data))) => {
+                        if socket.send(Message::Pong(data)).await.is_err() { break; }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(frame))) => {
+                        closing = frame.map(|frame| (u16::from(frame.code), frame.reason.to_string()));
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    PumpOutcome { closing, refused }
+}
+
 const MAX_TEXT_BATCH_FRAMES: usize = 64;
 const MAX_TEXT_BATCH_BYTES: usize = 1024 * 1024;
+const MAX_TEXT_BATCH_CONTROL_FRAMES: usize = 16;
 const TEXT_BATCH_WINDOW: Duration = Duration::from_millis(2);
 
 fn is_event_frame(data: &str) -> bool {
@@ -396,8 +432,15 @@ where
             stop,
         };
     }
+    let mut control_frames = 0usize;
     let mut deadline: Option<tokio::time::Instant> = None;
-    while frames.len() < MAX_TEXT_BATCH_FRAMES && bytes < MAX_TEXT_BATCH_BYTES {
+    while frames.len() < MAX_TEXT_BATCH_FRAMES
+        && bytes < MAX_TEXT_BATCH_BYTES
+        && control_frames < MAX_TEXT_BATCH_CONTROL_FRAMES
+    {
+        if deadline.is_some_and(|until| tokio::time::Instant::now() >= until) {
+            break;
+        }
         let next = match socket.next().now_or_never() {
             Some(item) => item,
             None => {
@@ -428,8 +471,11 @@ where
             }
             Some(Ok(Message::Ping(payload))) => {
                 pongs.push(payload);
+                control_frames += 1;
             }
-            Some(Ok(Message::Pong(_))) => {}
+            Some(Ok(Message::Pong(_))) => {
+                control_frames += 1;
+            }
             Some(Ok(Message::Close(frame))) => {
                 stop =
                     Some(BatchStop::Closed(frame.map(|frame| {
@@ -954,5 +1000,157 @@ mod tests {
             refused_batch,
             Some(SocketEvent::Text { data }) if data == r#"["EVENT","s",{"seq":1}]"#
         ));
+    }
+
+    #[tokio::test]
+    async fn text_batch_close_1008_and_refusal_survive_pong_send_failure() {
+        struct FailingPongSocket {
+            incoming: std::collections::VecDeque<Result<Message, ()>>,
+            pong_attempts: usize,
+        }
+
+        impl futures_util::Stream for FailingPongSocket {
+            type Item = Result<Message, ()>;
+            fn poll_next(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                std::task::Poll::Ready(self.incoming.pop_front())
+            }
+        }
+
+        impl futures_util::Sink<Message> for FailingPongSocket {
+            type Error = ();
+            fn poll_ready(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn start_send(mut self: std::pin::Pin<&mut Self>, item: Message) -> Result<(), ()> {
+                if matches!(item, Message::Pong(_)) {
+                    self.pong_attempts += 1;
+                    return Err(());
+                }
+                Ok(())
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_close(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let community = community(false).await;
+        let (_tx, mut rx) = mpsc::channel(4);
+        let mut close_socket = FailingPongSocket {
+            incoming: std::collections::VecDeque::from([
+                Ok(Message::Text(r#"["EVENT","s",{"seq":1}]"#.into())),
+                Ok(Message::Ping(bytes::Bytes::from_static(b"hi"))),
+                Ok(Message::Close(Some(
+                    tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                        code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                        reason: "assertion rejected".into(),
+                    },
+                ))),
+            ]),
+            pong_attempts: 0,
+        };
+        let mut emitted = Vec::new();
+        let outcome = pump_socket(
+            &mut close_socket,
+            &mut rx,
+            &community.fi,
+            &community.host,
+            None,
+            None,
+            |ev| {
+                emitted.push(ev);
+                true
+            },
+        )
+        .await;
+        assert_eq!(
+            outcome.closing,
+            Some((1008, "assertion rejected".to_string()))
+        );
+        assert_eq!(outcome.refused, None);
+        assert_eq!(close_socket.pong_attempts, 0);
+        assert_eq!(emitted.len(), 1);
+
+        let (_tx2, mut rx2) = mpsc::channel(4);
+        let mut refuse_socket = FailingPongSocket {
+            incoming: std::collections::VecDeque::from([
+                Ok(Message::Text(r#"["EVENT","s",{"seq":1}]"#.into())),
+                Ok(Message::Ping(bytes::Bytes::from_static(b"hi"))),
+                Ok(Message::Text(
+                    r#"["NOTICE","auth-required: authentication required"]"#.into(),
+                )),
+            ]),
+            pong_attempts: 0,
+        };
+        let mut emitted2 = Vec::new();
+        let outcome2 = pump_socket(
+            &mut refuse_socket,
+            &mut rx2,
+            &community.fi,
+            &community.host,
+            None,
+            Some("Federated sign-in is required"),
+            |ev| {
+                emitted2.push(ev);
+                true
+            },
+        )
+        .await;
+        assert_eq!(outcome2.refused, Some("Federated sign-in is required"));
+        assert_eq!(outcome2.closing, None);
+        assert_eq!(refuse_socket.pong_attempts, 0);
+        assert_eq!(emitted2.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn text_batching_bounds_control_frames_and_flushes_promptly() {
+        let mut items: Vec<Result<Message, ()>> = (0..100u8)
+            .map(|i| Ok(Message::Ping(bytes::Bytes::from(vec![i]))))
+            .collect();
+        items.push(Ok(Message::Text(r#"["EVENT","s",{"seq":2}]"#.into())));
+        let mut stream = futures_util::stream::iter(items);
+
+        let (event, pongs, stop) =
+            collect_text_batch(&mut stream, r#"["EVENT","s",{"seq":1}]"#.into(), None)
+                .await
+                .into_event();
+        assert_eq!(stop, None);
+        assert_eq!(pongs.len(), MAX_TEXT_BATCH_CONTROL_FRAMES);
+        assert!(matches!(
+            event,
+            Some(SocketEvent::Text { data }) if data == r#"["EVENT","s",{"seq":1}]"#
+        ));
+        assert!(stream.next().await.is_some());
+
+        let mut pong_items: Vec<Result<Message, ()>> = (0..100u8)
+            .map(|i| Ok(Message::Pong(bytes::Bytes::from(vec![i]))))
+            .collect();
+        pong_items.push(Ok(Message::Text(r#"["EVENT","s",{"seq":3}]"#.into())));
+        let mut pong_stream = futures_util::stream::iter(pong_items);
+        let (pong_event, trailing_pongs, pong_stop) =
+            collect_text_batch(&mut pong_stream, r#"["EVENT","s",{"seq":1}]"#.into(), None)
+                .await
+                .into_event();
+        assert_eq!(pong_stop, None);
+        assert!(trailing_pongs.is_empty());
+        assert!(matches!(
+            pong_event,
+            Some(SocketEvent::Text { data }) if data == r#"["EVENT","s",{"seq":1}]"#
+        ));
+        assert!(pong_stream.next().await.is_some());
     }
 }
