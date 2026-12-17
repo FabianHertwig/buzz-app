@@ -3690,9 +3690,10 @@ export function createChannelStore(
       // never ahead of it: a stalled group read must not hold up the channel
       // list. Their ids join the complete set when the scan is back by then.
       // A scan that isn't, or failed, proves no group lost: every group the
-      // viewer still holds stays in the complete set, and rosters that come
-      // back later are applied, and their channels read, on their own. A group
-      // already lost stays lost: its kept roster is no evidence.
+      // viewer still holds stays in the complete set. One still out is waited
+      // for once the list is ready, and this pass reconciles its groups then
+      // (`reconcileGroups`). A group already lost stays lost: its kept roster
+      // is no evidence.
       let groups: readonly RelayEvent[] | "skipped" | "cancelled" | undefined;
       let groupsPaged = false;
       let groupsMerged = false;
@@ -3722,32 +3723,9 @@ export function createChannelStore(
         transport.channelIdentity && transport.groups
           ? scanGroups()
           : undefined;
-      /** Applies group rosters the pass didn't wait for, and reads their
-       * channels. A scan the pass's own revocation cancelled is asked once
-       * more; a failed one waits for the next pass. One that lands after a
-       * newer pass is harmless: discovery keeps each roster's newest version. */
-      const applyLateGroups = (scan: Promise<void>, again: boolean) =>
-        void scan.then(() => {
-          if (groupsStale()) return;
-          if (groups === "cancelled" && again) {
-            applyLateGroups(scanGroups(), false);
-            return;
-          }
-          if (!Array.isArray(groups) || !groups.length) return;
-          const found: readonly RelayEvent[] = groups;
-          // Like an exact lookup, a late group scan never decides the list's
-          // status: it can't repair a pass that failed after it started.
-          applyDiscovery(found, { follow: "retry", exact: true });
-          const lateIds = [
-            ...new Set(found.flatMap((event) => tag(event, "d") ?? [])),
-          ];
-          for (let offset = 0; offset < lateIds.length; offset += 128)
-            void resolve(
-              lateIds.slice(offset, offset + 128),
-              undefined,
-              true,
-            ).catch(() => {});
-        });
+      /** The groups the complete set kept for a scan still out, which
+       * `reconcileGroups` judges once it is back. */
+      let heldGroups: Set<string> | undefined;
       const mergeGroups = (final: boolean): readonly RelayEvent[] => {
         if (!groupScan || groupsMerged) return [];
         if (Array.isArray(groups)) {
@@ -3764,11 +3742,93 @@ export function createChannelStore(
         }
         if (!final) return [];
         groupsMerged = true;
+        const held = new Set<string>();
         for (const [id, roster] of started)
-          if (discovery.authorized(id) && tag(roster, "t") === "group")
+          if (discovery.authorized(id) && tag(roster, "t") === "group") {
             ids.add(id);
-        if (groups === undefined) applyLateGroups(groupScan, true);
+            held.add(id);
+          }
+        if (groups !== "skipped") heldGroups = held;
         return [];
+      };
+      /** Waits for a group scan the list didn't wait for and reconciles its
+       * groups through this pass's own completeness step: the complete set
+       * swaps the groups it held for the ones scanned, a paged scan's
+       * omissions are confirmed first, and a group the viewer was in, still
+       * unchanged since the scan started and missing from it, is lost by the
+       * same rule as any channel. A scan this pass's own revocation cancelled
+       * is asked once more; a failed one changes nothing. */
+      const reconcileGroups = async (
+        complete: Set<string> | undefined,
+      ): Promise<boolean> => {
+        if (!groupScan || !heldGroups) return true;
+        const held = heldGroups;
+        heldGroups = undefined;
+        await groupScan;
+        if (groups === "cancelled" && !groupsStale()) await scanGroups();
+        if (disposed || generation !== epoch) return false;
+        if (!Array.isArray(groups)) return true;
+        const found: readonly RelayEvent[] = groups;
+        const scanned = new Set(
+          found.flatMap((event) => tag(event, "d") ?? []),
+        );
+        const groupComplete = complete
+          ? new Set([...complete].filter((id) => !held.has(id)))
+          : undefined;
+        for (const id of scanned) groupComplete?.add(id);
+        if (groupComplete && groupsPaged) {
+          const current = discovery.rosterVersions();
+          const omitted = [...held].filter(
+            (id) =>
+              !scanned.has(id) &&
+              current.get(id) === started.get(id) &&
+              discovery.authorized(id),
+          );
+          for (
+            let offset = 0;
+            offset < omitted.length;
+            offset += DISCOVERY_CONFIRM_LIMIT
+          ) {
+            // A failed confirmation proves no loss: the held groups stay.
+            const confirmations = await readListed(
+              omitted.slice(offset, offset + DISCOVERY_CONFIRM_LIMIT),
+              consistency.consistency === "strong",
+              controller.signal,
+            ).catch(() => undefined);
+            if (disposed || generation !== epoch) return false;
+            if (!confirmations) return true;
+            for (const event of confirmations) {
+              const id = tag(event, "d");
+              if (id) groupComplete.add(id);
+            }
+            applyDiscovery(confirmations, { observedAt, follow: "retry" });
+            if (disposed || generation !== epoch) return false;
+          }
+        }
+        const whole =
+          groupComplete && discovery.overflowRevision === overflowRevision;
+        if (
+          !applyDiscovery(found, {
+            ...(whole ? { complete: groupComplete, started } : {}),
+            observedAt,
+            follow: "retry",
+          })
+        )
+          return false;
+        // Applying can revoke, which moves `epoch`: this pass's own work.
+        generation = epoch;
+        const fresh = [...scanned].filter((id) => !discovery.named(id));
+        // An exact lookup each, as a link would read it: one that fails
+        // leaves the list as it is, for the next pass to name.
+        for (let offset = 0; offset < fresh.length; offset += 128) {
+          await resolve(
+            fresh.slice(offset, offset + 128),
+            undefined,
+            true,
+          ).catch(() => {});
+          if (disposed || generation !== epoch) return false;
+        }
+        return true;
       };
       if (transport.channelIdentity) {
         const found = await scanOptIn(
@@ -3953,6 +4013,13 @@ export function createChannelStore(
         if (disposed || generation !== epoch) return;
       }
       metadataRead = true;
+      if (heldGroups && !disposed && generation === epoch) {
+        // The list's own read is done and says so now: only the groups it
+        // held are still waiting on their scan.
+        rosterRefresh = Object.freeze({ state: "verified" });
+        transport.rosterChanged?.();
+      }
+      if (!(await reconcileGroups(complete))) return;
       if (!disposed && generation === epoch) {
         outcome = { state: "verified" };
         metadataOwed = false;
