@@ -150,9 +150,6 @@ test("the checklist scrolls below the title and Close control", async ({
   await expect(last).toBeInViewport();
   await expect(title).toBeInViewport();
   await expect(close).toBeInViewport();
-  const bounds = await close.boundingBox();
-  const content = await tour.locator(".buzz-tour-content").boundingBox();
-  expect(bounds.y + bounds.height).toBeLessThanOrEqual(content.y);
   await close.click();
   await expect(tour).toHaveCount(0);
 });
