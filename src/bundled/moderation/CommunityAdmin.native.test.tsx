@@ -844,6 +844,72 @@ it("keeps keyboard focus across refresh and the last page, then offers one retry
   expect(screen.queryByRole("list", { name: "Community agents" })).toBeNull();
 });
 
+it("removes ineligible agents from retained and pending pages without losing the cursor", async () => {
+  const user = userEvent.setup();
+  const fixture = relay(owner);
+  const first = directoryRow("Scout");
+  const direct = directoryRow("New direct member", "6".repeat(64));
+  const removed = {
+    ...directoryRow("Former member's agent", "7".repeat(64)),
+    owner_pubkey: member,
+  };
+  const next = directoryRow("Guide", "8".repeat(64));
+  const late = {
+    ...directoryRow("Late agent", "9".repeat(64)),
+    owner_pubkey: member,
+  };
+  const last = directoryRow("Harbor", "a".repeat(64));
+  let finish!: (page: ReturnType<typeof directoryResponse>) => void;
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    expect(command).toBe("relay_community_agents");
+    const { after } = args as { after: string | null };
+    if (after === null)
+      return directoryResponse([first, direct, removed], removed.pubkey);
+    if (after === removed.pubkey)
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    expect(after).toBe(late.pubkey);
+    return directoryResponse([last]);
+  });
+  render(
+    <CommunityAdmin
+      relay={fixture.relay}
+      active={() => true}
+      selectedMethod="agents"
+    />,
+  );
+  expect(await screen.findByText(/^Former member's agent · /)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Show more" }));
+
+  await act(async () => {
+    roster.delete(member);
+    roster.set(direct.pubkey, "member");
+    fixture.emit();
+  });
+  expect(screen.getByText(/^Scout · /)).toBeVisible();
+  expect(screen.queryByText(/^Former member's agent · /)).toBeNull();
+  expect(screen.queryByText(/^New direct member · /)).toBeNull();
+
+  await act(async () => finish(directoryResponse([next, late], late.pubkey)));
+  expect(screen.getByText(/^Guide · /)).toBeVisible();
+  expect(screen.queryByText(/^Late agent · /)).toBeNull();
+  expect(screen.queryByText(/^Former member's agent · /)).toBeNull();
+  expect(screen.queryByText(/^New direct member · /)).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Show more" }));
+  expect(await screen.findByText(/^Harbor · /)).toBeVisible();
+  expect(screen.getByText(/^Scout · /)).toBeVisible();
+
+  // A rejoin requires a fresh directory result to see the owner's agents.
+  await act(async () => {
+    roster.set(member, "member");
+    fixture.emit();
+  });
+  expect(screen.getByText(/^Harbor · /)).toBeVisible();
+  expect(screen.queryByText(/^Former member's agent · /)).toBeNull();
+  expect(screen.queryByText(/^Late agent · /)).toBeNull();
+});
+
 it("allows retry after a proxy refusal and respects a shared API pause", async () => {
   const fixture = relay(owner, "https://paused.example");
   const user = userEvent.setup();

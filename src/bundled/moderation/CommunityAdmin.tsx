@@ -802,6 +802,7 @@ function MembershipContent({
               community={community}
               viewer={viewer}
               name={name}
+              members={members}
               checkingAccess={refreshing}
             />
           )}

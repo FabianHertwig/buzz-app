@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   readCommunityAgents,
   type CommunityAgentPage,
@@ -10,6 +10,7 @@ import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { Button } from "../../shared/design-system/ui/Button";
 import { EmptyState } from "../../shared/design-system/ui/EmptyState";
 import { LoadingRegion } from "../../shared/design-system/ui/LoadingRegion";
+import type { Member } from "./api";
 import styles from "./CommunityAdmin.module.css";
 
 type State =
@@ -21,14 +22,20 @@ export function CommunityAgents({
   community,
   viewer,
   name,
+  members,
   checkingAccess,
 }: {
   community: string;
   viewer: string;
   name(pubkey: string): string;
+  members: readonly Member[];
   checkingAccess: boolean;
 }) {
   const [state, setState] = useState<State>({ kind: "loading" });
+  const directMembers = useMemo(
+    () => new Set(members.map((member) => member.pubkey)),
+    [members],
+  );
   const refresh = useRef<HTMLButtonElement>(null);
   const more = useRef<HTMLButtonElement>(null);
   // When a refusal or error removes the controls, return focus to the panel
@@ -42,7 +49,7 @@ export function CommunityAgents({
   }, []);
   const request = useRef<AbortController>(undefined);
   const load = useCallback(
-    (previous?: CommunityAgentPage) => {
+    (after?: string) => {
       request.current?.abort();
       const controller = new AbortController();
       request.current = controller;
@@ -55,7 +62,7 @@ export function CommunityAgents({
         community,
         viewer,
         controller.signal,
-        previous?.next_cursor ?? undefined,
+        after,
       ).then(
         (result) => {
           if (controller.signal.aborted) return;
@@ -66,14 +73,18 @@ export function CommunityAgents({
             document.activeElement === more.current
           )
             refresh.current?.focus();
-          if (result.kind === "ready" && previous) {
-            setState({
-              kind: "ready",
-              page: {
-                agents: [...previous.agents, ...result.page.agents],
-                next_cursor: result.page.next_cursor,
-              },
-            });
+          if (result.kind === "ready" && after) {
+            setState((current) =>
+              "page" in current && current.page
+                ? {
+                    kind: "ready",
+                    page: {
+                      agents: [...current.page.agents, ...result.page.agents],
+                      next_cursor: result.page.next_cursor,
+                    },
+                  }
+                : result,
+            );
           } else setState(result);
         },
         () => {
@@ -104,9 +115,15 @@ export function CommunityAgents({
     );
 
   const page = "page" in state ? state.page : undefined;
-  const labels = publicKeyLabels(
-    page?.agents.map((agent) => agent.pubkey) ?? [],
+  // Reconcile both retained and incoming rows against the verified roster.
+  // The relay cursor is independent of which rows are still eligible.
+  const agents = page?.agents.filter(
+    (agent) =>
+      directMembers.has(agent.owner_pubkey) && !directMembers.has(agent.pubkey),
   );
+  if (page && agents && agents.length !== page.agents.length && "page" in state)
+    setState({ ...state, page: { ...page, agents } });
+  const labels = publicKeyLabels(agents?.map((agent) => agent.pubkey) ?? []);
   return (
     <LoadingRegion
       pending={state.kind === "loading"}
@@ -131,16 +148,18 @@ export function CommunityAgents({
           <Button onClick={() => load()}>Retry</Button>
         </div>
       )}
-      {page && (
+      {page && agents && (
         <div className="flex flex-col items-start gap-4">
-          {!page.agents.length ? (
-            <EmptyState icon={<RobotIcon />} title="No owner-linked agents" />
+          {!agents.length ? (
+            !page.next_cursor && (
+              <EmptyState icon={<RobotIcon />} title="No owner-linked agents" />
+            )
           ) : (
             <ul
               className={`${styles.members} w-full`}
               aria-label="Community agents"
             >
-              {page.agents.map((agent) => {
+              {agents.map((agent) => {
                 const label = labels.get(agent.pubkey) ?? agent.pubkey;
                 return (
                   <li key={agent.pubkey} className={styles.member}>
@@ -185,7 +204,7 @@ export function CommunityAgents({
                 ref={more}
                 focusableWhenDisabled
                 disabled={state.kind === "loading"}
-                onClick={() => load(page)}
+                onClick={() => load(page.next_cursor ?? undefined)}
               >
                 Show more
               </Button>
