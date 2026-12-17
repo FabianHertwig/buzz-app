@@ -683,6 +683,155 @@ it("keeps the page's last title while it reports none or opens again", async () 
   expect(screen.getByRole("tab")).toHaveTextContent("Demo app");
 });
 
+it("keeps separate parked guests and tab titles for two tabs with the same URL", async () => {
+  const platform = fakePlatform();
+  let next = 0;
+  vi.mocked(platform.attach).mockImplementation(
+    async () => `session-${++next}`,
+  );
+  const titles: Record<string, string> = {
+    "session-1": "Settings",
+    "session-2": "",
+  };
+  vi.mocked(platform.status).mockImplementation(async (sessionId) => ({
+    url: "https://app.example/",
+    title: titles[sessionId] ?? "",
+    loading: false,
+    error: null,
+  }));
+  const sessions = new BrowserSessions(platform);
+  const workspace = (selected: string) => (
+    <PanelWorkspace
+      value={selected}
+      select={() => {}}
+      items={[
+        {
+          id: "tab-1",
+          label: "App",
+          content: (
+            <BrowserHostView
+              url="https://app.example/"
+              storage="builderlab-apps"
+              label="App"
+              platform={platform}
+              sessions={sessions}
+              pollInterval={5}
+            />
+          ),
+        },
+        {
+          id: "tab-2",
+          label: "App",
+          content: (
+            <BrowserHostView
+              url="https://app.example/"
+              storage="builderlab-apps"
+              label="App"
+              platform={platform}
+              sessions={sessions}
+              pollInterval={5}
+            />
+          ),
+        },
+      ]}
+    />
+  );
+  const view = render(workspace("tab-1"));
+  await waitFor(() =>
+    expect(screen.getAllByRole("tab")[0]).toHaveTextContent("Settings"),
+  );
+  // The second tab does not inherit the first tab's title while loading.
+  expect(screen.getAllByRole("tab")[1]).toHaveTextContent("App");
+  view.rerender(workspace("tab-2"));
+  await waitFor(() => expect(platform.attach).toHaveBeenCalledTimes(2));
+  expect(screen.getAllByRole("tab")[1]).toHaveTextContent("App");
+  titles["session-2"] = "Home";
+  await waitFor(() =>
+    expect(screen.getAllByRole("tab")[1]).toHaveTextContent("Home"),
+  );
+  // Leaving the workspace (e.g. channel switch) parks both tabs independently.
+  view.unmount();
+  await waitFor(() =>
+    expect(platform.setMediaSuspended).toHaveBeenCalledWith("session-2", true),
+  );
+  expect(platform.detach).not.toHaveBeenCalled();
+  // Returning adopts each tab's own guest and title without re-attaching.
+  const returned = render(workspace("tab-1"));
+  expect(screen.getAllByRole("tab")[0]).toHaveTextContent("Settings");
+  expect(screen.getAllByRole("tab")[1]).toHaveTextContent("Home");
+  await waitFor(() =>
+    expect(platform.setBounds).toHaveBeenLastCalledWith(
+      "session-1",
+      expect.any(Object),
+      true,
+    ),
+  );
+  returned.rerender(workspace("tab-2"));
+  await waitFor(() =>
+    expect(platform.setBounds).toHaveBeenLastCalledWith(
+      "session-2",
+      expect.any(Object),
+      true,
+    ),
+  );
+  expect(platform.attach).toHaveBeenCalledTimes(2);
+  expect(platform.detach).not.toHaveBeenCalled();
+});
+
+it("detaches immediately and forgets the title when a closed tab unmounts", async () => {
+  const platform = fakePlatform();
+  let next = 0;
+  vi.mocked(platform.attach).mockImplementation(
+    async () => `session-${++next}`,
+  );
+  let pageTitle = "Settings";
+  vi.mocked(platform.status).mockImplementation(async () => ({
+    url: "https://app.example/",
+    title: pageTitle,
+    loading: false,
+    error: null,
+  }));
+  const sessions = new BrowserSessions(platform);
+  let open = true;
+  const workspace = () => (
+    <PanelWorkspace
+      value="tab-1"
+      select={() => {}}
+      items={[
+        {
+          id: "tab-1",
+          label: "App",
+          retained: () => open,
+          content: (
+            <BrowserHostView
+              url="https://app.example/"
+              storage="builderlab-apps"
+              label="App"
+              platform={platform}
+              sessions={sessions}
+              pollInterval={5}
+            />
+          ),
+        },
+      ]}
+    />
+  );
+  const first = render(workspace());
+  await waitFor(() =>
+    expect(screen.getByRole("tab")).toHaveTextContent("Settings"),
+  );
+  open = false;
+  first.unmount();
+  await waitFor(() =>
+    expect(platform.detach).toHaveBeenCalledWith("session-1"),
+  );
+  open = true;
+  pageTitle = "";
+  render(workspace());
+  expect(screen.getByRole("tab")).toHaveTextContent("App");
+  await waitFor(() => expect(platform.attach).toHaveBeenCalledTimes(2));
+});
+
 it("serializes presentation writes and applies the newest visibility", async () => {
   const firstWrite = deferred<void>();
   const platform = fakePlatform();

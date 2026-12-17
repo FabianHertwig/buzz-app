@@ -1495,6 +1495,107 @@ it("moving the last side app adopts its guest before the dock exit finishes", as
   }
 });
 
+it("opening a newTab app link again opens a fresh tab while keeping the first tab and closing detaches its guest", async () => {
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(0, 0, 800, 500),
+  );
+  let count = 0;
+  const pages = new Map<string, { url: string; title: string }>();
+  const attached = vi.fn(async (url: string) => {
+    const id = `guest-${++count}`;
+    pages.set(id, { url, title: count === 1 ? "Home" : "Fresh" });
+    return id;
+  });
+  const detached = vi.fn(async (id: string) => {
+    pages.delete(id);
+  });
+  const platform: BrowserPlatform = {
+    available: true,
+    attach: attached,
+    detach: detached,
+    openExternal: vi.fn(async () => {}),
+    setBounds: async () => {},
+    setMediaSuspended: async () => {},
+    navigate: async (id, url) => {
+      pages.set(id, { url, title: "Settings" });
+    },
+    action: async () => {},
+    status: async (id) => {
+      const pageState = pages.get(id);
+      return {
+        url: pageState?.url ?? "",
+        title: pageState?.title ?? "",
+        loading: false,
+        error: null,
+      };
+    },
+  };
+  const sessions = new BrowserSessions(platform);
+  const App = ({ target }: { target: string }) => (
+    <BrowserHostView
+      url={target}
+      storage="builderlab-apps"
+      label="App"
+      platform={platform}
+      sessions={sessions}
+      pollInterval={5}
+    />
+  );
+  const h = await page("stream", undefined, false, App, undefined, undefined, {
+    newTab: true,
+  });
+  act(() =>
+    expect(
+      h.panels.requestOpen({
+        channelId: "alpha",
+        target: "https://app.example/",
+      }),
+    ).toBe(true),
+  );
+  await vi.waitFor(() => expect(attached).toHaveBeenCalledTimes(1));
+  const address = screen.getByRole("textbox", { name: "Address" });
+  await h.user.clear(address);
+  await h.user.type(address, "https://app.example/settings{Enter}");
+  const firstTab = await screen.findByRole("tab", { name: "Settings" });
+  expect(firstTab).toHaveAttribute("aria-selected", "true");
+  // Opening the same link again creates a fresh tab without disturbing the first.
+  act(() =>
+    expect(
+      h.panels.requestOpen({
+        channelId: "alpha",
+        target: "https://app.example/",
+      }),
+    ).toBe(true),
+  );
+  await vi.waitFor(() => expect(attached).toHaveBeenCalledTimes(2));
+  const secondTab = await screen.findByRole("tab", { name: "Fresh" });
+  expect(secondTab).toHaveAttribute("aria-selected", "true");
+  expect(screen.getByRole("tab", { name: "Settings" })).toBeInTheDocument();
+  expect(attached).toHaveBeenLastCalledWith(
+    "https://app.example/",
+    expect.any(Object),
+    "builderlab-apps",
+    undefined,
+  );
+  // Switching back keeps the first tab's guest and navigated URL intact.
+  fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+  const settingsPanel = screen.getByRole("tabpanel", { name: "Settings" });
+  expect(settingsPanel.querySelector("[data-browser-session]")).toHaveAttribute(
+    "data-browser-session",
+    "guest-1",
+  );
+  expect(
+    within(settingsPanel).getByRole("textbox", { name: "Address" }),
+  ).toHaveValue("https://app.example/settings");
+  expect(attached).toHaveBeenCalledTimes(2);
+  // Closing the second tab detaches its guest immediately instead of parking it.
+  await h.user.click(screen.getByRole("button", { name: "Close Fresh tab" }));
+  await vi.waitFor(() => expect(detached).toHaveBeenCalledWith("guest-2"));
+  expect(detached).not.toHaveBeenCalledWith("guest-1");
+  expect(screen.queryByRole("tab", { name: "Fresh" })).not.toBeInTheDocument();
+  expect(screen.getByRole("tab", { name: "Settings" })).toBeInTheDocument();
+});
+
 const closeTabs = (tabEvent = "buzz:close-all-tabs") => {
   let handled = false;
   act(() => {

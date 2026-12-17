@@ -2758,7 +2758,11 @@ function ChannelWorkspace({
         if (entry?.target.kind !== "conversation") return;
         const target = entry.target;
         const { layer: _layer, ...under } = target;
-        const moved = leaving(opening);
+        const moved = leaving(
+          opening.panel.newTab && !opening.channelContext
+            ? { ...opening, instanceId: crypto.randomUUID() }
+            : opening,
+        );
         if (historyPanel(moved)) {
           // The tab's own address replaces the layer's, as Move to side
           // panel does for a thread.

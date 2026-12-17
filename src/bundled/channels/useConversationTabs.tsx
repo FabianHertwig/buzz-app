@@ -406,15 +406,25 @@ export function useConversationTabs({
   );
   const open = useCallback(
     (next: Opening | undefined, append = false, pane?: TabPane) => {
-      const found = next
-        ? entryList.current.find(
-            (entry) =>
-              entry.panel === next.panel && entry.target === next.target,
+      const incoming =
+        next?.panel.newTab && !next.channelContext && !next.instanceId
+          ? { ...next, instanceId: crypto.randomUUID() }
+          : next;
+      const found = incoming
+        ? entryList.current.find((entry) =>
+            incoming.instanceId || entry.instanceId
+              ? panelTabId(entry) === panelTabId(incoming)
+              : entry.panel === incoming.panel &&
+                entry.target === incoming.target,
           )
         : undefined;
-      const wanted = next && reopening(found, next);
+      const wanted = incoming && reopening(found, incoming);
       const existing =
-        found && (append || found.channelContext || found.panel.keepOpen)
+        found &&
+        (append ||
+          found.channelContext ||
+          found.panel.keepOpen ||
+          found.panel.newTab)
           ? found
           : undefined;
       // A link from another conversation retargets the open tab's context.
@@ -429,7 +439,9 @@ export function useConversationTabs({
         : entryList.current.filter(
             (entry) =>
               entry === existing ||
-              ((entry.channelContext || entry.panel.keepOpen) &&
+              ((entry.channelContext ||
+                entry.panel.keepOpen ||
+                entry.panel.newTab) &&
                 (!selected || panelTabId(entry) !== panelTabId(selected))),
           );
       const updated = retarget
@@ -491,11 +503,21 @@ export function useConversationTabs({
       if (!panelActive(entry)) return false;
       const next = panels.resolve(target);
       if (!next) return false;
-      const existing = entryList.current.find(
-        (item) => item.panel === next && item.target === target,
-      );
+      const existing = next.newTab
+        ? undefined
+        : entryList.current.find(
+            (item) => item.panel === next && item.target === target,
+          );
+      const { instanceId: _instanceId, ...origin } = entry;
       // An open tab takes this panel's context, as a link's does in `open`.
-      const wanted = reopening(existing, { ...entry, panel: next, target });
+      const wanted = reopening(existing, {
+        ...origin,
+        panel: next,
+        target,
+        ...(next.newTab && !origin.channelContext
+          ? { instanceId: crypto.randomUUID() }
+          : {}),
+      });
       const replacement =
         existing && sameContext(existing, wanted) ? existing : wanted;
       if (historyPanel(replacement))
@@ -581,7 +603,7 @@ export function useConversationTabs({
   const movableEntry = (entry: Opening) =>
     mainPane &&
     current?.channelType !== "solo" &&
-    !!entry.panel.keepOpen &&
+    !!(entry.panel.keepOpen || entry.panel.newTab) &&
     !entry.channelContext;
   const placeEntry = (id: string, pane: TabPane) => {
     flushSync(() => tabState.moveEntry(id, pane));
@@ -1135,6 +1157,7 @@ export function useConversationTabs({
       id,
       instance: entry,
       label: entry.panel.title,
+      retained: () => tabState.hasEntry(id),
       ...(entry.channelContext && {
         icon: entry.panel.tabIcon ? (
           <entry.panel.tabIcon />
@@ -1232,6 +1255,7 @@ export function useConversationTabs({
 
   /** Whether a tab already shows `entry`'s target. */
   const hasPanelTab = (entry: Opening) =>
+    !entry.panel.newTab &&
     entryList.current.some(
       (item) => item.panel === entry.panel && item.target === entry.target,
     );

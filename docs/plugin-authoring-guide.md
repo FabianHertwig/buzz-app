@@ -1074,6 +1074,9 @@ Handle failures as follows:
 - A canonical plugin page link can open beside a conversation if the named
   plugin registers a matching panel with `addressable: true`. Links fall back
   to the plugin page if the panel does not qualify.
+- A registered panel can set `newTab: true` so each link opens a fresh tab
+  instead of selecting an existing tab for the same target (for example, an
+  embedded browser view). Cannot be combined with `addressable`.
 - A registered panel can set `linkMenu: { label, icon? }` to add an
   action below the standard link actions when a web link in a draft or sent
   message resolves to that panel. Use a plain-text label of up to 120 characters.

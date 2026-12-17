@@ -116,6 +116,10 @@ export type Panel = Readonly<{
   /** Tabs opened from links stay until closed, like a channel tool's, instead
    * of giving way to the next link or thread. */
   keepOpen?: boolean;
+  /** Every link opens a fresh tab instead of selecting an existing tab for the
+   * same target, and stays open until closed. Cannot be combined with
+   * `addressable`. */
+  newTab?: boolean;
   /** Opt into conversation detail addresses and Back/Forward/Close behavior. */
   addressable?: true;
   /**
@@ -138,6 +142,8 @@ export type PanelOpening = {
   /** The conversation its tab is beside, and its visit addresses, when that
    * is not the one it was opened in; see `panelBeside`. */
   beside?: string;
+  /** Distinguishes tabs of a `newTab` panel that share a target. */
+  instanceId?: string;
   panel: RegisteredPanel;
   target: string;
   channelContext?: ChannelPanelContext;
@@ -150,7 +156,15 @@ export const panelOpening = (
   rootId?: string,
 ): PanelOpening | undefined => {
   const panel = panels.resolve(target);
-  return panel && { channelId, ...(rootId && { rootId }), panel, target };
+  return (
+    panel && {
+      channelId,
+      ...(rootId && { rootId }),
+      ...(panel.newTab && { instanceId: crypto.randomUUID() }),
+      panel,
+      target,
+    }
+  );
 };
 /** `opening` as a tab beside `channelId`'s conversation, the one on screen.
  * A panel opened in a thread of another conversation, read inline over this
@@ -318,8 +332,12 @@ export class PanelsService extends Service implements Panels {
       throw new Error("A channel placement must be bottom, side or tab");
     if (panel.keepOpen !== undefined && typeof panel.keepOpen !== "boolean")
       throw new Error("A panel's keepOpen must be a boolean");
+    if (panel.newTab !== undefined && typeof panel.newTab !== "boolean")
+      throw new Error("A panel's newTab must be a boolean");
     if (panel.addressable !== undefined && panel.addressable !== true)
       throw new Error("A panel's addressable must be true when set");
+    if (panel.newTab && panel.addressable)
+      throw new Error("A panel cannot be both newTab and addressable");
     if (
       panel.deferUntilShown !== undefined &&
       typeof panel.deferUntilShown !== "boolean"

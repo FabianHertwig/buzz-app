@@ -45,6 +45,7 @@ function setup(loginAvailable = true, openSignIn?: () => void) {
   };
   applyApps(ctx as never, session, loginAvailable, undefined, openSignIn);
   const panel = register.mock.calls[0]?.[0] as {
+    newTab?: boolean;
     matches(target: string): boolean;
     component: ComponentType<PanelProps>;
   };
@@ -54,6 +55,7 @@ function setup(loginAvailable = true, openSignIn?: () => void) {
 it("app links and apps_open use the Settings account and replace its guest lifetime on account change", async () => {
   const { session, acquire, revoke, viewed, panel } = setup();
   await session.signIn();
+  expect(panel.newTab).toBe(true);
   expect(panel.matches(APP)).toBe(true);
   render(createElement(panel.component, { target: APP } as PanelProps));
   expect(screen.getByLabelText("App website")).toBeInTheDocument();

@@ -135,6 +135,10 @@ export class BrowserSessions {
     if (title) this.titles.set(key, title);
   }
 
+  forgetTitle(key: string): void {
+    this.titles.delete(key);
+  }
+
   /** Whether this session's guest is still open. */
   owns(sessionId: string): boolean {
     return this.live.includes(sessionId);

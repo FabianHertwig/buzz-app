@@ -41,6 +41,9 @@ export type PanelWorkspaceItem = {
   actions?: readonly TabAction[] | undefined;
   /** Header icon actions for this tab's content, shown while it is selected. */
   toolbar?: ReactNode;
+  /** Whether this tab still lives in the host store on unmount (e.g. a
+   * channel switch or pane move) rather than having been closed. */
+  retained?: (() => boolean) | undefined;
 };
 type Identity = {
   label: string;
@@ -52,6 +55,7 @@ type Close = (options?: { keepOwner?: boolean }) => void;
 type Local = { id: string; label: string; owner: string; close: Close };
 const TabHost = createContext<{
   owner: string;
+  retained(): boolean;
   register(tab: Local): () => void;
   activate(owner: string, label: string): boolean;
   title(owner: string, identity: Identity | undefined): void;
@@ -555,6 +559,7 @@ export function PanelWorkspace({
           <TabScope
             key={item.id}
             owner={item.id}
+            retained={item.retained}
             activate={activate}
             title={title}
             register={register}
@@ -603,15 +608,22 @@ export function PanelWorkspace({
 }
 function TabScope({
   owner,
+  retained,
   activate,
   title,
   register,
   slots,
   children,
-}: NonNullable<ReturnType<typeof usePanelTabHost>> & { children: ReactNode }) {
+}: Omit<NonNullable<ReturnType<typeof usePanelTabHost>>, "retained"> & {
+  retained?: (() => boolean) | undefined;
+  children: ReactNode;
+}) {
+  const retainedRef = useRef(retained);
+  retainedRef.current = retained;
+  const isRetained = useCallback(() => retainedRef.current?.() ?? true, []);
   const value = useMemo(
-    () => ({ owner, activate, title, register, slots }),
-    [owner, activate, title, register, slots],
+    () => ({ owner, retained: isRetained, activate, title, register, slots }),
+    [owner, isRetained, activate, title, register, slots],
   );
   return <TabHost.Provider value={value}>{children}</TabHost.Provider>;
 }

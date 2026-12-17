@@ -98,9 +98,11 @@ export function applyApps(
   ctx.panels.register({
     id: "app",
     title: "App",
-    // A running app: it stays a tab until it survives a dialog closing.
+    // A running app: it stays a tab until it survives a dialog closing, and
+    // each link click opens a fresh browser tab instead of reusing an old one.
     inline: false,
     keepOpen: true,
+    newTab: true,
     matches: (target) =>
       ctx.browser.available && !openLinksInBrowser() && isAppUrl(target),
     component: AppView,

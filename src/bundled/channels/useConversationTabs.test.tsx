@@ -16,12 +16,13 @@ import { PanelWorkspace } from "../../features/panels/PanelWorkspace";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import type { RelaySession } from "../../features/relay/session";
 import type { RelayData } from "../../features/relay/service";
-import type {
-  ChannelLauncherProps,
-  PanelContext,
-  PanelProps,
-  Panels,
-  RegisteredPanel,
+import {
+  panelOpening,
+  type ChannelLauncherProps,
+  type PanelContext,
+  type PanelProps,
+  type Panels,
+  type RegisteredPanel,
 } from "../../features/panels/service";
 import { createAgentLibrary } from "../../features/agents/library";
 import { setThreadPlacementPreference } from "../../features/messages/thread-preferences";
@@ -541,6 +542,93 @@ it.each([
     expect(targets()).toEqual(keepOpen ? kept : []);
   },
 );
+
+it("opening the same target on a newTab panel opens fresh independent tabs", () => {
+  const channels = [{ id: "alpha", name: "Alpha" }];
+  const session = {
+    viewer: "viewer",
+    channels: { list: () => ({ channels }) },
+  } as unknown as RelaySession;
+  const panel = {
+    key: "app",
+    title: "App",
+    newTab: true,
+  } as RegisteredPanel;
+  const available = [panel];
+  const panels = {
+    snapshot: () => available,
+    subscribe: () => () => {},
+    resolve: (target: string) =>
+      target.startsWith("https://app.example/") ? panel : undefined,
+  } as unknown as Panels;
+  const snapshot = { status: "ready", session };
+  const relay = { snapshot: () => snapshot } as unknown as RelayData;
+  const h = renderHook(() =>
+    useConversationTabs({
+      profiles: new Map(),
+      state: useChannelTabState(session, "alpha"),
+      relay,
+      session,
+      panels,
+      current: channels[0],
+      channels,
+      scope: "https://relay.test:viewer",
+      conversationIcon: () => null,
+      leadingIds: [],
+      continuingVisit: true,
+      isLive: () => true,
+      openLink: () => false,
+    }),
+  );
+  const url = "https://app.example/";
+  act(() => h.result.current.open(panelOpening(panels, "alpha", url)));
+  act(() => h.result.current.open(panelOpening(panels, "alpha", url)));
+  expect(h.result.current.items).toHaveLength(2);
+  const [firstId, secondId] = h.result.current.items.map((item) => item.id);
+  expect(firstId).not.toBe(secondId);
+  expect(h.result.current.selectedTab).toBe(secondId);
+  expect(
+    h.result.current.hasPanelTab({ channelId: "alpha", panel, target: url }),
+  ).toBe(false);
+  // Opening from a conversation link also adds a fresh tab.
+  act(() => {
+    expect(h.result.current.openConversationLink("alpha", url)).toBe(true);
+  });
+  expect(h.result.current.items).toHaveLength(3);
+  const thirdId = h.result.current.items[2]?.id;
+  expect(thirdId).not.toBe(firstId);
+  expect(thirdId).not.toBe(secondId);
+  expect(h.result.current.selectedTab).toBe(thirdId);
+  // Opening a thread does not discard newTab tabs.
+  act(() => h.result.current.open(undefined));
+  expect(h.result.current.items).toHaveLength(3);
+  // Re-opening an already-open entry (by instanceId) selects it without duplicating.
+  const firstEntry = h.result.current.panelTabs[0];
+  act(() => h.result.current.open(firstEntry));
+  expect(h.result.current.items).toHaveLength(3);
+  expect(h.result.current.selectedTab).toBe(firstId);
+  // panelContext.open replaces only the active tab with a fresh instance.
+  const firstItem = h.result.current.items[0];
+  if (!firstItem) throw new Error("Missing first tab");
+  const firstContext = (
+    firstItem.content as { props: { context: PanelContext } }
+  ).props.context;
+  act(() => {
+    expect(firstContext.open(url)).toBe(true);
+  });
+  expect(h.result.current.items).toHaveLength(3);
+  const replacedId = h.result.current.items[0]?.id;
+  expect(replacedId).not.toBe(firstId);
+  expect(h.result.current.items[1]?.id).toBe(secondId);
+  expect(h.result.current.items[2]?.id).toBe(thirdId);
+  expect(h.result.current.selectedTab).toBe(replacedId);
+  // Closing one tab leaves the others open.
+  act(() => h.result.current.items[0]?.close?.());
+  expect(h.result.current.items.map((item) => item.id)).toEqual([
+    secondId,
+    thirdId,
+  ]);
+});
 
 it.each([
   "buzz.profiles/profile",

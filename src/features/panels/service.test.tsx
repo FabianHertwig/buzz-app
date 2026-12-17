@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import { PluginRuntime } from "../../plugins/runtime";
 import { PagesService } from "../pages/service";
-import { PanelsService } from "./service";
+import { panelOpening, PanelsService } from "./service";
 import { PanelWorkspace, usePanelTabTitle } from "./PanelWorkspace";
 import { usePluginPanelSplit } from "./usePanelSplit";
 import { ConversationService } from "../conversation/service";
@@ -278,6 +278,14 @@ it("validates and freezes launcher metadata without changing target resolution",
         ctx.panels.register({ ...base, deferUntilShown } as never),
       ).toThrow("deferUntilShown");
     }
+    for (const newTab of [null, "true", 1, {}]) {
+      expect(() => ctx.panels.register({ ...base, newTab } as never)).toThrow(
+        "newTab",
+      );
+    }
+    expect(() =>
+      ctx.panels.register({ ...base, newTab: true, addressable: true }),
+    ).toThrow("addressable");
     for (const channelMenu of [
       null,
       {},
@@ -357,6 +365,34 @@ it("validates and freezes launcher metadata without changing target resolution",
   expect(panels.resolve("")).toBeUndefined();
   await fiber.dispose();
   expect(panels.snapshot()).toEqual([]);
+
+  const fresh = root
+    .extend({ pluginOwner: { id: "example.fresh", revision: "1" } })
+    .plugin((ctx) => {
+      ctx.panels.register({
+        id: "browser",
+        title: "Browser",
+        newTab: true,
+        matches: (target) => target.startsWith("https://app.example/"),
+        component: () => null,
+      });
+      ctx.panels.register({
+        id: "doc",
+        title: "Doc",
+        matches: (target) => target.startsWith("https://doc.example/"),
+        component: () => null,
+      });
+    });
+  await fresh.await();
+  const first = panelOpening(panels, "c1", "https://app.example/");
+  const second = panelOpening(panels, "c1", "https://app.example/");
+  expect(first?.instanceId).toBeTruthy();
+  expect(second?.instanceId).toBeTruthy();
+  expect(first?.instanceId).not.toBe(second?.instanceId);
+  expect(
+    panelOpening(panels, "c1", "https://doc.example/")?.instanceId,
+  ).toBeUndefined();
+  await fresh.dispose();
   await root.fiber.dispose();
 });
 

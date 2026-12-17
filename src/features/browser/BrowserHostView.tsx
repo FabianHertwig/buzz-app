@@ -157,8 +157,13 @@ export function BrowserHostView({
   const tabHost = usePanelTabHost();
   const nameTab = tabHost?.title;
   const tabOwner = tabHost?.owner;
+  const tabRetained = tabHost?.retained;
+  // Scope parked guests and remembered titles to this tab instance when hosted
+  // in a tab strip so separate tabs for the same URL stay independent.
+  const instanceKey = tabOwner ? `${tabOwner}\n${url}` : url;
   // The last title the page had names it until it reports another.
-  const titleKey = `${storage ?? ""}\n${url}`;
+  const titleKey = `${storage ?? ""}\n${instanceKey}`;
+  const park = storage === undefined ? undefined : `${storage}\n${instanceKey}`;
   const tabLabel = status.title || sessions.title(titleKey) || label;
   useLayoutEffect(() => {
     if (!nameTab || !tabOwner || !tabLabel) return;
@@ -178,7 +183,6 @@ export function BrowserHostView({
       | { bounds: BrowserBounds; visible: boolean }
       | undefined;
     let writingBounds = false;
-    const park = storage === undefined ? undefined : `${storage}\n${url}`;
 
     const visible = (bounds: BrowserBounds) =>
       document.visibilityState === "visible" &&
@@ -399,18 +403,23 @@ export function BrowserHostView({
       const sessionId = session.current;
       session.current = undefined;
       delete element.dataset.browserSession;
-      // A guest with kept storage waits a while for this page to come back,
-      // say from another channel, so work in progress there survives.
-      // A guest that failed to hide or go quiet is closed; no view is left to report it.
-      if (sessionId) sessions.detach(sessionId, park).catch(() => {});
+      // A guest with kept storage waits a while for a retained tab to come
+      // back (across channel switches or pane moves). A closed tab detaches
+      // immediately and forgets its remembered title.
+      const keep = tabRetained?.() ?? true;
+      if (!keep) sessions.forgetTitle(titleKey);
+      if (sessionId)
+        sessions.detach(sessionId, keep ? park : undefined).catch(() => {});
     };
   }, [
     builderlab,
     canResumeUrl,
+    park,
     platform,
     pollInterval,
     sessions,
     storage,
+    tabRetained,
     titleKey,
     url,
   ]);
