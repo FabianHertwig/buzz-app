@@ -4285,6 +4285,9 @@ function Composer({
           valueRef.current = next;
           updateDraft(next);
           input.current?.reset(next);
+          // As after the send itself, the caret goes after the follow-up, not
+          // to the start a reset leaves it at; focus stays where it is.
+          input.current?.setSelectionRange(next.text.length, next.text.length);
         }
       };
       // Likewise narrows the toolbar to who heard the sent message, unless

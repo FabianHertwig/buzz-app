@@ -22944,6 +22944,13 @@ it("drops an agent a send gate quieted from the follow-up of a send with a file"
     h.publish.mock.calls[0]?.[0].tags.filter(([name]) => name === "p"),
   ).toEqual([["p", h.bea.pubkey]]);
   await waitFor(() => expect(h.input()).toHaveValue("@Bea "));
+  // The caret sits after the follow-up, so the next message types after Bea.
+  await userEvent.type(h.input(), "next", { skipClick: true });
+  fireEvent.click(h.send());
+  await waitFor(() => expect(h.publish).toHaveBeenCalledTimes(2));
+  const second = h.publish.mock.calls[1]?.[0];
+  expect(second?.content).toBe("@Bea next");
+  expect(h.tagged(second, "p")).toEqual([h.bea.pubkey]);
 });
 
 it("restores a file send whose rewritten message fails to publish, after the gate quieted an agent", async () => {
