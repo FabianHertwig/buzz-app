@@ -56,10 +56,24 @@ test("a plugin's chip lists its items in the draft, removes one, and shows them 
   );
   await page.screenshot({ path: test.info().outputPath("popover.png") });
 
+  // Removing a row keeps the popover open on the same chip, where it was.
+  const before = await popover.boundingBox();
   await popover
     .getByRole("button", { name: "Remove Notify partners on Monday" })
     .click();
   await expect(popover.locator("[data-plan-item]")).toHaveCount(2);
+  await page.waitForFunction(() =>
+    document.getAnimations().every((motion) => motion.playState !== "running"),
+  );
+  const after = await popover.boundingBox();
+  expect(Math.abs((after?.x ?? 0) - (before?.x ?? 0))).toBeLessThan(2);
+  expect(
+    Math.abs(
+      (after?.y ?? 0) +
+        (after?.height ?? 0) -
+        ((before?.y ?? 0) + (before?.height ?? 0)),
+    ),
+  ).toBeLessThan(2);
   expect(await page.evaluate(() => globalThis.planItemsRemoved)).toEqual([
     "notify",
   ]);

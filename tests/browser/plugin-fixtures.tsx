@@ -277,30 +277,35 @@ const chipsFixture: BundledPlugin = {
             removed.push(itemId);
           },
         },
+        // A compact control at the row's end, clear of the chip popover
+        // that opens upward from the draft.
         component: ({ chips }) =>
           chips ? (
-            <button
-              type="button"
-              onClick={() =>
-                chips.list.some((chip) => chip.id === "launch")
-                  ? chips.update({
-                      id: "launch",
-                      label: "Launch plan v2",
-                      items: [
-                        { id: "ship", text: "Ship the revised launch plan" },
-                        { id: "notify", text: "Notify partners on Monday" },
-                        { id: "docs", text: "Publish the release notes" },
-                      ],
-                    })
-                  : chips.insert({
-                      id: "launch",
-                      label: "Launch plan",
-                      items: [{ id: "ship", text: "Ship the launch plan" }],
-                    })
-              }
-            >
-              {chips.list.length ? "Revise plan" : "Attach plan"}
-            </button>
+            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                style={{ width: "auto", padding: "2px 10px" }}
+                onClick={() =>
+                  chips.list.some((chip) => chip.id === "launch")
+                    ? chips.update({
+                        id: "launch",
+                        label: "Launch plan v2",
+                        items: [
+                          { id: "ship", text: "Ship the revised launch plan" },
+                          { id: "notify", text: "Notify partners on Monday" },
+                          { id: "docs", text: "Publish the release notes" },
+                        ],
+                      })
+                    : chips.insert({
+                        id: "launch",
+                        label: "Launch plan",
+                        items: [{ id: "ship", text: "Ship the launch plan" }],
+                      })
+                }
+              >
+                {chips.list.length ? "Revise plan" : "Attach plan"}
+              </button>
+            </div>
           ) : null,
       });
     },
