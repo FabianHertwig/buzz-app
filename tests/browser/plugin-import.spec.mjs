@@ -1292,6 +1292,8 @@ publisherTest(
       button(marketplace, "View Example publisher plugin overview"),
     ).toHaveCount(0);
     await marketplaceHeading.click();
+    await button(page, "Search plugins").click();
+    await search.fill("Example publisher plugin");
     await expect(publisherListing).toBeVisible();
     // The link installed its pinned release. The catalog now offers a different one.
     await page.evaluate((revision) => {
@@ -3376,7 +3378,7 @@ publisherTest(
     await expect(thumbnails).toHaveCount(0);
     await chartsRow.hover();
     expect(await thumbnails.count()).toBe(0);
-    await button(page, "View Golf details").hover();
+    await button(page, "View Zulu details").hover();
     await expect(thumbnails).toHaveCount(0);
     await chartsRow.hover();
     await expect(thumbnails).toHaveCount(4);
@@ -3710,7 +3712,11 @@ publisherTest(
     );
     await nativeImports(page, artifactPlugin, { warnings: [] }, [link]);
     await page.goto(app.origin);
-    await expect(button(page, "View Artifact listing")).toBeVisible();
+    await button(page, "Your plugins (1)").click();
+    const preview = page.getByRole("dialog", { name: "Your plugins" });
+    await expect(preview.getByText("Private Artifact")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(preview).toBeHidden();
     await page.evaluate(
       (link) => window.deliverPluginLink(link),
       link + "&route.slug=artifact",
@@ -4393,21 +4399,15 @@ publisherTest(
       page,
       "Explore all · Example Publisher Plugins 1 plugin",
     ).click();
-    const recommended = page.getByRole("region", {
-      name: "Recommended by Example Org",
-    });
-    const card = button(recommended, "View Artifact overview");
-    await expect(card).toContainText("Plan work together");
-    await card.click();
+    const trigger = button(page, "Your plugins (1)");
+    await trigger.click();
+    const preview = page.getByRole("dialog", { name: "Your plugins" });
+    await preview.getByText("Artifact", { exact: true }).click();
     const sheet = page.getByRole("dialog", { name: "Plugin details" });
     await expect(sheet.getByText("example-owner")).toBeVisible();
     await expect(button(sheet, "Disable")).toBeVisible();
     await button(sheet, "Close").click();
-    await expect(card).toBeFocused();
-    await button(recommended, "Manage Artifact").click();
-    await expect(button(sheet, "Disable")).toBeVisible();
-    await button(sheet, "Close").click();
-    await expect(button(recommended, "Manage Artifact")).toBeFocused();
+    await expect(trigger).toBeFocused();
     await button(page, "Back").click();
     await button(page, "Search plugins").click();
     const search = page.getByRole("searchbox", { name: "Search plugins" });
