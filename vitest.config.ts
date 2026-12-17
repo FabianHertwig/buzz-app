@@ -15,7 +15,9 @@ process.env.LC_ALL = "C.UTF-8";
 
 // Files whose tests redefine non-configurable jsdom globals (window/location)
 // or depend on outer-realm Error/AbortSignal instanceof checks incompatible
-// with Node's vmThreads context. Keep them on the isolated forks project.
+// with Node's vmThreads context, or that read jsdom event timestamps under
+// fake timers (vmThreads stamps events with the outer realm's real clock).
+// Keep them on the isolated forks project.
 const forksOnlyTsx = [
   "src/app/navigation.test.tsx",
   "src/app/shortcuts.test.tsx",
@@ -24,6 +26,7 @@ const forksOnlyTsx = [
   "src/bundled/channels/useChannelLabels.test.tsx",
   "src/bundled/claude-code/tabs.test.tsx",
   "src/bundled/inbox/InboxPage.test.tsx",
+  "src/features/messages/MessageActionBar.hover.test.tsx",
   "src/features/messages/MessageManagement.test.tsx",
   "src/features/messages/MessageReactions.test.tsx",
   "src/features/messages/use-reaction-name.test.tsx",
