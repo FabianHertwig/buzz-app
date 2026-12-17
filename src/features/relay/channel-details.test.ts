@@ -1452,6 +1452,23 @@ describe("group mention settings", () => {
     expect(h.publish).toHaveBeenCalledOnce();
   });
 
+  it("confirms another channel's change only when the readback shows the whole draft", async () => {
+    const h = harness("owner");
+    const base = await h.owner.capability.load(id);
+    // Another client makes the stream private as the rename lands: the
+    // readback shows the rename, but not the access this change was made at.
+    h.publish.mockImplementationOnce(async () => {
+      h.set([
+        h.metadata("Renamed", base.description, "private"),
+        ...h.events().slice(1),
+      ]);
+    });
+    await expect(
+      h.owner.capability.save(base, { ...base, name: "Renamed" }),
+    ).rejects.toThrow("may have been saved");
+    expect(h.owner.capability.snapshot(id)?.status).toBe("unconfirmed");
+  });
+
   it("clears an unacknowledged change a later edit replaced, sending nothing again", async () => {
     const h = harness("owner", false, true);
     h.set([group(h, [["handle", "design"]]), ...h.events().slice(1)]);
