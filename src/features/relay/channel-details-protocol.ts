@@ -238,6 +238,40 @@ export function detailsTemplate(
   };
 }
 
+/** A group DM becomes a private channel in place. The relay admits only these
+ * tags, from a person in the DM, and never the reverse. */
+export function directMessageConversionTemplate(
+  id: string,
+  name: string,
+): EventTemplate {
+  validateDetailsDraft({ name, description: "", visibility: "private" });
+  return {
+    kind: 9002,
+    created_at: Math.floor(Date.now() / 1000),
+    content: "",
+    tags: [
+      ["h", lifecycleChannelId(id)],
+      ["name", name],
+      ["about", ""],
+      ["channel_type", "stream"],
+    ],
+  };
+}
+
+/** The `["channel_type","stream"]` of a conversion command; absent otherwise. */
+export function convertsDirectMessage(event: {
+  kind: number;
+  tags: readonly (readonly string[])[];
+}) {
+  const tags = event.tags.filter(([key]) => key === "channel_type");
+  return (
+    event.kind === 9002 &&
+    tags.length === 1 &&
+    tags[0]?.length === 2 &&
+    tags[0][1] === "stream"
+  );
+}
+
 /** The `t` tags that end a full details command: one `["t", ""]` clears the
  * set, otherwise 1–8 distinct labels. */
 function detailsLabels(tags: readonly (readonly string[])[]): string[] {
@@ -299,7 +333,27 @@ export function validateDetailsTemplate(event: EventTemplate): void {
     ) ||
     !["h", "name", "about"].every(
       (key, index) => event.tags[index]?.[0] === key,
-    ) ||
+    )
+  )
+    throw new Error("Invalid channel details command.");
+  if (event.tags.some(([key]) => key === "channel_type")) {
+    // A conversion carries nothing but the new name and type.
+    if (
+      event.tags.length !== 4 ||
+      event.tags[2]?.[1] !== "" ||
+      event.tags[3]?.[0] !== "channel_type" ||
+      event.tags[3]?.[1] !== "stream"
+    )
+      throw new Error("Invalid channel details command.");
+    lifecycleChannelId(event.tags[0]?.[1] ?? "");
+    validateDetailsDraft({
+      name: event.tags[1]?.[1] ?? "",
+      description: "",
+      visibility: "private",
+    });
+    return;
+  }
+  if (
     ![
       [],
       ["visibility"],

@@ -41,6 +41,10 @@ import {
 } from "../channels/general-access";
 import { channelIcon } from "../channels/channel-icon";
 import { ChannelTextField } from "../../bundled/channels/ChannelTextField";
+import {
+  canConvertDirectMessage,
+  ConvertDirectMessage,
+} from "../direct-messages/ConvertDirectMessage";
 import styles from "./ConvertToChannel.module.css";
 
 /** Presentation gating only; fresh signed details authorize the actual write. */
@@ -51,7 +55,9 @@ export function canConvertToChannel(
   return !!(
     session.channelDetails?.available &&
     channel &&
-    (channel.channelType === "solo" || !!chatConversion(session, channel.id)) &&
+    (channel.channelType === "solo" ||
+      canConvertDirectMessage(session, channel) ||
+      !!chatConversion(session, channel.id)) &&
     !channel.cached &&
     !channel.readOnly &&
     !channel.archived &&
@@ -73,22 +79,37 @@ function matchesConversion(base: ChannelDetails, receipt: ChatConversion) {
   );
 }
 
-/** Clear the Solo label, keeping the chat's workspace, then hand off navigation. */
-export function ConvertToChannel({
-  session,
-  id,
-  signal,
-  close,
-  finalFocus,
-  onConverted,
-}: {
+type Props = {
   session: RelaySession;
   id: string;
   signal?: AbortSignal | undefined;
   close(): void;
   onConverted?: (() => void) | undefined;
   finalFocus?: ComponentProps<typeof Dialog>["finalFocus"];
-}) {
+};
+
+/** One dialog for every conversation that can become a channel. */
+export function ConvertToChannel(props: Props) {
+  // Decided once: a converted DM is a channel before the dialog finishes closing.
+  const [directMessage] = useState(
+    () => props.session.channels.get?.(props.id)?.channelType === "dm",
+  );
+  return directMessage ? (
+    <ConvertDirectMessage {...props} />
+  ) : (
+    <ConvertChat {...props} />
+  );
+}
+
+/** Clear the Solo label, keeping the chat's workspace, then hand off navigation. */
+function ConvertChat({
+  session,
+  id,
+  signal,
+  close,
+  finalFocus,
+  onConverted,
+}: Props) {
   const details = session.channelDetails;
   const receipt = useChatConversions(session).get(id);
   const converted = !!receipt?.converted;

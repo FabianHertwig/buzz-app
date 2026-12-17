@@ -232,6 +232,9 @@ export interface ReadTransport {
    * nothing. Older relays ignore the tag and may start another DM, so
    * without it the tag is never sent. */
   readonly directMessageAgents?: true;
+  /** The relay advertises `buzz-dm-convert`: a member's kind:9002 with
+   * `["channel_type","stream"]` turns a group DM into a private channel. */
+  readonly directMessageConversion?: true;
   /** The relay advertises `buzz-search-from`: bridge search accepts
    * `search_from: "people" | "agents"`. Older relays silently ignore it. */
   readonly searchFrom?: true;
@@ -726,6 +729,7 @@ export async function connectBrokerTransport(
     soloMemberRoleUpdates?: boolean;
     searchSort?: boolean;
     directMessageAgents?: boolean;
+    directMessageConversion?: boolean;
     searchFrom?: boolean;
     artifactSync?: boolean;
     artifactSummaries?: boolean;
@@ -1150,6 +1154,9 @@ export async function connectBrokerTransport(
     ...(session.searchSort === true ? { searchSort: true as const } : {}),
     ...(session.directMessageAgents === true
       ? { directMessageAgents: true as const }
+      : {}),
+    ...(session.directMessageConversion === true
+      ? { directMessageConversion: true as const }
       : {}),
     ...(session.searchFrom === true ? { searchFrom: true as const } : {}),
     ...(session.artifactSync === true ? { artifactSync: true as const } : {}),

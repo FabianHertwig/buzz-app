@@ -6,10 +6,15 @@ import { retryRead } from "./read-retry";
 import type { RelayWriter } from "./transport";
 import type { RelayEvent } from "./events";
 import { PublishRejected } from "./outbox";
-import { lifecycleChannelId } from "./channel-lifecycle-protocol";
 import {
+  lifecycleChannelId,
+  lifecycleSettings,
+} from "./channel-lifecycle-protocol";
+import {
+  convertsDirectMessage,
   detailsSettings,
   detailsTemplate,
+  directMessageConversionTemplate,
   sameLabels,
   validateDetailsDraft,
   summaryAccess,
@@ -45,6 +50,26 @@ export interface ChannelDetailsCapability {
   /** An in-memory revision of a matching title change initiated here. */
   localRename?(id: string, name: string): number | undefined;
   check(id: string, signal?: AbortSignal): Promise<ChannelDetails | undefined>;
+  /** Turn a group DM into a private channel in place, keeping its history and
+   * members. One way. Present only when the relay supports it. Resolves with
+   * the id of the viewer's conversion command; repeating it after an uncertain
+   * result checks first and never converts twice. `signed` runs with that id
+   * after signing and before publishing, so intent that depends on the
+   * conversion can be saved first. */
+  convertDirectMessage?(
+    id: string,
+    name: string,
+    signal?: AbortSignal,
+    signed?: (command: string) => void,
+  ): Promise<string>;
+  /** Who converted this channel from a group DM with the stored command
+   * `command`; undefined when that command proves nothing. One read per
+   * command, then remembered: a stored event never changes. */
+  conversionProof?(
+    id: string,
+    command: string,
+    signal?: AbortSignal,
+  ): Promise<string | undefined>;
   snapshot(id: string): DetailsAttempt | undefined;
   subscribe(listener: () => void): () => void;
 }
@@ -91,6 +116,7 @@ export function createChannelDetails({
   reader,
   writer,
   labels = false,
+  directMessageConversion = false,
   viewer,
   relayAuthor,
   canAccess,
@@ -100,6 +126,8 @@ export function createChannelDetails({
   writer?: RelayWriter | undefined;
   /** The relay keeps channel labels (NIP-CL). Without it, label edits are refused. */
   labels?: boolean;
+  /** The relay converts group DMs to private channels (`buzz-dm-convert`). */
+  directMessageConversion?: boolean;
   viewer: string;
   relayAuthor: string;
   canAccess(id: string): boolean;
@@ -204,8 +232,160 @@ export function createChannelDetails({
     if (!matchesDetails(details, draft)) throw new Error(uncertain);
     return { details, metadata };
   }
+  async function convertDirectMessage(
+    channelId: string,
+    name: string,
+    caller?: AbortSignal,
+    onSigned?: (command: string) => void,
+  ) {
+    const id = lifecycleChannelId(channelId);
+    if (!writer || !reader)
+      throw new Error("Channel editing is unavailable on this connection.");
+    if (attempts.has(id))
+      throw new Error("Check the previous change before converting.");
+    const converting = reader;
+    const signer = writer;
+    return owned(
+      id,
+      async (signal) => {
+        const state = async () => {
+          const events = await converting.read(
+            [39000, 39001, 39002].map((kind) => ({
+              kinds: [kind],
+              consistency: "strong" as const,
+              authors: [relayAuthor],
+              "#d": [id],
+              limit: 1,
+            })),
+            { signal, fresh: true, priority: "foreground" },
+          );
+          signal.throwIfAborted();
+          assertAccess(id);
+          const { details, metadata } = detailsSettings(
+            events,
+            id,
+            viewer,
+            relayAuthor,
+          );
+          const { channelType } = lifecycleSettings(
+            events,
+            id,
+            viewer,
+            relayAuthor,
+          );
+          return { details, metadata, channelType };
+        };
+        // The viewer's own stored command proves who converted and names it.
+        const command = async () => {
+          const stored = await converting.read(
+            [
+              {
+                kinds: [9002],
+                consistency: "strong" as const,
+                authors: [viewer],
+                "#h": [id],
+                limit: 20,
+              },
+            ],
+            { signal, fresh: true, priority: "foreground" },
+          );
+          signal.throwIfAborted();
+          return stored.find(
+            (event) =>
+              event.pubkey === viewer &&
+              convertsDirectMessage(event) &&
+              event.tags.some(
+                ([key, value]) => key === "name" && value === name,
+              ),
+          )?.id;
+        };
+        const before = await state();
+        if (before.channelType !== "dm") {
+          const done =
+            before.channelType === "stream" && before.details.name === name
+              ? await command()
+              : undefined;
+          if (!done)
+            throw new Error("This conversation is no longer a direct message.");
+          acceptDiscovery([before.metadata]);
+          return done;
+        }
+        const template = directMessageConversionTemplate(id, name);
+        const signed = await signer.sign(structuredClone(template), signal);
+        signal.throwIfAborted();
+        if (
+          signed.pubkey !== viewer ||
+          signed.kind !== template.kind ||
+          signed.created_at !== template.created_at ||
+          signed.content !== template.content ||
+          JSON.stringify(signed.tags) !== JSON.stringify(template.tags) ||
+          getEventHash(signed) !== signed.id ||
+          !verifyEvent(signed)
+        )
+          throw new Error("Signer changed the channel details command.");
+        onSigned?.(signed.id);
+        try {
+          await signer.publish(signed, signal);
+          const after = await state();
+          if (after.channelType !== "stream" || after.details.name !== name)
+            throw new Error(uncertain);
+          acceptDiscovery([after.metadata]);
+          return signed.id;
+        } catch (error) {
+          if (
+            error instanceof PublishRejected ||
+            (error instanceof Error && error.name === "AbortError")
+          )
+            throw error;
+          throw new Error(
+            "The conversion may have gone through. Convert again to check.",
+            { cause: error },
+          );
+        }
+      },
+      caller,
+    );
+  }
+  const proofs = new Map<string, Promise<string | undefined>>();
+  function conversionProof(
+    channelId: string,
+    command: string,
+    caller?: AbortSignal,
+  ) {
+    const id = lifecycleChannelId(channelId);
+    const key = `${id}:${command}`;
+    const known = proofs.get(key);
+    if (known) return known;
+    const proving = reader;
+    if (!proving || !/^[0-9a-f]{64}$/.test(command))
+      return Promise.resolve(undefined);
+    const proof = owned(
+      id,
+      async (signal) => {
+        const events = await proving.read(
+          [{ kinds: [9002], ids: [command], limit: 1 }],
+          { signal },
+        );
+        const event = events.find((item) => item.id === command);
+        return event &&
+          convertsDirectMessage(event) &&
+          event.tags.some(([key, value]) => key === "h" && value === id)
+          ? event.pubkey
+          : undefined;
+      },
+      caller,
+    );
+    proofs.set(key, proof);
+    // Only an answer is remembered; a failed read may be asked again.
+    proof.catch(() => proofs.delete(key));
+    return proof;
+  }
   const capability: ChannelDetailsCapability = Object.freeze({
     available: !!reader && !!writer,
+    ...(reader ? { conversionProof } : {}),
+    ...(directMessageConversion && reader && writer
+      ? { convertDirectMessage }
+      : {}),
     localRename(id: string, name: string) {
       const rename = manualNames.get(id);
       return rename?.name === name ? rename.revision : undefined;
@@ -438,6 +618,7 @@ export function createChannelDetails({
       closed = true;
       cancel();
       attempts.clear();
+      proofs.clear();
       unsubscribeNames?.();
       manualNames.clear();
       automaticRevisions.clear();

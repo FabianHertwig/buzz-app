@@ -11,7 +11,11 @@ import referenceStyles from "../../shared/InlineReference.module.css";
 import { Fragment, memo } from "react";
 import { profileTarget } from "../profiles/target";
 import type { Profile } from "../relay/contracts";
-import { membershipDescription, type TimelineRow } from "./membership-rows";
+import {
+  conversionDescription,
+  membershipDescription,
+  type TimelineRow,
+} from "./membership-rows";
 import { DayDivider } from "./MessageTimestamp";
 import styles from "./Messages.module.css";
 import { avatarMedia } from "../../shared/avatar-source";
@@ -27,6 +31,7 @@ export const MembershipRow = memo(function MembershipRow({
   media,
   agentPubkeys,
   day,
+  conversion = false,
   resolveName: scopedName,
   onOpenLink,
   canOpenLink,
@@ -38,18 +43,22 @@ export const MembershipRow = memo(function MembershipRow({
   media(url: string, size?: MediaSize): string | undefined;
   agentPubkeys?: ReadonlySet<string> | undefined;
   day: boolean;
+  /** The row is the channel's verified conversion line, not a membership change. */
+  conversion?: boolean;
   resolveName?: (pubkey: string, fallback: string) => string;
   onOpenLink?: ((url: string) => boolean) | undefined;
   canOpenLink?: ((target: string) => boolean) | undefined;
 }) {
   const globalName = useIdentityNames(names);
   const resolveName = scopedName ?? globalName;
-  const { targets, parts, title } = membershipDescription(
-    row.membershipRows ?? [row],
-    profiles,
-    viewer,
-    resolveName,
-  );
+  const { targets, parts, title } = conversion
+    ? conversionDescription(row, profiles, viewer, resolveName)
+    : membershipDescription(
+        row.membershipRows ?? [row],
+        profiles,
+        viewer,
+        resolveName,
+      );
   return (
     <div data-message-id={row.id} data-membership-row="">
       {day && <DayDivider createdAt={row.createdAt} />}
@@ -83,7 +92,7 @@ export const MembershipRow = memo(function MembershipRow({
             </span>
           )}
         </span>
-        <p title={title}>
+        <p title={title || undefined}>
           {parts.map((part, index) => {
             const key = `${index}:${part.id ?? ""}:${part.text}`;
             if (part.preview) {

@@ -221,3 +221,67 @@ export function membershipDescription(
       .join(""),
   };
 }
+
+/** The one line that explains a group DM becoming a channel, in place of the
+ * converter's fallback message. */
+export function conversionDescription(
+  row: ChannelMessage,
+  profiles: ReadonlyMap<string, Profile>,
+  viewer?: string,
+  resolveName?: (id: string, fallback: string) => string,
+) {
+  const author = row.authorId;
+  const fallback = profiles.get(author)?.name ?? author.slice(0, 10);
+  const parts: MembershipPart[] = [
+    {
+      id: author,
+      text:
+        author === viewer
+          ? "You"
+          : (resolveName?.(author, fallback) ?? fallback),
+    },
+    {
+      text: ` changed this conversation to a private channel, ${row.conversion?.name ?? ""}`,
+    },
+  ];
+  return {
+    targets: [author],
+    parts,
+    text: parts.map((part) => part.text).join(""),
+    title: "",
+  };
+}
+
+/** The few distinct conversion commands loaded messages name. Bounded, so
+ * tagged messages cannot ask for unlimited proofs. */
+export function conversionClaims(rows: readonly ChannelMessage[]) {
+  const claims: { command: string; by: string }[] = [];
+  for (const row of rows) {
+    if (!row.conversion) continue;
+    if (
+      !claims.some(
+        (claim) =>
+          claim.command === row.conversion?.command &&
+          claim.by === row.authorId,
+      )
+    )
+      claims.push({ command: row.conversion.command, by: row.authorId });
+    if (claims.length === 3) break;
+  }
+  return claims;
+}
+
+/** The earliest loaded message a stored conversion command proves: signed by
+ * the converter and naming their command. Any other message carrying the tag
+ * stays an ordinary message. */
+export function conversionLine(
+  rows: readonly ChannelMessage[],
+  proven: ReadonlyMap<string, string>,
+) {
+  return proven.size
+    ? rows.find(
+        (row) =>
+          row.conversion && proven.get(row.conversion.command) === row.authorId,
+      )?.id
+    : undefined;
+}

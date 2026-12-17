@@ -189,6 +189,11 @@ export type ChannelMessage = Readonly<{
     truncated: boolean;
   }>;
   membership?: MembershipChange;
+  /** Signed `conversion` tag on an ordinary message: its author says they
+   * converted this DM to a channel. Untrusted; shown as the conversion line
+   * only where the stored conversion command it names is this author's and
+   * converted this channel. */
+  conversion?: Readonly<{ command: string; name: string }>;
   /** Signed `plugin-request` tag: an agent's plugin change request, by id.
    * Untrusted display metadata; the device that holds the request decides. */
   pluginRequest?: Readonly<{ id: string }>;

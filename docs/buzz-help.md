@@ -96,6 +96,10 @@ if that desktop app is up and running.
     threads needed. Chats are channels under the hood and can be shared or later
     converted to a regular channel.
   - **Direct messages**: one-to-one or group DMs. Also a channel under the hood.
+    Any member of a group DM can turn it into a private channel with
+    **⋯ → Convert to channel**: it keeps its history and members, the converter
+    becomes owner, and people added later can read the full history. It can't be
+    undone, and one-to-one DMs can't be converted.
     A DM is named for its people. When agents are in it too, its sidebar row
     lists them after the name. A read one-to-one DM with an archived member leaves the sidebar; search
     still finds it, and a new unread message brings it back. A DM an agent

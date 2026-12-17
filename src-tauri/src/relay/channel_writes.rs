@@ -31,6 +31,20 @@ fn details(event: &EventTemplate) -> bool {
         return false;
     };
     let mut index = 3;
+    // A group DM becoming a private channel carries only its new name and type.
+    if event
+        .tags
+        .iter()
+        .any(|t| t.first().is_some_and(|k| k == "channel_type"))
+    {
+        if event.tags.len() != 4
+            || !about.is_empty()
+            || tag(event, 3, "channel_type") != Some("stream")
+        {
+            return false;
+        }
+        index = 4;
+    }
     if let Some(visibility) = tag(event, index, "visibility") {
         if !matches!(visibility, "private" | "open") {
             return false;
@@ -271,6 +285,17 @@ mod tests {
             vec!["about".into(), "".into()],
         ];
         assert!(valid("channel-details", &event));
+        // Converting a group DM admits `channel_type=stream` and nothing after it.
+        event
+            .tags
+            .push(vec!["channel_type".into(), "stream".into()]);
+        assert!(valid("channel-details", &event));
+        event.tags.push(vec!["visibility".into(), "open".into()]);
+        assert!(!valid("channel-details", &event));
+        event.tags.pop();
+        event.tags[3][1] = "dm".into();
+        assert!(!valid("channel-details", &event));
+        event.tags.pop();
         event.tags[1][1] = "#C".into();
         assert!(!valid("channel-details", &event));
     }

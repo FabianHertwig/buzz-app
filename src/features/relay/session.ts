@@ -183,6 +183,7 @@ import {
   type OutboxStorage,
   type OutgoingEvent,
 } from "./outbox";
+import { settleConversionNotices } from "./conversion-notice";
 import { relayPartition, transportPartition } from "./partition";
 import { communityGifs } from "./gifs";
 import { createThreadFollowSync } from "./follow-manager";
@@ -1794,11 +1795,32 @@ export function createRelaySession(
     reader: transport && !options.cachedOnly ? requests.reader : undefined,
     writer: transport?.channelDetails,
     labels: transport?.channelIdentity === true,
+    directMessageConversion: transport?.directMessageConversion === true,
     viewer: transport?.viewer ?? "",
     relayAuthor: transport?.relayAuthor ?? "",
     canAccess: (id) => !closed && channels.canParticipate(id),
     acceptDiscovery: (events) => channels.acceptDiscovery(events),
   });
+  // A conversion notice saved before its conversion, then stranded by a restart.
+  const prove = details.capability.conversionProof;
+  if (writes?.outbox && transport && prove) {
+    const settle = settleConversionNotices(
+      writes.outbox,
+      transport.viewer,
+      prove,
+    );
+    // The proof needs this channel listed; ask again as the list fills in.
+    let stop: (() => void) | undefined;
+    const attempt = () =>
+      void settle()
+        .then((done) => {
+          if (done) stop?.();
+        })
+        .catch(() => {});
+    stop = channels.queries.subscribeList(attempt, { traffic: false });
+    stopActivityQuiet.push(() => stop?.());
+    attempt();
+  }
   const lifecycle = createChannelLifecycle({
     reader: transport && !options.cachedOnly ? requests.reader : undefined,
     writer: transport?.channelLifecycle,

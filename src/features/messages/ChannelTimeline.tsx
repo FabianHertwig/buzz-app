@@ -21,6 +21,7 @@ import { Button } from "../../shared/design-system/ui/Button";
 import { EmptyState } from "../../shared/design-system/ui/EmptyState";
 import { ChatCircleIcon } from "../../shared/design-system/icons";
 import { MembershipRow } from "./MembershipRow";
+import { useConversionLine } from "./useConversionLine";
 import {
   membershipRows,
   renderedRowIndex,
@@ -522,6 +523,11 @@ function Timeline({
   const chronologicalRows = useMemo(
     () => membershipRows(visibleRows),
     [visibleRows],
+  );
+  const conversionLineId = useConversionLine(
+    queries,
+    channelId,
+    chronologicalRows,
   );
   const messageVisit = useMessageVisit(queries, channelId);
   const ownsMessageVisit = messageVisit !== undefined && messageVisit !== null;
@@ -3383,8 +3389,9 @@ function Timeline({
                     row.audience === "agents" || !!row.relayedFrom?.verified
                   }
                 >
-                  {row.membership ? (
+                  {row.membership || row.id === conversionLineId ? (
                     <MembershipRow
+                      conversion={row.id === conversionLineId}
                       resolveName={resolveName}
                       names={queries.names}
                       row={row}
