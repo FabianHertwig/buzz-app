@@ -44,6 +44,9 @@ export type PluginRequest = Readonly<{
         reference: string;
         path: string;
         commit: string;
+        /** Whether the install saves the commit. Otherwise the saved source
+         * follows `reference`, which must still be at `commit`. */
+        pin: boolean;
       }>
     | Readonly<{ folder: string; path: string }>;
   /** The agent's own words, shown to the owner as plain text. */
@@ -56,6 +59,8 @@ export type PluginRequestInput = Readonly<{
   reference?: string | undefined;
   path?: string | undefined;
   commit?: string | undefined;
+  /** Default: an install pins, and an update keeps the plugin's saved choice. */
+  pin?: boolean | undefined;
   reason: string;
 }>;
 type Decision = "approved" | "declined";
@@ -66,6 +71,7 @@ const PENDING_MAX = 16;
 /** Decisions an agent can still read back. */
 const SETTLED_MAX = 64;
 const REASON_MAX = 500;
+const GIT_ONLY = "reference, commit and pin apply only to Git repositories";
 /** Settings enables these only after checking admin access. */
 const ADMIN_PLUGINS = ["buzz.moderation", "buzz.relay-staff"];
 /** The native import signs a Buzz-hosted repository's read with the owner's
@@ -156,6 +162,7 @@ export function createPluginRequests({
     reference: string,
     commit?: string,
     path?: string,
+    follow = false,
   ) {
     if (UNTRIMMED.test(repository))
       throw new Error(
@@ -165,7 +172,7 @@ export function createPluginRequests({
       throw new Error(
         "Ask your owner to add plugins from Buzz-hosted repositories in Settings",
       );
-    const scope = gitScope(commit, path);
+    const scope = gitScope(commit, path, follow);
     const preview = scope.length
       ? await gitImports().checkGit(repository, reference, undefined, ...scope)
       : await gitImports().checkGit(repository, reference);
@@ -179,9 +186,10 @@ export function createPluginRequests({
     repository: string,
     reference: string,
     wanted: string | undefined,
-    path?: string,
+    path: string | undefined,
+    follow: boolean,
   ) {
-    const preview = await check(repository, reference, wanted, path);
+    const preview = await check(repository, reference, wanted, path, follow);
     const commit = preview.commit?.toLowerCase();
     if (!commit) throw new Error("The repository did not report a commit");
     if (wanted && wanted.toLowerCase() !== commit)
@@ -204,12 +212,13 @@ export function createPluginRequests({
     const { repository } = input;
     if (!repository) throw new Error("repository is required to install");
     const local = LOCAL_FOLDER.test(repository);
-    if (local && (input.reference || input.commit))
-      throw new Error("reference and commit apply only to Git repositories");
+    if (local && (input.reference || input.commit || input.pin !== undefined))
+      throw new Error(GIT_ONLY);
     const reference = input.reference ?? "";
+    const pin = input.pin ?? true;
     const { preview, commit } = local
       ? { preview: await folder(repository), commit: "" }
-      : await pinned(repository, reference, input.commit, input.path);
+      : await pinned(repository, reference, input.commit, input.path, !pin);
     const paths = preview.candidates.map((item) => item.path).join(", ");
     const candidate = input.path
       ? preview.candidates.find((item) => item.path === input.path)
@@ -239,7 +248,7 @@ export function createPluginRequests({
       // The folder as the native reader resolved it.
       source: local
         ? { folder: preview.source, path: candidate.path }
-        : { repository, reference, path: candidate.path, commit },
+        : { repository, reference, path: candidate.path, commit, pin },
     };
   }
   async function target(input: PluginRequestInput) {
@@ -260,8 +269,8 @@ export function createPluginRequests({
     const recorded = plugin.updateSource;
     // A folder install updates from its saved folder, as Settings' Update does.
     if (recorded && "root" in recorded) {
-      if (input.reference || input.commit)
-        throw new Error("reference and commit apply only to Git repositories");
+      if (input.reference || input.commit || input.pin !== undefined)
+        throw new Error(GIT_ONLY);
       if (samePluginRelease(await gitImports().checkFolder(id), plugin))
         throw new Error(`${id} is already at its folder's version`);
       return {
@@ -273,11 +282,14 @@ export function createPluginRequests({
     if (!recorded || !("repository" in recorded))
       throw new Error(`${id} was not installed from Git or a folder`);
     const reference = input.reference ?? recorded.reference;
+    // A saved commit may be a pin the owner chose, so only an explicit request removes it.
+    const pin = input.pin ?? !!recorded.commit;
     const { preview, commit } = await pinned(
       recorded.repository,
       reference,
       input.commit,
       recorded.path,
+      !pin,
     );
     const where = reference || "The default branch";
     const candidate = preview.candidates.find(
@@ -287,6 +299,7 @@ export function createPluginRequests({
       throw new Error(`${where} has no ${id} at ${recorded.path}`);
     if (
       reference === recorded.reference &&
+      pin === !!recorded.commit &&
       samePluginRelease(candidate, plugin)
     )
       throw new Error(`${id} is already at ${where}'s version`);
@@ -298,6 +311,7 @@ export function createPluginRequests({
         reference,
         path: recorded.path,
         commit,
+        pin,
       },
     };
   }

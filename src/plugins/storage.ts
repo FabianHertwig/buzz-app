@@ -160,6 +160,7 @@ export function createPluginStorage(bundledCatalog: () => Catalog["plugins"]) {
             authorization,
             commit: scope?.commit,
             path: scope?.path,
+            follow: scope?.follow,
           }),
         checkGit: (repository, reference, authorization, scope) =>
           invoke("plugin_import_git", {
@@ -168,6 +169,7 @@ export function createPluginStorage(bundledCatalog: () => Catalog["plugins"]) {
             authorization,
             commit: scope?.commit,
             path: scope?.path,
+            follow: scope?.follow,
             checkOnly: true,
           }),
         url: (url, sha256, reviewedUpdate) =>

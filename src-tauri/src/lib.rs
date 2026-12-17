@@ -462,10 +462,10 @@ async fn plugin_import_git(
     check_only: Option<bool>,
     commit: Option<String>,
     path: Option<String>,
+    follow: Option<bool>,
 ) -> Result<Option<Preview>, String> {
-    if let Some(commit) = &commit {
-        buzzodz_plugins::imports::RequiredCommit::parse(commit)?;
-    }
+    let follow = follow == Some(true);
+    required_commit(commit.as_deref(), follow)?;
     if let Some(path) = &path {
         buzzodz_plugins::imports::repository_folder(path)?;
     }
@@ -496,10 +496,7 @@ async fn plugin_import_git(
     let result = if check_only == Some(true) {
         // Checks own only their clone; they must never lock or replace Add's preview.
         tauri::async_runtime::spawn_blocking(move || {
-            let required = commit
-                .as_deref()
-                .map(buzzodz_plugins::imports::RequiredCommit::parse)
-                .transpose()?;
+            let required = required_commit(commit.as_deref(), follow)?;
             buzzodz_plugins::imports::prepare_git_authorized(
                 &repository,
                 &reference,
@@ -525,10 +522,7 @@ async fn plugin_import_git(
                 Box::new(move || !guard.authorization_session_current(&authorization))
                     as Box<dyn Fn() -> bool + Send>
             });
-            let required = commit
-                .as_deref()
-                .map(buzzodz_plugins::imports::RequiredCommit::parse)
-                .transpose()?;
+            let required = required_commit(commit.as_deref(), follow)?;
             buzzodz_plugins::imports::prepare_git_authorized(
                 &repository,
                 &reference,
@@ -554,6 +548,27 @@ async fn plugin_import_git(
         result,
     )
     .await
+}
+
+/// With `follow`, the reference must be at `commit`, and the saved source follows the
+/// reference instead of keeping the commit.
+fn required_commit(
+    commit: Option<&str>,
+    follow: bool,
+) -> Result<Option<buzzodz_plugins::imports::RequiredCommit<'_>>, String> {
+    use buzzodz_plugins::imports::RequiredCommit;
+    match (commit, follow) {
+        (None, true) => Err("A followed reference needs the commit to verify".into()),
+        (None, false) => Ok(None),
+        (Some(commit), follow) => {
+            let required = RequiredCommit::parse(commit)?;
+            Ok(Some(if follow {
+                required.verify_only()
+            } else {
+                required
+            }))
+        }
+    }
 }
 
 #[tauri::command]
@@ -1834,6 +1849,7 @@ mod tests {
                 Some(check_only),
                 None,
                 None,
+                None,
             ))
             .err()
             .unwrap()
@@ -1842,7 +1858,7 @@ mod tests {
         assert!(check(true).contains("branch or tag"));
         drop(pending);
         assert!(check(true).contains("branch or tag"));
-        let pinned = |commit: &str, check_only| {
+        let pinned = |commit: Option<&str>, check_only, follow| {
             tauri::async_runtime::block_on(super::plugin_import_git(
                 app.state(),
                 app.state(),
@@ -1852,8 +1868,9 @@ mod tests {
                 "main".into(),
                 None,
                 Some(check_only),
-                Some(commit.into()),
+                commit.map(Into::into),
                 None,
+                Some(follow),
             ))
             .err()
             .unwrap()
@@ -1870,6 +1887,7 @@ mod tests {
                 Some(check_only),
                 None,
                 Some(path.into()),
+                None,
             ))
             .err()
             .unwrap()
@@ -1880,12 +1898,19 @@ mod tests {
             }
         }
         for commit in ["main", "abc123", &"a".repeat(41), &"g".repeat(40)] {
-            for check_only in [false, true] {
+            for (check_only, follow) in [(false, false), (true, false), (false, true), (true, true)]
+            {
                 assert!(
-                    pinned(commit, check_only).contains("Required commit"),
+                    pinned(Some(commit), check_only, follow).contains("Required commit"),
                     "{commit}"
                 );
             }
+        }
+        for check_only in [false, true] {
+            assert_eq!(
+                pinned(None, check_only, true),
+                "A followed reference needs the commit to verify"
+            );
         }
         assert_eq!(
             imports.0.lock().unwrap().as_ref().unwrap().preview.token,
