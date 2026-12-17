@@ -12,10 +12,7 @@ import { SeenService } from "../../features/seen/service";
 import { setDefaultAgent } from "../../features/solo/default-agent";
 import { ToursService } from "../../features/tours/service";
 import { PinnedAgentsIntroduction } from "./PinnedAgentsTour";
-import {
-  pinnedAgentsTourKey,
-  replayPinnedAgentsTour,
-} from "./pinned-agents-tour";
+import { pinnedAgentsTourKey } from "./pinned-agents-tour";
 
 const roots: Context[] = [];
 afterEach(async () => {
@@ -43,11 +40,20 @@ it.each([false, true])(
     const tours = new ToursService(root, seen);
     tours.declare({ key: pinnedAgentsTourKey, kind: "whats-new" });
     const second = "c".repeat(64);
-    const choices = readyAgentChoices([
+    const ready = readyAgentChoices([
       { pubkey: agent, name: "Agent" },
       { pubkey: second, name: "Second agent" },
     ]);
-    for (const choice of choices.selectable) choice.managed = false;
+    let choices = { ...ready, pending: true, complete: false };
+    const listeners = new Set<() => void>();
+    const publish = async (next: typeof ready) => {
+      await act(async () => {
+        choices = next;
+        for (const listener of listeners) listener();
+        vi.advanceTimersByTime(1000);
+      });
+    };
+    for (const choice of ready.selectable) choice.managed = false;
     const list = {
       status: "ready",
       channels: withDm
@@ -64,7 +70,10 @@ it.each([false, true])(
       channels: { list: () => list, subscribeList: subscribe, ensureList() {} },
       agentChoices: {
         snapshot: () => choices,
-        subscribe,
+        subscribe(listener: () => void) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
         retain: subscribe,
         ensure() {},
       },
@@ -87,6 +96,26 @@ it.each([false, true])(
     );
     await act(async () => {
       vi.advanceTimersByTime(1000);
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await publish({ ...ready, archives: { status: "loading", archived: [] } });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await publish({
+      ...ready,
+      archives: { status: "ready", archived: [agent, second] },
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    anchor.remove();
+    await publish(ready);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await act(async () => {
+      document.body.append(anchor);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+    });
+    await act(async () => {
+      anchor.replaceWith(anchor.cloneNode());
     });
     vi.useRealTimers();
     const user = userEvent.setup();
@@ -119,21 +148,6 @@ it.each([false, true])(
     ).not.toBeChecked();
     await user.click(screen.getByRole("button", { name: "Done" }));
     expect(seen.has(pinnedAgentsTourKey)).toBe(true);
-    expect(
-      screen.queryByRole("dialog", { name: "Pinned agents tour" }),
-    ).toBeNull();
-    // Deliberate replay uses the same overlay even though automatic display ended.
-    act(() => replayPinnedAgentsTour(scope));
-    expect(
-      screen.getAllByRole("dialog", { name: "Pinned agents tour" }),
-    ).toHaveLength(1);
-    await user.click(
-      screen.getByRole("button", { name: "Choose your agents" }),
-    );
-    expect(
-      screen.getByRole("checkbox", { name: "Second agent" }),
-    ).not.toBeChecked();
-    await user.click(screen.getByRole("button", { name: "Close" }));
     expect(
       screen.queryByRole("dialog", { name: "Pinned agents tour" }),
     ).toBeNull();

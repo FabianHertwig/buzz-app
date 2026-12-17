@@ -14,7 +14,6 @@ import { createPortal } from "react-dom";
 import type { Navigation } from "../navigation/controller";
 import type { RelaySession } from "../relay/session";
 import { carriesLinkDrag, readLinkDrag } from "../navigation/link-drag";
-import { safeLinkUrl } from "../relay/message-content";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import { askContextTarget, type AskContextTarget } from "./ask-context-target";
 import { canonicalBuzzLink, parseBuzzLink } from "../navigation/buzz-links";
@@ -266,9 +265,7 @@ export function useAskAgentDrag({
     onDrop(event: DragEvent<HTMLButtonElement>) {
       setDropTarget(undefined);
       if (!enabled || !carriesLinkDrag(event.dataTransfer)) return;
-      const uri =
-        readLinkDrag(event.dataTransfer) ??
-        safeLinkUrl(event.dataTransfer.getData("text/uri-list").trim());
+      const uri = readLinkDrag(event.dataTransfer);
       if (!uri) return;
       event.preventDefault();
       event.stopPropagation();

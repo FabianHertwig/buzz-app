@@ -111,6 +111,11 @@
     cursor: auto;
     user-select: text;
   }
+  .buzz-tour-header {
+    position: relative;
+    flex-shrink: 0;
+    padding: var(--space-1);
+  }
   .buzz-tour[data-layout="overview"] .buzz-tour-content {
     display: grid;
     gap: var(--space-4);

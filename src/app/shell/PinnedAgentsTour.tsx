@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import type { PagesReader } from "../../features/pages/service";
 import type { RelaySession } from "../../features/relay/session";
 import type { AgentChoicesSnapshot } from "../../features/agents/choices";
@@ -22,10 +22,7 @@ import {
   SidebarRightIcon,
 } from "../../shared/design-system/icons";
 import { BESTIE_PAGE } from "./bestie-context";
-import {
-  onPinnedAgentsTourReplay,
-  pinnedAgentsTourKey,
-} from "./pinned-agents-tour";
+import { pinnedAgentsTourKey } from "./pinned-agents-tour";
 import styles from "./PinnedAgentsTour.module.css";
 
 function Agent() {
@@ -105,14 +102,12 @@ export function PinnedAgentsTour({
   bestie,
   session,
   agents,
-  onDismiss,
 }: {
   anchor: Element;
   tours: Tours;
   bestie: boolean;
   session: RelaySession;
   agents: AgentChoicesSnapshot["selectable"];
-  onDismiss(): void;
 }) {
   // Late inventory changes must not rewrite the transition note mid-introduction.
   const [showBestie] = useState(bestie);
@@ -144,7 +139,6 @@ export function PinnedAgentsTour({
       finishLabel="Done"
       onDismiss={() => {
         tours.end(pinnedAgentsTourKey);
-        onDismiss();
       }}
     />
   );
@@ -166,48 +160,56 @@ export function PinnedAgentsIntroduction({
   const choices = useAgentChoices(session, true, true);
   const list = useChannelList(session.channels);
   const [anchor, setAnchor] = useState<Element | null>(null);
-  const [replayScope, setReplayScope] = useState<string>();
-  const replay = !!scope && replayScope === scope;
-  useEffect(
-    () =>
-      onPinnedAgentsTourReplay((requested) => {
-        if (requested === scope) setReplayScope(requested);
-      }),
-    [scope],
+  const { archived, status, readAt } = choices.archives;
+  const agents = choices.selectable.filter(
+    ({ pubkey }) => !archived.includes(pubkey),
   );
   const ready =
     connection.status === "ready" &&
     saved.read &&
     !saved.error &&
     list.status === "ready" &&
-    choices.selectable.length > 0;
+    !choices.pending &&
+    choices.complete &&
+    ((status !== "idle" && status !== "loading") || readAt !== undefined) &&
+    agents.length > 0;
   useLayoutEffect(() => {
-    const element = document.querySelector("[data-agent-ask]");
-    setAnchor(
-      ready && element?.getAttribute("data-agent-ask") === scope
-        ? element
-        : null,
-    );
+    if (!ready || !scope) {
+      setAnchor(null);
+      return;
+    }
+    const sync = () => {
+      const element = document.querySelector("[data-agent-ask]");
+      setAnchor(
+        element?.getAttribute("data-agent-ask") === scope &&
+          element.getAttribute("aria-expanded") !== "true"
+          ? element
+          : null,
+      );
+    };
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributeFilter: ["data-agent-ask", "aria-expanded"],
+    });
+    return () => observer.disconnect();
   }, [ready, scope]);
-  const turn = useTourTurn(
-    tours,
-    pinnedAgentsTourKey,
-    !!anchor && !!ready && !replay,
-  );
-  if ((!turn && !replay) || !anchor || !ready || !tours) return null;
+  const turn = useTourTurn(tours, pinnedAgentsTourKey, !!anchor && ready);
+  if (!turn || !anchor || !ready || !tours) return null;
   const bestie =
     registeredPages.snapshot().some((page) => page.key === BESTIE_PAGE) &&
     !choices.archives.archived.includes(saved.agent ?? "") &&
     !!bestieChat(list.channels, viewer, saved.agent);
   return (
     <PinnedAgentsTour
-      key={`${scope}:${replay}`}
+      key={scope}
       anchor={anchor}
       tours={tours}
       bestie={bestie}
       session={session}
-      agents={choices.selectable}
-      onDismiss={() => setReplayScope(undefined)}
+      agents={agents}
     />
   );
 }

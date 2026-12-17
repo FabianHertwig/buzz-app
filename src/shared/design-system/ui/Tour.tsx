@@ -160,6 +160,41 @@ export function Tour({
     }
     onDismiss("dismissed");
   };
+  const header = (
+    <>
+      <span className="buzz-tour-close">
+        {/* Over the backdrop video, Close takes the glass used over media
+                so it reads on any frame. */}
+        <IconButton
+          aria-label="Close"
+          icon={<XIcon />}
+          variant={backdrop && page.visual != null ? "media" : "ghost"}
+          size="xs"
+          onClick={() => onDismiss("dismissed")}
+        />
+      </span>
+      {/* The page change is announced through the title and step count.
+              The question takes focus instead, which reads it once. */}
+      <div
+        ref={(node) => {
+          heading.current = node;
+          if (choice) forward(node);
+        }}
+        className="buzz-tour-copy"
+        data-tour-drag-handle=""
+        aria-live={choice || page.content != null ? "off" : "polite"}
+        tabIndex={choice || page.content != null ? -1 : undefined}
+      >
+        <PopoverTitle>{page.title}</PopoverTitle>
+        {page.description != null && (
+          <PopoverDescription>{page.description}</PopoverDescription>
+        )}
+        <span className="sr-only">
+          Step {index + 1} of {pages.length}
+        </span>
+      </div>
+    </>
+  );
   return (
     <PopoverRoot open={open} onOpenChange={change}>
       <PopoverPopup
@@ -202,6 +237,9 @@ export function Tour({
           <span id={labelId} className="sr-only">
             {label}
           </span>
+          {layout === "overview" && (
+            <div className="buzz-tour-header">{header}</div>
+          )}
           <div className="buzz-tour-content">
             {page.visual != null && (
               <div
@@ -232,37 +270,7 @@ export function Tour({
                 </div>
               </div>
             )}
-            <span className="buzz-tour-close">
-              {/* Over the backdrop video, Close takes the glass used over media
-                so it reads on any frame. */}
-              <IconButton
-                aria-label="Close"
-                icon={<XIcon />}
-                variant={backdrop && page.visual != null ? "media" : "ghost"}
-                size="xs"
-                onClick={() => onDismiss("dismissed")}
-              />
-            </span>
-            {/* The page change is announced through the title and step count.
-              The question takes focus instead, which reads it once. */}
-            <div
-              ref={(node) => {
-                heading.current = node;
-                if (choice) forward(node);
-              }}
-              className="buzz-tour-copy"
-              data-tour-drag-handle=""
-              aria-live={choice || page.content != null ? "off" : "polite"}
-              tabIndex={choice || page.content != null ? -1 : undefined}
-            >
-              <PopoverTitle>{page.title}</PopoverTitle>
-              {page.description != null && (
-                <PopoverDescription>{page.description}</PopoverDescription>
-              )}
-              <span className="sr-only">
-                Step {index + 1} of {pages.length}
-              </span>
-            </div>
+            {layout !== "overview" && header}
             {page.content}
           </div>
           {/* A choice is the last page's answer, not a step, so it sits with

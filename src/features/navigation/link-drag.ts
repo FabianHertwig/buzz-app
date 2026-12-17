@@ -1,3 +1,4 @@
+import { safeLinkUrl } from "../relay/message-content";
 import { entityHref } from "../repos/routes";
 import { parseBuzzLink } from "./buzz-links";
 
@@ -29,6 +30,7 @@ export function readLinkDrag(data: DataTransfer) {
 
 export function canonicalDroppedLink(link: string) {
   if (/[\s\p{Cc}\p{Cf}]/u.test(link)) return;
+  if (/^https?:\/\//i.test(link)) return safeLinkUrl(link);
   const target = parseBuzzLink(link);
   if (target?.format === "entity") return entityHref(target.route);
   if (target?.format !== "legacy") return;

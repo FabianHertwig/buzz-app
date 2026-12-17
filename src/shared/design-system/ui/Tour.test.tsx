@@ -89,3 +89,44 @@ test("arrow keys page while focus is inside the tour", async () => {
   await user.keyboard("{ArrowLeft}");
   expect(screen.getByText("First idea")).toBeInTheDocument();
 });
+
+test("overview pages hand focus to the title and leave arrow keys to form controls", async () => {
+  const anchor = document.createElement("button");
+  document.body.append(anchor);
+  const user = userEvent.setup();
+  render(
+    <Tour
+      open
+      label="Overview"
+      layout="overview"
+      anchor={anchor}
+      onDismiss={vi.fn()}
+      pages={[
+        {
+          id: "intro",
+          title: "Welcome",
+          forwardLabel: "Choose items",
+          content: <p>Introduction</p>,
+        },
+        { id: "items", title: "Items", content: <input aria-label="Filter" /> },
+      ]}
+    />,
+  );
+  const popup = screen.getByRole("dialog", { name: "Overview" });
+  const capture = vi.fn();
+  Object.defineProperty(popup, "setPointerCapture", { value: capture });
+  await user.click(screen.getByText("Introduction"));
+  expect(capture).not.toHaveBeenCalled();
+  await user.click(screen.getByText("Welcome"));
+  expect(capture).toHaveBeenCalledOnce();
+  await user.click(screen.getByRole("button", { name: "Choose items" }));
+  expect(
+    screen.getByText("Items").closest("[data-tour-drag-handle]"),
+  ).toHaveFocus();
+  const field = screen.getByRole("textbox");
+  await user.click(field);
+  await user.keyboard("{ArrowLeft}");
+  expect(field).toHaveFocus();
+  expect(screen.getByText("Items")).toBeVisible();
+  anchor.remove();
+});
