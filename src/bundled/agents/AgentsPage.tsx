@@ -82,6 +82,7 @@ import type {
   Agent,
   Agents,
   FoundAgents,
+  NewAgent,
   RegisteredAgentType,
   Team,
   TeamPort,
@@ -92,7 +93,7 @@ import {
   readSnapshot,
   type SnapshotDefinition,
 } from "../../features/agents/agent-share";
-import { rememberFirstAgent } from "../bestie/FirstAgentWelcome";
+import { createWithFirstAgentWelcome } from "../../features/agents/first-creation";
 import { useDefaultAgent } from "../../features/solo/default-agent";
 import { useBestieChoice } from "./BestieChoice";
 import type { RelayData } from "../../features/relay/service";
@@ -247,9 +248,7 @@ export function AgentsPage({
     sharedTrigger.current?.focus();
   };
   const [selectedKey, setSelectedKey] = useState<string>();
-  const [creating, setCreating] = useState<{
-    welcomeScope: string | undefined;
-  }>();
+  const [creating, setCreating] = useState(false);
   // Which import the dialog shows follows the menu it was opened from.
   const [flow, setFlow] = useState<"import" | "import-team">();
   // A team being edited by its id, or "new" for one being made.
@@ -299,24 +298,8 @@ export function AgentsPage({
     discoveryIncomplete ||
     legacy.teams.length + teamsToJoin(snapshot.teams, joinable).length > 0;
   const firstAgent = snapshot.status === "ready" && !snapshot.agents.length;
-  function openCreate() {
-    // Creation updates the inventory before the dialog reports success.
-    const choices =
-      connection.status === "ready"
-        ? connection.session.agentChoices.snapshot()
-        : undefined;
-    setCreating({
-      welcomeScope:
-        firstAgent &&
-        choices?.complete &&
-        !choices.pending &&
-        !choices.error &&
-        !choices.identities.length &&
-        !choices.archives.error &&
-        ["ready", "unavailable"].includes(choices.archives.status)
-          ? connection.scope
-          : undefined,
-    });
+  function createAgent(input: NewAgent) {
+    return createWithFirstAgentWelcome(agents, relay, connection, input);
   }
   const [localProviderKey, setLocalProviderKey] = useState<string>();
   const routed = !!navigation && !!navigator;
@@ -618,7 +601,7 @@ export function AgentsPage({
       <MenuPopup anchor={newAgentButton} align="end">
         <MenuItem
           disabled={snapshot.status !== "ready" || !types.length}
-          onClick={openCreate}
+          onClick={() => setCreating(true)}
         >
           <PlusIcon size={16} aria-hidden="true" /> Create a new agent
         </MenuItem>
@@ -659,7 +642,7 @@ export function AgentsPage({
         label="Create your first agent"
         secondary={canImport}
         disabled={snapshot.status !== "ready" || !types.length}
-        onClick={openCreate}
+        onClick={() => setCreating(true)}
       />
       <NewAgentTile
         label="Explore the marketplace"
@@ -1159,11 +1142,10 @@ export function AgentsPage({
           community={
             connection.status === "ready" ? connection.origin : undefined
           }
-          onClose={() => setCreating(undefined)}
+          onCreate={createAgent}
+          onClose={() => setCreating(false)}
           onCreated={(agent) => {
-            if (creating.welcomeScope)
-              rememberFirstAgent(creating.welcomeScope, agent.pubkey);
-            setCreating(undefined);
+            setCreating(false);
             changeTab("yours");
             build(agent.pubkey);
           }}
@@ -1179,6 +1161,7 @@ export function AgentsPage({
           community={
             connection.status === "ready" ? connection.origin : undefined
           }
+          onCreate={createAgent}
           onClose={closeCard}
           onCreated={(agent) => {
             closeCard();

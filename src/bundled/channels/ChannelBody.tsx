@@ -1,4 +1,4 @@
-import { useFirstAgentIntroduction } from "../bestie/FirstAgentWelcome";
+import { useFirstAgentIntroduction } from "../../features/agents/FirstAgentWelcome";
 import {
   memo,
   type ReactNode,
@@ -74,9 +74,14 @@ export const ChannelBody = memo(function ChannelBody({
     session: queries,
     scope,
     channelId,
+    conversationKind,
     ownSoloConversation: solo,
   } = useConversation();
-  const welcome = useFirstAgentIntroduction(queries, scope, channelId);
+  const welcome = useFirstAgentIntroduction(
+    queries,
+    scope,
+    conversationKind === "dm" && intro == null ? channelId : undefined,
+  );
   // ChannelWorkspace already keys this lifetime by viewer/scope/generation.
   const continuityKey = useId();
   const window = useChannelWindow(queries.channels, channelId);

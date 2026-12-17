@@ -19,11 +19,8 @@ import type { RelayData } from "../../features/relay/service";
 import { Button } from "../../shared/design-system/ui/Button";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import { SharedImportDialog } from "./AgentBrowse";
-import {
-  AgentCardBackdrop,
-  AgentPortrait,
-  useAgentPortraitSource,
-} from "./AgentCard";
+import { useAgentPortraitSource } from "../../features/agents/use-agent-portrait-source";
+import { AgentCardBackdrop, AgentPortrait } from "./AgentCard";
 import cardStyles from "./AgentCard.module.css";
 import styles from "./AgentCardAttachment.module.css";
 import { agentTarget } from "./routes";

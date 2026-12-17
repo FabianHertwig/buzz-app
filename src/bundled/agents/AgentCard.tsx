@@ -1,27 +1,15 @@
 // An agent as a card: its portrait large, its name, and one line about it.
 // Pack avatars play their animation; any other picture shows still.
 import type { ComponentProps, ReactNode } from "react";
-import { agentAvatars } from "../../features/agents/avatar-packs";
+import { useAgentPortraitSource } from "../../features/agents/use-agent-portrait-source";
 import { StarFilledIcon } from "../../shared/design-system/icons";
 import { SurfaceButton } from "../../shared/design-system/ui/SurfaceButton";
-import { useAvatarPreview } from "../../features/profiles/use-avatar-preview";
 import { ProfileBackdrop } from "../../features/profiles/ProfileBackdrop";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import styles from "./AgentCard.module.css";
 import { PackedAgentAvatar } from "./PackedAgentAvatar";
 
 type Portrayed = Readonly<{ name: string; picture?: string | undefined }>;
-
-/** Static artwork shares the portrait's pack lookup and protected media path. */
-export function useAgentPortraitSource(agent: Portrayed, community?: string) {
-  const pack = agentAvatars.find((avatar) => avatar.url === agent.picture);
-  const src = useAvatarPreview(
-    pack ? "" : (agent.picture ?? ""),
-    community,
-    "small",
-  );
-  return { pack, src: pack?.preview ?? src };
-}
 
 /** An agent's picture: a pack avatar animates, any other shows through its
  * community's media access. */
@@ -54,13 +42,7 @@ export function AgentCardBackdrop({
   agent: Portrayed;
   community?: string | undefined;
 }) {
-  const pack = agentAvatars.find((avatar) => avatar.url === agent.picture);
-  const src = useAvatarPreview(
-    pack ? "" : (agent.picture ?? ""),
-    community,
-    "small",
-  );
-  const backdrop = pack?.preview ?? src;
+  const { src: backdrop } = useAgentPortraitSource(agent, community);
   if (!backdrop) return null;
   return (
     <>
