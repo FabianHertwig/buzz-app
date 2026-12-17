@@ -23,8 +23,9 @@ import {
   nativeBuilderlab,
   sessionTarget,
   signInAgain,
+  type BuilderlabSession,
 } from "./session";
-import { createAgentClient } from "./agents/client";
+import { createAgentClient, type AgentClient } from "./agents/client";
 import { createHostedTools } from "./agents/hosted-tools";
 import { startTurnStatusRecovery } from "./agents/turn-status";
 import { RemoteAgents } from "./agents/RemoteAgents";
@@ -217,7 +218,18 @@ export const apply: PluginModule["apply"] = (ctx) => {
         </div>
       );
     };
-    const hostedTools = createHostedTools(agents);
+    // `agents` follows the community in view. A hosted call and its messages
+    // belong to the agent's community, so each uses that community's sign-in.
+    const toolClients = new WeakMap<BuilderlabSession, AgentClient>();
+    const hostedTools = createHostedTools((community) => {
+      const pinned = sessions ? sessions.forCommunity(community) : session;
+      let client = toolClients.get(pinned);
+      if (!client) {
+        client = createAgentClient(pinned, undefined, linkOutcomes);
+        toolClients.set(pinned, client);
+      }
+      return client;
+    });
     ctx.agents.register({
       ...builderlabType(
         agents,

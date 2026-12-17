@@ -48,16 +48,43 @@ function sleep(ms: number, signal: AbortSignal) {
   });
 }
 
+type ToolClient = Pick<
+  AgentClient,
+  "claimToolCall" | "settleToolCall" | "publishToolMessage"
+>;
+
 /** Runs hosted agents' plugin tool calls in this app: Beekeeper holds each
  * call until the signed-in owner's app claims it, the host runs the tool as
- * the agent, and the result goes back under the claim's lease. */
-export function createHostedTools(client: AgentClient) {
+ * the agent, and the result goes back under the claim's lease.
+ *
+ * `clientFor` gives the client of a community's own sign-in server. The host
+ * also posts for communities that are not in view, and a message must never
+ * go to the server of the one that is. */
+export function createHostedTools(
+  clientFor: (community: string) => ToolClient,
+) {
   // Beekeeper decides which tools its agents may call and names one in each
   // claim, so the names the host checks are the ones claims have carried.
   const names: string[] = [];
   const remote: NonNullable<RemoteAgentType["tools"]> = {
     names,
-    publish: ({ signal, ...input }) => client.publishToolMessage(input, signal),
+    async publish({ signal, ...input }) {
+      // Resolved once: a retry must not move to another server.
+      const client = clientFor(input.community);
+      const until = Date.now() + CALL_DEADLINE_MS;
+      for (let delay = 1000; ; delay = Math.min(delay * 2, 8000)) {
+        try {
+          return await client.publishToolMessage(input, signal);
+        } catch (error) {
+          signal.throwIfAborted();
+          // An unconfirmed post may be up already. Failing now would let the
+          // agent send it again as a new call; the same operation posts once.
+          if (!isRetryableAgentRead(error) || Date.now() + delay >= until)
+            throw error;
+        }
+        await sleep(delay, signal);
+      }
+    },
   };
 
   function start({
@@ -127,6 +154,7 @@ export function createHostedTools(client: AgentClient) {
       result: Readonly<{ text: string; isError: boolean }>,
       signal: AbortSignal,
     ) {
+      const client = clientFor(agent.relay);
       for (let delay = 1000; ; delay = Math.min(delay * 2, 8000)) {
         const { claim } = state;
         try {
@@ -213,6 +241,7 @@ export function createHostedTools(client: AgentClient) {
 
     async function claim(agent: Agent, active: NonNullable<typeof scope>) {
       const { signal } = active;
+      const client = clientFor(agent.relay);
       let claimId = crypto.randomUUID();
       let delay = IDLE_MS;
       try {

@@ -775,6 +775,134 @@ it("offers the selected community's own server sign-in for its communities", asy
   }
 });
 
+it("sends a hosted agent's message to its own community's server, whichever community is in view", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ error: "missing" }, { status: 404 })),
+  );
+  const viewer = "01".repeat(32);
+  native.invoke.mockImplementation(async (command) => {
+    if (command === "nsec_backup_session" || command === "nsec_backup_retry")
+      return;
+    if (command === "identity_restore") return viewer;
+    throw new Error(`Unexpected command ${command}`);
+  });
+  const agent = "ab".repeat(32);
+  const build = fiBuild(async (url, body) => {
+    let result: unknown;
+    if (url.endsWith("/me"))
+      result = {
+        subject: "account",
+        expires_at: "2030",
+        capabilities: { can_use_remote_agents: true },
+      };
+    else if (url.endsWith("/list-agents")) result = { status: 1, agents: [] };
+    else if (url.endsWith("/v1/buzz/known-communities/list"))
+      result = { communities: [] };
+    else if (url.endsWith("/nostr-identities/current"))
+      result = { identity: { pubkey_hex: viewer } };
+    else if (url.endsWith("/publish-hosted-review-callback"))
+      result = {
+        status: "confirmed",
+        event: { ...JSON.parse(body).event, id: "posted", pubkey: agent },
+      };
+    else if (url.endsWith("/claim-hosted-review-call"))
+      result = { claim: null };
+    else throw new Error(`Unexpected request ${url}`);
+    return reply(result);
+  });
+  const peer = federatedFixture("peer");
+  const authority = peer.service.snapshot().authority;
+  if (!authority) throw new Error("Missing fixture authority");
+  peer.publish({
+    status: "signed-in",
+    revision: "peer:1",
+    authority: {
+      ...authority,
+      id: "peer",
+      identityOrigin: "https://peer.example",
+      communityHosts: ["*.peer.example"],
+    },
+  });
+  build.publish({ status: "signed-in", revision: "build:1" });
+  const root = new Context();
+  const runtime = new PluginRuntime(root, fiPlugin);
+  new HostService(root);
+  provideApps(root);
+  new SettingsCardsService(root);
+  new DecisionsService(root, localStorage);
+  new SpeechService(root, localStorage);
+  const community = communityFixture(null);
+  let selected = "wss://team.peer.example";
+  root.provide("relay", {
+    ...community.relay,
+    selected: () => selected,
+  } as never);
+  root.provide("navigation", { open: vi.fn() } as never);
+  root.provide("federatedIdentity", {
+    ...build.service,
+    forCommunity: (origin: string) =>
+      origin === "wss://team.peer.example" ? peer.service : build.service,
+  });
+  provideKnownCommunities(root, community.viewer);
+  const agents = provideAgents(root, community);
+  try {
+    runtime.reconcile([
+      {
+        manifest: { ...manifest, apiVersion: 1 },
+        source: "bundled",
+        revision: "bundled",
+        enabled: true,
+        previous: null,
+        reloadable: false,
+        error: null,
+      },
+    ]);
+    await waitFor(() => expect(agents.types()).toHaveLength(1));
+    const tools = agents.types()[0]?.remote?.tools;
+    if (!tools) throw new Error("Missing hosted tools");
+    const event = { kind: 9, content: "Done", tags: [["h", "channel-1"]] };
+    // The host's queue also posts for a community that is not in view.
+    const post = (relay: string, operation: string) =>
+      tools.publish({
+        pubkey: agent,
+        community: relay,
+        operation,
+        event,
+        signal: new AbortController().signal,
+      });
+    const sent = () =>
+      build
+        .forwarded()
+        .filter(({ url }) => url.endsWith("/publish-hosted-review-callback"))
+        .map((input) => ({
+          // Native picks the sign-in server by the community a call names.
+          server: (input as { relay?: string }).relay ?? "build",
+          community: JSON.parse(input.body).community,
+        }));
+    await post("wss://home.example", "message:1");
+    await post("wss://team.peer.example", "message:2");
+    selected = "wss://home.example";
+    await post("wss://team.peer.example", "message:3");
+    expect(sent()).toEqual([
+      { server: "build", community: "https://home.example" },
+      {
+        server: "wss://team.peer.example",
+        community: "https://team.peer.example",
+      },
+      {
+        server: "wss://team.peer.example",
+        community: "https://team.peer.example",
+      },
+    ]);
+  } finally {
+    cleanup();
+    await runtime.dispose();
+    await root.fiber.dispose();
+    await community.dispose();
+  }
+});
+
 it("signs in through the native NIP-FI session in an FI build, with no OAuth or token in the renderer", async () => {
   vi.stubEnv("VITE_BUZZ_FEDERATED_IDENTITY", "1");
   vi.stubEnv("VITE_BUZZ_LIVE", "0");

@@ -103,7 +103,11 @@ tool again under the same id, so its posts keep their operations. A tool's
 message is
 signed and posted by Beekeeper under an operation id: asked again with the
 same one, Beekeeper answers the first signed event, also after the call's
-lease ended. Beekeeper names the tools its agents may call; the tool's plugin
+lease ended. While Beekeeper has not confirmed a post, the plugin asks again
+with the same operation, for up to two minutes, instead of failing the tool.
+Claims, results and messages go to the sign-in server of the agent's own
+community, not the one in view: Agents also posts queued messages for
+communities that are connected but not selected. Beekeeper names the tools its agents may call; the tool's plugin
 must also allow hosted agents. The app asks for calls only while signed in
 with a connected community, for the first two minutes and then while one of
 the agent's turns is in view. A server without these routes is not asked

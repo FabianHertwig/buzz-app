@@ -53,10 +53,13 @@ async function fixture() {
   );
   const settleToolCall = vi.fn<AgentClient["settleToolCall"]>(async () => true);
   const callHostedTool = vi.fn<Agents["callHostedTool"]>(async () => "done");
-  const tools = createHostedTools({
+  const publishToolMessage = vi.fn<AgentClient["publishToolMessage"]>();
+  const clientFor = vi.fn((_community: string) => ({
     claimToolCall,
     settleToolCall,
-  } as unknown as AgentClient);
+    publishToolMessage,
+  }));
+  const tools = createHostedTools(clientFor);
   const connect = () => ({
     agentActivity: {
       snapshot: () => ({ turns: [] }),
@@ -93,8 +96,10 @@ async function fixture() {
     session,
     start,
     reconnect,
+    clientFor,
     claimToolCall,
     settleToolCall,
+    publishToolMessage,
     callHostedTool,
   };
 }
@@ -236,4 +241,50 @@ it("cuts a result that is over the provider's limit", async () => {
   expect(new TextEncoder().encode(text).length).toBeLessThanOrEqual(32 * 1024);
   expect(text).toMatch(/^é+\n\[Result cut: it was over 32 KiB\.\]$/);
   stop();
+});
+
+it("asks again for an unconfirmed message with the same operation until it is confirmed", async () => {
+  const h = await fixture();
+  const input = {
+    pubkey: agent.pubkey,
+    community: agent.relay,
+    operation: "call-1:0",
+    event: { kind: 9, content: "Done", tags: [] },
+  };
+  const posted = { ...input.event, id: "posted", pubkey: agent.pubkey };
+  h.publishToolMessage
+    .mockRejectedValueOnce(Object.assign(new Error("pending"), { status: 503 }))
+    .mockRejectedValueOnce(Object.assign(new Error("pending"), { status: 503 }))
+    .mockResolvedValueOnce(posted as never);
+  const stop = new AbortController();
+  const result = h.tools.remote.publish({ ...input, signal: stop.signal });
+  await vi.advanceTimersByTimeAsync(3000);
+  await expect(result).resolves.toBe(posted);
+  expect(h.publishToolMessage.mock.calls.map(([sent]) => sent)).toEqual([
+    input,
+    input,
+    input,
+  ]);
+  // Every attempt went to the server of the message's community.
+  expect(h.clientFor.mock.calls).toEqual([[agent.relay]]);
+
+  // A refusal is final, and a stopped call stops asking.
+  h.publishToolMessage.mockReset();
+  h.publishToolMessage.mockRejectedValueOnce(
+    Object.assign(new Error("Not allowed"), { status: 403 }),
+  );
+  await expect(
+    h.tools.remote.publish({ ...input, signal: stop.signal }),
+  ).rejects.toThrow("Not allowed");
+  h.publishToolMessage.mockRejectedValue(
+    Object.assign(new Error("pending"), { status: 503 }),
+  );
+  const stopped = h.tools.remote.publish({ ...input, signal: stop.signal });
+  stopped.catch(() => {});
+  await vi.advanceTimersByTimeAsync(1000);
+  stop.abort(new DOMException("stopped", "AbortError"));
+  await expect(stopped).rejects.toThrow("stopped");
+  const asked = h.publishToolMessage.mock.calls.length;
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(h.publishToolMessage).toHaveBeenCalledTimes(asked);
 });
