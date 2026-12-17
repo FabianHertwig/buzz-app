@@ -208,9 +208,9 @@ export function AttachmentImage({
       <MediaContextMenu
         kind="image"
         url={attachment.url}
-        source={source}
+        source={failed ? undefined : source}
         name={attachment.name}
-        onView={viewImage}
+        onView={failed ? undefined : viewImage}
       >
         {/* A failure keeps this frame, its preview and its request in place.
             Without href or a click listener it is no link, so its Retry is not
@@ -252,7 +252,7 @@ export function AttachmentImage({
                 onFailed={pixels === source ? undefined : previewFailed}
                 thumbnail={thumbnail}
                 blurhash={attachment.blurhash}
-                paused={failed && load === "failed"}
+                paused={!decodedDimensions && load === "failed"}
                 onDecoded={onDecoded}
               />
             )}

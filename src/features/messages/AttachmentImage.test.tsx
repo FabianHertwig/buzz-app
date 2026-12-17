@@ -12,6 +12,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createMediaPreparation } from "../relay/media";
 import type { RelaySession } from "../relay/session";
 import { AttachmentImage } from "./AttachmentImage";
+import { ImageReviewStage } from "./ImageReviewStage";
 import { imageDimensions, rememberImageDimensions } from "./image-dimensions";
 
 const source = "https://image.test/one.png";
@@ -24,6 +25,7 @@ afterEach(() => {
   // Decoded originals are retained module-wide until session media disposal.
   createMediaPreparation().dispose();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 function mount(
@@ -441,6 +443,60 @@ it("a failed frame drops the click trap and role that would expose it as a link"
   expect(frame.onclick).toBeTypeOf("function");
 });
 
+it.each(["pointer", "keyboard"])(
+  "withholds failed image actions from the %s context menu until recovery",
+  async (input) => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const user = userEvent.setup();
+    const url = "https://example.org/media/photo.png";
+    const source = `/api/relay/media?url=${encodeURIComponent(url)}`;
+    const view = render(
+      <AttachmentImage
+        attachment={{ url, kind: "image", dimensions }}
+        source={source}
+        onOpenReview={() => {}}
+      />,
+    );
+    const open = async (target: HTMLElement) => {
+      if (input === "pointer") fireEvent.contextMenu(target);
+      else {
+        target.focus();
+        await user.keyboard("{Shift>}{F10}{/Shift}");
+      }
+    };
+    await open(view.getByRole("link"));
+    expect(
+      await screen.findByRole("menuitem", { name: "Open image" }),
+    ).toBeVisible();
+
+    // Failure retires an already-open menu as well as future activations.
+    fireEvent.error(original(view));
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    const retry = view.getByRole("button", { name: "Retry image" });
+    await open(retry);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+
+    fireEvent.click(retry);
+    await decode(view).release();
+    await open(view.getByRole("link"));
+    expect(
+      await screen.findByRole("menuitem", { name: "Open image" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("menuitem", { name: "Copy image" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("menuitem", { name: "Download image" }),
+    ).toHaveAttribute("href", source);
+  },
+);
+
 it("a focused image that fails hands focus to its Retry", () => {
   const view = render(
     <AttachmentImage
@@ -524,8 +580,13 @@ it.each([
   },
 );
 
-it("keeps the +N tile as the gallery link, and a new source after a failure loads normally", () => {
-  const attachment = { url: source, kind: "image" as const, dimensions };
+it("keeps the +N gallery link and recovers its pixels when the viewer retries", async () => {
+  const attachment = {
+    url: source,
+    kind: "image" as const,
+    dimensions,
+    blurhash,
+  };
   const overflow = render(
     <AttachmentImage
       attachment={attachment}
@@ -533,11 +594,39 @@ it("keeps the +N tile as the gallery link, and a new source after a failure load
       overlayCount={3}
     />,
   );
-  fireEvent.error(original(overflow));
-  expect(overflow.getByRole("link")).toHaveTextContent("+3");
+  const tile = original(overflow);
+  const link = overflow.getByRole("link");
+  const preview = overflow.container.querySelector("canvas");
+  fireEvent.error(tile);
+  expect(link).toHaveTextContent("+3");
+  expect(link).toHaveAttribute("href", source);
   expect(overflow.queryByRole("status")).not.toBeInTheDocument();
-  overflow.unmount();
+  expect(tile).not.toHaveAttribute("src");
 
+  const viewer = render(
+    <ImageReviewStage
+      attachments={[attachment]}
+      selectedUrl={source}
+      media={() => source}
+      select={() => {}}
+      onOpenLink={() => false}
+    />,
+  );
+  fireEvent.click(viewer.getByRole("button", { name: "Retry image" }));
+  expect(original(overflow)).toBe(tile);
+  expect(tile).toHaveAttribute("src", source);
+  expect(overflow.getByRole("link", { name: "Open image attachment" })).toBe(
+    link,
+  );
+  await decode(overflow).release();
+  fireEvent.load(viewer.getByRole("img"));
+  expect(link).toHaveAttribute("data-image-ready");
+  expect(overflow.container.querySelector("canvas")).toBeNull();
+  expect(preview).not.toBeInTheDocument();
+});
+
+it("a new source after a failure loads normally", () => {
+  const attachment = { url: source, kind: "image" as const, dimensions };
   const view = render(
     <AttachmentImage attachment={attachment} source={source} />,
   );
