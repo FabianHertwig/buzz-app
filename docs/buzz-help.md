@@ -279,6 +279,9 @@ if that desktop app is up and running.
   handles; if one cannot be resolved, that send keeps the draft for you to check.
   Copies from other apps that contain handles inside code, quotes or links may
   keep all handles literal. Use Paste as plain text to keep all pasted handles literal.
+  Editing a sent message to mention another channel member shows it as a new
+  mention in their Activity; mentions already in the message don't count again.
+  Someone outside the channel stays a plain profile link.
 - **Pasted tables.** A table of up to 1,000 cells copied on its own from a web
   page, spreadsheet or chat app pastes as a Markdown table, keeping bold,
   italics, code and links. Its header cells are bold. Larger tables, and Paste

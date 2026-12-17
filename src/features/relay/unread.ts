@@ -999,6 +999,15 @@ export function createUnread({
   const byChannel = new Map<string, Evidence[]>();
   const byId = new Map<string, Evidence>();
   const tombstones = new Set<string>();
+  // Messages whose author's edit newly mentions the viewer, by message: the
+  // first such edit's time. That mention is new attention, so the message's
+  // own read marks and unread decision use this time, not the message's.
+  const mentionedAt = new Map<string, number>();
+  /** When a message's own read marks must reach to read it. */
+  function readTime(event: RelayEvent) {
+    indexEvidence();
+    return mentionedAt.get(event.id) ?? event.created_at;
+  }
   // Ids named by an `e` tag of any retained or fetched event: a deletion, edit
   // or reply that arrived before its target. Built with the index.
   const referenced = new Set<string>();
@@ -1117,7 +1126,7 @@ export function createUnread({
       rootId: parentId ? rootId : undefined,
       parentId,
       threadRootId: reference?.rootId,
-      mentioned: mentionsViewer(event),
+      mentioned: mentionsViewer(event) || mentionedAt.has(event.id),
       broadcast: event.tags.some(
         ([name, value]) => name === "broadcast" && value === "1",
       ),
@@ -1159,6 +1168,7 @@ export function createUnread({
     byChannel.clear();
     byId.clear();
     tombstones.clear();
+    mentionedAt.clear();
     referenced.clear();
     own.clear();
     joined.clear();
@@ -1179,6 +1189,28 @@ export function createUnread({
         )
           tombstones.add(target.id);
       }
+    }
+    for (const edit of events.values()) {
+      if (
+        edit.kind !== 40003 ||
+        tombstones.has(edit.id) ||
+        !mentionsViewer(edit)
+      )
+        continue;
+      const target = events.get(
+        edit.tags.find(([name]) => name === "e")?.[1] ?? "",
+      );
+      if (
+        target &&
+        contentKind(target) &&
+        channelOf(target) === channelOf(edit) &&
+        !mentionsViewer(target) &&
+        messageAuthor(target, signingAuthority) === edit.pubkey
+      )
+        mentionedAt.set(
+          target.id,
+          Math.min(mentionedAt.get(target.id) ?? Infinity, edit.created_at),
+        );
     }
     pruneRoots();
     for (const event of events.values())
@@ -1398,7 +1430,7 @@ export function createUnread({
       seen,
       reads.floor(),
     );
-    return event.created_at > caughtUp || !!forced;
+    return readTime(event) > caughtUp || !!forced;
   }
   /** Through when the channel's row has seen this entry; seeing reads nothing.
    * Ordinary messages go by the channel's `seen:` cut. Attention goes only by
@@ -1492,7 +1524,7 @@ export function createUnread({
     return (
       type !== undefined &&
       timeline(entry, type === "dm") &&
-      (frontier(`activity:${entry.channelId}`) ?? -1) >= entry.event.created_at
+      (frontier(`activity:${entry.channelId}`) ?? -1) >= readTime(entry.event)
     );
   }
   /** A mark is redundant when a broader mark already reads all it reads.
@@ -1545,7 +1577,7 @@ export function createUnread({
         if (!found) return undefined;
         const { id: channel, entry } = found;
         return (
-          by(channel, entry?.event.created_at ?? through) ??
+          by(channel, entry ? readTime(entry.event) : through) ??
           (entry && caughtUp(entry, frontier)
             ? `activity:${entry.channelId}`
             : undefined)
@@ -1646,7 +1678,7 @@ export function createUnread({
           ? (state.frontiers[`activity:${channelId}`] ?? -1)
           : -1,
         reads.floor(),
-      ) >= event.created_at;
+      ) >= readTime(event);
     return Object.freeze({
       status: kind
         ? "eligible"
@@ -1984,7 +2016,7 @@ export function createUnread({
               messageId: event.id,
               authorId: relayedAuthor(event) ?? event.pubkey,
               workflowOwnerId: workflowOwner(event, workflowAuthority),
-              createdAt: event.created_at,
+              createdAt: readTime(event),
               preview: previewOf(event),
             }),
           );
@@ -2521,7 +2553,11 @@ export function createUnread({
               previewMentions: shownRow
                 ? rowPreviewMentions(shownRow)
                 : noMentions,
-              createdAt: shown.created_at,
+              // A mention an edit added is as new as that edit.
+              createdAt: Math.max(
+                shown.created_at,
+                ...entries.map((entry) => readTime(entry.event)),
+              ),
               ...(more.length
                 ? {
                     moreUnread: Object.freeze({
@@ -3754,9 +3790,10 @@ export function createUnread({
         row.event.pubkey !== viewer &&
         relevant(row, true) &&
         afterFrontier(row, state, true)
-          ? Math.min(cut, row.event.created_at - 1)
+          ? Math.min(cut, readTime(row.event) - 1)
           : cut,
-      rows.reduce((newest, row) => Math.max(newest, row.event.created_at), -1),
+      // A mention an edit added reads only at the edit's time.
+      rows.reduce((newest, row) => Math.max(newest, readTime(row.event)), -1),
     );
   }
   /** The `ids` a DM read covered: verified, and at or before its `cut`. */
@@ -3764,7 +3801,7 @@ export function createUnread({
     return ids.filter((id) => {
       try {
         const target = { kind: "message" as const, channelId, messageId: id };
-        return requireMessage(target, id).created_at <= cut;
+        return readTime(requireMessage(target, id)) <= cut;
       } catch {
         return false;
       }
@@ -3998,7 +4035,7 @@ export function createUnread({
           const reminders = (byChannel.get(channelId) ?? [])
             .filter(
               (row) =>
-                row.event.created_at <= cut &&
+                readTime(row.event) <= cut &&
                 (!rootId ||
                   row.event.id === rootId ||
                   (row.rootId ?? row.threadRootId) === rootId),
@@ -4184,7 +4221,7 @@ export function createUnread({
                 targetKey(target),
                 channelId,
                 threadReference(event) ? root(event) : undefined,
-              ) ?? -1) >= event.created_at
+              ) ?? -1) >= readTime(event)
             ) {
               // Shown: its own local reminder ends with no new read mark.
               if (ends) await ordered.clearLocalUnread(local, [local], current);
@@ -4192,7 +4229,7 @@ export function createUnread({
               read.push(id);
               continue;
             }
-            await ordered.read(local, event.created_at, current, false);
+            await ordered.read(local, readTime(event), current, false);
             if (ends) await ordered.clearLocalUnread(local, [local], current);
             observed.add(id);
             read.push(id);
@@ -4208,7 +4245,7 @@ export function createUnread({
       return serialize(target.channelId, () =>
         reads.read(
           targetKey(target),
-          event.created_at,
+          target.kind === "message" ? readTime(event) : event.created_at,
           () =>
             !closed &&
             generation === epoch &&
@@ -4243,7 +4280,7 @@ export function createUnread({
           serialize(target.channelId, () =>
             reads.read(
               targetKey(target),
-              event.created_at,
+              target.kind === "message" ? readTime(event) : event.created_at,
               () =>
                 !closed &&
                 generation === epoch &&
@@ -4297,7 +4334,7 @@ export function createUnread({
           )
           .map((entry) => ({
             key: `msg:${entry.event.id}`,
-            timestamp: entry.event.created_at,
+            timestamp: readTime(entry.event),
             channelId,
           }));
         // Reading a Solo chat from Activity also ends its whole-chat mark.
@@ -4334,7 +4371,7 @@ export function createUnread({
             .filter((row) => !ownMessage(row))
             .map((row) => ({
               key: `msg:${row.id}`,
-              timestamp: row.created_at,
+              timestamp: readTime(row),
               channelId,
               ...(threadReference(row) && root(row)
                 ? { rootId: root(row) }
@@ -4398,7 +4435,7 @@ export function createUnread({
         event,
       }: (typeof selected)[number]) => ({
         key: `msg:${id}`,
-        timestamp: event.created_at,
+        timestamp: readTime(event),
         channelId,
         ...(threadReference(event) && root(event)
           ? { rootId: root(event) }
@@ -4531,7 +4568,7 @@ export function createUnread({
       return () =>
         serialize(channelId, async () => {
           // The thread's own mark syncs the read; reply marks stay local.
-          const newest = Math.max(-1, ...rows.map((row) => row.created_at));
+          const newest = Math.max(-1, ...rows.map((row) => readTime(row)));
           const result = await reads.readMessages(
             [
               ...(newest < 0
@@ -4539,7 +4576,7 @@ export function createUnread({
                 : [{ key: targetKey(target), timestamp: newest, channelId }]),
               ...rows.map((row) => ({
                 key: `msg:${row.id}`,
-                timestamp: row.created_at,
+                timestamp: readTime(row),
                 channelId,
                 rootId,
               })),
