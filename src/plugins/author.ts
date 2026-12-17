@@ -342,6 +342,8 @@ export type {
   AgentSessions,
   Delivery,
   GatewayHarnessSource,
+  GithubPrAutoFix,
+  GithubPrAutoFixAgents,
   ModelSettings,
   NoteChange,
   PluginNote,

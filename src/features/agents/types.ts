@@ -1803,6 +1803,69 @@ export type ModelSettings = Readonly<{
 /** The calling plugin's note to save in the same revision: `null` removes
  * it, and leaving it out keeps it. */
 export type NoteChange = Readonly<{ note?: PluginNote | null }>;
+/** Who can auto-fix a pull request in a conversation, and who does now. */
+export type GithubPrAutoFixAgents = Readonly<{
+  /** The owner's agents that run on this device and are in the conversation. */
+  candidates: readonly Agent[];
+  /** The agent auto-fixing it in this conversation: a candidate, or one of
+   * the owner's agents here that has since left it, so it can be turned off. */
+  active?: Agent | undefined;
+  /** A candidate that watches it for another job or in another conversation;
+   * turning auto-fix on moves that watch to auto-fix, for good. */
+  other?: Agent | undefined;
+  /** The agent to turn it on with without asking, if there is one. */
+  chosen?: Agent | undefined;
+  /** The `bestie` asked about, when no candidate is in the conversation and
+   * that agent runs here: the caller may offer to add it first. */
+  bestie?: Agent | undefined;
+}>;
+/** Auto-fix of a GitHub pull request: one of the owner's agents here keeps
+ * it green and handles its feedback, woken in a conversation's top level by
+ * the watch github_watch_pr keeps, for an Interest the host writes. The
+ * caller draws the control and decides where it shows; the host owns the
+ * Interest, the watch and the checks before saving. */
+export type GithubPrAutoFix = Readonly<{
+  /** Whether pull request watches run now: a plugin provides
+   * `attention/github-pr`. Without one, a watch saved wakes nobody. */
+  available(): boolean;
+  /** The id of the watch github_watch_pr keeps for the pull request at
+   * `url`, any casing of `https://github.com/owner/repo/pull/N`. Rejects
+   * for anything else. */
+  watchId(url: string): Promise<string>;
+  /** Who can auto-fix the pull request with watch `watchId` in `channel`,
+   * from the agents as `snapshot()` has them now. `members` is the
+   * conversation's roster. `remembered` is the caller's earlier pick of an
+   * agent key, and `bestie` the pubkey of an agent to offer when no
+   * candidate is there; both are only inputs. */
+  agents(
+    input: Readonly<{
+      watchId: string;
+      channel: string;
+      members: readonly string[];
+      remembered?: AgentKey | undefined;
+      bestie?: string | undefined;
+    }>,
+  ): GithubPrAutoFixAgents;
+  /** Whether `agent`'s auto-fix Interest for the watch is paused: `enable`
+   * refuses until the owner resumes it. */
+  paused(agent: Agent, watchId: string): boolean;
+  /** Turns auto-fix on with `agent`, as the caller showed it, in `channel`'s
+   * top level. It replaces that agent's watch of the pull request, and keeps
+   * an auto-fix Interest that is already there. Rejects, with a message to
+   * show, when the agent no longer runs here, an agent's Attention is still
+   * loading, its Attention is off, its auto-fix Interest is paused, another
+   * agent already auto-fixes it there, another turn-on for it there is in
+   * flight, or the watch or Interest changed since `agent` was read. It does
+   * not add the agent to the conversation. */
+  enable(
+    agent: Agent,
+    input: Readonly<{ url: string; label: string; channel: string }>,
+  ): Promise<void>;
+  /** Turns it off for `agent`: removes its watch of the pull request, and
+   * auto-fix's Interest once nothing else uses it. Rejects if either changed
+   * since `agent` was read. */
+  disable(agent: Agent, url: string): Promise<void>;
+}>;
 export type Agents = {
   readonly invocationSubthreads?: true;
   readonly invocationIntentVersion?: 1;
@@ -1857,6 +1920,9 @@ export type Agents = {
   addAttentionSource(
     source: import("./attention-sources").AttentionSource,
   ): void;
+  /** Auto-fix of GitHub pull requests by the owner's agents here.
+   * Feature-detect: older hosts lack it. */
+  readonly githubPrAutoFix?: GithubPrAutoFix;
   /** Active providers, including those contributed by other plugins. */
   attentionProviders(): readonly Readonly<{
     provider: string;

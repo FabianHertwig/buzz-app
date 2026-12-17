@@ -8,12 +8,19 @@ import {
   type AttentionObject,
   type AttentionValue,
 } from "../../features/agents/attention";
-import type { AgentChange } from "../../features/agents/service";
+import {
+  autoFixInterestId,
+  createGithubPrAutoFix,
+  githubPrWatchId as slug,
+} from "../../features/agents/github-pr-auto-fix";
+import type {
+  Agent,
+  AgentChange,
+  AgentsSnapshot,
+} from "../../features/agents/service";
 import type { RelayData } from "../../features/relay/service";
 import { AutoFix } from "./AutoFix";
-import { autoFixInterestId } from "./auto-fix";
 import type { PullChecklist } from "./pull";
-import { slug } from "./watcher";
 
 afterEach(cleanup);
 const url = "https://github.com/example/project/pull/1";
@@ -61,8 +68,12 @@ function harness({
     place,
     attentionEnabled,
     attention: objects(attention),
+    skipped: {},
+  } as unknown as Agent;
+  let snapshot: Pick<AgentsSnapshot, "status" | "agents"> = {
+    status: "ready",
+    agents: [agent],
   };
-  let snapshot = { agents: [agent] };
   const listeners = new Set<() => void>();
   // The service applies an owner's change to the agent's attention.
   const save = vi.fn(async (_key: string, change: AgentChange) => {
@@ -71,7 +82,7 @@ function harness({
       if (value === null) delete next[slug];
       else next[slug] = { slug, value, modifiedAt: 2 };
     agent = { ...agent, attention: next };
-    snapshot = { agents: [agent] };
+    snapshot = { status: "ready", agents: [agent] };
     for (const listener of listeners) listener();
   });
   const agents = {
@@ -80,7 +91,11 @@ function harness({
       listeners.add(listener);
       return () => void listeners.delete(listener);
     },
-    save,
+    githubPrAutoFix: createGithubPrAutoFix({
+      snapshot: () => snapshot,
+      save,
+      attentionProviders: () => [{ provider: "attention/github-pr" }],
+    }),
   } as unknown as Parameters<typeof AutoFix>[0]["agents"];
   render(
     <AutoFix

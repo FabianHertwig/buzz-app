@@ -630,6 +630,7 @@ export function teamPrompt(
 export { fromOwner, mentionAuthority } from "./owner-attestation";
 import { freezeArray } from "../../shared/freeze-array.ts";
 import { clearMcpFailures, type McpList, mcpStatus } from "./mcp-servers";
+import { createGithubPrAutoFix } from "./github-pr-auto-fix";
 
 type Binding = {
   scope: string;
@@ -3045,6 +3046,11 @@ export class AgentsService extends Service implements Agents {
       )?.provider ?? source.key
     );
   }
+  readonly githubPrAutoFix = createGithubPrAutoFix({
+    snapshot: () => this.snapshot(),
+    save: (key, change) => this.save(key, change),
+    attentionProviders: () => this.attentionProviders(),
+  });
   attentionProviders = () =>
     this.attentionSources.snapshot().map((source) => {
       const { description, configExample } = source;

@@ -4,6 +4,10 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { callAttentionTool } from "../../buzz-mcp/attention";
 import type { AttentionSource } from "../../features/agents/attention-sources";
+import {
+  GITHUB_PR_PROVIDER,
+  githubPrWatchId,
+} from "../../features/agents/github-pr-auto-fix";
 import type { GitHubCli } from "./gh";
 import type { Feedback, PullStates } from "./pull-states";
 import {
@@ -65,7 +69,7 @@ function load(): Map<string, Cursor> {
   }
 }
 
-const PROVIDER = "attention/github-pr";
+const PROVIDER = GITHUB_PR_PROVIDER;
 /** Progress kept for a restart. A watch keeps its own in memory, so one that
  * cannot be saved, as when storage is full, still watches. */
 const save = (watches: Map<string, Watch>) => {
@@ -77,20 +81,10 @@ const save = (watches: Map<string, Watch>) => {
 };
 
 /** The id of the watch an agent keeps for the pull request at `url`. */
-export async function slug(url: string) {
-  const hash = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(url),
-  );
-  return `github-${Array.from(new Uint8Array(hash), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  )
-    .join("")
-    .slice(0, 40)}`;
-}
+const slug = githubPrWatchId;
 
 /** The source fields `watch_add` and `watch_update` take to follow `watch`. */
-export const subscription = (watch: Watch) => ({
+const subscription = (watch: Watch) => ({
   enabled: true,
   provider: PROVIDER,
   config: { pr: watch.url, initial: watch, revision: crypto.randomUUID() },
