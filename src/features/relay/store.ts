@@ -3590,6 +3590,8 @@ export function createChannelStore(
       const readRosterPage = async (
         group: keyof typeof rosterLimits,
         after: RelayEvent | undefined,
+        signal = controller.signal,
+        stale = () => disposed || generation !== epoch,
       ) => {
         let limit = rosterLimits[group];
         for (;;) {
@@ -3607,7 +3609,7 @@ export function createChannelStore(
                     : {}),
                 },
               ],
-              { signal: controller.signal, deadlineMs: LARGE_READ_DEADLINE_MS },
+              { signal, deadlineMs: LARGE_READ_DEADLINE_MS },
             );
             rosterLimits[group] = limit;
             // A full reduced page is still partial evidence of membership.
@@ -3616,9 +3618,8 @@ export function createChannelStore(
             if (
               !(error instanceof RelayReadTooLarge) ||
               limit === 1 ||
-              disposed ||
-              generation !== epoch ||
-              controller.signal.aborted
+              stale() ||
+              signal.aborted
             )
               throw error;
             limit = Math.floor(limit / 2);
@@ -3630,87 +3631,156 @@ export function createChannelStore(
       // Their ids join the same complete set, which proves their loss like any
       // other channel's. They apply with the first roster page, never before
       // it: applying commits the list as ready.
-      // Groups are opted in the same way, and join the same complete set.
       let system: RelayEvent[] = [];
-      const optIns: ("system" | "group")[] = transport.channelIdentity
-        ? transport.groups
-          ? ["system", "group"]
-          : ["system"]
-        : [];
-      for (const optIn of optIns) {
+      /** One opt-in type's viewer rosters, or undefined once `stale`. */
+      const scanOptIn = async (
+        optIn: "system" | "group",
+        signal: AbortSignal,
+        stale: () => boolean,
+      ) => {
         let systemCursor: RelayEvent | undefined;
         const found: RelayEvent[] = [];
-        try {
-          for (;;) {
-            if (scannedBytes >= discovery.maxBytes)
-              throw new ReadError(
-                "invalid-response",
-                "System channel discovery exceeded its read budget",
-              );
-            const { rosters, short } = await readRosterPage(
-              optIn,
-              systemCursor,
+        for (;;) {
+          if (scannedBytes >= discovery.maxBytes)
+            throw new ReadError(
+              "invalid-response",
+              "System channel discovery exceeded its read budget",
             );
-            if (disposed || generation !== epoch) return;
-            scannedBytes += listByteSize(rosters);
-            const members = rosters
-              .filter(
-                (event) =>
-                  event.kind === 39002 &&
-                  event.pubkey === transport.relayAuthor &&
-                  hasTag(event, "p", transport.viewer) &&
-                  hasTag(event, "t", optIn) &&
-                  tag(event, "d"),
-              )
-              .sort(
-                (a, b) => b.created_at - a.created_at || compareIds(a.id, b.id),
-              );
-            const last = members.at(-1);
-            if (
-              !members.every(
-                (event) =>
-                  !systemCursor ||
-                  event.created_at < systemCursor.created_at ||
-                  (event.created_at === systemCursor.created_at &&
-                    event.id > systemCursor.id),
-              ) ||
-              (!short && !last)
+          const { rosters, short } = await readRosterPage(
+            optIn,
+            systemCursor,
+            signal,
+            stale,
+          );
+          if (stale()) return undefined;
+          scannedBytes += listByteSize(rosters);
+          const members = rosters
+            .filter(
+              (event) =>
+                event.kind === 39002 &&
+                event.pubkey === transport.relayAuthor &&
+                hasTag(event, "p", transport.viewer) &&
+                hasTag(event, "t", optIn) &&
+                tag(event, "d"),
             )
-              throw new ReadError(
-                "invalid-response",
-                "System channel discovery cursor did not advance",
-              );
-            found.push(...members);
-            if (short) break;
-            systemCursor = last;
-            // A roster can move ahead of this cursor mid-scan, as below, so a
-            // paged system read needs the same omission confirmation.
-            paged = true;
-          }
-        } catch (error) {
-          // Groups are optional: a failed group scan leaves the channel list
-          // to the ordinary pass, but proves no group lost. Every group the
-          // viewer still holds stays in the complete set; the next pass reads
-          // them. A group already lost stays lost: its kept roster is no
-          // evidence.
+            .sort(
+              (a, b) => b.created_at - a.created_at || compareIds(a.id, b.id),
+            );
+          const last = members.at(-1);
           if (
-            optIn !== "group" ||
-            disposed ||
-            generation !== epoch ||
-            controller.signal.aborted
+            !members.every(
+              (event) =>
+                !systemCursor ||
+                event.created_at < systemCursor.created_at ||
+                (event.created_at === systemCursor.created_at &&
+                  event.id > systemCursor.id),
+            ) ||
+            (!short && !last)
           )
-            throw error;
-          found.length = 0;
-          for (const [id, roster] of started)
-            if (discovery.authorized(id) && tag(roster, "t") === "group")
-              ids.add(id);
-          continue;
+            throw new ReadError(
+              "invalid-response",
+              "System channel discovery cursor did not advance",
+            );
+          found.push(...members);
+          if (short) return { found, paged: !!systemCursor };
+          systemCursor = last;
         }
-        for (const event of found) {
+      };
+      // Groups are opted in the same way, but read beside the ordinary pass,
+      // never ahead of it: a stalled group read must not hold up the channel
+      // list. Their ids join the complete set when the scan is back by then.
+      // A scan that isn't, or failed, proves no group lost: every group the
+      // viewer still holds stays in the complete set, and rosters that come
+      // back later are applied, and their channels read, on their own. A group
+      // already lost stays lost: its kept roster is no evidence.
+      let groups: readonly RelayEvent[] | "skipped" | "cancelled" | undefined;
+      let groupsPaged = false;
+      let groupsMerged = false;
+      // Applying this pass's own complete roster moves `epoch`, and can retire
+      // the reads in flight, so a group scan is stale only once the session's
+      // cache is.
+      const groupsStale = () => disposed || scanGeneration !== cleared;
+      const scanGroups = () => {
+        const groupController = new AbortController();
+        controllers.add(groupController);
+        return scanOptIn("group", groupController.signal, groupsStale)
+          .then(
+            (scan) => {
+              groups = scan?.found ?? "skipped";
+              groupsPaged = !!scan?.paged;
+            },
+            (error: unknown) => {
+              groups =
+                error instanceof DOMException && error.name === "AbortError"
+                  ? "cancelled"
+                  : "skipped";
+            },
+          )
+          .finally(() => controllers.delete(groupController));
+      };
+      const groupScan =
+        transport.channelIdentity && transport.groups
+          ? scanGroups()
+          : undefined;
+      /** Applies group rosters the pass didn't wait for, and reads their
+       * channels. A scan the pass's own revocation cancelled is asked once
+       * more; a failed one waits for the next pass. One that lands after a
+       * newer pass is harmless: discovery keeps each roster's newest version. */
+      const applyLateGroups = (scan: Promise<void>, again: boolean) =>
+        void scan.then(() => {
+          if (groupsStale()) return;
+          if (groups === "cancelled" && again) {
+            applyLateGroups(scanGroups(), false);
+            return;
+          }
+          if (!Array.isArray(groups) || !groups.length) return;
+          const found: readonly RelayEvent[] = groups;
+          applyDiscovery(found, { follow: "retry" });
+          const lateIds = [
+            ...new Set(found.flatMap((event) => tag(event, "d") ?? [])),
+          ];
+          for (let offset = 0; offset < lateIds.length; offset += 128)
+            void resolve(
+              lateIds.slice(offset, offset + 128),
+              undefined,
+              true,
+            ).catch(() => {});
+        });
+      const mergeGroups = (final: boolean): readonly RelayEvent[] => {
+        if (!groupScan || groupsMerged) return [];
+        if (Array.isArray(groups)) {
+          groupsMerged = true;
+          // A roster can move ahead of a paged scan's cursor, as below, so
+          // its pass needs the same omission confirmation.
+          if (groupsPaged) paged = true;
+          const found: readonly RelayEvent[] = groups;
+          for (const event of found) {
+            const id = tag(event, "d");
+            if (id) ids.add(id);
+          }
+          return found;
+        }
+        if (!final) return [];
+        groupsMerged = true;
+        for (const [id, roster] of started)
+          if (discovery.authorized(id) && tag(roster, "t") === "group")
+            ids.add(id);
+        if (groups === undefined) applyLateGroups(groupScan, true);
+        return [];
+      };
+      if (transport.channelIdentity) {
+        const found = await scanOptIn(
+          "system",
+          controller.signal,
+          () => disposed || generation !== epoch,
+        );
+        if (!found) return;
+        if (found.paged) paged = true;
+        for (const event of found.found) {
           const id = tag(event, "d");
           if (id) ids.add(id);
         }
-        system.push(...found);
+        system.push(...found.found);
       }
       // Bound scanned bytes as well as retained evidence, including repeated versions.
       for (;;) {
@@ -3744,6 +3814,7 @@ export function createChannelStore(
           ) &&
           (short || !!last);
         const shortPage = advances && short;
+        system.push(...mergeGroups(shortPage));
         const pageComplete = shortPage ? ids : undefined;
         const evidence = system.length ? [...system, ...rosters] : rosters;
         system = [];
@@ -3775,6 +3846,15 @@ export function createChannelStore(
         cursor = last;
         paged = true;
       }
+      // A pass that stopped short of a complete read still applies groups
+      // that are back, or picks them up when they come.
+      const lateGroups = mergeGroups(true);
+      if (lateGroups.length)
+        applyDiscovery(lateGroups, {
+          observedAt,
+          scanObservations,
+          follow: "retry",
+        });
       if (complete && !retainedComplete) {
         denyAllOnFailure = false;
         const current = discovery.rosterVersions();

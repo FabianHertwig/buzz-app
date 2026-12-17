@@ -69,6 +69,18 @@ async function pass(
   });
 }
 
+/** The system and group opt-in reads a pass with groups starts together. */
+async function optInReads(wire: ReturnType<typeof scriptedTransport>) {
+  await vi.waitFor(() => expect(wire.pending).toHaveLength(2));
+  const reads = wire.pending.splice(0);
+  const byType = (type: string) => {
+    const read = reads.find((entry) => entry.filters[0]?.["#t"]?.[0] === type);
+    if (!read) throw new Error(`No ${type} read`);
+    return read;
+  };
+  return { systemRead: byType("system"), groupRead: byType("group") };
+}
+
 it("loses a system channel when a later full pass no longer lists the viewer", async () => {
   const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
   const owner = createRelaySession({
@@ -301,14 +313,9 @@ it("keeps a group the viewer is in readable across full passes, never listed", a
     ["t", "group"],
   ]);
   // Like system channels, the relay leaves groups out of the `#p` read, so a
-  // pass asks for them by type too.
+  // pass asks for them by type too, beside the system read.
   async function groupPass(groupRosters: readonly RelayEvent[]) {
-    await vi.waitFor(() => expect(wire.pending).toHaveLength(1));
-    const systemRead = wire.next();
-    expect(systemRead.filters[0]).toMatchObject({ "#t": ["system"] });
-    systemRead.respond([]);
-    await vi.waitFor(() => expect(wire.pending).toHaveLength(1));
-    const groupRead = wire.next();
+    const { systemRead, groupRead } = await optInReads(wire);
     expect(groupRead.filters).toEqual([
       expect.objectContaining({
         kinds: [39002],
@@ -317,6 +324,7 @@ it("keeps a group the viewer is in readable across full passes, never listed", a
       }),
     ]);
     groupRead.respond([...groupRosters]);
+    systemRead.respond([]);
     await vi.waitFor(() => expect(wire.pending).toHaveLength(1));
     const rosterRead = wire.next();
     expect(rosterRead.filters[0]).not.toHaveProperty("#t");
@@ -349,6 +357,106 @@ it("keeps a group the viewer is in readable across full passes, never listed", a
     expect(channels.list().channels.map((channel) => channel.id)).toEqual([
       other,
     ]);
+  } finally {
+    owner.dispose();
+  }
+});
+
+it("readies the channel list while the group read is held, keeps held groups, and applies late groups on their own", async () => {
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const owner = createRelaySession({
+    ...wire.transport,
+    channelIdentity: true,
+    groups: true,
+  });
+  const channels = owner.session.channels;
+  const group = "55555555-5555-4555-8555-555555555555";
+  const groupRoster = signed(relay, {
+    kind: 39002,
+    content: "",
+    tags: [
+      ["d", group],
+      ["t", "group"],
+      ["p", viewer.pubkey, "", "member"],
+    ],
+  });
+  const groupMetadata = metadata(relay, group, "Release captains", undefined, [
+    ["public"],
+    ["restricted"],
+    ["admin_adds"],
+    ["t", "group"],
+  ]);
+  const answer = (request: (typeof wire.pending)[number]) =>
+    request.respond(
+      request.filters.flatMap((filter) =>
+        filter["#t"]?.[0] === "group"
+          ? [groupRoster]
+          : (filter["#d"] ?? []).flatMap((id) =>
+              filter.kinds?.includes(39000)
+                ? [
+                    id === group
+                      ? groupMetadata
+                      : metadata(relay, id, "Existing", undefined, [
+                          ["public"],
+                        ]),
+                  ]
+                : filter.kinds?.includes(39002) && id === group
+                  ? [groupRoster]
+                  : [],
+            ),
+      ),
+    );
+  /** A pass whose group read is held: the list verifies without it. */
+  async function heldPass() {
+    const { systemRead, groupRead } = await optInReads(wire);
+    const held = [groupRead];
+    systemRead.respond([]);
+    await vi.waitFor(() => expect(wire.pending).toHaveLength(1));
+    const rosterRead = wire.next();
+    expect(rosterRead.filters[0]).not.toHaveProperty("#t");
+    rosterRead.respond([roster(relay, other, [viewer.pubkey])]);
+    await vi.waitFor(() => {
+      for (const request of wire.pending.splice(0))
+        if (request.filters[0]?.["#t"]?.[0] === "group") held.push(request);
+        else answer(request);
+      expect(owner.session.live.snapshot().roster.state).toBe("verified");
+    });
+    expect(channels.list().status).toBe("ready");
+    // The group read still in flight: the pass's own revocation can retire
+    // the first one, and then it is asked once more.
+    await vi.waitFor(() => {
+      for (const request of wire.pending.splice(0))
+        if (request.filters[0]?.["#t"]?.[0] === "group") held.push(request);
+        else answer(request);
+      expect(held.some((request) => !request.signal?.aborted)).toBe(true);
+    });
+    const live = [...held]
+      .reverse()
+      .find((request) => !request.signal?.aborted);
+    if (!live) throw new Error("No group read in flight");
+    return live;
+  }
+  try {
+    channels.ensureList();
+    const late = await heldPass();
+    expect(channels.get?.(group)).toBeUndefined();
+    // The group rosters come back after the list is ready: applied, and the
+    // group read by id, on their own.
+    late.respond([groupRoster]);
+    await vi.waitFor(() => {
+      for (const request of wire.pending.splice(0)) answer(request);
+      expect(channels.get?.(group)).toMatchObject({
+        channelType: "group",
+        name: "Release captains",
+      });
+    });
+    // A later pass whose group read never comes back proves no group lost.
+    channels.refreshList?.();
+    const held = await heldPass();
+    expect(channels.get?.(group)).toMatchObject({ channelType: "group" });
+    held.fail(new Error("stalled"));
+    await Promise.resolve();
+    expect(channels.get?.(group)).toMatchObject({ channelType: "group" });
   } finally {
     owner.dispose();
   }
