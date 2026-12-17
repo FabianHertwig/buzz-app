@@ -39,7 +39,7 @@ import { usePresenceStatus } from "../presence/react";
 import type { ChannelSummary, Profile } from "../relay/contracts";
 import { relayPartition, splitPartition } from "../relay/partition";
 import type { RelaySession } from "../relay/session";
-import type { UnreadCapability } from "../relay/unread";
+import type { ThreadActivityItem, UnreadCapability } from "../relay/unread";
 import { useConfirmedMute, useNeedsYou } from "../relay/useNeedsYou";
 import { canEditLifetime } from "../solo/Lifetime";
 import { SoloChatTitle } from "../solo/SoloChatTitle";
@@ -87,7 +87,7 @@ export type SidebarCardConversationHost = Readonly<{
   workingChannels: ReadonlySet<string>;
   chatIcon?: ChatIcon["component"] | undefined;
   pendingClick?: RefObject<ReturnType<typeof setTimeout> | undefined>;
-  onOpenThread?: (channelId: string, rootId: string) => void;
+  onOpenThread?: (item: ThreadActivityItem) => void;
   onOpenMessage?: (channelId: string, messageId: string) => void;
   onOpenWorkingAgent?: (
     channelId: string,
@@ -850,15 +850,15 @@ export function SidebarCardConversationRow({
     </div>
   );
 
-  const openThread = (channelId: string, rootId: string) => {
-    if (host.onOpenThread) host.onOpenThread(channelId, rootId);
+  const openThread = (item: ThreadActivityItem) => {
+    if (host.onOpenThread) host.onOpenThread(item);
     else if (navScope)
       open({
         version: 1,
         kind: "conversation",
-        channelId,
-        messageId: rootId,
-        threadRootId: rootId,
+        channelId: item.channelId,
+        messageId: item.rootId,
+        threadRootId: item.rootId,
         messageLink: "thread",
         scope: navScope,
       });
@@ -1037,7 +1037,7 @@ export function SidebarCardConversationRow({
               {...(host.onOpenAgentActivity
                 ? { onOpenAgentActivity: host.onOpenAgentActivity }
                 : {})}
-              onOpenThread={(item) => openThread(item.channelId, item.rootId)}
+              onOpenThread={openThread}
               onOpenMention={(item) =>
                 openMessage(item.channelId, item.messageId)
               }

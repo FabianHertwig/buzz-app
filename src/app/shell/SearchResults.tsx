@@ -20,6 +20,7 @@ import type { RelayEvent } from "../../features/relay/events";
 import type { RelaySession } from "../../features/relay/session";
 import type { InboxItem } from "../../features/relay/inbox";
 import type { KeyBinding } from "../../features/shortcuts/bindings";
+import { targetKey } from "../../features/navigation/targets";
 import {
   useChannelList,
   useProfileGeneration,
@@ -918,16 +919,24 @@ export function SearchResults({
       : "";
   // A plugin row chosen while its data refreshes, opened once the plugin
   // answers that text again with the same row.
-  const [heldPick, setHeldPick] = useState<{
-    entry: SupplementAnswer["entry"];
-    key: string;
-    query: string;
-  }>();
+  const heldPick = useRef<
+    | {
+        entry: SupplementAnswer["entry"];
+        key: string;
+        query: string;
+        target: string;
+        deadline: number;
+      }
+    | undefined
+  >(undefined);
   const supplementAnswers = useSearchSupplements({
     entries: supplements?.entries ?? NO_SUPPLEMENTS,
     query: supplementQuery,
     scope: supplements?.scope ?? NO_SCOPE,
     hasPage: (target) => !!supplements?.pagePresentation(target),
+    onWaitExpired: (entry) => {
+      if (heldPick.current?.entry === entry) heldPick.current = undefined;
+    },
   });
   const personDirectory = usePersonDirectory(
     session,
@@ -1523,6 +1532,7 @@ export function SearchResults({
   const choose =
     (key: string, run: () => void, record = true) =>
     () => {
+      heldPick.current = undefined;
       if (usageScope && record) recordChoice(usageScope, needle, key);
       remember();
       cancelPersonOpen(key);
@@ -2774,12 +2784,17 @@ export function SearchResults({
                 // A row whose data is refreshing opens once the plugin's
                 // next answer still has it. A row from an earlier query,
                 // scope or registration opens nothing.
-                if (answer.state === "pending")
-                  setHeldPick({
+                const deadline = answer.refreshDeadline();
+                if (deadline !== undefined) {
+                  cancelPersonOpen(row.key);
+                  heldPick.current = {
                     entry: answer.entry,
                     key: row.key,
                     query: supplementQuery,
-                  });
+                    target: targetKey(row.target),
+                    deadline,
+                  };
+                }
               },
             };
           }),
@@ -2814,25 +2829,30 @@ export function SearchResults({
   );
   // biome-ignore lint/correctness/useExhaustiveDependencies: `choose` and `supplements` are read when the answer lands.
   useEffect(() => {
-    if (!heldPick) return;
-    const answer = supplementAnswers.find(
-      ({ entry }) => entry === heldPick.entry,
-    );
-    // Opening the Filters guide leaves the rows, so a pick held for one of
-    // them is dropped, not deferred.
-    if (guideOpen || supplementQuery !== heldPick.query || !answer)
-      return setHeldPick(undefined);
-    if (answer.state === "pending") return;
-    setHeldPick(undefined);
-    const row = answer.rows.find(({ key }) => key === heldPick.key);
+    const pick = heldPick.current;
+    if (!pick) return;
+    const answer = supplementAnswers.find(({ entry }) => entry === pick.entry);
+    // An empty or different query also covers leaving the search results.
+    if (
+      performance.now() >= pick.deadline ||
+      supplementQuery !== pick.query ||
+      !answer
+    ) {
+      heldPick.current = undefined;
+      return;
+    }
+    if (answer.refreshDeadline() !== undefined) return;
+    heldPick.current = undefined;
+    const row = answer.rows.find(({ key }) => key === pick.key);
     if (
       answer.state === "ready" &&
       row &&
+      targetKey(row.target) === pick.target &&
       answer.current() &&
       supplements?.pagePresentation(row.target)
     )
       choose(row.key, () => supplements?.open(answer.entry, row.target))();
-  }, [heldPick, supplementAnswers, supplementQuery, guideOpen]);
+  }, [supplementAnswers, supplementQuery]);
   const markedGroups = [
     {
       label: "Agents",
@@ -3333,6 +3353,9 @@ export function SearchResults({
             : undefined
         }
         groups={groups}
+        onCancelPendingChoice={() => {
+          heldPick.current = undefined;
+        }}
         open={open}
         highlightEmpty={
           guideOpen || (!scopedChannelId && !query.trim() && unread.length > 0)
@@ -3361,7 +3384,11 @@ export function SearchResults({
         // While a plugin still answers, an exact chat that leads alone may
         // yet give way to an exact plugin row, so an untouched Enter waits
         // for the plugin. A row the user highlighted opens at once.
-        holdFirst={!asking && !guideOpen && pluginPending && !!exactChats}
+        holdFirst={
+          !asking && !guideOpen && pluginPending && exactChats
+            ? (key) => key === exactChats.destinations[0]?.key
+            : undefined
+        }
         isAction={isSearchAction}
         // The guide's rows add filters; Tab doesn't complete into them.
         completing={

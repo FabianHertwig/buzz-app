@@ -227,10 +227,12 @@ A listed plugin updates with no review only when all of these hold:
 - It was installed from a named Git branch, not a folder, a URL, a bundle, a tag or the
   repository's default branch, and no tag on the remote has the branch's name. It is on,
   and it checks for updates.
-- Its install saved no commit. Installing or updating at a commit, including an agent's
-  plugin request that names one, saves it, and Buzz never moves a saved commit. That
-  plugin's updates wait for review, and the log says so, until you reinstall it from its
-  branch without a commit.
+- Its install saved no commit. Installing or updating at a commit saves it, and Buzz never
+  moves a saved commit. An agent's plugin request saves the commit it was checked at
+  unless it asks to follow the branch (`pin: false`); an update request keeps the
+  plugin's current choice by default. That plugin's updates wait for review, and the log
+  says so, until you reinstall it from its branch without a commit or confirm an agent's
+  request that removes the saved commit.
 - The new version is the branch's tip, read from the same repository and path, with no
   HTTPS redirects followed.
 - The new version declares the same host access and has the same publisher, so an

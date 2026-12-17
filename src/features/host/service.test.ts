@@ -278,8 +278,11 @@ it.each(["request", "upload"] as const)(
   },
 );
 
-it("reads files and resolves directories as the calling plugin", async () => {
-  const { plugin } = pluginContext();
+it("reads files and resolves or probes directories as the calling plugin", async () => {
+  const { root, plugin } = pluginContext();
+  const second = root.extend({
+    pluginOwner: { id: "example.other", revision: "def" },
+  });
   vi.mocked(invoke)
     .mockResolvedValueOnce(new Uint8Array([0, 255]).buffer)
     .mockResolvedValueOnce("/home/me/.buzz")
@@ -305,7 +308,11 @@ it("reads files and resolves directories as the calling plugin", async () => {
   await expect(plugin.host.readFile?.("/notes.md")).rejects.toThrow(
     /No such file/,
   );
-  vi.mocked(invoke).mockResolvedValueOnce("/home/me/work");
+  vi.mocked(invoke)
+    .mockResolvedValueOnce("/home/me/work")
+    .mockResolvedValueOnce("/home/me/work")
+    .mockResolvedValueOnce(null)
+    .mockRejectedValueOnce("Could not verify the directory");
   await expect(
     plugin.host.resolveDirectory?.("~/work", { create: false }),
   ).resolves.toBe("/home/me/work");
@@ -315,10 +322,37 @@ it("reads files and resolves directories as the calling plugin", async () => {
     path: "~/work",
     create: false,
   });
+  await expect(plugin.host.probeDirectory?.("~/work")).resolves.toBe(
+    "/home/me/work",
+  );
+  expect(invoke).toHaveBeenLastCalledWith("plugin_host_resolve_directory", {
+    id: "example.plugin",
+    revision: "abc",
+    path: "~/work",
+    probe: true,
+  });
+  await expect(second.host.probeDirectory?.("/repos/gone")).resolves.toBeNull();
+  expect(invoke).toHaveBeenLastCalledWith("plugin_host_resolve_directory", {
+    id: "example.other",
+    revision: "def",
+    path: "/repos/gone",
+    probe: true,
+  });
+  await expect(plugin.host.probeDirectory?.("/repos/blocked")).rejects.toThrow(
+    /Could not verify the directory/,
+  );
+  vi.mocked(invoke).mockClear();
+  await expect(root.host.probeDirectory?.("/repos/work")).rejects.toThrow(
+    /desktop plugin/,
+  );
   vi.mocked(isTauri).mockReturnValue(false);
   await expect(plugin.host.readFile?.("/notes.md")).rejects.toThrow(
     /desktop plugin/,
   );
+  await expect(plugin.host.probeDirectory?.("/repos/work")).rejects.toThrow(
+    /desktop plugin/,
+  );
+  expect(invoke).not.toHaveBeenCalled();
 });
 
 it("lists the binding's configured repositories folder as the calling plugin, never a path it names", async () => {

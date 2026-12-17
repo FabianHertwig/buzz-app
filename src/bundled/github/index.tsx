@@ -79,7 +79,7 @@ import { GitHubSettings } from "./GitHubSettings";
 import { showGitHubCards, subscribeGitHubCards } from "./card-preference";
 import { openGitHubLinksInBuzz } from "./link-preference";
 import { openLinksInBrowser } from "../../features/browser/link-preference";
-import { CodeRailCard, CodePanel } from "./CodePreview";
+import { CodeRailCard, CodePanel, codeCardSizes } from "./CodePreview";
 import { createCodeReader, parseCodeLink } from "./code";
 
 /** How often an open pull request panel reads GitHub again. */
@@ -207,12 +207,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
               id: "code",
               title: "Code viewer",
               matches: (url) => !!parseCodeLink(url)?.lines,
-              // Code is a picture of the thing, so it prefers the large slot.
-              sizes: () => ({
-                small: true,
-                large: { aspect: 1.6 },
-                prefer: "large",
-              }),
+              sizes: codeCardSizes,
               component: (props) => <CodeRailCard {...props} reader={code} />,
             });
           });

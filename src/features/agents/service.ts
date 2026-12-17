@@ -31,7 +31,9 @@ import { removeStandaloneSessions } from "./standalone-sessions";
 import {
   attentionSpend,
   attentionWakes,
+  pruneAttentionActivity,
   removeAttentionWakes,
+  type RemovalSource,
 } from "./attention-spend";
 import { appClient, readFile } from "../../buzz-mcp/app-client";
 import { respond } from "../../buzz-mcp/rpc";
@@ -156,6 +158,7 @@ import {
   readAgentMessageReceipt,
   type AgentMessageDelivery,
 } from "./message-delivery";
+import { messageRoute } from "./message-delivery-intent";
 import {
   assignConversationFolder as assignFolder,
   ALREADY_STARTED,
@@ -357,6 +360,7 @@ import {
 import type {
   Agent,
   AgentAddedTab,
+  AgentRemoval,
   AgentAvatarSource,
   AgentChange,
   AgentCommunities,
@@ -1069,7 +1073,7 @@ export class AgentsService extends Service implements Agents {
    * the state. */
   private unarchiving: Set<AgentKey>;
   /** Each Delete running, by pubkey, so pressing it again joins it. */
-  private deleting = new Map<string, Promise<void>>();
+  private deleting = new Map<string, Promise<AgentRemoval>>();
   /** Why each hosted agent's provider couldn't remove it after its Delete
    * archived it, by session scope, then pubkey. */
   private stranded = new Map<string, Map<string, string>>();
@@ -1403,6 +1407,8 @@ export class AgentsService extends Service implements Agents {
           signal,
         );
       },
+      recentAttention: (key) =>
+        attentionWakes(this.storage, key).recentActivity(),
       savedAttention: (key) => this.records[key]?.attention ?? EMPTY,
       member: (agent, event) => this.member(agent, event),
       reads: (agent, event) => this.reads(agent, event),
@@ -1573,7 +1579,7 @@ export class AgentsService extends Service implements Agents {
         if (!member) throw new Error("No such agent on this device");
         return this.recordOf(member);
       },
-      change: async (key, apply, checked, revision) => {
+      change: async (key, apply, checked, revision, removal) => {
         const record = await this.change(
           key,
           () => {
@@ -1586,6 +1592,7 @@ export class AgentsService extends Service implements Agents {
           "agent",
           checked,
           revision,
+          removal,
         );
         if (!record) throw new Error("No such agent on this device");
         return record;
@@ -1908,8 +1915,8 @@ export class AgentsService extends Service implements Agents {
           agents: templateAgents(template, this.allTeams(), here),
         }));
       },
-      workspaces: (agent) =>
-        createAgentWorkspaces(agent, {
+      workspaces: (agent, channel) =>
+        createAgentWorkspaces(agent, channel, {
           native,
           bindingOf: (target) => this.bindingOf(target),
           liveMember: (key) => this.liveMember(key),
@@ -1956,9 +1963,20 @@ export class AgentsService extends Service implements Agents {
       flatChannel: (agent, channel) =>
         flatChannel(this.relay(agent.key), agent, channel),
       remembered: (key, slug, body) => this.coreMemory.wrote(key, slug, body),
-      woke: (key, object, events) => {
+      attentionFired: (key, object, wake) => {
+        void attentionWakes(this.storage, key).activity(object, {
+          event: "fired",
+          wake,
+        });
+      },
+      attentionCompleted: (key, object) => {
+        void attentionWakes(this.storage, key).activity(object, {
+          event: "completed",
+        });
+      },
+      woke: (key, object, wake, events) => {
         const at = Math.floor(Date.now() / 1000);
-        void attentionWakes(this.storage, key).add(object.slug);
+        void attentionWakes(this.storage, key).add(object.slug, wake);
         this.history(
           key,
           object,
@@ -2092,6 +2110,12 @@ export class AgentsService extends Service implements Agents {
       this.watch();
       void this.refresh();
       this.updateClassifier();
+      // Age out lifecycle metadata even for agents with no more watches.
+      void pruneAttentionActivity(storage, Date.now());
+      const prune = setInterval(
+        () => void pruneAttentionActivity(storage, Date.now()),
+        86_400_000,
+      );
       // Wakes each runner, which starts any timer that is due. After a sleep,
       // each live socket must answer a probe first (`online`), whichever of
       // this tick and the relay's own wake tick runs first.
@@ -2106,6 +2130,7 @@ export class AgentsService extends Service implements Agents {
       }, TIMER_TICK_MS);
       return () => {
         clearInterval(tick);
+        clearInterval(prune);
         // A list still being read is stale: it must not reopen communities.
         this.settleList(++this.listed);
         for (const stop of stops) stop();
@@ -3421,6 +3446,15 @@ export class AgentsService extends Service implements Agents {
           throw new Error("The message receipt's account changed");
         return receipt;
       },
+      postingAccess: (caller, { channel, root, replyTo }) => {
+        check();
+        const access = this.messageAccess(
+          this.messageOperation(owner.id, caller),
+          messageRoute({ channel, root, replyTo }),
+          true,
+        );
+        return access === "unavailable" ? "unknown" : access;
+      },
       wake: (caller, id, recipient, wake, options) => {
         check();
         const operation = this.messageOperation(owner.id, caller);
@@ -3475,6 +3509,7 @@ export class AgentsService extends Service implements Agents {
     core: (key) => this.core(key),
     added: () => this.tools(),
     repositories: repositoriesContext,
+    storage: () => executionStorage(this.storage),
   });
   readonly ui: NonNullable<Agents["ui"]> = Object.freeze({
     Transcript: TranscriptPanel,
@@ -6922,10 +6957,12 @@ export class AgentsService extends Service implements Agents {
     return this.retypePlan(identity, kinds.get(identity.type), kind).preview;
   }
 
-  async remove(key: AgentKey): Promise<void> {
+  async remove(key: AgentKey): Promise<AgentRemoval | undefined> {
     const pubkey = pubkeyOf(key);
-    if (!this.identities.some((identity) => identity.pubkey === pubkey))
-      return this.removeHosted(pubkey);
+    if (!this.identities.some((identity) => identity.pubkey === pubkey)) {
+      await this.removeHosted(pubkey);
+      return undefined;
+    }
     const running = this.deleting.get(pubkey);
     if (running) return running;
     const work = this.removeLocal(pubkey).finally(() =>
@@ -6991,13 +7028,14 @@ export class AgentsService extends Service implements Agents {
     const here = rows.filter((member) => originOf(member.relay) === shown);
     const left: Member[] = [];
     const reasons: string[] = [];
+    const unchecked: string[] = [];
     let offline = false;
     for (const member of [
       ...rows.filter((row) => !here.includes(row)),
       ...here,
     ]) {
       if (left.length && here.includes(member)) continue;
-      const departed = await this.depart(member, true);
+      const departed = await this.depart(member, true, unchecked);
       if (departed === "done") continue;
       left.push(member);
       if (departed === "offline") offline = true;
@@ -7034,6 +7072,7 @@ export class AgentsService extends Service implements Agents {
       throw new Error(
         `${identity.name} was deleted, but Buzz couldn't clear it as your Bestie in ${failed.join(", ")}. Open Bestie to choose another.`,
       );
+    return { unchecked };
   }
   /** Archives the config channel in the agent's home community, which it is
    * no longer a member of. Nothing to do when its config never synced. */
@@ -7062,6 +7101,8 @@ export class AgentsService extends Service implements Agents {
   private async depart(
     member: Member,
     deleting = false,
+    /** Collects channels Delete couldn't check, for its result. */
+    unchecked?: string[],
   ): Promise<"done" | "offline" | { failed: string }> {
     const native = this.native;
     const binding = this.bindingOf(member);
@@ -7077,7 +7118,7 @@ export class AgentsService extends Service implements Agents {
         ]);
         // Only an owner proves ownership with a proof issued now; its key,
         // still here, force-republishes its own profile naming that owner.
-        await leaveCommunity(
+        const skipped = await leaveCommunity(
           binding.session,
           pubkey,
           signal,
@@ -7098,6 +7139,7 @@ export class AgentsService extends Service implements Agents {
               }
             : undefined,
         );
+        unchecked?.push(...skipped);
         await unshare(binding.session, binding.viewer, pubkey, signal);
         await deleteAgentRecord(
           binding.session,
@@ -7106,13 +7148,17 @@ export class AgentsService extends Service implements Agents {
           signal,
         );
         await this.leaveAttention(binding, pubkey, signal);
-        if (deleting && member.key === pubkey) {
-          // Home can reconnect while another community's departure awaits,
-          // before its new coordinator is up.
-          const config = this.communityConfigs.get(binding.origin);
-          if (config) await config.remove(pubkey, signal);
-          else if (Object.keys(this.configBinding(member)).length)
-            throw new Error("Its home's config coordinator isn't up");
+        if (member.key === pubkey) {
+          if (deleting) {
+            // Home can reconnect while another community's departure awaits,
+            // before its new coordinator is up.
+            const config = this.communityConfigs.get(binding.origin);
+            if (config) await config.remove(pubkey, signal);
+            else if (Object.keys(this.configBinding(member)).length)
+              throw new Error("Its home's config coordinator isn't up");
+          } else {
+            await removeAttentionWakes(this.storage, member.key);
+          }
         }
       } catch (error) {
         console.warn(
@@ -7190,6 +7236,7 @@ export class AgentsService extends Service implements Agents {
       throw new Error("Only an agent whose Delete started can be forgotten");
     await native.holdRemoval(member);
     try {
+      if (key === member.pubkey) await removeAttentionWakes(this.storage, key);
       await native.remove(member);
       this.setArchiveUnchecked(key, false);
       this.unlist(originOf(member.relay) ?? "", member.pubkey);
@@ -7341,6 +7388,8 @@ export class AgentsService extends Service implements Agents {
           timers: __,
           attentionEnabled: ___,
           attentionStorage: ____,
+          attentionHistory: _____,
+          sourceRuns: ______,
           ...rest
         } = saved;
         return { ...rest, attention: {} };
@@ -8244,6 +8293,7 @@ export class AgentsService extends Service implements Agents {
     writer?: "agent" | "owner",
     checked?: boolean,
     revision?: Revision,
+    removal?: RemovalSource,
   ): Promise<AgentRecord | null> {
     // An unreadable record is removed only at the revision shown when the
     // change was asked for, never at one that replaced it since, even while
@@ -8254,6 +8304,17 @@ export class AgentsService extends Service implements Agents {
       try {
         let base = this.records[key];
         const onRelay = !!writer && base?.attentionStorage === "relay";
+        const source: RemovalSource | undefined =
+          writer === "owner" ? { actor: "owner" } : removal;
+        const recordRemoval = async (slug: string, revision?: string) => {
+          const prior = base?.attention[slug];
+          if (prior && source)
+            await attentionWakes(this.storage, key).activity(prior, {
+              event: "removed",
+              ...source,
+              ...(revision ? { revision } : {}),
+            });
+        };
         const skipped = base?.skipped ?? {};
         /** Reads the set fresh (Writing attention, steps 1 and 2): what it
          * found shows, even when the change then fails. */
@@ -8316,7 +8377,12 @@ export class AgentsService extends Service implements Agents {
                 : base;
           }
           const changes = next ? attentionChanges(base, next) : [];
-          const replaced = await publishChanges(relay.io, set, changes);
+          const replaced = await publishChanges(
+            relay.io,
+            set,
+            changes,
+            source && recordRemoval,
+          );
           // Kept with earlier writes: the live view can be behind this read.
           if (replaced.size) {
             const at = Date.now();
@@ -8348,6 +8414,9 @@ export class AgentsService extends Service implements Agents {
           }
         }
         await this.commit(key, base, next);
+        if (!onRelay && source && base && next && next !== base)
+          for (const slug of Object.keys(base.attention))
+            if (!next.attention[slug]) await recordRemoval(slug);
         saved?.(next);
         this.update();
         return next;
@@ -10227,7 +10296,8 @@ async function importedTeamId(team: OldTeam, scope: string) {
 
 /** As harness Delete does: leaves every channel, then archives the identity so
  * it drops out of member lists and mention suggestions. Rejects unless each is
- * confirmed. */
+ * confirmed. Resolves with the channels it couldn't check (see
+ * `removeAgentFromChannels`). */
 async function leaveCommunity(
   session: RelaySession,
   pubkey: string,
@@ -10235,8 +10305,9 @@ async function leaveCommunity(
   leave: (channelId: string) => Promise<unknown>,
   owner?: OwnerConsent,
 ) {
-  await removeAgentFromChannels(session, pubkey, signal, leave);
+  const result = await removeAgentFromChannels(session, pubkey, signal, leave);
   await archiveAgent(session, pubkey, signal, owner);
+  return result?.unchecked ?? [];
 }
 /** `text` ending as a sentence, to go inside a longer message. */
 function sentence(text: string) {

@@ -915,7 +915,7 @@ function fixture(
     release,
   };
 }
-it("keeps resumed Codex idle until a marked reply can route in the runner's community", async () => {
+it("starts resumed Codex once when a marked reply routes across a plugin update", async () => {
   const f = fixture();
   const signer = keypair();
   const communityOrigin = "https://background.example.org";
@@ -939,11 +939,9 @@ it("keeps resumed Codex idle until a marked reply can route in the runner's comm
   const admissions = createSessionAdmissions(ctx, memoryStorage());
   let reachableOrigin = "https://selected.example.org";
   const startedRouting = deferred<void>();
+  const closed = deferred<void>();
+  const replacementStarted = deferred<void>();
   const confirmedBinding = deferred<{ root: string; parent: string }>();
-  const route = vi.fn(() => {
-    startedRouting.resolve();
-    return confirmedBinding.promise;
-  });
   const routeResult = { root, parent: "d".repeat(64) };
   const base = f.delivery(event.content);
   const delivery: Delivery = {
@@ -966,9 +964,12 @@ it("keeps resumed Codex idle until a marked reply can route in the runner's comm
         true, // Native placement recorded before the signed intent was recognized.
       ),
   };
-  try {
-    await ctx
-      .extend({ pluginOwner: { id: "example", revision: "one" } })
+  const install = (
+    revision: string,
+    route: () => Promise<{ root: string; parent: string }>,
+  ) =>
+    ctx
+      .extend({ pluginOwner: { id: "example", revision } })
       .plugin((plugin) => {
         admissions.register(plugin, {
           id: "tasks",
@@ -978,25 +979,44 @@ it("keeps resumed Codex idle until a marked reply can route in the runner's comm
           route,
           prepare: async () => undefined,
         });
-      })
-      .await();
+      });
+  try {
+    const old = install("one", async () => {
+      startedRouting.resolve();
+      await closed.promise;
+      throw new Error("Artifact collection closed");
+    });
+    await old.await();
     await expect(f.runtime.run(delivery)).rejects.toThrow(
       "invocation router is unavailable",
     );
     expect(f.starts()).toHaveLength(0);
 
     reachableOrigin = communityOrigin;
-    const retry = f.runtime.run(delivery);
-    const admitted = expect(retry).resolves.toBeUndefined();
+    const running = f.runtime.run(delivery);
+    const admitted = expect(running).resolves.toBeUndefined();
     try {
       await Promise.race([
         startedRouting.promise,
-        retry.then(() => {
-          throw new Error("The retry skipped invocation routing");
+        running.then(() => {
+          throw new Error("Codex skipped invocation routing");
+        }),
+      ]);
+      await old.dispose();
+      closed.resolve();
+      await install("two", () => {
+        replacementStarted.resolve();
+        return confirmedBinding.promise;
+      }).await();
+      await Promise.race([
+        replacementStarted.promise,
+        running.then(() => {
+          throw new Error("Codex skipped the replacement router");
         }),
       ]);
       expect(f.starts()).toHaveLength(0);
     } finally {
+      closed.resolve();
       confirmedBinding.resolve(routeResult);
     }
     await admitted;
@@ -1005,6 +1025,7 @@ it("keeps resumed Codex idle until a marked reply can route in the runner's comm
       { key: JSON.stringify(["channel", routeResult.parent]) },
     ]);
     await f.complete();
+    expect(f.starts()).toHaveLength(1);
   } finally {
     await ctx.fiber.dispose();
   }
@@ -3808,6 +3829,37 @@ it("starts a turn on the model its owner picked, at an effort that model support
     { model: "test-model", effort: "low" },
   ]);
 });
+function workspaceAgent(agent: Delivery["agent"]) {
+  return {
+    ...agent,
+    workspaces: (channel: string | undefined) => {
+      if (channel !== "channel") throw new Error("Private chat required");
+      return { list: async () => [{ id: "work", name: "Filing Example" }] };
+    },
+  } as unknown as Delivery["agent"];
+}
+
+it.each(["channel", "community"] as const)(
+  "uses the calling Codex session's scope for workspace tools: %s",
+  async (scope) => {
+    const f = fixture();
+    const delivery = f.delivery("Look up my workspaces");
+    const { config } = scoped(delivery, scope);
+    const agent = workspaceAgent(delivery.agent);
+    try {
+      await f.runtime.run({ ...delivery, config, agent });
+      await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+      const result = JSON.stringify(await f.tool("workspace_list", {}, 0));
+      expect(result).toContain(
+        scope === "channel" ? "Filing Example" : "Private chat required",
+      );
+      await f.complete(0);
+    } finally {
+      f.runtime.dispose();
+    }
+  },
+);
+
 it("starts a routed turn on its route's choice, and nothing when it was stopped", async () => {
   const f = fixture();
   const route = vi.fn(async () => ({ model: "deep-model", effort: "xhigh" }));
@@ -6623,7 +6675,11 @@ it.each(["stream", "dm"])(
     };
     const delivery = (text: string, threadRoot: string) => {
       const d = f.delivery(text, threadRoot);
-      return { ...d, config: { ...(d.config as object), scope: "channel" } };
+      return {
+        ...d,
+        agent: workspaceAgent(d.agent),
+        config: { ...(d.config as object), scope: "channel" },
+      };
     };
     await f.runtime.run({ ...delivery("first thread", root), ...first });
     await vi.waitFor(() => expect(first.acknowledged).toHaveBeenCalledOnce());
@@ -6633,6 +6689,11 @@ it.each(["stream", "dm"])(
     });
     await vi.waitFor(() => expect(second.acknowledged).toHaveBeenCalledOnce());
     expect(first.superseded).not.toHaveBeenCalled();
+    if (channelType === "dm") {
+      expect(JSON.stringify(await f.tool("workspace_list", {}, 0))).toContain(
+        "Filing Example",
+      );
+    }
     const watch = delivery("watched message", root);
     if (watch.trigger.type !== "mention") throw new Error("Expected mention");
     const watched = {
@@ -8722,6 +8783,31 @@ it.each([
     await f.complete(1);
   },
 );
+
+it("leaves no hook bridge open when thread setup fails", async () => {
+  const close = vi.fn(async () => {});
+  const serve = vi.fn(async () => ({
+    url: "http://127.0.0.1:1/mcp",
+    headers: [],
+    close,
+    closed: new Promise<void>(() => {}),
+  }));
+  const f = fixture([], undefined, false, {}, undefined, {
+    serve,
+    run: async () => ({}),
+  });
+  Object.assign(f.process, {
+    toolCredential: async () => {
+      throw new Error("No credential");
+    },
+  });
+  await f.runtime.run(f.delivery("@Codex hi"));
+  await vi.waitFor(() =>
+    expect(f.runtime.sessions(pubkey)[0]?.status).toBe("Needs attention"),
+  );
+  // The host caps its MCP servers, so one left open is lost until reload.
+  expect(close).toHaveBeenCalledTimes(serve.mock.calls.length);
+});
 
 it("keeps interrupting an idle existing conversation a no-op", async () => {
   const f = fixture();

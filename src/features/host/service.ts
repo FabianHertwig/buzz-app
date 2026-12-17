@@ -437,7 +437,9 @@ export interface Host {
     path: string,
     options?: Readonly<{ create?: boolean }>,
   ) => Promise<string>;
-  /** Bundled desktop harnesses can distinguish absence from a failed check. */
+  /** `path`, absolute or `~/…`, as an absolute directory without symbolic
+   * links, or `null` when confirmed absent, for a plugin whose manifest
+   * declares `host.files`. All other failures reject. Desktop only. */
   probeDirectory?: (path: string) => Promise<string | null>;
   /** The immediate folders, sorted by name, of the repositories folder that
    * `binding`'s community and account configured, for a plugin whose manifest
@@ -1158,7 +1160,7 @@ export class HostService extends Service implements Host, HostFileWrites {
   /** A canonical directory or null for confirmed absence. All other failures reject. */
   async probeDirectory(path: string): Promise<string | null> {
     const owner = this.ctx.pluginOwner;
-    if (!owner || !isBundledOwner(owner) || !isTauri())
+    if (!owner || !isTauri())
       throw new Error("Files require an installed desktop plugin");
     return invoke<string | null>("plugin_host_resolve_directory", {
       id: owner.id,
