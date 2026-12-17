@@ -4721,7 +4721,7 @@ export class AgentRunners {
       };
     }
     if (!route.harnesses.includes(harness)) return {};
-    const turn = this.gatewayTurn(agent, job, anchor);
+    const turn = await this.gatewayTurn(agent, job, anchor);
     return { gateway: Object.freeze({ route, turn, upstream }) };
   }
 
@@ -4994,7 +4994,7 @@ export class AgentRunners {
               ...routing,
               gateway: Object.freeze({
                 ...routing.gateway,
-                turn: this.gatewayTurn(agent, job, anchor, placement),
+                turn: await this.gatewayTurn(agent, job, anchor, placement),
               }),
             }
           : routing;
