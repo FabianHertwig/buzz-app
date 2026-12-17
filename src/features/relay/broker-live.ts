@@ -10,6 +10,7 @@ import type {
   ArtifactSyncSink,
 } from "./artifact-sync-filter.ts";
 import {
+  COALESCE_EXCLUDED_KINDS,
   LIVE_PROOF_ENTRIES,
   LIVE_RECOVERY_INTERVAL,
   VERIFY_BATCH_SIZE,
@@ -296,25 +297,7 @@ export function subscribeBrokerTraffic(
           verified?: RelayEvent,
           wasPrepared = false,
         ) => {
-          if (kind === "message") {
-            if (!verified)
-              throw new Error(
-                "Relay supplied a malformed or invalidly signed event",
-              );
-            callbacks.receive([verified]);
-          } else if (kind === "traffic") {
-            const { provenance, revision, scopes } = parseTraffic(data);
-            if (
-              wasPrepared &&
-              scopes.every((id) => currentChannel(id, revision))
-            ) {
-              if (!verified)
-                throw new Error(
-                  "Relay supplied a malformed or invalidly signed event",
-                );
-              callbacks.receive([verified], provenance);
-            }
-          } else if (kind === "presence") {
+          if (kind === "presence") {
             if (!verified)
               throw new Error(
                 "Relay supplied a malformed or invalidly signed event",
@@ -583,16 +566,23 @@ export function subscribeBrokerTraffic(
                   const verified = events.get(frame);
                   if (!verified) {
                     flushPending();
+                    if (!valid()) return;
                     throw new Error(
                       "Relay supplied a malformed or invalidly signed event",
                     );
                   }
-                  if (pendingKey !== "message") {
+                  const excluded = COALESCE_EXCLUDED_KINDS.has(verified.kind);
+                  const key = `message|${verified.kind === 20002 ? "1" : "0"}`;
+                  if (excluded || pendingKey !== key) {
                     flushPending();
                     if (!valid()) return;
-                    pendingKey = "message";
                   }
-                  pendingEvents.push(verified);
+                  if (excluded) {
+                    callbacks.receive([verified]);
+                  } else {
+                    pendingKey = key;
+                    pendingEvents.push(verified);
+                  }
                 } else if (frame.kind === "traffic") {
                   const { provenance, revision, scopes } = parseTraffic(
                     frame.data,
@@ -604,18 +594,28 @@ export function subscribeBrokerTraffic(
                     const verified = events.get(frame);
                     if (!verified) {
                       flushPending();
+                      if (!valid()) return;
+                      if (!scopes.every((id) => currentChannel(id, revision)))
+                        continue;
                       throw new Error(
                         "Relay supplied a malformed or invalidly signed event",
                       );
                     }
-                    const key = provenanceKey(provenance);
-                    if (pendingKey !== key) {
+                    const excluded = COALESCE_EXCLUDED_KINDS.has(verified.kind);
+                    const key = `${provenanceKey(provenance)}|${verified.kind === 20002 ? "1" : "0"}`;
+                    if (excluded || pendingKey !== key) {
                       flushPending();
                       if (!valid()) return;
+                      if (!scopes.every((id) => currentChannel(id, revision)))
+                        continue;
+                    }
+                    if (excluded) {
+                      callbacks.receive([verified], provenance);
+                    } else {
                       pendingKey = key;
                       pendingProvenance = provenance;
+                      pendingEvents.push(verified);
                     }
-                    pendingEvents.push(verified);
                   }
                 } else {
                   flushPending();

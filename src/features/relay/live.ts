@@ -87,7 +87,7 @@ export const SETUP_TIMEOUT_MS = 10_000;
 export const VERIFY_QUEUE_FRAMES = 32_768;
 export const VERIFY_QUEUE_BYTES = 64 * 1024 * 1024;
 export const VERIFY_BATCH_SIZE = 64;
-const COALESCE_EXCLUDED_KINDS = new Set([
+export const COALESCE_EXCLUDED_KINDS: ReadonlySet<number> = new Set([
   13534,
   39000,
   39002,
@@ -1949,12 +1949,26 @@ export function subscribeRelayTraffic(
               provenance = undefined;
               previousKey = undefined;
             };
+            const coalesceKey = (
+              wire: string,
+              kind: number,
+              phase: LiveProvenance["phase"],
+              channelId?: string,
+              sourceChannels?: readonly string[],
+            ) =>
+              `${wire}|${kind === 20002 ? "1" : "0"}|${phase}|${channelId ?? ""}|${sourceChannels?.join(",") ?? ""}`;
             const collect = (
               wire: string,
               event: VerifiedEvent,
               source: LiveProvenance,
             ) => {
-              const key = `${wire}|${event.kind === 20002 ? "1" : "0"}|${source.phase}|${source.channelId ?? ""}|${source.sourceChannels?.join(",") ?? ""}`;
+              const key = coalesceKey(
+                wire,
+                event.kind,
+                source.phase,
+                source.channelId,
+                source.sourceChannels,
+              );
               if (eventsToDeliver.length && key !== previousKey) {
                 flush();
                 if (!valid()) return;
@@ -1979,7 +1993,22 @@ export function subscribeRelayTraffic(
                 route.id !== "presence" &&
                 route.id !== "observer" &&
                 route.id !== "control";
-              if (!coalesce) flush();
+              if (!coalesce) {
+                flush();
+              } else if (eventsToDeliver.length) {
+                const { ids, channelId, replaying } = eventTarget(
+                  route,
+                  checked,
+                );
+                const nextKey = coalesceKey(
+                  wire,
+                  checked.kind,
+                  replaying ? "replay" : "live",
+                  channelId,
+                  channelId ? undefined : ids.length ? ids : undefined,
+                );
+                if (nextKey !== previousKey) flush();
+              }
               if (!valid()) return;
               receive(
                 data,
@@ -2207,6 +2236,29 @@ export function subscribeRelayTraffic(
         runtimePerformance.end(frame);
       }
     };
+    function eventTarget(route: Route, incoming: RelayEvent) {
+      const ids = scope(route);
+      const tags = incoming.tags.filter(([name]) => name === "h");
+      const destination =
+        tags.length === 1
+          ? tags[0]?.[1]
+          : !tags.length && [39000, 39002, 30623].includes(incoming.kind)
+            ? incoming.tags.find(([name]) => name === "d")?.[1]
+            : undefined;
+      const channelId =
+        destination && listHas(ids, destination)
+          ? destination
+          : !tags.length && route.channelId
+            ? route.channelId
+            : undefined;
+      const replaying =
+        route.status === "pending" &&
+        !route.liveOnly &&
+        (!route.replayChannels ||
+          !channelId ||
+          listHas(route.replayChannels, channelId));
+      return { ids, tags, destination, channelId, replaying };
+    }
     function receive(
       data: unknown[],
       checked?: RelayEvent,
@@ -2267,20 +2319,10 @@ export function subscribeRelayTraffic(
           return;
         }
         const incoming = checked;
-        const ids = scope(route);
-        const tags = incoming.tags.filter(([name]) => name === "h");
-        const destination =
-          tags.length === 1
-            ? tags[0]?.[1]
-            : !tags.length && [39000, 39002, 30623].includes(incoming.kind)
-              ? incoming.tags.find(([name]) => name === "d")?.[1]
-              : undefined;
-        const channelId =
-          destination && listHas(ids, destination)
-            ? destination
-            : !tags.length && route.channelId
-              ? route.channelId
-              : undefined;
+        const { ids, tags, destination, channelId, replaying } = eventTarget(
+          route,
+          incoming,
+        );
         if (
           ids.length &&
           tags.length &&
@@ -2304,12 +2346,6 @@ export function subscribeRelayTraffic(
         }
         // The session still verifies access and auxiliary target evidence.
         if (incoming.kind === 20002 && !channelId) return;
-        const replaying =
-          route.status === "pending" &&
-          !route.liveOnly &&
-          (!route.replayChannels ||
-            !channelId ||
-            listHas(route.replayChannels, channelId));
         if (replaying) {
           route.count++;
           // An event that names no single channel of the scope counts against

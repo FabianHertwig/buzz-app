@@ -402,6 +402,122 @@ describe("live.ts VERIFY_BATCH_SIZE and delivery coalescing", () => {
       subscription.dispose();
     }
   });
+
+  it("flushes before receive on channel change so synchronous unsubscribe drops the next channel's event", async () => {
+    const viewer = keypair();
+    const author = keypair();
+    let socket:
+      | {
+          readyState: number;
+          onopen: (() => void) | null;
+          onmessage: ((event: MessageEvent) => void) | null;
+          onerror: ((event: Event) => void) | null;
+          onclose: ((event: CloseEvent) => void) | null;
+          send: ReturnType<typeof vi.fn>;
+          close: ReturnType<typeof vi.fn>;
+        }
+      | undefined;
+    const sent: unknown[][] = [];
+    const receivedIds: string[] = [];
+    const verifyEvents = vi.fn<FullEventVerifier>(async (items) =>
+      items.map((item) => getEventHash(item) === item.id),
+    );
+    let subscription: ReturnType<typeof subscribeRelayTraffic> | undefined;
+    subscription = subscribeRelayTraffic(
+      "wss://relay.example.com",
+      async (template) => signed(viewer, template),
+      viewer.pubkey,
+      {
+        state: () => {},
+        receive: (events) => {
+          for (const event of events) receivedIds.push(event.id);
+          if (receivedIds.length === 1) {
+            subscription?.update(["ch-a"], ["ch-a"]);
+          }
+        },
+        established: () => {},
+        denied: () => {},
+      },
+      verifyTestSignatures,
+      () => {
+        socket = {
+          readyState: 1,
+          onopen: null,
+          onmessage: null,
+          onerror: null,
+          onclose: null,
+          send: vi.fn((raw: string) => {
+            sent.push(JSON.parse(raw));
+          }),
+          close: vi.fn(),
+        };
+        queueMicrotask(() => socket?.onopen?.());
+        return socket as never;
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      verifyEvents,
+    );
+
+    try {
+      subscription.update(["ch-a", "ch-b"], ["ch-a", "ch-b"]);
+      await vi.waitFor(() => expect(socket).toBeDefined());
+      socket?.onmessage?.(
+        new MessageEvent("message", {
+          data: JSON.stringify(["AUTH", "challenge-batch"]),
+        }),
+      );
+      await vi.waitFor(() =>
+        expect(sent.some((frame) => frame[0] === "AUTH")).toBe(true),
+      );
+      const authFrame = sent.find((frame) => frame[0] === "AUTH");
+      const authId = (authFrame?.[1] as { id: string } | undefined)?.id ?? "";
+      socket?.onmessage?.(
+        new MessageEvent("message", {
+          data: JSON.stringify(["OK", authId, true, ""]),
+        }),
+      );
+      await vi.waitFor(() =>
+        expect(
+          sent.some(
+            (frame) =>
+              frame[0] === "REQ" &&
+              JSON.stringify(frame).includes('"ch-a"') &&
+              JSON.stringify(frame).includes('"ch-b"'),
+          ),
+        ).toBe(true),
+      );
+      const batchReq = sent.find(
+        (frame) =>
+          frame[0] === "REQ" &&
+          JSON.stringify(frame).includes('"ch-a"') &&
+          JSON.stringify(frame).includes('"ch-b"'),
+      );
+      const wire = batchReq?.[1] as string;
+
+      const msgA = message(author, "ch-a", "stay", 1_700_000_010);
+      const msgB = message(author, "ch-b", "unsubscribed", 1_700_000_011);
+
+      for (const frame of [
+        ["EVENT", wire, msgA],
+        ["EVENT", wire, msgB],
+      ]) {
+        socket?.onmessage?.(
+          new MessageEvent("message", { data: JSON.stringify(frame) }),
+        );
+      }
+
+      await vi.waitFor(() => expect(receivedIds).toContain(msgA.id));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(receivedIds).toEqual([msgA.id]);
+    } finally {
+      subscription.dispose();
+    }
+  });
 });
 
 describe("broker-live.ts attested stream skip, head-index drain, and coalescing", () => {
@@ -465,6 +581,152 @@ describe("broker-live.ts attested stream skip, head-index drain, and coalescing"
       expect(receivedIds).toEqual(events.map((event) => event.id));
       expect(receivedBatches).toEqual([64, 64, 22]);
       expect(verifySigs).not.toHaveBeenCalled();
+    } finally {
+      subscription.dispose();
+    }
+  });
+
+  it("isolates COALESCE_EXCLUDED_KINDS and typing frames onto separate delivery boundaries", async () => {
+    const author = keypair();
+    const msg1 = message(author, "general", "before-revoke", 1_700_000_001);
+    const revoke = signed(author, {
+      kind: 39002,
+      created_at: 1_700_000_002,
+      tags: [["d", "general"]],
+      content: "",
+    });
+    const msg2 = message(author, "general", "after-revoke", 1_700_000_003);
+    const typing = signed(author, {
+      kind: 20002,
+      created_at: 1_700_000_004,
+      tags: [["h", "general"]],
+      content: "",
+    });
+    const msg3 = message(author, "general", "after-typing", 1_700_000_005);
+    const ssePayload = [msg1, revoke, msg2, typing, msg3]
+      .map(
+        (event) =>
+          `event: traffic\ndata: ${JSON.stringify({
+            event,
+            provenance: { phase: "live", channelId: "general" },
+            interestRevision: 1,
+          })}\n\n`,
+      )
+      .join("");
+
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(ssePayload));
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(stream, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/event-stream",
+              "X-Buzz-Live-ID": "b".repeat(32),
+              "X-Buzz-Live-Verified": "1",
+            },
+          }),
+      ),
+    );
+
+    const receivedBatches: string[][] = [];
+    const subscription = subscribeBrokerTraffic(
+      "/api/relay",
+      {
+        state: () => {},
+        receive: (batch) => {
+          receivedBatches.push(batch.map((event) => event.id));
+        },
+        established: () => {},
+        denied: () => {},
+      },
+      verifyTestSignatures,
+    );
+
+    try {
+      subscription.update(["general"], ["general"]);
+      await vi.waitFor(() => expect(receivedBatches.flat()).toHaveLength(5));
+      expect(receivedBatches).toEqual([
+        [msg1.id],
+        [revoke.id],
+        [msg2.id],
+        [typing.id],
+        [msg3.id],
+      ]);
+    } finally {
+      subscription.dispose();
+    }
+  });
+
+  it("re-checks channel subscription after flushing a previous channel so synchronous unsubscribe drops the next event", async () => {
+    const author = keypair();
+    const msgA = message(author, "ch-a", "stay", 1_700_000_010);
+    const msgB = message(author, "ch-b", "unsubscribed", 1_700_000_011);
+    const ssePayload = [
+      { event: msgA, channelId: "ch-a" },
+      { event: msgB, channelId: "ch-b" },
+    ]
+      .map(
+        ({ event, channelId }) =>
+          `event: traffic\ndata: ${JSON.stringify({
+            event,
+            provenance: { phase: "live", channelId },
+            interestRevision: 1,
+          })}\n\n`,
+      )
+      .join("");
+
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(ssePayload));
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input) => {
+        if (String(input).endsWith("/stream-interests"))
+          return Response.json({});
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            "Content-Type": "text/event-stream",
+            "X-Buzz-Live-ID": "c".repeat(32),
+            "X-Buzz-Live-Verified": "1",
+          },
+        });
+      }),
+    );
+
+    const receivedIds: string[] = [];
+    let subscription: ReturnType<typeof subscribeBrokerTraffic> | undefined;
+    subscription = subscribeBrokerTraffic(
+      "/api/relay",
+      {
+        state: () => {},
+        receive: (batch) => {
+          for (const event of batch) receivedIds.push(event.id);
+          if (receivedIds.length === 1) {
+            subscription?.update(["ch-a"], ["ch-a"]);
+          }
+        },
+        established: () => {},
+        denied: () => {},
+      },
+      verifyTestSignatures,
+    );
+
+    try {
+      subscription.update(["ch-a", "ch-b"], ["ch-a", "ch-b"]);
+      await vi.waitFor(() => expect(receivedIds).toContain(msgA.id));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(receivedIds).toEqual([msgA.id]);
     } finally {
       subscription.dispose();
     }
