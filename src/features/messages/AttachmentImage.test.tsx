@@ -126,6 +126,18 @@ for (const [metadata, preview] of [
     });
     const retry = decode(next);
     await retry.fail();
+    if (preview) {
+      // A failed timeline copy tries the original before offering Retry.
+      expect(next.container.querySelector("img")).toHaveAttribute(
+        "src",
+        source,
+      );
+      expect(next.getByRole("link")).not.toHaveAttribute("data-image-ready");
+      expect(
+        next.queryByRole("button", { name: "Retry image" }),
+      ).not.toBeInTheDocument();
+      await decode(next).fail();
+    }
     const frame = next.container.querySelector("[data-media-preview]");
     expect(frame).toHaveStyle({ aspectRatio: "360 / 30" });
     expect(frame).not.toHaveAttribute("data-image-ready");
