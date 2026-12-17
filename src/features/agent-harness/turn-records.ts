@@ -6,6 +6,7 @@ import { CONTEXT_TAG } from "../relay/context-size";
 import type { EventData } from "../relay/events";
 import {
   chipsBound,
+  readMessageTokens,
   MESSAGE_TOKENS_TAG,
   MESSAGE_TOKENS_TEXT_TAG,
 } from "../messages/message-tokens";
@@ -163,9 +164,20 @@ export const eventBody = (
     names?: ((pubkey: string) => AuthorNames | undefined) | undefined;
   }>,
 ) => {
-  // Chips an older build's edit left behind no longer describe the text, so
-  // the agent never sees them.
-  const stale = !!event.tags && !chipsBound(event);
+  // Chips an older build's edit left behind no longer describe the text, and
+  // chips no reader can parse describe nothing, so the agent sees neither,
+  // as readers draw neither.
+  const stale =
+    !!event.tags &&
+    (!chipsBound(event) ||
+      (() => {
+        try {
+          readMessageTokens(event);
+          return false;
+        } catch {
+          return true;
+        }
+      })());
   const shown = Object.fromEntries(
     Object.entries(event)
       .filter(([key]) => key !== "sig")

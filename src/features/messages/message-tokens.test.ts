@@ -231,13 +231,36 @@ it("carries a plugin chip's label in the text and its owner and items in the tag
     },
     { ...chip, items: [{ id: "", text: "a" }] },
     { ...chip, items: [{ id: "i", text: 2 }] },
-    { ...chip, items: [{ id: "i", text: "a", extra: true }] },
+    // Bidi controls could reorder what a reader sees.
+    { ...chip, items: [{ id: "i", text: "pay \u202eevil" }] },
+    { ...chip, items: [{ id: "i", text: "isolate \u2067x\u2069" }] },
     {
       ...chip,
       items: Array.from({ length: 33 }, (_, i) => ({ id: `${i}`, text: "" })),
     },
   ])
     expect(() => messageTokenTags([bad as ComposerToken])).toThrow();
+});
+
+it("reads a chip whose item has fields a newer build adds, beside the chips it knows", () => {
+  const newer = {
+    kind: "plugin",
+    id: "c1",
+    label: "Plan",
+    owner: "example/plans",
+    items: [{ id: "i", text: "Ship it", added: { later: true } }],
+  };
+  const folder = { kind: "folder", id: "/notes", label: "notes" };
+  const content = "Plan /notes";
+  const read = readMessageTokens({
+    content,
+    tags: [["buzz-tokens-v1", JSON.stringify([newer, folder])]],
+  });
+  expect(read).toHaveLength(2);
+  expect(read[1]).toEqual(folder);
+  expect(read[0]?.kind === "plugin" && read[0].items?.[0]?.text).toBe(
+    "Ship it",
+  );
 });
 
 it("measures chips as the signed event holds them, and the text and chips together", () => {

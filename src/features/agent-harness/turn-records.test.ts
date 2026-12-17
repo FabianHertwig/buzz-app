@@ -136,7 +136,7 @@ it("shows who wrote text the owner relayed, only on the owner's own message", ()
   expect(readEventBody(body)).toEqual({ pubkey, request: "go" });
 });
 
-it("leaves out chips whose text binding no longer matches, and keeps the rest", () => {
+it("leaves out chips whose text binding no longer matches or that don't parse, and keeps the rest", () => {
   const chips = ["buzz-tokens-v1", '[{"kind":"folder","id":"/a","label":"a"}]'];
   const bind = (text: string) => [
     "buzz-tokens-text",
@@ -151,4 +151,10 @@ it("leaves out chips whose text binding no longer matches, and keeps the rest", 
   ]);
   expect(shown("Use b", [chips, bind("Use a")])).toEqual([]);
   expect(shown("Use b", [chips])).toEqual([chips]);
+  // Chips no reader can parse go too, as readers draw none.
+  const broken = ["buzz-tokens-v1", "{not json"];
+  expect(shown("Use a", [broken, bind("Use a")])).toEqual([]);
+  expect(shown("Use a", [["e", "x".repeat(64)], broken])).toEqual([
+    ["e", "x".repeat(64)],
+  ]);
 });

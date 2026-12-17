@@ -499,10 +499,16 @@ export type ComposerAccessory = Readonly<{
    * same list, read-only, to every reader. */
   chip?:
     | Readonly<{
-        /** Drawn before each chip's label, scaled to the chip's icon box. */
+        /** Drawn before each chip's label, scaled to the chip's icon box.
+         * In a sent message `chip` is whatever its sender signed: untrusted
+         * sender data, never a handle to this device's state. */
         icon?: ComponentType<{ chip: ComposerChip }> | undefined;
         /** Draws one item's row in the popover; the host draws `item.text`
-         * without it, and where the plugin is absent or fails. */
+         * without it, and where the plugin is absent or fails. In a sent
+         * message `chip` and `item` come from whoever signed it, and the
+         * owner that routed them here is a string the sender chose: treat
+         * them as untrusted sender data, and never look up local or private
+         * state by `item.id` as if this plugin had made it. */
         renderItem?: ComponentType<ComposerChipItemProps> | undefined;
         /** Called after the user removes an item in the draft; the host has
          * already removed it, and the chip with its last item. */

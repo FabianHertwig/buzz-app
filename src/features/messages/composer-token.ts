@@ -27,7 +27,8 @@ export type ComposerToken = Readonly<
 export type ComposerChipItem = Readonly<{ id: string; text: string }>;
 
 /** A plugin chip's rows: at most 32, unique ids, their text 4 KB of UTF-8
- * all told. */
+ * all told, with no bidi controls. Extra fields a newer build adds are
+ * ignored; the token's 8 KB bound already holds them. */
 function validItems(items: unknown) {
   if (items === undefined) return true;
   if (!Array.isArray(items) || items.length > 32) return false;
@@ -38,13 +39,13 @@ function validItems(items: unknown) {
       !item ||
       typeof item !== "object" ||
       Array.isArray(item) ||
-      Object.keys(item).some((key) => key !== "id" && key !== "text") ||
       typeof item.id !== "string" ||
       !item.id ||
       item.id.length > 256 ||
       /\p{Cc}/u.test(item.id) ||
       ids.has(item.id) ||
-      typeof item.text !== "string"
+      typeof item.text !== "string" ||
+      /[\u202a-\u202e\u2066-\u2069]/u.test(item.text)
     )
       return false;
     ids.add(item.id);
