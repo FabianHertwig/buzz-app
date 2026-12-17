@@ -497,6 +497,21 @@ it.each([false, true])("restores quiet replies (intent %s)", async (marked) => {
     await retry.admissions.route(input(reply(answer.id, 10))),
   ).toBeUndefined();
   expect(read).not.toHaveBeenCalled();
+  await first.admissions.rememberQuietRequest(
+    agent,
+    owner.pubkey,
+    source.channelId,
+    ask,
+  );
+  const add = first.storage.add;
+  vi.spyOn(first.storage, "add")
+    .mockImplementationOnce(add)
+    .mockRejectedValueOnce(new Error("Interrupted save"));
+  await expect(first.admissions.route(input(ask))).rejects.toThrow(
+    "Interrupted save",
+  );
+  read.mockResolvedValueOnce(ask);
+  expect(await retry.admissions.route(input(reply(ask.id, 18)))).toEqual(route);
   expect(await first.admissions.route(input(ask))).toEqual(route);
   expect(
     first.admissions.controlSource(
