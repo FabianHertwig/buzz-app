@@ -270,3 +270,43 @@ it("gives a chip-owning accessory only its own chips, with commands that end wit
   entries = [plain];
   expect(chips?.insert({ id: "d", label: "D" })).toBe(false);
 });
+
+it("ends an accessory's chip commands when it unmounts, still registered", () => {
+  let chips: ComposerAccessoryProps["chips"];
+  const owner: Contribution<ComposerAccessory> = {
+    id: "owner",
+    key: "test:owner",
+    pluginId: "test",
+    revision: "one",
+    title: "owner",
+    component: (props: ComposerAccessoryProps) => {
+      chips = props.chips;
+      return null;
+    },
+    chip: {},
+  };
+  const entries = [owner];
+  const registry = { snapshot: () => entries, subscribe: () => () => {} };
+  const insert = vi.fn(() => true);
+  const view = render(
+    <ComposerAccessories
+      registry={registry}
+      session={{} as RelaySession}
+      scope="scope"
+      channelId="channel"
+      open={() => false}
+      canOpen={() => false}
+      draftChips={{
+        list: [],
+        insert,
+        remove: vi.fn(() => true),
+        update: vi.fn(() => true),
+      }}
+    />,
+  );
+  expect(chips?.insert({ id: "a", label: "A" })).toBe(true);
+  // Late async work in the plugin still holds the old commands.
+  view.unmount();
+  expect(chips?.insert({ id: "b", label: "B" })).toBe(false);
+  expect(insert).toHaveBeenCalledTimes(1);
+});

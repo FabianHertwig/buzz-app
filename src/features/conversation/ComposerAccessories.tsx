@@ -104,7 +104,7 @@ const OwnedAccessory = memo(function OwnedAccessory({
   const session = props.session;
   const [generation, renew] = useReducer((count: number) => count + 1, 0);
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new generation replaces a retired set.
-  const { commands, lifetime } = useMemo(() => {
+  const { commands, lifetime, active } = useMemo(() => {
     const lifetime = { live: false, retired: false };
     const active = () =>
       lifetime.live &&
@@ -122,7 +122,7 @@ const OwnedAccessory = memo(function OwnedAccessory({
         ? () => active() && (current.current.openThread?.() ?? false)
         : undefined,
     };
-    return { commands, lifetime };
+    return { commands, lifetime, active };
   }, [entry, registry, session, canOpenThread, generation]);
   useLayoutEffect(() => {
     if (lifetime.retired) return renew();
@@ -149,7 +149,7 @@ const OwnedAccessory = memo(function OwnedAccessory({
       hostCanOpen(target),
     [registry, entry, hostCanOpen],
   );
-  const owned = useOwnedChips(draftChips, entry, registry);
+  const owned = useOwnedChips(draftChips, entry.key, active);
   const Accessory = entry.component;
   return (
     <Accessory
@@ -162,17 +162,18 @@ const OwnedAccessory = memo(function OwnedAccessory({
 });
 
 /** One owner's chips: the list keeps its identity while they don't change,
- * and the commands end when the contribution retires. */
+ * and the commands work only while the accessory's mount is live, as its
+ * other commands do. */
 function useOwnedChips(
   draft: DraftChips | undefined,
-  entry: Contribution<ComposerAccessory>,
-  registry: ContributionReader<ComposerAccessory>,
+  owner: string,
+  active: () => boolean,
 ): ComposerChips | undefined {
   const latest = useRef(draft);
   useLayoutEffect(() => {
     latest.current = draft;
   });
-  const mine = (draft?.list ?? []).filter((chip) => chip.owner === entry.key);
+  const mine = (draft?.list ?? []).filter((chip) => chip.owner === owner);
   const signature = JSON.stringify(
     mine.map(({ id, label, context }) => [id, label, context ?? null]),
   );
@@ -194,15 +195,14 @@ function useOwnedChips(
   const enabled = !!draft;
   return useMemo(() => {
     if (!enabled) return undefined;
-    const live = () => registry.snapshot().includes(entry);
     return Object.freeze({
       list,
       insert: (chip: ComposerChip) =>
-        live() && (latest.current?.insert(entry.key, chip) ?? false),
+        active() && (latest.current?.insert(owner, chip) ?? false),
       remove: (id: string) =>
-        live() && (latest.current?.remove(entry.key, id) ?? false),
+        active() && (latest.current?.remove(owner, id) ?? false),
       update: (chip: ComposerChip) =>
-        live() && (latest.current?.update(entry.key, chip) ?? false),
+        active() && (latest.current?.update(owner, chip) ?? false),
     });
-  }, [enabled, list, entry, registry]);
+  }, [enabled, list, owner, active]);
 }
