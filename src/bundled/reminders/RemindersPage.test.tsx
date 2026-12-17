@@ -7,6 +7,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
@@ -275,7 +276,12 @@ it("adds or edits a saved item's note from its row, and keeps a note-only item's
   );
   await user.click(await screen.findByRole("menuitem", { name: "Edit note…" }));
   const edit = await screen.findByRole("dialog", { name: "Edit note" });
-  await user.clear(within(edit).getByLabelText(/^Note/));
+  const field = within(edit).getByLabelText(/^Note/);
+  // Typing adds to the note, after its text.
+  await waitFor(() => expect(field).toHaveFocus());
+  await user.keyboard(" at 10");
+  expect(field).toHaveValue("stand-up at 10");
+  await user.clear(field);
   expect(within(edit).getByRole("button", { name: "Save" })).toBeDisabled();
 });
 

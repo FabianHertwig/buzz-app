@@ -101,6 +101,12 @@ function NoteField({
         maxLength={NOTE_MAX_LENGTH}
         disabled={disabled}
         onChange={(event) => onChange(event.target.value)}
+        // Focus from a popover or Tab lands after the text, so typing adds
+        // to the note; a click still puts the caret where it lands.
+        onFocus={(event) => {
+          const end = event.currentTarget.value.length;
+          event.currentTarget.setSelectionRange(end, end);
+        }}
       />
     </Field>
   );
