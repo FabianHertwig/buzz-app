@@ -297,8 +297,10 @@ fn parse(bytes: &[u8], at: usize) -> Option<Parsed> {
         return None;
     }
     let wide: Vec<u16> = name
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
         .collect();
     Some(Parsed {
         next: header.NextEntryOffset,
