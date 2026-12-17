@@ -7,6 +7,7 @@ import {
 } from "./read-state";
 import { effectiveFrontier, READ_RETENTION_SECONDS } from "./read-state-model";
 import {
+  browserReadStateStorage,
   newReadJournal,
   READ_LOCAL_UNREAD_KEYS,
   readJournal,
@@ -4103,4 +4104,62 @@ it("hasRemoteOnlyFrontier distinguishes peer-only frontiers from local reads", a
   expect(reads.hasRemoteOnlyFrontier("room")).toBe(true);
 
   reads.dispose();
+});
+
+it("uses strict IndexedDB durability for browserReadStateStorage.update", async () => {
+  const viewer = keypair().pubkey;
+  const transactionCalls: unknown[][] = [];
+  const stored = new Map<string, unknown>();
+  const store = {
+    get: vi.fn((key: string) => {
+      const request: { result?: unknown; onsuccess?: () => void } = {};
+      queueMicrotask(() => {
+        request.result = stored.get(key);
+        request.onsuccess?.();
+      });
+      return request;
+    }),
+    put: vi.fn((value: unknown, key: string) => {
+      stored.set(key, value);
+    }),
+  };
+  const db = {
+    objectStoreNames: { contains: () => true },
+    transaction: vi.fn((...args: unknown[]) => {
+      transactionCalls.push(args);
+      const tx: {
+        objectStore: () => typeof store;
+        oncomplete?: () => void;
+        onabort?: () => void;
+        onerror?: () => void;
+      } = {
+        objectStore: () => store,
+      };
+      setTimeout(() => tx.oncomplete?.(), 0);
+      return tx;
+    }),
+    close: vi.fn(),
+  };
+  vi.stubGlobal("indexedDB", {
+    open: vi.fn(() => {
+      const request: { result?: typeof db; onsuccess?: () => void } = {};
+      queueMicrotask(() => {
+        request.result = db;
+        request.onsuccess?.();
+      });
+      return request;
+    }),
+  });
+  const storage = browserReadStateStorage("viewer:relay", viewer);
+  try {
+    await storage.update((current) => current ?? newReadJournal());
+    expect(transactionCalls).toContainEqual([
+      "partitions",
+      "readwrite",
+      { durability: "strict" },
+    ]);
+  } finally {
+    storage.close();
+    vi.unstubAllGlobals();
+  }
 });

@@ -842,7 +842,7 @@ describe("device-local startup", () => {
     ]);
     const written = vi.spyOn(storage, "writeProfiles");
     written.mockClear();
-    const { owner } = setup(storage, true);
+    const { owner } = setup(storage);
     await owner.restore();
     await vi.waitFor(() => expect(written).toHaveBeenCalled());
     expect(

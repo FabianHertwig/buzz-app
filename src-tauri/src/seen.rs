@@ -1,75 +1,74 @@
 use crate::identity::IdentityHost;
 use nostr::key::PublicKey;
 use rusqlite::{params, Connection, TransactionBehavior};
+#[cfg(unix)]
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
 };
+use std::{path::Path, time::Duration};
 use tauri::Manager;
 
+fn open_connection(path: &Path) -> rusqlite::Result<Connection> {
+    let connection = Connection::open(path)?;
+    connection.busy_timeout(Duration::from_secs(2))?;
+    let journal_mode: String = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match connection.execute_batch("PRAGMA journal_mode = WAL;") {
+                Ok(()) => break,
+                Err(rusqlite::Error::SqliteFailure(code, _))
+                    if matches!(
+                        code.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    connection.execute_batch(
+        "PRAGMA synchronous = NORMAL;
+         CREATE TABLE IF NOT EXISTS seen_marks (
+             viewer TEXT NOT NULL,
+             mark TEXT NOT NULL,
+             PRIMARY KEY (viewer, mark)
+         ) WITHOUT ROWID;",
+    )?;
+    Ok(connection)
+}
+
+#[cfg(unix)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileIdentity {
-    #[cfg(unix)]
     device: u64,
-    #[cfg(unix)]
     inode: u64,
 }
 
+#[cfg(unix)]
 fn file_identity(path: &Path) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(FileIdentity {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        Some(FileIdentity {})
-    }
+    Some(FileIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
 }
 
+#[cfg(unix)]
 struct CachedConnection {
     connection: Connection,
     identity: Option<FileIdentity>,
 }
 
+#[cfg(unix)]
 impl CachedConnection {
     fn open(path: &Path) -> rusqlite::Result<Self> {
-        let connection = Connection::open(path)?;
-        connection.busy_timeout(Duration::from_secs(2))?;
-        let journal_mode: String =
-            connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
-        if !journal_mode.eq_ignore_ascii_case("wal") {
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            loop {
-                match connection.execute_batch("PRAGMA journal_mode = WAL;") {
-                    Ok(()) => break,
-                    Err(rusqlite::Error::SqliteFailure(code, _))
-                        if matches!(
-                            code.code,
-                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                        ) && std::time::Instant::now() < deadline =>
-                    {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-        connection.execute_batch(
-            "PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS seen_marks (
-                 viewer TEXT NOT NULL,
-                 mark TEXT NOT NULL,
-                 PRIMARY KEY (viewer, mark)
-             ) WITHOUT ROWID;",
-        )?;
+        let connection = open_connection(path)?;
         Ok(Self {
             connection,
             identity: file_identity(path),
@@ -84,13 +83,16 @@ impl CachedConnection {
     }
 }
 
+#[cfg(unix)]
 type ConnectionSlot = Arc<Mutex<Option<CachedConnection>>>;
 
+#[cfg(unix)]
 #[derive(Clone, Default)]
 pub(crate) struct SeenHost {
     connections: Arc<Mutex<HashMap<PathBuf, ConnectionSlot>>>,
 }
 
+#[cfg(unix)]
 impl SeenHost {
     fn slot(&self, path: &Path) -> Result<ConnectionSlot, String> {
         let mut table = self
@@ -144,6 +146,23 @@ impl SeenHost {
                 Err(error.to_string())
             }
         }
+    }
+}
+
+#[cfg(not(unix))]
+#[derive(Clone, Default)]
+pub(crate) struct SeenHost;
+
+#[cfg(not(unix))]
+impl SeenHost {
+    pub(crate) fn merge(
+        &self,
+        path: &Path,
+        viewer: &str,
+        marks: &[String],
+    ) -> Result<Vec<String>, String> {
+        let mut connection = open_connection(path).map_err(|error| error.to_string())?;
+        merge_on(&mut connection, viewer, marks).map_err(|error| error.to_string())
     }
 }
 
@@ -293,5 +312,20 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
+        drop(after_erase);
+
+        let replacement = dir.path().join("replacement.sqlite3");
+        let replacement_host = SeenHost::default();
+        replacement_host
+            .merge(&replacement, "alice", &["plugin/replaced".into()])
+            .unwrap();
+        drop(replacement_host);
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));
+        std::fs::rename(&replacement, &path).unwrap();
+        assert_eq!(
+            host.merge(&path, "alice", &[]).unwrap(),
+            ["plugin/replaced"]
+        );
     }
 }

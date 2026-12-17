@@ -628,6 +628,7 @@ export function createChannelStore(
   let profilesRestored = false;
   // Event ids last written to the mirror; undefined when the disk copy is unknown.
   let mirrored: string | undefined;
+  let profilesRefreshedAt: number | undefined;
   // Verified heads last mirrored, kept while this session has no
   // verified-profile authority to hold newer ones.
   let savedVerified: readonly RelayEvent[] = [];
@@ -2248,6 +2249,17 @@ export function createChannelStore(
             if (newer(previous, profileEvent) === profileEvent)
               pendingProfiles.set(profileEvent.pubkey, profileEvent);
           }
+          if (initial && pendingProfiles.size) {
+            const flushed = [...pendingProfiles.values()];
+            pendingProfiles.clear();
+            directory.accept(flushed);
+            if (
+              disposed ||
+              generation !== epoch ||
+              !authorized(record.channelId)
+            )
+              return;
+          }
           headChanged(record.channelId, evictions);
           const state = windows.get(record.channelId);
           if (
@@ -2326,7 +2338,7 @@ export function createChannelStore(
   }
   /** Mirror the most recently used profiles so the next session starts with
    * their names. Like the directory, only a full cache clear empties it. */
-  function saveProfiles() {
+  function saveProfiles(force = false) {
     clearTimeout(profileSave);
     profileSave = undefined;
     if (!persistence || disposed) return;
@@ -2363,9 +2375,15 @@ export function createChannelStore(
       .map((event) => event.id)
       .sort()
       .join(":");
-    if (signature === mirrored) return;
+    if (!force && signature === mirrored) return;
     mirrored = signature;
-    void persistence.writeProfiles(events, statuses).catch(() => {
+    const write =
+      profilesRefreshedAt !== undefined
+        ? persistence.writeProfiles(events, statuses, {
+            refreshedAt: profilesRefreshedAt,
+          })
+        : persistence.writeProfiles(events, statuses);
+    void write.catch(() => {
       mirrored = undefined;
     });
   }
@@ -2374,12 +2392,12 @@ export function createChannelStore(
   async function restoreProfiles() {
     const generation = cleared;
     let saved: unknown[] | undefined;
-    let savedAt: number | undefined;
+    let refreshedAt: number | undefined;
     try {
       if (persistence?.readProfilesSnapshot) {
         const snapshot = await persistence.readProfilesSnapshot();
         saved = snapshot?.events;
-        savedAt = snapshot?.savedAt;
+        refreshedAt = snapshot?.refreshedAt;
       } else {
         saved = await persistence?.readProfiles?.();
       }
@@ -2408,6 +2426,23 @@ export function createChannelStore(
           await yieldToHost();
           if (disposed || generation !== cleared) return;
         }
+      if (
+        profiles.length === saved.length &&
+        mirrored === undefined &&
+        generation === cleared
+      ) {
+        mirrored = profiles
+          .map((event) => event.id)
+          .sort()
+          .join(":");
+      }
+      if (
+        refreshedAt !== undefined &&
+        Number.isFinite(refreshedAt) &&
+        generation === cleared
+      ) {
+        profilesRefreshedAt = refreshedAt;
+      }
       // Verified names first, so restored kind 0 names publish with them.
       savedVerified = profiles
         .filter((event) => event.kind === VERIFIED_PROFILE_KIND)
@@ -2419,18 +2454,30 @@ export function createChannelStore(
         profiles.filter((event) => event.kind === USER_STATUS_KIND),
       );
       const profilesFresh =
-        savedAt !== undefined &&
-        Number.isFinite(savedAt) &&
-        now() - savedAt >= 0 &&
-        now() - savedAt < PROFILE_CACHE_FRESH_FOR;
-      if (!options.cachedOnly && names.length && !profilesFresh)
+        refreshedAt !== undefined &&
+        Number.isFinite(refreshedAt) &&
+        now() - refreshedAt >= 0 &&
+        now() - refreshedAt < PROFILE_CACHE_FRESH_FOR;
+      if (!options.cachedOnly && names.length && !profilesFresh) {
+        const cancelledBefore = directory.queries.cancelledReads?.() ?? 0;
         void directory
           .ensure(
             names.map((event) => event.pubkey),
             "background",
             true,
           )
+          .then(() => {
+            if (
+              disposed ||
+              generation !== cleared ||
+              (directory.queries.cancelledReads?.() ?? 0) !== cancelledBefore
+            )
+              return;
+            profilesRefreshedAt = now();
+            saveProfiles(true);
+          })
           .catch(() => {});
+      }
     } catch {
       // A corrupt copy never blocks fresh reads; the next save replaces it.
     } finally {
@@ -4342,6 +4389,7 @@ export function createChannelStore(
     clearTimeout(profileSave);
     profileSave = undefined;
     mirrored = undefined;
+    profilesRefreshedAt = undefined;
     savedVerified = [];
     savedAuthority = undefined;
     await persistence?.clear();

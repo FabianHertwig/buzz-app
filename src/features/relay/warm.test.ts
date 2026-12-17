@@ -3,14 +3,17 @@ import { createRelaySession } from "./session";
 import { PROFILE_CACHE_FRESH_FOR, WARM_CACHE_FRESH_FOR } from "./store";
 import {
   bounds,
+  cachedRoster,
   flush,
   keypair,
   metadata,
   profile,
   roster,
   scriptedTransport,
+  signed,
 } from "./testing";
 import type { HeadPersistence, SavedHead } from "./persistence";
+import { eventDto } from "./events";
 
 const relay = keypair(),
   viewer = keypair();
@@ -184,6 +187,7 @@ describe("roster warming", () => {
       readProfilesSnapshot: vi.fn(async () => ({
         events: mirrorEvents,
         savedAt: clock - 5_000,
+        refreshedAt: clock - 5_000,
       })),
     };
     const { store, queries, next, pending } = setup({
@@ -224,7 +228,8 @@ describe("roster warming", () => {
       readProfiles: vi.fn(async () => mirrorEvents),
       readProfilesSnapshot: vi.fn(async () => ({
         events: mirrorEvents,
-        savedAt: clock - PROFILE_CACHE_FRESH_FOR - 5_000,
+        savedAt: clock - 5_000,
+        refreshedAt: clock - PROFILE_CACHE_FRESH_FOR - 5_000,
       })),
     };
     const staleRun = setup({
@@ -266,5 +271,182 @@ describe("roster warming", () => {
     clock += 61_000; // Outlive the freshness lease.
     queries.warm?.([]);
     expect(pending).toHaveLength(0); // Demand owns the open channel.
+  });
+
+  it("publishes cached profiles for initialChannelId before reveal completes", async () => {
+    const clock = Date.now();
+    const initialAuthor = keypair();
+    const otherAuthor = keypair();
+    const initialProfile = profile(initialAuthor, { name: "Initial Author" });
+    const otherProfile = profile(otherAuthor, { name: "Other Author" });
+    let releaseOtherVerify!: () => void;
+    const otherVerifyGate = new Promise<void>((resolve) => {
+      releaseOtherVerify = resolve;
+    });
+    const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
+    scripted.transport = {
+      ...scripted.transport,
+      verifyStored: vi.fn(async (raw: readonly unknown[]) => {
+        const events = raw.map((value) => eventDto(value));
+        if (events.some((event) => event.id === otherProfile.id))
+          await otherVerifyGate;
+        return events;
+      }),
+    };
+    const disk: HeadPersistence = {
+      ...memoryDisk([
+        {
+          channelId: "ch-initial",
+          savedAt: clock - 5_000,
+          events: empty("ch-initial"),
+          profiles: [initialProfile],
+        },
+        {
+          channelId: "ch-other",
+          savedAt: clock - 10_000,
+          events: empty("ch-other"),
+          profiles: [otherProfile],
+        },
+      ]),
+      roster: cachedRoster(relay.pubkey, discovery(["ch-initial", "ch-other"])),
+    };
+    const store = createRelaySession(scripted.transport, {
+      prepared: true,
+      warm: false,
+      persistence: disk,
+      initialChannelId: "ch-initial",
+      now: () => clock,
+    });
+    try {
+      const stopList = store.session.channels.subscribeList(() => {
+        if (store.session.channels.list().channels.length)
+          store.session.channels.ensure("ch-initial");
+      });
+      let profilePresentAtReveal = false;
+      const unsubscribe = store.session.channels.subscribeWindow(
+        "ch-initial",
+        () => {
+          if (store.session.channels.window("ch-initial").status === "ready") {
+            profilePresentAtReveal = store.session.profiles
+              .snapshot()
+              .has(initialAuthor.pubkey);
+          }
+        },
+      );
+      await store.restore();
+      expect(profilePresentAtReveal).toBe(true);
+      expect(store.session.profiles.snapshot().has(initialAuthor.pubkey)).toBe(
+        true,
+      );
+      expect(store.session.profiles.snapshot().has(otherAuthor.pubkey)).toBe(
+        false,
+      );
+      stopList();
+      unsubscribe();
+      releaseOtherVerify();
+      await vi.waitFor(() =>
+        expect(store.session.profiles.snapshot().has(otherAuthor.pubkey)).toBe(
+          true,
+        ),
+      );
+    } finally {
+      releaseOtherVerify();
+      store.dispose();
+    }
+  });
+
+  it("does not rewrite unchanged profile mirrors on restore and bases freshness on completed profile refreshes", async () => {
+    let clock = 1_700_000_000_000;
+    const alice = keypair();
+    const aliceProfile = profile(alice, { name: "Alice" });
+    const statusEvent = eventDto(
+      signed(alice, {
+        kind: 30315,
+        created_at: Math.floor(clock / 1000),
+        content: "In a meeting",
+        tags: [["d", "general"]],
+      }),
+    );
+    let storedRow:
+      | { events: unknown[]; savedAt: number; refreshedAt?: number }
+      | undefined = {
+      events: [aliceProfile],
+      savedAt: clock - PROFILE_CACHE_FRESH_FOR - 5_000,
+    };
+    const writeProfiles = vi.fn(
+      async (
+        events: readonly unknown[],
+        optional: readonly unknown[] = [],
+        options?: { refreshedAt?: number },
+      ) => {
+        storedRow = {
+          events: [...events, ...optional],
+          savedAt: clock,
+          ...(typeof options?.refreshedAt === "number"
+            ? { refreshedAt: options.refreshedAt }
+            : {}),
+        };
+      },
+    );
+    const makeDisk = (): HeadPersistence => ({
+      ...memoryDisk([]),
+      readProfiles: vi.fn(async () => storedRow?.events ?? []),
+      readProfilesSnapshot: vi.fn(async () => ({
+        events: storedRow?.events ?? [],
+        ...(storedRow?.savedAt !== undefined
+          ? { savedAt: storedRow.savedAt }
+          : {}),
+        ...(storedRow?.refreshedAt !== undefined
+          ? { refreshedAt: storedRow.refreshedAt }
+          : {}),
+      })),
+      writeProfiles,
+    });
+
+    const first = setup({ persistence: makeDisk(), now: () => clock });
+    await first.store.restore();
+    await vi.waitFor(() => expect(first.pending).toHaveLength(1));
+    expect(first.pending[0]?.filters[0]?.kinds).toEqual([0]);
+    first.next().respond([aliceProfile]);
+    await vi.waitFor(() => expect(storedRow?.refreshedAt).toBe(clock));
+    first.store.dispose();
+
+    clock += 5 * 60_000;
+    writeProfiles.mockClear();
+    const secondWire = scriptedTransport(viewer.pubkey, relay.pubkey, {
+      statuses: true,
+    });
+    const secondStore = createRelaySession(secondWire.transport, {
+      prepared: true,
+      warm: true,
+      persistence: makeDisk(),
+      now: () => clock,
+    });
+    await secondStore.restore();
+    await flush();
+    expect(writeProfiles).not.toHaveBeenCalled();
+    expect(secondWire.pending).toHaveLength(0);
+
+    clock += 3 * 60_000;
+    const unwatch = secondStore.session.statuses.watch([alice.pubkey]);
+    await vi.waitFor(() => expect(secondWire.pending).toHaveLength(1));
+    secondWire.next().respond([statusEvent]);
+    await vi.waitFor(() => expect(writeProfiles).toHaveBeenCalled(), {
+      timeout: 3000,
+    });
+    expect(storedRow?.savedAt).toBe(clock);
+    expect(storedRow?.refreshedAt).toBe(1_700_000_000_000);
+    unwatch();
+    secondStore.dispose();
+
+    clock = 1_700_000_000_000 + PROFILE_CACHE_FRESH_FOR + 60_000;
+    writeProfiles.mockClear();
+    const third = setup({ persistence: makeDisk(), now: () => clock });
+    await third.store.restore();
+    await vi.waitFor(() => expect(third.pending).toHaveLength(1));
+    expect(third.pending[0]?.filters[0]?.kinds).toEqual([0]);
+    third.next().respond([aliceProfile]);
+    await vi.waitFor(() => expect(storedRow?.refreshedAt).toBe(clock));
+    third.store.dispose();
   });
 });

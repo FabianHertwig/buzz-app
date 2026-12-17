@@ -358,7 +358,13 @@ it("exposes savedAt from readProfilesSnapshot without changing the stored row fo
       },
     }) as unknown as IDBRequest<T>;
   const store: Store = {
-    get: vi.fn(() => answer({ data: [{ id: "p1" }], savedAt: 1_700_000_000 })),
+    get: vi.fn(() =>
+      answer({
+        data: [{ id: "p1" }],
+        savedAt: 1_700_000_000,
+        refreshedAt: 1_699_999_000,
+      }),
+    ),
   };
   vi.stubGlobal("indexedDB", {
     open: () => ({
@@ -380,5 +386,6 @@ it("exposes savedAt from readProfilesSnapshot without changing the stored row fo
   await expect(cache.readProfilesSnapshot?.()).resolves.toEqual({
     events: [{ id: "p1" }],
     savedAt: 1_700_000_000,
+    refreshedAt: 1_699_999_000,
   });
 });

@@ -3,7 +3,7 @@ use crate::relay::agent::AgentEvent;
 use rusqlite::{params, Connection, Transaction};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     path::PathBuf,
 };
 
@@ -221,32 +221,12 @@ impl Store {
         revision: i64,
         now: i64,
     ) -> Result<()> {
-        self.ingest_batch(
-            viewer,
-            community,
-            std::slice::from_ref(event),
-            revision,
-            now,
-        )
-    }
-    pub(super) fn ingest_batch(
-        &mut self,
-        viewer: &str,
-        community: &str,
-        events: &[AgentEvent],
-        revision: i64,
-        now: i64,
-    ) -> Result<()> {
-        let mut serialized = Vec::with_capacity(events.len());
-        for event in events {
-            let raw = serde_json::to_string(event).map_err(|_| "Invalid archive envelope")?;
-            let subscription = if event.kind == 24200 {
-                "observer"
-            } else {
-                "metrics"
-            };
-            serialized.push((event, subscription, raw));
-        }
+        let raw = serde_json::to_string(event).map_err(|_| "Invalid archive envelope")?;
+        let subscription = if event.kind == 24200 {
+            "observer"
+        } else {
+            "metrics"
+        };
         let transaction = database(
             self.connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
@@ -259,33 +239,16 @@ impl Store {
         if current != revision {
             return Err("Archive revision changed".into());
         }
-        if serialized.is_empty() {
-            return database(transaction.commit());
-        }
-        let mut subscription_policies: HashMap<&str, (bool, i64)> = HashMap::new();
-        for &(_, subscription, _) in &serialized {
-            if !subscription_policies.contains_key(subscription) {
-                let policy: (bool, i64) = database(transaction.query_row(
-                    "SELECT enabled,budget FROM archive_subscriptions WHERE viewer=?1 AND community=?2 AND name=?3",
-                    params![viewer, community, subscription],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+        let (enabled, budget): (bool, i64) = database(transaction.query_row(
+            "SELECT enabled,budget FROM archive_subscriptions WHERE viewer=?1 AND community=?2 AND name=?3",
+            params![viewer, community, subscription],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ))?;
+        if enabled {
+            {
+                let mut insert = database(transaction.prepare_cached(
+                    "INSERT OR IGNORE INTO archive_events(viewer,community,subscription,id,agent,kind,created,received,bytes,envelope) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 ))?;
-                subscription_policies.insert(subscription, policy);
-            }
-        }
-        let mut touched_agents: BTreeSet<(&str, u16, &str)> = BTreeSet::new();
-        let mut touched_subscriptions: BTreeSet<(&str, u16)> = BTreeSet::new();
-        {
-            let mut insert = database(transaction.prepare_cached(
-                "INSERT OR IGNORE INTO archive_events(viewer,community,subscription,id,agent,kind,created,received,bytes,envelope) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            ))?;
-            for (event, subscription, raw) in &serialized {
-                let Some(&(enabled, _)) = subscription_policies.get(subscription) else {
-                    continue;
-                };
-                if !enabled {
-                    continue;
-                }
                 database(insert.execute(params![
                     viewer,
                     community,
@@ -298,32 +261,22 @@ impl Store {
                     raw.len() as i64,
                     raw
                 ]))?;
-                touched_agents.insert((subscription, event.kind, event.pubkey.as_str()));
-                touched_subscriptions.insert((subscription, event.kind));
             }
-        }
-        // Byte quotas, not frame counts. Per-agent caps run before community caps
-        // so a single noisy agent cannot evict quiet agents within the same batch.
-        for (subscription, kind, agent) in touched_agents {
-            let budget = subscription_policies[subscription].1;
             enforce_quota(
                 &transaction,
                 viewer,
                 community,
                 subscription,
-                kind,
-                Some(agent),
+                event.kind,
+                Some(event.pubkey.as_str()),
                 budget / 4,
             )?;
-        }
-        for (subscription, kind) in touched_subscriptions {
-            let budget = subscription_policies[subscription].1;
             enforce_quota(
                 &transaction,
                 viewer,
                 community,
                 subscription,
-                kind,
+                event.kind,
                 None,
                 budget,
             )?;

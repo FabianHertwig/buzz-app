@@ -36,12 +36,17 @@ export interface HeadPersistence {
   >;
   /** Signed kind 0 and verified-profile (30382) events mirrored from the profile directory. */
   readProfiles?(): Promise<unknown[]>;
-  readProfilesSnapshot?(): Promise<{ events: unknown[]; savedAt?: number }>;
+  readProfilesSnapshot?(): Promise<{
+    events: unknown[];
+    savedAt?: number;
+    refreshedAt?: number;
+  }>;
   /** Saves `events`, then the `optional` events that fit in the room the
    * startup store leaves, whole and in order; the earliest give way first. */
   writeProfiles?(
     events: readonly unknown[],
     optional?: readonly unknown[],
+    options?: { refreshedAt?: number },
   ): Promise<void>;
   write(head: SavedHead): Promise<void>;
   remove(channelId: string): Promise<void>;
@@ -379,17 +384,24 @@ export function createHeadPersistence(
         (store, done, then) =>
           then(
             store.get(profiles),
-            (row: { data?: unknown[]; savedAt?: number } | undefined) =>
+            (
+              row:
+                | { data?: unknown[]; savedAt?: number; refreshedAt?: number }
+                | undefined,
+            ) =>
               done({
                 events: row?.data ?? [],
                 ...(typeof row?.savedAt === "number"
                   ? { savedAt: row.savedAt }
                   : {}),
+                ...(typeof row?.refreshedAt === "number"
+                  ? { refreshedAt: row.refreshedAt }
+                  : {}),
               }),
           ),
         STARTUP,
       ),
-    writeProfiles: (events, optional = []) =>
+    writeProfiles: (events, optional = [], options) =>
       writeStartupTransaction((store, done, then) =>
         readStartupBudget(store, then, profiles, undefined, (others) => {
           // Rows outranking this newest mirror in `evict` keep their room.
@@ -410,7 +422,13 @@ export function createHeadPersistence(
           }
           if (bytes <= MAX_BYTES) {
             const row = { key: profiles, bytes, savedAt: Date.now() };
-            store.put({ ...row, data: [...events, ...kept.reverse()] });
+            store.put({
+              ...row,
+              data: [...events, ...kept.reverse()],
+              ...(typeof options?.refreshedAt === "number"
+                ? { refreshedAt: options.refreshedAt }
+                : {}),
+            });
             evict(store, [...others, row]);
           }
           done(undefined);

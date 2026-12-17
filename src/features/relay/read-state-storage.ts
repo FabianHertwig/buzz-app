@@ -527,7 +527,7 @@ export function browserReadStateStorage(
       if (closed) throw new Error("Read-state storage closed");
       return new Promise((resolve, reject) => {
         const tx = db.transaction("partitions", "readwrite", {
-          durability: "relaxed",
+          durability: "strict",
         });
         const store = tx.objectStore("partitions");
         const request = store.get(scope);
