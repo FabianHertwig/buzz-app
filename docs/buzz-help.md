@@ -917,7 +917,7 @@ Hover a message and choose the bookmark, or right-click it and choose
 **Save**, to keep it in **Saved**. Choose the bookmark again to remove it. **⋯ → Remind me** saves it with a due time, which notifies you when
 it arrives; its **Add a note or custom time…** opens a small form to add a
 note and pick any time. **⋯ → Save and mark unread** also leaves it unread. Saved lists items under **Due now** and **Later**, and filters them
-by label (**To-do**, **Follow up** or **Keep**) or shows **Completed** ones. Saving a completed message again moves it back out of Completed with its label. In a
+by label (**To-do**, **Follow up** or **Keep**) or shows **Completed** ones. A row's due-time button moves its reminder to a preset or, with **Custom time…**, any time. Saving a completed message again moves it back out of Completed with its label. In a
 private chat with just you and one of your agents running in this app, you can
 also ask the agent to save a note, or a message you can both read, with an
 optional due time and label. While a

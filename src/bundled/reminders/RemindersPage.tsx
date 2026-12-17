@@ -27,6 +27,7 @@ import {
   useProfileGeneration,
 } from "../../features/relay/react";
 import { selectProfiles } from "../../features/relay/profile-selection";
+import { FutureTimePopover } from "../../features/messages/FutureTime";
 import { useIdentityNames } from "../../features/identity-names/react";
 import { messagePreview } from "../../features/notifications/content";
 import { formatPublicKey } from "../../shared/identity/public-key";
@@ -73,6 +74,7 @@ import {
 import {
   DEFAULT_LABELS,
   PREVIEW_LIMIT,
+  PRESETS,
   TIME_PRESETS,
   dueDateLabel,
   dueLabel,
@@ -80,6 +82,7 @@ import {
   labelOf,
   shortNote,
   navigableTarget,
+  nowSeconds,
   presetHint,
   savedCounts,
   savedGroups,
@@ -578,6 +581,8 @@ function ReminderRow({
 }) {
   const id = useId();
   const [busy, setBusy] = useState(false);
+  const [dueButton, setDueButton] = useState<HTMLElement | null>(null);
+  const [customTime, setCustomTime] = useState(false);
   const present = useIsPresent();
   const update = (action: () => Promise<unknown>) => {
     if (busy) return;
@@ -825,6 +830,7 @@ function ReminderRow({
             <MenuTrigger
               render={
                 <Button
+                  ref={setDueButton}
                   size="sm"
                   variant={overdue ? "attention" : "ghost"}
                   disabled={busy}
@@ -842,6 +848,15 @@ function ReminderRow({
                   <MenuNote>{dueDateLabel(reminder.notBefore, now)}</MenuNote>
                 )}
               {snoozeItems}
+              <MenuSeparator />
+              <MenuItem
+                disabled={busy}
+                // The menu hands focus back to its button first, then the
+                // picker opens below it.
+                onClick={() => requestAnimationFrame(() => setCustomTime(true))}
+              >
+                Custom time…
+              </MenuItem>
               {pending && reminder.notBefore !== undefined && (
                 <>
                   <MenuSeparator />
@@ -857,6 +872,13 @@ function ReminderRow({
               )}
             </MenuPopup>
           </MenuRoot>
+          <CustomTimePopover
+            reminder={reminder}
+            reminders={reminders}
+            anchor={dueButton}
+            open={customTime}
+            onOpenChange={setCustomTime}
+          />
           <MenuRoot>
             <MenuTrigger
               render={
@@ -915,6 +937,48 @@ function ReminderRow({
         </span>
       </div>
     </motion.li>
+  );
+}
+
+/** Custom time…'s day and time picker, below the due button. Without a due
+ * time ahead, it starts where Tomorrow would. */
+function CustomTimePopover({
+  reminder,
+  reminders,
+  anchor,
+  open,
+  onOpenChange,
+}: {
+  reminder: Reminder;
+  reminders: Reminders;
+  anchor: HTMLElement | null;
+  open: boolean;
+  onOpenChange(open: boolean): void;
+}) {
+  const { notBefore } = reminder;
+  const ahead =
+    reminder.status === "pending" &&
+    notBefore !== undefined &&
+    notBefore > nowSeconds();
+  return (
+    <FutureTimePopover
+      anchor={anchor}
+      side="bottom"
+      align="end"
+      open={open}
+      onOpenChange={onOpenChange}
+      title={reminderAction(reminder)}
+      label="Remind me"
+      verb="Due"
+      confirmLabel="Save"
+      initial={ahead ? notBefore : PRESETS.tomorrow.at()}
+      confirm={async (at) => {
+        await reminders.snooze(reminder.id, at).catch(() => {
+          throw new Error("The reminder could not be saved. Try again.");
+        });
+        onOpenChange(false);
+      }}
+    />
   );
 }
 

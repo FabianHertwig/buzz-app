@@ -21,6 +21,7 @@ import type { Navigation } from "../../features/navigation/controller";
 import userEvent from "@testing-library/user-event";
 import { RemindersPage } from "./RemindersPage";
 import { apply } from "./index";
+import { PRESETS } from "./model";
 import { mediaUrl } from "../../features/relay/transport";
 
 afterEach(cleanup);
@@ -216,6 +217,18 @@ it("marks done, snoozes, relabels and dismisses a pending item from its row", as
   await user.click(within(row).getByRole("button", { name: "Snooze: Ada" }));
   await user.click(await screen.findByRole("menuitem", { name: /^In 1 hour/ }));
   expect(reminders.snooze).toHaveBeenCalledWith("due soon", expect.any(Number));
+  // A custom time starts where Tomorrow would, since this one has passed.
+  await user.click(within(row).getByRole("button", { name: "Snooze: Ada" }));
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Custom time…" }),
+  );
+  const custom = await screen.findByRole("dialog", { name: "Snooze" });
+  await user.click(within(custom).getByRole("button", { name: "Save" }));
+  expect(reminders.snooze).toHaveBeenLastCalledWith(
+    "due soon",
+    PRESETS.tomorrow.at(),
+  );
+  expect(screen.queryByRole("dialog")).toBeNull();
   await user.click(within(row).getByRole("button", { name: "Snooze: Ada" }));
   await user.click(
     await screen.findByRole("menuitem", { name: "Remove due time" }),
