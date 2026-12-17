@@ -1002,11 +1002,12 @@ fn a_root_replaced_under_its_held_lock_refuses_and_keeps_its_evidence() {
     );
     assert_eq!(sources(&f), 1, "the unsent file keeps its record");
 
-    // Swapped after counting, before the receipt: the new file goes from the
-    // directory it was made in and no path is handed out.
+    // Swapped after the source's blocking checks and anchor, before the
+    // receipt: the new file goes from the directory it was made in and no
+    // path is handed out.
     let (gate, ready) = tokio::sync::oneshot::channel();
     let (release, allowed) = std::sync::mpsc::channel();
-    f.app.state::<ManagedFiles>().hold_save(gate, allowed);
+    f.app.state::<ManagedFiles>().2.lock().unwrap().source = Some((gate, allowed));
     let reply = start_issue(&f, b"receipt", &agents.agent);
     runtime().block_on(entered(ready));
     let second = substitute("second");
@@ -1110,7 +1111,9 @@ fn a_busy_final_liveness_lock_refuses_issuance_without_holding_its_fences() {
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use crate::private_folder::windows::{grant_everyone_read, private, protect};
+    use crate::private_folder::windows::{
+        deny_read_control, grant_everyone_read, private, protect,
+    };
 
     #[test]
     fn a_source_reads_only_its_own_private_regular_file() {
@@ -1224,6 +1227,8 @@ mod windows {
         protect(&parent).unwrap();
         std::fs::create_dir(f.root()).unwrap();
         assert!(!private(&f.root()).unwrap());
+        // Sources check the root's list, never the app-data folder's.
+        deny_read_control(&parent);
 
         let saved = issue(&f, b"inherited", &agents.agent).unwrap();
         assert_eq!(
@@ -1238,6 +1243,13 @@ mod windows {
             !private(&f.root()).unwrap(),
             "the root's list is left alone"
         );
+
+        // A root whose list can't be read issues no source, but keeps
+        // ordinary saves.
+        deny_read_control(&f.root());
+        assert!(issue(&f, b"unreadable", &agents.agent).is_err());
+        f.save(b"plain", &digest(b"plain")).unwrap();
+        assert_eq!(sources(&f), 0);
     }
 
     #[test]

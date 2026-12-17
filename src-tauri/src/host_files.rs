@@ -645,7 +645,8 @@ struct ManagedGates {
         tokio::sync::oneshot::Sender<()>,
         std::sync::mpsc::Receiver<()>,
     )>,
-    /// Holds the next source issuance after its blocking checks, before its fences.
+    /// Holds the next source issuance after its blocking checks, before its
+    /// final root check and fences.
     source: Option<(
         tokio::sync::oneshot::Sender<()>,
         std::sync::mpsc::Receiver<()>,
@@ -1020,9 +1021,24 @@ fn managed_lock(root: &Path) -> Result<ManagedLock, String> {
     ownership_lock(root, true)
 }
 
-/// [`managed_lock`] for a root that must already exist, as for a read.
+/// [`managed_lock`] for a root that must already exist, as for a source
+/// read, which checks the root's privacy.
 fn existing_lock(root: &Path) -> Result<ManagedLock, String> {
-    ownership_lock(root, false)
+    #[cfg(unix)]
+    let lock = ownership_lock(root, false);
+    #[cfg(windows)]
+    let lock = ownership_lock(root, false, true);
+    lock
+}
+
+/// [`managed_lock`] for a save that issues a source, which checks the
+/// root's privacy: on Windows its handle may read the root's access list.
+fn source_lock(root: &Path) -> Result<ManagedLock, String> {
+    #[cfg(unix)]
+    let lock = managed_lock(root);
+    #[cfg(windows)]
+    let lock = ownership_lock(root, true, true);
+    lock
 }
 
 #[cfg(unix)]
@@ -1053,21 +1069,21 @@ fn ownership_lock(root: &Path, create: bool) -> Result<ManagedLock, String> {
     }
     fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| "Managed storage is busy")?;
     let lock = ManagedLock { lock, root: dir };
-    held_current(&lock, root)?;
+    held_current(&lock.root, root)?;
     Ok(lock)
 }
 
-/// Whether `root` still names the directory `lock` holds. What that
+/// Whether `root` still names the held directory `held`. What that
 /// directory holds counts as the root's, and a path under the root is handed
 /// out, only while it does.
-fn held_current(lock: &ManagedLock, root: &Path) -> Result<(), String> {
+fn held_current(held: &std::fs::File, root: &Path) -> Result<(), String> {
     #[cfg(windows)]
-    let current = managed_windows::current(&lock.root, root);
+    let current = managed_windows::current(held, root);
     #[cfg(unix)]
     let current = managed_unix::open_dir(root)
         .ok()
         .and_then(|dir| handle_identity(&dir))
-        .is_some_and(|id| Some(id) == handle_identity(&lock.root))
+        .is_some_and(|id| Some(id) == handle_identity(held))
         && dunce::canonicalize(root).is_ok_and(|canonical| canonical == root);
     if !current {
         return Err("Managed storage changed while it was in use".into());
@@ -1081,11 +1097,11 @@ fn held_current(lock: &ManagedLock, root: &Path) -> Result<(), String> {
 /// source privacy is checked separately.
 #[cfg(windows)]
 fn managed_lock(root: &Path) -> Result<ManagedLock, String> {
-    ownership_lock(root, true)
+    ownership_lock(root, true, false)
 }
 
 #[cfg(windows)]
-fn ownership_lock(root: &Path, create: bool) -> Result<ManagedLock, String> {
+fn ownership_lock(root: &Path, create: bool, inspect: bool) -> Result<ManagedLock, String> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
@@ -1097,7 +1113,8 @@ fn ownership_lock(root: &Path, create: bool) -> Result<ManagedLock, String> {
     let descriptor = create
         .then(crate::private_folder::windows::PrivateDescriptor::new)
         .transpose()?;
-    let (dir, _) = managed_windows::root(&parent, name, descriptor.as_ref().map(|d| d.get()))?;
+    let (dir, _) =
+        managed_windows::root(&parent, name, descriptor.as_ref().map(|d| d.get()), inspect)?;
     if !managed_windows::current(&dir, root) {
         return Err("Managed storage path contains a link or alias".into());
     }
@@ -1142,33 +1159,50 @@ fn windows_child(
     Ok(file)
 }
 
-/// A managed child opened for explicit deletion.
-fn release_open(lock: &ManagedLock, name: &str) -> Result<std::fs::File, String> {
+/// Explicitly deletes the held root's child `name` once `granted` still
+/// holds, returning the identity it removed. Neither platform opens the
+/// payload: Windows disposes of the exact handle it validated, and Unix
+/// validates the entry's metadata, then unlinks it relative to the root.
+fn release_child(
+    lock: &ManagedLock,
+    name: &str,
+    granted: impl FnOnce() -> Result<(), String>,
+) -> Result<Option<sources::FileId>, String> {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Storage::FileSystem::{
-            DELETE, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-        };
-        windows_child(
-            &lock.root,
-            name,
-            FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE,
-            ALL_SHARE,
-        )
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
+        let file = windows_child(&lock.root, name, FILE_READ_ATTRIBUTES | DELETE, ALL_SHARE)?;
+        let identity = handle_identity(&file);
+        granted()?;
+        remove_child(&lock.root, name, file)?;
+        Ok(identity)
     }
     #[cfg(unix)]
     {
-        use cap_std::fs::OpenOptionsExt as _;
-        let mut options = cap_std::fs::OpenOptions::new();
-        options
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK);
-        let file =
-            managed_unix::open_at(&lock.root, name, &mut options).map_err(|e| e.to_string())?;
-        private_handle(&file, false)?;
-        Ok(file)
+        let identity = private_entry(&lock.root, name)?;
+        granted()?;
+        managed_unix::unlink_at(&lock.root, name).map_err(|e| e.to_string())?;
+        Ok(Some(identity))
     }
+}
+
+/// Unix: the identity of the held root's entry `name`, which must be a
+/// single-link plain file private to this user, read without following a
+/// link or opening it.
+#[cfg(unix)]
+fn private_entry(root: &std::fs::File, name: &str) -> Result<sources::FileId, String> {
+    use cap_std::fs::MetadataExt as _;
+    let metadata = managed_unix::stat_at(root, name).map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err("Managed storage must not contain links or unexpected file kinds".into());
+    }
+    if metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
+        return Err("Managed storage is not private to this user".into());
+    }
+    Ok(managed_unix::id(&metadata))
 }
 
 /// The identity the held root's entry `name` currently names, when it is a
@@ -1181,13 +1215,7 @@ fn entry_identity(root: &std::fs::File, name: &str) -> Option<sources::FileId> {
     }
     #[cfg(unix)]
     {
-        use cap_std::fs::MetadataExt as _;
-        let metadata = managed_unix::stat_at(root, name).ok()?;
-        (metadata.is_file()
-            && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.mode() & 0o077 == 0
-            && metadata.nlink() == 1)
-            .then(|| managed_unix::id(&metadata))
+        private_entry(root, name).ok()
     }
 }
 
@@ -1257,10 +1285,12 @@ pub(crate) fn open_exact(
             DELETE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, READ_CONTROL,
         };
         let delete = if for_removal { DELETE } else { 0 };
+        // Only a private object's access list is read, by `still_exact`.
+        let security = if exact.private { READ_CONTROL } else { 0 };
         windows_child(
             root,
             name,
-            FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | delete,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | security | delete,
             FILE_SHARE_READ,
         )?
     };
@@ -1398,10 +1428,7 @@ fn delete_managed(
     }
     let lock = managed_lock(root)?;
     let _reads = FileReadExclusion::new()?;
-    let file = release_open(&lock, name)?;
-    let identity = handle_identity(&file);
-    managed_granted(manager, id, revision)?;
-    remove_child(&lock.root, name, file)?;
+    let identity = release_child(&lock, name, || managed_granted(manager, id, revision))?;
     if let Some(registry) = registry {
         registry.removed(path);
         registry
@@ -1621,7 +1648,11 @@ fn save_managed_with_io(
     let max_bytes = retrieval.map_or(MAX_SAVE_BYTES, |retrieval| retrieval.max_bytes);
     validate_save_within(bytes, hash, max_bytes)?;
     save_granted(manager, id, revision, retrieval)?;
-    let lock = managed_lock(root)?;
+    let lock = if issues_source {
+        source_lock(root)
+    } else {
+        managed_lock(root)
+    }?;
     let now = wall_ms()?;
     let expiry = now
         .checked_add(RETENTION_MS)
@@ -1632,7 +1663,7 @@ fn save_managed_with_io(
     // only while the root is still the directory whose lock this holds.
     let inventory = || {
         let counted = managed_inventory(&lock, now)?;
-        held_current(&lock, root)?;
+        held_current(&lock.root, root)?;
         Ok(counted)
     };
     let occupied = match registry {
@@ -1673,8 +1704,13 @@ fn save_managed_with_io(
             let gate = registry.2.lock().unwrap().save.take();
             gated_work(gate);
         }
-        // No receipt names this path unless the root is still the held one.
-        held_current(&lock, root)?;
+        // No receipt names this path unless the root is still the held one,
+        // checked after the last blocking step before each final commit:
+        // here for a plain save, inside the hook for a source, and after
+        // consent's own verification below.
+        if !issues_source && consent.is_none() {
+            held_current(&lock.root, root)?;
+        }
         let source = match finish {
             Some(finish) => finish(&sources::Created {
                 root,
@@ -1689,19 +1725,21 @@ fn save_managed_with_io(
         };
         if let Some(consent) = consent {
             let opened = file.metadata().map_err(|e| e.to_string())?;
-            if entry_identity(&lock.root, &child) != handle_identity(&file)
-                || handle_identity(&file).is_none()
+            let identity = handle_identity(&file);
+            if identity.is_none()
+                || entry_identity(&lock.root, &child) != identity
                 || opened.len() != bytes.len() as u64
             {
                 return Err("Managed file changed before consent".into());
             }
+            held_current(&lock.root, root)?;
             let record = Consent {
                 root: root.to_owned(),
                 saver: id.into(),
                 owner: consent.owner.clone(),
                 hash: hash.into(),
                 size: bytes.len() as u64,
-                identity: handle_identity(&file),
+                identity,
             };
             consent.identity.try_commit_as(&consent.owner, || {
                 let mut records = consent

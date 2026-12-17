@@ -407,23 +407,85 @@ pub(crate) mod windows {
         use windows_sys::Win32::Security::Authorization::GRANT_ACCESS;
         use windows_sys::Win32::Security::WinWorldSid;
         use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
-        let mut sid = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
-        let mut size = SECURITY_MAX_SID_SIZE;
+        let inheritance = if path.is_dir() {
+            CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
+        } else {
+            0
+        };
+        add_test_entries(
+            path,
+            &[WinWorldSid],
+            FILE_GENERIC_READ,
+            GRANT_ACCESS,
+            inheritance,
+        );
+    }
+
+    /// Test-only: denies everyone, the owner's implicit rights included,
+    /// the right to read `path`'s own access list, leaving every other right
+    /// and anything it holds alone. Needs no privilege beyond owning `path`.
+    #[cfg(test)]
+    pub(crate) fn deny_read_control(path: &Path) {
+        use windows_sys::Win32::Security::Authorization::DENY_ACCESS;
+        use windows_sys::Win32::Security::{WinCreatorOwnerRightsSid, WinWorldSid};
+        use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+        add_test_entries(
+            path,
+            &[WinWorldSid, WinCreatorOwnerRightsSid],
+            READ_CONTROL,
+            DENY_ACCESS,
+            0,
+        );
+    }
+
+    /// Test-only: merges one entry per well-known SID into `path`'s list.
+    #[cfg(test)]
+    fn add_test_entries(
+        path: &Path,
+        kinds: &[windows_sys::Win32::Security::WELL_KNOWN_SID_TYPE],
+        mask: u32,
+        mode: windows_sys::Win32::Security::Authorization::ACCESS_MODE,
+        inheritance: windows_sys::Win32::Security::ACE_FLAGS,
+    ) {
+        let mut sids: Vec<Vec<u8>> = kinds
+            .iter()
+            .map(|kind| {
+                let mut sid = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
+                let mut size = SECURITY_MAX_SID_SIZE;
+                // SAFETY: `sid` is sized for any well-known SID.
+                let made = unsafe {
+                    CreateWellKnownSid(
+                        *kind,
+                        std::ptr::null_mut(),
+                        sid.as_mut_ptr().cast(),
+                        &mut size,
+                    )
+                };
+                assert_ne!(made, 0);
+                sid
+            })
+            .collect();
+        let entries: Vec<EXPLICIT_ACCESS_W> = sids
+            .iter_mut()
+            .map(|sid| EXPLICIT_ACCESS_W {
+                grfAccessPermissions: mask,
+                grfAccessMode: mode,
+                grfInheritance: inheritance,
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: std::ptr::null_mut(),
+                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_UNKNOWN,
+                    ptstrName: sid.as_mut_ptr().cast(),
+                },
+            })
+            .collect();
         let mut old: *mut ACL = std::ptr::null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         let mut new: *mut ACL = std::ptr::null_mut();
         // SAFETY: every buffer is owned here and outlives the calls using it;
         // the returned descriptor and list are freed with `LocalFree`.
         unsafe {
-            assert_ne!(
-                CreateWellKnownSid(
-                    WinWorldSid,
-                    std::ptr::null_mut(),
-                    sid.as_mut_ptr().cast(),
-                    &mut size
-                ),
-                0
-            );
             assert_eq!(
                 GetNamedSecurityInfoW(
                     wide(path).as_ptr(),
@@ -437,23 +499,10 @@ pub(crate) mod windows {
                 ),
                 ERROR_SUCCESS
             );
-            let entry = EXPLICIT_ACCESS_W {
-                grfAccessPermissions: FILE_GENERIC_READ,
-                grfAccessMode: GRANT_ACCESS,
-                grfInheritance: if path.is_dir() {
-                    CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE
-                } else {
-                    0
-                },
-                Trustee: TRUSTEE_W {
-                    pMultipleTrustee: std::ptr::null_mut(),
-                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-                    TrusteeForm: TRUSTEE_IS_SID,
-                    TrusteeType: TRUSTEE_IS_UNKNOWN,
-                    ptstrName: sid.as_mut_ptr().cast(),
-                },
-            };
-            assert_eq!(SetEntriesInAclW(1, &entry, old, &mut new), ERROR_SUCCESS);
+            assert_eq!(
+                SetEntriesInAclW(entries.len() as u32, entries.as_ptr(), old, &mut new),
+                ERROR_SUCCESS
+            );
             let status = SetNamedSecurityInfoW(
                 wide(path).as_ptr(),
                 SE_FILE_OBJECT,

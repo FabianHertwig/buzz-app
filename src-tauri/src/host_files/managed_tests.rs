@@ -877,6 +877,32 @@ fn own_managed_delete_refuses_other_plugins_legacy_paths_and_active_reads() {
     assert!(!Path::new(path).exists());
     assert!(legacy.exists());
     assert!(remove(path, "example.bytes").is_err());
+
+    // Deletion never opens the payload: a read-only private file goes, while
+    // one that others may read is refused and kept, as is the legacy file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let saved = |bytes: &[u8]| {
+            f.save(bytes, &digest(bytes)).unwrap()["path"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let mode = |path: &str, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let read_only = saved(b"read-only");
+        let shared = saved(b"shared");
+        mode(&read_only, 0o400);
+        mode(&shared, 0o644);
+        let error = remove(&shared, "example.bytes").unwrap_err();
+        assert!(error.contains("not private"), "{error}");
+        remove(&read_only, "example.bytes").unwrap();
+        assert!(!Path::new(&read_only).exists());
+        assert_eq!(std::fs::read(&shared).unwrap(), b"shared");
+        assert!(legacy.exists());
+    }
 }
 
 #[test]
@@ -2080,7 +2106,7 @@ fn host_release_lost_renderer_waiter_is_not_native_command_cancellation() {
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use crate::private_folder::windows::{grant_everyone_read, private};
+    use crate::private_folder::windows::{deny_read_control, grant_everyone_read, private};
 
     #[test]
     fn a_fresh_root_is_created_private_and_reopened_without_changing_its_list() {
@@ -2100,6 +2126,10 @@ mod windows {
         let f = Fixture::new(true, true);
         std::fs::create_dir_all(f.root()).unwrap();
         grant_everyone_read(&f.root());
+        // Ordinary storage never reads an access list, so neither the
+        // app-data folder's nor the root's needs to be readable.
+        deny_read_control(f.root().parent().unwrap());
+        deny_read_control(&f.root());
         let saved = f.save(b"ordinary", &digest(b"ordinary")).unwrap();
         let read = f
             .ipc(
@@ -2114,6 +2144,7 @@ mod windows {
             tauri::ipc::InvokeResponseBody::Raw(data) => assert_eq!(data, b"ordinary"),
             _ => panic!("expected raw read"),
         }
+        deny_read_control(Path::new(saved["path"].as_str().unwrap()));
         f.ipc(
             "plugin_host_delete_managed_file",
             tauri::ipc::InvokeBody::Json(serde_json::json!({

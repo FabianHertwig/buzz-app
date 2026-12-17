@@ -345,7 +345,7 @@ pub(crate) struct Created<'a> {
 
 impl Issue {
     /// Records the source for `created` as the save's last refusal point:
-    /// fresh registry and recipient checks first, then, holding no I/O, the
+    /// fresh registry, recipient and root checks first, then, holding no I/O, the
     /// page, identity and source fences around insertion and the command's
     /// own commit. Losing any of them leaves no source behind.
     pub(crate) fn finish(
@@ -366,6 +366,9 @@ impl Issue {
             let gate = self.gates.lock().unwrap().source.take();
             super::gated_work(gate);
         }
+        // After every blocking step, so no wait above can hide a replaced
+        // root from the path this receipt hands out.
+        super::held_current(created.dir, created.root)?;
         let token = uuid::Uuid::new_v4().to_string();
         let source = Arc::new(Source {
             root: created.root.to_owned(),

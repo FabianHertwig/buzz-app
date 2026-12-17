@@ -33,9 +33,11 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-/// Access a held managed root keeps: listing, relative opens and its own
-/// security. Without delete sharing, nobody can rename or remove it while held.
-const ROOT_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL;
+/// Access the app-data boundary and a held managed root keep: listing,
+/// relative opens and identity, never their security, which only a source's
+/// privacy check reads (see [`root`]). Without delete sharing, nobody can
+/// rename or remove either while held.
+const ROOT_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
 const ROOT_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
 /// Bytes per directory-listing request; whole entries always fit.
 const LISTING_BYTES: usize = 64 * 1024;
@@ -282,11 +284,11 @@ struct Parsed {
 }
 
 fn parse(bytes: &[u8], at: usize) -> Option<Parsed> {
-    let name_at = at.checked_add(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName))?;
-    if name_at > bytes.len() {
+    if at.checked_add(std::mem::size_of::<FILE_ID_EXTD_DIR_INFO>())? > bytes.len() {
         return None;
     }
-    // SAFETY: the fixed header lies inside `bytes`; read_unaligned copies it out.
+    let name_at = at + std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
+    // SAFETY: the whole struct lies inside `bytes`; read_unaligned copies it out.
     let header: FILE_ID_EXTD_DIR_INFO =
         unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(at).cast()) };
     let length = header.FileNameLength as usize;
@@ -378,17 +380,21 @@ pub(crate) fn boundary(path: &Path) -> Result<File, String> {
 
 /// Opens, or exclusively creates, the managed root under a verified parent.
 /// A new root is created with `descriptor`, so it never exists without it;
-/// an existing root keeps its own access list. Returns whether it was created.
+/// an existing root keeps its own access list. Only an `inspect` handle may
+/// read that list, so ordinary storage never needs the right to. Returns
+/// whether it was created.
 pub(crate) fn root(
     parent: &File,
     name: &str,
     descriptor: Option<&SECURITY_DESCRIPTOR>,
+    inspect: bool,
 ) -> Result<(File, bool), String> {
+    let access = ROOT_ACCESS | if inspect { READ_CONTROL } else { 0 };
     let open = |disposition, descriptor| {
         open_at(
             parent,
             name,
-            ROOT_ACCESS,
+            access,
             ROOT_SHARE,
             disposition,
             FILE_DIRECTORY_FILE,
