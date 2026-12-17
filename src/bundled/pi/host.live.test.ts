@@ -1256,10 +1256,8 @@ describe.skipIf(!DEPS)("the Pi host on Pi durable", () => {
       { source: "../clash", error: "Another extension is named coding-tools" },
       {
         source: "../invalid",
-        // pi-durable 1.9 prefixes this error with "Tagged".
-        error: expect.stringMatching(
-          /^(Tagged s|S)ection key "Bad Key" must match \/\^\[a-z\]/,
-        ),
+        // Pi words this error, so check only that it names the bad key.
+        error: expect.stringContaining('"Bad Key"'),
       },
       {
         source: "../half-provider",

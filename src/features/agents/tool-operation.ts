@@ -52,7 +52,8 @@ const proofs = new WeakMap<
   }
 >();
 
-/** Only native runtime call sites register clients here. */
+/** Only the call sites that verify the caller register clients here: the
+ * native runtime, and the service for a hosted agent's provider. */
 export function nativeToolClient(client: BuzzClient, call: NativeCall) {
   clients.set(client, call);
 }

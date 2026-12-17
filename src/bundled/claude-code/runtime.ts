@@ -2069,6 +2069,7 @@ export class ClaudeRuntime {
             prompt,
             signal,
             this.attribution(agent.key, delivery.gateway, "standalone", warned),
+            delivery.current,
           );
     this.notify();
     return done.finally(() => this.notify());

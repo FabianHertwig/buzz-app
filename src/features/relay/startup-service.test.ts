@@ -63,6 +63,9 @@ function setup({
   verifiedProfiles,
   forged = false,
   origin = "primary",
+  authority,
+  startup: seeded,
+  advertised = false,
 }: {
   saved?: boolean;
   profiles?: unknown[];
@@ -73,17 +76,31 @@ function setup({
   /** Give the saved history message a signature only a host could accept. */
   forged?: boolean;
   origin?: string;
+  /** NIP-MA: the key that signs "alpha"'s roster instead of the relay. */
+  authority?: ReturnType<typeof keypair>;
+  /** What an earlier run saved, in place of an empty startup row. */
+  startup?: SavedStartup | undefined;
+  /** The relay advertises NIP-MA when it connects. */
+  advertised?: boolean;
 } = {}) {
   const viewer = keypair();
   const events = [
-    roster(relay, "alpha", [viewer.pubkey]),
-    metadata(relay, "alpha", "Alpha"),
+    roster(authority ?? relay, "alpha", [viewer.pubkey]),
+    metadata(
+      relay,
+      "alpha",
+      "Alpha",
+      undefined,
+      authority ? [["membership_authority", authority.pubkey]] : [],
+    ),
   ];
-  let startup: SavedStartup | undefined = saved
-    ? {
-        ...(verifiedProfiles ? { verifiedProfiles } : {}),
-      }
-    : undefined;
+  let startup: SavedStartup | undefined =
+    seeded ??
+    (saved
+      ? {
+          ...(verifiedProfiles ? { verifiedProfiles } : {}),
+        }
+      : undefined);
   let heads: SavedHead[] = !saved
     ? []
     : [
@@ -142,6 +159,7 @@ function setup({
     relayAuthor: relay.pubkey,
     scope: "primary",
     media: () => undefined,
+    ...(advertised ? { membershipAuthority: true as const } : {}),
     query: vi.fn(async (filters: readonly import("./events").ReadFilter[]) =>
       filters.some((f) => f.kinds?.includes(39002)) ? events : [],
     ),
@@ -168,7 +186,15 @@ function setup({
     ).toBe("Saved history");
     return data.snapshot();
   };
-  return { ctx, data, disk, connections, source, restored };
+  return {
+    ctx,
+    data,
+    disk,
+    connections,
+    source,
+    restored,
+    saved: () => startup,
+  };
 }
 it.each(["profile mirror", "discovery", "history", "head profiles"])(
   "waits for host verification of cached %s before publishing while offline",
@@ -370,6 +396,23 @@ it.each([
     saved
       ? { name: "Alice", verified: { status: "cached" } }
       : { name: "Self-chosen" },
+  );
+});
+it("shows a saved authority channel offline once a connection saved the relay's NIP-MA support", async () => {
+  const relay = keypair(),
+    authority = keypair();
+  const first = setup({ relay, authority, advertised: true });
+  await vi.waitFor(() => expect(first.connections).toHaveLength(1));
+  first.connections[0]?.resolve(first.source);
+  await vi.waitFor(() =>
+    expect(first.saved()).toMatchObject({ membershipAuthority: true }),
+  );
+  // A restart whose connection never answers restores from disk alone.
+  const second = setup({ relay, authority, startup: first.saved() });
+  await second.restored();
+  expect(second.data.snapshot().status).toBe("connecting");
+  expect(second.data.snapshot().session.channels.list().channels).toMatchObject(
+    [{ id: "alpha", membershipAuthority: authority.pubkey }],
   );
 });
 it("resumes and connects one partition: heads keep `viewer:origin`, snapshots `origin:viewer`", async () => {

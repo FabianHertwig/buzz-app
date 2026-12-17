@@ -141,6 +141,9 @@ export type Conversation = {
   /** `registerMessageAction` accepts `placement: "open"`. Absent on older
    * hosts, which list such an action in the message menu instead. */
   readonly messageOpenActions?: true;
+  /** `registerMessageAction` accepts `popover`, and passes its `menu`
+   * component `openPopover`. Absent on older hosts, which ignore `popover`. */
+  readonly messageActionPopovers?: true;
   /** `registerAccessory` accepts `placement: "summary"`. Absent on older
    * hosts, which refuse that placement. */
   readonly summaryAccessories?: true;
@@ -198,8 +201,8 @@ export type Conversation = {
     MessageBody: (props: MessageBodyProps) => ReactNode;
     /** The host's card for a preview rail's small slot: an optional tile, a
      * title, a caption, an optional status pill with `statusTone` and one
-     * action. A link preview renderer
-     * that sets `rail` can draw it to look like the host's own cards.
+     * action. A link preview renderer can draw it to look like the host's own
+     * cards.
      * Buzz 1.0.16 and later; set `minBuzzVersion` rather than checking. */
     SmallCard: (props: SmallCardProps) => ReactNode;
     /** Controlled native reply grouping for caller-owned retained readers. */
@@ -283,6 +286,7 @@ const settingsCardId = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 
 export class ConversationService extends Service implements Conversation {
   readonly messageOpenActions = true as const;
+  readonly messageActionPopovers = true as const;
   readonly summaryAccessories = true as const;
   readonly attachmentSizes = true as const;
   readonly sendTools = true as const;
@@ -565,10 +569,34 @@ export class ConversationService extends Service implements Conversation {
       (value.pressed !== undefined && typeof value.pressed !== "function")
     )
       throw new Error("A message action needs a matcher");
+    const { popover } = value;
+    if (
+      popover !== undefined &&
+      (!popover ||
+        typeof popover.title !== "string" ||
+        !popover.title.trim() ||
+        typeof popover.component !== "function")
+    )
+      throw new Error("A message action popover needs a title and component");
+    // Only a `menu` component is given `openPopover`.
+    if (popover !== undefined && value.placement !== "menu")
+      throw new Error("Only a menu message action can have a popover");
     // An unknown group is not an error: an older host files it under `more`.
     if (value.order !== undefined && typeof value.order !== "number")
       throw new Error("A message action order must be a number");
-    this.actionEntries.register(this.ctx, value);
+    // Kept as validated: the popover's title names its dialog.
+    this.actionEntries.register(
+      this.ctx,
+      popover
+        ? {
+            ...value,
+            popover: Object.freeze({
+              title: popover.title,
+              component: popover.component,
+            }),
+          }
+        : value,
+    );
   }
   registerIdentityMark(value: IdentityMark) {
     validate(value);

@@ -76,7 +76,7 @@ import type { RelayData } from "../../features/relay/service";
 import type { Agents } from "../../features/agents/service";
 import type { RelaySession } from "../../features/relay/session";
 import { useChannelRoster } from "../../features/relay/react";
-import { useMentionArchives } from "../../features/messages/use-mention-archives";
+import { useArchivedKeys } from "../../features/messages/use-mention-archives";
 import type { Navigation } from "../../features/navigation/controller";
 import type { OpenTarget } from "../../features/navigation/targets";
 import {
@@ -104,7 +104,10 @@ import {
   sidebarSortNeedsActivity,
   type SidebarSortMode,
 } from "../../features/relay/sidebar-sort";
-import type { UnreadSnapshot } from "../../features/relay/unread";
+import type {
+  ThreadActivityItem,
+  UnreadSnapshot,
+} from "../../features/relay/unread";
 import type { SidebarFrame } from "../../features/channel-navigation/SidebarFrame";
 import { Button } from "../../shared/design-system/ui/Button";
 import {
@@ -173,7 +176,11 @@ import {
   recentAt,
 } from "./sidebar-sections";
 import { activityTranscript } from "./working-agents";
-import { SidebarCard } from "../../features/channel-navigation/SidebarCard";
+import {
+  SidebarCard,
+  useHiddenSidebarCardKeys,
+  type SidebarCardConversationHost,
+} from "../../features/channel-navigation/SidebarCard";
 import { DEFAULT_SIZE, useSidebarCardWindow } from "./SidebarCardResize";
 import { useUnreadState } from "./UnreadBadge";
 import {
@@ -783,6 +790,16 @@ export function ChannelInventory({
   useEffect(() => {
     if (list.activityStatus !== "error") setActivityErrorDismissed(false);
   }, [list.activityStatus]);
+  const [preferencesErrorDismissed, setPreferencesErrorDismissed] =
+    useState(false);
+  useEffect(() => {
+    if (preferences.status === "ready") setPreferencesErrorDismissed(false);
+  }, [preferences.status]);
+  const migrationPending = !!preferences.data?.workspaceMigrationPending;
+  const [migrationDismissed, setMigrationDismissed] = useState(false);
+  useEffect(() => {
+    if (!migrationPending) setMigrationDismissed(false);
+  }, [migrationPending]);
   const handoff = useChannelNavigation();
   // Stable refs: the whole handoff changes with every navigation state, and
   // row callbacks that depend on it would rerender every sidebar row.
@@ -812,10 +829,17 @@ export function ChannelInventory({
     if (promotedDm) showDm([promotedDm]);
   }, [promotedDm, showDm]);
   const lifecycle = queries.channelLifecycle;
-  const dmVisibility = useSyncExternalStore(
+  // Each visibility refresh emits loading, then ready around an unchanged
+  // list; the sidebar reads only the list and whether the refresh failed.
+  const visibilityHidden = useSyncExternalStore(
     lifecycle.subscribe,
-    lifecycle.snapshot,
-    lifecycle.snapshot,
+    () => lifecycle.snapshot().hidden,
+    () => lifecycle.snapshot().hidden,
+  );
+  const visibilityFailed = useSyncExternalStore(
+    lifecycle.subscribe,
+    () => lifecycle.snapshot().status === "error",
+    () => lifecycle.snapshot().status === "error",
   );
   const visibilityRequest = useRef<AbortController | undefined>(undefined);
   // Roster commits join an in-flight refresh; only unmount or a new lifecycle
@@ -828,13 +852,22 @@ export function ChannelInventory({
   }, [lifecycle]);
   // A completed roster refresh also refreshes per-viewer visibility. One new
   // chat commits the roster several times; a recent read answers the repeats.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: each roster commit is a trigger.
+  // Read from the store: a commit that changes no channel leaves `list` alone.
   useEffect(() => {
-    if (list.status === "ready")
+    let seen: number | undefined;
+    const refresh = () => {
+      const { status, asOf } = queries.channels.list();
+      const commit = status === "ready" ? (asOf ?? -1) : undefined;
+      if (commit === seen) return;
+      seen = commit;
+      if (commit === undefined) return;
       void lifecycle.refreshVisibility(visibilityRequest.current?.signal, {
         ifStale: true,
       });
-  }, [lifecycle, list.asOf, list.status]);
+    };
+    refresh();
+    return queries.channels.subscribeList(refresh, { traffic: false });
+  }, [queries, lifecycle]);
   // A confirmed open asks the relay to unhide its DM, so a recent read is out
   // of date.
   useEffect(
@@ -929,10 +962,7 @@ export function ChannelInventory({
         !channel.metadataPending &&
         !channel.huddle,
     );
-  const { archived } = useMentionArchives(
-    queries,
-    archiveDemand && archiveConnected && "background",
-  );
+  const archived = useArchivedKeys(queries, archiveDemand && archiveConnected);
   const archivedKeys = useMemo(() => new Set(archived), [archived]);
   const archivedDmUnread = useSidebarRowUnread(
     queries.unread,
@@ -1041,7 +1071,7 @@ export function ChannelInventory({
       sidebarSections(
         sidebarChannels,
         preferences.data,
-        new Set([...hiddenDms.hiddenIds, ...dmVisibility.hidden]),
+        new Set([...hiddenDms.hiddenIds, ...visibilityHidden]),
         chatsOnly,
         new Set<string>(JSON.parse(activeDraftSections)),
         regions.managed,
@@ -1052,7 +1082,7 @@ export function ChannelInventory({
       sidebarChannels,
       preferences.data,
       hiddenDms.hiddenIds,
-      dmVisibility.hidden,
+      visibilityHidden,
       chatsOnly,
       activeDraftSections,
       regions.managed,
@@ -1085,11 +1115,14 @@ export function ChannelInventory({
     needsActivity,
   );
   const sections = startup.ready ? cards : noSections;
+  const hiddenCardKeys = useHiddenSidebarCardKeys(contributions);
   // Projection rejects duplicate ids; optimistic creates skip existing ids.
   const slotsMounted =
     slotsReady?.([
       ...sections.flatMap(({ key }) => (workspaceFrames.has(key) ? [] : [key])),
-      ...contributions.map(({ key }) => contributedSidebarSectionKey(key)),
+      ...contributions
+        .map(({ key }) => contributedSidebarSectionKey(key))
+        .filter((key) => !hiddenCardKeys.has(key)),
     ]) ?? true;
   // A target for another community has no destination in this sidebar.
   const location =
@@ -1373,6 +1406,7 @@ export function ChannelInventory({
       channelId: string,
       messageId: string | undefined,
       threadRootId?: string,
+      revealReply?: string,
     ) => {
       if (!viewer || relay.snapshot().session !== queries) return;
       const trigger =
@@ -1386,7 +1420,11 @@ export function ChannelInventory({
         ...(messageId ? { messageId } : {}),
         // A page may claim the thread, as it may a link to it.
         ...(messageId && threadRootId
-          ? { threadRootId, messageLink: "thread" as const }
+          ? {
+              threadRootId,
+              messageLink: "thread" as const,
+              ...(revealReply ? { revealReply } : {}),
+            }
           : {}),
         scope: {
           viewer,
@@ -1419,8 +1457,21 @@ export function ChannelInventory({
     [viewer, relay, queries, activityThread, sidebar.list, navigator, scope],
   );
   const openActivityThread = useCallback(
-    (channelId: string, rootId: string) =>
-      openActivityMessage(channelId, rootId, rootId),
+    // A mention places the reader within the conversation; any other row
+    // opens the thread as usual, showing the reply it previewed.
+    (item: ThreadActivityItem) =>
+      item.mention
+        ? openActivityMessage(
+            item.channelId,
+            item.mention.messageId,
+            item.rootId,
+          )
+        : openActivityMessage(
+            item.channelId,
+            item.rootId,
+            item.rootId,
+            item.latestMessageId,
+          ),
     [openActivityMessage],
   );
   const openWorkingAgent = useCallback(
@@ -1722,7 +1773,9 @@ export function ChannelInventory({
     sidebar.contributionOrder,
   ).map(({ key }) => key);
   const visibleCardKeys = new Set([
-    ...orderedContributions.map(({ key }) => contributedSidebarSectionKey(key)),
+    ...orderedContributions
+      .map(({ key }) => contributedSidebarSectionKey(key))
+      .filter((key) => !hiddenCardKeys.has(key)),
     ...soloCards.map(({ key }) => `solo-region:${key}`),
   ]);
   const orderedCardKeys = orderContributedSidebarSections(
@@ -1889,10 +1942,15 @@ export function ChannelInventory({
     channel: ChannelSummary,
     sectionKey: string,
     surface?: ChannelMenuSurface,
+    options?: {
+      includeRowOnly?: boolean;
+      onRename?: (() => void) | undefined;
+    },
   ) => {
     const actions: ReactNode[] = [];
+    const includeRowOnly = !surface || options?.includeRowOnly;
     if (
-      !surface &&
+      includeRowOnly &&
       (channel.channelType === "stream" || channel.channelType === "forum")
     )
       actions.push(
@@ -1902,7 +1960,7 @@ export function ChannelInventory({
           channelId={channel.id}
         />,
       );
-    if (!surface && channel.channelType === "solo") {
+    if (includeRowOnly && channel.channelType === "solo") {
       actions.push(
         <SoloChatMenuItems
           key="chat-tools"
@@ -1914,7 +1972,9 @@ export function ChannelInventory({
           onConvert={() => openChatTool(channel, "convert")}
           onRename={
             canEditLifetime(queries, channel)
-              ? () => setRenamingChat(channel.id)
+              ? options && "onRename" in options
+                ? options.onRename
+                : () => setRenamingChat(channel.id)
               : undefined
           }
         >
@@ -2091,7 +2151,7 @@ export function ChannelInventory({
         communityOrigin={splitPartition(queries.scope)?.communityOrigin}
       />,
     );
-    if (!surface && !channel.archived) {
+    if (includeRowOnly && !channel.archived) {
       actions.push(
         <ChannelLifecycleMenu
           key="lifecycle"
@@ -2434,6 +2494,62 @@ export function ChannelInventory({
       setRowFocus(channelId);
       closeRowMenu();
     });
+  const buildCardRowMenuItemsRef = useRef<
+    NonNullable<SidebarCardConversationHost["menuItems"]>
+  >(() => []);
+  buildCardRowMenuItemsRef.current = (channel, options) => {
+    if (cached || channel.cached || relay.snapshot().session !== queries)
+      return [];
+    if (channel.readOnly && channel.viewerRole !== "guest")
+      return [
+        <ChannelCopyLinkMenuItem
+          key="copy-link"
+          channelId={channel.id}
+          communityOrigin={splitPartition(queries.scope)?.communityOrigin}
+        />,
+      ];
+    const placement = sections.find((section) =>
+      section.rows.some((row) => row.id === channel.id),
+    );
+    return rowActions(
+      channel,
+      placement?.key ?? channelSectionKey(channel.id),
+      options.surface,
+      {
+        includeRowOnly: true,
+        onRename: options.onRename,
+      },
+    );
+  };
+  const cardConversationHost = useMemo<SidebarCardConversationHost>(
+    () => ({
+      session: queries,
+      channels,
+      dmProfiles,
+      dmAgents,
+      workingChannels,
+      chatIcon,
+      pendingClick: pendingChatClick,
+      onOpenThread: openActivityThread,
+      onOpenMessage: openActivityMessage,
+      onOpenWorkingAgent: openWorkingAgent,
+      onOpenAgentActivity: openAgentActivity,
+      menuItems: (channel, options) =>
+        buildCardRowMenuItemsRef.current(channel, options),
+    }),
+    [
+      queries,
+      channels,
+      dmProfiles,
+      dmAgents,
+      workingChannels,
+      chatIcon,
+      openActivityThread,
+      openActivityMessage,
+      openWorkingAgent,
+      openAgentActivity,
+    ],
+  );
   // Publish presentation callbacks, not a second mutation owner. Header renders
   // these elements under its own MenuRoot; a portal here would lose that context.
   const menuActions = handoff?.menuActions;
@@ -2708,7 +2824,7 @@ export function ChannelInventory({
             </Button>
           </ToastNotice>
         ))}
-        {!cached && dmVisibility.status === "error" && (
+        {!cached && visibilityFailed && (
           <div role="alert">
             Hidden conversations could not be refreshed.{" "}
             <Button
@@ -3258,46 +3374,52 @@ export function ChannelInventory({
                 />
               ),
             })),
-            ...orderedContributions.map((entry) => {
-              const sectionKey = contributedSidebarSectionKey(entry.key);
-              const reorderable = shownOrder.length > 1;
-              const isSoloRegion = !!soloRegionCardToken(entry);
-              return {
-                id: sectionKey,
-                title: entry.title,
-                defaultPosition: shownOrder.indexOf(sectionKey),
-                element: isSoloRegion ? (
-                  <SoloRegionCard
-                    key={entry.key}
-                    entry={entry}
-                    session={queries}
-                    scope={scope}
-                    navigator={navigator}
-                    target={target}
-                    sidebar={sidebar}
-                    pendingClick={pendingChatClick}
-                    groupIndex={indexOf(sectionKey)}
-                    reorderable={reorderable}
-                    move={reorderable ? sectionMove(sectionKey) : undefined}
-                  />
-                ) : (
-                  <SidebarCard
-                    key={entry.key}
-                    entry={entry}
-                    scope={scope}
-                    registry={contributedSections ?? emptySidebarSections}
-                    navigator={navigator}
-                    target={target}
-                    open={!sidebar.collapsed.includes(sectionKey)}
-                    onToggle={(open) => sidebar.toggle(sectionKey, open)}
-                    groupIndex={indexOf(sectionKey)}
-                    reorderable={reorderable}
-                    onRowsCommitted={sidebar.retryReveal}
-                    move={reorderable ? sectionMove(sectionKey) : undefined}
-                  />
-                ),
-              };
-            }),
+            ...orderedContributions
+              .filter(
+                (entry) =>
+                  !hiddenCardKeys.has(contributedSidebarSectionKey(entry.key)),
+              )
+              .map((entry) => {
+                const sectionKey = contributedSidebarSectionKey(entry.key);
+                const reorderable = shownOrder.length > 1;
+                const isSoloRegion = !!soloRegionCardToken(entry);
+                return {
+                  id: sectionKey,
+                  title: entry.title,
+                  defaultPosition: shownOrder.indexOf(sectionKey),
+                  element: isSoloRegion ? (
+                    <SoloRegionCard
+                      key={entry.key}
+                      entry={entry}
+                      session={queries}
+                      scope={scope}
+                      navigator={navigator}
+                      target={target}
+                      sidebar={sidebar}
+                      pendingClick={pendingChatClick}
+                      groupIndex={indexOf(sectionKey)}
+                      reorderable={reorderable}
+                      move={reorderable ? sectionMove(sectionKey) : undefined}
+                    />
+                  ) : (
+                    <SidebarCard
+                      key={entry.key}
+                      entry={entry}
+                      scope={scope}
+                      registry={contributedSections ?? emptySidebarSections}
+                      navigator={navigator}
+                      target={target}
+                      open={!sidebar.collapsed.includes(sectionKey)}
+                      onToggle={(open) => sidebar.toggle(sectionKey, open)}
+                      groupIndex={indexOf(sectionKey)}
+                      reorderable={reorderable}
+                      onRowsCommitted={sidebar.retryReveal}
+                      move={reorderable ? sectionMove(sectionKey) : undefined}
+                      conversationHost={cardConversationHost}
+                    />
+                  ),
+                };
+              }),
           ]}
         >
           {children}
@@ -3479,13 +3601,12 @@ export function ChannelInventory({
               </button>
             </div>
           ))}
-        {!cached &&
-        startup.ready &&
-        preferences.data?.workspaceMigrationPending ? (
+        {!cached && startup.ready && migrationPending && !migrationDismissed ? (
           <ToastNotice
             title="Some workspaces couldn’t load"
             description="Retry to load your previous workspaces and edit the layout."
             tone="warning"
+            onDismiss={() => setMigrationDismissed(true)}
           >
             <Button type="button" size="sm" onClick={preferences.reload}>
               Retry
@@ -3494,11 +3615,13 @@ export function ChannelInventory({
         ) : !cached &&
           startup.ready &&
           preferences.status === "error" &&
-          !preferences.transient ? (
+          !preferences.transient &&
+          !preferencesErrorDismissed ? (
           <ToastNotice
             title="Saved sidebar preferences couldn’t refresh"
             description="Your conversations are still available."
             tone="warning"
+            onDismiss={() => setPreferencesErrorDismissed(true)}
           >
             <Button type="button" size="sm" onClick={preferences.reload}>
               Retry

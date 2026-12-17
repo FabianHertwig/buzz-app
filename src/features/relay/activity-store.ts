@@ -6,20 +6,25 @@
  * and marker survive restarts so a start is a `since` read.
  */
 
+import { freezeArray } from "../../shared/freeze-array";
 import {
   ACTIVITY_MAX_INTENTS,
+  ACTIVITY_PAGE_LIMIT,
   activityQuery,
   activityRowWire,
   intentWire,
+  isValidActivityChannelId,
   parseActivityPage,
   parseIntentResponse,
   type ActivityApiHost,
   type ActivityPage,
   type ActivityRow,
+  type ActivityTarget,
   type ActivityTotals,
+  type IntentOutcome,
   type ReadIntent,
 } from "./activity-api";
-import type { ActivityStorage } from "./activity-storage";
+import type { ActivityFlagStorage, ActivityStorage } from "./activity-storage";
 
 /** `empty`: never loaded. `stale`: the last read failed; the rows shown are
  * the last good ones. */
@@ -31,9 +36,41 @@ export type ActivityState = Readonly<{
   totals: ActivityTotals | null;
 }>;
 
-/** The first-page fill stops after this many pages; a list this long is
- * still useful, and `since` keeps what it holds current. */
-const FILL_PAGES = 20;
+/** The most rows the list holds in memory and in `localStorage` (~2 MB max).
+ * Past this cap, read and unmuted rows are evicted oldest first. */
+export const LIST_MAX_ROWS = 5_000;
+/** The first-page fill stops at the row cap; `since` keeps what it holds current. */
+const FILL_PAGES = LIST_MAX_ROWS / ACTIVITY_PAGE_LIMIT;
+const SETTLE_SAMPLES_MAX = 200;
+
+export type CarryResult = Readonly<{
+  outcomes: readonly IntentOutcome[];
+  retryAfterMs: number;
+  failed: boolean;
+  /** `sinceReadStarted` observed right when the write settled, before any
+   * post-write `sync()` begins, so callers can require a read started *after*
+   * the write to confirm an `"unknown"` outcome. */
+  sinceReadStarted: number;
+}>;
+
+export type ActivityHealthSnapshot = Readonly<{
+  writes: Readonly<{
+    applied: number;
+    blocked: number;
+    invalid: number;
+    unknown: number;
+    held: number;
+    dropped: number;
+  }>;
+  reads: Readonly<{
+    since: number;
+    fill: number;
+    reset: number;
+    failures: number;
+    retryAfter: number;
+  }>;
+  settleSamples: readonly number[];
+}>;
 const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_MAX_MS = 5 * 60_000;
 /** The longest `Retry-After` honoured, so a huge one can't overflow a timer
@@ -42,6 +79,12 @@ const RETRY_AFTER_MAX_MS = 60 * 60_000;
 /** Maximum intents held in memory while carryover or NIP-RS settle gates are
  * closed; past this cap, the oldest held intents are dropped. */
 export const MAX_HELD_INTENTS = 1_000;
+/** Attempts for a mark made with writes open before an `unknown` outcome
+ * drops it, so a permanently failing mark cannot wedge the queue. */
+export const MAX_SEND_ATTEMPTS = 8;
+/** Debounce delay for the post-write `since` read that refreshes totals after a
+ * write batch settles, coalescing bursts into one `GET /me/activity?since=...`. */
+export const POST_WRITE_SYNC_DEBOUNCE_MS = 1_000;
 const CONVERSATIONS = new Set(["channel", "dm", "solo"]);
 
 export const activityRowKey = (row: Pick<ActivityRow, "kind" | "id">) =>
@@ -66,20 +109,67 @@ function retryAfter(response: Response, now: number) {
   return Number.isFinite(date) ? Math.max(0, date - now) : 0;
 }
 
-/** The saved list, parsed again as a relay page, or undefined when it is
- * missing or unreadable (the next start reads page one). */
-function loadSaved(storage: ActivityStorage): ActivityPage | undefined {
+/** Parse a loaded storage record as a relay page, or undefined when missing or
+ * unreadable (the next start reads page one). */
+function parseSavedPage(rawValue: unknown): ActivityPage | undefined {
   try {
-    const raw = storage.load() as Record<string, unknown> | undefined;
+    const raw = rawValue as Record<string, unknown> | undefined;
     if (raw?.v !== 1 || typeof raw.marker !== "string") return;
-    return parseActivityPage({
-      rows: raw.rows,
-      totals: raw.totals,
-      marker: raw.marker,
-    });
+    return parseActivityPage(
+      {
+        rows: raw.rows,
+        totals: raw.totals,
+        marker: raw.marker,
+      },
+      LIST_MAX_ROWS,
+    );
   } catch {
     return;
   }
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
+export const scopeKeyOf = (target: ActivityTarget) =>
+  `${target.channelId}/${target.rootId ?? ""}`;
+
+type SavedFlags = {
+  carried: boolean;
+  mutesMoved: boolean;
+  pendingMutes: Map<string, "muted" | "default">;
+};
+
+function loadFlags(storage?: ActivityFlagStorage): SavedFlags {
+  const flags: SavedFlags = {
+    carried: false,
+    mutesMoved: false,
+    pendingMutes: new Map(),
+  };
+  try {
+    const raw = storage?.load() as Record<string, unknown> | null | undefined;
+    if (raw?.v !== 1) return flags;
+    flags.carried = raw.carried === true;
+    flags.mutesMoved = raw.mutesMoved === true;
+    const mutes = raw.pendingMutes;
+    if (mutes && typeof mutes === "object" && !Array.isArray(mutes)) {
+      for (const [id, state] of Object.entries(mutes)) {
+        if (
+          isValidActivityChannelId(id) &&
+          (state === "muted" || state === "default")
+        )
+          flags.pendingMutes.set(id, state);
+      }
+    }
+  } catch {
+    // Unreadable flags read as never set.
+  }
+  return flags;
 }
 
 export type ActivityStoreOptions = Readonly<{
@@ -91,6 +181,9 @@ export type ActivityStoreOptions = Readonly<{
   carried?: boolean;
   /** Initial NIP-RS settled gate (default `false`: writes held until opened). */
   nipRsSettled?: boolean;
+  /** Debounce delay before the post-write `since` read refreshes totals
+   * (default `POST_WRITE_SYNC_DEBOUNCE_MS`; 0 reads immediately). */
+  postWriteSyncDebounceMs?: number;
 }>;
 
 /** A live message as the contract's client rule reads it. */
@@ -110,10 +203,26 @@ export type CapturedRowPreview = Readonly<{
   previewId: string | null | undefined;
 }>;
 
+/** What a listed row shows, as a mark queued now will later be compared to. */
+export const capturePreview = (
+  row: ActivityRow | undefined,
+): CapturedRowPreview => ({
+  at: row?.at,
+  previewId: row ? (row.preview?.id ?? null) : undefined,
+});
+
+/** A mark waiting in memory for the relay. Marks are never saved: one not
+ * yet sent when the app quits is lost, as with any unsent NIP-RS mark. */
 type HeldIntent = Readonly<{
+  /** Queue order, so carryover can tell marks queued before a plan pass. */
+  seq: number;
   intent: ReadIntent;
   at: number | undefined;
   previewId: string | null | undefined;
+  /** Queued while writes were held behind carryover/NIP-RS settle (retried
+   * without the open-write attempt cap). */
+  duringHold?: true | undefined;
+  attempts?: number | undefined;
 }>;
 
 /** The row an intent leaves until the relay answers. */
@@ -158,18 +267,38 @@ class ActivityList {
     this.totals = Object.freeze({ ...current, [row.kind]: Math.max(0, count) });
   }
 
-  /** A removed conversation takes its threads with it. */
-  private drop(entry: Readonly<{ kind: string; id: string }>) {
-    this.rows.delete(`${entry.kind}:${entry.id}`);
-    if (!CONVERSATIONS.has(entry.kind)) return;
-    for (const [key, row] of this.rows)
-      if (row.kind === "thread" && row.channelId === entry.id)
-        this.rows.delete(key);
+  /** Drops removed rows and any threads belonging to removed conversations in
+   * one pass. */
+  private drop(removed: ActivityPage["removed"]) {
+    if (!removed.length) return;
+    const keys = new Set(removed.map(activityRowKey));
+    const left = new Set(
+      removed
+        .filter((entry) => CONVERSATIONS.has(entry.kind))
+        .map((entry) => entry.id),
+    );
+    for (const [key, row] of this.rows) {
+      const leftWith = row.kind === "thread" && left.has(row.channelId);
+      if (leftWith || keys.has(key)) this.rows.delete(key);
+    }
+  }
+
+  /** Keeps the list within `LIST_MAX_ROWS`: read and unmuted rows go first,
+   * oldest first. Totals stay the relay's. */
+  trim() {
+    const over = this.rows.size - LIST_MAX_ROWS;
+    if (over <= 0) return;
+    const kept = (row: ActivityRow) => Number(row.unread || row.muted);
+    const order = [...this.rows].sort(
+      ([, a], [, b]) => kept(a) - kept(b) || a.at - b.at,
+    );
+    for (const [key] of order.slice(0, over)) this.rows.delete(key);
   }
 
   apply(page: ActivityPage) {
     for (const row of page.rows) this.put(row, false);
-    for (const entry of page.removed) this.drop(entry);
+    this.drop(page.removed);
+    this.trim();
     if (page.totals) this.totals = page.totals;
     if (page.marker) this.marker = page.marker;
   }
@@ -233,26 +362,17 @@ class ActivityList {
     // deleted message leaving `preview: null`) makes the `mark_through` itself
     // no longer match the row's current preview.
     const lastThrough = new Map<string, number>();
-    for (let i = 0; i < entries.length; i++) {
-      const intent = entries[i]?.intent;
-      if (intent?.type === "mark_through") {
-        lastThrough.set(
-          `${intent.target.channelId}/${intent.target.rootId ?? ""}`,
-          i,
-        );
-      }
-    }
-    for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i];
-      if (!entry) continue;
+    entries.forEach(({ intent }, i) => {
+      if (intent.type === "mark_through")
+        lastThrough.set(scopeKeyOf(intent.target), i);
+    });
+    entries.forEach((entry, i) => {
       if (entry.intent.type === "mark_unread") {
-        const throughAt = lastThrough.get(
-          `${entry.intent.target.channelId}/${entry.intent.target.rootId ?? ""}`,
-        );
-        if (throughAt !== undefined && i < throughAt) continue;
+        const throughAt = lastThrough.get(scopeKeyOf(entry.intent.target));
+        if (throughAt !== undefined && i < throughAt) return;
       }
       if (this.matches(entry)) view.intend(entry.intent);
-    }
+    });
     return view;
   }
 
@@ -275,7 +395,7 @@ class ActivityList {
     at: number,
   ) {
     const row = key ? this.rows.get(key) : undefined;
-    if (!row) return false;
+    if (!row || row.channelId !== message.channelId) return false;
     const { id, pubkey, createdAt } = message;
     const unread = !message.own && (row.unread || !row.muted);
     this.put({ ...row, at, preview: { id, pubkey, createdAt }, unread }, true);
@@ -304,10 +424,12 @@ export class ActivityStore {
   private readonly storage: ActivityStorage;
   private readonly now: () => number;
   private readonly random: () => number;
+  private readonly postWriteSyncDebounceMs: number;
   private list: ActivityList;
   private status: ActivityStatus;
   private failures = 0;
   private retryAt = 0;
+  private lastReadSuccessAt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private reading: Promise<void> | undefined;
   private again = false;
@@ -316,17 +438,57 @@ export class ActivityStore {
    * without a reset, used by shadow persistence checks. */
   private sinceStarted = 0;
   private sinceCompleted = 0;
+  /** Monotonic sequence incremented whenever any GET (`since` or `fill`)
+   * starts, so a POST echo can tell a read that began after its dispatch. */
+  private readSeq = 0;
   /** Bumped by `clear`, so a read or write begun before it is dropped. */
   private epoch = 0;
+  private refreshed = false;
   private carried: boolean;
+  private mutesMoved: boolean;
+  private readonly _pendingMutes: Map<string, "muted" | "default">;
+  private readonly clearedPendingMutes = new Set<string>();
+  private flagsOwed = false;
+  private flagsQueued = false;
   private nipRsSettled: boolean;
+  private heldSeq = 0;
   private held: HeldIntent[] = [];
   private heldInFlight: HeldIntent[] = [];
   private heldDropped = 0;
   private heldFailures = 0;
   private heldRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  private postWriteSyncTimer: ReturnType<typeof setTimeout> | undefined;
+  private staleSyncTimer: ReturnType<typeof setTimeout> | undefined;
+  private staleSyncAt = 0;
   private flushingHeld = false;
+  /** Latest `readSeq` (`since` or `fill`) that updated each row key, preventing
+   * a slower POST's echoed rows from overwriting a newer `since` read. */
+  private readonly rowReadSeq = new Map<string, number>();
+  private readonly inFlight = new Set<ReadIntent>();
+  /** Intents already counted once toward `writeOutcomes.unknown` so backoff
+   * retries during an outage never multiply `unknown` counts. */
+  private readonly countedUnknown = new WeakSet<ReadIntent>();
+  private readonly writeOutcomes = {
+    applied: 0,
+    blocked: 0,
+    invalid: 0,
+    unknown: 0,
+  };
+  private readonly readCounts = {
+    since: 0,
+    fill: 0,
+    reset: 0,
+    failures: 0,
+    retryAfter: 0,
+  };
+  /** Dispatch-to-answer times of the batches that applied a `mark_through`. */
+  private readonly settleSamples: number[] = [];
+  /** Monotonic counter incremented whenever health metrics (write outcomes,
+   * read counts, held queue, or settle samples) change, so subscribers can
+   * detect health updates in O(1) without calling `snapshot()`. */
+  private healthSeq = 0;
   private writing: Promise<unknown> = Promise.resolve();
+  private hydrated: Promise<void> | undefined;
   private state: ActivityState | undefined;
   private readonly lifetime = new AbortController();
   private readonly listeners = new Set<() => void>();
@@ -336,30 +498,103 @@ export class ActivityStore {
     storage,
     now,
     random,
-    carried = false,
+    carried,
     nipRsSettled = false,
+    postWriteSyncDebounceMs = POST_WRITE_SYNC_DEBOUNCE_MS,
   }: ActivityStoreOptions) {
     this.host = host;
     this.storage = storage;
     this.now = now ?? Date.now;
     this.random = random ?? Math.random;
-    this.carried = carried;
+    this.postWriteSyncDebounceMs = Math.max(0, postWriteSyncDebounceMs);
+    const flags = loadFlags(storage.flags);
+    this.carried = carried ?? flags.carried;
+    this.mutesMoved = flags.mutesMoved;
+    this._pendingMutes = flags.pendingMutes;
     this.nipRsSettled = nipRsSettled;
-    const saved = loadSaved(storage);
-    this.list = new ActivityList(saved);
-    this.status = saved ? "ready" : "empty";
+    let rawSaved: unknown;
+    try {
+      rawSaved = storage.load();
+    } catch {
+      rawSaved = undefined;
+    }
+    if (isPromiseLike(rawSaved)) {
+      this.list = new ActivityList();
+      this.status = "empty";
+      const epoch = this.epoch;
+      this.hydrated = Promise.resolve(rawSaved)
+        .then((loaded) => {
+          if (this.closed || epoch !== this.epoch || this.refreshed) return;
+          const saved = parseSavedPage(loaded);
+          if (!saved || this.list.marker !== null) return;
+          this.list = new ActivityList(saved);
+          this.status = "ready";
+          this.emit();
+        })
+        .catch(() => {})
+        .finally(() => {
+          this.hydrated = undefined;
+        });
+    } else {
+      const saved = parseSavedPage(rawSaved);
+      this.list = new ActivityList(saved);
+      this.status = saved ? "ready" : "empty";
+    }
   }
 
   get relayStatus(): ActivityStatus {
     return this.status;
   }
 
+  get isRefreshed() {
+    return this.refreshed;
+  }
+
+  /** Resolves after the first successful read this session, starting one if
+   * none is running; a read in backoff resolves when its retry succeeds. */
+  whenRefreshed(): Promise<void> {
+    if (this.refreshed) return Promise.resolve();
+    void this.sync();
+    return new Promise((resolve) => {
+      const stop = this.subscribe(() => {
+        if (!this.refreshed) return;
+        stop();
+        resolve();
+      });
+    });
+  }
   get isCarried() {
     return this.carried;
   }
 
-  get isNipRsSettled() {
-    return this.nipRsSettled;
+  get isMutesMoved() {
+    return this.mutesMoved;
+  }
+
+  /** Persisted unsettled or reversed mute states that must survive restarts
+   * until confirmed on the relay. */
+  get pendingMutes(): ReadonlyMap<string, "muted" | "default"> {
+    return this._pendingMutes;
+  }
+
+  setPendingMute(channelId: string, state: "muted" | "default") {
+    if (this.closed || !isValidActivityChannelId(channelId)) return;
+    this.clearedPendingMutes.delete(channelId);
+    if (this._pendingMutes.get(channelId) === state) return;
+    this._pendingMutes.set(channelId, state);
+    this.persistFlagsSoon();
+  }
+
+  clearPendingMute(channelId: string, expectedState?: "muted" | "default") {
+    if (this.closed) return;
+    if (
+      expectedState !== undefined &&
+      this._pendingMutes.get(channelId) !== expectedState
+    )
+      return;
+    if (!this._pendingMutes.delete(channelId)) return;
+    this.clearedPendingMutes.add(channelId);
+    this.persistFlagsSoon();
   }
 
   get writesOpen() {
@@ -370,8 +605,42 @@ export class ActivityStore {
     return this.heldInFlight.length + this.held.length;
   }
 
-  get droppedHeldCount() {
-    return this.heldDropped;
+  /** Target keys with held or in-flight writes (`channelId` for channel-wide
+   * writes, `channelId/rootId` for thread writes), for shadow comparison. */
+  pendingWriteKeys(): ReadonlySet<string> {
+    const intents = [
+      ...this.heldInFlight.map((entry) => entry.intent),
+      ...this.held.map((entry) => entry.intent),
+      ...this.inFlight,
+    ];
+    return new Set(
+      intents.map(({ target }) =>
+        target.rootId === undefined
+          ? target.channelId
+          : `${target.channelId}/${target.rootId}`,
+      ),
+    );
+  }
+
+  get hasAnyPendingWrite() {
+    return this.pendingWriteKeys().size > 0;
+  }
+
+  get healthVersion(): number {
+    return this.healthSeq;
+  }
+
+  /** Point-in-time snapshot of write outcomes, read counts, and settle latencies. */
+  healthSnapshot(): ActivityHealthSnapshot {
+    return Object.freeze({
+      writes: Object.freeze({
+        ...this.writeOutcomes,
+        held: this.heldInFlight.length + this.held.length,
+        dropped: this.heldDropped,
+      }),
+      reads: Object.freeze({ ...this.readCounts }),
+      settleSamples: freezeArray([...this.settleSamples]),
+    });
   }
 
   get sinceReadStarted() {
@@ -391,11 +660,44 @@ export class ActivityStore {
     this.emit();
   }
 
-  /** Marks the NIP-RS carryover settled (opens the carryover gate). */
-  settleCarryover() {
-    this.setCarried(true);
+  /** Resolves once initial async storage hydration completes (immediately when
+   * storage loaded synchronously or has already hydrated). */
+  whenHydrated = (): Promise<void> => this.hydrated ?? Promise.resolve();
+
+  /** The newest queued mark so far: carryover reads it as each plan pass
+   * pins its read state, so the marks that pass already reflects count as
+   * queued before the carry. */
+  get heldCursor() {
+    return this.heldSeq;
   }
 
+  /** Marks one-time NIP-RS carryover done, drops each held `mark_through` at
+   * or before `heldCursor` on a scope the move just carried as unread (the
+   * plan already reflected it, so sending it after `carry_unread` would clear
+   * the carry), persists the flag, and opens the write hold once NIP-RS has
+   * settled. */
+  settleCarryover(carriedScopes?: ReadonlySet<string>, heldCursor = 0) {
+    if (this.closed || this.carried) return;
+    this.carried = true;
+    this.held = this.held.filter(
+      (entry) =>
+        !carriedScopes ||
+        entry.seq > heldCursor ||
+        entry.intent.type !== "mark_through" ||
+        !carriedScopes.has(scopeKeyOf(entry.intent.target)),
+    );
+    this.persistFlags();
+    if (this.writesOpen) this.flushHeld();
+    this.emit();
+  }
+
+  /** Marks one-time mute move done and persists the flag. */
+  settleMutes() {
+    if (this.closed || this.mutesMoved) return;
+    this.mutesMoved = true;
+    this.persistFlags();
+    this.emit();
+  }
   /** Opens or closes the NIP-RS settled write gate; flushes held intents once
    * both gates are open. */
   setNipRsSettled(value = true) {
@@ -433,14 +735,50 @@ export class ActivityStore {
     for (const listener of [...this.listeners]) listener();
   }
 
-  private persist() {
-    if (this.closed || this.list.marker === null) return;
-    this.storage.save({
-      v: 1,
-      marker: this.list.marker,
-      rows: this.list.wire(),
-      totals: this.list.totals,
+  /** Saves the flags once per microtask, so a burst of mute changes (the move
+   * seeds one per muted channel) is one storage write. */
+  private persistFlagsSoon() {
+    if (this.flagsQueued) return;
+    this.flagsQueued = true;
+    queueMicrotask(() => {
+      if (this.flagsQueued) this.persistFlags();
     });
+  }
+
+  private persistFlags() {
+    this.flagsQueued = false;
+    const storage = this.storage.flags;
+    if (this.closed || !storage) return;
+    // Merge with what another window saved: flags only turn on, and its
+    // pending mutes stay unless this window settled them.
+    const saved = loadFlags(storage);
+    for (const id of this.clearedPendingMutes) saved.pendingMutes.delete(id);
+    for (const [id, state] of this._pendingMutes)
+      saved.pendingMutes.set(id, state);
+    const ok = storage.save({
+      v: 1,
+      carried: this.carried || saved.carried,
+      mutesMoved: this.mutesMoved || saved.mutesMoved,
+      ...(saved.pendingMutes.size
+        ? { pendingMutes: Object.fromEntries(saved.pendingMutes) }
+        : {}),
+    });
+    this.flagsOwed = !ok;
+    if (ok) this.clearedPendingMutes.clear();
+  }
+
+  private persist(saveList = true) {
+    if (this.closed) return;
+    if (this.flagsOwed) this.persistFlags();
+    if (!saveList || this.list.marker === null) return;
+    void Promise.resolve(
+      this.storage.save({
+        v: 1,
+        marker: this.list.marker,
+        rows: this.list.wire(),
+        totals: this.list.totals,
+      }),
+    ).catch(() => false);
   }
 
   private async request(path: string, body?: unknown) {
@@ -470,21 +808,32 @@ export class ActivityStore {
   }
 
   /** The list after one read: `list` with a `since` page applied, or a
-   * fresh one from page one. */
+   * fresh one from page one (`page` undefined). */
   private async readOnce(list: ActivityList) {
+    const readSeq = ++this.readSeq;
     if (list.marker !== null) {
-      const seq = ++this.sinceStarted;
+      const sinceSeq = ++this.sinceStarted;
       const page = await this.readPage({ since: list.marker });
       if (!page.reset) {
         list.apply(page);
-        return { list, sinceSeq: seq };
+        return { list, sinceSeq, readSeq, page };
       }
+      this.readCounts.reset++;
     }
-    return { list: await this.fill(), sinceSeq: undefined };
+    return {
+      list: await this.fill(),
+      sinceSeq: undefined,
+      readSeq,
+      page: undefined,
+    };
   }
 
   private failed(error: unknown) {
     this.failures++;
+    this.readCounts.failures++;
+    if (error instanceof ActivityReadError && error.retryAfterMs > 0)
+      this.readCounts.retryAfter++;
+    this.healthSeq++;
     const wait = retryDelay(error, this.failures, this.random);
     this.retryAt = this.now() + wait;
     const known = this.list.rows.size || this.list.marker !== null;
@@ -499,16 +848,40 @@ export class ActivityStore {
 
   private async readAndApply() {
     const epoch = this.epoch;
+    if (this.hydrated) {
+      await this.hydrated;
+      if (this.closed || epoch !== this.epoch) return;
+    }
     try {
-      const { list: next, sinceSeq } = await this.readOnce(this.list);
+      const { list, sinceSeq, readSeq, page } = await this.readOnce(this.list);
       // Cleared or closed meanwhile: this read was for what came before.
       if (this.closed || epoch !== this.epoch) return;
-      this.list = next;
+      this.list = list;
+      if (page) {
+        // Removed keys keep their `readSeq` too, so a slower POST echo cannot
+        // re-insert a row this read removed.
+        for (const row of [...page.rows, ...page.removed])
+          this.rowReadSeq.set(activityRowKey(row), readSeq);
+      } else {
+        this.rowReadSeq.clear();
+        for (const row of this.list.rows.values())
+          this.rowReadSeq.set(activityRowKey(row), readSeq);
+      }
+      this.readCounts[page ? "since" : "fill"]++;
+      this.healthSeq++;
       if (sinceSeq !== undefined) this.sinceCompleted = sinceSeq;
+      this.refreshed = true;
       this.failures = 0;
       this.retryAt = 0;
+      this.lastReadSuccessAt = this.now();
       this.status = "ready";
-      this.persist();
+      this.persist(
+        !page ||
+          page.rows.length > 0 ||
+          page.removed.length > 0 ||
+          page.totals !== null,
+      );
+      if (this.heldRetryTimer === undefined) this.flushHeld();
     } catch (error) {
       if (this.closed || epoch !== this.epoch) return;
       this.failed(error);
@@ -530,6 +903,9 @@ export class ActivityStore {
    * read, plus one more after it when asked meanwhile. Waits out a backoff. */
   sync = (): Promise<void> => {
     if (this.closed || this.now() < this.retryAt) return Promise.resolve();
+    clearTimeout(this.staleSyncTimer);
+    this.staleSyncTimer = undefined;
+    this.staleSyncAt = 0;
     if (this.reading) {
       this.again = true;
       return this.reading;
@@ -540,84 +916,120 @@ export class ActivityStore {
     return this.reading;
   };
 
-  /** The relay's outcomes, every one unknown when the request failed. */
+  /** Runs `sync()` immediately when no successful read landed within
+   * `minAgeMs`; otherwise schedules one trailing read at floor expiry so
+   * changes made on another device during the window still arrive without
+   * requiring another focus or write. */
+  syncIfStale = (minAgeMs: number): Promise<void> => {
+    if (this.closed) return Promise.resolve();
+    if (this.lastReadSuccessAt > 0) {
+      const elapsed = this.now() - this.lastReadSuccessAt;
+      if (elapsed < minAgeMs) {
+        const wait = Math.max(0, minAgeMs - elapsed);
+        const dueAt = this.now() + wait;
+        if (this.staleSyncTimer === undefined || dueAt < this.staleSyncAt) {
+          clearTimeout(this.staleSyncTimer);
+          this.staleSyncAt = dueAt;
+          const epoch = this.epoch;
+          this.staleSyncTimer = setTimeout(() => {
+            this.staleSyncTimer = undefined;
+            this.staleSyncAt = 0;
+            if (!this.closed && epoch === this.epoch) void this.sync();
+          }, wait);
+        }
+        return Promise.resolve();
+      }
+    }
+    return this.sync();
+  };
+
+  private schedulePostWriteSync(epoch: number) {
+    if (this.closed || epoch !== this.epoch) return;
+    if (this.postWriteSyncDebounceMs <= 0) {
+      void this.sync();
+      return;
+    }
+    clearTimeout(this.postWriteSyncTimer);
+    this.postWriteSyncTimer = setTimeout(() => {
+      this.postWriteSyncTimer = undefined;
+      if (!this.closed && epoch === this.epoch) void this.sync();
+    }, this.postWriteSyncDebounceMs);
+  }
+
+  /** The relay's outcomes, plus any capped `Retry-After` wait from an HTTP
+   * 429/503 error. HTTP 400 is terminal (`invalid`) and HTTP 404 is terminal
+   * (`unknown`, non-retryable) so malformed or unmounted requests never stall
+   * the write queue. */
   private async write(intents: readonly ReadIntent[]) {
+    for (const intent of intents) this.inFlight.add(intent);
+    const countUnknown = (intent: ReadIntent | undefined) => {
+      if (!intent || this.countedUnknown.has(intent)) return;
+      this.countedUnknown.add(intent);
+      this.writeOutcomes.unknown++;
+    };
     try {
-      const body = { intents: intents.map(intentWire) };
+      const parsed = parseIntentResponse(
+        await this.request("/me/read-state", {
+          intents: intents.map(intentWire),
+        }),
+        intents.length,
+      );
+      parsed.outcomes.forEach((outcome, at) => {
+        if (outcome === "unknown") countUnknown(intents[at]);
+        else this.writeOutcomes[outcome]++;
+      });
       return {
-        ...parseIntentResponse(
-          await this.request("/me/read-state", body),
-          intents.length,
-        ),
+        ...parsed,
+        retryAfterMs: 0,
+        failed: false,
+        terminal: false,
         error: undefined as unknown,
       };
     } catch (error) {
+      const status =
+        error instanceof ActivityReadError ? error.status : undefined;
+      const invalid = status === 400;
+      if (invalid) this.writeOutcomes.invalid += intents.length;
+      else intents.forEach(countUnknown);
+      const terminal = invalid || status === 404;
+      const asked = error instanceof ActivityReadError ? error.retryAfterMs : 0;
       return {
-        outcomes: intents.map(() => "unknown" as const),
+        outcomes: intents.map(() =>
+          invalid ? ("invalid" as const) : ("unknown" as const),
+        ),
         rows: [],
+        retryAfterMs: terminal ? 0 : Math.min(RETRY_AFTER_MAX_MS, asked),
+        failed: true,
+        terminal,
         error,
       };
+    } finally {
+      for (const intent of intents) this.inFlight.delete(intent);
+      this.healthSeq++;
     }
-  }
-
-  /** Sends one batch and settles it: a mark the relay did not apply gives its
-   * row back, and the rows the relay answers with replace the estimates. */
-  private async post(
-    batch: readonly ReadIntent[],
-    before: readonly (ActivityRow | undefined)[],
-  ) {
-    const epoch = this.epoch;
-    const { outcomes, rows } = await this.write(batch);
-    if (this.closed || epoch !== this.epoch) return;
-    for (let at = batch.length - 1; at >= 0; at--) {
-      const row = before[at];
-      if (row && outcomes[at] !== "applied") this.list.put(row, true);
-    }
-    for (const row of rows) this.list.put(row, true);
-    this.persist();
-    this.emit();
   }
 
   /** Resolves once every dispatched write currently in flight has settled. */
   whenFlushed = (): Promise<void> => this.writing.then(() => {});
 
-  private applyIfCurrent(
-    intent: ReadIntent,
-    captured?: ReadonlyMap<ReadIntent, CapturedRowPreview>,
-  ) {
-    const snap = captured?.get(intent);
-    if (
-      snap &&
-      intent.type === "mark_through" &&
-      !this.list.matches({ intent, at: snap.at, previewId: snap.previewId })
-    )
-      return undefined;
-    return this.list.intend(intent);
+  /** Applies echoed rows from a POST response unless a `since`/`fill` read
+   * started after dispatch already updated that row. */
+  private applyEchoedRows(
+    rows: readonly ActivityRow[],
+    readSeqAtDispatch: number,
+  ): ActivityRow[] {
+    const applied: ActivityRow[] = [];
+    for (const row of rows) {
+      const lastSeq = this.rowReadSeq.get(activityRowKey(row)) ?? 0;
+      if (lastSeq > readSeqAtDispatch) continue;
+      this.list.put(row, true);
+      applied.push(row);
+    }
+    return applied;
   }
 
-  private enqueueWrite(
-    epoch: number,
-    intents: readonly ReadIntent[],
-    captured?: ReadonlyMap<ReadIntent, CapturedRowPreview>,
-  ) {
-    const job = async () => {
-      for (let at = 0; at < intents.length; at += ACTIVITY_MAX_INTENTS) {
-        if (this.closed || epoch !== this.epoch) return;
-        const batch = intents.slice(at, at + ACTIVITY_MAX_INTENTS);
-        // Capture `before` right before each batch so an earlier batch or live
-        // update is never overwritten by a stale pre-flush row snapshot.
-        const before = batch.map((intent) =>
-          this.applyIfCurrent(intent, captured),
-        );
-        this.emit();
-        await this.post(batch, before);
-      }
-    };
-    const result = this.writing.then(job);
-    this.writing = result.catch(() => {});
-    return result;
-  }
-
+  /** Sends held marks in order once both gates are open: one POST at a time,
+   * with everything queued meanwhile batched into the next. */
   private flushHeld() {
     if (
       this.closed ||
@@ -637,59 +1049,71 @@ export class ActivityStore {
           this.writesOpen &&
           this.held.length
         ) {
-          // Detach up to `ACTIVITY_MAX_INTENTS`, stopping before an opposite-
-          // direction state change (`mark_through` <-> `mark_unread`) on the
-          // same scope so read position settles before a following unread flag
-          // (or vice versa). Same-direction marks and independent `mark_read`
-          // receipts still batch up to `ACTIVITY_MAX_INTENTS`.
-          const scopeDir = new Map<string, "read" | "unread">();
-          let take = 0;
-          while (take < this.held.length && take < ACTIVITY_MAX_INTENTS) {
-            const entry = this.held[take] as HeldIntent;
-            const dir =
-              entry.intent.type === "mark_through"
-                ? "read"
-                : entry.intent.type === "mark_unread"
-                  ? "unread"
-                  : undefined;
-            if (dir) {
-              const scopeKey = `${entry.intent.target.channelId}/${entry.intent.target.rootId ?? ""}`;
-              const prev = scopeDir.get(scopeKey);
-              if (prev && prev !== dir) break;
-              scopeDir.set(scopeKey, dir);
-            }
-            take++;
-          }
-          const batch = this.held.splice(0, Math.max(1, take));
+          const batch = this.held.splice(0, this.batchSize());
           this.heldInFlight = batch;
-          const { outcomes, rows, error } = await this.write(
+          const dispatchedAt = this.now();
+          const readSeqAtDispatch = this.readSeq;
+          const { outcomes, rows, terminal, error } = await this.write(
             batch.map((entry) => entry.intent),
           );
-          if (this.closed || epoch !== this.epoch) {
-            this.heldInFlight = [];
-            return;
-          }
+          this.heldInFlight = [];
+          if (this.closed || epoch !== this.epoch) return;
           const retry: HeldIntent[] = [];
-          for (let at = 0; at < batch.length; at++) {
-            const entry = batch[at] as HeldIntent;
+          const applied: ReadIntent[] = [];
+          // Keep send order intact, but do not re-light `this.list` (or totals)
+          // when an applied `mark_unread` already has a later same-scope
+          // `mark_through` queued whose preview may have moved.
+          const laterThrough = new Set(
+            this.held
+              .filter((queued) => queued.intent.type === "mark_through")
+              .map((queued) => scopeKeyOf(queued.intent.target)),
+          );
+          batch.forEach((entry, at) => {
             const outcome = outcomes[at];
             if (outcome === "unknown") {
-              retry.push(entry);
-            } else if (outcome === "applied" && this.list.matches(entry)) {
-              this.list.intend(entry.intent);
+              // Retry the same operands in order, as the relay contract asks:
+              // marks queued behind the carryover hold until they land, others
+              // up to MAX_SEND_ATTEMPTS. Another window's newer write in the
+              // backoff can still lose to a retry (no cross-window ordering).
+              const attempts = (entry.attempts ?? 0) + 1;
+              if (
+                !terminal &&
+                (entry.duringHold || attempts < MAX_SEND_ATTEMPTS)
+              )
+                retry.push({ ...entry, attempts });
+              else this.heldDropped++;
+              return;
             }
+            if (outcome !== "applied") return;
+            const row = this.list.rowFor(entry.intent);
+            const newerRead =
+              row !== undefined &&
+              (this.rowReadSeq.get(activityRowKey(row)) ?? 0) >
+                readSeqAtDispatch;
+            if (newerRead || !this.list.matches(entry)) return;
+            if (
+              entry.intent.type === "mark_unread" &&
+              laterThrough.has(scopeKeyOf(entry.intent.target))
+            )
+              return;
+            this.list.intend(entry.intent);
+            applied.push(entry.intent);
+          });
+          this.held.unshift(...retry);
+          if (
+            batch.some(
+              ({ intent }, at) =>
+                intent.type === "mark_through" && outcomes[at] === "applied",
+            )
+          ) {
+            this.settleSamples.push(Math.max(0, this.now() - dispatchedAt));
+            if (this.settleSamples.length > SETTLE_SAMPLES_MAX)
+              this.settleSamples.shift();
           }
-          this.heldInFlight = [];
-          if (retry.length) {
-            this.held.unshift(...retry);
-            if (this.held.length > MAX_HELD_INTENTS) {
-              const drop = this.held.length - MAX_HELD_INTENTS;
-              this.held.splice(0, drop);
-              this.heldDropped += drop;
-            }
-          }
-          for (const row of rows) this.list.put(row, true);
-          this.persist();
+          const appliedRows = this.applyEchoedRows(rows, readSeqAtDispatch);
+          this.list.trim();
+          if (appliedRows.length || applied.length) this.persist();
+          this.healthSeq++;
           this.emit();
           if (retry.length) {
             const delay = retryDelay(error, ++this.heldFailures, this.random);
@@ -701,91 +1125,137 @@ export class ActivityStore {
           }
           this.heldFailures = 0;
         }
-        if (
-          !this.closed &&
-          epoch === this.epoch &&
-          !this.held.length &&
-          !this.heldInFlight.length
-        )
-          void this.sync();
+        if (!this.closed && epoch === this.epoch && !this.held.length)
+          this.schedulePostWriteSync(epoch);
       } finally {
-        if (epoch === this.epoch) {
-          this.heldInFlight = [];
-          this.flushingHeld = false;
-        }
-        if (
-          !this.closed &&
-          this.writesOpen &&
-          this.held.length &&
-          !this.flushingHeld &&
-          this.heldRetryTimer === undefined
-        ) {
-          this.flushHeld();
-        }
+        if (epoch === this.epoch) this.flushingHeld = false;
       }
     };
     const result = this.writing.then(job);
     this.writing = result.catch(() => {});
   }
 
-  /** Sends marks one request at a time, in the order asked: their rows change
-   * at once, and a mark the relay did not apply is undone. Until both
-   * `carried` and `nipRsSettled` are true (or while earlier held marks are
-   * still draining), intents wait in an ordered bounded queue (cap
-   * `MAX_HELD_INTENTS`, dropping oldest) and only overlay `snapshot()`, never
-   * mutating the persisted list; `send` returns right after queueing. A `since`
-   * read afterwards brings the totals the write changed. A mark asked for
-   * before a `clear` sends nothing after it. */
+  /** Up to `ACTIVITY_MAX_INTENTS` held marks, stopping before an opposite-
+   * direction change (`mark_through` <-> `mark_unread`) on the same scope so
+   * read position settles before a following unread flag (or vice versa). */
+  private batchSize() {
+    const scopeDir = new Map<string, "read" | "unread">();
+    let take = 0;
+    for (const { intent } of this.held) {
+      if (take === ACTIVITY_MAX_INTENTS) break;
+      const dir =
+        intent.type === "mark_through"
+          ? "read"
+          : intent.type === "mark_unread"
+            ? "unread"
+            : undefined;
+      if (dir) {
+        const key = scopeKeyOf(intent.target);
+        const prev = scopeDir.get(key);
+        if (prev && prev !== dir) break;
+        scopeDir.set(key, dir);
+      }
+      take++;
+    }
+    return Math.max(1, take);
+  }
+
+  /** Queues every mark through the single ordered write queue (capped at
+   * `MAX_HELD_INTENTS` only while writes are held behind carryover/NIP-RS) and
+   * overlays it onto `snapshot()` without mutating the confirmed list before
+   * relay confirmation. Once open, a mark goes out at once, or with the next
+   * batch while a POST is in flight. An `unknown`/transient failure retries
+   * in order (until it lands for marks held behind the move, up to
+   * `MAX_SEND_ATTEMPTS` otherwise); terminal HTTP 400/404 responses are
+   * dropped. */
   send = async (
     intents: readonly ReadIntent[],
     captured?: ReadonlyMap<ReadIntent, CapturedRowPreview>,
   ) => {
     if (this.closed || !intents.length) return;
-    const epoch = this.epoch;
-    if (
-      !this.writesOpen ||
-      this.held.length > 0 ||
-      this.heldInFlight.length > 0
-    ) {
-      for (const intent of intents) {
-        const snap = captured?.get(intent);
-        const current = snap ? undefined : this.list.rowFor(intent);
-        this.held.push({
-          intent,
-          at: snap ? snap.at : current?.at,
-          previewId: snap
-            ? snap.previewId
-            : current
-              ? (current.preview?.id ?? null)
-              : undefined,
-        });
-      }
-      if (this.held.length > MAX_HELD_INTENTS) {
-        const drop = this.held.length - MAX_HELD_INTENTS;
-        this.held.splice(0, drop);
-        this.heldDropped += drop;
-      }
-      this.emit();
-      if (this.writesOpen && this.heldRetryTimer === undefined)
-        this.flushHeld();
-      return;
+    const duringHold = this.writesOpen ? undefined : true;
+    for (const intent of intents) {
+      this.held.push({
+        seq: ++this.heldSeq,
+        intent,
+        ...(captured?.get(intent) ?? capturePreview(this.list.rowFor(intent))),
+        ...(duringHold ? { duringHold } : {}),
+      });
     }
-    if (intents.length <= ACTIVITY_MAX_INTENTS) {
-      const before = intents.map((intent) =>
-        this.applyIfCurrent(intent, captured),
-      );
-      this.emit();
-      const job = async () => {
-        if (this.closed || epoch !== this.epoch) return;
-        await this.post(intents, before);
+    if (!this.writesOpen && this.held.length > MAX_HELD_INTENTS) {
+      const drop = this.held.length - MAX_HELD_INTENTS;
+      this.held.splice(0, drop);
+      this.heldDropped += drop;
+    }
+    this.healthSeq++;
+    this.emit();
+    // A running flush picks these up with its next batch.
+    if (!this.writesOpen || this.flushingHeld || this.heldRetryTimer) return;
+    this.flushHeld();
+    await this.writing;
+  };
+
+  /** `carry_unread` and `set_state` only: never held by the carryover gate,
+   * and returns each intent's outcome plus any `Retry-After` wait so callers
+   * stop immediately on rate-limit/error responses and back off cleanly. */
+  carry = async (intents: readonly ReadIntent[]): Promise<CarryResult> => {
+    if (this.closed || !intents.length)
+      return {
+        outcomes: [],
+        retryAfterMs: 0,
+        failed: false,
+        sinceReadStarted: this.sinceStarted,
       };
-      const result = this.writing.then(job);
-      this.writing = result.catch(() => {});
-      await result;
-    } else {
-      await this.enqueueWrite(epoch, intents, captured);
-    }
-    if (!this.closed && epoch === this.epoch) void this.sync();
+    const early = (intent: ReadIntent) =>
+      intent.type === "carry_unread" || intent.type === "set_state";
+    if (!intents.every(early))
+      throw new Error("Only carryover and mute intents skip the hold");
+    const epoch = this.epoch;
+    const job = async (): Promise<CarryResult> => {
+      const outcomes: IntentOutcome[] = [];
+      const gone = () => this.closed || epoch !== this.epoch;
+      // Never treat an HTTP error (including request-level 400) as settled
+      // carryover: the failed batch and the rest come back `unknown`, so
+      // carryover retries instead of closing without carries.
+      const stop = (retryAfterMs: number): CarryResult => {
+        outcomes.push(
+          ...intents.slice(outcomes.length).map(() => "unknown" as const),
+        );
+        return {
+          outcomes,
+          retryAfterMs,
+          failed: true,
+          sinceReadStarted: this.sinceStarted,
+        };
+      };
+      for (let at = 0; at < intents.length; at += ACTIVITY_MAX_INTENTS) {
+        if (gone()) return stop(0);
+        const readSeqAtDispatch = this.readSeq;
+        const write = await this.write(
+          intents.slice(at, at + ACTIVITY_MAX_INTENTS),
+        );
+        if (gone()) return stop(write.retryAfterMs);
+        const echoed = this.applyEchoedRows(write.rows, readSeqAtDispatch);
+        this.list.trim();
+        if (echoed.length) this.persist();
+        this.emit();
+        if (write.failed || write.retryAfterMs > 0)
+          return stop(write.retryAfterMs);
+        outcomes.push(...write.outcomes);
+      }
+      return {
+        outcomes,
+        retryAfterMs: 0,
+        failed: false,
+        sinceReadStarted: this.sinceStarted,
+      };
+    };
+    const result = this.writing.then(job);
+    this.writing = result.catch(() => {});
+    const settled = await result;
+    if (!this.closed && epoch === this.epoch && !settled.failed)
+      void this.sync();
+    return settled;
   };
 
   /** Applies a live message to its rows (the contract's rule), until the
@@ -795,35 +1265,52 @@ export class ActivityStore {
     if (this.list.observe(message, Math.floor(this.now() / 1000))) this.emit();
   }
 
-  /** Access changed: forget the list and any held marks. Reads and writes in
-   * flight are dropped when they land, and the next read starts from page one. */
+  private stopTimers() {
+    for (const timer of [
+      this.retryTimer,
+      this.heldRetryTimer,
+      this.postWriteSyncTimer,
+      this.staleSyncTimer,
+    ])
+      clearTimeout(timer);
+    this.retryTimer = undefined;
+    this.heldRetryTimer = undefined;
+    this.postWriteSyncTimer = undefined;
+    this.staleSyncTimer = undefined;
+    this.staleSyncAt = 0;
+  }
+
+  /** Forgets the cached list and queued marks, so the next read starts from
+   * page one. */
   clear() {
     this.epoch++;
+    this.stopTimers();
+    this.refreshed = false;
+    this.lastReadSuccessAt = 0;
+    if (this.held.length || this.heldInFlight.length) this.healthSeq++;
     this.held = [];
     this.heldInFlight = [];
     this.flushingHeld = false;
     this.heldFailures = 0;
-    clearTimeout(this.heldRetryTimer);
-    this.heldRetryTimer = undefined;
+    this.rowReadSeq.clear();
     this.list = new ActivityList();
     this.status = "empty";
-    this.storage.clear();
+    void Promise.resolve(this.storage.clear()).catch(() => {});
     this.failures = 0;
     this.retryAt = 0;
-    clearTimeout(this.retryTimer);
     this.emit();
   }
 
   dispose() {
     if (this.closed) return;
+    if (this.flagsQueued) this.persistFlags();
     this.closed = true;
+    this.stopTimers();
     this.held = [];
     this.heldInFlight = [];
-    clearTimeout(this.heldRetryTimer);
-    this.heldRetryTimer = undefined;
-    clearTimeout(this.retryTimer);
     this.lifetime.abort();
     this.listeners.clear();
+    this.storage.close?.();
   }
 }
 

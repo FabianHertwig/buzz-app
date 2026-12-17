@@ -131,7 +131,13 @@ function legacyChannels(saved: SavedDiscovery) {
   );
 }
 
-function mergeEvents(
+/** The events saved for a channel: the incoming ones, each replaced by its
+ * newer saved version when one exists, whoever signed it. Only a roster a
+ * chain took is ever saved, and along a chain each signed step is newer than
+ * the last, so a newer saved roster from another signer is a later step that
+ * a lagging window's older one must not roll back. Metadata, which the relay
+ * can name an authority in ahead of the chain, never decides this. */
+export function mergeEvents(
   events: readonly RelayEvent[],
   old: Channel | undefined,
   relayAuthor: string,
@@ -148,8 +154,12 @@ function mergeEvents(
         if (
           verified.kind === 9007
             ? tag(verified, "h") === old.channelId
-            : (verified.kind === 39000 || verified.kind === 39002) &&
-              verified.pubkey === relayAuthor &&
+            : (verified.kind === 39002 ||
+                (verified.kind === 39000 && verified.pubkey === relayAuthor)) &&
+              // Without an incoming roster, only the relay's own stands.
+              (verified.kind !== 39002 ||
+                incoming ||
+                verified.pubkey === relayAuthor) &&
               tag(verified, "d") === old.channelId
         )
           byKind.set(event.kind, verified);

@@ -110,8 +110,11 @@ function buzzStart(prompt: string) {
  * cached part. */
 function read(file: string, agent: string, observations: UsageObservation[]) {
   // A teammate's pubkey can appear in the team section; the agent's own
-  // opens a line of its instructions.
-  const identity = new RegExp(`^You are .* \\(pubkey ${agent}\\)`, "m");
+  // starts a line or immediately follows the single-part context tag.
+  const identity = new RegExp(
+    `^(?:<buzz[.]instructions>)?You are .* \\(pubkey ${agent}\\)`,
+    "m",
+  );
   let mine = false;
   let start: ReturnType<typeof buzzStart>;
   let model = "";

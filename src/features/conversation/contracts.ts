@@ -140,9 +140,9 @@ export type AttachmentRendererProps = Readonly<{
   message?: ChannelMessage | undefined;
   FileCard?: FileCardComponent | undefined;
   onRemove?: (() => void) | undefined;
-  /** The slot the host draws the card in, present only when its renderer
-   * sets `rail` and the card sits in a message's preview rail, as
-   * `LinkPreviewProps.size` is: `large` only when its `sizes` declared it.
+  /** The slot the host draws the card in, present only when the card sits in
+   * a message's preview rail, as `LinkPreviewProps.size` is: `large` only when
+   * its `sizes` declared it.
    * Buzz 1.0.16 and later; `large` with `AttachmentRenderer.sizes`. */
   size?: "small" | "large" | undefined;
 }> &
@@ -153,21 +153,20 @@ export type AttachmentRenderer = Readonly<{
   matches(attachment: Attachment): boolean;
   /** Claim strength when several renderers match an attachment; see `MatchOrder`. */
   order?: MatchOrder<Attachment> | undefined;
-  /** Opts a file or audio card into the message's preview rail, as
-   * `LinkPreviewRenderer.rail` does: the host gives it the small slot, clips
-   * whatever draws past it and passes `size`. Images and videos stay out of
-   * the rail. Buzz 1.0.16 and later; set `minBuzzVersion` rather than
-   * checking. */
+  /** @deprecated Every file or audio card is drawn in the message's preview
+   * rail, as `LinkPreviewRenderer.rail` once opted in, so this does nothing.
+   * Videos and images stay out of the rail, except, from Buzz 1.0.21, an image
+   * some attachment renderer claims. */
   rail?: true | undefined;
   /** The sizes this renderer can draw an attachment's card at, with the rules
    * of `LinkPreviewRenderer.sizes`: asked once per attachment, with only what
    * the message says about it before anything loads, so it must be
-   * synchronous and side-effect free. Undefined means small only. Honoured
-   * only with `rail`. A large card goes in the message's rail of large cards,
-   * ahead of its large link cards. The composer's row has no large slot: a
-   * draft's card that can be small draws small, and one that can only be
-   * large is replaced by the host's fallback. Hosts that honour it set
-   * `conversation.attachmentSizes`; older ones ignore it. */
+   * synchronous and side-effect free. Undefined means small only. A large
+   * card goes in the message's rail of large cards, ahead of its large link
+   * cards. The composer's row has no large slot: a draft's card that can be
+   * small draws small, and one that can only be large is replaced by the
+   * host's fallback. Hosts that honour it set `conversation.attachmentSizes`;
+   * older ones ignore it. */
   sizes?:
     | ((attachment: AttachmentSummary) => CardSizes | undefined)
     | undefined;
@@ -220,7 +219,9 @@ export type InlineRenderer = Readonly<{
 /** How a link appeared in the message source. */
 export type LinkWritten = "bare" | "angle" | "labeled";
 
-/** Link presentation only. The host retains the anchor, destination and activation. */
+/** Link presentation only. The host retains the anchor, destination and activation.
+ * A `buzz://plugin?id=<id>` link goes only to plugin `<id>`'s renderers, then
+ * the host's, whatever another plugin's `order`. */
 export type LinkRenderer = Readonly<{
   id: string;
   title: string;
@@ -263,12 +264,11 @@ export type LinkPreviewProps = Readonly<{
    * preview, and rejects with an `Error` if the message has changed so that the
    * link is no longer there as drawn. */
   dismiss?: (() => Promise<void>) | undefined;
-  /** The slot the host draws the card in, present only when its renderer
-   * sets `rail`, and only a size the renderer's `sizes` declared for the
-   * link. `small` is 58px tall at the default text size, scaling with it,
-   * and at most 24rem wide, narrowing with the column: an optional 40px
-   * tile, a one-line title and one caption line, as `ui.SmallCard` draws
-   * them.
+  /** The slot the host draws the card in: only a size the renderer's `sizes`
+   * declared for the link, and `small` without them. `small` is 58px tall at
+   * the default text size, scaling with it, and at most 24rem wide, narrowing
+   * with the column: an optional 40px tile, a one-line title and one caption
+   * line, as `ui.SmallCard` draws them.
    * `large` is 15rem tall and as wide as the declared aspect, narrowed to
    * the column.
    * In a sent message, a card alone in its row widens up to 40rem, narrowed
@@ -316,7 +316,11 @@ export type LinkPreviewStatus = "checking" | "ready" | "needs-setup";
  *
  * With `drafts`, the card also previews the link while it is still in the
  * composer, so the author can remove it before sending. A card for a link
- * whose winning renderer doesn't set it waits until the message is sent. */
+ * whose winning renderer doesn't set it waits until the message is sent.
+ *
+ * Besides HTTPS links, a renderer is offered `buzz://plugin?id=<id>` links,
+ * the same way as a `LinkRenderer`: only plugin `<id>` may claim them. Hosts
+ * that predate this offer only HTTPS links. */
 export type LinkPreviewRenderer = Readonly<{
   id: string;
   title: string;
@@ -332,20 +336,20 @@ export type LinkPreviewRenderer = Readonly<{
   subscribe?: ((listener: () => void) => () => void) | undefined;
   /** The id of a Settings card this plugin registers, where setup happens. */
   settings?: string | undefined;
-  /** Opts the cards into the message's preview rail, like strict mode: the
-   * host gives every card the same fixed slot, clips whatever draws past it
-   * and passes `size`. The card fills the slot (`width: 100%; height: 100%`),
-   * is its final size on the first frame, keeps one line of title and one of
-   * caption, and leaves the top-right 28px square to the remove control when
-   * `dismiss` is present. `ui.SmallCard` follows all of this. Without `rail`,
-   * the card keeps the size it draws itself. Hosts that predate it ignore it. */
+  /** @deprecated Every card is drawn in the message's preview rail now, so
+   * this does nothing. The host gives each card the same fixed slot, clips
+   * whatever draws past it and passes `size`. The card should fill the slot
+   * (`width: 100%; height: 100%`), be its final size on the first frame, keep
+   * one line of title and one of caption, and leave the top-right 28px square
+   * to the remove control when `dismiss` is present; `ui.SmallCard` does all
+   * of this. */
   rail?: true | undefined;
   /** The sizes this renderer can draw `url`'s card at. The host calls it
    * only for links this renderer claimed, where `matches` returned true and
    * it won on `order`, once per link before the card renders, so it must be
-   * synchronous and side-effect free. Undefined means small only. Honoured
-   * only with `rail`. A card draws large when it can only be large or
-   * prefers large, and small otherwise, whatever the cards beside it draw.
+   * synchronous and side-effect free. Undefined means small only. A card
+   * draws large when it can only be large or prefers large, and small
+   * otherwise, whatever the cards beside it draw.
    * Large cards get a rail of their own apart from the small ones, the
    * host's file and audio cards included. The composer follows the same
    * rules. The host passes only a size the card declared, and ignores keys
@@ -517,14 +521,47 @@ export type MessageAction = Readonly<{
   /** Sorts the action among the other plugin actions of its group, and among
    * toolbar actions; lower first, then by contribution key. Defaults to 0. */
   order?: number;
-  /** Mounted on activation, or inside the menu for `menu`; call close() to dismiss. */
+  /** Mounted on activation, or inside the menu for `menu`; call close() to
+   * dismiss. A `menu` component of an action with `popover` also gets
+   * `openPopover`. */
   component: ComponentType<
     TargetOpener & {
       message: ChannelMessage;
       session: RelaySession;
       close(): void;
+      /** Shows this action's `popover` beside `from`, the menu item that
+       * asked, once the menu has closed. Ignored once the menu is gone or
+       * when `from` isn't on the page. Absent on older hosts, outside the
+       * message menu, and on actions without `popover`. */
+      openPopover?: ((from: Element) => void) | undefined;
     }
   >;
+  /**
+   * A short form for the message, such as a custom value after a menu
+   * component's presets. Only a `menu` action can have one, and its
+   * component opens it by calling `openPopover(from)` from a menu item that
+   * closes the menu, with that item. The host reads where the item is at
+   * that call, then draws the popover beside that spot once the menu has
+   * closed, with `title` as its heading and accessible name. It moves with
+   * the message as the timeline scrolls. The host owns its dismissal (Escape
+   * or a press outside), focus and teardown: it closes when the component
+   * calls `close()`, the action stops matching, the row goes away, the
+   * conversation is hidden or another of the row's actions opens. The plugin
+   * owns the title and the content. Pure presentation: it grants no
+   * authority beyond what the component already holds. Hosts that support
+   * it set `conversation.messageActionPopovers`; older hosts ignore it and
+   * never pass `openPopover`.
+   */
+  popover?: Readonly<{
+    title: string;
+    component: ComponentType<
+      TargetOpener & {
+        message: ChannelMessage;
+        session: RelaySession;
+        close(): void;
+      }
+    >;
+  }>;
   /**
    * Optional presentation beside the message timestamp, such as a state mark.
    * Rendered only while `matches` passes: hiding the menu entry hides the mark.
@@ -866,6 +903,8 @@ export type WorkspaceSlots = Readonly<{
   trailing?: true;
   aside?: true;
   replyHold?: true;
+  /** An embedded thread uses only local history while `replyHold` is set. */
+  heldThreadReads?: true;
   composerDefault?: true;
   /** The workspace's `ref` takes a `ConversationWorkspaceHandle`. */
   openMessage?: true;

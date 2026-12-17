@@ -576,6 +576,57 @@ for (const { height, room, close } of [
   });
 }
 
+for (const reducedMotion of ["no-preference", "reduce"]) {
+  test(`live arrivals follow a growing history before the next frame (${reducedMotion})`, async ({
+    page,
+  }) => {
+    await page.clock.install();
+    await page.emulateMedia({ reducedMotion });
+    await page.setViewportSize({ width: 900, height: 700 });
+    await page.goto(
+      "/tests/fixtures/activity-groups.html?thread-title&gutter&tail-history&live-arrivals",
+    );
+    await page.getByRole("button", { name: "Channel actions" }).click();
+    await page.getByRole("menuitemradio", { name: "Gutter marks" }).click();
+    await page.keyboard.press("Escape");
+    const history = page.getByRole("region", {
+      name: "Channel message history",
+    });
+    await virtuaIdle(page, history);
+
+    // Several messages land before the frame that follows them to the bottom.
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 5000));
+    await page
+      .getByRole("button", { name: "Arrive chat" })
+      .evaluate((button) => {
+        for (let i = 0; i < 6; i++) button.click();
+      });
+    await expect
+      .poll(() =>
+        history.evaluate(
+          (el) => el.scrollHeight - el.clientHeight - el.scrollTop,
+        ),
+      )
+      .toBeGreaterThan(80);
+    await page.evaluate(() => {
+      Object.defineProperty(document, "hasFocus", { value: () => false });
+      window.dispatchEvent(new Event("blur"));
+    });
+    await page
+      .getByRole("button", { name: "Arrive short" })
+      .evaluate((button) => button.click());
+    await page.clock.resume();
+    await virtuaIdle(page, history);
+    const card = page.locator('[data-gutter-arrival="active"]');
+    await expect(card).toBeVisible();
+    const preview = await card.boundingBox();
+    const composer = await page
+      .locator("[data-fixture-composer]")
+      .boundingBox();
+    expect(preview.y + preview.height).toBeLessThanOrEqual(composer.y);
+  });
+}
+
 test("live gutter arrivals reveal in a clamped seam callout with R1 rim, hover pause, burst coalescing, and scrolled-up silence", async ({
   browserName,
   page,
@@ -722,6 +773,9 @@ test("live gutter arrivals reveal in a clamped seam callout with R1 rim, hover p
   await page.getByRole("button", { name: "Arrive short" }).click();
   await expect(activeCallout).toBeVisible();
   await activeCallout.hover();
+  const item = activeCallout.getByRole("button");
+  await item.focus();
+  await expect(item).toBeFocused();
   const scrollBeforeWheel = await history.evaluate((el) => el.scrollTop);
   const fractionalNotchUp = -6554 * 61 * (40 / 65536);
   await activeCallout.evaluate((card, deltaY) => {
@@ -739,6 +793,7 @@ test("live gutter arrivals reveal in a clamped seam callout with R1 rim, hover p
     .toBeLessThan(scrollBeforeWheel);
   await virtuaIdle(page, history);
   await expect(activeCallout).toHaveCount(0);
+  await expect(latestMark).toBeFocused();
   const scrollAfterWheel = await history.evaluate((el) => el.scrollTop);
 
   await page
@@ -801,6 +856,33 @@ test("a paused arrival callout tracks its gutter mark when earlier content grows
   expect(enterBox.x).toBe(holdBox.x);
   expect(enterBox.width).toBe(holdBox.width);
 
+  // A details sheet leaves this short history usable until the surface
+  // grows over the mark. It can shrink again while the callout is paused.
+  await rightCallout.hover();
+  await page.locator("[data-overlay-boundary]").evaluate((pane) => {
+    const sheet = document.createElement("div");
+    sheet.setAttribute("data-base-ui-portal", "");
+    sheet.setAttribute("data-details-sheet", "");
+    sheet.innerHTML = `<div data-sheet-scrim data-scroll-behind></div>
+      <div role="dialog" data-open data-details-sheet-surface
+        style="position:fixed;inset:auto 0 0;height:10vh"></div>`;
+    pane.append(sheet);
+  });
+  const sheet = page.locator("[data-details-sheet-surface]");
+  await expect(sheet).toBeVisible();
+  await expect(rightCallout).toBeVisible();
+  await sheet.evaluate((surface) => {
+    surface.style.height = "100vh";
+  });
+  await expect(rightCallout).toBeHidden();
+  await sheet.evaluate((surface) => {
+    surface.style.height = "10vh";
+  });
+  await expect(rightCallout).toBeVisible();
+  await page
+    .locator("[data-details-sheet]")
+    .evaluate((portal) => portal.remove());
+
   // Switch back to full motion, pause the clock before arriving on a fresh
   // seam so Tab deterministically lands during `enter`, and verify native
   // popover focus survives both the enter -> hold phase transition and a
@@ -814,6 +896,9 @@ test("a paused arrival callout tracks its gutter mark when earlier content grows
   await page.getByRole("button", { name: "Arrive short" }).click();
   await expect(activeCallout).toBeVisible();
   const activeMark = history.locator("[data-gutter-side]").last();
+  // Virtua hides a fresh row until it is measured; a hidden mark can't take
+  // focus, so Tab would start from the toolbar instead of the mark.
+  await expect(activeMark).toBeVisible();
   await activeMark.focus();
   const tabKey =
     browserName === "webkit" && process.platform === "darwin"

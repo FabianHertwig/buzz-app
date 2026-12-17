@@ -49,6 +49,7 @@ export const MembershipRow = memo(function MembershipRow({
     profiles,
     viewer,
     resolveName,
+    agentPubkeys,
   );
   return (
     <div data-message-id={row.id} data-membership-row="">

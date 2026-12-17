@@ -280,6 +280,20 @@ it.each([
   },
 );
 it.each([
+  [{}, undefined],
+  [{ supported_extensions: ["nip-cl"] }, undefined],
+  [{ supported_extensions: "buzz-membership-authority" }, undefined],
+  [{ supported_extensions: ["buzz-membership-authority"] }, true],
+])(
+  "reads authority-signed rosters only where its relay supports NIP-MA: %o",
+  async (extensions, expected) => {
+    discovery = extensions;
+    expect((await connectNativeTransport(community)).membershipAuthority).toBe(
+      expected,
+    );
+  },
+);
+it.each([
   [undefined, undefined],
   [["buzz-search-sort"], undefined],
   ["buzz-search-from", undefined],

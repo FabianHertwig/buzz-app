@@ -14,7 +14,22 @@ const files = (items: Record<string, string> = {}) => {
   const saved = new Map(Object.entries(items));
   return {
     saved,
-    load: vi.fn(async () => Object.fromEntries(saved)),
+    load: vi.fn(async (_key?: string, skip: readonly string[] = []) =>
+      Object.fromEntries(
+        [...saved].filter(
+          ([key]) => !skip.some((prefix) => key.startsWith(prefix)),
+        ),
+      ),
+    ),
+    add: vi.fn(async (key: string, value: string) => {
+      const held = saved.get(key);
+      if (held !== undefined) return held;
+      saved.set(key, value);
+      return null;
+    }),
+    scan: vi.fn(async (prefix: string) =>
+      Object.fromEntries([...saved].filter(([key]) => key.startsWith(prefix))),
+    ),
     set: vi.fn(async (key: string, value: string | null) => {
       if (value === null) saved.delete(key);
       else saved.set(key, value);
@@ -123,6 +138,55 @@ it("keeps the moved state when a later start without agent storage saves", async
   expect(local.length).toBe(0);
 });
 
+it("leaves request records out of the start copy, and still reads and keeps the saved ones", async () => {
+  const prefix = 'buzz.agents.session-admission.v1:["invocation","aa","codex",';
+  const [first, second] = [`${prefix}"e1"]`, `${prefix}"e2"]`];
+  const local = memoryStorage();
+  local.setItem(second, '"from a start without agent storage"');
+  const saved = { [MOVED_KEY]: "1", [first]: '"saved"', [second]: '"saved"' };
+  const native = files(saved);
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const storage = await loadAgentStorage(local, native);
+  warn.mockRestore();
+  expect(storage.get(first)).toBeNull();
+  expect(await storage.read(first)).toBe('"saved"');
+  expect(await storage.add(first, '"other"')).toBe('"saved"');
+  expect(Object.fromEntries(native.saved)).toEqual(saved);
+  expect(local.length).toBe(0);
+});
+
+it("keeps a saved request record in the first move, which still moves other keys first", async () => {
+  const route = 'buzz.agents.session-admission.v1:["route","aa","codex","e1"]';
+  const local = memoryStorage();
+  local.setItem(route, "null");
+  local.setItem("buzz.agents.v1", "newer records");
+  const native = files({
+    [route]: '{"root":"r","parent":"p"}',
+    "buzz.agents.v1": "older records",
+  });
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  await loadAgentStorage(local, native);
+  warn.mockRestore();
+  expect(Object.fromEntries(native.saved)).toEqual({
+    [route]: '{"root":"r","parent":"p"}',
+    "buzz.agents.v1": "newer records",
+    [MOVED_KEY]: "1",
+  });
+  expect(local.length).toBe(0);
+});
+
+it("gives two programs on the same files the first add of a request record", async () => {
+  const record =
+    'buzz.agents.session-admission.v1:["invocation","aa","codex","e1"]';
+  const native = files({ [MOVED_KEY]: "1" });
+  const one = await loadAgentStorage(memoryStorage(), native);
+  const two = await loadAgentStorage(memoryStorage(), native);
+  expect(await one.add(record, '"first"')).toBe('"first"');
+  expect(await two.add(record, '"second"')).toBe('"first"');
+  expect(two.get(record)).toBe('"first"');
+  expect(native.saved.get(record)).toBe('"first"');
+});
+
 it("keeps synced team rosters a start without agent storage saved", async () => {
   const local = memoryStorage();
   const native = files();
@@ -187,28 +251,69 @@ it("uses localStorage when agent storage cannot be read", async () => {
   error.mockRestore();
 });
 
-it("uses localStorage when agent storage does not answer, and leaves it as it was", async () => {
+it("loads native agent state after 15 seconds with the default timeout", async () => {
   vi.useFakeTimers();
-  const local = memoryStorage();
-  local.setItem("buzz.agents.v1", "records");
-  const native = files();
-  let answer = () => {};
+  const native = files({ [MOVED_KEY]: "1", "buzz.agents.v1": "records" });
   native.load.mockImplementationOnce(
-    () => new Promise((resolve) => (answer = () => resolve({}))),
+    () =>
+      new Promise((resolve) => {
+        setTimeout(() => resolve(Object.fromEntries(native.saved)), 16_000);
+      }),
   );
-  const error = vi.spyOn(console, "error").mockImplementation(() => {});
-  const started = loadAgentStorage(local, native, 1_000);
-  await vi.advanceTimersByTimeAsync(1_000);
-  const storage = await started;
-  expect(storage.get("buzz.agents.v1")).toBe("records");
-  // A late answer moves nothing: the app is using localStorage.
-  answer();
-  await vi.runAllTimersAsync();
-  error.mockRestore();
-  vi.useRealTimers();
-  expect(local.getItem("buzz.agents.v1")).toBe("records");
-  expect(native.saved.has(MOVED_KEY)).toBe(false);
+  try {
+    const started = loadAgentStorage(memoryStorage(), native);
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect((await started).get("buzz.agents.v1")).toBe("records");
+  } finally {
+    vi.useRealTimers();
+  }
 });
+
+it.each([
+  { timeoutMs: undefined, deadline: 60_000 },
+  { timeoutMs: 1_000, deadline: 1_000 },
+])(
+  "waits $deadline ms, then falls back with native execution blocked",
+  async ({ timeoutMs, deadline }) => {
+    vi.useFakeTimers();
+    vi.stubGlobal("isTauri", true);
+    const local = memoryStorage();
+    local.setItem("buzz.agents.v1", "records");
+    const native = files();
+    let answer = () => {};
+    native.load.mockImplementationOnce(
+      () => new Promise((resolve) => (answer = () => resolve({}))),
+    );
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let settled = false;
+      const started = loadAgentStorage(local, native, timeoutMs).then(
+        (store) => {
+          settled = true;
+          return store;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(deadline - 1);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(true);
+      const fallback = await started;
+      expect(fallback.get("buzz.agents.v1")).toBe("records");
+
+      answer();
+      await vi.runAllTimersAsync();
+      expect(local.getItem("buzz.agents.v1")).toBe("records");
+      expect(native.saved.has(MOVED_KEY)).toBe(false);
+      await expect(
+        executionStorage(fallback).add("buzz.agent.execution.v1:aa", '"local"'),
+      ).rejects.toThrow("Native agent storage is unavailable");
+    } finally {
+      error.mockRestore();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  },
+);
 
 it("saves each write in order, and a failed write does not stop later ones", async () => {
   const native = files();
@@ -299,7 +404,9 @@ it("scans saved entries beyond the startup copy after its pending writes", async
   });
   expect(storage.get(`${prefix}other-window`)).toBeNull();
   expect(storage.keys()).not.toContain(`${prefix}other-window`);
-  native.load.mockRejectedValueOnce(new Error("Storage denied"));
+  // Only the start reads every key.
+  expect(native.load).toHaveBeenCalledTimes(1);
+  native.scan.mockRejectedValueOnce(new Error("Storage denied"));
   await expect(storage.scan(prefix)).rejects.toThrow("Storage denied");
 });
 

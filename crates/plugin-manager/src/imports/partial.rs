@@ -205,6 +205,70 @@ fn a_pin_must_be_reachable_from_the_named_reference() {
 }
 
 #[test]
+fn a_followed_reference_installs_only_while_it_is_at_the_reviewed_commit() {
+    let mut hosted = Hosted::new("sha1");
+    let old = hosted.commit("main", &plugin_files("plugins/one", "example.one", "old"));
+    let url = hosted.url();
+    let follow = |commit: &str| {
+        prepare_local_required(
+            &url,
+            "main",
+            "plugins/one",
+            RequiredCommit::parse(commit).unwrap().verify_only(),
+        )
+    };
+    let home = tempfile::tempdir().unwrap();
+    let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
+    let installed = |catalog: Catalog| {
+        let plugin = catalog
+            .plugins
+            .into_iter()
+            .find(|plugin| plugin.manifest.id == "example.one")
+            .unwrap();
+        let Some(InstallSource::Git(saved)) = plugin.update_source else {
+            panic!("the Git source is saved");
+        };
+        (plugin.revision, saved.commit)
+    };
+
+    let followed = follow(&old).unwrap();
+    assert_eq!(followed.preview.commit.as_deref(), Some(old.as_str()));
+    let (first, saved) = installed(
+        followed
+            .install(&manager, &followed.preview.token, "plugins/one")
+            .unwrap(),
+    );
+    assert_eq!(saved, None);
+
+    // A review of the old commit outlives a move of the branch, but its install does not.
+    let reviewed = follow(&old).unwrap();
+    let pinned = prepare_local_git_at(&url, "main", "plugins/one", &old).unwrap();
+    let tip = hosted.commit("main", &plugin_files("plugins/one", "example.one", "new"));
+    let refused = reviewed
+        .install(&manager, &reviewed.preview.token, "plugins/one")
+        .err()
+        .unwrap();
+    assert!(
+        refused.contains(&format!("main moved to commit {tip} after the review")),
+        "{refused}"
+    );
+    assert_eq!(installed(manager.catalog().unwrap()), (first.clone(), None));
+    let refused = follow(&old).err().unwrap();
+    assert!(
+        refused.contains(&format!("main is at commit {tip}, not {old}")),
+        "{refused}"
+    );
+
+    // A pin may be behind the branch, and keeps its commit.
+    let (revision, saved) = installed(
+        pinned
+            .install(&manager, &pinned.preview.token, "plugins/one")
+            .unwrap(),
+    );
+    assert_eq!((revision, saved), (first, Some(old)));
+}
+
+#[test]
 fn a_folder_scope_ignores_more_than_the_file_limit_outside_it() {
     let mut hosted = Hosted::new("sha1");
     let mut files = plugin_files("plugins/one", "example.one", "one");

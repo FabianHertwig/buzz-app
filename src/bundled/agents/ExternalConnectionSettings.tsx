@@ -84,7 +84,9 @@ export function ExternalConnectionSettings({
                     : grant.phase === "starting"
                       ? "Authorizing…"
                       : state.pairing
-                        ? "Approved. The app can restore this connection."
+                        ? state.error
+                          ? "Approved."
+                          : "Approved. The app can restore this connection."
                         : "Connection ended. Start setup again in the external app."
             }
             trailing={

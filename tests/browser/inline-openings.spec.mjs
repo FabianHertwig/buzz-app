@@ -283,6 +283,42 @@ test.describe("Inline", () => {
     await expect(beta).toBeFocused();
   });
 
+  test("a thread from the sidebar's preview opens inline with the reply it showed revealed in its branch", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    // A thread without mentions: its row opens the thread, not a reply.
+    const root = app.append("primary", "alpha", "Quiet root");
+    const branch = app.append(
+      "primary",
+      "alpha",
+      "Branch",
+      true,
+      true,
+      root.id,
+    );
+    const nested = app.append(
+      "primary",
+      "alpha",
+      "Nested reply",
+      true,
+      false,
+      root.id,
+      branch.id,
+    );
+    await page.locator('button[data-channel-id="alpha"]').hover();
+    await page
+      .getByRole("dialog", { name: "Activity in Alpha" })
+      .getByRole("region", { name: "Unread threads" })
+      .getByRole("button", { name: /^Open unread thread.*Nested reply$/ })
+      .click();
+    await expect(thread(page)).toBeVisible();
+    await expect(
+      thread(page).locator(`[data-message-id="${nested.id}"]`),
+    ).toBeVisible();
+  });
+
   test("a bare link here to a reply opens its thread inline at that reply, from a click or Open link", async ({
     page,
     app,
