@@ -35,6 +35,12 @@ export type AgentMessageReceipt = Readonly<{
 export type AgentMessageDelivery = Readonly<{
   supportsPendingGuard: true;
   status(caller: AgentKey, operationId: string): Promise<AgentMessageReceipt>;
+  /** What admission of a message from `caller` to this exact conversation
+   * would decide now. It reads only what this device has applied. */
+  postingAccess(
+    caller: AgentKey,
+    route: Pick<QueueAgentMessage, "channel" | "root" | "replyTo">,
+  ): "allowed" | "denied" | "unknown";
   wake(
     caller: AgentKey,
     operationId: string,

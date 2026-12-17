@@ -155,6 +155,7 @@ import {
   readAgentMessageReceipt,
   type AgentMessageDelivery,
 } from "./message-delivery";
+import { messageRoute } from "./message-delivery-intent";
 import {
   assignConversationFolder as assignFolder,
   ALREADY_STARTED,
@@ -3417,6 +3418,15 @@ export class AgentsService extends Service implements Agents {
         )
           throw new Error("The message receipt's account changed");
         return receipt;
+      },
+      postingAccess: (caller, { channel, root, replyTo }) => {
+        check();
+        const access = this.messageAccess(
+          this.messageOperation(owner.id, caller),
+          messageRoute({ channel, root, replyTo }),
+          true,
+        );
+        return access === "unavailable" ? "unknown" : access;
       },
       wake: (caller, id, recipient, wake, options) => {
         check();

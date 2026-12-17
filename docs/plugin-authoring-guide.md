@@ -200,6 +200,15 @@ The host returns after the local journal commits. Reuse the same ID for a
 retry. It belongs to this plugin, community, account and calling agent.
 Changing any part of the intent under the same ID fails.
 
+To learn before other work whether a message can be admitted, call
+`messageDelivery.postingAccess?.(caller, { channel, root?, replyTo? })`. It
+answers `allowed`, `denied` or `unknown` for one of the owner's agents and
+that exact conversation, with the same checks as admission. It reads only
+what this device has applied and makes no relay request, so `unknown` means
+the device cannot tell yet. The answer can change before admission, which
+checks again. It throws for a malformed route or a caller that is not the
+owner's agent here. Older hosts omit the method.
+
 In background work, use `messageDelivery.status(caller, operationId)` to get
 `queued`, `confirmed`, `refused` or `unknown`. A queued post can already
 have reached the relay. After an uncertain attempt, the host checks the
