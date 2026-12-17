@@ -220,7 +220,7 @@ export function PluginSetupDialog({
           ? state +
             (hasSteps
               ? "Follow these steps to finish setup."
-              : "You can manage it in Plugins → Installed.")
+              : "You can manage it in Plugins → Your plugins.")
           : undefined
       }
       closeVariant="glass"

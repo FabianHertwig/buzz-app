@@ -2937,7 +2937,9 @@
     inset: 0;
     z-index: -1;
     background: var(--interaction-row-hover);
-    transition: opacity var(--duration-state) var(--easing-state);
+    @media (prefers-reduced-motion: no-preference) {
+      transition: opacity var(--duration-state) var(--easing-state);
+    }
   }
 
   .navigation-item[data-spring-loaded] {

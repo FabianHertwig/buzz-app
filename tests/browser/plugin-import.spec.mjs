@@ -3795,6 +3795,7 @@ for (const ambiguous of [false, true]) {
       await button(page, "Install plugin").click();
       const success = page.getByRole("dialog", { name: "Artifact installed" });
       await expect(success).toBeVisible();
+      await expect(success).toContainText("Plugins → Your plugins");
       await expect(success.getByText("example upgrade")).toHaveCount(0);
       await expect(button(success, "Copy to clipboard")).toHaveCount(0);
       await button(success, "View plugin details").click();

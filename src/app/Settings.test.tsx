@@ -3885,6 +3885,7 @@ it("shows a URL-installed plugin's pinned file instead of offering a folder or G
     name: "Plugin updates",
   });
   expect(updates).toHaveTextContent("https://plugins.example.org/zebra.json");
+  expect(updates).toHaveTextContent("Check Your plugins for publisher updates");
   expect(updates).toHaveTextContent(`SHA-256: ${sha256}`);
   expect(screen.queryByText(/No saved source/)).toBeNull();
   expect(

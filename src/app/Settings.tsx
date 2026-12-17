@@ -420,10 +420,12 @@ function groupPlugins(
 
 function PluginIcon({
   plugin,
+  logo,
   category = plugin.manifest.discovery?.category,
   size = 24,
 }: {
   plugin: PluginInfo;
+  logo?: string | undefined;
   category?: string;
   size?: number;
 }) {
@@ -435,7 +437,7 @@ function PluginIcon({
   if (plugin.source === "external") {
     return (
       <span className={styles.pluginIcon}>
-        <PluginListingIcon />
+        <PluginListingIcon logo={logo} />
       </span>
     );
   }
@@ -600,7 +602,12 @@ function InstalledPreview({
                     render={
                       <NavigationItem
                         variant="tile"
-                        icon={<PluginIcon plugin={plugin} />}
+                        icon={
+                          <PluginIcon
+                            plugin={plugin}
+                            logo={listingFor(plugin)?.logo}
+                          />
+                        }
                         label={
                           <>
                             <span className="block truncate text-body">
@@ -3411,6 +3418,7 @@ export function Settings({
                                   <PluginIcon
                                     key={plugin.manifest.id}
                                     plugin={plugin}
+                                    logo={installedListing(plugin)?.logo}
                                     size={10}
                                   />
                                 ))}
