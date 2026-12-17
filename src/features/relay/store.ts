@@ -3627,7 +3627,14 @@ export function createChannelStore(
                     : {}),
                 },
               ],
-              { signal, deadlineMs: LARGE_READ_DEADLINE_MS },
+              {
+                signal,
+                deadlineMs: LARGE_READ_DEADLINE_MS,
+                // Each pass reads its own groups: one joined to an older
+                // pass's request in flight would apply that pass's omissions
+                // as its own.
+                ...(group === "group" ? { fresh: true } : {}),
+              },
             );
             rosterLimits[group] = limit;
             // A full reduced page is still partial evidence of membership.
@@ -3835,7 +3842,13 @@ export function createChannelStore(
           : undefined;
         applyDiscovery(found, {
           ...(discovery.overflowRevision === overflowRevision
-            ? { complete: groupComplete, completeScope: held, started }
+            ? {
+                complete: groupComplete,
+                // The groups it returned are judged too, so a group a lagging
+                // read omitted is restored when the same roster comes back.
+                completeScope: new Set([...held, ...scanned]),
+                started,
+              }
             : {}),
           observedAt,
           follow: "retry",

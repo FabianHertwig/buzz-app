@@ -551,8 +551,6 @@ describe("a group scan the list didn't wait for", () => {
     ]);
   const isGroupScan = (request: { filters: readonly ReadFilter[] }) =>
     request.filters[0]?.["#t"]?.[0] === "group";
-  const isSystemScan = (request: { filters: readonly ReadFilter[] }) =>
-    request.filters[0]?.["#t"]?.[0] === "system";
   /** Answers every read but the group scan: names for any channel, rosters
    * from `rosters` for an exact read. */
   function answerer(rosters: () => readonly RelayEvent[]) {
@@ -627,7 +625,8 @@ describe("a group scan the list didn't wait for", () => {
     const { wire, owner, channels } = setup();
     try {
       channels.ensureList();
-      await fullPass(wire, owner, [groupRoster(groupA)]);
+      const original = groupRoster(groupA);
+      await fullPass(wire, owner, [original]);
       expect(channels.get?.(groupA)?.viewerRole).toBe("member");
       // The viewer missed the live update removing them from their last group.
       channels.refreshList?.();
@@ -648,6 +647,18 @@ describe("a group scan the list didn't wait for", () => {
       // channel it never lists stays.
       expect(channels.list().channels.map((channel) => channel.id)).toContain(
         other,
+      );
+      // That omission was a lagging replica's: a later late scan returning
+      // the same signed roster restores the membership.
+      channels.refreshList?.();
+      const again = await heldPass(wire);
+      await vi.waitFor(() => {
+        for (const request of wire.pending.splice(0)) answer(request);
+        expect(owner.session.live.snapshot().roster.state).toBe("verified");
+      });
+      again.respond([original]);
+      await vi.waitFor(() =>
+        expect(channels.get?.(groupA)?.viewerRole).toBe("member"),
       );
     } finally {
       owner.dispose();
@@ -704,7 +715,7 @@ describe("a group scan the list didn't wait for", () => {
     }
   });
 
-  it("starts a refresh at once while a group scan is stalled", async () => {
+  it("starts a refresh at once while a group scan is stalled, with its own group read", async () => {
     const { wire, owner, channels } = setup();
     try {
       channels.ensureList();
@@ -716,12 +727,24 @@ describe("a group scan the list didn't wait for", () => {
         for (const request of wire.pending.splice(0)) answer(request);
         expect(owner.session.live.snapshot().roster.state).toBe("verified");
       });
-      // The pass didn't wait on its group scan, so a refresh starts now.
+      // The pass didn't wait on its group scan, so a refresh starts now, and
+      // reads its groups itself rather than joining the older request.
       channels.refreshList?.();
-      await vi.waitFor(() =>
-        expect(wire.pending.filter(isSystemScan)).toHaveLength(1),
-      );
+      const newer = await heldPass(wire);
+      expect(newer).not.toBe(stalled);
       expect(stalled.signal?.aborted).toBe(false);
+      await vi.waitFor(() => {
+        for (const request of wire.pending.splice(0)) answer(request);
+        expect(owner.session.live.snapshot().roster.state).toBe("verified");
+      });
+      // The older scan's stale omission comes back first: superseded, it
+      // drops nothing; the newer scan's answer keeps the grant.
+      stalled.respond([]);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(channels.get?.(groupA)?.viewerRole).toBe("member");
+      newer.respond([groupRoster(groupA)]);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(channels.get?.(groupA)?.viewerRole).toBe("member");
     } finally {
       owner.dispose();
     }
