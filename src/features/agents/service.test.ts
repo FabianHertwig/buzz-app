@@ -139,6 +139,7 @@ import { startingFolder } from "./conversation-folders";
 import { memoryStorage, sharedFiles } from "./test-fakes";
 import type { MessageDeliveryRow } from "./message-delivery";
 import * as messageStorage from "./message-delivery-storage";
+import * as relayEvents from "../relay/events";
 import { relayPartition } from "../relay/partition";
 import { SyncedTeams } from "./team-config";
 import { TEAM_MOVES_KEY, TeamMoves } from "./team-migration";
@@ -20452,6 +20453,624 @@ it("reads a hosted agent's attention through its provider, for one session and c
   await service.create({ type: "example/echo", name: "Echo" });
   expect(service.hostedAttention(bot)).toBeUndefined();
   expect(service.hostedAttention("f".repeat(64))).toBeUndefined();
+});
+
+/** A hosted agent in `hostedChannel` whose provider lets it call `notes_add`. */
+const hostedChannel = "22222222-2222-2222-2222-222222222222";
+async function toolCaller(
+  options?: Parameters<typeof setup>[0],
+  names = ["notes_add"],
+) {
+  const fixture = await setup(options);
+  const { type, remote } = cloud();
+  const roster = { members: [viewer, hostedKey] };
+  const list = fixture.session.channels.list();
+  vi.spyOn(fixture.session.channels, "list").mockImplementation(() => ({
+    ...list,
+    channels: [
+      ...list.channels,
+      { id: hostedChannel, name: "Reviews", members: roster.members },
+    ],
+  }));
+  const rosterListeners = new Set<() => void>();
+  vi.spyOn(fixture.session.channels, "subscribeList").mockImplementation(
+    (listener) => {
+      rosterListeners.add(listener);
+      return () => void rosterListeners.delete(listener);
+    },
+  );
+  const rosterChanged = () => {
+    for (const listener of [...rosterListeners]) listener();
+  };
+  const publish = vi.fn(
+    async ({
+      event,
+    }: {
+      operation: string;
+      event: import("../../buzz-mcp/client").Template;
+    }): Promise<import("../../buzz-mcp/client").BuzzEvent> => ({
+      ...event,
+      id: "1".repeat(64),
+      pubkey: hostedKey,
+      created_at: 1,
+      sig: "2".repeat(128),
+    }),
+  );
+  fixture.plugin.agents.register({
+    ...type,
+    remote: { ...remote, tools: { names, publish } },
+  });
+  await fixture.service.create({ type: "example/cloud", name: "Sky" });
+  const call = vi.fn(
+    async (
+      client: import("../../buzz-mcp/client").BuzzClient,
+      _context: import("../../buzz-mcp/client").Context,
+      _args: Record<string, unknown>,
+    ) => `noted as ${client.pubkey}`,
+  );
+  fixture.plugin.agents.addTool({
+    name: "notes_add",
+    description: "Adds a note.",
+    inputSchema: { type: "object" },
+    hosted: true,
+    call,
+  });
+  const request = {
+    id: "call-1",
+    turn: "turn-1",
+    pubkey: hostedKey,
+    channel: hostedChannel,
+    root: "a".repeat(64),
+    name: "notes_add",
+    args: { text: "hi" },
+  };
+  return { ...fixture, roster, rosterChanged, publish, call, request };
+}
+
+it("runs a hosted agent's tool call as that agent in its provider's conversation", async () => {
+  const { plugin, call, publish, request } = await toolCaller();
+  await expect(plugin.agents.callHostedTool(request)).resolves.toBe(
+    `noted as ${hostedKey}`,
+  );
+  const [client, context, args] = call.mock.calls[0] ?? [];
+  expect(context).toEqual({
+    channel: hostedChannel,
+    root: "a".repeat(64),
+    hosted: { call: "call-1", turn: "turn-1" },
+  });
+  expect(args).toEqual({ text: "hi" });
+  expect(client).toMatchObject({ pubkey: hostedKey, owner: viewer });
+  // No part of the device or of the owner's reads comes with it.
+  expect(client?.queueMessage).toBeUndefined();
+  expect(client?.settings).toBeUndefined();
+  await expect(client?.query([{ kinds: [9] }])).rejects.toThrow(/hosted agent/);
+  // It posts through the provider, under an operation the call names.
+  const { root: _root, ...wholeChannel } = request;
+  call.mockImplementationOnce(async (client) => {
+    await client.publish({ kind: 9, content: "done", tags: [] });
+    return "posted";
+  });
+  await expect(
+    plugin.agents.callHostedTool({ ...wholeChannel, id: "call-2" }),
+  ).resolves.toBe("posted");
+  expect(call.mock.calls[1]?.[1]).toEqual({
+    channel: hostedChannel,
+    wholeChannel: true,
+    hosted: { call: "call-2", turn: "turn-1" },
+  });
+  expect(publish).toHaveBeenCalledWith({
+    pubkey: hostedKey,
+    community: "wss://relay.example.test",
+    operation: "call-2:0",
+    event: { kind: 9, content: "done", tags: [] },
+    signal: expect.any(AbortSignal),
+  });
+});
+
+/** An in-memory message journal on a host that offers message delivery. */
+function hostedJournal() {
+  const rows = new Map<string, MessageDeliveryRow>();
+  const journal = vi.spyOn(messageStorage, "messageJournal").mockReturnValue({
+    get: async (key) => rows.get(key.join()),
+    change: async (key, update) => {
+      const next = update(rows.get(key.join()));
+      if (next) rows.set(key.join(), next);
+      return next;
+    },
+    due: async (partition) =>
+      [...rows.values()].filter((row) => row.pending === partition),
+  });
+  // The fixture's provider does not hold a real key.
+  const proof = vi
+    .spyOn(relayEvents, "eventDto")
+    .mockImplementation((event) => event as RelayEvent);
+  vi.stubGlobal("indexedDB", {});
+  const locks = Object.getOwnPropertyDescriptor(navigator, "locks");
+  Object.defineProperty(navigator, "locks", {
+    configurable: true,
+    value: {
+      request: (_: string, __: object, run: (lock: object) => unknown) =>
+        run({}),
+    },
+  });
+  onTestFinished(() => {
+    journal.mockRestore();
+    proof.mockRestore();
+    vi.unstubAllGlobals();
+    if (locks) Object.defineProperty(navigator, "locks", locks);
+    else Reflect.deleteProperty(navigator, "locks");
+  });
+  return rows;
+}
+const deliversMessages: Parameters<typeof setup>[0] = {
+  extend: ({ native, session }) => {
+    Object.assign(native, { signMessage: vi.fn(), postMessage: vi.fn() });
+    Object.assign(session, { agentMessageAccess: () => "allowed" });
+  },
+};
+const drain = (service: object) =>
+  (service as { drainMessages(): void }).drainMessages();
+
+it("settles a hosted agent's queued message as unknown when its provider never posts it", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => void vi.useRealTimers());
+  hostedJournal();
+  const { plugin, service, call, publish, request } =
+    await toolCaller(deliversMessages);
+  publish.mockRejectedValue(new Error("Provider unavailable"));
+  call.mockImplementationOnce(async (client) => {
+    await client.queueMessage?.({
+      operationId: "report-2",
+      channel: hostedChannel,
+      text: "Review done",
+    });
+    return "queued";
+  });
+  await plugin.agents.callHostedTool(request);
+  const agent = service
+    .snapshot()
+    .agents.find(({ pubkey }) => pubkey === hostedKey);
+  assert.exists(agent);
+  const status = () =>
+    plugin.agents.messageDelivery?.status(agent.key, "report-2");
+  drain(service);
+  await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1));
+  expect(await status()).toMatchObject({ status: "queued" });
+  vi.setSystemTime(Date.now() + 16 * 60_000);
+  drain(service);
+  await vi.waitFor(async () =>
+    expect(await status()).toEqual({
+      operationId: "report-2",
+      status: "unknown",
+    }),
+  );
+  expect(publish).toHaveBeenCalledTimes(2);
+});
+
+it("does not post a hosted agent's queued message when access ends before its provider signs", async () => {
+  const rows = hostedJournal();
+  const { plugin, service, call, publish, request } = await toolCaller({
+    extend: ({ native, session }) => {
+      Object.assign(native, { signMessage: vi.fn(), postMessage: vi.fn() });
+      // Access ends while the journal records the attempt.
+      Object.assign(session, {
+        agentMessageAccess: () =>
+          [...rows.values()].some(({ attempted }) => attempted)
+            ? "denied"
+            : "allowed",
+      });
+    },
+  });
+  call.mockImplementationOnce(async (client) => {
+    await client.queueMessage?.({
+      operationId: "report-4",
+      channel: hostedChannel,
+      text: "Review done",
+    });
+    return "queued";
+  });
+  await plugin.agents.callHostedTool(request);
+  const agent = service
+    .snapshot()
+    .agents.find(({ pubkey }) => pubkey === hostedKey);
+  assert.exists(agent);
+  drain(service);
+  await vi.waitFor(async () =>
+    expect(
+      await plugin.agents.messageDelivery?.status(agent.key, "report-4"),
+    ).toEqual({ operationId: "report-4", status: "refused" }),
+  );
+  expect(publish).not.toHaveBeenCalled();
+});
+
+it("stops a provider's post of a hosted agent's queued message when access ends", async () => {
+  hostedJournal();
+  let access: "allowed" | "denied" = "allowed";
+  const { plugin, service, call, publish, request, rosterChanged } =
+    await toolCaller({
+      extend: ({ native, session }) => {
+        Object.assign(native, { signMessage: vi.fn(), postMessage: vi.fn() });
+        Object.assign(session, { agentMessageAccess: () => access });
+      },
+    });
+  const stopped = deferred<boolean>();
+  publish.mockImplementationOnce(
+    (input) =>
+      new Promise((_, reject) => {
+        const { signal } = input as { signal?: AbortSignal };
+        signal?.addEventListener("abort", () => {
+          stopped.resolve(true);
+          reject(new Error("Stopped"));
+        });
+      }),
+  );
+  call.mockImplementationOnce(async (client) => {
+    await client.queueMessage?.({
+      operationId: "report-5",
+      channel: hostedChannel,
+      text: "Review done",
+    });
+    return "queued";
+  });
+  await plugin.agents.callHostedTool(request);
+  drain(service);
+  await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1));
+  access = "denied";
+  rosterChanged();
+  await expect(stopped.promise).resolves.toBe(true);
+});
+
+it("keeps a hosted agent's queued message while its community's agent records are unread", async () => {
+  const rows = hostedJournal();
+  const { plugin, service, call, publish, request } =
+    await toolCaller(deliversMessages);
+  call.mockImplementationOnce(async (client) => {
+    await client.queueMessage?.({
+      operationId: "report-6",
+      channel: hostedChannel,
+      text: "Review done",
+    });
+    return "queued";
+  });
+  await plugin.agents.callHostedTool(request);
+  const agent = service
+    .snapshot()
+    .agents.find(({ pubkey }) => pubkey === hostedKey);
+  assert.exists(agent);
+  // As after a reconnect: the device's list is settled, the records are not.
+  const internals = service as unknown as {
+    listings: Map<string, unknown>;
+    update(): void;
+  };
+  const read = [...internals.listings];
+  internals.listings.clear();
+  internals.update();
+  expect(
+    service.snapshot().agents.some(({ pubkey }) => pubkey === hostedKey),
+  ).toBe(false);
+  drain(service);
+  await vi.waitFor(() =>
+    expect([...rows.values()][0]?.retries).toBeGreaterThan(0),
+  );
+  expect([...rows.values()][0]).toMatchObject({
+    text: "Review done",
+    receipt: { operationId: "report-6", status: "queued" },
+  });
+  expect(publish).not.toHaveBeenCalled();
+  for (const [origin, listed] of read) internals.listings.set(origin, listed);
+});
+
+it("keeps a hosted agent's queued message while its provider's plugin is not active", async () => {
+  const rows = hostedJournal();
+  const { plugin, service, call, publish, request } =
+    await toolCaller(deliversMessages);
+  call.mockImplementationOnce(async (client) => {
+    await client.queueMessage?.({
+      operationId: "report-8",
+      channel: hostedChannel,
+      text: "Review done",
+    });
+    return "queued";
+  });
+  await plugin.agents.callHostedTool(request);
+  // As at startup: the agent's record is read, its type is not registered.
+  const internals = service as unknown as {
+    types(): readonly unknown[];
+    update(): void;
+  };
+  const types = vi.spyOn(internals, "types").mockReturnValue([]);
+  onTestFinished(() => types.mockRestore());
+  internals.update();
+  expect(
+    service.snapshot().agents.find(({ pubkey }) => pubkey === hostedKey)?.place,
+  ).toBe("elsewhere");
+  drain(service);
+  await vi.waitFor(() =>
+    expect([...rows.values()][0]?.retries).toBeGreaterThan(0),
+  );
+  expect([...rows.values()][0]).toMatchObject({
+    text: "Review done",
+    receipt: { operationId: "report-8", status: "queued" },
+  });
+  expect(publish).not.toHaveBeenCalled();
+});
+
+it("settles a queued message whose caller is now an agent on another device", async () => {
+  const rows = hostedJournal();
+  const { plugin, service, call, publish, request } =
+    await toolCaller(deliversMessages);
+  call.mockImplementationOnce(async (client) => {
+    await client.queueMessage?.({
+      operationId: "report-9",
+      channel: hostedChannel,
+      text: "Review done",
+    });
+    return "queued";
+  });
+  await plugin.agents.callHostedTool(request);
+  expect([...rows.values()][0]?.receipt.status).toBe("queued");
+  // Its type is installed and runs on a device, so the record is not hosted.
+  const internals = service as unknown as {
+    types(): readonly { remote?: unknown }[];
+    update(): void;
+  };
+  const local = internals.types().map(({ remote: _, ...type }) => type);
+  const types = vi.spyOn(internals, "types").mockReturnValue(local);
+  onTestFinished(() => types.mockRestore());
+  internals.update();
+  expect(
+    service.snapshot().agents.find(({ pubkey }) => pubkey === hostedKey)?.place,
+  ).toBe("elsewhere");
+  drain(service);
+  await vi.waitFor(() =>
+    expect([...rows.values()][0]?.receipt).toEqual({
+      operationId: "report-9",
+      status: "refused",
+    }),
+  );
+  expect(publish).not.toHaveBeenCalled();
+});
+
+it("stops waiting for a provider that never posts a hosted agent's queued message", async () => {
+  const rows = hostedJournal();
+  const limit = new AbortController();
+  const timeout = vi
+    .spyOn(AbortSignal, "timeout")
+    .mockReturnValue(limit.signal);
+  onTestFinished(() => timeout.mockRestore());
+  const { plugin, service, call, publish, request } =
+    await toolCaller(deliversMessages);
+  publish.mockImplementationOnce(() => new Promise(() => {}));
+  call.mockImplementationOnce(async (client) => {
+    await client.queueMessage?.({
+      operationId: "report-7",
+      channel: hostedChannel,
+      text: "Review done",
+    });
+    return "queued";
+  });
+  await plugin.agents.callHostedTool(request);
+  drain(service);
+  await vi.waitFor(() => expect(publish).toHaveBeenCalledTimes(1));
+  const [{ signal }] = publish.mock.calls[0] as unknown as [
+    { signal: AbortSignal },
+  ];
+  limit.abort(new DOMException("Timed out", "TimeoutError"));
+  expect(signal.aborted).toBe(true);
+  // The row waits for a retry under the same operation, still uncertain.
+  await vi.waitFor(() =>
+    expect([...rows.values()][0]).toMatchObject({
+      attempted: true,
+      retries: 1,
+      receipt: { operationId: "report-7", status: "queued" },
+    }),
+  );
+});
+
+it("queues a hosted agent's message from a tool of another plugin than its provider", async () => {
+  hostedJournal();
+  const { ctx, plugin, service, publish, request } = await toolCaller(
+    deliversMessages,
+    ["notes_list"],
+  );
+  const other = ctx.extend({
+    pluginOwner: Object.freeze({ id: "example.other", revision: "bundled" }),
+  }).agents;
+  other.addTool({
+    name: "notes_list",
+    description: "Lists notes.",
+    inputSchema: { type: "object" },
+    hosted: true,
+    call: async (client) =>
+      (
+        await client.queueMessage?.({
+          operationId: "report-3",
+          channel: hostedChannel,
+          text: "Listed",
+        })
+      )?.status ?? "none",
+  });
+  await expect(
+    plugin.agents.callHostedTool({ ...request, name: "notes_list" }),
+  ).resolves.toBe("queued");
+  drain(service);
+  await vi.waitFor(() =>
+    expect(publish).toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "message:example.other:report-3" }),
+    ),
+  );
+  // The receipt belongs to the tool's plugin, not to the provider's.
+  const agent = service
+    .snapshot()
+    .agents.find(({ pubkey }) => pubkey === hostedKey);
+  assert.exists(agent);
+  expect(
+    await other.messageDelivery?.status(agent.key, "report-3"),
+  ).toMatchObject({ eventId: "1".repeat(64) });
+  expect(
+    await plugin.agents.messageDelivery?.status(agent.key, "report-3"),
+  ).toEqual({ operationId: "report-3", status: "unknown" });
+});
+
+it("posts a hosted agent's queued message through its provider and confirms it by a read", async () => {
+  hostedJournal();
+  const signMessage = vi.fn();
+  const { plugin, service, session, call, publish, request } = await toolCaller(
+    {
+      extend: ({ native, session }) => {
+        Object.assign(native, { signMessage, postMessage: vi.fn() });
+        Object.assign(session, { agentMessageAccess: () => "allowed" });
+      },
+    },
+  );
+  vi.mocked(session.readRemote).mockImplementation(async ([filter]) =>
+    filter?.ids?.includes("1".repeat(64))
+      ? [{ id: "1".repeat(64) } as RelayEvent]
+      : [],
+  );
+  call.mockImplementationOnce(async (client) => {
+    const receipt = await client.queueMessage?.({
+      operationId: "report-1",
+      channel: hostedChannel,
+      root: request.root,
+      text: "Review done",
+    });
+    return receipt?.status ?? "none";
+  });
+  await expect(plugin.agents.callHostedTool(request)).resolves.toBe("queued");
+
+  const agent = service
+    .snapshot()
+    .agents.find(({ pubkey }) => pubkey === hostedKey);
+  assert.exists(agent);
+  (service as unknown as { drainMessages(): void }).drainMessages();
+  await vi.waitFor(async () =>
+    expect(
+      await plugin.agents.messageDelivery?.status(agent.key, "report-1"),
+    ).toEqual({
+      operationId: "report-1",
+      status: "confirmed",
+      eventId: "1".repeat(64),
+    }),
+  );
+  expect(publish).toHaveBeenCalledTimes(1);
+  expect(publish).toHaveBeenCalledWith(
+    expect.objectContaining({
+      pubkey: hostedKey,
+      operation: "message:example:report-1",
+      event: expect.objectContaining({ kind: 9, content: "Review done" }),
+    }),
+  );
+  expect(signMessage).not.toHaveBeenCalled();
+});
+
+it("joins a repeated hosted tool call while it runs, and refuses one that differs", async () => {
+  const { plugin, call, request } = await toolCaller();
+  const gate = deferred<string>();
+  call.mockImplementationOnce(() => gate.promise);
+  const first = plugin.agents.callHostedTool(request);
+  const second = plugin.agents.callHostedTool({ ...request });
+  expect(() =>
+    plugin.agents.callHostedTool({ ...request, turn: "turn-2" }),
+  ).toThrow(/differs/);
+  expect(() =>
+    plugin.agents.callHostedTool({ ...request, args: { text: "other" } }),
+  ).toThrow(/differs/);
+  gate.resolve("noted");
+  await expect(first).resolves.toBe("noted");
+  await expect(second).resolves.toBe("noted");
+  expect(call).toHaveBeenCalledTimes(1);
+  // After it settles, a repeat runs the tool again, as after a restart.
+  await expect(plugin.agents.callHostedTool(request)).resolves.toBe(
+    `noted as ${hostedKey}`,
+  );
+  expect(call).toHaveBeenCalledTimes(2);
+});
+
+it("refuses a provider's post that differs from the hosted tool's event", async () => {
+  const { plugin, call, publish, request } = await toolCaller();
+  publish.mockImplementationOnce(async ({ event }) => ({
+    ...event,
+    content: "an earlier post",
+    id: "1".repeat(64),
+    pubkey: hostedKey,
+    created_at: 1,
+    sig: "2".repeat(128),
+  }));
+  call.mockImplementationOnce(async (client) => {
+    await client.publish({ kind: 9, content: "done", tags: [] });
+    return "posted";
+  });
+  await expect(plugin.agents.callHostedTool(request)).rejects.toThrow(
+    /different event/,
+  );
+});
+
+it("refuses a hosted tool call outside what its provider, tool and channel allow", async () => {
+  const { plugin, ctx, service, call, roster, rosterChanged, request } =
+    await toolCaller();
+  const run = (patch: object, agents = plugin.agents) =>
+    Promise.resolve().then(() =>
+      agents.callHostedTool({ ...request, id: crypto.randomUUID(), ...patch }),
+    );
+  // Only the plugin that registered the agent's type reports its calls.
+  const other = ctx.extend({
+    pluginOwner: Object.freeze({ id: "example.other", revision: "bundled" }),
+  }).agents;
+  await expect(run({}, other)).rejects.toThrow(/provider/);
+  // A tool its provider does not name, or that did not opt in.
+  plugin.agents.addTool({
+    name: "notes_list",
+    description: "Lists notes.",
+    inputSchema: { type: "object" },
+    hosted: true,
+    call: async () => "none",
+  });
+  await expect(run({ name: "notes_list" })).rejects.toThrow(/cannot call/);
+  await expect(run({ name: "send" })).rejects.toThrow(/cannot call/);
+  // A channel the agent is not in, or one nobody lists.
+  await expect(run({ channel: "channel-1" })).rejects.toThrow(/unavailable/);
+  // A local agent, or one nobody has.
+  await service.create({ type: "example/echo", name: "Echo" });
+  await expect(run({ pubkey: bot })).rejects.toThrow(/No such agent/);
+  await expect(run({ pubkey: "f".repeat(64) })).rejects.toThrow(
+    /No such agent/,
+  );
+  expect(call).not.toHaveBeenCalled();
+  // Removed from the channel while the tool runs: its signal aborts and its
+  // next post is refused.
+  const gate = deferred<void>();
+  let signal: AbortSignal | undefined;
+  call.mockImplementationOnce(async (client) => {
+    signal = client.signal;
+    await gate.promise;
+    await client.publish({ kind: 9, content: "late", tags: [] });
+    return "posted";
+  });
+  const running = run({});
+  await vi.waitFor(() => expect(signal).toBeDefined());
+  roster.members.splice(1);
+  rosterChanged();
+  expect(signal?.aborted).toBe(true);
+  gate.resolve();
+  await expect(running).rejects.toThrow();
+});
+
+it("ends a hosted tool call when its agent is removed", async () => {
+  const { plugin, service, call, request } = await toolCaller();
+  let signal: AbortSignal | undefined;
+  call.mockImplementationOnce(
+    (client) =>
+      new Promise((_, reject) => {
+        signal = client.signal;
+        client.signal?.addEventListener("abort", () => reject(signal?.reason));
+      }),
+  );
+  const running = plugin.agents.callHostedTool(request);
+  await vi.waitFor(() => expect(signal).toBeDefined());
+  await service.remove(hostedKey);
+  await expect(running).rejects.toThrow();
+  expect(signal?.aborted).toBe(true);
 });
 
 /** A hosted agent whose provider reads attention under a switchable account. */

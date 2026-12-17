@@ -1555,6 +1555,51 @@ reads them.
   `ctx.agents.hostedAttention?.(agentKey)` and treat a missing method as no
   attention.
 
+## Added tools for hosted agents
+
+A hosted agent runs at its provider, so it has no added tools by default. A
+provider can hand a hosted agent's tool calls to the owner's open app, which
+runs the tool on this device and posts through the provider as the agent.
+
+- The tool's plugin opts in with `hosted: true` on `ctx.agents.addTool`. The
+  provider's type opts in with `remote.tools = { names, publish }`. A call
+  needs both; any other tool is refused.
+- The provider reports each call with `ctx.agents.callHostedTool({ id, turn,
+  pubkey, channel, root?, name, args }, signal)`. Only the plugin that
+  registered the agent's type may call it. State only what the provider itself
+  verified: the agent and the conversation of the turn that made the call.
+  Leave `root` out for a whole-channel conversation.
+- Buzz runs the call only while the agent is set up here under this owner and
+  is a member of `channel`. If that ends during the call, `client.signal`
+  aborts and further posts are refused.
+- The tool gets `client.pubkey`, `client.key`, `client.owner`, `client.signal`
+  and `client.publish`. Reads, uploads, memory and settings reject or are
+  absent: the tool acts with the agent's own access, never the owner's.
+  `context.channel` and `context.root` (or `context.wholeChannel`) are the
+  turn's conversation, and `context.hosted` is `{ call, turn }` as reported.
+- `publish({ pubkey, community, operation, event, signal })` signs `event` as
+  the agent and posts it. `operation` names one post. Asked again with the
+  same `operation`, answer the same event and post nothing more.
+- Where the host has message delivery, the tool also gets
+  `client.queueMessage`. Buzz saves the receipt first, then posts through
+  `publish` under the operation `message:<plugin>:<operationId>`, and
+  confirms the post by a read. That `publish` call's `signal` aborts when
+  the message loses its posting access, and after 60 seconds, when Buzz
+  stops waiting and asks again later with the same operation. The receipt
+  survives a restart, and
+  `messageDelivery.status` and `messageDelivery.wake` work as for an agent
+  on this device. The agent must be allowed to post at the destination.
+- A repeat of `id` while the call runs joins it; one that differs in
+  conversation, name or arguments is refused. After the call settles, or
+  after a restart, a repeat runs the tool again. Posts then keep their
+  operations (`<id>:<n>` in call order, or the queued message's own), so the
+  provider posts nothing twice.
+- A queued message that the provider never posts settles as `unknown` after
+  15 minutes of failed attempts.
+- Older hosts ignore `hosted` and `remote.tools` and lack `callHostedTool`.
+  Call it as `ctx.agents.callHostedTool?.(call)` and treat a missing method as
+  no hosted tools.
+
 ## Embedded New chat
 
 Pass the page's navigation visit and any initial workspace or agent to
