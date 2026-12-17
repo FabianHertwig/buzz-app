@@ -5519,9 +5519,12 @@ export function createUnread({
         previewEvents.get(rootId);
       if (rootEvent?.pubkey === viewer) continue;
       if (byId.has(messageId) && !isDm(channelId)) continue;
+      // Preview membership is cached for the whole thread.
       const target: Target = {
+        channelId,
         parentId: reference.parentId,
         rootId,
+        branchId: undefined,
       };
       let replies: readonly RelayEvent[];
       try {
