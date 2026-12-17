@@ -118,11 +118,14 @@ it("loads a relay emoji's 128px variant, and other hosts' artwork as given", () 
 
 it("previews an emoji in message text, enlarged over its name, on hover", async () => {
   const user = userEvent.setup();
+  // Earlier tests left the shared source marked as failed.
   const hinted = { ...emoji, url: "https://emoji.test/hinted.png" };
   const view = render(<CustomEmoji emoji={hinted} media={media} hint />);
-  const inline = view.getByRole("img");
-  expect(inline).not.toHaveAttribute("title");
-  await user.hover(inline);
+  expect(view.getByRole("img")).not.toHaveAttribute("title");
+  // The first reach builds the preview; jsdom can't tell that the pointer is
+  // still over the emoji, so the pointer's next move opens it.
+  await user.hover(view.getByRole("img"));
+  await user.hover(view.getByRole("img"));
   // The card is portaled out of the view, and jsdom, having no top layer,
   // counts an open popover as hidden.
   const preview = await screen.findByRole("tooltip", { hidden: true });

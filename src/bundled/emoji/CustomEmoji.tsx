@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useLayoutEffect, useState, type ReactNode } from "react";
 import { useReadyImage } from "../../shared/design-system/useReadyImage";
 import { useSharpImage } from "../../shared/design-system/useSharpImage";
 import { PreviewCard } from "../../shared/design-system/ui/PreviewCard";
@@ -24,33 +24,65 @@ export function CustomEmoji({
 }) {
   const src = media(emoji.url, "emoji");
   const literal = `:${emoji.shortcode}:`;
+  // A closed preview still costs a trigger's hooks and listeners, and a
+  // timeline can hold many emoji. Each draws as a bare image until the pointer
+  // first reaches it.
+  const [reached, setReached] = useState<Reached>();
   return src ? (
     <EmojiImage
-      key={src}
+      // The image remounts into its preview's trigger, already loaded.
+      key={`${src}\n${reached ? "preview" : ""}`}
       src={src}
       literal={literal}
       fallback={fallback}
       hint={hint}
+      reached={reached}
+      onReach={setReached}
     />
   ) : (
     fallback
   );
 }
 
+/** Where the pointer first reached an emoji, and the emoji's drawn width. */
+type Reached = { x: number; y: number; width: number };
+
 function EmojiImage({
   src,
   literal,
   fallback,
   hint,
+  reached,
+  onReach,
 }: {
   src: string;
   literal: string;
   fallback: ReactNode;
   hint: boolean;
+  reached: Reached | undefined;
+  onReach(reached: Reached): void;
 }) {
   const ready = useReadyImage(src);
   const { status, failing } = ready;
   const image = useSharpImage(ready);
+  const { ref } = ready.image;
+  // The pointer entered the bare image this one replaced, so a pointer that
+  // now rests sends this one nothing to open its preview. Repeat the entry and
+  // the move it missed, if the pointer is still over it, once the trigger's
+  // own effect is listening: a child's effects run before this one. Without
+  // them the preview would wait for the pointer's next move.
+  useEffect(() => {
+    const emoji = ref.current;
+    if (
+      !reached ||
+      !emoji ||
+      emoji.ownerDocument.elementFromPoint?.(reached.x, reached.y) !== emoji
+    )
+      return;
+    const at = { clientX: reached.x, clientY: reached.y };
+    emoji.dispatchEvent(new MouseEvent("mouseenter", at));
+    emoji.dispatchEvent(new MouseEvent("mousemove", { ...at, bubbles: true }));
+  }, [ref, reached]);
   // A source that failed keeps its text until a retry loads; the hidden retry
   // loads eagerly and copies nothing, so the text is copied once.
   const placeholder = failing && status !== "loaded";
@@ -67,30 +99,59 @@ function EmojiImage({
       height={22}
       loading={placeholder ? "eager" : image.loading}
       hidden={placeholder}
+      onPointerEnter={
+        hint && !reached
+          ? (event) =>
+              onReach({
+                x: event.clientX,
+                y: event.clientY,
+                width: event.currentTarget.getBoundingClientRect().width,
+              })
+          : undefined
+      }
     />
   );
   return (
     <>
       {placeholder && fallback}
-      {hint ? (
+      {hint && reached ? (
         <PreviewCard
           trigger={emoji}
           side="top"
           align="center"
           className={styles.customEmojiPreview}
         >
-          {/* The name below is the preview's text; the artwork repeats it. */}
-          <img
-            className={styles.customEmojiPreviewArt}
-            src={src}
-            alt=""
-            draggable={false}
-          />
+          <PreviewArt src={src} inline={reached.width} />
           <span className={styles.customEmojiPreviewName}>{literal}</span>
         </PreviewCard>
       ) : (
         emoji
       )}
     </>
+  );
+}
+
+/** The emoji enlarged above its name, which is the preview's text. Artwork
+ * that failed to load, or that would draw no larger than the emoji already
+ * does, as in a message that is one large emoji, leaves the name alone. */
+function PreviewArt({ src, inline }: { src: string; inline: number }) {
+  const ready = useReadyImage(src, "eager");
+  const image = useSharpImage(ready);
+  const [enlarges, setEnlarges] = useState(true);
+  const { ref } = ready.image;
+  useLayoutEffect(() => {
+    const art = ref.current;
+    // The card isn't laid out yet, so read the width its style resolves to.
+    if (art && parseFloat(getComputedStyle(art).width) <= inline)
+      setEnlarges(false);
+  }, [ref, inline]);
+  if (ready.status === "failed" || !enlarges) return null;
+  return (
+    <img
+      {...image}
+      className={styles.customEmojiPreviewArt}
+      alt=""
+      draggable={false}
+    />
   );
 }
