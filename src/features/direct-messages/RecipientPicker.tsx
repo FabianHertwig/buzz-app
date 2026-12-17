@@ -39,6 +39,7 @@ import {
   type VerifiedPerson,
 } from "../profiles/useVerifiedNames";
 import type { VerifiedProfile } from "../relay/verified-profile";
+import { otherVerifiedName } from "../profiles/name-preference";
 import { peopleRelationships } from "../profiles/relationships";
 import { ChipExit } from "./ChipExit";
 import styles from "./NewMessage.module.css";
@@ -371,15 +372,8 @@ export function RecipientPicker({
   const discriminator = (person: Recipient) => identities.get(person.pubkey);
   // Only a community-verified identity supplies the detail beside the name.
   const verifiedDetail = (person: VerifiedPerson<Recipient>) =>
-    person.profileNames
-      ? [
-          person.fullName !== person.name ? person.fullName : undefined,
-          // Kept when it equals the name: it marks the name as verified.
-          `@${person.username}`,
-        ]
-          .filter(Boolean)
-          .join(" · ") || undefined
-      : undefined;
+    // Only the verified name the row doesn't already show, never both.
+    person.profileNames ? otherVerifiedName(person.name, person) : undefined;
   const label = (person: Recipient) =>
     [person.name, discriminator(person)].filter(Boolean).join(" ");
   const matchingChannels =
@@ -1075,12 +1069,9 @@ const RecipientOption = memo(function RecipientOption({
         </span>
       }
       trailing={
-        discriminator || person.isAgent ? (
-          <span className={styles.agent}>
-            {[discriminator, person.isAgent ? "Agent" : ""]
-              .filter(Boolean)
-              .join(" · ")}
-          </span>
+        // The squircle face already says agent; the label still reads it out.
+        discriminator ? (
+          <span className={styles.agent}>{discriminator}</span>
         ) : undefined
       }
       onMouseDown={(event) => event.preventDefault()}
