@@ -965,7 +965,7 @@ the decision; agents can read recent decisions with `smart_routing_log`.
   gateway, the **Webhooks** page lists them, and its **Create a webhook**
   keyboard shortcut creates one and shows its URL. In **Advanced formatting**,
   preview a **Message data expression** with a sample payload before creating
-  the webhook. An optional **Mentions expression** lists hex pubkeys to
+  the webhook. An optional **Mentions expression** lists pubkeys (hex or npub) to
   notify, and an optional **Thread key expression** posts a delivery as a
   thread reply under the message its group key created. If that group does
   not exist or has expired, the delivery is skipped. Open a webhook you own

@@ -452,7 +452,7 @@ function EditExpressions({
       />
       <Expression
         label="Mentions expression"
-        description="Optional. A list of 64-character hex pubkeys to notify. Put the readable @username in the message text too."
+        description="Optional. A list of pubkeys to notify, as 64-character hex or npub. Put the readable @username in the message text too."
         value={draft.expressions.mentions}
         disabled={locked}
         onChange={edit("mentions")}
@@ -777,7 +777,7 @@ function Form({
           )}
           <Expression
             label="Mentions expression"
-            description="Optional. A list of 64-character hex pubkeys to notify. Put the readable @username in the message text too."
+            description="Optional. A list of pubkeys to notify, as 64-character hex or npub. Put the readable @username in the message text too."
             value={expressions.mentions}
             disabled={locked}
             onChange={edit("mentions")}

@@ -50,7 +50,7 @@ Under **Advanced formatting**, enter a **Message data expression** to preview th
 
 Two more expressions are optional, and you can set them at creation or edit them later:
 
-- **Mentions expression** evaluates to a list of 64-character hex pubkeys, for example `payload.mentions`. The gateway adds a mention tag for each one, so those people are notified. Put the readable `@username` in the message text as well.
+- **Mentions expression** evaluates to a list of pubkeys, each a 64-character hex key or an `npub`, for example `payload.mentions`. The gateway adds a mention tag for each one, up to 50, so those people are notified. Edits of an earlier message do not notify again. Put the readable `@username` in the message text as well.
 - **Thread key expression** evaluates to a group key, for example `payload.thread_group_key`. When it is not empty, the delivery is posted as a thread reply under the message that group key created, even when the webhook updates its original message. The reply joins no group. If that group does not exist or has expired, the delivery is skipped.
 
 Open a webhook you own and choose **Edit expressions** to change its message, message data, group ID, mentions, thread key, or caller-selected channel expression. Clear the message expression to use the gateway's default, clear the group ID to post each delivery as a new message, or clear the mentions or thread key to turn it off. The gateway sets the provider, delivery mode and group action at creation.
