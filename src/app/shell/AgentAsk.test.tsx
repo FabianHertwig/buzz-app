@@ -128,6 +128,7 @@ function fixture(recentCount = 0) {
         channelId: "second-chat",
         authorId: second.pubkey,
         content: "Hello from the session",
+        threadTitle: true,
         attachments: [],
         mentions: [],
       },
@@ -173,6 +174,53 @@ function fixture(recentCount = 0) {
   } as unknown as Navigation;
   return { session, navigation, assign };
 }
+
+it("reattaches on entry but leaves earlier Ask history in view after paging", async () => {
+  const { session, navigation } = fixture();
+  const latest = session.channels.window("second-chat");
+  const older = {
+    ...latest,
+    rows: latest.rows.map((row) => ({
+      ...row,
+      id: "earlier",
+      content: "An earlier answer",
+    })),
+    hasNewer: true,
+    hasMore: false,
+  };
+  let history: typeof latest = older;
+  const listeners = new Set<() => void>();
+  const update = (next: typeof history) => {
+    history = next;
+    for (const listener of listeners) listener();
+  };
+  const attach = vi.fn(() =>
+    update({ ...latest, hasNewer: false, hasMore: true }),
+  );
+  Object.assign(session.channels, {
+    window: () => history,
+    subscribeWindow: (_id: string, listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    attach,
+    loadOlder: () => update(older),
+  });
+  const user = userEvent.setup();
+  render(<AgentAsk session={session} navigation={navigation} />);
+  await user.click(screen.getByRole("button", { name: "Ask an agent" }));
+  await user.click(
+    screen.getByRole("button", { name: "Choose agent. Selected: First agent" }),
+  );
+  await user.click(screen.getByRole("button", { name: "Second agent" }));
+  await user.click(screen.getByRole("button", { name: "Second chat" }));
+  expect(attach).toHaveBeenCalledWith("second-chat");
+  await user.click(
+    screen.getByRole("button", { name: "Load earlier messages" }),
+  );
+  expect(attach).toHaveBeenCalledOnce();
+  expect(await screen.findByText("An earlier answer")).toBeVisible();
+});
 
 it("shows a rejected Ask message and retries the original signed message", async () => {
   const { session, navigation } = fixture();
@@ -294,7 +342,18 @@ it("keeps a temporary chat ongoing before filing it, and leaves it in Ask if tha
   await screen.findByText("Could not move the chat. Try again.");
   expect(assign).not.toHaveBeenCalled();
   expect(navigation.open).not.toHaveBeenCalled();
+  let finish!: () => void;
+  assign.mockImplementationOnce(
+    () =>
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+  );
   await move();
+  await user.keyboard("{Escape}");
+  expect(screen.getByRole("button", { name: "Back to Ask" })).toBeDisabled();
+  expect(navigation.open).not.toHaveBeenCalled();
+  await act(async () => finish());
   await waitFor(() =>
     expect(assign).toHaveBeenCalledWith("second-chat", "workspace"),
   );

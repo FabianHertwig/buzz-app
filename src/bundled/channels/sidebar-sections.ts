@@ -269,10 +269,11 @@ export function sidebarSections<T extends ChannelSummary>(
     )
       continue;
     const assignment = preferences?.assignments[channel.id];
-    if (isAskWorkspace(assignment)) continue;
-    const destination = dormantAssignments.has(channel.id)
-      ? undefined
-      : assignment;
+    if (channel.channelType === "solo" && isAskWorkspace(assignment)) continue;
+    const destination =
+      isAskWorkspace(assignment) || dormantAssignments.has(channel.id)
+        ? undefined
+        : assignment;
     const key = stars.has(channel.id)
       ? "starred"
       : destination && groups.has(destination)

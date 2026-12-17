@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { threadDraftKey } from "../messages/reply-target";
 import { afterEach, expect, it, vi } from "vitest";
 import type { RelaySession } from "../relay/session";
 import type { ChannelMessage, ChannelSummary } from "../relay/contracts";
@@ -51,7 +52,7 @@ function fixture(type: ChannelSummary["channelType"] = "stream") {
     source,
     scope,
     destination,
-    key: `draft:source${type === "stream" ? `:thread:${root}` : ""}`,
+    key: type === "stream" ? threadDraftKey("source", root) : "draft:source",
   };
 }
 
@@ -129,4 +130,17 @@ it("leaves the source draft intact when access is read-only or saving fails", ()
     stageAskPostBack(test.session, test.message, test.source),
   ).toThrow("couldn’t be saved");
   expect(readView(test.scope, test.key, null)).toBe("Keep this");
+});
+
+it("posts a channel link back to the main composer without opening a thread", () => {
+  const test = fixture();
+  const target = stageAskPostBack(test.session, test.message, {
+    channelId: "source",
+    link: "buzz://channel/source",
+  });
+  expect(target).toMatchObject({ kind: "conversation", channelId: "source" });
+  expect(target).not.toHaveProperty("threadRootId");
+  expect(readView(test.scope, "draft:source", null)).toMatchObject({
+    forward: { id: test.message.id },
+  });
 });

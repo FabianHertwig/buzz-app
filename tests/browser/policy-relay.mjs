@@ -20,6 +20,21 @@ function soloPrArtifactId(channel) {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+/** The unread repair read that `holdUnread()` holds. Self-contained: the page
+ * deadline hold runs its source in the browser. */
+export function isUnreadRepair(filter) {
+  return Boolean(
+    filter?.kinds?.includes(9) &&
+      filter["#h"]?.length &&
+      // Unread repair asks for edits too; a search preview's plain channel
+      // read does not.
+      filter.include_aux &&
+      filter.top_level === undefined &&
+      filter.depth_limit === undefined &&
+      filter.until === undefined,
+  );
+}
+
 export function policyRelay({
   viewer,
   relayAuthor,
@@ -30,6 +45,7 @@ export function policyRelay({
   discovery,
   acceptPublication,
   newChatCreation = false,
+  dmIds = [],
   latencyMs = 0,
   holdOlder = true,
   holdThreadPages = false,
@@ -365,6 +381,14 @@ export function policyRelay({
             );
           else {
             const consistency =
+              (newChatCreation ||
+                (ids.length === 1 &&
+                  (dmIds.includes(ids[0]) ||
+                    report.soloCreations?.some((event) =>
+                      event.tags.some(
+                        ([key, id]) => key === "h" && id === ids[0],
+                      ),
+                    )))) &&
               filters[0].consistency === "strong"
                 ? { consistency: "strong" }
                 : {};
@@ -639,17 +663,7 @@ export function policyRelay({
           emptyRoster && filter.kinds?.includes(39002)
             ? []
             : answer(community, filter);
-        if (
-          heldUnread &&
-          filter.kinds?.includes(9) &&
-          filter["#h"]?.length &&
-          // Unread repair asks for edits too; a search preview's plain
-          // channel read does not.
-          filter.include_aux &&
-          filter.top_level === undefined &&
-          filter.depth_limit === undefined &&
-          filter.until === undefined
-        )
+        if (heldUnread && isUnreadRepair(filter))
           return new Promise((resolve, reject) => {
             const held = { community, pending: true, aborted: false };
             unreadHolds.push(held);

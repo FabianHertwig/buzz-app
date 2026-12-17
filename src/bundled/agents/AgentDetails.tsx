@@ -74,7 +74,8 @@ import {
   canonicalPublicKey,
   formatPublicKey,
 } from "../../shared/identity/public-key";
-import { AgentPortrait, useAgentPortraitSource } from "./AgentCard";
+import { AgentPortrait } from "./AgentCard";
+import { useAgentPortraitSource } from "../../features/agents/use-agent-portrait-source";
 import { AgentIdentityDialog } from "./AgentIdentityDialog";
 import { useNamePrompt, useShake } from "./useNamePrompt";
 import { AgentTabs } from "./AgentTabs";
@@ -109,9 +110,11 @@ export function AgentDetails({
   memoryLinks,
   onRemoved,
   messageAction,
+  notice,
   conversation,
   initialActivity,
   initialTranscript,
+  memoryRequest,
   close,
   openConversation,
   openLink,
@@ -130,9 +133,15 @@ export function AgentDetails({
   memoryLinks?: MemoryLinks | undefined;
   onRemoved(): void;
   messageAction: (variant: "glass" | "subtle") => ReactNode;
+  /** Status text under the name, such as an archive notice. It stays
+   * mounted while the name is edited, with `hidden` set, so editing does not
+   * reread it; it renders nothing when there is nothing to say. */
+  notice?: ((hidden: boolean) => ReactNode) | undefined;
   conversation?: AgentConversation | undefined;
   initialActivity?: boolean;
   initialTranscript?: TranscriptRequest | undefined;
+  /** Each new value shows the Memory tab. */
+  memoryRequest?: string | undefined;
   /** Closes the panel showing the agent. */
   close?: () => void;
   /** Opens a turn's conversation from its activity; see AgentViewProps. */
@@ -405,6 +414,7 @@ export function AgentDetails({
                 </div>
               )}
             </motion.div>
+            {notice?.(editingName)}
             <div className={hero.actions}>
               {!editingName && messageAction(backdrop ? "glass" : "subtle")}
               <ProfileActions
@@ -516,6 +526,7 @@ export function AgentDetails({
               conversation={conversation}
               initialActivity={initialActivity}
               initialTranscript={initialTranscript}
+              memoryRequest={memoryRequest}
               close={close}
               openConversation={openConversation}
               openLink={openLink}

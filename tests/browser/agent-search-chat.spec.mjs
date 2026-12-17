@@ -21,7 +21,7 @@ test.use({
 test("search opens a new Solo chat with one of the viewer's agents", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.goto(app.origin);
   // The same unproven ordering mitigation for the WebKit lost-fill failure as
   // the public search destination test in global-search.spec.mjs, which waits
@@ -66,7 +66,6 @@ test("search opens a new Solo chat with one of the viewer's agents", async ({
   await expect(
     dialog.locator('[role="group"], [role="rowgroup"]').first(),
   ).toHaveAccessibleName("Agents");
-  await page.screenshot({ path: testInfo.outputPath("search.png") });
   await choice.click();
   await expect(dialog).toHaveCount(0);
   const composer = page.getByRole("textbox", {
@@ -83,11 +82,6 @@ test("search opens a new Solo chat with one of the viewer's agents", async ({
     }),
   ).toBeVisible();
   await expect(composer).toHaveText("");
-  // First-message behavior is covered by the quick-chat conversation journey.
-  await page.screenshot({
-    path: testInfo.outputPath("chat.png"),
-    clip: { x: 0, y: 0, width: 1440, height: 905 },
-  });
 });
 
 test("Ask offers an owned agent and closes when the sidebar is clicked", async ({
@@ -96,6 +90,11 @@ test("Ask offers an owned agent and closes when the sidebar is clicked", async (
 }) => {
   await page.goto(app.origin);
   const ask = page.getByRole("button", { name: "Ask an agent" });
+  const earlierChat = page
+    .getByRole("navigation", { name: "Subscribed channels" })
+    .getByRole("button", { name: "Earlier with Honey", exact: true });
+  await expect(earlierChat).toBeVisible();
+  await expect(ask).toHaveAttribute("data-ask-draggable", "");
   await ask.click();
   const dialog = page.getByRole("dialog", { name: "Ask an agent" });
   await expect(
@@ -107,10 +106,7 @@ test("Ask offers an owned agent and closes when the sidebar is clicked", async (
   await expect(
     dialog.getByRole("textbox", { name: "Message Owned Honey", exact: true }),
   ).toBeEditable();
-  await page
-    .getByRole("navigation", { name: "Subscribed channels" })
-    .getByRole("button", { name: "Earlier with Honey", exact: true })
-    .click();
+  await earlierChat.click();
   await expect(
     page.getByRole("region", { name: "Chat Earlier with Honey" }),
   ).toBeVisible();

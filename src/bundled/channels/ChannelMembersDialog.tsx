@@ -3039,6 +3039,12 @@ export function ChannelMembersDialog({
               {share.confirmation.visibility === "public"
                 ? `This chat is already View only. Its link will be posted in ${channelText(chosen)}. `
                 : `This changes the chat from Private to View only and posts its link in ${channelText(chosen)}. `}
+              {channel?.description && (
+                <span className="mt-3 block whitespace-pre-wrap break-words">
+                  People with access can see this description:{"\n"}
+                  {channel.description}
+                </span>
+              )}
               <span className="mt-3 block">{soloShareDisclosure()}</span>
             </>
           }

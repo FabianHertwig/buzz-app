@@ -22,7 +22,13 @@ import type { AppServer, Spawn } from "./rpc";
 import { withServer } from "./transcript";
 
 type Json = Record<string, unknown>;
-type Thread = { id: string; path: string | null; updatedAt: number };
+type Thread = {
+  id: string;
+  path: string | null;
+  updatedAt: number;
+  /** Whether Codex is running a turn on it now, as `thread/list` reports. */
+  status?: { type?: string };
+};
 /** Files read at once, by every agent's read together: the app refuses more
  * than 16 native reads at a time, and Claude's usage reads take 8. */
 const READERS = 4;
@@ -104,8 +110,11 @@ function buzzStart(prompt: string) {
  * cached part. */
 function read(file: string, agent: string, observations: UsageObservation[]) {
   // A teammate's pubkey can appear in the team section; the agent's own
-  // opens a line of its instructions.
-  const identity = new RegExp(`^You are .* \\(pubkey ${agent}\\)`, "m");
+  // starts a line or immediately follows the single-part context tag.
+  const identity = new RegExp(
+    `^(?:<buzz[.]instructions>)?You are .* \\(pubkey ${agent}\\)`,
+    "m",
+  );
   let mine = false;
   let start: ReturnType<typeof buzzStart>;
   let model = "";
@@ -200,8 +209,11 @@ export function rolloutUsage(
   };
 }
 
-/** Every thread `thread/list` finds with `params`, a page at a time. */
-async function list(rpc: AppServer, params: Json) {
+/** Every thread `thread/list` finds with `params`, a page at a time,
+ * newest update first. With `since`, paging stops at the first page that
+ * ends before it, so a read lists only the period, not the agent's whole
+ * history. */
+async function list(rpc: AppServer, params: Json, since?: number) {
   const found: Thread[] = [];
   let cursor: string | null = null;
   do {
@@ -214,16 +226,24 @@ async function list(rpc: AppServer, params: Json) {
         modelProviders: [],
         limit: 50,
         useStateDbOnly: true,
+        // Codex sorts by update since 0.90, before it took `useStateDbOnly`.
+        // One older lists by creation, so paging stops early there.
+        sortKey: "updated_at",
         ...(cursor ? { cursor } : {}),
       });
     found.push(...page.data);
-    cursor = page.data.length ? page.nextCursor : null;
+    const last = page.data.at(-1);
+    const past = since !== undefined && !!last && last.updatedAt * 1000 < since;
+    cursor = last && !past ? page.nextCursor : null;
   } while (cursor);
   return found;
 }
 
 /** The subagent threads `parent` spawned, and theirs. */
-async function spawned(rpc: AppServer, parent: string): Promise<Thread[]> {
+export async function spawned(
+  rpc: AppServer,
+  parent: string,
+): Promise<Thread[]> {
   const children = await list(rpc, { parentThreadId: parent });
   const nested = await Promise.all(
     children.map((child) => spawned(rpc, child.id)),
@@ -249,7 +269,7 @@ export async function readUsage(
 ): Promise<SessionUsage[]> {
   const { spawn } = host;
   const queue = await withServer(spawn, signal, async (rpc) => {
-    const named = await list(rpc, { searchTerm: `· ${agent.name}` });
+    const named = await list(rpc, { searchTerm: `· ${agent.name}` }, since);
     return Promise.all(
       named
         .filter((thread) => thread.updatedAt * 1000 >= since)

@@ -731,7 +731,7 @@ export function SearchResults({
   const [sort, setSort] = useState<SearchSort>(messageSortPreference);
   // The chip or a single resolved `in:` limits results to one conversation.
   const effectiveChannelId = scopedChannelId ?? operatorChannelId;
-  const canRerank = useCanRerank(decisions);
+  const canRerank = useCanRerank(decisions, community);
   // One search: its text within its conversation. Changing either reads a
   // new set of hits.
   const searchKey = JSON.stringify([effectiveChannelId ?? null, query]);
@@ -1141,7 +1141,8 @@ export function SearchResults({
         (found?.source === "public-profile" && pageVerified(pubkey)
           ? undefined
           : found?.name) ?? source.name;
-      const fullName = verifiedOf(pubkey)?.fullName;
+      const verified = verifiedOf(pubkey);
+      const fullName = verified?.fullName;
       people.push({
         pubkey,
         label,
@@ -1149,7 +1150,11 @@ export function SearchResults({
         username: source.username !== source.name ? source.username : undefined,
         fullName: fullName !== label ? fullName : undefined,
         agentName: agentName !== source.name ? agentName : undefined,
-        profileNames: searched.get(pubkey),
+        // The verified display name finds them whichever name labels them.
+        profileNames: [
+          ...(searched.get(pubkey) ?? []),
+          ...(verified ? [verified.displayName] : []),
+        ],
         agent,
         relationship: relationships.rank(pubkey),
         usageKeys: [personKey(pubkey), ...(dm ? [`channel:${dm}`] : [])],
@@ -2429,6 +2434,7 @@ export function SearchResults({
         authorId: message.workflowOwnerId ?? message.authorId,
         text,
         mentioned: message.mentioned,
+        threadRootId: message.threadRootId,
       },
       detail: `${names.get(message.channelId) ?? channel?.name ?? "Conversation"} · ${message.workflowOwnerId ? workflowLabel(name) : name} · ${formatItemTimestamp(message.createdAt)}`,
       detailIcon: channel && channelIcon(channel),
@@ -2900,10 +2906,14 @@ export function SearchResults({
                   : reason === MatchRank.wordStart
                     ? "Words in the name"
                     : "Part of a name";
+        // People mostly open search to go to a channel, so a word of its
+        // name starting with the text ranks it like a name that starts with
+        // it: no count of message hits moves Messages above it.
         const strength =
           named || lead || remembered
             ? 100
-            : tier === MatchRank.prefix
+            : tier === MatchRank.prefix ||
+                (tier === MatchRank.wordStart && group.tone === "channel")
               ? 85
               : tier === MatchRank.wordStart
                 ? 60

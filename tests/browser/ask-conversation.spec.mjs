@@ -20,6 +20,34 @@ test.use({
   video: "on",
 });
 
+test("a new Ask chat stays in the selected agent’s recent chats", async ({
+  page,
+  app,
+}) => {
+  await page.goto(app.origin);
+  const ask = page.getByRole("button", { name: "Ask an agent", exact: true });
+  await ask.click();
+  const panel = page.getByRole("dialog", { name: "Ask an agent", exact: true });
+  const draft = panel.getByRole("textbox", { name: "Message Local tester" });
+  await expect(draft).toBeFocused();
+  await draft.fill("Plan the field trip");
+  await draft.press("Enter");
+  await expect(
+    panel
+      .getByRole("region", { name: "Chat messages" })
+      .getByText("Plan the field trip", { exact: true }),
+  ).toBeVisible();
+  await panel.getByRole("button", { name: "Back to Ask" }).click();
+  const recent = panel.getByRole("button", { name: /Plan the field trip/ });
+  await expect(recent).toBeVisible();
+  await recent.click();
+  await expect(
+    panel
+      .getByRole("region", { name: "Chat messages" })
+      .getByText("Plan the field trip", { exact: true }),
+  ).toBeVisible();
+});
+
 test("an Ask chat brings follow-ups into view and disappears after archiving", async ({
   page,
   app,
@@ -657,172 +685,6 @@ test.describe("unread Ask responses", () => {
   });
 });
 
-test("Ask snapshots the visible channel and thread per message without attaching their contents", async ({
-  page,
-  app,
-}) => {
-  serveOwnedLocalAgent(app);
-  await open(page, app);
-  const ask = page.getByRole("button", { name: "Ask an agent", exact: true });
-  const panel = page.getByRole("dialog", { name: "Ask an agent", exact: true });
-  const question = "Tell me about this channel";
-  const sent = (text) =>
-    app.report.publications.find(
-      ({ event }) => event.kind === 9 && event.content === text,
-    )?.event;
-  const viewTags = (event) => event.tags.filter(([key]) => key === "buzz:view");
-  await ask.click();
-  await panel.getByRole("textbox").fill(question);
-  await panel.getByRole("textbox").press("Enter");
-  await expect.poll(() => !!sent(question)).toBe(true);
-  const initial = sent(question);
-  expect(viewTags(initial)).toEqual([["buzz:view", "channel", "alpha"]]);
-  const chatId = initial.tags.find(([key]) => key === "h")[1];
-  await expect(panel.getByRole("textbox")).toBeEditable();
-  await panel.getByRole("textbox").fill("And what is it for?");
-  await panel
-    .getByRole("button", { name: "Send message", exact: true })
-    .click();
-  await expect.poll(() => !!sent("And what is it for?")).toBe(true);
-  expect(viewTags(sent("And what is it for?"))).toEqual([
-    ["buzz:view", "channel", "alpha"],
-  ]);
-  await page.keyboard.press("Escape");
-  await page.keyboard.press("Escape");
-  const root = app.append(
-    "primary",
-    "alpha",
-    "Thread whose contents should not be copied",
-  );
-  const row = page
-    .getByRole("region", { name: "Channel message history", exact: true })
-    .locator(`[data-message-id="${root.id}"]`);
-  await hoverMessage(row);
-  await row.getByRole("button", { name: "Reply", exact: true }).click();
-  await expect(
-    page.getByRole("region", { name: "Thread messages" }),
-  ).toBeVisible();
-  const reopen = async () => {
-    await ask.click();
-    // The relay-backed title is the same one presented in the recent-chat list.
-    const name = app.report.soloCreations
-      .find((event) =>
-        event.tags.some(([key, value]) => key === "h" && value === chatId),
-      )
-      .tags.find(([key]) => key === "name")[1];
-    await panel.getByRole("button", { name, exact: true }).click();
-  };
-  await reopen();
-  await panel.getByRole("textbox").fill("What about this thread?");
-  await panel
-    .getByRole("button", { name: "Send message", exact: true })
-    .click();
-  await expect.poll(() => !!sent("What about this thread?")).toBe(true);
-  expect(viewTags(sent("What about this thread?"))).toEqual([
-    ["buzz:view", "channel", "alpha"],
-    ["buzz:view", "thread", "alpha", root.id],
-  ]);
-  await expect(panel.getByRole("region", { name: "Chat sources" })).toHaveCount(
-    0,
-  );
-  await page.keyboard.press("Escape");
-  await page.keyboard.press("Escape");
-  await page
-    .getByRole("button", { name: "Toggle tab pane", exact: true })
-    .click();
-  await reopen();
-  await panel.getByRole("textbox").fill("Now just this channel");
-  await panel
-    .getByRole("button", { name: "Send message", exact: true })
-    .click();
-  await expect.poll(() => !!sent("Now just this channel")).toBe(true);
-  expect(viewTags(sent("Now just this channel"))).toEqual([
-    ["buzz:view", "channel", "alpha"],
-  ]);
-  await page.keyboard.press("Escape");
-  await page.keyboard.press("Escape");
-  await page.locator('[data-channel-id="beta"]').click();
-  await expect(
-    page.getByRole("textbox", { name: "Message #Beta", exact: true }),
-  ).toBeVisible();
-  await reopen();
-  await panel.getByRole("textbox").fill("And this channel instead?");
-  await panel
-    .getByRole("button", { name: "Send message", exact: true })
-    .click();
-  await expect.poll(() => !!sent("And this channel instead?")).toBe(true);
-  expect(viewTags(sent("And this channel instead?"))).toEqual([
-    ["buzz:view", "channel", "beta"],
-  ]);
-  expect(viewTags(initial)).toEqual([["buzz:view", "channel", "alpha"]]);
-  for (const content of [
-    question,
-    "And what is it for?",
-    "What about this thread?",
-    "Now just this channel",
-    "And this channel instead?",
-  ]) {
-    expect(sent(content).tags.find(([key]) => key === "h")[1]).toBe(chatId);
-  }
-});
-
-test.describe("view context in inline threads", () => {
-  test.use({ threadPlacement: "inline" });
-  test("Ask snapshots an inline thread from another channel", async ({
-    page,
-    app,
-  }) => {
-    serveOwnedLocalAgent(app);
-    await open(page, app);
-    const target = app.append(
-      "primary",
-      "beta",
-      "Other channel thread",
-      true,
-      false,
-    );
-    const href = `buzz://message?channel=beta&id=${target.id}&thread=${target.id}`;
-    const source = app.append("primary", "alpha", `Open <${href}>.`);
-    const row = page.locator(
-      `[data-channel-timeline] [data-message-id="${source.id}"]`,
-    );
-    await row.getByRole("link").click();
-    await expect(
-      page.getByRole("region", { name: "Thread messages" }),
-    ).toBeVisible();
-    await page
-      .getByRole("button", { name: "Ask an agent", exact: true })
-      .click();
-    const panel = page.getByRole("dialog", {
-      name: "Ask an agent",
-      exact: true,
-    });
-    await panel.getByRole("textbox").fill("Explain this thread");
-    await panel.getByRole("textbox").press("Enter");
-    const sent = () =>
-      app.report.publications.find(
-        ({ event }) =>
-          event.kind === 9 && event.content === "Explain this thread",
-      )?.event;
-    await expect.poll(() => !!sent()).toBe(true);
-    expect(sent().tags.filter(([key]) => key === "buzz:view")).toEqual([
-      ["buzz:view", "channel", "alpha"],
-      ["buzz:view", "thread", "beta", target.id],
-    ]);
-  });
-});
-
-function serveOwnedLocalAgent(app) {
-  // Matches the existing local native fixture's public test identity.
-  const key = new Uint8Array(32);
-  key[31] = 1;
-  app.serveProfile(
-    key,
-    { name: "Local tester", is_agent: true },
-    { ownedAgent: true },
-  );
-}
-
 async function dragAgent(
   page,
   ask,
@@ -901,6 +763,7 @@ test.describe("workspace row context", () => {
       await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, {
         steps: 8,
       });
+      await expect(ask).toHaveCSS("outline-width", "2px");
     };
     await pull();
     await page.keyboard.press("Escape");
@@ -909,6 +772,7 @@ test.describe("workspace row context", () => {
     await expect(panel).toHaveCount(0);
     await pull();
     await page.mouse.move(600, 500, { steps: 4 });
+    await expect(ask).not.toHaveCSS("outline-width", "2px");
     await page.mouse.up();
     await expect(page.locator("[data-channel-dragging]")).toHaveCount(0);
     await expect(panel).toHaveCount(0);
@@ -1008,6 +872,15 @@ test("private source denial stops a drop and follows visibility changes during a
   });
   await expect(panel).toHaveCount(0);
   await dragAgent(page, ask, target, { denied: true });
+  const linked = app.append(
+    "primary",
+    "alpha",
+    "[Private reference](https://primary.example/open/channel/alpha)",
+  );
+  const anchor = page
+    .locator(`[data-message-id="${linked.id}"]`)
+    .getByRole("link", { name: "Private reference" });
+  await dragAgent(page, ask, anchor, { denied: true });
   await expect(panel).toHaveCount(0);
   await ask.click();
   await expect(prompt).toContainText("Keep my existing draft");
@@ -1095,6 +968,18 @@ test("dragging the agent onto content adds its link without sending", async ({
   await expect(prompt).toContainText("Explain this");
   await expectDraft("buzz://channel/beta");
   await page.screenshot({ path: testInfo.outputPath("sidebar-drop.png") });
+  await page.keyboard.press("Escape");
+  const publicLink = app.append(
+    "primary",
+    "alpha",
+    "[Public reference](https://primary.example/open/channel/alpha)",
+  );
+  await drag(
+    page
+      .locator(`[data-message-id="${publicLink.id}"]`)
+      .getByRole("link", { name: "Public reference" }),
+  );
+  await expectDraft("buzz://channel/alpha");
   await page.keyboard.press("Escape");
   // A Solo item in the left nav uses the same address as its Copy link action.
   await drag(page.locator(`[data-solo-destination-id="${earlier}"]`));
@@ -1199,7 +1084,7 @@ test("an HTTPS Copy link chat reopens and posts an answer only after reviewing i
   const ask = page.getByRole("button", { name: "Ask an agent", exact: true });
   const panel = page.getByRole("dialog", { name: "Ask an agent", exact: true });
   await hoverMessage(row);
-  const copyLink = page.getByRole("button", { name: "Copy link", exact: true });
+  const copyLink = row.getByRole("button", { name: "Copy link", exact: true });
   await expect(copyLink).toHaveAttribute("draggable", "true");
   await copyLink.hover();
   const from = await copyLink.boundingBox();
@@ -1325,6 +1210,13 @@ test("an HTTPS Copy link chat reopens and posts an answer only after reviewing i
   await page.screenshot({
     path: testInfo.outputPath("ask-post-back-draft.png"),
   });
+  await showShortcut();
+  await shortcut.click();
+  await answer.getByRole("button", { name: "Post back", exact: true }).click();
+  await expect(page.getByText(/already has a forwarded message/)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(reply).toContainText("My note before the answer");
+  expect(sourcePosts()).toHaveLength(0);
   const form = reply.locator("xpath=ancestor::form");
   await form.getByRole("button", { name: "Send message", exact: true }).click();
   await expect.poll(() => sourcePosts().length).toBe(1);

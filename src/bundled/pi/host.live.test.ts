@@ -1256,7 +1256,8 @@ describe.skipIf(!DEPS)("the Pi host on Pi durable", () => {
       { source: "../clash", error: "Another extension is named coding-tools" },
       {
         source: "../invalid",
-        error: 'Section key "Bad Key" must match /^[a-z][a-z0-9_-]*$/',
+        // Pi words this error, so check only that it names the bad key.
+        error: expect.stringContaining('"Bad Key"'),
       },
       {
         source: "../half-provider",

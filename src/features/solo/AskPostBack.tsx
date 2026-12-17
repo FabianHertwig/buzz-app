@@ -1,3 +1,4 @@
+import { threadDraftKey } from "../messages/reply-target";
 import type { ChannelMessage, ChannelSummary } from "../relay/contracts";
 import type { RelaySession } from "../relay/session";
 import type { OpenTarget } from "../navigation/targets";
@@ -60,7 +61,9 @@ export function stageAskPostBack(
   if (problem) throw new Error(problem);
   const flat = channel?.channelType === "solo" || channel?.channelType === "dm";
   const rootId = !flat ? (source.threadRootId ?? source.messageId) : undefined;
-  const key = `draft:${source.channelId}${rootId ? `:thread:${rootId}` : ""}`;
+  const key = rootId
+    ? threadDraftKey(source.channelId, rootId)
+    : `draft:${source.channelId}`;
   if (!flushPendingDraft(session.scope, key))
     throw new Error("The source draft couldn’t be saved. Try again.");
   const revision = viewRevision(session.scope, key);

@@ -4,6 +4,8 @@ import {
   discoveryBundle,
   identityErrors,
   inferenceBundle,
+  type GatewayProfile,
+  TURN_TRIGGERS,
   turnErrors,
   type TurnContext,
 } from "./contract";
@@ -127,6 +129,8 @@ describe("validators", () => {
     ["a dropped trigger kind", { trigger_kind: "message" }],
     ["a dropped trigger id", { trigger_id: "c".repeat(64) }],
     ["a dropped message time", { message_created_at: 1 }],
+    ["an unknown trigger", { trigger: "message" }],
+    ["a null trigger", { trigger: null }],
   ])("rejects %s", (_name, change) => {
     expect(turnErrors({ ...MESSAGE, ...change })).toBeDefined();
     expect(
@@ -143,9 +147,39 @@ describe("validators", () => {
       turnErrors({ channel_id: null, message_id: null, thread_id: null }),
     ).toBeUndefined();
   });
+
+  it("accepts every trigger type, and a turn without one", () => {
+    for (const trigger of TURN_TRIGGERS)
+      expect(turnErrors({ ...MESSAGE, trigger })).toBeUndefined();
+    expect(turnErrors(MESSAGE)).toBeUndefined();
+  });
 });
 
 describe("bundles", () => {
+  const TRIGGER_PROFILE: GatewayProfile = {
+    ...VECTOR_PROFILE,
+    headers: { ...VECTOR_PROFILE.headers, trigger: "x-gw-ctx-trigger" },
+  };
+
+  it("send the trigger last, only when the profile names its header", () => {
+    const watch: TurnContext = { ...MESSAGE, trigger: "watch" };
+    const named = inferenceBundle(TRIGGER_PROFILE, VECTOR_BINDING, watch);
+    expect(named.ok && Object.entries(named.value).at(-1)).toEqual([
+      "x-gw-ctx-trigger",
+      "watch",
+    ]);
+    const unnamed = inferenceBundle(VECTOR_PROFILE, VECTOR_BINDING, watch);
+    expect(unnamed.ok && Object.keys(unnamed.value)).toHaveLength(8);
+    const untriggered = inferenceBundle(
+      TRIGGER_PROFILE,
+      VECTOR_BINDING,
+      MESSAGE,
+    );
+    expect(untriggered.ok && Object.keys(untriggered.value)).toHaveLength(8);
+    const discovery = discoveryBundle(TRIGGER_PROFILE, route, VECTOR_BINDING);
+    expect(discovery.ok && discovery.value["x-gw-ctx-trigger"]).toBeUndefined();
+  });
+
   it("fit their byte budget with every field at its largest", () => {
     const bundle = inferenceBundle(VECTOR_PROFILE, VECTOR_BINDING, MESSAGE);
     expect(bundle.ok).toBe(true);

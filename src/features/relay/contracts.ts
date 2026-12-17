@@ -450,6 +450,7 @@ export interface ChannelQueries {
       name: string;
       members: readonly string[];
       labels: readonly string[];
+      description?: string | undefined;
       ttlSeconds?: number | undefined;
     }>,
   ): void;

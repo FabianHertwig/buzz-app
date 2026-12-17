@@ -36,6 +36,8 @@ import {
   useLayoutEffect,
   useReducer,
   useRef,
+  type CSSProperties,
+  type FocusEvent,
   type ReactElement,
   type ReactNode,
   type RefObject,
@@ -49,6 +51,7 @@ export function ChannelSidebarRow({
   tile,
   nameAccessory,
   title,
+  subtitle,
   tooltip,
   badge,
   working = false,
@@ -57,12 +60,16 @@ export function ChannelSidebarRow({
   dmVisualSpacing = false,
   wrapSelect,
   selected,
+  isSelected,
+  rowIdentity,
   held = false,
   presenceDescription,
   sharedDescription,
   sharedAction,
   menuAction,
   rowActionKind,
+  trailingActionCount,
+  swapBadgesOnAction = false,
   actionMenuOpen = false,
   onSelect,
   navigation,
@@ -78,6 +85,8 @@ export function ChannelSidebarRow({
   nameAccessory?: ReactNode;
   /** Rendered in place of the channel name, which stays its text. */
   title?: ReactNode;
+  /** Secondary muted line shown below the title. */
+  subtitle?: ReactNode;
   /** The tile's tooltip when `title` isn't plain text; else the title or name. */
   tooltip?: string | undefined;
   badge?: ReactNode;
@@ -89,13 +98,27 @@ export function ChannelSidebarRow({
   dmVisualSpacing?: boolean;
   wrapSelect?: ((trigger: ReactElement) => ReactNode) | undefined;
   selected?: string | undefined;
+  /** Explicit selection override when a row targets a thread rather than the whole channel. */
+  isSelected?: boolean | undefined;
+  /** Sidebar row identity attributes for plugin card rows instead of `data-channel-id`. */
+  rowIdentity?:
+    | Readonly<{
+        sidebarRowId: string;
+        sidebarChannelId?: string | undefined;
+        sidebarTarget?: string | undefined;
+      }>
+    | undefined;
   /** Just moved here: its card keeps it in view past the edge. */
   held?: boolean | undefined;
   presenceDescription?: string | undefined;
   sharedDescription?: string | undefined;
   sharedAction?: ReactNode;
   menuAction?: ReactNode;
-  rowActionKind?: "channel" | "solo" | undefined;
+  rowActionKind?: "channel" | "solo" | "card" | undefined;
+  /** Number of compact trailing action buttons revealed on hover for `card` rows. */
+  trailingActionCount?: number | undefined;
+  /** Hide badges in place when plugin row actions need the trailing space. */
+  swapBadgesOnAction?: boolean | undefined;
   actionMenuOpen?: boolean;
   onSelect: (id: string) => void;
   navigation?: Navigation | undefined;
@@ -104,8 +127,12 @@ export function ChannelSidebarRow({
   onPrepare: (id: string) => void;
   onHideDm?: (id: string) => void;
 }) {
+  const rowRef = useRef<HTMLDivElement>(null);
   const selectRef = useRef<HTMLButtonElement>(null);
+  const hadFocusWithin = useRef(false);
   const present = useIsPresent();
+  const rowSelected = isSelected ?? selected === channel.id;
+  const hasSubtitle = subtitle != null && subtitle !== false && subtitle !== "";
   // A Team row's controls: a tile has no name to follow.
   const teamRowControls = useContext(TeamRowControlsContext);
   const rowControls = tile ? undefined : teamRowControls;
@@ -118,7 +145,7 @@ export function ChannelSidebarRow({
   const [, refresh] = useReducer((count: number) => count + 1, 0);
   const { lent: rowButtonsLent, buttons: rowButtons } = useChannelRowButtons(
     channel,
-    selected === channel.id && !tile,
+    !rowIdentity && rowSelected && !tile,
   );
   const rowButtonSlot = useCallback(
     (node: HTMLDivElement) =>
@@ -126,12 +153,106 @@ export function ChannelSidebarRow({
     [],
   );
   useLayoutEffect(() => {
+    const rowEl = rowRef.current;
     const button = selectRef.current;
-    if (!button || !present) return;
+    if (!button || !rowEl || !present) return;
     const document = button.ownerDocument;
     const section = button.closest("[data-sidebar-section]");
+    const container =
+      button.closest<HTMLElement>("nav") ?? section?.parentElement ?? null;
     return () => {
-      if (document.activeElement !== button) return;
+      const active = document.activeElement;
+      const focusedInside =
+        (active instanceof HTMLElement && rowEl.contains(active)) ||
+        (hadFocusWithin.current &&
+          (active === document.body || active === null));
+      if (!focusedInside) return;
+      const departing =
+        active instanceof HTMLElement && rowEl.contains(active)
+          ? active
+          : button;
+      const allSections = [
+        ...(container?.querySelectorAll<HTMLElement>(
+          "[data-sidebar-section]",
+        ) ?? []),
+      ];
+      const sectionIndex = section
+        ? allSections.indexOf(section as HTMLElement)
+        : -1;
+      const nextSections =
+        sectionIndex >= 0
+          ? allSections.slice(sectionIndex + 1)
+          : allSections.filter((candidate) => candidate !== section);
+      const prevSections =
+        sectionIndex >= 0 ? allSections.slice(0, sectionIndex).reverse() : [];
+      const sectionHeading = (node: Element | null | undefined) =>
+        node?.isConnected
+          ? (node.querySelector<HTMLElement>("details > summary") ??
+            node.querySelector<HTMLElement>("[data-sidebar-static-heading]"))
+          : null;
+      const sectionFallback = (node: Element, fromEnd: boolean) => {
+        if (!node.isConnected) return [];
+        const live = [
+          ...node.querySelectorAll<HTMLElement>(
+            "button[data-sidebar-row-id], button[data-channel-id], button[data-solo-destination-id]",
+          ),
+        ].filter((row) => !row.closest("[inert], [hidden]"));
+        return [fromEnd ? live.at(-1) : live[0], sectionHeading(node)];
+      };
+      const sidebarFallbacks = (liveRoot: HTMLElement) => [
+        ...nextSections.flatMap((other) => sectionFallback(other, false)),
+        ...prevSections.flatMap((other) => sectionFallback(other, true)),
+        liveRoot.querySelector<HTMLElement>(
+          "button[data-sidebar-row-id], button[data-channel-id], button[data-solo-destination-id], details > summary, [data-sidebar-static-heading]",
+        ),
+      ];
+      if (rowIdentity) {
+        const rows = [
+          ...(section?.querySelectorAll<HTMLElement>(
+            "button[data-sidebar-row-id]",
+          ) ?? []),
+        ];
+        const index = rows.indexOf(button);
+        const neighborIds = [
+          ...rows.slice(index + 1),
+          ...rows.slice(0, index).reverse(),
+        ].map((row) => row.dataset.sidebarRowId ?? "");
+        recoverSidebarFocus(captureSidebarDeparture(departing), (sidebar) => {
+          const liveRoot = sidebar?.isConnected
+            ? sidebar
+            : container?.isConnected
+              ? container
+              : null;
+          const currentActive = document.activeElement;
+          if (
+            (currentActive !== document.body &&
+              currentActive !== null &&
+              currentActive !== departing &&
+              !rowEl.contains(currentActive)) ||
+            (rowEl.isConnected && !rowEl.closest("[inert]")) ||
+            !liveRoot
+          )
+            return;
+          const sectionRows = [
+            ...(section?.isConnected
+              ? section.querySelectorAll<HTMLElement>(
+                  "button[data-sidebar-row-id]",
+                )
+              : []),
+          ].filter((row) => !row.closest("[inert]"));
+          return [
+            sectionRows.find(
+              (row) => row.dataset.sidebarRowId === rowIdentity.sidebarRowId,
+            ),
+            ...neighborIds.map((id) =>
+              sectionRows.find((row) => row.dataset.sidebarRowId === id),
+            ),
+            sectionHeading(section),
+            ...sidebarFallbacks(liveRoot),
+          ];
+        });
+        return;
+      }
       const rows = [
         ...(section?.querySelectorAll<HTMLElement>("button[data-channel-id]") ??
           []),
@@ -143,16 +264,26 @@ export function ChannelSidebarRow({
       ].map((row) => row.dataset.channelId ?? "");
       // A plugin wrapper can remount this row and its neighbors. Resolve them
       // after the commit, excluding retained exits and focus moved elsewhere.
-      recoverSidebarFocus(captureSidebarDeparture(button), (sidebar) => {
+      recoverSidebarFocus(captureSidebarDeparture(departing), (sidebar) => {
+        const liveRoot = sidebar?.isConnected
+          ? sidebar
+          : container?.isConnected
+            ? container
+            : null;
+        const currentActive = document.activeElement;
         if (
-          (document.activeElement !== document.body &&
-            document.activeElement !== button) ||
-          (button.isConnected && !button.closest("[inert]")) ||
-          !sidebar?.isConnected
+          (currentActive !== document.body &&
+            currentActive !== null &&
+            currentActive !== departing &&
+            !rowEl.contains(currentActive)) ||
+          (rowEl.isConnected && !rowEl.closest("[inert]")) ||
+          !liveRoot
         )
           return;
-        const liveRows = activeChannelRows(sidebar);
-        const sectionRows = activeChannelRows(section);
+        const liveRows = activeChannelRows(liveRoot);
+        const sectionRows = section?.isConnected
+          ? activeChannelRows(section)
+          : [];
         return [
           liveRows.find(
             (row) =>
@@ -163,11 +294,12 @@ export function ChannelSidebarRow({
           ...neighborIds.map((id) =>
             sectionRows.find((row) => row.dataset.channelId === id),
           ),
-          section?.querySelector<HTMLElement>("details > summary"),
+          sectionHeading(section),
+          ...sidebarFallbacks(liveRoot),
         ];
       });
     };
-  }, [channel.id, channel.channelType, present]);
+  }, [channel.id, channel.channelType, present, rowIdentity]);
   const presenceId = useId();
   const attentionId = useId();
   const describedBy =
@@ -184,20 +316,61 @@ export function ChannelSidebarRow({
     activate,
     onRename ? () => onRename(channel.id) : undefined,
   );
-  const springLoaded = useSpringLoaded(activate, selected === channel.id);
+  const springLoaded = useSpringLoaded(activate, rowSelected);
+  const nameLine = (
+    <span
+      className={styles.nameContent}
+      data-name-accessory={
+        muted || nameAccessory || rowControls || rowButtons.length
+          ? ""
+          : undefined
+      }
+    >
+      <FadingLabel className={styles.label}>
+        {title ?? channel.name}
+      </FadingLabel>
+      {muted && (
+        <span className={styles.muted} role="img" aria-label="Muted">
+          <BellSlashIcon size={14} />
+        </span>
+      )}
+      {nameAccessory}
+      {rowControls?.space}
+      {rowButtons.length > 0 && (
+        <span
+          className={styles.rowButtonSpace}
+          data-row-button-space=""
+          aria-hidden="true"
+        >
+          {rowButtons.map((button) => (
+            <span
+              key={button.key}
+              className={`${styles.rowButtonFace} text-caption`}
+            >
+              <span className={styles.rowButtonIcon} />
+              <span className={styles.rowButtonText}>{button.text}</span>
+            </span>
+          ))}
+        </span>
+      )}
+    </span>
+  );
   const link = `buzz://channel/${encodeURIComponent(channel.id)}`;
   const selectButton = (
     <NavigationItem
       ref={selectRef}
       type="button"
-      data-channel-id={channel.id}
+      data-channel-id={rowIdentity ? undefined : channel.id}
       data-buzz-link={link}
       data-buzz-link-label={channel.name}
       data-solo-destination-id={
-        channel.channelType === "solo" ? channel.id : undefined
+        !rowIdentity && channel.channelType === "solo" ? channel.id : undefined
       }
+      data-sidebar-row-id={rowIdentity?.sidebarRowId}
+      data-sidebar-channel-id={rowIdentity?.sidebarChannelId}
+      data-sidebar-target={rowIdentity?.sidebarTarget}
       data-working={working || undefined}
-      aria-current={selected === channel.id ? "page" : undefined}
+      aria-current={rowSelected ? "page" : undefined}
       data-card-held={held || undefined}
       aria-describedby={describedBy}
       onPointerEnter={() => onPrepare(channel.id)}
@@ -210,45 +383,20 @@ export function ChannelSidebarRow({
       }
       {...(onRename ? soloActivation : { onClick: activate })}
       {...springLoaded}
-      selected={selected === channel.id}
+      selected={rowSelected}
+      multiline={hasSubtitle && !tile}
       variant={tile ? "avatar" : "row"}
       label={
-        <span
-          className={styles.nameContent}
-          data-name-accessory={
-            muted || nameAccessory || rowControls || rowButtons.length
-              ? ""
-              : undefined
-          }
-        >
-          <FadingLabel className={styles.label}>
-            {title ?? channel.name}
-          </FadingLabel>
-          {muted && (
-            <span className={styles.muted} role="img" aria-label="Muted">
-              <BellSlashIcon size={14} />
+        hasSubtitle && !tile ? (
+          <span className={styles.labelStack}>
+            {nameLine}
+            <span className={styles.subtitle} data-row-subtitle="">
+              {subtitle}
             </span>
-          )}
-          {nameAccessory}
-          {rowControls?.space}
-          {rowButtons.length > 0 && (
-            <span
-              className={styles.rowButtonSpace}
-              data-row-button-space=""
-              aria-hidden="true"
-            >
-              {rowButtons.map((button) => (
-                <span
-                  key={button.key}
-                  className={`${styles.rowButtonFace} text-caption`}
-                >
-                  <span className={styles.rowButtonIcon} />
-                  <span className={styles.rowButtonText}>{button.text}</span>
-                </span>
-              ))}
-            </span>
-          )}
-        </span>
+          </span>
+        ) : (
+          nameLine
+        )
       }
       icon={
         tile ? (
@@ -289,14 +437,25 @@ export function ChannelSidebarRow({
       }
     />
   );
+  const trackRowFocus = {
+    onFocusCapture: () => {
+      hadFocusWithin.current = true;
+    },
+    onBlurCapture: (event: FocusEvent<HTMLDivElement>) => {
+      if (!rowRef.current?.contains(event.relatedTarget as Node | null))
+        hadFocusWithin.current = false;
+    },
+  };
   if (tile) {
     const name = tooltip ?? (typeof title === "string" ? title : channel.name);
     return (
       <div
+        ref={rowRef}
         className={styles.tileRow}
         data-channel-sidebar-row=""
         data-ordinary={ordinary || undefined}
-        data-selected={selected === channel.id || undefined}
+        data-selected={rowSelected || undefined}
+        {...trackRowFocus}
       >
         {/* The activity popover owns the button, so the name hint sits around it. */}
         <Tooltip
@@ -327,16 +486,27 @@ export function ChannelSidebarRow({
       </div>
     );
   }
+  const rowStyle =
+    rowActionKind === "card" && trailingActionCount
+      ? ({ "--card-action-count": trailingActionCount } as CSSProperties)
+      : undefined;
   return (
     <div
+      ref={rowRef}
       className={styles.row}
+      style={rowStyle}
       data-channel-sidebar-row=""
       data-ordinary={ordinary || undefined}
-      data-selected={selected === channel.id || undefined}
+      data-selected={rowSelected || undefined}
+      data-multiline={hasSubtitle || undefined}
       data-working={working || undefined}
       data-row-action={rowActionKind}
+      data-card-plugin-actions={
+        rowActionKind === "card" && swapBadgesOnAction ? "" : undefined
+      }
       data-action-menu-open={actionMenuOpen || undefined}
       onPointerEnter={rowButtonsLent ? refresh : undefined}
+      {...trackRowFocus}
     >
       <div className={styles.select}>
         {wrapSelect ? wrapSelect(selectButton) : selectButton}

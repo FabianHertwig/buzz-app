@@ -366,6 +366,12 @@ export function ConvertToChannel({
           void run("convert");
         }}
       >
+        {base?.description && (
+          <p className="text-body-sm text-subtle whitespace-pre-wrap break-words">
+            The channel will keep this description:{"\n"}
+            {base.description}
+          </p>
+        )}
         <ChannelTextField
           field="name"
           // The icon the sidebar will show for the chosen access. It stays

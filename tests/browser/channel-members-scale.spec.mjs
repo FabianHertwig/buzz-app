@@ -17,7 +17,7 @@ test.use({
 test("large channel members stays usable while browsing and searching the roster", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   app.serveMembers(channelId, [
     ...members,
     ...app.soloAgents.map((agent) => agent.pubkey),
@@ -56,9 +56,6 @@ test("large channel members stays usable while browsing and searching the roster
   await expect(pages.getByText("2 of 51")).toBeVisible();
   await expect(list.getByRole("listitem").first()).toBeInViewport();
   await pages.scrollIntoViewIfNeeded();
-  await page.screenshot({
-    path: testInfo.outputPath("large-members-light.png"),
-  });
   await page.setViewportSize({ width: 390, height: 850 });
   await page.evaluate(() => {
     document.documentElement.setAttribute("data-color-mode", "dark");
@@ -66,9 +63,6 @@ test("large channel members stays usable while browsing and searching the roster
   });
   await pages.scrollIntoViewIfNeeded();
   await expect(pages.getByRole("button", { name: "Next" })).toBeInViewport();
-  await page.screenshot({
-    path: testInfo.outputPath("large-members-dark-narrow.png"),
-  });
   await expect(list.getByRole("listitem")).toHaveCount(50);
   await dialog.getByRole("searchbox").fill(members.at(-1));
   await expect(list.getByRole("listitem")).toHaveCount(1);

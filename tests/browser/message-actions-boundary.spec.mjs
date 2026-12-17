@@ -100,7 +100,6 @@ for (const density of ["default", "compact"]) {
         heading: await header.boundingBox(),
         actions: await bar.boundingBox(),
       });
-      await page.screenshot({ path: testInfo.outputPath(`${input}.png`) });
     }
     const report = testInfo.outputPath("stationary-scroll.json");
     await writeFile(report, JSON.stringify(legs, null, 2));
@@ -149,7 +148,7 @@ for (const density of ["default", "compact"]) {
 
 test("an open bar follows its replaced and resized header, then yields when the next group pushes it away", async ({
   page,
-}, testInfo) => {
+}) => {
   const errors = watchPageErrors(page);
   await page.goto("/tests/fixtures/message-action-boundary.html");
   const scroller = page.getByRole("main", { name: "Grouped reader" });
@@ -181,7 +180,6 @@ test("an open bar follows its replaced and resized header, then yields when the 
       })
       .toBe(true);
   }
-  await page.screenshot({ path: testInfo.outputPath("replaced-header.png") });
   const last = page.locator('[data-message-id="example-23"]');
   await place(page, scroller, last, header);
   const lastBar = actionsFor(last);

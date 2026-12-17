@@ -1,5 +1,4 @@
 import {
-  DndContext,
   DragOverlay,
   PointerSensor,
   pointerWithin,
@@ -8,6 +7,7 @@ import {
   useSensor,
   useSensors,
 } from "@dnd-kit/core";
+import { DndContext } from "../../shared/DndContext";
 import {
   useCallback,
   useLayoutEffect,
@@ -20,6 +20,7 @@ import {
 import { createPortal } from "react-dom";
 import type { CollisionDetection, DragMoveEvent } from "@dnd-kit/core";
 import {
+  GearIcon,
   GripVerticalIcon,
   PinFilledIcon,
   PinIcon,
@@ -177,6 +178,8 @@ function moveFocus(event: KeyboardEvent<HTMLElement>) {
 export function AllPlugins({
   plugins,
   onOpen,
+  onExplore,
+  exploring,
   onPinnedChange,
   onPinnedOrderChange,
 }: AllPluginsProps) {
@@ -357,6 +360,9 @@ export function AllPlugins({
             ? true
             : (searchInput.current ??
               frame.current?.querySelector<HTMLElement>("[data-plugin-row]") ??
+              frame.current?.querySelector<HTMLElement>(
+                "[data-explore-plugins]",
+              ) ??
               true)
         }
         // Opening a plugin hands focus to its page, not back to this row.
@@ -396,6 +402,20 @@ export function AllPlugins({
                   }}
                 />
               </div>
+            )}
+            {onExplore && (
+              <IconButton
+                data-explore-plugins=""
+                aria-label="Explore plugins"
+                title="Explore plugins"
+                aria-current={exploring ? "page" : undefined}
+                icon={<GearIcon size={16} aria-hidden="true" />}
+                onClick={() => {
+                  opened.current = true;
+                  setOpen(false);
+                  onExplore();
+                }}
+              />
             )}
           </div>
           {/* biome-ignore lint/a11y/noStaticElementInteractions: arrow keys move between the rows' own buttons */}

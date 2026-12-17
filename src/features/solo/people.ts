@@ -2,7 +2,7 @@ import { useProfileGeneration } from "../relay/react";
 import { useEffect, useSyncExternalStore } from "react";
 import { knownAgentPubkeys } from "../agents/known";
 import type { ComposerSession } from "../messages/composer-session";
-import type { Profile } from "../relay/contracts";
+import type { ChannelList, Profile } from "../relay/contracts";
 import type { MentionRecipient } from "../messages/mention-draft";
 
 /** Whether a Solo chat has another person in it. Alone, the viewer addresses
@@ -113,7 +113,7 @@ export function useSoloMembers(
 }
 
 const noSubscription = () => () => {};
-const emptyList = { status: "ready" as const, channels: [] };
+const emptyList: ChannelList = { status: "ready", channels: [] };
 const noList = () => emptyList;
 const emptyProfiles = new Map<string, Profile>();
 const noProfiles = () => emptyProfiles;

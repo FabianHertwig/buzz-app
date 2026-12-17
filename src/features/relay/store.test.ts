@@ -58,9 +58,11 @@ describe("channel store", () => {
     queries.start?.({
       id: "solo-chat",
       name: "Work",
+      description: "Source context",
       members: [alice.pubkey],
       labels: [],
     });
+    expect(queries.get?.("solo-chat")?.description).toBe("Source context");
     const members = queries.get?.("solo-chat")?.members;
     expect(members).toEqual([alice.pubkey, viewer.pubkey].sort());
     expect(members && isStableArray(members)).toBe(true);

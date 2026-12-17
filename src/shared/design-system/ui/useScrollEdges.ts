@@ -39,7 +39,10 @@ export function useScrollEdges(axis: "inline" | "block") {
     const schedule = () => {
       if (!frame) frame = requestAnimationFrame(run);
     };
-    update();
+    // A new scroller arrives in a commit's layout effects, before the page's
+    // layout: measure in the next frame, which still runs before that commit
+    // paints, rather than force a layout now.
+    schedule();
     scroller.addEventListener("scroll", update, { passive: true });
     // Content added, removed or renamed changes the scroller without resizing it.
     // Coalesce bursts to the next frame so DOM mutations do not force sync layout.

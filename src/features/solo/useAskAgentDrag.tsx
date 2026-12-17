@@ -126,7 +126,12 @@ export function useAskAgentDrag({
     let hovered: AskContextTarget | undefined;
     let position: { clientX: number; clientY: number } | undefined;
     const denied = (target: AskContextTarget | undefined) => {
-      const link = target && parseBuzzLink(target.link);
+      const link =
+        target &&
+        parseBuzzLink(
+          target.link,
+          splitPartition(session.scope)?.communityOrigin,
+        );
       return !!(
         link?.format === "legacy" &&
         askContextDenied(session.channels.get?.(link.channelId), agent)
@@ -174,7 +179,7 @@ export function useAskAgentDrag({
         target.link === hovered.link;
       cancel();
       if (moved) next.preventDefault();
-      if (accepted) onDrop({ uri: target.link, label: target.title });
+      if (accepted) acceptDrop({ uri: target.link, label: target.title });
     };
     const pointerCancel = (next: globalThis.PointerEvent) => {
       if (next.pointerId === pointerId) cancel();

@@ -1,3 +1,4 @@
+import { isAskWorkspace } from "../solo/ask-workspace";
 import { prepareSoloMove } from "../channel-navigation/solo-navigation";
 import { channelIdentity } from "../relay/channel-labels";
 import { openMetadata } from "../relay/discovery";
@@ -258,6 +259,12 @@ export function createAgentWorkspaces(
       const { binding, check, list, known, conversation } = operation();
       if (workspace !== undefined) await known(workspace, signal);
       else await list(signal);
+      if (
+        isAskWorkspace(
+          binding.session.sidebarPreferences.snapshot().data?.assignments[id],
+        )
+      )
+        throw new Error("Move this private chat from Ask first.");
       const found = await conversation(id, signal);
       if (!found.visible)
         throw new Error("Your owner can't see this conversation");

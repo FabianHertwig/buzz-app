@@ -92,7 +92,12 @@ function fakeTimeline({
   root.addEventListener("wheel", () => intent++);
   root.append(timeline);
   document.body.append(root);
-  return { timeline, row, text };
+  /** Content resize; layout clamps scrollTop to the new range. */
+  const resize = (height: number) => {
+    scrollHeight = height;
+    top = Math.min(top, scrollHeight - clientHeight);
+  };
+  return { timeline, row, text, resize };
 }
 
 function install(timeline: HTMLElement) {
@@ -320,6 +325,49 @@ describe("gliding", () => {
     expect(timeline.scrollTop).toBeGreaterThan(at + 100);
     frames.settle();
     expect(timeline.scrollTop).toBeCloseTo(1300.5);
+  });
+
+  it("keeps the content shift of a correction that undid the glide's last step", () => {
+    const { timeline, text } = fakeTimeline();
+    install(timeline);
+    wheel(text, { deltaY: 200.5 });
+    frames.tick();
+    frames.tick();
+    // Rows above shrank by 100. Virtua counted from the offset its last scroll
+    // event reported, a frame behind the glide, so it also took back 40px of
+    // the frame's step, but the content moved by the whole 100.
+    const before = timeline.scrollTop;
+    timeline.scrollTop = before - 100 - 40;
+    timeline.dispatchEvent(
+      new CustomEvent("virtua-scroll-correction", {
+        detail: { before, after: before - 100 - 40, delta: -100 },
+      }),
+    );
+    frames.settle();
+    expect(timeline.scrollTop).toBeCloseTo(1000 + 200.5 - 100);
+  });
+
+  it("counts a layout clamp before a correction once", () => {
+    const { timeline, text, resize } = fakeTimeline({ scrollTop: 4400 });
+    install(timeline);
+    wheel(text, { deltaY: -200.5 });
+    frames.tick();
+    frames.tick();
+    // Rows above shrank by 100 and layout clamped scrollTop to the new range
+    // before Virtua, whose offset matched the glide's write, corrected it.
+    const written = timeline.scrollTop;
+    resize(4900);
+    const before = timeline.scrollTop;
+    expect(before).toBeLessThan(written);
+    timeline.scrollTop = written - 100;
+    timeline.dispatchEvent(
+      new CustomEvent("virtua-scroll-correction", {
+        detail: { before, after: timeline.scrollTop, delta: -100 },
+      }),
+    );
+    expect(glideTarget(timeline)).toBeCloseTo(4400 - 200.5 - 100);
+    frames.settle();
+    expect(timeline.scrollTop).toBeCloseTo(4400 - 200.5 - 100);
   });
 
   it("keeps a correction that lands between a frame and the next notch", () => {

@@ -1,19 +1,15 @@
 import { expect, it } from "vitest";
 import {
-  bestieBaseTarget,
-  bestieRoute,
-  bestieThreadTarget,
+  bestieConversationTarget,
   bestieDetailRoute,
-  bestieDetailTarget,
+  bestieDirectMessageTarget,
   bestieInlineRoute,
-  bestieInlineTarget,
+  bestieRoute,
 } from "./routes";
 
-const page = {
-  version: 1,
-  kind: "page",
-  pluginId: "buzz.bestie",
-  pageId: "bestie",
+const scope = {
+  viewer: "c".repeat(64),
+  communityOrigin: "https://community.example",
 } as const;
 const route = {
   channelId: "11111111-1111-4111-8111-111111111111",
@@ -21,10 +17,17 @@ const route = {
   threadRootId: "b".repeat(64),
 };
 
-it("round-trips an exact Bestie thread route", () => {
-  const target = bestieThreadTarget(page, route);
-  expect(bestieRoute(target.route?.params)).toEqual(route);
-  expect(bestieBaseTarget(target)).toEqual(page);
+it("parses an exact Bestie thread route and translates it through shared target validation", () => {
+  expect(bestieRoute(route)).toEqual(route);
+  expect(bestieConversationTarget(route, scope)).toEqual({
+    version: 1,
+    kind: "conversation",
+    scope,
+    channelId: route.channelId,
+    messageId: route.messageId,
+    threadRootId: route.threadRootId,
+    messageLink: true,
+  });
 });
 
 it.each([
@@ -38,45 +41,67 @@ it.each([
   { ...route, extra: true },
   { ...route, messageId: "not-an-event" },
   { ...route, threadRootId: "A".repeat(64) },
-])("rejects an invalid Bestie thread route", (value) => {
+])("rejects an invalid Bestie thread route: %j", (value) => {
   expect(bestieRoute(value)).toBeUndefined();
+  expect(bestieConversationTarget(value, scope)).toBeUndefined();
 });
 
-it("round-trips a panel address without accepting malformed detail routes", () => {
+it("enforces the shared detail target bounds (printable ASCII, max 4096 chars)", () => {
   const detail = {
     channelId: route.channelId,
     detail: `profile://${"a".repeat(64)}`,
     rootId: route.threadRootId,
   };
-  const target = bestieDetailTarget(page, detail);
-  expect(bestieDetailRoute(target.route?.params)).toEqual(detail);
-  expect(bestieBaseTarget(target)).toEqual(page);
-  expect(bestieRoute(target.route?.params)).toBeUndefined();
+  expect(bestieDetailRoute(detail)).toEqual(detail);
+  expect(bestieRoute(detail)).toBeUndefined();
+  expect(bestieConversationTarget(detail, scope)).toEqual({
+    version: 1,
+    kind: "conversation",
+    scope,
+    channelId: route.channelId,
+    detail: { target: detail.detail, rootId: detail.rootId },
+  });
+  expect(
+    bestieDetailRoute({ ...detail, detail: "x".repeat(4096) }),
+  ).toBeDefined();
   for (const invalid of [
     undefined,
     {},
     { ...detail, channelId: "../other" },
     { ...detail, detail: "" },
-    { ...detail, detail: "x".repeat(8193) },
+    { ...detail, detail: "profile://with space" },
+    { ...detail, detail: "profile://non-ascii-\u00e9" },
+    { ...detail, detail: "x".repeat(4097) },
     { ...detail, rootId: "invalid" },
     { ...detail, extra: true },
   ]) {
     expect(bestieDetailRoute(invalid)).toBeUndefined();
+    expect(bestieConversationTarget(invalid, scope)).toBeUndefined();
   }
 });
 
-it("round-trips an inline thread address that no other route reads", () => {
+it("parses and translates an inline thread address that no other route reads", () => {
   const inline = { channelId: route.channelId, inline: route.threadRootId };
-  const target = bestieInlineTarget(page, inline);
-  expect(bestieInlineRoute(target.route?.params)).toEqual(inline);
-  expect(bestieBaseTarget(target)).toEqual(page);
-  expect(bestieRoute(target.route?.params)).toBeUndefined();
-  expect(bestieDetailRoute(target.route?.params)).toBeUndefined();
-  // A reply the address named stays with it.
+  expect(bestieInlineRoute(inline)).toEqual(inline);
+  expect(bestieRoute(inline)).toBeUndefined();
+  expect(bestieDetailRoute(inline)).toBeUndefined();
+  expect(bestieConversationTarget(inline, scope)).toEqual({
+    version: 1,
+    kind: "conversation",
+    scope,
+    channelId: route.channelId,
+    inline: route.threadRootId,
+  });
   const atReply = { ...inline, inlineMessage: route.messageId };
-  expect(
-    bestieInlineRoute(bestieInlineTarget(page, atReply).route?.params),
-  ).toEqual(atReply);
+  expect(bestieInlineRoute(atReply)).toEqual(atReply);
+  expect(bestieConversationTarget(atReply, scope)).toEqual({
+    version: 1,
+    kind: "conversation",
+    scope,
+    channelId: route.channelId,
+    inline: route.threadRootId,
+    inlineMessage: route.messageId,
+  });
   for (const invalid of [
     undefined,
     { channelId: route.channelId },
@@ -86,5 +111,22 @@ it("round-trips an inline thread address that no other route reads", () => {
     { ...inline, extra: true },
   ]) {
     expect(bestieInlineRoute(invalid)).toBeUndefined();
+    expect(bestieConversationTarget(invalid, scope)).toBeUndefined();
   }
+});
+
+it("validates bare DM targets and rejects malformed scopes through parseOpenTarget", () => {
+  expect(bestieDirectMessageTarget(route.channelId, scope)).toEqual({
+    version: 1,
+    kind: "conversation",
+    scope,
+    channelId: route.channelId,
+  });
+  expect(bestieDirectMessageTarget("../escape", scope)).toBeUndefined();
+  expect(
+    bestieConversationTarget(route, {
+      viewer: "not-a-pubkey",
+      communityOrigin: scope.communityOrigin,
+    }),
+  ).toBeUndefined();
 });

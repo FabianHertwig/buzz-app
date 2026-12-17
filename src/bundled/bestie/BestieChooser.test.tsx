@@ -13,16 +13,25 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { AgentChoicesSnapshot } from "../../features/agents/choices";
 import type { Agent, Agents } from "../../features/agents/service";
 import type { RelaySession } from "../../features/relay/session";
-import { useFirstAgentWelcome } from "./FirstAgentWelcome";
+import { useFirstAgentWelcome } from "../../features/agents/FirstAgentWelcome";
 import { BestieChooser } from "./BestieChooser";
 
 vi.mock("../agents/AgentCreateDialog", () => ({
   AgentCreateDialog: ({
     onCreated,
   }: {
-    onCreated(agent: { pubkey: string }): void;
+    onCreated(agent: Pick<Agent, "pubkey" | "owner" | "relay">): void;
   }) => (
-    <button type="button" onClick={() => onCreated({ pubkey: pollen })}>
+    <button
+      type="button"
+      onClick={() =>
+        onCreated({
+          pubkey: pollen,
+          owner: "viewer",
+          relay: "wss://community.example",
+        })
+      }
+    >
       Finish creation
     </button>
   ),
@@ -102,7 +111,7 @@ function fixture(
       render(
         <BestieChooser
           session={session}
-          scope="community:viewer"
+          scope="https://community.example:viewer"
           agents={agents}
         />,
       ),
@@ -363,7 +372,11 @@ it("offers first-agent setup only after a complete successful inventory read", a
   expect(f.session.mainAgent?.write).not.toHaveBeenCalled();
 });
 
-function WelcomeEvidence({ scope = "community:viewer" }: { scope?: string }) {
+function WelcomeEvidence({
+  scope = "https://community.example:viewer",
+}: {
+  scope?: string;
+}) {
   const welcome = useFirstAgentWelcome(scope, pollen, "verified-dm");
   return (
     <output aria-label="creation welcome">

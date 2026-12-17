@@ -11,7 +11,9 @@ import {
   historyActive,
   historyRoute,
   historyTarget,
+  agentMemoryRoute,
   teamRoute,
+  teamsTabRoute,
 } from "./routes";
 import {
   historyPresentation,
@@ -20,6 +22,7 @@ import {
 import { ConfigHistoryRow } from "../../features/agents/AgentConfigHistoryRow";
 import { usePanelSplit } from "../../features/panels/usePanelSplit";
 import { AgentDetails, useSyncLine } from "./AgentDetails";
+import { ProfileArchiveNotice } from "../profiles/ProfileArchiveNotice";
 import { communityDestination } from "../../features/communities/destination";
 import { communityIcon } from "../../features/communities/community-icon";
 import { communityName } from "../../features/communities/names";
@@ -28,6 +31,7 @@ import type {
   Membership,
 } from "../../features/communities/service";
 import { PanelWorkspace } from "../../features/panels/PanelWorkspace";
+import { PaneShownScope } from "../../features/panels/pane-shown";
 import { AgentMessageButton } from "./AgentMessageButton";
 import { ProviderDialog } from "./ProviderDialog";
 // Agents, teams, and marketplace, with creation and import from their menus.
@@ -78,6 +82,7 @@ import type {
   Agent,
   Agents,
   FoundAgents,
+  NewAgent,
   RegisteredAgentType,
   Team,
   TeamPort,
@@ -88,6 +93,7 @@ import {
   readSnapshot,
   type SnapshotDefinition,
 } from "../../features/agents/agent-share";
+import { createWithFirstAgentWelcome } from "../../features/agents/first-creation";
 import { useDefaultAgent } from "../../features/solo/default-agent";
 import { useBestieChoice } from "./BestieChoice";
 import type { RelayData } from "../../features/relay/service";
@@ -292,6 +298,9 @@ export function AgentsPage({
     discoveryIncomplete ||
     legacy.teams.length + teamsToJoin(snapshot.teams, joinable).length > 0;
   const firstAgent = snapshot.status === "ready" && !snapshot.agents.length;
+  function createAgent(input: NewAgent) {
+    return createWithFirstAgentWelcome(agents, relay, connection, input);
+  }
   const [localProviderKey, setLocalProviderKey] = useState<string>();
   const routed = !!navigation && !!navigator;
   const providerKey = routed
@@ -432,10 +441,15 @@ export function AgentsPage({
         show();
       });
   };
-  // Opened for one of your agents, such as from a card sent in chat.
+  // Opened for one of your agents, such as from a card sent in chat, or on
+  // its Memory tab, such as from a plugin showing its memory.
+  const routedMemory =
+    routed && navigation.target.kind === "page"
+      ? agentMemoryRoute(navigation.target.route?.params)
+      : undefined;
   const routedAgent =
     routed && navigation.target.kind === "page"
-      ? agentRoute(navigation.target.route?.params)
+      ? (agentRoute(navigation.target.route?.params) ?? routedMemory)
       : undefined;
   const routedEntry = navigation?.entryId;
   // Opened for one of your teams, such as from a version link.
@@ -443,6 +457,11 @@ export function AgentsPage({
     routed && navigation.target.kind === "page"
       ? teamRoute(navigation.target.route?.params)
       : undefined;
+  // Opened on Your teams, such as from a plugin offering to add a team.
+  const routedTeams =
+    routed &&
+    navigation.target.kind === "page" &&
+    teamsTabRoute(navigation.target.route?.params);
   // An editor with unsaved edits or a Save running, which Back leaves open
   // as it leaves an agent's panel.
   const teamBusy = useRef(false);
@@ -533,13 +552,23 @@ export function AgentsPage({
     // another agent's visit leaves a running save or restart open, so its
     // failure still shows.
     if (!routedAgent || !routedEntry || teamBusy.current) return;
-    const { selectedKey, unsaved } = leave.current;
+    const { browse, selectedKey, unsaved } = leave.current;
     if (unsaved.saving && routedAgent !== selectedKey) return;
-    setEditingTeam(undefined);
-    setSharedSelection(undefined);
-    setTab("yours");
-    setSelectedKey(routedAgent);
+    // Another agent's unsaved edits are asked about first, as choosing it is.
+    browse(routedAgent, () => {
+      setEditingTeam(undefined);
+      setSharedSelection(undefined);
+      setTab("yours");
+    });
   }, [routedAgent, routedEntry]);
+  useEffect(() => {
+    if (!routedTeams || !routedEntry) return;
+    // An agent's unsaved edits are asked about first, as choosing a team is.
+    leave.current.browse(undefined, () => {
+      setSharedSelection(undefined);
+      setTab("teams");
+    });
+  }, [routedTeams, routedEntry]);
   const returnTo = (next: Tab) => () => {
     setFlow(undefined);
     changeTab(next);
@@ -753,6 +782,23 @@ export function AgentsPage({
       historyActive(params, route),
     );
   };
+  // This page opens only agents in its own list, and asks before leaving
+  // unsaved edits.
+  const canOpenOwned = (target: string) => !!find(profileKey(target));
+  const openOwned = (target: string) => {
+    const pubkey = profileKey(target);
+    return !!find(pubkey) && browse(pubkey);
+  };
+  const notice = (pubkey: string, hidden?: boolean) =>
+    connection.status === "ready" ? (
+      <ProfileArchiveNotice
+        session={connection.session}
+        pubkey={pubkey}
+        canOpen={canOpenOwned}
+        open={openOwned}
+        hidden={hidden}
+      />
+    ) : undefined;
   const panel = selected ? (
     selected.unfinished || selected.place === "elsewhere" ? (
       <AgentPeek
@@ -764,6 +810,7 @@ export function AgentsPage({
         onClose={closePanel}
         onRemoved={() => removed(selected.pubkey)}
         openSettings={openSettings}
+        notice={notice(selected.pubkey)}
       />
     ) : (
       <AgentDetails
@@ -782,6 +829,9 @@ export function AgentsPage({
           />
         )}
         key={selected.pubkey}
+        memoryRequest={
+          routedMemory === selected.pubkey ? routedEntry : undefined
+        }
         agents={agents}
         agent={selected}
         type={typeOf(selected)}
@@ -819,11 +869,13 @@ export function AgentsPage({
             : undefined
         }
         onRemoved={() => removed(selected.pubkey)}
-        openLink={(target) => {
-          const pubkey = profileKey(target);
-          return !!find(pubkey) && browse(pubkey);
-        }}
-        canOpenLink={(target) => !!find(profileKey(target))}
+        openLink={openOwned}
+        canOpenLink={canOpenOwned}
+        notice={
+          connection.status === "ready"
+            ? (hidden) => notice(selected.pubkey, hidden)
+            : undefined
+        }
         openSettings={openSettings}
         openConversation={conversationOpener(
           navigator,
@@ -995,24 +1047,26 @@ export function AgentsPage({
           >
             {split.handle}
             <Panel flat aria-label="Agent profile">
-              <PanelWorkspace
-                focusOnMount={false}
-                adoptSelection={selected.pubkey}
-                value={selected.pubkey}
-                select={() => {}}
-                items={[
-                  {
-                    id: selected.pubkey,
-                    label: selected.name,
-                    content: (
-                      <AgentSaveState value={reportUnsaved}>
-                        {panel}
-                      </AgentSaveState>
-                    ),
-                    close: closePanel,
-                  },
-                ]}
-              />
+              <PaneShownScope shown={tab === "yours"}>
+                <PanelWorkspace
+                  focusOnMount={false}
+                  adoptSelection={selected.pubkey}
+                  value={selected.pubkey}
+                  select={() => {}}
+                  items={[
+                    {
+                      id: selected.pubkey,
+                      label: selected.name,
+                      content: (
+                        <AgentSaveState value={reportUnsaved}>
+                          {panel}
+                        </AgentSaveState>
+                      ),
+                      close: closePanel,
+                    },
+                  ]}
+                />
+              </PaneShownScope>
             </Panel>
           </aside>
         )}
@@ -1088,6 +1142,7 @@ export function AgentsPage({
           community={
             connection.status === "ready" ? connection.origin : undefined
           }
+          onCreate={createAgent}
           onClose={() => setCreating(false)}
           onCreated={(agent) => {
             setCreating(false);
@@ -1106,6 +1161,7 @@ export function AgentsPage({
           community={
             connection.status === "ready" ? connection.origin : undefined
           }
+          onCreate={createAgent}
           onClose={closeCard}
           onCreated={(agent) => {
             closeCard();
@@ -1707,6 +1763,7 @@ function AgentPeek({
   onClose,
   onRemoved,
   openSettings,
+  notice,
 }: {
   agents: Agents;
   agent: Agent;
@@ -1715,6 +1772,8 @@ function AgentPeek({
   onClose(): void;
   onRemoved(): void;
   openSettings: ((section: string) => void) | undefined;
+  /** Status text under the identity, such as an archive notice. */
+  notice?: ReactNode;
 }) {
   const [finishing, setFinishing] = useState(false);
   const [error, setError] = useState<unknown>("");
@@ -1736,6 +1795,7 @@ function AgentPeek({
         detail={summaryOf(agent, type)}
         onClose={onClose}
       />
+      {notice}
       {agent.place === "elsewhere" ? (
         <p className="m-0 text-body-sm text-secondary">
           {type && !type.remote ? (

@@ -89,7 +89,7 @@ test.use({ historyCounts: { alpha: 1, beta: 0 } });
 test("relay-backed GIF tab searches KLIPY and inserts URL-only media", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   const requests = [];
   let messageSignRequests = 0;
   await page.route("**/api/relay/*/sign", (route) => {
@@ -427,7 +427,6 @@ test("relay-backed GIF tab searches KLIPY and inserts URL-only media", async ({
   await expect(
     page.getByTestId("klipy-gif-grid").getByRole("button"),
   ).toHaveCount(2);
-  await page.screenshot({ path: testInfo.outputPath("gif-picker.png") });
 
   await trending.click();
   // A picked GIF joins the attachment row, where it sends, not the prose.
@@ -618,7 +617,7 @@ test.describe("GIF send roundtrip", () => {
   test("chosen GIF sends as an image attachment instead of visible markdown body text", async ({
     page,
     app,
-  }, testInfo) => {
+  }) => {
     await page.route("**/api/relay/*/gif-info", fulfillGifInfo);
     await page.route("**/api/relay/*/gifs", (route) =>
       route.fulfill({
@@ -668,9 +667,6 @@ test.describe("GIF send roundtrip", () => {
     await expect(draft).toHaveJSProperty("value", "");
     await expect(draft).toBeFocused();
     await page.keyboard.type("Look at this");
-    await page.screenshot({
-      path: testInfo.outputPath("gif-draft-preview.png"),
-    });
     await draft.press("Enter");
     await expect(row).toHaveCount(0);
 

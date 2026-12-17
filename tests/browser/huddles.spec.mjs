@@ -1,24 +1,12 @@
 import { pauseClock } from "./clock.mjs";
 import { chromium } from "@playwright/test";
-import { test, expect } from "./playwright-test.mjs";
-import { createServer } from "./vite-server.mjs";
-import { fileURLToPath } from "node:url";
+import { test, expect } from "./source-fixture.mjs";
 import { readFile } from "node:fs/promises";
 import { animationsSettled } from "./animations.mjs";
 
-let server, origin;
-test.beforeAll(async () => {
-  server = await createServer({
-    configFile: false,
-    envDir: false,
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    server: { host: "127.0.0.1", port: 0 },
-  });
-  await server.listen();
-  origin = `http://127.0.0.1:${server.httpServer.address().port}`;
-});
-test.afterAll(async () => {
-  await server?.close();
+let origin;
+test.beforeEach(({ sourceOrigin }) => {
+  origin = sourceOrigin;
 });
 
 test("the header cancels a pending Huddle and ignores late connection events", async ({

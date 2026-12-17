@@ -132,3 +132,92 @@ test("the former pinned DM opens in Direct messages with its draft, history and 
     app.report.publications.filter(({ event }) => event.kind === 9),
   ).toHaveLength(0);
 });
+
+test.describe("ordinary agent onboarding", () => {
+  test.use({
+    relayLatencyMs: 600,
+    enabledPlugins: [],
+    historyCounts: { alpha: 0, beta: 0 },
+  });
+  test.beforeEach(async ({ page }) => {
+    await page.addInitScript(() => {
+      sessionStorage.setItem("skip-agent-seed", "1");
+      localStorage.setItem(
+        "buzzodz.plugins.v1",
+        JSON.stringify({
+          version: 3,
+          enabled: {
+            "buzz.bestie": false,
+            "buzz.reminders": false,
+            "buzz.workflows": false,
+          },
+        }),
+      );
+    });
+  });
+
+  for (const entry of ["Agents", "an agent card"]) {
+    test(`first creation through ${entry} welcomes the owner in the new agent’s DM`, async ({
+      page,
+      app,
+    }) => {
+      const dialog = page.getByRole("dialog", { name: "Create agent" });
+      if (entry === "Agents") {
+        await page.goto(app.origin);
+        await page.getByRole("button", { name: "Agents", exact: true }).click();
+        await page
+          .getByRole("button", { name: "Create your first agent" })
+          .click();
+        await dialog.getByLabel("Name", { exact: true }).fill("Nova");
+      } else {
+        await page.route("https://cdn.example/nova.png", (route) =>
+          route.fulfill({
+            path: "public/bestie.png",
+            contentType: "image/png",
+          }),
+        );
+        await page.route("**/nova/agent.json", (route) =>
+          route.fulfill({
+            json: {
+              id: "nova",
+              name: "Nova",
+              avatarUrl: "https://cdn.example/nova.png",
+            },
+          }),
+        );
+        const link = app.append(
+          "primary",
+          "beta",
+          "[Create Nova](buzz://agent/new?card=nova)",
+          false,
+          false,
+        );
+        await page.goto(app.origin);
+        await page.getByRole("button", { name: "Beta", exact: true }).click();
+        await page
+          .locator(`[data-channel-timeline] [data-message-id="${link.id}"]`)
+          .getByRole("link")
+          .click();
+        await expect(dialog.getByLabel("Name", { exact: true })).toHaveValue(
+          "Nova",
+        );
+      }
+      await dialog.getByRole("button", { name: "Create agent" }).click();
+      await expect(dialog).toBeHidden();
+      await page
+        .locator(`[data-sidebar-section="dms"] [data-channel-id="${dm}"]`)
+        .click();
+      const welcome = page.getByRole("article", { name: "Welcome to Buzz" });
+      await expect(welcome).toBeVisible();
+      await expect(welcome).toContainText("Nova");
+      await expect(
+        page.getByRole("textbox", { name: /^Message / }),
+      ).toBeVisible();
+      await page.getByRole("button", { name: "Alpha", exact: true }).click();
+      await expect(
+        page.getByRole("heading", { name: "No messages yet.", exact: true }),
+      ).toBeVisible();
+      await expect(welcome).toHaveCount(0);
+    });
+  }
+});
