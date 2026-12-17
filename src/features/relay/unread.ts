@@ -130,17 +130,24 @@ export type UnreadSnapshot = Readonly<{
 /** A Map that counts its changes, so readers can tell when it may differ. */
 class RevisedMap<K, V> extends Map<K, V> {
   revision = 0;
+  removals = 0;
   override set(key: K, value: V) {
     this.revision++;
     return super.set(key, value);
   }
   override delete(key: K) {
     const deleted = super.delete(key);
-    if (deleted) this.revision++;
+    if (deleted) {
+      this.revision++;
+      this.removals++;
+    }
     return deleted;
   }
   override clear() {
-    if (this.size) this.revision++;
+    if (this.size) {
+      this.revision++;
+      this.removals++;
+    }
     super.clear();
   }
 }
@@ -918,6 +925,20 @@ export function createUnread({
   let indexed = false;
   // Rows folded from the indexed events, so read marks reuse them.
   const foldedRows = new Map<string, readonly ChannelMessage[]>();
+  let channelGenerationSequence = 0;
+  let globalChannelGeneration = 0;
+  const channelGenerations = new Map<string, number>();
+  const channelGeneration = (channelId: string) =>
+    Math.max(globalChannelGeneration, channelGenerations.get(channelId) ?? 0);
+  const invalidateChannelFold = (channelId: string) => {
+    foldedRows.delete(channelId);
+    channelGenerations.set(channelId, ++channelGenerationSequence);
+  };
+  const invalidateAllFolds = () => {
+    foldedRows.clear();
+    globalChannelGeneration = ++channelGenerationSequence;
+    channelGenerations.clear();
+  };
   /** A message's sender as its byline names it. A workflow keeps the key
    * that signed it, which its owner's attribution replaces. */
   function inboxSender(event: RelayEvent): InboxSender {
@@ -1107,8 +1128,10 @@ export function createUnread({
       return;
     }
     lookup.evidence = event.id;
+    const existed = witnesses.has(event.id);
     witnesses.delete(event.id);
     witnesses.set(event.id, event);
+    if (existed) witnesses.removals--;
     for (const [oldest] of witnesses) {
       if (witnesses.size <= 4096) break;
       witnesses.delete(oldest);
@@ -1228,14 +1251,13 @@ export function createUnread({
     markReferenced(event);
     const channel = indexContent(event);
     indexFoldInput(event);
-    if (channel) foldedRows.delete(channel);
+    if (channel) invalidateChannelFold(channel);
     return true;
   }
   function indexEvidence() {
     if (indexed) return;
     indexed = true;
     indexGeneration++;
-    foldedRows.clear();
     foldRows.clear();
     overlayRefs.clear();
     overlaySeq = 0;
@@ -2535,12 +2557,13 @@ export function createUnread({
         if (!channelEvidence?.length) continue;
         visited.add(channel.id);
         const previous = inboxChannels.get(channel.id);
+        const generation = channelGeneration(channel.id);
         if (
           previous &&
           !rebuildAll &&
           !stale.has(channel.id) &&
           !readStale.has(channel.id) &&
-          previous.generation === indexGeneration &&
+          previous.generation === generation &&
           previous.type === channel.channelType &&
           previous.count === channelEvidence.length &&
           previous.floorFrom <= floor &&
@@ -2567,7 +2590,7 @@ export function createUnread({
             return old && inboxJson(old) === JSON.stringify(item) ? old : item;
           });
           inboxChannels.set(channel.id, {
-            generation: indexGeneration,
+            generation,
             type: channel.channelType,
             count: channelEvidence.length,
             floorFrom,
@@ -3066,7 +3089,7 @@ export function createUnread({
     // Owners resolve one at a time, so a fold since the last notification can
     // already hold a newer answer than another channel's cached fold. Folds
     // read profiles only through owners, so unchanged answers keep their rows.
-    foldedRows.clear();
+    invalidateAllFolds();
     publish();
   });
   /** A choice changes relevance in every projection and held live alert. */
@@ -3124,6 +3147,7 @@ export function createUnread({
     }
     pruneRoots();
     indexed = false;
+    invalidateAllFolds();
     for (const id of inboxChannels.keys())
       if (!allowed(id)) inboxChannels.delete(id);
     // Reference-only tombstones are retained only with a still-accessible target.
@@ -3492,6 +3516,7 @@ export function createUnread({
           if (chosen) witness(lookup, chosen);
         }
         indexed = false;
+        channelGenerations.set(channelId, ++channelGenerationSequence);
         // A background lookup, not a user action: its batches share one
         // Inbox recompute instead of refolding every channel per batch.
         publish(new Set([channelId]), true);
@@ -3709,15 +3734,27 @@ export function createUnread({
     // Lookup witnesses and fetched events feed the evidence index.
     indexed = false;
     const changed = new Set<string>();
+    const affected = new Set<string>();
     for (const id of ids) {
       retracted.delete(id);
       retracted.add(id);
-      witnesses.delete(id);
+      const witnessed = witnesses.get(id);
+      if (witnessed) {
+        const channel = channelOf(witnessed);
+        if (channel) affected.add(channel);
+        witnesses.delete(id);
+      }
       // A deleted message must be fetched again, not reused from the cache.
-      lookupEvents.delete(id);
+      const fetched = lookupEvents.get(id);
+      if (fetched) {
+        const channel = channelOf(fetched);
+        if (channel) affected.add(channel);
+        lookupEvents.delete(id);
+      }
       for (const [key, lookup] of lookups) {
         if (lookup.evidence !== id) continue;
         changed.add(lookup.channelId);
+        affected.add(lookup.channelId);
         // Other messages of the viewer may still hold the membership: ask
         // again (the retracted message stays excluded) rather than end it.
         if (lookup.more) lookups.delete(key);
@@ -3729,7 +3766,13 @@ export function createUnread({
     const gone = new Set(ids);
     for (const [reply, rootId] of verifiedRoots)
       if (gone.has(rootId)) verifiedRoots.delete(reply);
-    for (const id of gone) rootChannels.delete(id);
+    for (const id of gone) {
+      const channel = rootChannels.get(id);
+      if (channel) affected.add(channel);
+      rootChannels.delete(id);
+    }
+    for (const channel of affected)
+      channelGenerations.set(channel, ++channelGenerationSequence);
     for (const id of retracted) {
       if (retracted.size <= 1024) break;
       retracted.delete(id);
@@ -3744,7 +3787,7 @@ export function createUnread({
    * edits left without a target. Batch marks stay: each channel still retains
    * everything newer than its oldest kept row, and reading every batch in full
    * would only bring the dropped rows back. */
-  function evictOldest(size: number) {
+  function evictOldest(size: number, affected: Set<string>) {
     const fits = () =>
       events.size < EVIDENCE_LOW_EVENTS && bytes + size <= EVIDENCE_LOW_BYTES;
     const drop = (event: RelayEvent) => {
@@ -3752,8 +3795,17 @@ export function createUnread({
       bytes -= eventBytes(event);
       if (contentKind(event)) {
         const channel = channelOf(event);
-        if (channel) narrowed.add(channel);
+        if (channel) {
+          narrowed.add(channel);
+          affected.add(channel);
+          invalidateChannelFold(channel);
+        }
         return;
+      }
+      const channel = channelOf(event);
+      if (channel) {
+        affected.add(channel);
+        invalidateChannelFold(channel);
       }
       for (const [name, id] of event.tags) {
         const target = name === "e" && id ? events.get(id) : undefined;
@@ -3779,13 +3831,27 @@ export function createUnread({
     indexed = false;
   }
   /** Drops retained deletions and edits whose target is gone, as `purge` does. */
-  function dropOrphans() {
+  function dropOrphans(affected: Set<string>) {
     const retained = new Map(events);
     const owners = channelOwnership((targetId) => retained.get(targetId));
+    const markReachable = (event: RelayEvent, seen = new Set<string>()) => {
+      if (seen.has(event.id)) return;
+      seen.add(event.id);
+      const channel = channelOf(event);
+      if (channel) {
+        affected.add(channel);
+        invalidateChannelFold(channel);
+      }
+      for (const [name, id] of event.tags) {
+        const target = name === "e" && id ? retained.get(id) : undefined;
+        if (target) markReachable(target, seen);
+      }
+    };
     for (const [id, event] of retained)
       if (!owners(event)) {
         events.delete(id);
         bytes -= eventBytes(event);
+        markReachable(event);
       }
   }
   function accept(batch: readonly RelayEvent[]) {
@@ -3795,6 +3861,7 @@ export function createUnread({
     const incoming = new Map(batch.map((event) => [event.id, event]));
     const owners = channelOwnership((id) => incoming.get(id) ?? events.get(id));
     let evicted = false;
+    let admittedEdits: RelayEvent[] | undefined;
     // Roots of this batch's replies, resolved before an eviction can drop
     // them and recorded as each reply is admitted.
     const pendingRoots = new Map<string, string>();
@@ -3809,6 +3876,7 @@ export function createUnread({
         verifiedRoots.clear();
         rootChannels.clear();
         indexed = false;
+        invalidateAllFolds();
         forget();
         known.clear();
         capped.clear();
@@ -3830,10 +3898,14 @@ export function createUnread({
           if (found !== undefined && found !== pending.id)
             pendingRoots.set(pending.id, found);
         }
-        evictOldest(size);
+        evictOldest(size, changed);
         evicted = true;
       }
       events.set(event.id, event);
+      if (event.kind === 40003) {
+        if (!admittedEdits) admittedEdits = [];
+        admittedEdits.push(event);
+      }
       const pendingRoot = pendingRoots.get(event.id);
       if (pendingRoot !== undefined) recordRoot(event, pendingRoot);
       bytes += size;
@@ -3841,19 +3913,21 @@ export function createUnread({
       for (const channel of channels) {
         known.add(channel);
         changed.add(channel);
+        invalidateChannelFold(channel);
       }
       // The recursively resolved owner set already includes every activity
       // projection affected by a deletion, including delete-of-edit chains.
     }
-    if (evicted) dropOrphans();
+    if (evicted) dropOrphans(changed);
     if (changed.size) {
       // The session admits profiles from this same batch after unread evidence.
-      if (profiles)
+      if (profiles && admittedEdits?.length) {
+        const editsToCheck = admittedEdits;
         queueMicrotask(() => {
           if (closed) return;
           const authors = new Set<string>();
-          for (const edit of events.values()) {
-            if (edit.kind !== 40003) continue;
+          for (const edit of editsToCheck) {
+            if (!events.has(edit.id)) continue;
             for (const [name, id] of edit.tags) {
               const original = name === "e" && id ? events.get(id) : undefined;
               if (original && contentKind(original)) {
@@ -3865,10 +3939,11 @@ export function createUnread({
           if (authors.size)
             void profiles.ensure([...authors], "background").catch(() => {});
         });
-      const global = evicted || freshness !== "observed";
+      }
+      const freshnessChanged = freshness !== "observed";
       freshness = "observed";
       // A freshness change is state, not just new evidence: settle it now.
-      publish(global ? undefined : changed, !global);
+      publish(freshnessChanged ? undefined : changed, !freshnessChanged);
       const quietChannels = quietAgents
         ? [...changed].filter((id) => quietAgents.names(id))
         : [];
@@ -6154,6 +6229,7 @@ export function createUnread({
     // bounded, fail-closed ancestry used for retention.
     /** Changes whenever `event` may answer differently. */
     eventsRevision: () => events.revision + witnesses.revision,
+    eventsRemovals: () => events.removals + witnesses.removals,
     event(id: string) {
       if (closed) return;
       const witnessed = witnesses.get(id);
@@ -6226,6 +6302,7 @@ export function createUnread({
       // repair the epoch bump abandons settles.
       repairAgain = requested;
       indexed = false;
+      invalidateAllFolds();
       events.clear();
       verifiedRoots.clear();
       rootChannels.clear();
@@ -6282,6 +6359,7 @@ export function createUnread({
       hasMissingMsgMark.reset();
       receiptChannels.reset();
       events.clear();
+      invalidateAllFolds();
       verifiedRoots.clear();
       rootChannels.clear();
       clearInboxTimer();

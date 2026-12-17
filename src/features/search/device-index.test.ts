@@ -255,3 +255,46 @@ test("a new session empties the index and fills it from its own traffic; signing
   publish({ status: "disconnected" });
   expect(found()).toEqual([]);
 });
+
+test("clears the index on cache clear and applies incremental deletions without losing unrelated messages", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const kept = message(author, "crew", "Kept quartz", now - 60);
+  const removed = message(author, "crew", "Removed quartz", now - 50);
+  const removal = signed(author, {
+    kind: 5,
+    content: "",
+    created_at: now - 40,
+    tags: [
+      ["e", removed.id],
+      ["h", "crew"],
+    ],
+  });
+  const unrelatedProfile = signed(author, {
+    kind: 0,
+    content: JSON.stringify({ name: "Author" }),
+    created_at: now - 30,
+    tags: [],
+  });
+  const { owner, index, found } = await fixture([
+    kept,
+    removed,
+    removal,
+    unrelatedProfile,
+  ]);
+  await owner.session.read([{ ids: [kept.id, removed.id], limit: 2 }]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(found()).toEqual(["Kept quartz", "Removed quartz"]);
+
+  await owner.session.read([{ ids: [removal.id], limit: 1 }]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(found()).toEqual(["Kept quartz"]);
+  expect(index.has(removed.id)).toBe(false);
+
+  await owner.session.read([{ ids: [unrelatedProfile.id], limit: 1 }]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(found()).toEqual(["Kept quartz"]);
+
+  owner.clearCache();
+  expect(found()).toEqual([]);
+  expect(index.has(kept.id)).toBe(false);
+});

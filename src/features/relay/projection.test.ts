@@ -2,7 +2,7 @@ import { verifiedSymbol } from "nostr-tools";
 import { expect, it } from "vitest";
 import type { RelayEvent } from "./events";
 import type { OutgoingEvent } from "./outbox";
-import { projectEvents } from "./projection";
+import { projectEvents, retainEvents } from "./projection";
 
 function event(id: string, created_at: number, kind = 9): RelayEvent {
   return {
@@ -77,4 +77,21 @@ it.each([
     (a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id),
   );
   expect(projectEvents(remote, [], timeline)).toEqual(sorted);
+});
+
+it("tie-breaks equal timestamps by code-unit ID order in projectEvents and retainEvents", () => {
+  const sameTime = [
+    event("f".repeat(64), 20),
+    event("0".repeat(64), 20),
+    event("a".repeat(64), 20),
+    event("9".repeat(64), 20),
+    event("A".repeat(64), 20),
+  ];
+  const expectedOrder = ["0", "9", "A", "a", "f"];
+  expect(
+    projectEvents(sameTime, [], timeline).map((item) => item.id[0]),
+  ).toEqual(expectedOrder);
+  expect(retainEvents(sameTime).map((item) => item.id[0])).toEqual(
+    expectedOrder,
+  );
 });

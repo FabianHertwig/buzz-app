@@ -281,3 +281,60 @@ it("tells plugin views and held conversations at once, and keeps announcing past
     error.mockRestore();
   }
 });
+
+it("skips refiltering deletion-watching views on unmatched live batches", () => {
+  vi.useFakeTimers();
+  const h = background();
+  try {
+    const view = h.owner.session.observe(
+      [{ kinds: [9, 5], "#h": ["c0"], limit: 50 }],
+      { passive: true },
+    );
+    let notifications = 0;
+    const stopView = view.subscribe(() => {
+      notifications++;
+    });
+
+    const authorKey = keypair();
+    const first = h.say(authorKey, "c0", epoch + 1);
+    const removal = unsigned(authorKey, {
+      kind: 5,
+      content: "",
+      created_at: epoch + 2,
+      tags: [
+        ["e", first.id],
+        ["h", "c0"],
+      ],
+    });
+    h.live.receive([removal], { phase: "live", channelId: "c0" });
+    vi.advanceTimersByTime(BACKGROUND_MS);
+    expect(view.snapshot().events.map((item) => item.id)).toContain(removal.id);
+
+    const beforeUnmatched = notifications;
+    for (let index = 0; index < 20; index++) {
+      h.live.receive(
+        [
+          unsigned(keypair(), {
+            kind: 0,
+            content: JSON.stringify({ name: `Agent ${index}` }),
+            created_at: epoch + 10 + index,
+            tags: [],
+          }),
+        ],
+        { phase: "live" },
+      );
+    }
+    vi.advanceTimersByTime(BACKGROUND_MS);
+    expect(notifications).toBe(beforeUnmatched);
+
+    const second = h.say(authorKey, "c0", epoch + 40);
+    vi.advanceTimersByTime(BACKGROUND_MS);
+    expect(notifications).toBeGreaterThan(beforeUnmatched);
+    expect(view.snapshot().events.map((item) => item.id)).toContain(second.id);
+
+    stopView();
+    view.dispose();
+  } finally {
+    h.dispose();
+  }
+});
