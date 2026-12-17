@@ -201,22 +201,26 @@ export async function deleteAgentRecord(
  * `leave`, which publishes the agent's own leave with its key, it leaves those
  * by itself. Resolves only once a fresh relay read lists the agent in none of
  * them; any refusal or unknown outcome throws, naming the channel, after every
- * channel operation has settled. */
+ * channel operation has settled. `unchecked` names channels where only another
+ * key's list names the agent and the owner can't read the channel (a membership
+ * authority removed the owner): the owner can't act there, so they don't block
+ * it, and the caller can say they weren't checked. */
 export async function removeAgentFromChannels(
   session: Pick<RelaySession, "outbox" | "channels" | "channelWrites">,
   pubkey: string,
   signal: AbortSignal,
   leave?: (channelId: string) => Promise<unknown>,
 ) {
-  const pending = await session.channelWrites.memberChannels(
-    pubkey,
-    signal,
-    session.channels
-      .list()
-      .channels.filter((channel) => channel.members?.includes(pubkey))
-      .map((channel) => channel.id),
-  );
-  if (!pending.length) return;
+  const { channels: pending, unchecked } =
+    await session.channelWrites.memberChannels(
+      pubkey,
+      signal,
+      session.channels
+        .list()
+        .channels.filter((channel) => channel.members?.includes(pubkey))
+        .map((channel) => channel.id),
+    );
+  if (!pending.length) return { unchecked };
   const label = (id: string) =>
     `#${pending.find((channel) => channel.id === id)?.name ?? session.channels.list().channels.find((channel) => channel.id === id)?.name ?? id}`;
   const selfLeaving = leave
@@ -327,6 +331,7 @@ export async function removeAgentFromChannels(
       )
       .map(({ event }) => outbox?.dismiss(event.id)),
   ]);
+  return { unchecked };
 }
 
 /** The relay's reason, without the agent publish's own wrapping. */

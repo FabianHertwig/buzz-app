@@ -502,10 +502,10 @@ export function createNavigationController(
             !invalidAddress &&
             targetKey(target) === targetKey(current.target)
           ) {
+            // The same address can carry new routing state.
             if (
-              target.kind === "conversation" &&
-              current.target.kind === "conversation" &&
-              target.messageLink !== current.target.messageLink
+              JSON.stringify(target) !==
+              JSON.stringify(parseOpenTarget(current.target))
             ) {
               resolving = active;
               try {

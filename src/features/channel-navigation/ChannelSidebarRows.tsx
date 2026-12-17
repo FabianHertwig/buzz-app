@@ -6,13 +6,13 @@ import {
   memo,
   useCallback,
   useEffect,
-  useImperativeHandle,
   useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
   type ReactElement,
 } from "react";
+import { releaseAnimation } from "../../shared/design-system/releaseAnimation";
 import styles from "./ChannelSidebarRows.module.css";
 
 // Fast Refresh preserves refs; a replaced module must restart the prepared batch.
@@ -85,7 +85,7 @@ function fadeOpacity(
       () => {
         if (cancelled) return;
         node.style.opacity = String(to);
-        animation.cancel();
+        releaseAnimation(animation);
         onDone?.();
       },
       () => {},
@@ -96,7 +96,7 @@ function fadeOpacity(
       if (typeof progress === "number" && Number.isFinite(progress)) {
         node.style.opacity = String(from + (to - from) * progress);
       }
-      animation.cancel();
+      releaseAnimation(animation);
     };
   }
   let frame = 0;
@@ -351,7 +351,14 @@ const ChannelRow = memo(
     const playback = useRef<ReturnType<typeof animate> | null>(null);
     const tilePlayback = useRef<Animation | null>(null);
     const [present, safeToRemove] = usePresence();
-    useImperativeHandle(forwardedRef, () => ref.current as HTMLDivElement);
+    const attachRef = useCallback(
+      (node: HTMLDivElement | null) => {
+        ref.current = node;
+        if (typeof forwardedRef === "function") forwardedRef(node);
+        else if (forwardedRef) forwardedRef.current = node;
+      },
+      [forwardedRef],
+    );
     useEffect(() => {
       const node = ref.current;
       return () => {
@@ -519,10 +526,9 @@ const ChannelRow = memo(
 
     return (
       <div
-        ref={ref}
+        ref={attachRef}
         className={styles.row}
         data-card-row=""
-        inert={!present}
         aria-hidden={!present || undefined}
         data-card-leaving={!present || undefined}
       >

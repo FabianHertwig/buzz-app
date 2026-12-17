@@ -5,6 +5,7 @@ import { TrashIcon } from "../../shared/design-system/icons";
 import { Button } from "../../shared/design-system/ui/Button";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
 import { PreferenceRow } from "../../shared/design-system/ui/PreferenceRow";
+import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import type { Agent, Agents } from "./service";
 
 const message = (error: unknown) =>
@@ -46,6 +47,7 @@ export function AgentDelete({
   onRemoved(): void;
   trigger?: (open: () => void) => ReactNode;
 }) {
+  const notify = useToastNotification();
   const cancel = useRef<HTMLButtonElement>(null);
   const [confirming, setConfirming] = useState(false);
   const [removing, setRemoving] = useState(false);
@@ -68,9 +70,17 @@ export function AgentDelete({
     setError("");
     setForgot(false);
     try {
-      await agents.remove(agent.key);
+      const removal = await agents.remove(agent.key);
       setConfirming(false);
       onRemoved();
+      // Gone from every channel it could check. The few the owner can no
+      // longer open are not a failure, but not a full success either.
+      const unchecked = removal?.unchecked.length ?? 0;
+      if (unchecked)
+        notify(
+          `${agent.name} was removed from all channels except ${unchecked} you can no longer open.`,
+          "info",
+        );
     } catch (reason) {
       setError(message(reason));
       setRemoving(false);

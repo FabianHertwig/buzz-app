@@ -5,6 +5,8 @@ import type { IdentityNames } from "../identity-names/service";
 import type { PresenceActivity } from "../presence/activity";
 import type { Context } from "@deepseek-ai/cordis";
 import { createRelaySession, type RelaySession } from "./session";
+import { wakeGap } from "./wake-gap";
+import type { ShadowBadgeGates, ShadowReportRegistry } from "./activity-shadow";
 import type { QuietAgentRegistry } from "./quiet-agents";
 import { createHeadPersistence } from "./persistence";
 import { nativeChannelMedia, nativeMediaUrl } from "./native";
@@ -29,7 +31,6 @@ const REFUSAL_ERRORS: Record<CommunityRefusal, string> = {
   access: "restricted: authorization denied",
 };
 const WAKE_TICK_MS = 5_000;
-const WAKE_GAP_MS = 15_000;
 
 export type RelaySnapshot = Readonly<{
   status: "disconnected" | "connecting" | "ready" | "error";
@@ -119,6 +120,10 @@ export function provideRelay(
   askAgain?: (relay: string) => Promise<void>,
   /** Conversations plugins made quiet for agents, read per session. */
   quietAgents?: QuietAgentRegistry,
+  /** Host-side registry collecting per-session unread shadow reports. */
+  shadowReports?: ShadowReportRegistry,
+  /** Notification gates matching `observeCommunityUnread` badge filtering. */
+  badgeGates?: ShadowBadgeGates,
 ) {
   let disposed = false;
   let generation = 0;
@@ -214,6 +219,11 @@ export function provideRelay(
           verifiedProfiles: savedVerifiedProfileAuthority(
             startup?.verifiedProfiles,
           ),
+          // What the relay last advertised, so saved channels whose roster a
+          // membership authority signs show before the connection.
+          ...(startup?.membershipAuthority === true
+            ? { membershipAuthority: true as const }
+            : {}),
           query: () =>
             Promise.reject(
               new ReadError(
@@ -428,6 +438,8 @@ export function provideRelay(
           const successor = createRelaySession(transport, {
             identityNames,
             ...(quietAgents ? { quietAgents } : {}),
+            ...(shadowReports ? { shadowReports } : {}),
+            ...(badgeGates ? { badgeGates } : {}),
             agentChoices,
             localAgents,
             ...(ownerMentionStore ? { ownerMentionStore } : {}),
@@ -621,13 +633,9 @@ export function provideRelay(
     const visible = () => {
       if (document.visibilityState === "visible") resume();
     };
-    // Timers stop while the machine sleeps. A large gap between ticks means
-    // it woke up, which a desktop window does not always report as focus.
-    let tick = Date.now();
+    const woke = wakeGap();
     const wake = setInterval(() => {
-      const now = Date.now();
-      if (now - tick > WAKE_GAP_MS) resume();
-      tick = now;
+      if (woke()) resume();
     }, WAKE_TICK_MS);
     if (typeof window !== "undefined") {
       window.addEventListener("online", network);

@@ -114,6 +114,8 @@ export const test = base.extend({
   threadUnreadMentions: [false, { option: true }],
   threadUnreadJoined: [false, { option: true }],
   threadUnreadOwnedRoot: [true, { option: true }],
+  // Without it, the nested reply counts only in the viewer's own thread.
+  threadUnreadDescendantMention: [true, { option: true }],
   // Newer top-level alpha rows put the threadUnread roots beyond the head page.
   threadUnreadNewerRows: [0, { option: true }],
   exactMessages: [false, { option: true }],
@@ -127,6 +129,8 @@ export const test = base.extend({
   sidebarUnread: [false, { option: true }],
   savedSidebar: [false, { option: true }],
   savedSidebarAssignments: [{}, { option: true }],
+  // Channels a saved sidebar stars besides Alpha.
+  savedSidebarStars: [[], { option: true }],
   ownSoloChannels: [[], { option: true }],
   soloAgentNames: [[], { option: true }],
   soloOutsideAgentNames: [[], { option: true }],
@@ -236,6 +240,7 @@ export const test = base.extend({
       threadUnreadMentions,
       threadUnreadJoined,
       threadUnreadOwnedRoot,
+      threadUnreadDescendantMention,
       threadUnreadNewerRows,
       exactMessages,
       openSearch,
@@ -247,6 +252,7 @@ export const test = base.extend({
       sidebarUnread,
       savedSidebar,
       savedSidebarAssignments,
+      savedSidebarStars,
       ownSoloChannels,
       soloAgentNames,
       soloOutsideAgentNames,
@@ -612,7 +618,12 @@ export const test = base.extend({
             "channel-stars",
             {
               version: 1,
-              channels: { alpha: { starred: true, updatedAt: 1 } },
+              channels: Object.fromEntries(
+                ["alpha", ...savedSidebarStars].map((id) => [
+                  id,
+                  { starred: true, updatedAt: 1 },
+                ]),
+              ),
             },
           ],
           ["channel-sort", { version: 1, groups: initialSidebarSort }],
@@ -1091,8 +1102,9 @@ export const test = base.extend({
             ["h", "alpha"],
             ["e", root.id.toUpperCase(), "", "root"],
             ["e", broadcast.id.toUpperCase(), "", "reply"],
-            // Nested under the peer's reply, so only the mention makes it count.
-            ["p", viewer],
+            // Nested under the peer's reply, so only the mention makes it
+            // count, outside the viewer's own thread.
+            ...(threadUnreadDescendantMention ? [["p", viewer]] : []),
           ],
           "Broadcast descendant",
           peerKey,

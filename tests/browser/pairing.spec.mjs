@@ -35,7 +35,6 @@ test("comparison code replaces QR, preserves leading zeros, and waits for phone 
     page.getByRole("button", { name: "Codes match", exact: true }),
   ).toBeVisible();
   await expect(page.getByRole("group", { name: "Pairing code" })).toBeVisible();
-  await page.screenshot({ path: test.info().outputPath("pairing-code.png") });
   await page.setViewportSize({ width: 800, height: 800 });
   await expect(page.getByText("001 234", { exact: true })).toBeVisible();
   const code = await page
@@ -48,9 +47,6 @@ test("comparison code replaces QR, preserves leading zeros, and waits for phone 
   await expect(
     page.getByRole("region", { name: "Pair mobile", exact: true }),
   ).toBeInViewport();
-  await page.screenshot({
-    path: test.info().outputPath("pairing-code-narrow.png"),
-  });
   await page.setViewportSize({ width: 1440, height: 950 });
   await phone(page, { phase: "transferring" });
   await expect(

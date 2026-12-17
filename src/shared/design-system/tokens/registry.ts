@@ -1158,6 +1158,38 @@ export const ROLE_GROUPS: RoleGroup[] = [
         status: "core",
       },
       {
+        token: "bg-surface-sidebar-row-active",
+        variable: "--surface-sidebar-row-active",
+        pointsAt: "accent 3",
+        use: "Accent-tinted row chassis when an inline row control is active while the row itself is unselected.",
+        status: "proposed",
+        owner: "Channel sidebar",
+      },
+      {
+        token: "bg-affordance-sidebar-row-active-hover",
+        variable: "--affordance-sidebar-row-active-hover",
+        pointsAt: "accent 4",
+        use: "Hover fill on an unselected sidebar row whose inline row control is active.",
+        status: "proposed",
+        owner: "Channel sidebar",
+      },
+      {
+        token: "border-sidebar-row-active",
+        variable: "--border-sidebar-row-active",
+        pointsAt: "accent 8",
+        use: "Inset accent rim framing an unselected sidebar row whose inline row control is active.",
+        status: "proposed",
+        owner: "Channel sidebar",
+      },
+      {
+        token: "border-row-control-active",
+        variable: "--border-row-control-active",
+        pointsAt: "accent 11",
+        use: "High-contrast accent rim separating an active inline row control from its tinted row chassis.",
+        status: "proposed",
+        owner: "Channel sidebar",
+      },
+      {
         token: "affordance-sidebar-hover",
         variable: "--affordance-sidebar-hover",
         pointsAt: "accent 2 light / accent 3 dark",
@@ -1277,7 +1309,7 @@ export const ROLE_GROUPS: RoleGroup[] = [
         token: "--text-navigation-unread",
         variable: "--text-navigation-unread",
         pointsAt: "neutral-navigation-unread light / neutral-12 dark",
-        use: "Unread sidenav labels and notification numerals: neutral-800 and Semibold.",
+        use: "Unread sidenav labels and notification numerals: neutral-800; labels pair it with --type-weight-unread (bold).",
         status: "proposed",
       },
       {
@@ -2095,10 +2127,12 @@ export const TYPE_RAMPS = [
   {
     id: "weight",
     name: "Weight",
-    description: "400 for reading, 500 for labels and structure.",
+    description:
+      "400 for reading, 500 for labels and structure. 700 only for unread navigation labels.",
     steps: [
       { step: 400, job: "reading", value: "400" },
       { step: 500, job: "structure", value: "500" },
+      { step: 700, job: "unread navigation", value: "700" },
     ],
   },
 ];

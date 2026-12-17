@@ -70,6 +70,15 @@ fn native_command_permissions_isolate_webviews() {
     let huddle = WebviewWindowBuilder::new(&app, "huddle", WebviewUrl::default())
         .build()
         .unwrap();
+    // Any webview in the credential form's label family; the handler still
+    // requires the current session's exact label, document and token.
+    let entry = WebviewWindowBuilder::new(
+        &app,
+        "secret-entry-00000000-0000-4000-8000-000000000000",
+        WebviewUrl::default(),
+    )
+    .build()
+    .unwrap();
 
     let application_commands = [
         "federated_identity_snapshot",
@@ -178,6 +187,11 @@ fn native_command_permissions_isolate_webviews() {
         "plugin_reload",
         "plugin_module",
         "plugin_recover",
+        "plugin_host_secret_status",
+        "plugin_host_secret_open_entry",
+        "plugin_host_secret_request_entry",
+        "plugin_host_secret_clear",
+        "plugin_host_secret_reset",
         "plugin_host_run_command",
         "plugin_host_request",
         "plugin_host_post_bytes",
@@ -265,6 +279,8 @@ fn native_command_permissions_isolate_webviews() {
         "terminal_close",
         "terminal_close_owner",
         "update_restart",
+        "update_reserve_restart",
+        "update_release_restart",
         "update_channels",
         "update_channel_check",
         "browser_attach",
@@ -398,6 +414,45 @@ fn native_command_permissions_isolate_webviews() {
             "remote content must not use main grants: {command}"
         );
     }
+    // The credential form's three commands belong to its own webview alone,
+    // and it gets nothing else: no main command, event, opener or window.
+    let entry_commands = [
+        "plugin_host_secret_entry_context",
+        "plugin_host_secret_submit",
+        "plugin_host_secret_cancel",
+    ];
+    for command in entry_commands {
+        assert!(
+            invoke(entry.as_ref(), command, local_origin).is_ok(),
+            "{command}"
+        );
+        assert!(invoke(entry.as_ref(), command, "https://example.org").is_err());
+        for webview in [&main, &huddle, &guest] {
+            assert!(
+                invoke(webview.as_ref(), command, local_origin).is_err(),
+                "{} must not reach {command}",
+                webview.label()
+            );
+        }
+    }
+    for command in application_commands.iter().copied().chain([
+        "plugin:window|close",
+        "plugin:window|create",
+        "plugin:webview|create_webview_window",
+        "plugin:opener|open_url",
+    ]) {
+        assert!(
+            invoke(entry.as_ref(), command, local_origin).is_err(),
+            "the credential form must not reach {command}"
+        );
+    }
+    assert!(invoke_with_body(
+        entry.as_ref(),
+        "plugin:event|listen",
+        local_origin,
+        listen_body.clone()
+    )
+    .is_err());
     for command in ["plugin:window|close", "plugin:window|is_focused"] {
         assert!(
             invoke(main.as_ref(), command, local_origin).is_ok(),
@@ -445,6 +500,7 @@ fn native_command_permissions_isolate_webviews() {
             assert!(invoke(main.as_ref(), &command, "https://example.org").is_err());
             assert!(invoke(guest.as_ref(), &command, local_origin).is_err());
             assert!(invoke(huddle.as_ref(), &command, local_origin).is_err());
+            assert!(invoke(entry.as_ref(), &command, local_origin).is_err());
         }
         assert!(invoke(
             main.as_ref(),

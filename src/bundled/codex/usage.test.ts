@@ -138,6 +138,16 @@ it("titles a thread by its event's content when the turn has no Request line", (
 
 it("keeps only threads Buzz started for this agent", () => {
   const work = record(1000, 1, 0, 1);
+  for (const header of ["", "[Buzz turn context abc, part 1 of 2]\n"]) {
+    const context = message(
+      0,
+      "developer",
+      `<buzz.instructions>${header}You are Sol (pubkey ${agent}).\n</buzz.instructions>`,
+    );
+    expect(
+      rolloutUsage("t", [context, prompt, work].join("\n"), [], sol),
+    ).toBeDefined();
+  }
   // A teammate's thread names the agent only in its team section.
   expect(
     rolloutUsage(

@@ -725,7 +725,6 @@ test("opens a previously offscreen thread image on the first click after a wheel
   await expect(viewer).toBeVisible();
   await expect(viewer).not.toHaveAttribute("data-review-pending");
   await expect(viewer).not.toHaveAttribute("data-review-opening");
-  await page.screenshot({ path: info.outputPath("thread-image-open.png") });
   const close = button(viewer, "Close fullscreen viewer");
   await pointerClick(page, close, center(await box(close)));
   await expect(viewer).toHaveCount(0);
@@ -741,9 +740,6 @@ test("opens a previously offscreen thread image on the first click after a wheel
   await info.attach("thread gallery after closing the viewer", {
     body: JSON.stringify({ point, geometry }),
     contentType: "application/json",
-  });
-  await page.screenshot({
-    path: info.outputPath("thread-gallery-restored.png"),
   });
   await pointerClick(page, hide, center(geometry.control));
   await expect(previews).toHaveCount(0);
@@ -783,23 +779,22 @@ test.describe("a forwarded gallery at the latest message", () => {
     await expect.poll(() => opacity(hide)).toBe(0);
     expect(Math.abs(initial.fromLatest)).toBeLessThanOrEqual(1);
     expectInset(initial.control, initial.tiles[0]);
-    await page.screenshot({ path: info.outputPath("before-wheel.png") });
 
     const trips = [];
-    for (const trip of [1, 2]) {
+    for (const _trip of [1, 2]) {
       const start = await galleryGeometry(hide);
       await wheel(page, -560, history);
       const away = await galleryGeometry(hide);
-      expect(Math.abs(start.scroll - away.scroll - 560)).toBeLessThanOrEqual(1);
+      expect(
+        Math.abs(away.fromLatest - start.fromLatest - 560),
+      ).toBeLessThanOrEqual(1);
       expect(away.tiles[0].top).toBeGreaterThan(away.history.bottom);
-      await page.screenshot({ path: info.outputPath(`away-${trip}.png`) });
 
       await wheel(page, 640, history);
       const returned = await galleryGeometry(hide);
       expect(returned.scroll).toBeGreaterThan(away.scroll);
       expect(Math.abs(returned.fromLatest)).toBeLessThanOrEqual(1);
       await expect.poll(() => opacity(hide)).toBe(0);
-      await page.screenshot({ path: info.outputPath(`returned-${trip}.png`) });
       trips.push({ away, returned });
     }
 
@@ -807,7 +802,6 @@ test.describe("a forwarded gallery at the latest message", () => {
     await page.mouse.move(tile.x, tile.y);
     await expect.poll(() => opacity(hide)).toBe(1);
     const hovered = await galleryGeometry(hide);
-    await page.screenshot({ path: info.outputPath("hovered.png") });
 
     const hidePoint = center(hovered.control);
     await pointerClick(page, hide, hidePoint);
@@ -815,13 +809,11 @@ test.describe("a forwarded gallery at the latest message", () => {
     await expect(show).toHaveAttribute("aria-expanded", "false");
     await settle(page, history);
     const showPoint = center(await box(show));
-    await page.screenshot({ path: info.outputPath("hidden.png") });
     await pointerClick(page, show, showPoint);
     await expect(previews).toHaveCount(4);
     await expect(hide).toHaveAttribute("aria-expanded", "true");
     await settle(page, history);
     const restored = await galleryGeometry(hide);
-    await page.screenshot({ path: info.outputPath("shown.png") });
     await info.attach("wheel geometry and pointer clicks", {
       body: JSON.stringify({
         initial,
@@ -914,7 +906,6 @@ test.describe("a forwarded gallery before later messages", () => {
       Math.abs(initial.tiles[0].top - initial.history.top - 150),
     ).toBeLessThanOrEqual(1);
     for (const tile of initial.tiles) expectInside(tile, initial.history);
-    await page.screenshot({ path: info.outputPath("partial-initial-off.png") });
 
     const activity = await gallery.evaluateHandle((element) => {
       const group = element.parentElement;
@@ -974,7 +965,7 @@ test.describe("a forwarded gallery before later messages", () => {
       expect(Math.abs(movement - delta)).toBeLessThanOrEqual(heightChange + 1);
     };
     const trips = [];
-    for (const trip of [1, 2]) {
+    for (const _trip of [1, 2]) {
       const start = await galleryGeometry(hide);
       await wheel(page, 220, history);
       const turn = await galleryGeometry(hide);
@@ -996,18 +987,12 @@ test.describe("a forwarded gallery before later messages", () => {
       expect(intersection.ratio).toBeGreaterThan(0);
       expect(intersection.ratio).toBeLessThan(1);
       const atTurn = await sample();
-      await page.screenshot({
-        path: info.outputPath(`partial-turn-${trip}.png`),
-      });
 
       await wheel(page, -220, history);
       const returned = await galleryGeometry(hide);
       expectMovement(turn, returned, -220);
       await expect.poll(() => opacity(hide)).toBe(0);
       const atReturn = await sample();
-      await page.screenshot({
-        path: info.outputPath(`partial-return-${trip}-off.png`),
-      });
       trips.push({ start, turn, intersection, returned, atTurn, atReturn });
     }
 
@@ -1020,20 +1005,17 @@ test.describe("a forwarded gallery before later messages", () => {
     const atHover = await sample();
     await activity.evaluate((probe) => probe.disconnect());
     await activity.dispose();
-    await page.screenshot({ path: info.outputPath("partial-return-on.png") });
     const hidePoint = center(hovered.control);
     await pointerClick(page, hide, hidePoint);
     await expect(previews).toHaveCount(0);
     await expect(show).toHaveAttribute("aria-expanded", "false");
     await settle(page, history);
     const showPoint = center(await box(show));
-    await page.screenshot({ path: info.outputPath("partial-hidden.png") });
     await pointerClick(page, show, showPoint);
     await expect(previews).toHaveCount(4);
     await expect(hide).toHaveAttribute("aria-expanded", "true");
     await settle(page, history);
     const restored = await galleryGeometry(hide);
-    await page.screenshot({ path: info.outputPath("partial-shown.png") });
     await info.attach("partial wheel geometry and pointer clicks", {
       body: JSON.stringify({
         initial,
@@ -1132,7 +1114,6 @@ test("keeps Hide reachable after scrolling a forwarded gallery with a short capt
       body: JSON.stringify({ before, after }),
       contentType: "application/json",
     });
-    await page.screenshot({ path: info.outputPath(`scroll-${offset}.png`) });
     expect(after.scroll).toBe(initialScroll + offset);
     expect(after.tiles).toEqual(before.tiles);
     expect(after.control).toEqual(before.control);
@@ -1223,9 +1204,6 @@ for (const imagesOnly of [true, false]) {
         await settle(page, history);
       }
       const before = await galleryGeometry(hide);
-      await page.screenshot({
-        path: info.outputPath(`${width}-pointer-off.png`),
-      });
       const first = center(before.tiles[0]);
       await page.mouse.move(first.x, first.y);
       await expect.poll(() => opacity(hide)).toBe(1);
@@ -1233,9 +1211,6 @@ for (const imagesOnly of [true, false]) {
       await info.attach(`${width} geometry`, {
         body: JSON.stringify({ sidebar, before, after }),
         contentType: "application/json",
-      });
-      await page.screenshot({
-        path: info.outputPath(`${width}-pointer-on.png`),
       });
       expect(after.tiles).toEqual(before.tiles);
       expect(after.scroll).toBe(before.scroll);
@@ -1295,9 +1270,6 @@ for (const imagesOnly of [true, false]) {
       expectInside(folded.caret, folded.control);
       expect(folded.partsReceiveInput).toBe(true);
       const showPoint = center(folded.control);
-      await page.screenshot({
-        path: info.outputPath(`${width}-collapsed.png`),
-      });
       await pointerClick(page, show, showPoint);
       await expect(hide).toHaveAttribute("aria-expanded", "true");
       await expect(previews).toHaveCount(4);
@@ -1525,16 +1497,11 @@ for (const expanded of [false, true]) {
         }),
         mediaPreview,
       );
-    for (const offset of [79, 72]) {
-      if (offset === 79) await page.mouse.move(10, 65);
+    for (const offset of [93, 86]) {
+      if (offset === 93) await page.mouse.move(10, 65);
       await scrollFromLatest(page, history, offset);
-      await expect.poll(() => opacity(hide)).toBe(offset === 79 ? 0 : 1);
+      await expect.poll(() => opacity(hide)).toBe(offset === 93 ? 0 : 1);
       const before = await geometry();
-      if (offset === 79) {
-        await page.screenshot({
-          path: info.outputPath("crowded-pointer-off.png"),
-        });
-      }
       const tile = center(await box(previews.first()));
       await page.mouse.move(tile.x, tile.y);
       await expect.poll(() => opacity(hide)).toBe(1);
@@ -1562,20 +1529,16 @@ for (const expanded of [false, true]) {
         body: JSON.stringify({ before, after, tile, disclosure, point, words }),
         contentType: "application/json",
       });
-      await page.screenshot({ path: info.outputPath(`crowded-${offset}.png`) });
       expect(after).toEqual(before);
       expect(disclosure.top).toBeGreaterThanOrEqual(after.clip.top);
       expect(disclosure.bottom).toBeLessThanOrEqual(
         (await box(previews.first())).top,
       );
       expect(words.every(Boolean)).toBe(true);
-      if (offset === 72) {
+      if (offset === 86) {
         await pointerClick(page, hide, point);
         await expect(previews).toHaveCount(0);
         await alignForPointer(page, history, show);
-        await page.screenshot({
-          path: info.outputPath("crowded-collapsed.png"),
-        });
         await pointerClick(page, show, center(await box(show)));
         await expect(previews).toHaveCount(4);
       }
@@ -1601,7 +1564,7 @@ for (const expanded of [false, true]) {
     await expect(expand).toHaveAttribute("aria-expanded", "false");
     await expect(previews).toHaveCount(4);
 
-    await scrollFromLatest(page, history, 79);
+    await scrollFromLatest(page, history, 93);
     const tile = center(await box(previews.first()));
     await page.mouse.move(tile.x, tile.y);
     await page.mouse.click(tile.x, tile.y, { button: "right" });
@@ -1636,9 +1599,6 @@ for (const expanded of [false, true]) {
     await page.keyboard.press("Tab");
     await expect(hide).toBeFocused();
     await expect.poll(() => opacity(hide)).toBe(1);
-    await page.screenshot({
-      path: info.outputPath("crowded-keyboard-focus.png"),
-    });
     await page.keyboard.press("Enter");
     await expect(show).toBeFocused();
     await expect(previews).toHaveCount(0);
@@ -1661,7 +1621,7 @@ test.describe("without hover", () => {
   }) => {
     const { history, card, previews } = await openCrowdedForward(page, app);
     const hide = button(card, "Hide 4 photos and videos");
-    await scrollFromLatest(page, history, 79);
+    await scrollFromLatest(page, history, 93);
     await expect.poll(() => opacity(hide)).toBe(1);
     const point = center(await box(hide));
     await page.touchscreen.tap(point.x, point.y);

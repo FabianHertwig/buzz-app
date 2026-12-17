@@ -39,7 +39,6 @@ test("a draft's link previews share one row and never push the input or Send out
   await expect(cards.last()).toBeInViewport({ ratio: 1 });
   expect(await inView(composer)).toBe(true);
   expect(await inView(send)).toBe(true);
-  await page.screenshot({ path: test.info().outputPath("row.png") });
 });
 
 test("removing a draft labeled link's preview keeps its label", async ({

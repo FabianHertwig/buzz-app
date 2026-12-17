@@ -51,7 +51,7 @@ test("channel menu mute/read persist without selecting the row; failed mute rema
   // This fixture's legacy "beta" id cannot carry lifecycle commands, so the
   // menu offers none beside the others.
   await expect(menu.getByRole("menuitem")).toHaveText([
-    "Move to…",
+    "Move to",
     "Mute",
     "Mark as read",
     "Copy link",
@@ -277,7 +277,7 @@ test("channel menu mute/read persist without selecting the row; failed mute rema
   // Solo is always available; attention and lifecycle actions remain divider-free.
   await beta.click({ button: "right" });
   await expect(menu.getByRole("menuitem")).toHaveText([
-    "Move to…",
+    "Move to",
     "Mute",
     "Mark as unread",
     "Copy link",
@@ -361,7 +361,7 @@ async function captureActions(page, menu, path) {
 test("muted bell stays visible while pressing an unselected channel", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await open(page, app);
   const sidebar = page.getByRole("navigation", { name: "Subscribed channels" });
   const beta = sidebar.locator('[data-channel-id="beta"]');
@@ -390,9 +390,6 @@ test("muted bell stays visible while pressing an unselected channel", async ({
       await expect(beta).not.toHaveAttribute("aria-current", "page");
       await expect(bell).toBeVisible();
       const pressed = await settledColor();
-      await sidebar.screenshot({
-        path: testInfo.outputPath(`${mode}-pressed.png`),
-      });
       expect(pressed, `${mode} pressed icon color`).toBe(before);
     } finally {
       await page.mouse.up();
