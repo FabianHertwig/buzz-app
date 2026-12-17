@@ -175,6 +175,53 @@ function fixture(recentCount = 0) {
   return { session, navigation, assign };
 }
 
+it("reattaches on entry but leaves earlier Ask history in view after paging", async () => {
+  const { session, navigation } = fixture();
+  const latest = session.channels.window("second-chat");
+  const older = {
+    ...latest,
+    rows: latest.rows.map((row) => ({
+      ...row,
+      id: "earlier",
+      content: "An earlier answer",
+    })),
+    hasNewer: true,
+    hasMore: false,
+  };
+  let history: typeof latest = older;
+  const listeners = new Set<() => void>();
+  const update = (next: typeof history) => {
+    history = next;
+    for (const listener of listeners) listener();
+  };
+  const attach = vi.fn(() =>
+    update({ ...latest, hasNewer: false, hasMore: true }),
+  );
+  Object.assign(session.channels, {
+    window: () => history,
+    subscribeWindow: (_id: string, listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    attach,
+    loadOlder: () => update(older),
+  });
+  const user = userEvent.setup();
+  render(<AgentAsk session={session} navigation={navigation} />);
+  await user.click(screen.getByRole("button", { name: "Ask an agent" }));
+  await user.click(
+    screen.getByRole("button", { name: "Choose agent. Selected: First agent" }),
+  );
+  await user.click(screen.getByRole("button", { name: "Second agent" }));
+  await user.click(screen.getByRole("button", { name: "Second chat" }));
+  expect(attach).toHaveBeenCalledWith("second-chat");
+  await user.click(
+    screen.getByRole("button", { name: "Load earlier messages" }),
+  );
+  expect(attach).toHaveBeenCalledOnce();
+  expect(await screen.findByText("An earlier answer")).toBeVisible();
+});
+
 it("shows a rejected Ask message and retries the original signed message", async () => {
   const { session, navigation } = fixture();
   const viewer = keypair(),
