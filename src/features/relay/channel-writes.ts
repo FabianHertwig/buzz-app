@@ -637,15 +637,16 @@ export function createChannelWrites(
       )
         outsiders.add(id);
       // The relay makes the viewer owner when it removes the channel's last
-      // owner, if the viewer is a member or admin; never under NIP-MA. The
-      // roster's roles are hints, enough for saying so.
+      // owner, if the viewer is a member or admin; never in a channel whose
+      // roster a NIP-MA authority signs. The roster's roles are hints, enough
+      // for saying so.
       const role = (key?: string) =>
         roster.tags.find(([name, value]) => name === "p" && value === key)?.[3];
       const owners = roster.tags.filter(
         (tag) => tag[0] === "p" && tag[3] === "owner",
       );
       if (
-        !membershipAuthority &&
+        roster.pubkey === relayAuthor &&
         owners.length === 1 &&
         role(pubkey) === "owner" &&
         ["member", "admin"].includes(role(viewer) ?? "")

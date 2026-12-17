@@ -65,23 +65,26 @@ export function AgentDelete({
   const unreachable = memberships.filter(
     (membership) => membership.deleting && !membership.connected,
   );
-  // Channels whose last owner it is, where Delete makes the person owner.
-  const [promotions, setPromotions] = useState(0);
+  // Channels whose last owner it is, where Delete makes the person owner:
+  // checked on each open, before Delete can be confirmed.
+  const [promotions, setPromotions] = useState<
+    Awaited<ReturnType<Agents["promotions"]>> | "checking"
+  >("checking");
   useEffect(() => {
     if (!confirming || agent.place !== "here") return;
     let current = true;
+    setPromotions("checking");
     agents.promotions(agent.pubkey).then(
-      (count) => current && setPromotions(count),
-      // Only a hint: Delete reads the rosters again.
-      () => undefined,
+      (result) => current && setPromotions(result),
+      () => current && setPromotions({ count: 0, complete: false }),
     );
     return () => {
       current = false;
     };
   }, [agents, agent.pubkey, agent.place, confirming]);
-  // A Delete that started but couldn't finish here can still give up.
-  const abandonable =
-    !!error && memberships.some((membership) => membership.deleting);
+  const checking = agent.place === "here" && promotions === "checking";
+  // Any failed Delete can still give up here.
+  const abandonable = !!error && agent.place === "here";
   const remove = async () => {
     setRemoving(true);
     setError("");
@@ -132,16 +135,11 @@ export function AgentDelete({
       setRemoving(false);
     }
   };
-  // Its own key's row goes last: its last key goes with it.
   const removeAnyway = async () => {
     setRemoving(true);
     setError("");
     try {
-      for (const membership of [...memberships].sort(
-        (a, b) =>
-          Number(a.key === agent.pubkey) - Number(b.key === agent.pubkey),
-      ))
-        if (membership.deleting) await agents.forget(membership.key);
+      await agents.removeFromDevice(agent.pubkey);
       setConfirming(false);
       onRemoved();
     } catch (reason) {
@@ -149,10 +147,10 @@ export function AgentDelete({
       setRemoving(false);
     }
   };
-  const promoted =
-    promotions > 0
-      ? ` You'll become the owner of ${promotions === 1 ? "1 channel" : `${promotions} channels`} it owns.`
-      : "";
+  const known = typeof promotions === "object" ? promotions : undefined;
+  const promoted = known?.count
+    ? ` You'll become the owner of ${known.count === 1 ? "1 channel" : `${known.count} channels`} it owns.`
+    : "";
   return (
     <>
       {trigger ? (
@@ -197,7 +195,7 @@ export function AgentDelete({
             </Button>
             <Button
               variant="destructive"
-              loading={removing}
+              loading={removing || checking}
               disabled={dropping}
               onClick={() => void remove()}
             >
@@ -206,7 +204,11 @@ export function AgentDelete({
           </>
         }
       >
-        {several || alert || unreachable.length || forgot ? (
+        {several ||
+        alert ||
+        unreachable.length ||
+        forgot ||
+        known?.complete === false ? (
           <div className="flex flex-col gap-3">
             {several && (
               <ul
@@ -238,6 +240,12 @@ export function AgentDelete({
                   </li>
                 ))}
               </ul>
+            )}
+            {known?.complete === false && (
+              <p className="m-0 text-body-sm text-secondary">
+                Buzz couldn't check every channel, so you may also become the
+                owner of channels it owns.
+              </p>
             )}
             {alert ? (
               <p role="alert" className="m-0 text-body-sm text-danger">

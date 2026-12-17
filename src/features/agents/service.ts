@@ -460,6 +460,8 @@ const serializable = (value: unknown) => {
 };
 /** Bounds one cleanup attempt, whose relay steps otherwise wait on the outbox. */
 const CLEANUP_TIMEOUT_MS = 60_000;
+/** Delete's confirmation waits this long for its owner-promotion count. */
+const PROMOTIONS_TIMEOUT_MS = 10_000;
 /** How long this device's own relay attention writes show before a set
  * from the relay must show them. */
 const WRITTEN_MS = 60_000;
@@ -7144,20 +7146,49 @@ export class AgentsService extends Service implements Agents {
     }));
   }
   /** How many channels Delete would make the owner the owner of, from the
-   * rosters Delete reads in each connected community. */
+   * rosters Delete reads in each connected community; `complete` is false
+   * when a community couldn't be checked. */
   async promotions(pubkey: string) {
     let count = 0;
+    let complete = true;
     for (const member of this.liveRows(pubkey)) {
       const session = this.bindingOf(member)?.session;
-      if (!session) continue;
-      const { channels } = await session.channelWrites.memberChannels(
-        pubkey,
-        AbortSignal.timeout(CLEANUP_TIMEOUT_MS),
-        [],
-      );
-      count += channels.filter((channel) => channel.viewerPromoted).length;
+      if (!session) {
+        complete = false;
+        continue;
+      }
+      try {
+        const { channels, unchecked } =
+          await session.channelWrites.memberChannels(
+            pubkey,
+            AbortSignal.timeout(PROMOTIONS_TIMEOUT_MS),
+            [],
+          );
+        count += channels.filter((channel) => channel.viewerPromoted).length;
+        if (unchecked.length) complete = false;
+      } catch {
+        complete = false;
+      }
     }
-    return count;
+    return { count, complete };
+  }
+  /** Deletes the agent from this device without leaving its communities,
+   * for a Delete that couldn't finish: every row is marked first, then each
+   * is forgotten under its lock, the community shown last so a failure
+   * leaves it listed here to try again. Contacts no community. */
+  async removeFromDevice(pubkey: string) {
+    const native = this.native;
+    if (!native || !this.liveRows(pubkey).length)
+      throw new Error("No such agent on this device");
+    await native.beginDelete(pubkey);
+    await this.refresh();
+    const shown = this.selectedOrigin();
+    const rows = this.liveRows(pubkey);
+    const here = rows.filter((row) => originOf(row.relay) === shown);
+    for (const row of [...rows.filter((row) => !here.includes(row)), ...here])
+      await this.forget(row.key);
+    if (this.liveRows(pubkey).length)
+      throw new Error("It is still on this device. Try again.");
   }
   async forget(key: AgentKey) {
     const native = this.native;

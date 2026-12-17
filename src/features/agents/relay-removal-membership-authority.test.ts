@@ -464,3 +464,39 @@ it("doesn't dismiss a receipt from a roster the writer's read never asked for wh
   ).rejects.toThrow(/Could not refresh channel membership/);
   expect(listing).toBe(false);
 });
+
+it("counts the viewer's promotion in an ordinary channel on a NIP-MA relay, never in an externally managed one", async () => {
+  const ordinary = "88888888-8888-4888-8888-888888888888";
+  const roles = [
+    ["p", agent.pubkey, "", "owner"],
+    ["p", viewer.pubkey, "", "member"],
+  ];
+  const held = [
+    metadata(relay, ordinary, "ordinary", 1_700_000_050, [["t", "stream"]]),
+    signed(relay, {
+      kind: 39002,
+      content: "",
+      created_at: 1_700_000_100,
+      tags: [["d", ordinary], ...roles],
+    }),
+    channel(),
+    signed(authority, {
+      kind: 39002,
+      content: "",
+      created_at: 1_700_000_100,
+      tags: [["d", id], ["t", "stream"], ["P", authority.pubkey], ...roles],
+    }),
+  ];
+  const h = await open(() => held, true);
+  const { channels } = await h.session.channelWrites.memberChannels(
+    agent.pubkey,
+    new AbortController().signal,
+    [],
+  );
+  expect(
+    channels.map(({ id, viewerPromoted }) => [id, viewerPromoted]).sort(),
+  ).toEqual([
+    [id, false],
+    [ordinary, true],
+  ]);
+});
