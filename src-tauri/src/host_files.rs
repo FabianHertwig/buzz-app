@@ -1240,23 +1240,27 @@ pub(crate) struct Exact<'a> {
 const EXACT_CHANGED: &str = "Managed file changed";
 
 /// Opens the held root's entry `name` while it is still `exact`. On Windows
-/// the handle shares only reads, which keeps new data writers and deleters
-/// out while it is hashed; attribute-only handles, duplicates and mappings
-/// are not excluded, so removal is proved by absence after disposition.
+/// only a handle opened `for_removal` carries `DELETE` (Unix unlink authority
+/// comes from the directory, not the handle), and the handle shares only
+/// reads, which keeps new data writers and deleters out while it is read;
+/// attribute-only handles, duplicates and mappings are not excluded, so
+/// removal is proved by absence after disposition.
 pub(crate) fn open_exact(
     root: &std::fs::File,
     name: &str,
     exact: &Exact<'_>,
+    #[cfg_attr(unix, allow(unused_variables))] for_removal: bool,
 ) -> Result<std::fs::File, String> {
     #[cfg(windows)]
     let file = {
         use windows_sys::Win32::Storage::FileSystem::{
             DELETE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, READ_CONTROL,
         };
+        let delete = if for_removal { DELETE } else { 0 };
         windows_child(
             root,
             name,
-            FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | delete,
             FILE_SHARE_READ,
         )?
     };
@@ -1314,7 +1318,7 @@ fn remove_exact(
         Ok(())
     };
     current()?;
-    let file = open_exact(root, name, exact)?;
+    let file = open_exact(root, name, exact, true)?;
     verified();
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 64 * 1024];

@@ -674,7 +674,7 @@ fn anchored_read(source: &Source) -> Result<Vec<u8>, String> {
         hash: &source.hash,
         private: true,
     };
-    let file = super::open_exact(root, &source.child, &exact).map_err(|_| UNAVAILABLE)?;
+    let file = super::open_exact(root, &source.child, &exact, false).map_err(|_| UNAVAILABLE)?;
     let mut bytes = Vec::with_capacity(usize::try_from(source.size).map_err(|_| UNAVAILABLE)?);
     (&file)
         .take(source.size + 1)
