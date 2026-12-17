@@ -191,11 +191,14 @@ it("labels a message's mark with its earliest pending due time", () => {
     ...(notBefore !== undefined ? { notBefore } : {}),
     target,
   });
-  const markup = (reminders: unknown[]) => {
+  const markup = (
+    reminders: unknown[],
+    delivery?: ChannelMessage["delivery"],
+  ) => {
     const state = { status: "ready", hydrated: true, reminders };
     return renderToStaticMarkup(
       createElement(Marker, {
-        message: { id: target.eventId } as ChannelMessage,
+        message: { id: target.eventId, delivery } as ChannelMessage,
         session: {
           reminders: { subscribe: () => () => {}, snapshot: () => state },
         } as unknown as RelaySession,
@@ -219,6 +222,14 @@ it("labels a message's mark with its earliest pending due time", () => {
     'aria-label="Saved"',
   );
   expect(markup([reminder("done", "done", 2_000_000_000)])).toBe("");
+  // The alarm follows Remind me's delivery gate; the save itself still shows.
+  const dated = [reminder("sooner", "pending", 2_000_000_000)];
+  for (const delivery of ["accepted", "seen"] as const) {
+    expect(markup(dated, delivery)).toContain(`aria-label="${label}"`);
+  }
+  for (const delivery of ["sending", "unknown", "failed"] as const) {
+    expect(markup(dated, delivery)).toContain('aria-label="Saved"');
+  }
 });
 
 it("notifies a reminder from slow history even after a live update moved the clock", async () => {
