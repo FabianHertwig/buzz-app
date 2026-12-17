@@ -461,3 +461,60 @@ it("readies the channel list while the group read is held, keeps held groups, an
     owner.dispose();
   }
 });
+
+it("keeps a failed channel list's error when the group scan it didn't wait for comes back", async () => {
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const owner = createRelaySession({
+    ...wire.transport,
+    channelIdentity: true,
+    groups: true,
+  });
+  const channels = owner.session.channels;
+  const group = "66666666-6666-4666-8666-666666666666";
+  const groupRoster = signed(relay, {
+    kind: 39002,
+    content: "",
+    tags: [
+      ["d", group],
+      ["t", "group"],
+      ["p", viewer.pubkey, "", "member"],
+    ],
+  });
+  const groupMetadata = metadata(relay, group, "Release captains", undefined, [
+    ["public"],
+    ["restricted"],
+    ["admin_adds"],
+    ["t", "group"],
+  ]);
+  try {
+    channels.ensureList();
+    const { systemRead, groupRead } = await optInReads(wire);
+    const held = [groupRead];
+    systemRead.respond([]);
+    await vi.waitFor(() => expect(wire.pending).toHaveLength(1));
+    wire.next().respond([roster(relay, other, [viewer.pubkey])]);
+    // The pass's channel metadata read fails while the group read is out.
+    await vi.waitFor(() => {
+      for (const request of wire.pending.splice(0))
+        if (request.filters[0]?.["#t"]?.[0] === "group") held.push(request);
+        else request.fail(new Error("Metadata read failed"));
+      expect(channels.list().status).toBe("error");
+    });
+    const error = channels.list().error;
+    for (const request of held)
+      if (!request.signal?.aborted) request.respond([groupRoster]);
+    // The group's own lookup reads it; the list keeps its error.
+    await vi.waitFor(() => {
+      for (const request of wire.pending.splice(0))
+        request.respond(
+          request.filters[0]?.["#t"]?.[0] === "group"
+            ? [groupRoster]
+            : [groupRoster, groupMetadata],
+        );
+      expect(channels.get?.(group)).toMatchObject({ channelType: "group" });
+    });
+    expect(channels.list()).toMatchObject({ status: "error", error });
+  } finally {
+    owner.dispose();
+  }
+});

@@ -3735,7 +3735,9 @@ export function createChannelStore(
           }
           if (!Array.isArray(groups) || !groups.length) return;
           const found: readonly RelayEvent[] = groups;
-          applyDiscovery(found, { follow: "retry" });
+          // Like an exact lookup, a late group scan never decides the list's
+          // status: it can't repair a pass that failed after it started.
+          applyDiscovery(found, { follow: "retry", exact: true });
           const lateIds = [
             ...new Set(found.flatMap((event) => tag(event, "d") ?? [])),
           ];
