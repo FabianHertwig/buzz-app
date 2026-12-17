@@ -1,14 +1,22 @@
+import { rememberFirstAgent } from "../../features/agents/first-creation";
+import { useFirstAgentIntroduction } from "../../features/agents/FirstAgentWelcome";
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
+import { Context } from "@deepseek-ai/cordis";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useSyncExternalStore } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 import { afterEach, expect, it, vi } from "vitest";
+import type { AgentChoicesSnapshot } from "../../features/agents/choices";
 import { readyAgentChoices } from "../../features/agents/test-fakes";
 import type { Agents } from "../../features/agents/service";
 import { createNavigationController } from "../../features/navigation/controller";
 import { createMemoryHistory } from "../../features/navigation/history";
-import type { PageNavigation } from "../../features/navigation/service";
+import {
+  provideNavigation,
+  type PageNavigation,
+} from "../../features/navigation/service";
+import type { OpenTarget } from "../../features/navigation/targets";
 import type { RelayData } from "../../features/relay/service";
 import { createRelaySession } from "../../features/relay/session";
 import {
@@ -24,11 +32,12 @@ import {
 } from "../../features/solo/default-agent";
 import { PinnedBestie } from "./PinnedBestie";
 
-const disposals: (() => void)[] = [];
-afterEach(() => {
+const disposals: (() => void | Promise<void>)[] = [];
+afterEach(async () => {
   cleanup();
-  for (const dispose of disposals.splice(0)) dispose();
+  for (const dispose of disposals.splice(0).reverse()) await dispose();
   localStorage.clear();
+  window.history.replaceState(null, "", "/");
 });
 const pollen = "b".repeat(64),
   fizz = "c".repeat(64);
@@ -39,11 +48,23 @@ const page = {
   pluginId: "buzz.bestie",
   pageId: "bestie",
 } as const;
+const agentsSnapshot = { status: "ready", agents: [] };
+const agentTypes: readonly never[] = [];
+const fakeAgents = {
+  snapshot: () => agentsSnapshot,
+  types: () => agentTypes,
+  subscribe: () => () => {},
+  find: () => undefined,
+} as unknown as Agents;
 
 async function fixture({
   existing = true,
   failedDiscovery = false,
   badRoster = false,
+  archived = false,
+  archivesStatus = "ready" as AgentChoicesSnapshot["archives"]["status"],
+  relayHidden = [] as readonly string[],
+  initialTarget = page as OpenTarget,
 } = {}) {
   const viewer = keypair(),
     authority = keypair();
@@ -84,20 +105,37 @@ async function fixture({
     expect(owner.session.channels.list().status).toBe("ready"),
   );
   const choices = readyAgentChoices([{ pubkey: pollen, name: "Pollen" }]);
-  const choiceState = failedDiscovery
-    ? {
-        ...choices,
-        selectable: [],
-        complete: false,
-        status: "error" as const,
-        error: "Discovery unavailable",
-      }
-    : choices;
+  let choiceState: AgentChoicesSnapshot = {
+    ...choices,
+    selectable: failedDiscovery || archived ? [] : choices.selectable,
+    complete: !failedDiscovery,
+    status: failedDiscovery ? "error" : "ready",
+    ...(failedDiscovery ? { error: "Discovery unavailable" } : {}),
+    archives: {
+      status: archivesStatus,
+      archived: archived ? [pollen] : [],
+    },
+  };
+  const choiceListeners = new Set<() => void>();
+  const lifecycleSnapshot = {
+    status: "ready" as const,
+    hidden: relayHidden,
+  };
   const session = {
     ...owner.session,
+    channelLifecycle: relayHidden.length
+      ? {
+          ...owner.session.channelLifecycle,
+          snapshot: () => lifecycleSnapshot,
+          subscribe: () => () => {},
+        }
+      : owner.session.channelLifecycle,
     agentChoices: {
       snapshot: () => choiceState,
-      subscribe: () => () => {},
+      subscribe(listener: () => void) {
+        choiceListeners.add(listener);
+        return () => choiceListeners.delete(listener);
+      },
       retain: () => () => {},
       ensure() {},
       refresh: vi.fn(),
@@ -117,7 +155,9 @@ async function fixture({
     snapshot: () => snapshot,
     subscribe: () => () => {},
   } as unknown as RelayData;
-  const controller = createNavigationController(createMemoryHistory(page));
+  const controller = createNavigationController(
+    createMemoryHistory(initialTarget),
+  );
   disposals.push(controller.dispose);
   const navigator = controller.navigation;
   function Harness() {
@@ -126,22 +166,28 @@ async function fixture({
       navigator.snapshot,
     );
     const saved = useSavedAgent(session, scope);
-    const navigation = {
-      entryId: entry.id,
-      openingId: entry.id,
-      target: entry.target,
-      signal: attempt.signal,
-      resolve: (target) => controller.resolve(attempt, target),
-    } as PageNavigation;
+    const navigation = useMemo(
+      () =>
+        ({
+          entryId: entry.id,
+          openingId: attempt.id,
+          target: entry.target,
+          signal: attempt.signal,
+          resolve: (target) => controller.resolve(attempt, target),
+          complete: (result) => controller.complete(attempt, result),
+          passThrough: (passes) => controller.passThrough(entry.id, passes),
+        }) as PageNavigation,
+      [attempt, entry],
+    );
     return (
       <>
         <output aria-label="Saved Bestie">{saved}</output>
-        {entry.target.kind === "page" && (
+        {entry.target.kind === "page" && entry.target.pageId === "bestie" && (
           <PinnedBestie
             relay={relay}
             navigator={navigator}
             navigation={navigation}
-            agents={{} as Agents}
+            agents={fakeAgents}
           />
         )}
       </>
@@ -150,15 +196,22 @@ async function fixture({
   return {
     open,
     navigator,
+    controller,
+    relay,
     session,
     scope,
+    viewer: viewer.pubkey,
+    updateChoices(patch: Partial<AgentChoicesSnapshot>, notify = true) {
+      choiceState = { ...choiceState, ...patch };
+      if (notify) for (const listener of choiceListeners) listener();
+    },
     mount: () => render(<Harness />),
     withoutVisit: () =>
       render(
         <PinnedBestie
           relay={relay}
           navigator={navigator}
-          agents={{} as Agents}
+          agents={fakeAgents}
         />,
       ),
   };
@@ -240,3 +293,198 @@ it("waits for the shell's saved destination before opening the default DM", asyn
   expect(f.navigator.snapshot().entry.target).toEqual(page);
   expect(f.open).not.toHaveBeenCalled();
 });
+
+it("waits for archive evidence before leaving a saved page with a warm DM", async () => {
+  const f = await fixture();
+  f.updateChoices({ archives: { status: "loading", archived: [] } });
+  f.mount();
+  expect(f.navigator.snapshot().entry.target).toEqual(page);
+  act(() =>
+    f.updateChoices({
+      archives: { status: "ready", archived: [pollen] },
+      selectable: [],
+      complete: false,
+      status: "error",
+      error: "Partial discovery",
+    }),
+  );
+  expect(await screen.findByText("Partial discovery")).toBeVisible();
+  expect(f.navigator.snapshot().entry.target).toEqual(page);
+  expect(f.open).not.toHaveBeenCalled();
+});
+
+it("checks agent eligibility again on retry before opening a DM", async () => {
+  const f = await fixture({ existing: false });
+  f.open.mockRejectedValueOnce(new Error("Temporary failure"));
+  f.mount();
+  await screen.findByRole("alert");
+  // The source has changed before the next subscription notification.
+  f.updateChoices({ selectable: [] }, false);
+  await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    /no longer available/,
+  );
+  expect(f.open).toHaveBeenCalledOnce();
+});
+
+it("claims the first-agent welcome only in the verified one-to-one DM", async () => {
+  const f = await fixture();
+  rememberFirstAgent(f.scope, {
+    pubkey: pollen,
+    relay: "wss://test.example",
+    owner: f.viewer,
+  });
+  const list = f.session.channels.list();
+  const original = list.channels.find((c) => c.id === dm);
+  if (!original || !f.session.viewer) throw new Error("Missing DM or viewer");
+  const group = {
+    ...original,
+    id: "group",
+    members: [...(original.members ?? []), fizz],
+  };
+  const human = {
+    ...original,
+    id: "human",
+    members: [f.session.viewer, fizz],
+  };
+  const snapshot = { ...list, channels: [group, human, original] };
+  const session = {
+    ...f.session,
+    channels: { ...f.session.channels, list: () => snapshot },
+  };
+  function Intro({ id }: { id: string }) {
+    return useFirstAgentIntroduction(session, f.scope, id);
+  }
+  const view = render(<Intro id="group" />);
+  expect(screen.queryByRole("article")).toBeNull();
+  view.rerender(<Intro id="human" />);
+  expect(screen.queryByRole("article")).toBeNull();
+  view.rerender(<Intro id={dm} />);
+  expect(
+    await screen.findByRole("article", { name: "Welcome to Buzz" }),
+  ).toBeVisible();
+});
+
+it.each(["local", "relay"] as const)(
+  "unhides a previously %s-hidden Bestie DM through directMessages.open before resolving",
+  async (source) => {
+    const f = await fixture({
+      existing: true,
+      relayHidden: source === "relay" ? [dm] : [],
+    });
+    if (source === "local") writeView(f.scope, "hidden-dms", [{ id: dm }]);
+    const opened: string[] = [];
+    disposals.push(
+      f.session.directMessages.subscribeOpened((id) => opened.push(id)),
+    );
+    f.mount();
+    await waitFor(() =>
+      expect(f.navigator.snapshot().entry.target).toMatchObject({
+        kind: "conversation",
+        channelId: dm,
+      }),
+    );
+    expect(f.open).toHaveBeenCalledWith(
+      [pollen],
+      expect.any(AbortSignal),
+      undefined,
+    );
+    expect(opened).toEqual([dm]);
+  },
+);
+
+it("preserves Back through the recovery chooser when leaving for Agents", async () => {
+  const alpha = {
+    version: 1,
+    kind: "conversation",
+    scope: { viewer: "a".repeat(64), communityOrigin: "https://test.example" },
+    channelId: "alpha",
+  } as const;
+  const agentsPage = {
+    version: 1,
+    kind: "page",
+    pluginId: "buzz.agents",
+    pageId: "agents",
+  } as const;
+  const f = await fixture({
+    existing: true,
+    archived: true,
+    initialTarget: alpha,
+  });
+  f.mount();
+  act(() => {
+    void f.navigator.open(page);
+  });
+  expect(
+    await screen.findByRole("heading", { name: "Pollen is no longer here" }),
+  ).toBeVisible();
+  await waitFor(() => expect(f.navigator.snapshot().status).toBe("opened"));
+  act(() => {
+    void f.navigator.open(agentsPage);
+  });
+  expect(f.navigator.snapshot().entry.target).toEqual(agentsPage);
+  act(() => {
+    f.navigator.back();
+  });
+  expect(f.navigator.snapshot().entry.target).toEqual(page);
+});
+
+it.each(["settings", "join"] as const)(
+  "preserves a covering %s dialog over delayed DM resolution and resumes on close",
+  async (overlay) => {
+    const f = await fixture({ existing: true, archivesStatus: "loading" });
+    const ctx = new Context();
+    disposals.push(() => ctx.fiber.dispose());
+    const host = provideNavigation(ctx);
+    host.attach();
+    void host.navigation.open(page);
+    const attempt = host.navigation.snapshot().attempt;
+    const presentation = host.request(
+      attempt,
+      { valid: () => true, subscribe: () => () => {} },
+      true,
+    );
+    render(
+      <PinnedBestie
+        relay={f.relay}
+        navigator={host.navigation}
+        navigation={presentation.request}
+        agents={fakeAgents}
+      />,
+    );
+    const cover: OpenTarget =
+      overlay === "settings"
+        ? { version: 1, kind: "settings", section: "appearance" }
+        : {
+            ...page,
+            join: { viewer: f.viewer, visit: "v1" },
+          };
+    act(() => {
+      void host.navigation.open(cover);
+    });
+    expect(host.navigation.snapshot().entry.target).toEqual(cover);
+    act(() => {
+      f.updateChoices({ archives: { status: "ready", archived: [] } });
+    });
+    await act(async () => {});
+    // Overlay stays open instead of being dismissed by a fallback navigator.open().
+    expect(host.navigation.snapshot().entry.target).toEqual(cover);
+    act(() => {
+      host.navigation.back();
+    });
+    await waitFor(() =>
+      expect(host.navigation.snapshot().entry.id).toBe(attempt.entry.id),
+    );
+    act(() => {
+      expect(presentation.resume(host.navigation.snapshot().attempt)).toBe(
+        true,
+      );
+    });
+    expect(host.navigation.snapshot().entry.target).toEqual({
+      version: 1,
+      kind: "conversation",
+      scope: { viewer: f.viewer, communityOrigin: "https://test.example" },
+      channelId: dm,
+    });
+  },
+);

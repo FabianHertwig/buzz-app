@@ -16,7 +16,7 @@ import { ChoiceRow } from "../../shared/design-system/ui/ChoiceRow";
 import { Combobox } from "../../shared/design-system/ui/Combobox";
 import { AgentCreateDialog } from "../agents/AgentCreateDialog";
 import { RemoteBestieConfirm, remoteAgent } from "../agents/BestieChoice";
-import { rememberFirstAgent } from "./FirstAgentWelcome";
+import { rememberFirstAgent } from "../../features/agents/first-creation";
 import { EmptyBestieAvatar } from "./EmptyBestieAvatar";
 
 const message = (reason: unknown) =>
@@ -284,7 +284,7 @@ export function BestieChooser({
           community={community}
           onClose={() => setCreating(false)}
           onCreated={(agent) => {
-            if (firstCreation) rememberFirstAgent(scope, agent.pubkey);
+            if (firstCreation) rememberFirstAgent(scope, agent);
             setCreating(false);
             setCreated(agent.pubkey);
             setRefreshing(true);

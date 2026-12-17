@@ -519,12 +519,18 @@ it("lists global pages in the Messages sidebar and keeps the conversation mounte
   const pages = [
     { id: "channels", pluginId: "buzz.channels", title: "Channels" },
     { id: "reminders", pluginId: "buzz.reminders", title: "Reminders" },
-    { id: "bestie", pluginId: "buzz.bestie", title: "Bestie" },
+    {
+      id: "bestie",
+      pluginId: "buzz.bestie",
+      title: "Bestie",
+      primary: false,
+      conversationNavigation: true,
+    },
   ].map((page) => ({
     ...page,
     key: `${page.pluginId}/${page.id}`,
     revision: "one",
-    primary: true,
+    primary: page.primary ?? true,
     component: () => null,
   }));
   const tree = () => (
@@ -588,7 +594,13 @@ it.each([
     services = current;
     const pages = [
       { id: "channels", pluginId: "buzz.channels", title: "Channels" },
-      { id: "bestie", pluginId: "buzz.bestie", title: "Bestie" },
+      {
+        id: "bestie",
+        pluginId: "buzz.bestie",
+        title: "Bestie",
+        primary: false,
+        conversationNavigation: true,
+      },
       {
         id: "drafts-sent",
         pluginId: "buzz.drafts-and-sent",
@@ -599,7 +611,7 @@ it.each([
       ...page,
       key: `${page.pluginId}/${page.id}`,
       revision: "one",
-      primary: true,
+      primary: page.primary ?? true,
       component: () => null,
     }));
     render(
@@ -660,7 +672,11 @@ it("keeps one sidebar, listing every page, when a listed page supplies its own s
       <AppShell
         pages={[
           page("buzz.channels", "channels", "Channels"),
-          page("buzz.bestie", "bestie", "Bestie"),
+          {
+            ...page("buzz.bestie", "bestie", "Bestie"),
+            primary: false,
+            conversationNavigation: true,
+          },
           playground,
         ]}
         selected={playground.key}
