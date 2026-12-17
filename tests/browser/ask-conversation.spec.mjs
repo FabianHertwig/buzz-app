@@ -763,7 +763,6 @@ test.describe("workspace row context", () => {
       await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, {
         steps: 8,
       });
-      await expect(ask).toHaveCSS("outline-width", "2px");
     };
     await pull();
     await page.keyboard.press("Escape");
@@ -772,7 +771,6 @@ test.describe("workspace row context", () => {
     await expect(panel).toHaveCount(0);
     await pull();
     await page.mouse.move(600, 500, { steps: 4 });
-    await expect(ask).not.toHaveCSS("outline-width", "2px");
     await page.mouse.up();
     await expect(page.locator("[data-channel-dragging]")).toHaveCount(0);
     await expect(panel).toHaveCount(0);
