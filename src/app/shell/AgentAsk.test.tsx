@@ -128,6 +128,7 @@ function fixture(recentCount = 0) {
         channelId: "second-chat",
         authorId: second.pubkey,
         content: "Hello from the session",
+        threadTitle: true,
         attachments: [],
         mentions: [],
       },
@@ -294,7 +295,18 @@ it("keeps a temporary chat ongoing before filing it, and leaves it in Ask if tha
   await screen.findByText("Could not move the chat. Try again.");
   expect(assign).not.toHaveBeenCalled();
   expect(navigation.open).not.toHaveBeenCalled();
+  let finish!: () => void;
+  assign.mockImplementationOnce(
+    () =>
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+  );
   await move();
+  await user.keyboard("{Escape}");
+  expect(screen.getByRole("button", { name: "Back to Ask" })).toBeDisabled();
+  expect(navigation.open).not.toHaveBeenCalled();
+  await act(async () => finish());
   await waitFor(() =>
     expect(assign).toHaveBeenCalledWith("second-chat", "workspace"),
   );

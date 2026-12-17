@@ -1,3 +1,4 @@
+import { isAskWorkspace } from "../solo/ask-workspace-id";
 import type { HeadPersistence } from "./persistence";
 import { isTransientFailure } from "./errors";
 import { projectSidebarPreferences } from "./sidebar-preferences";
@@ -102,6 +103,31 @@ export function createSidebarPreferencesStore({
   const empty = (): Snapshot =>
     Object.freeze({ status: available ? "idle" : "unsupported" });
   let snapshot = empty();
+  // Preserve the full record for writes while keeping internal filing out of
+  // workspace lists, ordering, templates and agent tools.
+  let visible = snapshot;
+  function visibleSnapshot(source: Snapshot): Snapshot {
+    const data = source.data;
+    if (!data?.sections.some(({ id }) => isAskWorkspace(id))) return source;
+    return Object.freeze({
+      ...source,
+      data: Object.freeze({
+        ...data,
+        sections: freezeArray(
+          data.sections.filter(({ id }) => !isAskWorkspace(id)),
+        ),
+        ...(data.sectionOrder
+          ? {
+              sectionOrder: freezeArray(
+                data.sectionOrder.filter(
+                  (key) => !key.startsWith("group:ask-agent:"),
+                ),
+              ),
+            }
+          : {}),
+      }),
+    });
+  }
   let closed = false;
   let active:
     | { controller: AbortController; promise: Promise<void> }
@@ -340,6 +366,7 @@ export function createSidebarPreferencesStore({
       ...(moves.length ? { moves: freezeArray(moves) } : {}),
       ...(failedOrder ? { orderError: failedOrder } : {}),
     });
+    visible = visibleSnapshot(snapshot);
     for (const listener of listeners) notify(listener);
   };
   // Both optimistic families overlay one confirmed snapshot. A completion only
@@ -1188,7 +1215,9 @@ export function createSidebarPreferencesStore({
       },
       // Keep explicit one-shot reads compatible; views use the retained snapshot.
       read,
-      snapshot: () => snapshot,
+      snapshot: () => visible,
+      hasSection: (id: string) =>
+        snapshot.data?.sections.some((section) => section.id === id) ?? false,
       subscribe(listener: () => void) {
         if (closed) return () => {};
         listeners.add(listener);
@@ -1251,6 +1280,7 @@ export function createSidebarPreferencesStore({
       active?.controller.abort();
       active = undefined;
       snapshot = empty();
+      visible = snapshot;
       listeners.clear();
     },
   };

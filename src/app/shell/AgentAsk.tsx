@@ -210,6 +210,7 @@ export function AgentAsk({
         }}
         preventClose={busy}
         onEscape={() => {
+          if (busy) return true;
           if (editingAgents) {
             setEditingAgents(false);
             return true;
@@ -408,6 +409,7 @@ export function AgentAsk({
                           dropTarget,
                         });
                     }}
+                    onMoving={setBusy}
                     onBack={() => setConversation(undefined)}
                     onOpenLink={(url) => {
                       const community = splitPartition(scope);
@@ -559,9 +561,7 @@ function AgentAskContent({
   const fileChat = async (id: string, projectId: string) => {
     try {
       await preferences.ensure();
-      if (
-        preferences.snapshot().data?.sections.some(({ id }) => id === projectId)
-      )
+      if (preferences.hasSection(projectId))
         await preferences.assign(id, projectId);
       else
         await preferences.createAndAssign(id, {

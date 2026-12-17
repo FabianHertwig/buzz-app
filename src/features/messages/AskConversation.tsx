@@ -72,6 +72,7 @@ export function AskConversation({
   agent,
   extensions,
   firstSend,
+  onMoving,
   onBack,
   onOpenChat,
   onOpenSidePane,
@@ -85,6 +86,7 @@ export function AskConversation({
   extensions?: ConversationExtensions | undefined;
 
   firstSend: boolean;
+  onMoving(value: boolean): void;
   onBack(): void;
   onOpenChat(): void;
   onOpenSidePane?: (() => void) | undefined;
@@ -107,6 +109,15 @@ export function AskConversation({
   const [creatingWorkspace, setCreatingWorkspace] = useState(false);
   const [moving, setMoving] = useState(false);
   const movePending = useRef(false);
+  useLayoutEffect(
+    () => () => {
+      if (movePending.current) {
+        movePending.current = false;
+        onMoving(false);
+      }
+    },
+    [onMoving],
+  );
   const actionsTrigger = useRef<HTMLButtonElement>(null);
   const notify = useToastNotification();
   const keepChat = async () => {
@@ -124,15 +135,19 @@ export function AskConversation({
     if (movePending.current) return;
     movePending.current = true;
     setMoving(true);
+    onMoving(true);
     try {
       await keepChat();
       await preferences.assign(channel.id, id);
-      onOpenChat();
+      if (movePending.current) onOpenChat();
     } catch {
       notify("Could not move the chat. Try again.", "error");
     } finally {
-      movePending.current = false;
-      setMoving(false);
+      if (movePending.current) {
+        movePending.current = false;
+        setMoving(false);
+        onMoving(false);
+      }
     }
   };
   const workspaceDropTarget: TabDragSource["dropTarget"] = (hit) => {
@@ -154,6 +169,9 @@ export function AskConversation({
     return { element, drop: () => void moveToWorkspace(id) };
   };
   const history = useChannelWindow(session.channels, channel.id);
+  useEffect(() => {
+    if (history.hasNewer) session.channels.attach?.(channel.id);
+  }, [session, channel.id, history.hasNewer]);
   const profiles = useSyncExternalStore(
     session.profiles.subscribe,
     session.profiles.snapshot,
@@ -180,7 +198,7 @@ export function AskConversation({
   const promptAnchor = useRef<HTMLDivElement>(null);
   const earlier = useRef<number | undefined>(undefined);
   const rows = history.rows.filter(
-    (row) => row.audience !== "agents" && !row.membership && !row.threadTitle,
+    (row) => row.audience !== "agents" && !row.membership,
   );
   const latestId = rows.at(-1)?.id;
   const latestPromptId = rows
@@ -290,6 +308,7 @@ export function AskConversation({
             <IconButton
               aria-label="Back to Ask"
               icon={<CaretLeftIcon size={16} aria-hidden="true" />}
+              disabled={moving}
               onClick={onBack}
             />
           }
@@ -299,6 +318,7 @@ export function AskConversation({
                 <MenuTrigger
                   render={
                     <IconButton
+                      disabled={moving}
                       ref={actionsTrigger}
                       aria-label="Chat actions"
                       title="Chat actions"

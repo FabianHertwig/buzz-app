@@ -382,7 +382,13 @@ export function policyRelay({
           else {
             const consistency =
               (newChatCreation ||
-                (ids.length === 1 && dmIds.includes(ids[0]))) &&
+                (ids.length === 1 &&
+                  (dmIds.includes(ids[0]) ||
+                    report.soloCreations?.some((event) =>
+                      event.tags.some(
+                        ([key, id]) => key === "h" && id === ids[0],
+                      ),
+                    )))) &&
               filters[0].consistency === "strong"
                 ? { consistency: "strong" }
                 : {};
