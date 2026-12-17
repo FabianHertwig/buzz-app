@@ -42,7 +42,6 @@ function lowerBound(
   return low;
 }
 
-/** Update a `compareMessages`-sorted row list from a small set of row deltas. */
 export function applySortedRowDeltas(
   previous: readonly ChannelMessage[],
   changed: ReadonlyMap<string, RowDelta>,
@@ -261,7 +260,6 @@ export class MessageProjection {
       changed.set(id, { before: existing, after: undefined });
     }
   }
-  /** Apply an incremental remote delta and current local operations in O(delta). */
   applyDelta({
     added = [],
     removed = [],

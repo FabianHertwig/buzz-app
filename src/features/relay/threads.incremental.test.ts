@@ -299,20 +299,17 @@ it("handles root arriving after replies and optimistic local send -> confirmatio
     local: fakeLocal.local,
   });
 
-  // Reply arrives and is projected before the root arrives.
   thread.receive([earlyReply]);
   expect(thread.view.snapshot().root).toBeUndefined();
   expect(thread.view.snapshot().replies.map((row) => row.id)).toEqual([
     earlyReply.id,
   ]);
 
-  // Late root arrives over live traffic and matches full foldMessages parity.
   thread.receive([root]);
   const expectedWithRoot = foldBaseline([earlyReply, root], root.id);
   expect(thread.view.snapshot().root).toEqual(expectedWithRoot.root);
   expect(thread.view.snapshot().replies).toEqual(expectedWithRoot.replies);
 
-  // Optimistic local send enters as sending, then confirms when echoed remotely.
   fakeLocal.set([
     {
       event: optimistic,
@@ -337,7 +334,6 @@ it("handles root arriving after replies and optimistic local send -> confirmatio
   expect(confirmed?.delivery).toBeUndefined();
   expect(confirmed?.content).toBe("Optimistic reply");
 
-  // Failed optimistic send stays visible with failed delivery status and error.
   fakeLocal.set([
     {
       event: failedReply,

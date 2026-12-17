@@ -254,7 +254,6 @@ it("mounts only a bounded window of reply rows for a 500-reply thread and suppor
   expect(mountedBefore).toBeGreaterThanOrEqual(10);
   expect(mountedBefore).toBeLessThan(60);
 
-  // Live reply append keeps the new latest reply mounted while keeping the DOM window bounded.
   const liveReply = makeMessage(502, "Live reply #501", 600);
   act(() => {
     harness.publish([...replies, liveReply]);
@@ -289,7 +288,6 @@ it("keeps unread divider, exact jump-to-reply target, and expandable nested bran
     unreadIds,
   );
 
-  // Ordinary open at root shows unread divider and branch unread summary while staying virtualized.
   const firstRender = render(
     <ThreadPanel
       active
@@ -320,7 +318,6 @@ it("keeps unread divider, exact jump-to-reply target, and expandable nested bran
   expect(screen.getByText("Nested reply 2")).toBeInTheDocument();
   firstRender.unmount();
 
-  // Exact jump-to-reply target (#300) stays mounted inside the virtualized 500-reply thread.
   const secondRender = render(
     <ThreadPanel
       active
@@ -378,7 +375,6 @@ it("pre-indexes branch descendant unread attention identically to per-branch sca
     },
   );
 
-  // Verify exact parity with the previous per-branch scan for every reply.
   for (const reply of replies) {
     const descendants = branchReplies.get(reply.id) ?? [];
     const expected = descendants.filter((child) =>
@@ -388,10 +384,8 @@ it("pre-indexes branch descendant unread attention identically to per-branch sca
   }
   expect(indexed.get(topA.id)).toBe(2);
   expect(indexed.get(topB.id) ?? 0).toBe(0);
-  // Only nested replies (4) are queried once each — never top-level replies.
   expect(calls).toBe(4);
 
-  // Flat threads with no nested branches skip unread queries completely.
   let flatCalls = 0;
   const flatReplies = [topA, topB];
   const flatTree = replyTree(flatReplies, rootId);

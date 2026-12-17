@@ -656,7 +656,6 @@ export function createThreadView({
   const totalListBytes = (count: number, payloadBytes: number) =>
     2 + Math.max(0, count - 1) + payloadBytes;
   function exceedMemoryLimit() {
-    // Never silently evict a deletion/ancestor then display resurrected content.
     controller?.abort();
     selectionController?.abort();
     selectionStaged = [];
@@ -1068,8 +1067,6 @@ export function createThreadView({
     if (selecting || subthreadId) {
       flushProjection(localOperations());
       if (!projection.foldRemoteRow(id)) {
-        // Keep real tombstones, but do not replace the selected target with a
-        // message whose complete fold is unavailable.
         publish();
         return "unavailable";
       }
