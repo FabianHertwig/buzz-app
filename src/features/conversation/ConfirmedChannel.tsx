@@ -156,6 +156,7 @@ function Unavailable({
       <MessageLoading
         label={view === "thread" ? "Loading thread…" : "Loading conversation…"}
         placeholders={view !== "thread"}
+        timeline={view !== "thread"}
       />
       {retrying && <ComposerRecoveryNotice recovery={session.recovery} />}
     </>

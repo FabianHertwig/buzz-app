@@ -1,15 +1,17 @@
+/* Centered in the timeline's measure, as the history's list is. The rows are
+   real message rows (Messages.module.css) in block flow, as in that list, so
+   their width, avatar column and avatar gap follow the loaded rows at every
+   density. Where the reader sets no measure, list and rows fill it. They are
+   not messages, so they take no pointer and never show a row's hover. */
 .messages {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-6);
   width: min(100%, var(--timeline-measure));
   margin-inline: auto;
   overflow: hidden;
+  pointer-events: none;
 }
-.row {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--space-3);
+/* With a row's own block padding, the space between message groups. */
+.messages > * + * {
+  margin-block-start: var(--space-2);
 }
 .body {
   display: flex;
@@ -27,7 +29,7 @@
   background: var(--surface-inset);
   animation: message-loading-pulse 2s var(--easing-state) infinite;
 }
-/* Holds the avatar column the loaded messages will use. */
+/* Fills the avatar column the loaded messages will use. */
 .avatar {
   flex: none;
   width: var(--size-message-avatar);
@@ -40,10 +42,10 @@
 .text {
   width: 76%;
 }
-.row:nth-child(2) .text {
+.messages > :nth-child(2) .text {
   width: 58%;
 }
-.row:nth-child(3) .text {
+.messages > :nth-child(3) .text {
   width: 88%;
 }
 .tail {

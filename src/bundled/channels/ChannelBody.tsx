@@ -152,7 +152,7 @@ export const ChannelBody = memo(function ChannelBody({
         className={`${styles.empty} ${styles.timelinePlaceholder} ${styles.timelineLoading}`}
         data-buzz-launch-pending={!cached ? "required" : undefined}
       >
-        <MessageLoading />
+        <MessageLoading timeline />
       </div>
     );
   return (

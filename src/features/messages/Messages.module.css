@@ -34,20 +34,16 @@
   box-shadow: none;
   background: transparent;
 }
-.feed {
+/* A timeline's horizontal frame: its measure, side insets and scrollbar
+   gutter. The history and the placeholders that stand in for it while it
+   loads both take it, so every rule that moves the rows sideways is written
+   once, against the frame. */
+.timelineFrame {
   --message-hover-inset: var(--space-panel-inset);
   --timeline-measure: var(--buzz-message-width, 52rem);
-
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  overflow-anchor: none;
-  padding: 0 var(--space-panel-inset);
-  /* Keep fractional last rows reachable despite integer scroll extents. */
-  --history-bottom-inset: var(--space-half);
-  padding-bottom: var(--history-bottom-inset);
+  padding-inline: var(--space-panel-inset);
   /* The vendored Virtua patch (interruptMomentum in patches/virtua@0.56.0.patch)
-     flips this scroller to overflow-y: hidden !important on every nonzero size
+     flips the history to overflow-y: hidden !important on every nonzero size
      correction on Mac WebKit. With classic, space-taking scrollbars that frame
      removes the scrollbar, widens the content box, re-wraps rows above the
      viewport, and their new heights feed the next correction. A stable gutter
@@ -55,9 +51,19 @@
      width because Chromium 121+ and WebKit from Safari 18.2 honour the standard
      scrollbar-width/scrollbar-color (set here and by the global * rule in
      shared/design-system/styles/scrollbars.css) and then ignore
-     ::-webkit-scrollbar, which is why .feed carries no such rules. */
+     ::-webkit-scrollbar, which is why the frame carries no such rules. */
   scrollbar-gutter: stable;
   scrollbar-width: thin;
+}
+.feed {
+  composes: timelineFrame;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-anchor: none;
+  /* Keep fractional last rows reachable despite integer scroll extents. */
+  --history-bottom-inset: var(--space-half);
+  padding-block: 0 var(--history-bottom-inset);
 }
 /* The details sheet adds room after the last row without resizing history. */
 .feed::after {
@@ -69,7 +75,7 @@
    scrollbar; WorkspaceRow marks the reader and sets --timeline-aside-width to
    its width. The rows keep to the space beside it. A docked reader is wider
    than the narrow rules that follow. */
-[data-aside-docked] .feed {
+[data-aside-docked] .timelineFrame {
   padding-inline-end: calc(
     var(--space-panel-inset) +
     var(--timeline-aside-width)
@@ -77,7 +83,7 @@
 }
 /* Narrow conversations keep the shared compact inset beside the app dock. */
 @container messages (max-width: 30rem) {
-  .feed {
+  .timelineFrame {
     --message-hover-inset: var(--space-4);
     padding-inline: var(--space-4);
   }
@@ -1016,7 +1022,7 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   letter-spacing: var(--text-body-sm--letter-spacing);
 }
 @media (max-width: 40.625rem) {
-  .feed {
+  .timelineFrame {
     padding-inline: var(--space-3);
   }
   .emptyConversation {
@@ -1443,7 +1449,8 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   padding-inline-end: calc(var(--space-4) + var(--timeline-aside-width));
 }
 /* Compact gives conversations the window's full width, as list layouts do. */
-:where(html[data-message-density="compact"]) :is(.feed, .threadHistory) {
+:where(html[data-message-density="compact"])
+:is(.timelineFrame, .threadHistory) {
   --timeline-measure: 100%;
   --message-hover-start-inset: var(--space-3);
   padding-inline-start: var(--space-3);
@@ -1474,10 +1481,21 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   flex-direction: column;
   width: 100%;
   min-height: var(--space-8);
-  padding: var(--space-4);
+  padding-block: var(--space-4);
   color: var(--text-subtle);
   animation: thread-loading-in var(--duration-state) var(--easing-enter)
     var(--duration-state) both;
+}
+/* A timeline's frame owns the sides; any other waiting area insets itself. */
+.threadLoading:not(.timelineFrame) {
+  padding-inline: var(--space-4);
+}
+/* Standing in for a timeline, the waiting area takes its frame, so the
+   placeholders sit where the rows will. It never scrolls; hidden overflow
+   makes it reserve the frame's scrollbar gutter as the history does. */
+.timelineLoading {
+  composes: timelineFrame;
+  overflow: hidden;
 }
 .threadHistory > .threadLoading {
   position: absolute;
