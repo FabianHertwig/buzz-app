@@ -278,8 +278,10 @@ it("keeps a chip's details to the document they opened in, across a restored che
     context,
   });
   let remove: (() => boolean) | undefined;
-  const f = mount("", 16000, (_token, _caret, next) => {
+  let caret: (() => boolean) | undefined;
+  const f = mount("", 16000, (_token, returnCaret, next) => {
     remove = next;
+    caret = returnCaret;
     return null;
   });
   act(() => {
@@ -296,12 +298,15 @@ it("keeps a chip's details to the document they opened in, across a restored che
   });
   // A slow removal from the edit's details...
   const late = remove;
+  const lateCaret = caret;
   // ...finishes after Cancel brought the draft back.
   act(() => restore?.());
   // Restoring doesn't report a change: the host already holds that draft.
   const before = f.draft();
   act(() => {
     expect(late?.()).toBe(false);
+    // Closing those details later leaves the restored draft's caret alone.
+    expect(lateCaret?.()).toBe(false);
   });
   expect(f.draft()).toBe(before);
   expect(f.input).toHaveValue("Plan ");
