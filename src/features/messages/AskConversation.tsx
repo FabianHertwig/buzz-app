@@ -201,8 +201,10 @@ export function AskConversation({
   };
   const history = useChannelWindow(session.channels, channel.id);
   useEffect(() => {
-    if (history.hasNewer) session.channels.attach?.(channel.id);
-  }, [session, channel.id, history.hasNewer]);
+    // Resume at the latest message on entry. Paging backward can detach again.
+    if (session.channels.window(channel.id).hasNewer)
+      session.channels.attach?.(channel.id);
+  }, [session.channels, channel.id]);
   const profiles = useSyncExternalStore(
     session.profiles.subscribe,
     session.profiles.snapshot,
