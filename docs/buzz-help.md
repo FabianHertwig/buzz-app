@@ -507,6 +507,11 @@ if that desktop app is up and running.
 - **Marketplace**: **Agents → Marketplace** lists agents others shared, with
   who shared each. Its search finds them by name, who shared them, or what
   they do.
+- **Import a file**: **New agent → Import an agent** reads an exported
+  `.agent.json` or `.agent.png`. **Import as** makes a new agent, or updates
+  one of yours in place, keeping its key, chats and channels: the file's name,
+  instructions and any picture replace the agent's, and its Interests and
+  watches, when the file has them, become the agent's. Model and harness stay.
 - **Workspace lookup.** An agent running in Buzz Desktop can find the workspace
   you filed the current conversation in and list the conversations it can read
   in one of your workspaces. Ask from a chat with your local agent.

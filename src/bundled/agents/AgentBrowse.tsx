@@ -17,6 +17,11 @@ import {
 } from "../../features/agents/agent-share";
 import { plural } from "../../features/agents/attention";
 import type { ImportedAttention } from "../../features/agents/snapshot-attention";
+import {
+  snapshotUpdate,
+  type SnapshotUpdate,
+} from "../../features/agents/snapshot-update";
+import { ImportTarget, sameNamed, UpdateChanges } from "./SnapshotUpdate";
 import { useAgents } from "../../features/agents/react";
 import { flushSync } from "react-dom";
 import {
@@ -504,6 +509,28 @@ function copies(
   }
 }
 
+/** The update that makes `target` match the file, as `instructions` are now. */
+function updatePlan(
+  target: Agent,
+  types: readonly RegisteredAgentType[],
+  shared: SnapshotDefinition,
+  instructions: string,
+) {
+  const type = types.find((item) => item.key === target.type);
+  if (!type) throw new Error(`${target.name}'s harness isn't available here`);
+  return snapshotUpdate(target, type, shared, instructions);
+}
+
+/** Whether an update would change anything. */
+function changes({ fields, attention }: SnapshotUpdate) {
+  const touched = attention
+    ? attention.added.length +
+      attention.changed.length +
+      attention.removed.length
+    : 0;
+  return fields.length > 0 || touched > 0;
+}
+
 /** Why Import has no type to import as: agents run only in the desktop app,
  * they could not load, their types are still registering, or no harness that
  * runs agents on this computer is available. Only the last has a remedy in
@@ -552,12 +579,24 @@ export function SharedImportDialog({
   openSettings,
   onClose,
   finalFocus,
+  updates = false,
 }: Importing & {
   shared: SnapshotDefinition;
   onClose(): void;
   finalFocus: React.RefObject<HTMLButtonElement | null>;
+  /** Offers to update one of your agents in place instead, for a file. */
+  updates?: boolean;
 }) {
   const { snapshot, types: known } = useAgents(agents);
+  const candidates = updates
+    ? snapshot.agents.filter((agent) =>
+        types.some((type) => type.key === agent.type),
+      )
+    : [];
+  const [targetKey, setTargetKey] = useState(
+    () => sameNamed(candidates, shared.name) ?? "",
+  );
+  const target = candidates.find((agent) => agent.key === targetKey);
   const body = useRef<HTMLDivElement>(null);
   const [initial] = useState(() => {
     for (const type of types) {
@@ -586,15 +625,16 @@ export function SharedImportDialog({
     body.current?.querySelector<HTMLElement>("[role='combobox']")?.focus();
   };
   // An agent you already have, the same in everything this would copy.
-  const existing = edited
-    ? undefined
-    : snapshot.agents.find((agent) =>
-        copies(
-          shared,
-          agent,
-          known.find((type) => type.key === agent.type),
-        ),
-      );
+  const existing =
+    edited || target
+      ? undefined
+      : snapshot.agents.find((agent) =>
+          copies(
+            shared,
+            agent,
+            known.find((type) => type.key === agent.type),
+          ),
+        );
   const [error, setError] = useState("");
   // What block/buzz refuses, such as hidden characters in what is shown here.
   let refused = "";
@@ -602,6 +642,12 @@ export function SharedImportDialog({
     checkText(shared.name, instructions);
   } catch (reason) {
     refused = reason instanceof Error ? reason.message : String(reason);
+  }
+  let plan: SnapshotUpdate | undefined;
+  try {
+    plan = target && updatePlan(target, types, shared, instructions);
+  } catch (reason) {
+    refused ||= reason instanceof Error ? reason.message : String(reason);
   }
   const chosen = types.find((item) => item.key === type);
   const Model = chosen?.CreateModel;
@@ -611,10 +657,16 @@ export function SharedImportDialog({
     setConfig(next?.importShared?.(shared) ?? next?.defaults().config);
   };
   const run = async () => {
-    if (!chosen || pending || refused) return;
+    if (!(chosen || plan) || pending || refused) return;
     setPending(true);
     setError("");
     try {
+      if (target && plan) {
+        await agents.save(target.key, plan.change);
+        onImported(target);
+        return;
+      }
+      if (!chosen) return;
       const { agent } = await agents.port({
         source: "shared",
         type: chosen.key,
@@ -635,11 +687,13 @@ export function SharedImportDialog({
       open
       title={shared.name}
       description={
-        existing
-          ? "You already have this agent."
-          : edited
-            ? "Edited. Changes only affect your copy."
-            : "Import it as is, or edit anything below first. Changes only affect your copy."
+        target
+          ? `Updates ${target.name} from this file. Changes only affect this agent.`
+          : existing
+            ? "You already have this agent."
+            : edited
+              ? "Edited. Changes only affect your copy."
+              : "Import it as is, or edit anything below first. Changes only affect your copy."
       }
       footerGap="compact"
       finalFocus={finalFocus}
@@ -663,11 +717,17 @@ export function SharedImportDialog({
           )}
           <Button
             {...(existing && onOpen ? {} : { variant: "primary" as const })}
-            disabled={!chosen || pending || !!refused}
+            disabled={
+              !(target ? plan && changes(plan) : chosen) || pending || !!refused
+            }
             loading={pending}
             onClick={() => void run()}
           >
-            {existing ? "Import a copy" : "Import"}
+            {target
+              ? `Update ${target.name}`
+              : existing
+                ? "Import a copy"
+                : "Import"}
           </Button>
           {existing && onOpen && (
             <Button
@@ -683,7 +743,17 @@ export function SharedImportDialog({
     >
       {/* Laid out as the agent's Identity tab will show it once imported. */}
       <div ref={body} className="grid gap-4">
-        {types.length === 0 ? (
+        {candidates.length > 0 && (
+          <SettingsGroup>
+            <ImportTarget
+              agents={candidates}
+              value={targetKey}
+              disabled={pending}
+              onChange={setTargetKey}
+            />
+          </SettingsGroup>
+        )}
+        {target ? null : types.length === 0 ? (
           <NoImportTypes
             agents={agents}
             // Settings opens in place of the dialog, not over it, so while
@@ -742,7 +812,12 @@ export function SharedImportDialog({
           disabled={pending}
           onChange={setInstructions}
         />
-        {shared.attention && <ImportedWakes attention={shared.attention} />}
+        {target && plan ? (
+          <UpdateChanges name={target.name} plan={plan} />
+        ) : (
+          !target &&
+          shared.attention && <ImportedWakes attention={shared.attention} />
+        )}
         {(refused || error) && (
           <p role="alert" className="m-0 text-body-sm text-danger">
             {refused || error}

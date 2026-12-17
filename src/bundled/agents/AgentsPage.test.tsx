@@ -1970,6 +1970,88 @@ it("imports an exported agent file as a new agent of the type that runs it", asy
   ).toBeInTheDocument();
 });
 
+it("updates the agent with the file's name in place from an exported file", async () => {
+  const user = userEvent.setup();
+  const scout = {
+    key: "test/scout",
+    title: "Scout",
+    defaults: () => ({ config: { model: "" } }),
+    importShared: (source: { runtime?: string; model: string }) =>
+      source.runtime === "scout" ? { model: source.model } : undefined,
+    exportShared: (config: { model: string }) => ({
+      runtime: "scout",
+      model: config.model,
+    }),
+    carry: (config: { instructions: string }) => ({
+      instructions: config.instructions,
+    }),
+    adopt: (carry: { instructions?: string }, config: object) => ({
+      ...config,
+      instructions: carry.instructions,
+    }),
+  } as unknown as RegisteredAgentType;
+  const mine = {
+    ...agent("Scout", 1),
+    type: "test/scout",
+    config: { model: "scout-1", instructions: "Old.", workspace: "~/w" },
+  };
+  const { agents } = setup([mine], { more: [scout] });
+  await user.click(screen.getByRole("button", { name: "New agent" }));
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Import an agent" }),
+  );
+  const dialog = screen.getByRole("dialog", { name: "Import an agent" });
+  const hourly = mine.attention["watch/hourly"]?.value;
+  await user.upload(
+    within(dialog).getByLabelText("Choose file"),
+    new File(
+      [
+        JSON.stringify({
+          format: "buzz-agent-snapshot",
+          version: 1,
+          definition: {
+            name: "Scout",
+            systemPrompt: "Scout ahead.",
+            runtime: "scout",
+            model: "scout-1",
+          },
+          profile: { displayName: "Scout" },
+          memory: { level: "none", entries: [] },
+          attention: {
+            interests: {
+              default: { type: "interest", instructions: "Help." },
+            },
+            // The same timer, armed elsewhere: it keeps its schedule here.
+            watches: { hourly: { ...hourly, armed_at: undefined } },
+          },
+        }),
+      ],
+      "Scout.agent.json",
+      { type: "application/json" },
+    ),
+  );
+  const confirmation = await screen.findByRole("dialog", { name: "Scout" });
+  expect(
+    within(confirmation).getByRole("combobox", { name: "Import as" }),
+  ).toHaveTextContent("Scout");
+  expect(confirmation).toHaveTextContent(
+    "Updates Scout's instructions. Its key, chats and channels stay.",
+  );
+  await user.click(
+    within(confirmation).getByRole("button", { name: "Update Scout" }),
+  );
+  expect(agents.port).not.toHaveBeenCalled();
+  expect(agents.save).toHaveBeenCalledWith(mine.key, {
+    config: {
+      model: "scout-1",
+      instructions: "Scout ahead.",
+      workspace: "~/w",
+    },
+    attention: {},
+    attentionExpected: mine.attention,
+  });
+});
+
 it("queues several imports in a row and keeps the dialog open until they finish", async () => {
   const user = userEvent.setup();
   const { agents } = setup([]);
