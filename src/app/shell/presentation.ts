@@ -13,7 +13,6 @@ import {
   WebhooksLogoIcon,
 } from "../../shared/design-system/icons/index";
 import type { RegisteredPage } from "../../features/pages/service";
-import { BESTIE_PAGE } from "./bestie-context";
 
 // Shell-owned presentation keeps plugin content independent of navigation chrome.
 // Add page identities here; unknown plugins inherit a consistent layout default.
@@ -147,14 +146,11 @@ export function pinnedPages(
   return open ? [...pinned, open] : pinned;
 }
 
-/** Primary apps appear in the Plugins card. Messages is the sidebar itself;
- * the retired Bestie shortcut remains addressable through old links only. */
+/** Every primary app is a row in the Messages sidebar's Plugins card,
+ * whatever placement it registered. Messages itself is the sidebar, so it
+ * needs no row. */
 export function listsInSidebar(page: RegisteredPage) {
-  return (
-    Boolean(page.primary) &&
-    page.key !== "buzz.channels/channels" &&
-    page.key !== BESTIE_PAGE
-  );
+  return Boolean(page.primary) && page.key !== "buzz.channels/channels";
 }
 
 /** The app whose navigation lists a destination: the shell shows that app's
@@ -169,9 +165,7 @@ export function navigationOwner(
   const messages = "buzz.channels/channels";
   const page = pages.find((page) => page.key === selected);
   return page &&
-    (page.conversationNavigation ||
-      listsInSidebar(page) ||
-      page.key === BESTIE_PAGE) &&
+    (page.conversationNavigation || listsInSidebar(page)) &&
     pages.some((page) => page.key === messages)
     ? messages
     : selected;

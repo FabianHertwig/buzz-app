@@ -125,19 +125,6 @@ export const localAgentPlugin: BundledPlugin = {
         title: "Local tester",
         resumes: resumable,
         defaults: () => ({ config: {} }),
-        models: () => ({
-          current: "fixture-model",
-          models: [
-            {
-              id: "fixture-model",
-              label: "Fixture model",
-              efforts: [
-                { id: "low", label: "Low" },
-                { id: "high", label: "High" },
-              ],
-            },
-          ],
-        }),
         // Today's harness usage for the Usage plugin: one request whose cost
         // the harness recorded, one priced from its tokens at list price.
         usage: async () => {

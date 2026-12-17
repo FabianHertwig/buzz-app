@@ -22,6 +22,10 @@ import {
   setDefaultAgent,
   useSavedAgent,
 } from "../../features/solo/default-agent";
+import {
+  rememberFirstAgent,
+  useFirstAgentIntroduction,
+} from "./FirstAgentWelcome";
 import { PinnedBestie } from "./PinnedBestie";
 
 const disposals: (() => void)[] = [];
@@ -84,7 +88,7 @@ async function fixture({
     expect(owner.session.channels.list().status).toBe("ready"),
   );
   const choices = readyAgentChoices([{ pubkey: pollen, name: "Pollen" }]);
-  const choiceState = failedDiscovery
+  let choiceState: typeof choices = failedDiscovery
     ? {
         ...choices,
         selectable: [],
@@ -93,11 +97,17 @@ async function fixture({
         error: "Discovery unavailable",
       }
     : choices;
+  const listeners = new Set<() => void>();
   const session = {
     ...owner.session,
     agentChoices: {
       snapshot: () => choiceState,
-      subscribe: () => () => {},
+      subscribe: (listener: () => void) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
       retain: () => () => {},
       ensure() {},
       refresh: vi.fn(),
@@ -152,6 +162,10 @@ async function fixture({
     navigator,
     session,
     scope,
+    updateChoices(patch: Partial<typeof choices>, notify = true) {
+      choiceState = { ...choiceState, ...patch };
+      if (notify) for (const listener of listeners) listener();
+    },
     mount: () => render(<Harness />),
     withoutVisit: () =>
       render(
@@ -239,4 +253,71 @@ it("waits for the shell's saved destination before opening the default DM", asyn
   await act(async () => {});
   expect(f.navigator.snapshot().entry.target).toEqual(page);
   expect(f.open).not.toHaveBeenCalled();
+});
+
+it("waits for archive evidence before leaving a saved page with a warm DM", async () => {
+  const f = await fixture();
+  f.updateChoices({ archives: { status: "loading", archived: [] } });
+  f.mount();
+  expect(f.navigator.snapshot().entry.target).toEqual(page);
+  act(() =>
+    f.updateChoices({
+      archives: { status: "ready", archived: [pollen] },
+      selectable: [],
+      complete: false,
+      status: "error",
+      error: "Partial discovery",
+    }),
+  );
+  expect(await screen.findByText("Partial discovery")).toBeVisible();
+  expect(f.navigator.snapshot().entry.target).toEqual(page);
+  expect(f.open).not.toHaveBeenCalled();
+});
+
+it("checks agent eligibility again on retry before opening a DM", async () => {
+  const f = await fixture({ existing: false });
+  f.open.mockRejectedValueOnce(new Error("Temporary failure"));
+  f.mount();
+  await screen.findByRole("alert");
+  // The source has changed before the next subscription notification.
+  f.updateChoices({ selectable: [] }, false);
+  await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    /no longer available/,
+  );
+  expect(f.open).toHaveBeenCalledOnce();
+});
+
+it("claims the first-agent welcome only in the verified one-to-one DM", async () => {
+  const f = await fixture();
+  rememberFirstAgent(f.scope, pollen);
+  const list = f.session.channels.list();
+  const original = list.channels.find((c) => c.id === dm);
+  if (!original || !f.session.viewer) throw new Error("Missing DM or viewer");
+  const group = {
+    ...original,
+    id: "group",
+    members: [...(original.members ?? []), fizz],
+  };
+  const human = {
+    ...original,
+    id: "human",
+    members: [f.session.viewer, fizz],
+  };
+  const snapshot = { ...list, channels: [group, human, original] };
+  const session = {
+    ...f.session,
+    channels: { ...f.session.channels, list: () => snapshot },
+  };
+  function Intro({ id }: { id: string }) {
+    return useFirstAgentIntroduction(session, f.scope, id);
+  }
+  const view = render(<Intro id="group" />);
+  expect(screen.queryByRole("article")).toBeNull();
+  view.rerender(<Intro id="human" />);
+  expect(screen.queryByRole("article")).toBeNull();
+  view.rerender(<Intro id={dm} />);
+  expect(
+    await screen.findByRole("article", { name: "Welcome to Buzz" }),
+  ).toBeVisible();
 });
