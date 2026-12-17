@@ -3569,19 +3569,8 @@ mod managed_publish_tests {
 
     /// The actual HTTP post/evidence wrapper + real managed save/unlink. Loopback
     /// fixture only: not Wry/trusted-HTTPS or native signing-custody acceptance.
-    #[cfg(unix)]
     #[test]
     fn host_release_confirmed_send_returns_before_cleanup_byte_admission_and_preserves_evidence() {
-        check_managed_publish_outcomes(true);
-    }
-
-    #[cfg(not(unix))]
-    #[test]
-    fn host_release_confirmed_send_retains_source_without_platform_file_identity() {
-        check_managed_publish_outcomes(false);
-    }
-
-    fn check_managed_publish_outcomes(releases_accepted_source: bool) {
         let _serial = commands();
         for outcome in [
             "accepted",
@@ -3660,7 +3649,7 @@ mod managed_publish_tests {
                     assert_eq!(result.unwrap()["id"], received["id"]);
                     tokio::time::timeout(std::time::Duration::from_secs(10), complete)
                         .await.expect("detached cleanup did not finish").unwrap();
-                    assert_eq!(path.exists(), !releases_accepted_source || outcome == "cleanup-refused");
+                    assert_eq!(path.exists(), outcome == "cleanup-refused");
                 } else {
                     assert!(result.is_err(), "{outcome} must be unconfirmed/refused");
                     assert!(path.exists(), "{outcome} must retain source");

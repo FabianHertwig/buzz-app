@@ -672,8 +672,19 @@ fn save_failure_at(boundary: SaveBoundary) {
     }
     let release = Release(Some(release));
     let writer = managed_writer(place, move || {
-        let gate = || {
-            started.send(()).unwrap();
+        // Observes the bytes through the writer's own handle when it has one:
+        // on Windows that handle shares nothing, so no second opener can look.
+        let gate = |file: Option<&std::fs::File>| {
+            let observed = file.map(|mut file| {
+                use std::io::{Read as _, Seek as _};
+                let at = file.stream_position().unwrap();
+                let mut observed = Vec::new();
+                file.seek(std::io::SeekFrom::Start(0)).unwrap();
+                file.read_to_end(&mut observed).unwrap();
+                file.seek(std::io::SeekFrom::Start(at)).unwrap();
+                observed
+            });
+            started.send(observed).unwrap();
             released
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .unwrap();
@@ -696,23 +707,23 @@ fn save_failure_at(boundary: SaveBoundary) {
             },
             |file, bytes| {
                 if boundary == SaveBoundary::BeforeWrite {
-                    gate();
+                    gate(Some(&*file));
                     return Err(failure());
                 }
                 if boundary == SaveBoundary::PartialWrite {
                     file.write_all(&bytes[..4])?;
-                    gate();
+                    gate(Some(&*file));
                     return Err(failure());
                 }
                 file.write_all(bytes)?;
                 if boundary == SaveBoundary::Revoke {
-                    gate();
+                    gate(Some(&*file));
                 }
                 Ok(())
             },
             |file| {
                 if boundary == SaveBoundary::FileSync {
-                    gate();
+                    gate(Some(file));
                     return Err(failure());
                 }
                 file.sync_all()
@@ -721,7 +732,7 @@ fn save_failure_at(boundary: SaveBoundary) {
                 #[cfg(unix)]
                 {
                     if boundary == SaveBoundary::DirectorySync {
-                        gate();
+                        gate(None);
                         return Err(failure());
                     }
                     root.sync_all()?;
@@ -732,7 +743,7 @@ fn save_failure_at(boundary: SaveBoundary) {
             },
         )
     });
-    ready
+    let observed = ready
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("actual save boundary watchdog");
     let entries: Vec<_> = std::fs::read_dir(&root)
@@ -745,15 +756,28 @@ fn save_failure_at(boundary: SaveBoundary) {
         1,
         "exclusive actual save file exists at the held boundary"
     );
-    let actual = std::fs::read(&entries[0]).unwrap();
     let expected = match boundary {
         SaveBoundary::BeforeWrite => &bytes[..0],
         SaveBoundary::PartialWrite => &bytes[..4],
         _ => &bytes[..],
     };
+    if let Some(observed) = observed {
+        assert_eq!(
+            observed, expected,
+            "inspect the writer's file before operation failure/revocation"
+        );
+    }
+    #[cfg(unix)]
     assert_eq!(
-        actual, expected,
+        std::fs::read(&entries[0]).unwrap(),
+        expected,
         "inspect real file before operation failure/revocation"
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        std::fs::read(&entries[0]).unwrap_err().raw_os_error(),
+        Some(32),
+        "the exclusive writer refuses a second opener with a sharing violation"
     );
     assert!(BYTE_WORK.try_acquire().is_err());
     assert!(managed_lock(&root).err().unwrap().contains("busy"));
