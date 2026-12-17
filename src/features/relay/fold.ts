@@ -670,6 +670,22 @@ export function foldMessages(
             ? { messageData: data[0][1] }
             : {};
         })(),
+        ...(() => {
+          const source = edits[0] ?? event;
+          if (source.pubkey !== event.pubkey) return {};
+          const tags = source.tags.filter(
+            ([name]) =>
+              name === "buzz-tokens-v1" || name === "buzz-tokens-text",
+          );
+          return tags.some(([name]) => name === "buzz-tokens-v1")
+            ? {
+                chips: Object.freeze({
+                  content: source.content,
+                  tags: freezeArray(tags.map((tag) => freezeArray(tag))),
+                }),
+              }
+            : {};
+        })(),
         ...(event.kind === 40008
           ? {
               diff: Object.freeze({

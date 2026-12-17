@@ -395,6 +395,35 @@ describe("message fold", () => {
     expect(byOwner?.content).toBe("edited");
     expect(byOwner?.messageData).toBeUndefined();
   });
+  it("keeps the chip tags of the event supplying the body, with its text, never another signer's", () => {
+    const chipTag = ["buzz-tokens-v1", "[]"];
+    const original = message(alice, channel, "See Plan", 10, [
+      chipTag,
+      ["buzz-tokens-text", "a".repeat(64)],
+    ]);
+    expect(foldMessages(channel, relay.pubkey, [original])[0]?.chips).toEqual({
+      content: "See Plan",
+      tags: [chipTag, ["buzz-tokens-text", "a".repeat(64)]],
+    });
+    const edit = (signer: typeof alice, created_at: number, tags: string[][]) =>
+      signed(signer, {
+        kind: 40003,
+        content: "See Plan v2",
+        created_at,
+        tags: [["e", original.id], ["h", channel], ...tags],
+      });
+    const fold = (events: ReturnType<typeof signed>[]) =>
+      foldMessages(channel, relay.pubkey, [original, ...events], {
+        agentOwner: (pubkey: string) =>
+          pubkey === alice.pubkey ? bob.pubkey : undefined,
+      })[0];
+    expect(fold([edit(alice, 11, [])])?.chips).toBeUndefined();
+    expect(fold([edit(alice, 11, [chipTag])])?.chips).toEqual({
+      content: "See Plan v2",
+      tags: [chipTag],
+    });
+    expect(fold([edit(bob, 12, [chipTag])])?.chips).toBeUndefined();
+  });
   it("attributes relay-signed workflow output to its owner, never another signer's claim", () => {
     const tags = (author: string) => [
       ["p", author],

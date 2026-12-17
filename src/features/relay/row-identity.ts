@@ -38,6 +38,8 @@ function sameRow(left: ChannelMessage, right: ChannelMessage) {
     left.threadTitleFromEdit === right.threadTitleFromEdit &&
     left.request === right.request &&
     left.messageData === right.messageData &&
+    left.chips?.content === right.chips?.content &&
+    JSON.stringify(left.chips?.tags) === JSON.stringify(right.chips?.tags) &&
     !!left.diff === !!right.diff &&
     left.diff?.filePath === right.diff?.filePath &&
     left.diff?.repoUrl === right.diff?.repoUrl &&

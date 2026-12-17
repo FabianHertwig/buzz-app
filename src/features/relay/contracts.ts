@@ -207,6 +207,14 @@ export type ChannelMessage = Readonly<{
    * Absent when that event is an edit signed by a key other than the original
    * event's, so `signerId ?? authorId` always names who signed it. */
   messageData?: string;
+  /** The chip tags of the event supplying the current body, with the text
+   * they were signed beside, for readers to check and draw. Absent, as
+   * `messageData` is, when that event is an edit signed by another key.
+   * Untrusted: readers check them with `readMessageTokens`. */
+  chips?: Readonly<{
+    content: string;
+    tags: readonly (readonly string[])[];
+  }>;
   huddle?: Readonly<{
     room: string;
     state: "started" | "ended";
