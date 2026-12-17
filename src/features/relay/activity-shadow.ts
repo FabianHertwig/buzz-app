@@ -554,7 +554,14 @@ function diffUnread(
     }
     const localUnread = rowUnread(snap, member.kind === "dm", member.muted);
     const rowOrBase = snap.row ?? snap;
-    const localAttentionCount = rowOrBase.attentionCount ?? 0;
+    const rawAttentionCount = rowOrBase.attentionCount ?? 0;
+    const manualAttention =
+      (member.kind === "dm" || member.kind === "solo") &&
+      !member.muted &&
+      snap.manual !== "none";
+    const localAttentionCount = manualAttention
+      ? Math.max(rawAttentionCount, 1)
+      : rawAttentionCount;
     const localAttention = localAttentionCount > 0;
 
     // Compute local state with device-only message marks removed so
@@ -568,9 +575,12 @@ function diffUnread(
     const observedWithoutMarks = sharedRow
       ? sharedRow.observedCount
       : Math.max(0, (rowOrBase.observedCount ?? 0) - markedCount);
-    const attentionWithoutMarks = sharedRow
+    const rawAttentionWithoutMarks = sharedRow
       ? sharedRow.attentionCount
-      : Math.max(0, localAttentionCount - markedAttention);
+      : Math.max(0, rawAttentionCount - markedAttention);
+    const attentionWithoutMarks = manualAttention
+      ? Math.max(rawAttentionWithoutMarks, 1)
+      : rawAttentionWithoutMarks;
     const localUnreadWithoutMarks =
       snap.manual !== "none" ||
       (observedWithoutMarks > 0 &&
