@@ -17,7 +17,7 @@ test.use({
 test("Inbox edits an owned reply in place and restores the reply draft", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.goto(app.origin);
   await openPage(page, "Activity");
   const inbox = page.getByRole("region", { name: "Activity", exact: true });
@@ -128,6 +128,5 @@ test("Inbox edits an owned reply in place and restores the reply draft", async (
     await expect(editor).toHaveJSProperty("value", "Corrected from Inbox");
     await row.scrollIntoViewIfNeeded();
     await expect(row).toBeInViewport();
-    await page.screenshot({ path: testInfo.outputPath("inbox-edit.png") });
   }
 });

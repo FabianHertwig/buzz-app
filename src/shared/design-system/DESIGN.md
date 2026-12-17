@@ -44,6 +44,7 @@ for a quieter launcher; Search retains the default palette density.
 | Actions from a trigger | `Menu`; `tone="danger"` for destructive items; `MenuSection` for groups that may be empty, which draws the dividers itself |
 | A short form or supporting content | `Popover` |
 | Capacity in use | `Meter` |
+| Search alongside actions | `SearchToolbar` shows a search button in narrow panes and gives the field the full row while searching |
 | A form value | `Select`; `Combobox` when it needs search |
 | A hint on a control | `Tooltip`, or `title` on `Button`/`IconButton` |
 | A preview of an object | `PreviewCard` |
@@ -104,8 +105,8 @@ masonry below. Its files and audio clips follow in one `ScrollRow`, in the
 order it attaches them, and its link-preview cards come last in the same row,
 in the order the message names them: what the message carries beyond its text
 comes before the links it repeats.
-The rail gives the host's file and audio cards, and every card whose renderer
-sets `rail: true`, the same small slot: 58px tall at the default text size,
+The rail gives the host's file and audio cards, and every card a plugin's
+renderer draws, the same small slot: 58px tall at the default text size,
 growing with it, and `min(100%, 24rem)` wide, set once as `--rail-small-height`
 and `--rail-small-width` on the rail. The slot clips whatever draws past it.
 Under the viewer's own bubble the cards end at its edge, as the bubble does; a
@@ -121,6 +122,11 @@ full 40rem. A small card that draws itself keeps the small slot's width.
 Beside another card, or in the composer, nothing grows. A card that reports
 empty, or is hidden, doesn't count as beside.
 
+A file card that opens a preview has up to two trailing buttons: Download and
+one the renderer adds, such as Copy. They share one shape and the card's
+inset, and show on hover or keyboard focus, always on touch screens. This is
+the only rail card with two.
+
 - Draw cards with [`SmallCard`](../../features/messages/SmallCard.tsx), built
   on `ContentCard`: an optional 40px tile, a one-line title, one caption
   line, an optional status pill and at most one trailing action. Leave the
@@ -133,7 +139,7 @@ empty, or is hidden, doesn't count as beside.
   dismissed.
 - Forms, comments, confirm steps and **Show more** go in the card's panel.
   Clicking the card opens it.
-- Renderers without `rail` keep the size they draw.
+- A renderer that draws nothing leaves no card, slot or gap.
 
 A sent message's photos, with any videos among them, sit in a masonry box
 15rem (`--rail-large-height`) tall, whatever the column's width. When they
@@ -151,7 +157,7 @@ beside them keep their full-size players, and a lone photo keeps its own
 frame, so a small one isn't enlarged nor a panorama cropped. Hosts with no
 gallery, forwards and the details reader keep the attachment list.
 
-A rail renderer's `sizes(url)` can let a link's card draw large: 15rem
+A renderer's `sizes(url)` can let a link's card draw large: 15rem
 (`--rail-large-height`) tall and as wide as its declared shape held between
 0.6 and 2, narrowed to the column. A card is large when it can only be
 large or prefers large, and small otherwise. Large cards get a rail of their
@@ -220,7 +226,9 @@ tracking and weight together. The checks enforce four rules:
 1. No arbitrary text sizes.
 2. No uppercase or letter-spacing utilities.
 3. No line-height override on a type role.
-4. Weights are 400 (reading, labels) and 500 (actions, structure) only.
+4. Weights are 400 (reading, labels) and 500 (actions, structure) only. The one
+   exception is `--type-weight-unread` (700), reserved for unread navigation
+   labels so they stand out at a glance.
 
 ## Contrast
 

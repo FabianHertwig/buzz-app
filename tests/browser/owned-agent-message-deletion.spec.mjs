@@ -19,7 +19,7 @@ test.use({
 test("the verified owner confirms a NIP-09 delete for an agent message", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await open(page, app);
   const event = app.ownerAgentMessage;
   expect(event).toBeTruthy();
@@ -37,9 +37,6 @@ test("the verified owner confirms a NIP-09 delete for an agent message", async (
   await expect(action).toBeVisible();
   const actionMenu = page.getByRole("menu");
   await opened(actionMenu);
-  await page.screenshot({
-    path: testInfo.outputPath("owned-agent-delete-menu.png"),
-  });
   await action.click();
 
   const confirmation = page.getByRole("alertdialog", {
@@ -62,9 +59,6 @@ test("the verified owner confirms a NIP-09 delete for an agent message", async (
       app.report.publications.filter(({ event: item }) => item.kind === 5),
     )
     .toHaveLength(0);
-  await page.screenshot({
-    path: testInfo.outputPath("owned-agent-delete-confirmation.png"),
-  });
 
   // The actual recovery control must retain eligibility after its dialog closes;
   // role/ownership revocation matrices stay in the session/component tests.

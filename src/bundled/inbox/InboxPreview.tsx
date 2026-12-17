@@ -338,7 +338,7 @@ function InboxPreviewCard({
   for (const item of unread) {
     if (channelOf(item.channelId)?.channelType === "dm") dms++;
     else if (item.mentioned && hasUnread(item.mention ?? item)) mentions++;
-    else if (item.thread) threads++;
+    else if (item.thread && !item.unfollowed) threads++;
   }
   const kinds = [
     mentions && `${mentions} ${mentions === 1 ? "mention" : "mentions"}`,

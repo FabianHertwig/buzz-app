@@ -1,7 +1,7 @@
 import { hoverMessage } from "./message-actions.mjs";
 import { test, expect } from "./fixture.mjs";
 import { pauseClock } from "./clock.mjs";
-import { frames, open, settle } from "./timeline.mjs";
+import { edge, frames, open, settle } from "./timeline.mjs";
 import { chooseDefaultSkinTone } from "./skin-tone.mjs";
 import { readJournal } from "./reading.mjs";
 import { openPage } from "./navigation.mjs";
@@ -444,7 +444,13 @@ for (const direction of ["forward", "backward"]) {
       "[Before](https://example.com/before)",
     );
     const target = app.append("primary", "alpha", "Untouched continuation");
-    const after = app.append("primary", "alpha", "Following continuation");
+    const after = app.append(
+      "primary",
+      "alpha",
+      "Following message",
+      true,
+      false,
+    );
     const row = (event) =>
       page.locator(`[data-channel-timeline] [data-message-id="${event.id}"]`);
     await expect(row(target).locator("[data-stack-previous]")).toBeVisible();
@@ -868,7 +874,8 @@ test("message actions reveal, copy, restore focus and reply across responsive la
   await expect(panel).toHaveCount(0);
   for (const width of [900, 603, 390]) {
     await page.setViewportSize({ width, height: 850 });
-    await row.scrollIntoViewIfNeeded();
+    await settle(page);
+    await edge(page, -1);
     await page.mouse.move(0, 0);
     await page.mouse.click(0, 0);
     await expect(actions).toHaveCSS("opacity", "0");
@@ -896,9 +903,6 @@ test("message actions reveal, copy, restore focus and reply across responsive la
     await expect(menu).toHaveCount(0);
     await expect(trigger).toBeFocused();
   }
-  await page.screenshot({
-    path: test.info().outputPath("message-actions-narrow.png"),
-  });
 });
 
 // Browser-only: jsdom has neither CSS animations nor native popovers. An arrow
@@ -1575,7 +1579,12 @@ test("live grouped appends preserve avatar focus in channel and thread", async (
     await expect(
       row.getByRole("button", { name: "Add reaction", exact: true }),
     ).toBeFocused();
-    await expect(avatar).toHaveCount(0);
+    await expect(avatar).toHaveCount(1);
+    await expect(
+      container
+        .locator(`[data-message-id="${second.id}"]`)
+        .getByRole("button", { name: /^View .* profile$/ }),
+    ).toHaveCount(0);
     await composer.focus();
     append(`Another ${mode} message`);
     await expect(

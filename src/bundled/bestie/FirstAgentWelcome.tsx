@@ -1,3 +1,4 @@
+import { viewerMember } from "../../features/relay/membership";
 import { useEffect, useSyncExternalStore } from "react";
 import type { RelaySession } from "../../features/relay/session";
 import { useListedChannel } from "../../features/relay/listed-channel";
@@ -63,7 +64,8 @@ export function useFirstAgentIntroduction(
       channel.cached ||
       channel.archived ||
       !session.viewer ||
-      !channel.members?.includes(session.viewer)
+      !scope.endsWith(`:${session.viewer}`) ||
+      !viewerMember(channel, session.viewer)
     )
       return;
     const others = [...new Set(channel.members)].filter(
@@ -145,8 +147,8 @@ export function FirstAgentWelcome({
             <div className={messageStyles.text}>
               <h3>Welcome to Buzz!</h3>
               <p>
-                Since I’m your first agent, you can find our conversation in
-                Direct messages.
+                I’ll help show you around. You can find this thread in your DMs,
+                or tag me in a channel to chat there.
               </p>
               <p>
                 In addition to any instructions you’ve given me during setup, I

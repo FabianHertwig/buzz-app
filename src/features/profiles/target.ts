@@ -38,7 +38,10 @@ export function profileKey(target: string): string | undefined {
     return undefined;
   try {
     const decoded = decode(target.slice(6));
-    return decoded.type === "npub" ? decoded.data : undefined;
+    // nip19 does not check an npub's payload length.
+    return decoded.type === "npub" && /^[0-9a-f]{64}$/.test(decoded.data)
+      ? decoded.data
+      : undefined;
   } catch {
     return undefined;
   }

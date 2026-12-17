@@ -1,3 +1,4 @@
+import { openPluginView } from "./plugin-settings.mjs";
 import { pluginAction } from "./plugin-settings.mjs";
 import {
   closeSettings,
@@ -21,7 +22,7 @@ const messages = (page) =>
 test("launch opens Messages without exposing Home across responsive navigation, search and history", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.addInitScript(() => {
     window.homeFrames = [];
     function observe() {
@@ -95,7 +96,6 @@ test("launch opens Messages without exposing Home across responsive navigation, 
     page.getByRole("dialog", { name: "Manage members", exact: true }),
   ).toBeVisible();
   await page.keyboard.press("Escape");
-  await page.screenshot({ path: testInfo.outputPath("launch-messages.png") });
   await page.getByRole("button", { name: "Search Buzz" }).click();
   const dialog = page.getByRole("dialog", { name: "Search Buzz" });
   await expect(
@@ -212,9 +212,10 @@ test("Channels stays enabled despite saved disabled settings and has no disable 
   await page
     .getByRole("button", { name: "Manage plugins", exact: true })
     .click();
+  await openPluginView(page, "Installed plugins");
   await expect(
     page
-      .getByRole("region", { name: "Manage plugins", exact: true })
+      .getByRole("region", { name: "Installed plugins", exact: true })
       .getByRole("article")
       .filter({ has: page.getByText("Channels", { exact: true }) })
       .getByText("Required", { exact: true }),
@@ -239,9 +240,10 @@ test("Channels stays enabled despite saved disabled settings and has no disable 
   await page
     .getByRole("button", { name: "Manage plugins", exact: true })
     .click();
+  await openPluginView(page, "Installed plugins");
   await expect(
     page
-      .getByRole("region", { name: "Manage plugins", exact: true })
+      .getByRole("region", { name: "Installed plugins", exact: true })
       .getByRole("article")
       .filter({ has: page.getByText("Channels", { exact: true }) })
       .getByText("Required", { exact: true }),

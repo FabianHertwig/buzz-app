@@ -4,7 +4,7 @@ import { test, expect } from "./source-fixture.mjs";
 // reload of fixture storage. The reconciliation matrix belongs in Vitest.
 test("Claude grid changes reconcile with the open settings draft", async ({
   page,
-}, info) => {
+}) => {
   // The interactive controls establish readiness; unrelated image loads do not.
   await page.goto("/tests/fixtures/agent-library.html?settingsSync", {
     waitUntil: "domcontentloaded",
@@ -105,13 +105,9 @@ test("Claude grid changes reconcile with the open settings draft", async ({
   await expect(resolve).toBeVisible();
   await resolve.focus();
   await expect(resolve).toBeFocused();
-  await page.screenshot({ path: info.outputPath("conflict-390.png") });
   await instructionsConflict
     .getByRole("button", { name: "Keep mine" })
     .scrollIntoViewIfNeeded();
-  await page.screenshot({
-    path: info.outputPath("instructions-conflict-390.png"),
-  });
   await resolve.focus();
   await page.keyboard.press("Enter");
   await expect(modelConflict).toHaveCount(0);

@@ -16,6 +16,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { Contribution } from "../../plugins/contributions";
 import type { LinkRenderer } from "./contracts";
 import { MessageLink, resolveLink } from "./MessageLink";
+import {
+  bundledContribution,
+  issuedContribution,
+} from "../../plugins/provenance";
 import { createRelaySession } from "../relay/session";
 import { matchesEvent } from "../relay/projection";
 import { keypair, signed } from "../relay/testing";
@@ -96,6 +100,24 @@ it("skips throwing and unmatched renderers and resolves by order, then key", () 
     },
   };
   expect(resolveLink(url, [web, shaky])).toBe(shaky);
+});
+it("lets only the named plugin, or a host renderer after it, draw a plugin link", () => {
+  const plugin = "buzz://plugin?id=com.example.catalog&page=detail";
+  const host = { ...entry, key: "buzz.links/links", pluginId: "buzz.links" };
+  bundledContribution(host);
+  const owner = {
+    ...entry,
+    key: "com.example.catalog/a",
+    pluginId: "com.example.catalog",
+  };
+  issuedContribution(owner);
+  const other = { ...entry, key: "a/spoof", pluginId: "a", order: -100 };
+  // An entry whose owner the runtime didn't issue only claims the id.
+  const claimed = { ...owner, key: "com.example.catalog/b", order: -100 };
+  expect(resolveLink(plugin, [host, other, claimed])).toBe(host);
+  expect(resolveLink(plugin, [host, other, claimed, owner])).toBe(owner);
+  expect(resolveLink(plugin, [other])).toBeUndefined();
+  expect(resolveLink(url, [host, other])).toBe(other);
 });
 
 function mount(target = url, interactive = true) {
@@ -291,25 +313,36 @@ it("preserves ordinary pane interception and modified or middle-click fallback",
   expect(onOpenLink).not.toHaveBeenCalled();
 });
 
-function desktopOpener() {
+function desktopOpener(platform = "MacIntel") {
   const invoke = vi.fn().mockResolvedValue(undefined);
   vi.stubGlobal("isTauri", true);
   vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+  vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
   return invoke;
 }
 
 it.each([
-  "https://github.com/block/buzz-app/pull/1?view=all#discussion_r1",
-  "http://example.com/path?query=yes#section",
-])(
-  "opens desktop Command-click in the browser with the exact URL: %s",
-  (target) => {
-    const invoke = desktopOpener();
+  [
+    "MacIntel",
+    { metaKey: true },
+    "https://github.com/block/buzz-app/pull/1?view=all#discussion_r1",
+  ],
+  ["MacIntel", { metaKey: true }, "http://example.com/path?query=yes#section"],
+  [
+    "Linux x86_64",
+    { ctrlKey: true },
+    "https://github.com/block/buzz-app/pull/1?view=all#discussion_r1",
+  ],
+  ["Win32", { ctrlKey: true }, "http://example.com/path?query=yes#section"],
+] as const)(
+  "opens desktop primary-modified click (%s) in the browser with the exact URL: %s",
+  (platform, modifier, target) => {
+    const invoke = desktopOpener(platform);
     const { anchor, onOpenLink } = mount(target);
     const event = new MouseEvent("click", {
       bubbles: true,
       cancelable: true,
-      metaKey: true,
+      ...modifier,
     });
     fireEvent(anchor, event);
     expect(event.defaultPrevented).toBe(true);
@@ -323,6 +356,29 @@ it.each([
     expect(onOpenLink).not.toHaveBeenCalled();
   },
 );
+
+it("does not invoke the desktop browser opener for the wrong platform modifier", () => {
+  const invoke = desktopOpener("MacIntel");
+  const { anchor, onOpenLink } = mount();
+  const ctrlOnMac = new MouseEvent("click", {
+    bubbles: true,
+    cancelable: true,
+    ctrlKey: true,
+  });
+  let prevented: boolean | undefined;
+  document.addEventListener(
+    "click",
+    (click) => {
+      prevented = click.defaultPrevented;
+      click.preventDefault();
+    },
+    { once: true },
+  );
+  fireEvent(anchor, ctrlOnMac);
+  expect(prevented).toBe(false);
+  expect(invoke).not.toHaveBeenCalled();
+  expect(onOpenLink).not.toHaveBeenCalled();
+});
 
 it("keeps ordinary desktop clicks in the pane", () => {
   const invoke = desktopOpener();

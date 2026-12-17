@@ -192,7 +192,13 @@ type Handoff = State & {
   rowButtons: ReturnType<typeof createRowButtons>;
   mute: ReturnType<typeof useOptimisticMute>;
   muteRecovery: RefObject<
-    { focus(channelId: string): void; closeMenu(): void } | undefined
+    | {
+        focus(channelId: string): void;
+        /** Reveals, holds and focuses the row where a move placed the channel. */
+        focusPlacement(channelId: string, saving: Promise<unknown>): void;
+        closeMenu(): void;
+      }
+    | undefined
   >;
   lifecycleCallbacks: RefObject<LifecycleCallbacks | undefined>;
   /** The Solo sidebar's shown chats nearest one, nearest first. */
@@ -232,7 +238,12 @@ export function ChannelNavigationProvider({
   const scope = connection.scope ?? "disconnected";
   const mute = useOptimisticMute(connection.session.sidebarPreferences.setMute);
   const muteRecovery = useRef<
-    { focus(channelId: string): void; closeMenu(): void } | undefined
+    | {
+        focus(channelId: string): void;
+        focusPlacement(channelId: string, saving: Promise<unknown>): void;
+        closeMenu(): void;
+      }
+    | undefined
   >(undefined);
   // biome-ignore lint/correctness/useExhaustiveDependencies: retire all sidebar callbacks when the relay session or scope changes.
   const menuActions = useMemo(createMenuActions, [connection.session, scope]);

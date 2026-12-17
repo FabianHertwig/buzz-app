@@ -8,6 +8,21 @@ import { createHash } from "node:crypto";
  * The production broker owns all pacing, signing, SSE and retry controls. */
 const REQUEST_PART = Symbol("request part");
 
+/** The unread repair read that `holdUnread()` holds. Self-contained: the page
+ * deadline hold runs its source in the browser. */
+export function isUnreadRepair(filter) {
+  return Boolean(
+    filter?.kinds?.includes(9) &&
+      filter["#h"]?.length &&
+      // Unread repair asks for edits too; a search preview's plain channel
+      // read does not.
+      filter.include_aux &&
+      filter.top_level === undefined &&
+      filter.depth_limit === undefined &&
+      filter.until === undefined,
+  );
+}
+
 export function policyRelay({
   viewer,
   relayAuthor,
@@ -18,6 +33,7 @@ export function policyRelay({
   discovery,
   acceptPublication,
   newChatCreation = false,
+  dmIds = [],
   latencyMs = 0,
   holdOlder = true,
   holdThreadPages = false,
@@ -353,6 +369,8 @@ export function policyRelay({
             );
           else {
             const consistency =
+              (newChatCreation ||
+                (ids.length === 1 && dmIds.includes(ids[0]))) &&
               filters[0].consistency === "strong"
                 ? { consistency: "strong" }
                 : {};
@@ -612,17 +630,7 @@ export function policyRelay({
           emptyRoster && filter.kinds?.includes(39002)
             ? []
             : answer(community, filter);
-        if (
-          heldUnread &&
-          filter.kinds?.includes(9) &&
-          filter["#h"]?.length &&
-          // Unread repair asks for edits too; a search preview's plain
-          // channel read does not.
-          filter.include_aux &&
-          filter.top_level === undefined &&
-          filter.depth_limit === undefined &&
-          filter.until === undefined
-        )
+        if (heldUnread && isUnreadRepair(filter))
           return new Promise((resolve, reject) => {
             const held = { community, pending: true, aborted: false };
             unreadHolds.push(held);

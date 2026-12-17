@@ -190,6 +190,8 @@ type ChannelActivityPopoverProps = {
   session: RelaySession;
   channelId: string;
   channelName: string;
+  /** Scope hover activity to one thread instead of the whole channel. */
+  threadRootId?: string | undefined;
   trigger: ReactElement;
   agents?: readonly string[] | undefined;
   agentProfiles?: ReadonlyMap<string, Profile> | undefined;
@@ -542,6 +544,7 @@ function HostedChannelActivityPopover({
   session,
   channelId,
   channelName,
+  threadRootId,
   trigger,
   agents,
   agentProfiles,
@@ -565,8 +568,18 @@ function HostedChannelActivityPopover({
     [session, channelId],
   );
   const snapshot = useSyncExternalStore(subscribe, get, get);
-  const items = snapshot.items ?? [];
-  const mentions = snapshot.mentions ?? [];
+  const items = useMemo(() => {
+    const all = snapshot.items ?? [];
+    return threadRootId
+      ? all.filter((item) => item.rootId === threadRootId)
+      : all;
+  }, [snapshot.items, threadRootId]);
+  const mentions = useMemo(() => {
+    const all = snapshot.mentions ?? [];
+    return threadRootId
+      ? all.filter((mention) => mention.messageId === threadRootId)
+      : all;
+  }, [snapshot.mentions, threadRootId]);
   const activeAgents = agents ?? [];
   const unread = items.length + mentions.length;
   const hasActivity = unread > 0 || activeAgents.length > 0;

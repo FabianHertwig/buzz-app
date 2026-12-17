@@ -95,7 +95,7 @@ for (const target of ["alpha", "profiles"]) {
   test(`quota recovery for ${target} stays quiet until attempts exhaust, then keeps retrying automatically until EOSE`, async ({
     page,
     app,
-  }, testInfo) => {
+  }) => {
     // Count inside the page: fetch settlement and its consumer's continuation
     // drain in one microtask checkpoint, even while the page clock is held.
     await page.addInitScript(() => {
@@ -210,9 +210,6 @@ for (const target of ["alpha", "profiles"]) {
           exact: true,
         })
         .click({ trial: true });
-      await page.screenshot({
-        path: testInfo.outputPath(`recovery-app-${target}-${width}.png`),
-      });
       await openChannelDetails(page);
       await openDiagnostics(page);
       await expect(notice(page)).toHaveCount(1);
@@ -236,7 +233,7 @@ for (const target of ["alpha", "profiles"]) {
 test("long recovery stays above the composer at enlarged text size", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.setViewportSize({ width: 390, height: 600 });
   await page.clock.install();
   await page.goto(app.origin);
@@ -287,9 +284,6 @@ test("long recovery stays above the composer at enlarged text size", async ({
   await form
     .getByRole("button", { name: "Send message", exact: true })
     .click({ trial: true });
-  await page.screenshot({
-    path: testInfo.outputPath("recovery-long-enlarged.png"),
-  });
   app.relay.releaseEose("alpha");
   await expect(warning).toHaveCount(0);
   await expect(input).toHaveText("Unsent recovery draft");
@@ -399,10 +393,7 @@ test.describe("public preview recovery", () => {
   });
   // Real browser geometry: the notice stays one line above the invitation
   // and leaves Join usable.
-  test("keeps recovery on one line clear of Join", async ({
-    page,
-    app,
-  }, testInfo) => {
+  test("keeps recovery on one line clear of Join", async ({ page, app }) => {
     await page.setViewportSize({ width: 390, height: 700 });
     await page.clock.install();
     await page.goto(app.origin);
@@ -472,9 +463,6 @@ test.describe("public preview recovery", () => {
       await invitation
         .getByRole("button", { name: "Join", exact: true })
         .click({ trial: true });
-      await page.screenshot({
-        path: testInfo.outputPath("recovery-preview.png"),
-      });
     } finally {
       app.relay.releaseEose(app.openChannelId);
     }

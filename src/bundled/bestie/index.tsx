@@ -16,12 +16,7 @@ import {
 } from "../../shared/design-system/ui/PanelHeader";
 import { BestieChooser } from "./BestieChooser";
 import { PinnedBestie } from "./PinnedBestie";
-import {
-  bestieRoute,
-  bestieDetailRoute,
-  bestieInlineRoute,
-  bestieConversationTarget,
-} from "./routes";
+import { bestieRoute, bestieDetailRoute, bestieInlineRoute } from "./routes";
 import { onBestieMade } from "../agents/BestieChoice";
 import { bestieTab, formerBestieTab } from "./BestieTab";
 import {
@@ -121,28 +116,8 @@ function BestieDestination({
     () => props.pageNavigation?.forSession(relay, connection),
     [props.pageNavigation, relay, connection],
   );
-  const target = request?.target;
-  const routed =
-    target?.kind === "page" &&
-    connection.status === "ready" &&
-    connection.viewer &&
-    connection.origin
-      ? bestieConversationTarget(
-          target.route?.params,
-          target.scope ?? {
-            viewer: connection.viewer,
-            communityOrigin: connection.origin,
-          },
-        )
-      : undefined;
   useEffect(() => request?.passThrough(() => true), [request]);
-  useEffect(() => {
-    if (!routed || request?.signal.aborted) return;
-    if (!request?.resolve(routed)) void props.navigation.open(routed);
-  }, [request, routed, props.navigation]);
-  // PageView can mount before it supplies this visit's navigation. Wait for
-  // that address before opening the default DM, or a saved thread is lost.
-  if (routed || (saved.agent && !request)) return null;
+  if (saved.agent && !request) return null;
   const established =
     connection.status === "ready" &&
     !!connection.viewer &&

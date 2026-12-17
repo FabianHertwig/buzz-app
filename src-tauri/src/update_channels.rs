@@ -1,5 +1,6 @@
-use crate::update_channel_config::{parse, Config};
+use crate::update_channel_config::{parse, Config, AUTOMATIC_ENV};
 use std::time::Duration;
+use tauri::utils::{config::BundleType, platform::bundle_type};
 use tauri::{Manager, State};
 use tauri_plugin_updater::UpdaterExt;
 
@@ -7,12 +8,61 @@ pub(crate) fn compiled_config() -> Option<Config> {
     if tauri::is_dev() || !cfg!(buzz_updater_enabled) {
         return None;
     }
-    parse(
+    let config = parse(
         option_env!("BUZZ_UPDATER_CHANNELS"),
         option_env!("BUZZ_UPDATER_ENDPOINT"),
         option_env!("BUZZ_UPDATER_PUBLIC_KEY").is_some_and(|key| !key.trim().is_empty()),
     )
-    .expect("Invalid compiled update channel configuration")
+    .expect("Invalid compiled update channel configuration")?;
+    let automatic = std::env::var(AUTOMATIC_ENV)
+        .ok()
+        .filter(|_| installs_unattended(bundle_type()) && replaces_without_elevation());
+    Some(config.with_automatic(automatic.as_deref()))
+}
+
+/// Whether the updater installs this bundle without asking anyone. It installs Linux deb
+/// and rpm packages through `pkexec` or another password prompt, and an unattended
+/// install would hold terminals and agents until someone answers it.
+pub(crate) fn installs_unattended(bundle: Option<BundleType>) -> bool {
+    !matches!(bundle, Some(BundleType::Deb | BundleType::Rpm))
+}
+
+/// Whether the updater can replace this macOS app bundle as the current user. When it
+/// cannot, it asks for an administrator password on the main thread, and an unattended
+/// install would hold the app, its terminals and agents until someone answers.
+#[cfg(target_os = "macos")]
+fn replaces_without_elevation() -> bool {
+    tauri::utils::platform::current_exe()
+        .ok()
+        .and_then(|exe| tauri_plugin_updater::extract_path_from_executable(&exe).ok())
+        .is_some_and(|bundle| bundle_writable(&bundle))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn replaces_without_elevation() -> bool {
+    true
+}
+
+/// The updater renames the bundle out of its folder. That needs write access to the
+/// folder and to the bundle itself (its `..` entry changes), and the right to delete
+/// the bundle, which an ACL can deny even where the folder is writable.
+#[cfg(target_os = "macos")]
+pub(crate) fn bundle_writable(bundle: &std::path::Path) -> bool {
+    /// `_DELETE_OK` from `<sys/unistd.h>`, which also checks the folder's
+    /// `delete_child` right.
+    const DELETE_OK: libc::c_int = 1 << 12;
+    bundle
+        .parent()
+        .is_some_and(|folder| allowed(folder, libc::W_OK))
+        && allowed(bundle, libc::W_OK)
+        && allowed(bundle, DELETE_OK)
+}
+
+#[cfg(target_os = "macos")]
+fn allowed(path: &std::path::Path, mode: libc::c_int) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), mode) } == 0)
 }
 
 #[tauri::command]

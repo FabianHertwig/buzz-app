@@ -59,3 +59,30 @@ export async function animationsSettled(target, { subtree = false } = {}) {
       `Animations still running after 10 s: ${running.join("; ")}`,
     );
 }
+
+// WebKit keeps a script animation, and the element it moves, for as long as
+// the animation has a timeline. Records each script animation the page starts
+// on an element in the document, for `heldAnimations`. Feature probes animate
+// a detached element once per page; they hold no view. Call it before the page
+// loads.
+export const trackAnimations = (page) =>
+  page.addInitScript(() => {
+    window.scriptAnimations = [];
+    const animate = Element.prototype.animate;
+    Element.prototype.animate = function (...options) {
+      const animation = animate.apply(this, options);
+      if (this.isConnected) window.scriptAnimations.push(animation);
+      return animation;
+    };
+  });
+
+// Counts the script animations that would keep in memory an element that has
+// left the document.
+export const heldAnimations = (page) =>
+  page.evaluate(
+    () =>
+      window.scriptAnimations.filter(
+        (animation) =>
+          animation.timeline && !animation.effect?.target?.isConnected,
+      ).length,
+  );

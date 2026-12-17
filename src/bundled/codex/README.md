@@ -138,7 +138,14 @@ loopback OpenAI revokes, and checks that setup offers **Sign in** for the error
 it reports. A personal-plan sign-in doesn't fail this way: Codex still lists its
 models. The opt-in live check uses the
 installed Codex account with a disposable workspace and simulated relay. It sends
-no Buzz messages. Set `BUZZ_CODEX_TEST_MODEL` to override its model.
+no Buzz messages. It uses the default reported by Codex. Set
+`BUZZ_CODEX_TEST_MODEL` to select a specific model.
+
+The live check includes a staging handoff across two threads. Codex pairs a release from a linked QA message with a local build ID. In a new thread, it uses the saved pair to select the matching mock sign-in code. To run just this scenario:
+
+```sh
+BUZZ_CODEX_TOOLS_ONLY=1 bin/node src/bundled/codex/live.mjs
+```
 
 ## Limits and boundaries
 
