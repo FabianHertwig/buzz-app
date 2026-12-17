@@ -470,7 +470,7 @@ it("readies the channel list while the group read is held, keeps held groups, an
   }
 });
 
-it("leaves a failed pass's list and error alone when the group scan it didn't wait for comes back", async () => {
+it("keeps a failed channel list's error when the group scan it didn't wait for comes back", async () => {
   const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
   const owner = createRelaySession({
     ...wire.transport,
@@ -503,13 +503,26 @@ it("leaves a failed pass's list and error alone when the group scan it didn't wa
       expect(channels.list().status).toBe("error");
     });
     const error = channels.list().error;
-    // A pass that failed reconciles nothing more: the scan coming back
-    // changes neither the list's status nor its channels.
+    // The scan coming back applies its groups as an exact lookup would:
+    // the failed list keeps its error and retry.
     for (const request of held)
       if (!request.signal?.aborted) request.respond([groupRoster]);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(wire.pending).toHaveLength(0);
-    expect(channels.get?.(group)).toBeUndefined();
+    await vi.waitFor(() => {
+      for (const request of wire.pending.splice(0))
+        request.respond(
+          request.filters.flatMap((filter) =>
+            filter.kinds?.includes(39000)
+              ? [
+                  metadata(relay, group, "Release captains", undefined, [
+                    ["public"],
+                    ["t", "group"],
+                  ]),
+                ]
+              : [groupRoster],
+          ),
+        );
+      expect(channels.get?.(group)).toMatchObject({ channelType: "group" });
+    });
     expect(channels.list()).toMatchObject({ status: "error", error });
   } finally {
     owner.dispose();
@@ -631,6 +644,11 @@ describe("a group scan the list didn't wait for", () => {
         expect(channels.get?.(groupA)?.viewerRole).toBeUndefined(),
       );
       expect(channels.list().status).toBe("ready");
+      // The scan's omissions are scoped to the groups it held: the ordinary
+      // channel it never lists stays.
+      expect(channels.list().channels.map((channel) => channel.id)).toContain(
+        other,
+      );
     } finally {
       owner.dispose();
     }
@@ -686,27 +704,24 @@ describe("a group scan the list didn't wait for", () => {
     }
   });
 
-  it("runs a refresh asked for while the pass waits on a stalled scan once, afterward", async () => {
+  it("starts a refresh at once while a group scan is stalled", async () => {
     const { wire, owner, channels } = setup();
     try {
       channels.ensureList();
       await fullPass(wire, owner, [groupRoster(groupA)]);
       channels.refreshList?.();
-      const late = await heldPass(wire);
+      const stalled = await heldPass(wire);
       const answer = answerer(() => []);
       await vi.waitFor(() => {
         for (const request of wire.pending.splice(0)) answer(request);
         expect(owner.session.live.snapshot().roster.state).toBe("verified");
       });
+      // The pass didn't wait on its group scan, so a refresh starts now.
       channels.refreshList?.();
-      channels.refreshList?.();
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      // Nothing starts while the pass waits.
-      expect(wire.pending.filter(isSystemScan)).toHaveLength(0);
-      late.respond([groupRoster(groupA)]);
-      await fullPass(wire, owner, [groupRoster(groupA)]);
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(wire.pending.filter(isSystemScan)).toHaveLength(0);
+      await vi.waitFor(() =>
+        expect(wire.pending.filter(isSystemScan)).toHaveLength(1),
+      );
+      expect(stalled.signal?.aborted).toBe(false);
     } finally {
       owner.dispose();
     }

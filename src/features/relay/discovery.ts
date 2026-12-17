@@ -1252,14 +1252,21 @@ export class DiscoveryState {
   retain(
     ids: ReadonlySet<string>,
     started: ReadonlyMap<string, RelayEvent>,
+    /** A read complete only for these ids: it judges none of the others. */
+    scope?: ReadonlySet<string>,
   ): boolean {
-    let changed = !this.complete;
-    this.complete = true;
+    const inScope = (id: string) => !scope || scope.has(id);
+    let changed = !scope && !this.complete;
+    if (!scope) this.complete = true;
     // Keep the last signed version: an old replay cannot undo authoritative loss.
     // A NIP-CL pass reads system channels through their own opt-in filter
     // into the same complete set, so one absence rule covers them too.
     for (const [id, roster] of this.rosters) {
-      if (!hasTag(roster, "p", this.viewer) || started.get(id) !== roster)
+      if (
+        !inScope(id) ||
+        !hasTag(roster, "p", this.viewer) ||
+        started.get(id) !== roster
+      )
         continue;
       // A lagging read replica can omit a roster; a later complete read that
       // lists the same version again restores what omission alone revoked.
@@ -1283,7 +1290,7 @@ export class DiscoveryState {
     // arrived since the scan began are newer than it, and stay.
     if (started instanceof RosterVersions)
       for (const id of [...this.held.keys()])
-        if (!ids.has(id))
+        if (!ids.has(id) && inScope(id))
           this.release(
             id,
             (held) =>
