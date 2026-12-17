@@ -60,10 +60,14 @@ async function fixture() {
     publishToolMessage,
   }));
   const tools = createHostedTools(clientFor);
+  const turns: { agent: string; state: string; timestamp: number }[] = [];
+  const release = vi.fn();
+  const activate = vi.fn(() => release);
   const connect = () => ({
     agentActivity: {
-      snapshot: () => ({ turns: [] }),
+      snapshot: () => ({ turns }),
       subscribe: () => () => {},
+      activate,
     },
   });
   let connection = connect();
@@ -99,6 +103,9 @@ async function fixture() {
     reconnect,
     clientFor,
     listed,
+    turns,
+    activate,
+    release,
     claimToolCall,
     settleToolCall,
     publishToolMessage,
@@ -199,10 +206,22 @@ it("stops asking a server that has no tool call routes", async () => {
   stop();
 });
 
-it("claims again when the connection changes with no state between", async () => {
+it("claims again when the connection changes, and runs the call only after its stopped run has ended", async () => {
   const h = await fixture();
-  const reply = deferred<string>();
-  h.callHostedTool.mockReturnValueOnce(reply.promise);
+  // Like Agents: a call that still runs is joined under its id, whichever
+  // signal the repeat carries.
+  const live = new Map<string, Promise<string>>();
+  const first = deferred<string>();
+  let runs = 0;
+  h.callHostedTool.mockImplementation((call) => {
+    const joined = live.get(call.id);
+    if (joined) return joined;
+    const result = ++runs === 1 ? first.promise : Promise.resolve("done");
+    live.set(call.id, result);
+    const end = () => live.delete(call.id);
+    result.then(end, end);
+    return result;
+  });
   h.claimToolCall
     .mockResolvedValueOnce(claimed("lease-1"))
     // The old connection's request ends only when its signal stops it.
@@ -219,17 +238,18 @@ it("claims again when the connection changes with no state between", async () =>
   h.reconnect();
   await vi.advanceTimersByTimeAsync(0);
   expect(h.claimToolCall).toHaveBeenCalledTimes(3);
-  // The stopped run settles nothing, so the call runs again when claimed.
-  expect(h.callHostedTool).toHaveBeenCalledTimes(2);
+  // The stopped tool still unwinds; the new claim waits for it.
+  expect(runs).toBe(1);
+  first.reject(new Error("The tool failed as it stopped"));
+  await vi.advanceTimersByTimeAsync(0);
+  // Its failure is not this claim's result: the call ran again.
+  expect(runs).toBe(2);
   expect(h.settleToolCall).toHaveBeenCalledExactlyOnceWith(
     expect.anything(),
     expect.objectContaining({ lease: "lease-2" }),
     { text: "done", isError: false },
     expect.any(AbortSignal),
   );
-  reply.reject(new DOMException("stopped", "AbortError"));
-  await vi.advanceTimersByTimeAsync(0);
-  expect(h.settleToolCall).toHaveBeenCalledTimes(1);
   stop();
 });
 
@@ -339,4 +359,78 @@ it("asks each agent's own community's server, and a server without the routes st
     h.claimToolCall.mock.calls.every(([who]) => who.pubkey === agent.pubkey),
   ).toBe(true);
   stop();
+});
+
+it("does not start a call that timed out, and stops a tool at the call's deadline", async () => {
+  const h = await fixture();
+  let stopped: AbortSignal | undefined;
+  h.callHostedTool.mockImplementation(
+    (_call, signal) =>
+      new Promise((_resolve, reject) => {
+        stopped = signal;
+        signal?.addEventListener("abort", () =>
+          reject(new DOMException("stopped", "AbortError")),
+        );
+      }),
+  );
+  h.claimToolCall
+    .mockResolvedValueOnce({ ...claimed("lease-1"), deadline: Date.now() })
+    .mockResolvedValueOnce({
+      ...claimed("lease-2"),
+      id: "call-2",
+      deadline: Date.now() + 5000,
+    });
+  const stop = h.start();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.callHostedTool).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(h.callHostedTool).toHaveBeenCalledTimes(1);
+  expect(stopped?.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(stopped?.aborted).toBe(true);
+  expect(h.settleToolCall).not.toHaveBeenCalled();
+  stop();
+});
+
+it("reports an image-only reply as an error instead of an empty success", async () => {
+  const h = await fixture();
+  h.callHostedTool
+    .mockResolvedValueOnce({ data: "AAAA", type: "image/png" })
+    .mockResolvedValueOnce({
+      data: "AAAA",
+      type: "image/png",
+      text: "A chart",
+    });
+  h.claimToolCall
+    .mockResolvedValueOnce(claimed("lease-1"))
+    .mockResolvedValueOnce({ ...claimed("lease-2"), id: "call-2" });
+  const stop = h.start();
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(h.settleToolCall.mock.calls.map(([, , result]) => result)).toEqual([
+    {
+      text: "example_tool returned an image, which a hosted agent cannot receive.",
+      isError: true,
+    },
+    { text: "A chart", isError: false },
+  ]);
+  stop();
+});
+
+it("observes activity while it has agents, and a turn whose end was missed does not keep it asking", async () => {
+  const h = await fixture();
+  h.turns.push({
+    agent: agent.pubkey,
+    state: "unknown",
+    timestamp: Date.now(),
+  });
+  const stop = h.start();
+  expect(h.activate).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(130_000);
+  const asked = h.claimToolCall.mock.calls.length;
+  expect(asked).toBeGreaterThan(30);
+  await vi.advanceTimersByTimeAsync(600_000);
+  expect(h.claimToolCall).toHaveBeenCalledTimes(asked);
+  expect(h.release).not.toHaveBeenCalled();
+  stop();
+  expect(h.release).toHaveBeenCalledTimes(1);
 });

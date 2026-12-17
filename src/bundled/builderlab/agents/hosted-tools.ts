@@ -103,12 +103,14 @@ export function createHostedTools(
       | Readonly<{
           credential: Credential;
           connection: unknown;
+          activity: Readonly<{ activate(): () => void }>;
           signal: AbortSignal;
           since: number;
         }>
       | undefined;
     let controller: AbortController | undefined;
     let stopActivity: (() => void) | undefined;
+    let release: (() => void) | undefined;
     // Servers without tool call routes, each with the sign-in that found it
     // so; they are not asked again under that sign-in. One server lacking
     // the routes says nothing of another community's.
@@ -116,10 +118,15 @@ export function createHostedTools(
     // The scope each agent's claim loop serves. A loop of an ended scope
     // leaves only after its request rejects, so it must not hold off the next.
     const claiming = new Map<string, NonNullable<typeof scope>>();
-    const running = new Map<
-      string,
-      { claim: ToolCallClaim; signal: AbortSignal }
-    >();
+    type Run = {
+      claim: ToolCallClaim;
+      signal: AbortSignal;
+      done: Promise<void>;
+    };
+    const running = new Map<string, Run>();
+
+    const served = (entry: Agent) =>
+      entry.place === "hosted" && !entry.unfinished && entry.type === type;
 
     function wanted(agent: Agent, active: NonNullable<typeof scope>) {
       if (
@@ -127,26 +134,25 @@ export function createHostedTools(
         absent.get(clientFor(agent.relay)) === active.credential ||
         !agents
           .snapshot()
-          .agents.some(
-            (entry) =>
-              entry.key === agent.key &&
-              entry.place === "hosted" &&
-              !entry.unfinished &&
-              entry.type === type,
-          )
+          .agents.some((entry) => entry.key === agent.key && served(entry))
       )
         return false;
-      if (Date.now() - active.since < CALL_DEADLINE_MS) return true;
+      const now = Date.now();
+      if (now - active.since < CALL_DEADLINE_MS) return true;
       if ([...running.keys()].some((key) => key.startsWith(`${agent.key}:`)))
         return true;
       const connection = relay.snapshot();
       return (
         connection.status === "ready" &&
-        connection.session.agentActivity
-          .snapshot()
-          .turns.some(
-            (turn) => turn.agent === agent.pubkey && turn.state !== "ended",
-          )
+        connection.session.agentActivity.snapshot().turns.some(
+          (turn) =>
+            turn.agent === agent.pubkey &&
+            (turn.state === "working" ||
+              // A turn whose end was missed stays unknown for good. Its last
+              // sign of life counts only as long as a call of its could wait.
+              (turn.state === "unknown" &&
+                now - turn.timestamp < CALL_DEADLINE_MS)),
+        )
       );
     }
 
@@ -177,56 +183,77 @@ export function createHostedTools(
       }
     }
 
+    async function execute(agent: Agent, state: Run) {
+      const { claim, signal } = state;
+      const left = claim.deadline - Date.now();
+      // Stopped, or timed out at Beekeeper, while it waited: the tool must
+      // not act for a call that is over.
+      if (signal.aborted || left <= 0) return;
+      const expired = new AbortController();
+      const timer = setTimeout(() => expired.abort(), left);
+      const live = AbortSignal.any([signal, expired.signal]);
+      let result: { text: string; isError: boolean };
+      try {
+        const reply = await agents.callHostedTool(
+          {
+            id: claim.id,
+            turn: claim.turn,
+            pubkey: agent.pubkey,
+            channel: claim.channel,
+            ...(claim.root ? { root: claim.root } : {}),
+            name: claim.name,
+            args: claim.args,
+          },
+          live,
+        );
+        // Beekeeper takes text only. An empty success would hide the image.
+        if (typeof reply !== "string" && !reply.text)
+          throw new Error(
+            `${claim.name} returned an image, which a hosted agent cannot receive.`,
+          );
+        result = {
+          text: typeof reply === "string" ? reply : (reply.text ?? ""),
+          isError: false,
+        };
+      } catch (error) {
+        // A call this app stopped stays unsettled, so a later claim runs it.
+        if (
+          live.aborted ||
+          (error instanceof Error && error.name === "AbortError")
+        )
+          return;
+        result = {
+          text: error instanceof Error ? error.message : String(error),
+          isError: true,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+      await settle(
+        agent,
+        state,
+        { ...result, text: withinLimit(result.text) },
+        live,
+      );
+    }
+
     function run(agent: Agent, claim: ToolCallClaim, signal: AbortSignal) {
       const key = `${agent.key}:${claim.id}`;
       const prior = running.get(key);
       // The lease ran out while the tool still runs: settle with the new one.
-      // A run that an ended scope stopped settles nothing, so the call runs again.
       if (prior?.signal === signal) {
         prior.claim = claim;
         return;
       }
-      const state = { claim, signal };
-      running.set(key, state);
       if (!names.includes(claim.name)) names.push(claim.name);
-      void (async () => {
-        let result: { text: string; isError: boolean };
-        try {
-          const reply = await agents.callHostedTool(
-            {
-              id: claim.id,
-              turn: claim.turn,
-              pubkey: agent.pubkey,
-              channel: claim.channel,
-              ...(claim.root ? { root: claim.root } : {}),
-              name: claim.name,
-              args: claim.args,
-            },
-            signal,
-          );
-          result = {
-            text: typeof reply === "string" ? reply : (reply.text ?? ""),
-            isError: false,
-          };
-        } catch (error) {
-          // A call this app stopped stays unsettled, so a later claim runs it.
-          if (
-            signal.aborted ||
-            (error instanceof Error && error.name === "AbortError")
-          )
-            return;
-          result = {
-            text: error instanceof Error ? error.message : String(error),
-            isError: true,
-          };
-        }
-        await settle(
-          agent,
-          state,
-          { ...result, text: withinLimit(result.text) },
-          signal,
-        );
-      })()
+      // A run that an ended scope stopped settles nothing, so the call runs
+      // again. Agents joins a call that still runs under its id, so this one
+      // starts only after the stopped run has ended: the end of that run
+      // must not pass as this claim's result.
+      const state: Run = { claim, signal, done: Promise.resolve() };
+      running.set(key, state);
+      state.done = (prior?.done ?? Promise.resolve())
+        .then(() => execute(agent, state))
         .catch((error) => {
           if (!signal.aborted)
             console.warn("Builderlab tool call was not settled", {
@@ -280,6 +307,14 @@ export function createHostedTools(
     function sync() {
       const active = scope;
       if (!active) return;
+      // A new turn is seen only while activity is observed, which Agent
+      // Activity being off would otherwise leave to chance.
+      if (agents.snapshot().agents.some(served))
+        release ??= active.activity.activate();
+      else {
+        release?.();
+        release = undefined;
+      }
       for (const agent of agents.snapshot().agents) {
         if (claiming.get(agent.key) === active || !wanted(agent, active))
           continue;
@@ -302,12 +337,15 @@ export function createHostedTools(
         controller?.abort();
         stopActivity?.();
         stopActivity = undefined;
+        release?.();
+        release = undefined;
         scope = undefined;
         if (credential && next) {
           controller = new AbortController();
           scope = {
             credential,
             connection: next,
+            activity: next.agentActivity,
             signal: controller.signal,
             since: Date.now(),
           };
@@ -326,6 +364,7 @@ export function createHostedTools(
     return () => {
       for (const stop of stops) stop();
       stopActivity?.();
+      release?.();
       controller?.abort();
       scope = undefined;
     };

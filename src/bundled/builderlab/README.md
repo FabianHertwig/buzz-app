@@ -110,7 +110,13 @@ community, not the one in view: Agents also posts queued messages for
 communities that are connected but not selected. Beekeeper names the tools its agents may call; the tool's plugin
 must also allow hosted agents. The app asks for calls only while signed in
 with a connected community, for the first two minutes and then while one of
-the agent's turns is in view. A server without these routes is not asked
+the agent's turns is in view: one that is working, or one that gave its last
+sign of life within two minutes. The plugin keeps agent activity observed
+while it has hosted agents, so a new turn is seen with Agent Activity off. A
+call that timed out at Beekeeper is not started, and a running tool stops at
+the call's deadline. A call claimed again after a reconnect starts only when
+its stopped run has ended. A tool's image without text is reported as an
+error, because Beekeeper takes text only. A server without these routes is not asked
 again for that sign-in.
 Beekeeper accepts an owner proof only from the Buzz key bound to the signed-in
 Builderlab account. After sign-in, and again before each activation, the plugin
