@@ -44,6 +44,7 @@ import {
   ChatCircleIcon,
   CheckIcon,
   DotsThreeIcon,
+  PencilSimpleIcon,
   XIcon,
 } from "../../shared/design-system/icons/index";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
@@ -53,6 +54,10 @@ import { FullPageSurface } from "../../shared/design-system/ui/FullPageSurface";
 import { InlineHeader } from "../../shared/design-system/ui/Header";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { NavigationItem } from "../../shared/design-system/ui/NavigationItem";
+import {
+  PopoverPopup,
+  PopoverRoot,
+} from "../../shared/design-system/ui/Popover";
 import { Tabs } from "../../shared/design-system/ui/Tabs";
 import {
   MenuIcon,
@@ -90,6 +95,7 @@ import {
   type SavedFilter,
   type SavedLabel,
 } from "./model";
+import { NoteEditor } from "./ItemEditor";
 import { scopeOf, useReminders } from "./react";
 import styles from "./Reminders.module.css";
 import listRowStyles from "../../features/messages/MessageListRow.module.css";
@@ -583,6 +589,9 @@ function ReminderRow({
   const [busy, setBusy] = useState(false);
   const [dueButton, setDueButton] = useState<HTMLElement | null>(null);
   const [customTime, setCustomTime] = useState(false);
+  const [moreButton, setMoreButton] = useState<HTMLElement | null>(null);
+  const [editingNote, setEditingNote] = useState(false);
+  const noteAction = reminder.note ? "Edit note" : "Add note";
   const present = useIsPresent();
   const update = (action: () => Promise<unknown>) => {
     if (busy) return;
@@ -883,6 +892,7 @@ function ReminderRow({
             <MenuTrigger
               render={
                 <IconButton
+                  ref={setMoreButton}
                   hint="familiar"
                   disabled={busy}
                   aria-label={`More actions: ${sender}`}
@@ -912,6 +922,19 @@ function ReminderRow({
                 </MenuItem>
               )}
               {(open ?? openConversation) && <MenuSeparator />}
+              <MenuItem
+                disabled={busy}
+                // The menu hands focus back to its button first, then the
+                // note opens below it.
+                onClick={() =>
+                  requestAnimationFrame(() => setEditingNote(true))
+                }
+              >
+                <MenuIcon>
+                  <PencilSimpleIcon size={16} />
+                </MenuIcon>
+                {`${noteAction}…`}
+              </MenuItem>
               {!showLabel && (
                 <MenuSubmenu>
                   <MenuSubmenuTrigger>
@@ -934,6 +957,14 @@ function ReminderRow({
               )}
             </MenuPopup>
           </MenuRoot>
+          <NotePopover
+            reminder={reminder}
+            reminders={reminders}
+            title={noteAction}
+            anchor={moreButton}
+            open={editingNote}
+            onOpenChange={setEditingNote}
+          />
         </span>
       </div>
     </motion.li>
@@ -979,6 +1010,41 @@ function CustomTimePopover({
         onOpenChange(false);
       }}
     />
+  );
+}
+
+/** The note on its own, below the ⋯ button. */
+function NotePopover({
+  reminder,
+  reminders,
+  title,
+  anchor,
+  open,
+  onOpenChange,
+}: {
+  reminder: Reminder;
+  reminders: Reminders;
+  title: string;
+  anchor: HTMLElement | null;
+  open: boolean;
+  onOpenChange(open: boolean): void;
+}) {
+  return (
+    <PopoverRoot open={open} onOpenChange={onOpenChange}>
+      <PopoverPopup
+        anchor={anchor}
+        side="bottom"
+        align="end"
+        aria-label={title}
+      >
+        <NoteEditor
+          note={reminder.note}
+          required={!reminder.target}
+          save={(note) => reminders.editNote(reminder.id, note)}
+          close={() => onOpenChange(false)}
+        />
+      </PopoverPopup>
+    </PopoverRoot>
   );
 }
 

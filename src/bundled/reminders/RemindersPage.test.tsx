@@ -242,6 +242,43 @@ it("marks done, snoozes, relabels and dismisses a pending item from its row", as
   expect(reminders.cancel).toHaveBeenCalledWith("due soon");
 });
 
+it("adds or edits a saved item's note from its row, and keeps a note-only item's note", async () => {
+  const user = userEvent.setup();
+  const state = {
+    status: "ready" as const,
+    reminders: [
+      reminder("due soon", "pending", 1, now + 600),
+      {
+        id: "note",
+        eventId: "note-event",
+        createdAt: 2,
+        status: "pending" as const,
+        note: "stand-up",
+      },
+    ],
+  };
+  const reminders = {
+    snapshot: () => state,
+    subscribe: () => () => {},
+    editNote: vi.fn(() => Promise.resolve()),
+  } as unknown as Reminders;
+  page(reminders);
+  await user.click(screen.getByRole("button", { name: "More actions: Ada" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Add note…" }));
+  const add = await screen.findByRole("dialog", { name: "Add note" });
+  await user.type(within(add).getByLabelText(/^Note/), "Call back");
+  await user.click(within(add).getByRole("button", { name: "Save" }));
+  expect(reminders.editNote).toHaveBeenCalledWith("due soon", "Call back");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await user.click(
+    screen.getByRole("button", { name: "More actions: Reminder" }),
+  );
+  await user.click(await screen.findByRole("menuitem", { name: "Edit note…" }));
+  const edit = await screen.findByRole("dialog", { name: "Edit note" });
+  await user.clear(within(edit).getByLabelText(/^Note/));
+  expect(within(edit).getByRole("button", { name: "Save" })).toBeDisabled();
+});
+
 it("shows a note-only reminder without an open action", () => {
   page([
     {

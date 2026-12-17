@@ -160,3 +160,39 @@ export function ItemEditor({
     </EditorForm>
   );
 }
+
+/** A saved item's note on its own, saved without touching its due time. An
+ * item without a message needs its note, since that's all it has. */
+export function NoteEditor({
+  note: initialNote = "",
+  required,
+  save,
+  close,
+}: {
+  note?: string | undefined;
+  required: boolean;
+  /** Closes on success; a thrown error stays in the editor. */
+  save(note: string): Promise<unknown>;
+  close(): void;
+}) {
+  const [note, setNote] = useState(initialNote);
+  return (
+    <EditorForm
+      valid={!required || note.trim() !== ""}
+      save={() => save(note)}
+      close={close}
+    >
+      {({ pending, changed }) => (
+        <NoteField
+          value={note}
+          optional={!required}
+          disabled={pending}
+          onChange={(next) => {
+            setNote(next);
+            changed();
+          }}
+        />
+      )}
+    </EditorForm>
+  );
+}

@@ -413,6 +413,41 @@ describe("reminder writes and reconciliation", () => {
     ).not.toHaveProperty("notBefore");
   });
 
+  it("changes only an item's note, keeping its state, due time and label", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 100_000 });
+    const h = harness([
+      wire("e0", 90, "done", "r1", "reply"),
+      wire("e1", 90, "pending", "r2", "keep", 500),
+    ]);
+    await h.model.capability.refresh();
+    await h.model.capability.editNote("r1", " Call back ");
+    await h.model.capability.editNote("r2", "Later");
+    await h.model.capability.editNote("r2", " ");
+    expect(h.signed[0]).toMatchObject({
+      d: "r1",
+      expiration: expect.any(Number),
+      content: { target, note: "Call back", status: "done", label: "reply" },
+    });
+    expect(h.signed.slice(1)).toEqual([
+      {
+        d: "r2",
+        createdAt: 100,
+        notBefore: 500,
+        content: { target, note: "Later", status: "pending", label: "keep" },
+      },
+      {
+        d: "r2",
+        createdAt: 101,
+        notBefore: 500,
+        content: { target, status: "pending", label: "keep" },
+      },
+    ]);
+    const note = await h.model.capability.create(undefined, 400, "Buy milk");
+    await expect(h.model.capability.editNote(note, "")).rejects.toThrow(
+      "needs a message or a note",
+    );
+  });
+
   it("restores a dismissed item as undated and pending", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: 100_000 });
     const h = harness([wire("e0", 90, "cancelled", "r1", "reply")]);

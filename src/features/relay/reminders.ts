@@ -94,6 +94,10 @@ export type Reminders = Readonly<{
     }>,
     guard?: WriteGuard,
   ): Promise<void>;
+  /** Replaces a reminder's note, keeping its status, due time and label as
+   * they are when the write runs. A blank note removes it, except that an
+   * item without a message keeps needing one. */
+  editNote(id: string, note: string, guard?: WriteGuard): Promise<void>;
   /** Moves a reminder to another label, or to none when undefined. */
   relabel(
     id: string,
@@ -339,6 +343,21 @@ export function createReminders(options: {
     ...(label !== undefined ? { label } : {}),
   });
 
+  /** A reminder's next write with this label, in the state and at the due
+   * time it has now. */
+  const inPlace = (current: Reminder, label: string | undefined) =>
+    current.status === "pending"
+      ? {
+          ...(current.notBefore !== undefined
+            ? { notBefore: current.notBefore }
+            : {}),
+          content: content(current, "pending", label),
+        }
+      : {
+          expiration: expiration(),
+          content: content(current, current.status, label),
+        };
+
   const capability: Reminders = Object.freeze({
     snapshot: () => state,
     subscribe(listener: () => void) {
@@ -471,23 +490,23 @@ export function createReminders(options: {
         },
         guard,
       ),
-    relabel: (id, label, guard) =>
+    editNote: (id, note, guard) =>
       replace(
         id,
-        (current) =>
-          current.status === "pending"
-            ? {
-                ...(current.notBefore !== undefined
-                  ? { notBefore: current.notBefore }
-                  : {}),
-                content: content(current, "pending", label),
-              }
-            : {
-                expiration: expiration(),
-                content: content(current, current.status, label),
-              },
+        (current) => {
+          const trimmed = note.trim();
+          if (!current.target && !trimmed)
+            throw new Error("A saved item needs a message or a note");
+          const { note: _, ...rest } = current;
+          return inPlace(
+            trimmed ? { ...rest, note: trimmed } : rest,
+            current.label,
+          );
+        },
         guard,
       ),
+    relabel: (id, label, guard) =>
+      replace(id, (current) => inPlace(current, label), guard),
     async suggest(id, revision, { label, notBefore }) {
       // The user didn't start this write, so it must not replace an edit from
       // another device that hasn't reached this one: read the relay's head

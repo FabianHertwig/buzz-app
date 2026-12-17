@@ -173,6 +173,7 @@ const reminders: Reminders = {
       notBefore: change.notBefore,
       note: change.note?.trim() || undefined,
     }),
+  editNote: async (id, note) => update(id, { note: note.trim() || undefined }),
   relabel: async (id, label) => update(id, { label }),
   suggest: async (id, _revision, { label, notBefore }) =>
     update(id, { label, notBefore }),
