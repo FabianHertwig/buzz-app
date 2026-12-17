@@ -110,7 +110,21 @@ export function createHostedTools(
       | undefined;
     let controller: AbortController | undefined;
     let stopActivity: (() => void) | undefined;
-    let release: (() => void) | undefined;
+    // The activity lease, `null` while `activate` runs: it notifies `sync`
+    // before it returns, which must not take a second lease.
+    let release: (() => void) | null | undefined;
+    function observe(activity?: Readonly<{ activate(): () => void }>) {
+      if (!activity) {
+        release?.();
+        release = undefined;
+      } else if (release === undefined) {
+        release = null;
+        const stop = activity.activate();
+        // A notification during `activate` may have ended the need for it.
+        if (release === null) release = stop;
+        else stop();
+      }
+    }
     // Servers without tool call routes, each with the sign-in that found it
     // so; they are not asked again under that sign-in. One server lacking
     // the routes says nothing of another community's.
@@ -309,12 +323,9 @@ export function createHostedTools(
       if (!active) return;
       // A new turn is seen only while activity is observed, which Agent
       // Activity being off would otherwise leave to chance.
-      if (agents.snapshot().agents.some(served))
-        release ??= active.activity.activate();
-      else {
-        release?.();
-        release = undefined;
-      }
+      observe(
+        agents.snapshot().agents.some(served) ? active.activity : undefined,
+      );
       for (const agent of agents.snapshot().agents) {
         if (claiming.get(agent.key) === active || !wanted(agent, active))
           continue;
@@ -337,8 +348,7 @@ export function createHostedTools(
         controller?.abort();
         stopActivity?.();
         stopActivity = undefined;
-        release?.();
-        release = undefined;
+        observe();
         scope = undefined;
         if (credential && next) {
           controller = new AbortController();
@@ -364,7 +374,7 @@ export function createHostedTools(
     return () => {
       for (const stop of stops) stop();
       stopActivity?.();
-      release?.();
+      observe();
       controller?.abort();
       scope = undefined;
     };

@@ -62,11 +62,20 @@ async function fixture() {
   const tools = createHostedTools(clientFor);
   const turns: { agent: string; state: string; timestamp: number }[] = [];
   const release = vi.fn();
-  const activate = vi.fn(() => release);
+  // Like the real one, taking the first lease notifies its subscribers
+  // before `activate` returns.
+  const observers = new Set<() => void>();
+  const activate = vi.fn(() => {
+    for (const observer of observers) observer();
+    return release;
+  });
   const connect = () => ({
     agentActivity: {
       snapshot: () => ({ turns }),
-      subscribe: () => () => {},
+      subscribe: (observer: () => void) => {
+        observers.add(observer);
+        return () => observers.delete(observer);
+      },
       activate,
     },
   });
