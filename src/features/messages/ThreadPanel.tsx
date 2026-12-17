@@ -33,6 +33,15 @@ import { MessageEditScope } from "./MessageEditScope";
 import { useMessageSelectionCopy } from "./selection-copy";
 import { ReplySummary } from "./ReplySummary";
 import { ReplyBranch } from "./ReplyBranch";
+import type { VirtualizerHandle } from "virtua";
+import { renderedOncePerRender } from "./rendered-once-per-render";
+import {
+  THREAD_VIRTUALIZE_THRESHOLD,
+  computeKeptThreadIndices,
+  DeferredThreadVirtualizer,
+  indexBranchUnreadCounts,
+  isThreadVirtualizerSupported,
+} from "./thread-virtual";
 import { replyTree } from "./reply-tree";
 import { useChannelIdentityNames } from "../identity-names/react";
 import { formatPublicKey } from "../../shared/identity/public-key";
@@ -959,6 +968,29 @@ function ThreadMessages({
     unreadSnapshot,
     unreadSnapshot,
   );
+  // Pre-index descendant unread counts once per unread/reply update so rendering
+  // each branch reads O(1) instead of scanning session.unread.attention per row.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: threadUnread invalidates this memo whenever thread unread attention updates.
+  const branchUnreadCounts = useMemo(
+    () =>
+      indexBranchUnreadCounts(
+        snapshot.replies,
+        tree,
+        branchReplies.size > 0,
+        (id) =>
+          session.unread.attention(channelId, id, unreadRequest?.readThrough)
+            .unread,
+      ),
+    [
+      snapshot.replies,
+      tree,
+      branchReplies.size,
+      session.unread,
+      channelId,
+      unreadRequest?.readThrough,
+      threadUnread,
+    ],
+  );
   const [expandedActivity, setExpandedActivity] = useState<ReadonlySet<string>>(
     new Set(),
   );
@@ -1107,6 +1139,13 @@ function ThreadMessages({
   const atLine = useRef(false);
   const rowsRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLOListElement>(null);
+  const virtualizerHandle = useRef<VirtualizerHandle>(null);
+  const previousTopLevelIds = useRef<readonly string[]>([]);
+  const [virtualMetrics, setVirtualMetrics] = useState({
+    measured: false,
+    width: 0,
+    startMargin: 0,
+  });
   const unreadLineRef = useRef<HTMLDivElement>(null);
   const firstVisibleRow = useCallback(
     (element: HTMLElement, top: number, listOnly = false) => {
@@ -2494,6 +2533,43 @@ function ThreadMessages({
     observer.observe(end);
     return () => observer.disconnect();
   }, [followEnd]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure startMargin when the thread root changes.
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (!element || !isThreadVirtualizerSupported()) return;
+    const measure = () => {
+      const width = element.clientWidth;
+      const list = listRef.current;
+      let startMargin = 0;
+      if (list) {
+        const listRect = list.getBoundingClientRect();
+        const elementRect = element.getBoundingClientRect();
+        if (
+          listRect.height > 0 ||
+          listRect.top !== 0 ||
+          elementRect.top !== 0
+        ) {
+          startMargin = Math.max(
+            0,
+            Math.round(listRect.top - elementRect.top + element.scrollTop),
+          );
+        }
+      }
+      setVirtualMetrics((current) =>
+        current.measured &&
+        current.width === width &&
+        current.startMargin === startMargin
+          ? current
+          : { measured: true, width, startMargin },
+      );
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    const content = element.querySelector("[data-thread-rows]");
+    if (content) observer.observe(content);
+    return () => observer.disconnect();
+  }, [snapshot.root?.id]);
   // A reply-hold release remounts the composer below the history, and the
   // browser can clamp a history at its end while it lays out the new one, with
   // no size change for the observer above to see. The scroll that clamp reports
@@ -2653,12 +2729,10 @@ function ThreadMessages({
     positioned.current = true;
     follow.current = false;
   };
-  let previousReply: ChannelMessage | undefined = snapshot.root;
-  let previousParent: string | undefined;
-  let previousDay = snapshot.root
+  const initialPreviousDay = snapshot.root
     ? new Date(snapshot.root.createdAt * 1000).toDateString()
     : undefined;
-  function renderReplies(parent: string | undefined, depth = 0): ReactNode {
+  function prepareReplyLevel(parent: string | undefined, depth = 0) {
     const chronologicalSiblings = tree.children.get(parent) ?? [];
     // Outcome captions stay within one displayed level, so a collapsed branch
     // cannot hide the reply that owns a request's outcome.
@@ -2693,9 +2767,26 @@ function ThreadMessages({
     const hidden = new Set(
       groups.flatMap((group) => (open(group.ids) ? [] : group.ids)),
     );
-    return siblings.map((row, index) => {
+    type PreparedReplyItem = {
+      row: ChannelMessage;
+      nextRow: ChannelMessage | undefined;
+      continuation: boolean;
+      previousOwnsSurface: boolean;
+      day: boolean;
+      group: (typeof groups)[number] | undefined;
+      children: readonly ChannelMessage[] | undefined;
+      descendants: readonly ChannelMessage[];
+    };
+    const items: PreparedReplyItem[] = [];
+    let previousReply: ChannelMessage | undefined =
+      depth === 0 ? snapshot.root : undefined;
+    let previousParent: string | undefined;
+    let previousDay = depth === 0 ? initialPreviousDay : undefined;
+    for (let index = 0; index < siblings.length; index++) {
+      const row = siblings[index];
+      if (!row) continue;
       const group = groupsByFirst.get(row.id);
-      if (hidden.has(row.id) && !group) return null;
+      if (hidden.has(row.id) && !group) continue;
       const nextRow =
         row.audience === "agents"
           ? siblings[index + 1]
@@ -2726,18 +2817,33 @@ function ThreadMessages({
       const currentDay = new Date(row.createdAt * 1000).toDateString();
       const day = depth === 0 && previousDay !== currentDay;
       if (depth === 0) previousDay = currentDay;
-      previousReply =
-        children?.length && !expanded.has(row.id) ? undefined : row;
+      // A row with replies breaks continuation for the next sibling whether
+      // its branch is collapsed or expanded.
+      previousReply = children?.length ? undefined : row;
       previousParent = parent;
-      const descendants = branchReplies.get(row.id) ?? [];
-      const unreadCount = descendants.filter(
-        (reply) =>
-          session.unread.attention(
-            channelId,
-            reply.id,
-            unreadRequest?.readThrough,
-          ).unread,
-      ).length;
+      items.push({
+        row,
+        nextRow,
+        continuation,
+        previousOwnsSurface,
+        day,
+        group,
+        children,
+        descendants: branchReplies.get(row.id) ?? [],
+      });
+    }
+    const renderItem = (item: PreparedReplyItem) => {
+      const {
+        row,
+        nextRow,
+        continuation,
+        previousOwnsSurface,
+        day,
+        group,
+        children,
+        descendants,
+      } = item;
+      const unreadCount = branchUnreadCounts.get(row.id) ?? 0;
       const unreadLabel = unreadCount
         ? `${unreadCount} new in available replies`
         : undefined;
@@ -2978,7 +3084,12 @@ function ThreadMessages({
           </ReplyBranch>
         </li>
       );
-    });
+    };
+    return { items, renderItem };
+  }
+  function renderReplies(parent: string | undefined, depth = 0): ReactNode {
+    const level = prepareReplyLevel(parent, depth);
+    return level.items.map(level.renderItem);
   }
   const selectedParent = snapshot.replies.find((row) => row.id === replyParent);
   // A target kept from an earlier reader is judged once this one has read the
@@ -3066,6 +3177,66 @@ function ThreadMessages({
   const targetUnavailable =
     snapshot.targetStatus === "unavailable" && !selectionNotice;
   const historyError = !!snapshot.error && !showOlderPageStatus;
+  const topLevel = prepareReplyLevel(undefined, 0);
+  const topLevelItemIds = topLevel.items.map((item) => item.row.id);
+  const hasOlderPageStatus =
+    showOlderPageStatus && !!(snapshot.error || snapshot.recovering);
+  const virtualizerCandidate =
+    isThreadVirtualizerSupported() &&
+    topLevel.items.length > THREAD_VIRTUALIZE_THRESHOLD;
+  const deferInitialVirtualRender =
+    virtualizerCandidate && !virtualMetrics.measured;
+  const virtualizeReplies = virtualizerCandidate && virtualMetrics.width > 0;
+  const previousIds = previousTopLevelIds.current;
+  const prependedReplies =
+    previousIds.length > 0 &&
+    topLevelItemIds.length > previousIds.length &&
+    topLevelItemIds[0] !== previousIds[0] &&
+    previousIds.every(
+      (id, index) =>
+        topLevelItemIds[topLevelItemIds.length - previousIds.length + index] ===
+        id,
+    );
+  previousTopLevelIds.current = topLevelItemIds;
+  const topLevelOwner = (id: string | undefined) =>
+    id ? (tree.parents.get(id) ?? id) : undefined;
+  const pinnedTopLevelIds = new Set<string>();
+  const pinId = (id: string | undefined) => {
+    const owner = topLevelOwner(id);
+    if (owner) pinnedTopLevelIds.add(owner);
+  };
+  pinId(lineRow ?? undefined);
+  pinId(messageId);
+  pinId(replyParent);
+  pinId(olderAnchor.current?.id);
+  const activeElement =
+    typeof document !== "undefined" ? document.activeElement : null;
+  if (
+    activeElement instanceof HTMLElement &&
+    listRef.current?.contains(activeElement)
+  ) {
+    pinId(
+      activeElement.closest<HTMLElement>("[data-message-id]")?.dataset
+        .messageId,
+    );
+  }
+  const virtualItemIds = hasOlderPageStatus
+    ? ["__older-status__", ...topLevelItemIds]
+    : topLevelItemIds;
+  const keptVirtualIndices = virtualizeReplies
+    ? computeKeptThreadIndices(
+        virtualItemIds,
+        pinnedTopLevelIds,
+        hasOlderPageStatus,
+        true,
+      )
+    : undefined;
+  const virtualUnits = virtualizeReplies
+    ? [
+        ...(hasOlderPageStatus ? [{ kind: "status" as const }] : []),
+        ...topLevel.items.map((item) => ({ kind: "reply" as const, item })),
+      ]
+    : undefined;
   // The root waits for the oldest reply, so a reader scrolling up never lands
   // on it above replies still missing. A link to a reply holds it through the
   // first read too, so it never shows and then hides. A link or reveal of the
@@ -3504,9 +3675,54 @@ function ThreadMessages({
                         Thread history limit reached.
                       </p>
                     )}
-                    <ol ref={listRef} className={styles.threadList}>
-                      {showOlderPageStatus &&
-                        (snapshot.error || snapshot.recovering) && (
+                    {deferInitialVirtualRender ? (
+                      <ol ref={listRef} className={styles.threadList} />
+                    ) : virtualizeReplies && virtualUnits ? (
+                      <DeferredThreadVirtualizer
+                        ref={virtualizerHandle}
+                        listRef={listRef}
+                        listClassName={styles.threadList}
+                        scrollRef={scroller}
+                        data={virtualUnits}
+                        startMargin={virtualMetrics.startMargin}
+                        shift={
+                          prependedReplies &&
+                          !!virtualizerHandle.current?.viewportSize
+                        }
+                        {...(keptVirtualIndices
+                          ? { keepMounted: keptVirtualIndices }
+                          : {})}
+                      >
+                        {renderedOncePerRender((unit) =>
+                          unit.kind === "status" ? (
+                            <li
+                              key="__older-status__"
+                              className={styles.threadHistoryPageStatus}
+                              {...statusFocusHandlers}
+                            >
+                              <LoadStatusIndicator
+                                key={snapshot.error ? "error" : "reconnecting"}
+                                buttonRef={retryButton}
+                                state={
+                                  snapshot.error ? "error" : "reconnecting"
+                                }
+                                label={
+                                  snapshot.error
+                                    ? "Retry older replies"
+                                    : "Refresh older replies"
+                                }
+                                reason={snapshot.error ?? THREAD_RECONNECTING}
+                                onRetry={retryThread}
+                              />
+                            </li>
+                          ) : (
+                            topLevel.renderItem(unit.item)
+                          ),
+                        )}
+                      </DeferredThreadVirtualizer>
+                    ) : (
+                      <ol ref={listRef} className={styles.threadList}>
+                        {hasOlderPageStatus && (
                           <li
                             className={styles.threadHistoryPageStatus}
                             {...statusFocusHandlers}
@@ -3525,8 +3741,9 @@ function ThreadMessages({
                             />
                           </li>
                         )}
-                      {renderReplies(undefined)}
-                    </ol>
+                        {topLevel.items.map(topLevel.renderItem)}
+                      </ol>
+                    )}
                     {!localOnly && !preview && !positioning && composerRoot && (
                       <AgentConnectionSetup
                         key={`${channelId}:${rootId}`}

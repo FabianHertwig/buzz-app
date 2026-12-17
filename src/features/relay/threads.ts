@@ -10,12 +10,15 @@ import { newer } from "./events";
 import type { LocalEvents } from "./outbox";
 import type { Priority, RelayReader } from "./reader";
 import { isSignInRefusal, type RecoveryStatus } from "./recovery";
-import { listByteSize } from "./budget";
-import { foldMessages } from "./fold";
+import { cachedByteSize } from "./budget";
 import { compareMessages, MessageClock } from "./message-order";
-import { shareMessageRows } from "./row-identity";
+import { applySortedRowDeltas, MessageProjection } from "./message-projection";
 import { RESUME_READ_AGE } from "./live";
 import { freezeArray } from "../../shared/freeze-array.ts";
+
+const NOOP_PROFILER = {
+  measure: <T>(_stage: string, _id: string, work: () => T) => work(),
+};
 
 const AUX = new Set([5, 7, 9005, 40003, 39005, 39006]);
 const PAGE_SIZE = 50;
@@ -254,8 +257,23 @@ export function createThreadView({
   let targetStatus: ThreadSnapshot["targetStatus"] = exact
     ? "loading"
     : undefined;
-  let remote: readonly RelayEvent[] = [];
-  let remoteIds = new Set<string>();
+  const remoteById = new Map<string, RelayEvent>();
+  const remoteSummaries = new Map<string, RelayEvent>();
+  let remotePayloadBytes = 0;
+  let remoteVersion = 0;
+  const pendingAdded = new Map<string, RelayEvent>();
+  const pendingRemoved = new Set<string>();
+  const projection = new MessageProjection(
+    channelId,
+    relayAuthor,
+    NOOP_PROFILER,
+    clock,
+    signingAuthority,
+    agentOwner,
+    true,
+  );
+  let lastDisplayedRoot: string | undefined;
+  let lastIncrementalReplies = false;
   let staged: readonly RelayEvent[] = [];
   let selectionStaged: readonly RelayEvent[] = [];
   let selectionController: AbortController | undefined;
@@ -271,17 +289,18 @@ export function createThreadView({
     threadReference(event)?.rootId === rootId;
   /** Replies a strict refresh must reach from its newest page. The selected
    * target is retained beyond traversal by design. */
-  const unverified = () =>
-    new Set(
-      remote
-        .filter(
-          (event) =>
-            isReply(event) &&
-            event.id !== subthreadId &&
-            !(exact && event.id === messageId),
-        )
-        .map((event) => event.id),
-    );
+  const unverified = () => {
+    const ids = new Set<string>();
+    for (const event of remoteById.values()) {
+      if (
+        isReply(event) &&
+        event.id !== subthreadId &&
+        !(exact && event.id === messageId)
+      )
+        ids.add(event.id);
+    }
+    return ids;
+  };
   /** The replies held when the stream dropped, or read while it was down,
    * until the refresh after it is back completes. The re-established stream
    * replays its last minutes before that refresh; those replies are newer
@@ -335,7 +354,7 @@ export function createThreadView({
   // The last fold's local and profile inputs: its operations and the agent
   // owners it looked up.
   let localInputs: ReturnType<LocalEvents["snapshot"]> = [];
-  let owners = new Map<string, string | undefined>();
+  let resumedOwners = new Map<string, string | undefined>();
   // Resumed rows re-verified against a changed owner, kept stable per verdict.
   const reattributed = new WeakMap<ChannelMessage, ChannelMessage>();
   function related<T extends EventData>(
@@ -352,12 +371,12 @@ export function createThreadView({
           (!!selectedId && event.id === selectedId) ||
           (!!rootId && threadReference(event)?.rootId === rootId)),
     );
-    const ids = new Set([
-      ...(selectedId ? [selectedId] : []),
-      ...[...remote, ...staged, ...selectionStaged, ...rows].map(
-        (event) => event.id,
-      ),
-    ]);
+    const extraIds = new Set<string>();
+    if (selectedId) extraIds.add(selectedId);
+    for (const event of staged) extraIds.add(event.id);
+    for (const event of selectionStaged) extraIds.add(event.id);
+    for (const event of rows) extraIds.add(event.id);
+    const hasId = (id: string) => remoteById.has(id) || extraIds.has(id);
     const result = new Map(rows.map((event) => [event.id, event]));
     // Aux closure includes deletion of an auxiliary, not just direct row overlays.
     for (let hop = 0; hop < 2; hop++) {
@@ -365,11 +384,11 @@ export function createThreadView({
         if (!AUX.has(event.kind) || result.has(event.id)) continue;
         if (
           event.tags.some(
-            ([name, value]) => name === "e" && ids.has(value ?? ""),
+            ([name, value]) => name === "e" && !!value && hasId(value),
           )
         ) {
           result.set(event.id, event);
-          ids.add(event.id);
+          extraIds.add(event.id);
         }
       }
     }
@@ -396,19 +415,25 @@ export function createThreadView({
   /** A fold that changed nothing keeps the snapshot and notifies no one. */
   function emit(next: ThreadSnapshot) {
     // A parent retained but not shown, as a deleted one is, is not coming.
-    const known = new Set(next.replies.map((row) => row.id));
-    const seeking =
+    const canSeek =
       seek !== null &&
       (next.direction
         ? next.canLoadMore
-        : next.status === "idle" || next.status === "loading") &&
-      next.replies.some(
-        (row) =>
-          row.replyParentId &&
-          row.replyParentId !== rootId &&
-          !known.has(row.replyParentId) &&
-          !remoteIds.has(row.replyParentId),
-      );
+        : next.status === "idle" || next.status === "loading");
+    let seeking = false;
+    if (canSeek) {
+      let known: Set<string> | undefined;
+      for (const row of next.replies) {
+        const parentId = row.replyParentId;
+        if (!parentId || parentId === rootId || remoteById.has(parentId))
+          continue;
+        known ??= new Set(next.replies.map((entry) => entry.id));
+        if (!known.has(parentId)) {
+          seeking = true;
+          break;
+        }
+      }
+    }
     next = {
       ...next,
       seeking: seeking || undefined,
@@ -443,24 +468,34 @@ export function createThreadView({
     const events = new Set(related(operations.map((item) => item.event)));
     return operations.filter((item) => events.has(item.event));
   }
-  function publish(patch: Partial<ThreadSnapshot> = {}) {
+  function flushProjection(
+    operations: ReturnType<LocalEvents["snapshot"]>,
+    recheckOwners = false,
+  ) {
+    const added = pendingAdded.size ? [...pendingAdded.values()] : [];
+    const removed = pendingRemoved.size ? [...pendingRemoved] : [];
+    pendingAdded.clear();
+    pendingRemoved.clear();
+    return projection.applyDelta({
+      added,
+      removed,
+      operations,
+      recheckOwners,
+    });
+  }
+  function publish(patch: Partial<ThreadSnapshot> = {}, recheckOwners = false) {
     if (disposed) return;
     const operations = localOperations();
     localInputs = operations;
-    const inputs = new Map(
-      remote.map((event) => [event.id, event as EventData]),
-    );
-    for (const item of operations) inputs.set(item.event.id, item.event);
-    const deliveries = new Map(operations.map((item) => [item.event.id, item]));
-    const looked = new Map<string, string | undefined>();
-    owners = looked;
+    const lookedResumed = new Map<string, string | undefined>();
+    resumedOwners = lookedResumed;
     // A resumed row was attributed by the owner its agent had when the thread
     // closed. Verify it again as the fold would, against the owner now.
     const attributed = (row: ChannelMessage) => {
       const relayed = row.relayedFrom;
       if (!relayed) return row;
       const owner = agentOwner?.(relayed.agent);
-      looked.set(relayed.agent, owner);
+      lookedResumed.set(relayed.agent, owner);
       const verified = !row.signerId && owner === row.authorId;
       if (verified === relayed.verified) return row;
       const cached = reattributed.get(row);
@@ -472,34 +507,11 @@ export function createThreadView({
       reattributed.set(row, next);
       return next;
     };
-    const sourceRows = shareMessageRows(
-      snapshot.root ? [snapshot.root, ...snapshot.replies] : snapshot.replies,
-      foldMessages(
-        channelId,
-        relayAuthor,
-        rootUnavailable && !exact ? [] : [...inputs.values()],
-        {
-          includeReplies: true,
-          signingAuthority,
-          agentOwner:
-            agentOwner &&
-            ((pubkey) => {
-              const owner = agentOwner(pubkey);
-              looked.set(pubkey, owner);
-              return owner;
-            }),
-        },
-      ).map((row) => {
-        const item = deliveries.get(row.id);
-        return item
-          ? Object.freeze({
-              ...row,
-              delivery: item.delivery,
-              deliveryError: item.error,
-            })
-          : row;
-      }),
+    const { rows: projectedRows, changed } = flushProjection(
+      operations,
+      recheckOwners,
     );
+    const sourceRows = rootUnavailable && !exact ? [] : projectedRows;
     // A verified deletion folded away the root this thread was opened at, so
     // that root is missing. The fold drops a root only for a deletion it
     // applies (see `deletionApplies`); a reply's deletion, a deletion the fold
@@ -508,12 +520,77 @@ export function createThreadView({
       !subthreadId &&
       rootId &&
       rootId === messageId &&
-      inputs.has(rootId) &&
-      deletionTargets(inputs.values()).has(rootId) &&
-      !sourceRows.some((row) => row.id === rootId)
+      projection.hasInput(rootId) &&
+      projection.hasDeletionTargeting(rootId) &&
+      !(rootUnavailable && !exact ? false : projection.hasRow(rootId))
     )
       missing = true;
     const displayedRoot = subthreadId ?? rootId;
+    const canIncrementallyUpdate =
+      !subthreadId &&
+      !rootUnavailable &&
+      !shown &&
+      (!exact || targetStatus === "ready");
+    if (canIncrementallyUpdate) {
+      const target =
+        targetStatus === "ready" ? projection.row(messageId) : undefined;
+      if (targetStatus === "ready" && !target) targetStatus = "unavailable";
+      if (!exact || targetStatus === "ready") {
+        const nextRoot = displayedRoot
+          ? projection.row(displayedRoot)
+          : undefined;
+        let replies: readonly ChannelMessage[];
+        if (lastIncrementalReplies && lastDisplayedRoot === displayedRoot) {
+          const updated = applySortedRowDeltas(
+            snapshot.replies,
+            changed,
+            displayedRoot,
+          );
+          if (updated !== undefined) {
+            for (const [id, { after }] of changed) {
+              if (after && id !== displayedRoot)
+                clock.observe(
+                  channelId,
+                  after.createdAtMs ?? after.createdAt * 1000,
+                );
+            }
+            replies = updated;
+          } else {
+            const nextReplies = sourceRows.filter(
+              (row) => row.id !== displayedRoot,
+            );
+            for (const row of nextReplies)
+              clock.observe(channelId, row.createdAtMs ?? row.createdAt * 1000);
+            replies = freezeArray(nextReplies);
+          }
+        } else {
+          const nextReplies = sourceRows.filter(
+            (row) => row.id !== displayedRoot,
+          );
+          for (const row of nextReplies)
+            clock.observe(channelId, row.createdAtMs ?? row.createdAt * 1000);
+          replies =
+            snapshot.replies.length === nextReplies.length &&
+            snapshot.replies.every((row, index) => row === nextReplies[index])
+              ? snapshot.replies
+              : freezeArray(nextReplies);
+          lastIncrementalReplies = true;
+          lastDisplayedRoot = displayedRoot;
+        }
+        emit({
+          ...snapshot,
+          ...patch,
+          root: nextRoot,
+          rootVerified:
+            nextRoot && nextRoot.id === verifiedRootId ? true : undefined,
+          replies,
+          resumed: undefined,
+          ...(exact ? { target, targetStatus } : {}),
+        });
+        return;
+      }
+    }
+    lastIncrementalReplies = false;
     let rows = sourceRows;
     if (subthreadId) {
       if (
@@ -537,13 +614,10 @@ export function createThreadView({
     const readable = rows.filter(
       (row) => !exact || row.id !== messageId || targetStatus === "ready",
     );
-    const nextReplies = readable
-      .filter(
-        (row) =>
-          row.id !== displayedRoot &&
-          (!rootUnavailable || row.id === messageId),
-      )
-      .sort(compareMessages);
+    const nextReplies = readable.filter(
+      (row) =>
+        row.id !== displayedRoot && (!rootUnavailable || row.id === messageId),
+    );
     for (const row of nextReplies)
       clock.observe(channelId, row.createdAtMs ?? row.createdAt * 1000);
     let nextRoot = !rootUnavailable
@@ -552,13 +626,16 @@ export function createThreadView({
     if (shown && !rootUnavailable) {
       // Evidence wins. A resumed row fills in only an event not read yet, and
       // never one a retained deletion names, valid or not: the refresh decides.
-      const read = deletionTargets(inputs.values());
-      for (const event of inputs.values()) read.add(event.id);
-      nextReplies.push(
-        ...shown.replies.filter((row) => !read.has(row.id)).map(attributed),
-      );
-      nextReplies.sort(compareMessages);
-      if (!read.has(shown.root.id)) nextRoot ??= attributed(shown.root);
+      const isRead = (id: string) =>
+        projection.hasInput(id) || projection.hasDeletionTargeting(id);
+      const resumed = shown.replies
+        .filter((row) => !isRead(row.id))
+        .map(attributed);
+      if (resumed.length) {
+        nextReplies.push(...resumed);
+        nextReplies.sort(compareMessages);
+      }
+      if (!isRead(shown.root.id)) nextRoot ??= attributed(shown.root);
     }
     const replies =
       snapshot.replies.length === nextReplies.length &&
@@ -576,50 +653,190 @@ export function createThreadView({
       ...(exact ? { target, targetStatus } : {}),
     });
   }
-  function retain(events: readonly RelayEvent[], commit = true) {
-    if (events.length > maxEvents || listByteSize(events) > MAX_BYTES) {
-      // Never silently evict a deletion/ancestor then display resurrected content.
-      controller?.abort();
-      selectionController?.abort();
-      selectionStaged = [];
-      remote = [];
-      remoteIds.clear();
-      staged = [];
-      rootId = undefined;
-      cursor = undefined;
-      pages = 0;
-      again = false;
-      older = false;
-      failed = undefined;
-      cancelledByDrop = false;
-      retryingRecovery = false;
-      retryAt = 0;
-      denied = false;
-      shown = undefined;
-      if (exact) targetStatus = "error";
-      publish({
-        status: "error",
-        limited: true,
-        canLoadMore: false,
-        error:
-          "Thread view exceeded its memory limit. Refresh to read from the beginning.",
-      });
-      recover?.();
-      return false;
+  const totalListBytes = (count: number, payloadBytes: number) =>
+    2 + Math.max(0, count - 1) + payloadBytes;
+  function exceedMemoryLimit() {
+    // Never silently evict a deletion/ancestor then display resurrected content.
+    controller?.abort();
+    selectionController?.abort();
+    selectionStaged = [];
+    remoteById.clear();
+    remoteSummaries.clear();
+    remotePayloadBytes = 0;
+    remoteVersion++;
+    pendingAdded.clear();
+    pendingRemoved.clear();
+    projection.clear();
+    lastIncrementalReplies = false;
+    staged = [];
+    rootId = undefined;
+    cursor = undefined;
+    pages = 0;
+    again = false;
+    older = false;
+    failed = undefined;
+    cancelledByDrop = false;
+    retryingRecovery = false;
+    retryAt = 0;
+    denied = false;
+    shown = undefined;
+    if (exact) targetStatus = "error";
+    publish({
+      status: "error",
+      limited: true,
+      canLoadMore: false,
+      error:
+        "Thread view exceeded its memory limit. Refresh to read from the beginning.",
+    });
+    recover?.();
+    return false;
+  }
+  function queueRemoteAdd(event: RelayEvent) {
+    pendingRemoved.delete(event.id);
+    pendingAdded.set(event.id, event);
+  }
+  function queueRemoteRemove(id: string) {
+    pendingAdded.delete(id);
+    pendingRemoved.add(id);
+  }
+  function retainDelta(incoming: readonly RelayEvent[], commit = true) {
+    if (!incoming.length) return true;
+    const toAdd = new Map<string, RelayEvent>();
+    const toRemove = new Set<string>();
+    const nextSummaries = new Map<string, RelayEvent>();
+    let addedBytes = 0;
+    let removedBytes = 0;
+    let addedCount = 0;
+    let removedCount = 0;
+    for (const event of incoming) {
+      if (event.kind === 39005) {
+        const target = event.tags.find(([name]) => name === "e")?.[1];
+        if (!target || event.pubkey !== relayAuthor) continue;
+        const previous =
+          nextSummaries.get(target) ?? remoteSummaries.get(target);
+        const latest = newer(previous, event);
+        if (latest !== event) continue;
+        if (previous) {
+          if (toAdd.has(previous.id)) {
+            addedBytes -= cachedByteSize(previous);
+            addedCount--;
+            toAdd.delete(previous.id);
+          } else if (
+            remoteById.has(previous.id) &&
+            !toRemove.has(previous.id)
+          ) {
+            toRemove.add(previous.id);
+            removedBytes += cachedByteSize(previous);
+            removedCount++;
+          }
+        }
+        nextSummaries.set(target, event);
+      }
+      const existing = toAdd.get(event.id) ?? remoteById.get(event.id);
+      if (existing) {
+        if (existing === event && !toRemove.has(event.id)) continue;
+        if (toAdd.has(event.id)) {
+          addedBytes += cachedByteSize(event) - cachedByteSize(existing);
+          toAdd.set(event.id, event);
+        } else if (toRemove.has(event.id)) {
+          toRemove.delete(event.id);
+          removedBytes -= cachedByteSize(existing);
+          removedCount--;
+          if (existing !== event) {
+            addedBytes += cachedByteSize(event) - cachedByteSize(existing);
+            toAdd.set(event.id, event);
+          }
+        } else {
+          addedBytes += cachedByteSize(event) - cachedByteSize(existing);
+          toAdd.set(event.id, event);
+        }
+      } else {
+        toAdd.set(event.id, event);
+        addedBytes += cachedByteSize(event);
+        addedCount++;
+      }
     }
+    const nextCount = remoteById.size + addedCount - removedCount;
+    const nextPayloadBytes = remotePayloadBytes + addedBytes - removedBytes;
+    if (
+      nextCount > maxEvents ||
+      totalListBytes(nextCount, nextPayloadBytes) > MAX_BYTES
+    )
+      return exceedMemoryLimit();
+    if (commit && (toAdd.size || toRemove.size)) {
+      for (const id of toRemove) {
+        remoteById.delete(id);
+        queueRemoteRemove(id);
+      }
+      for (const [id, event] of toAdd) {
+        remoteById.set(id, event);
+        queueRemoteAdd(event);
+      }
+      for (const [target, event] of nextSummaries)
+        remoteSummaries.set(target, event);
+      remotePayloadBytes = nextPayloadBytes;
+      remoteVersion++;
+    }
+    return true;
+  }
+  function retainAll(events: readonly RelayEvent[], commit = true) {
+    const nextMap = new Map<string, RelayEvent>();
+    const nextSummaries = new Map<string, RelayEvent>();
+    let nextPayloadBytes = 0;
+    for (const event of events) {
+      if (event.kind === 39005) {
+        const target = event.tags.find(([name]) => name === "e")?.[1];
+        if (!target || event.pubkey !== relayAuthor) continue;
+        const previous = nextSummaries.get(target);
+        const latest = newer(previous, event);
+        if (latest !== event) continue;
+        if (previous) {
+          nextMap.delete(previous.id);
+          nextPayloadBytes -= cachedByteSize(previous);
+        }
+        nextSummaries.set(target, event);
+      }
+      const existing = nextMap.get(event.id);
+      if (existing) nextPayloadBytes -= cachedByteSize(existing);
+      nextMap.set(event.id, event);
+      nextPayloadBytes += cachedByteSize(event);
+    }
+    if (
+      nextMap.size > maxEvents ||
+      totalListBytes(nextMap.size, nextPayloadBytes) > MAX_BYTES
+    )
+      return exceedMemoryLimit();
     if (commit) {
-      remote = events;
-      remoteIds = new Set(events.map((event) => event.id));
+      let mutated = false;
+      for (const id of remoteById.keys()) {
+        if (!nextMap.has(id)) {
+          remoteById.delete(id);
+          queueRemoteRemove(id);
+          mutated = true;
+        }
+      }
+      for (const [id, event] of nextMap) {
+        if (remoteById.get(id) !== event) {
+          remoteById.set(id, event);
+          queueRemoteAdd(event);
+          mutated = true;
+        }
+      }
+      remoteSummaries.clear();
+      for (const [target, event] of nextSummaries)
+        remoteSummaries.set(target, event);
+      remotePayloadBytes = nextPayloadBytes;
+      if (mutated) remoteVersion++;
     }
     return true;
   }
   function receive(events: readonly RelayEvent[]) {
     if (disposed || !canAccess() || (!rootId && !exact)) return;
-    const fresh = events.filter((event) => !remoteIds.has(event.id));
+    const fresh = events.filter((event) => !remoteById.has(event.id));
     if (!fresh.length) return;
     const incoming = related(fresh);
     if (!incoming.length) return;
-    if (retain(union(remote, incoming))) {
+    if (retainDelta(incoming)) {
       publish();
       advance();
     }
@@ -660,10 +877,10 @@ export function createThreadView({
       rootId = wantedRoot;
       if (!subthreadId && resume?.root.id === wantedRoot) shown = resume;
       if (exact && selected) targetStatus = "ready";
-      if (retain(related(events)))
+      if (retainAll(related(events)))
         publish({
           status:
-            rootId && (shown || remoteIds.has(rootId)) ? "ready" : "loading",
+            rootId && (shown || remoteById.has(rootId)) ? "ready" : "loading",
         });
     }
   } else if (
@@ -674,10 +891,7 @@ export function createThreadView({
     inChannel(seed, channelId)
   ) {
     rootId = threadReference(seed)?.rootId ?? seed.id;
-    if (seed.id === rootId) {
-      remote = [seed];
-      remoteIds.add(seed.id);
-    }
+    if (seed.id === rootId) retainDelta([seed]);
     publish();
   }
   if (
@@ -721,15 +935,14 @@ export function createThreadView({
     shown = undefined;
     if (exact) targetStatus = "loading";
     if (clear || !canAccess()) {
-      remote = [];
+      retainAll([]);
       staged = [];
       rootId = undefined;
       missing = false;
       cursor = undefined;
       pages = 0;
       held = undefined;
-    } else remote = visible(remote);
-    remoteIds = new Set(remote.map((event) => event.id));
+    } else retainAll(visible([...remoteById.values()]));
     publish({
       status: "idle",
       canLoadMore: false,
@@ -760,7 +973,7 @@ export function createThreadView({
       pending = events;
       if (selecting) selectionStaged = events;
       else staged = events;
-      return retain(union(remote, staged, selectionStaged), false);
+      return retainDelta([...staged, ...selectionStaged], false);
     };
     const target = targetReader.read(
       [{ ids: [id], "#h": [channelId], limit: 1 }],
@@ -802,7 +1015,7 @@ export function createThreadView({
               signal: owned.signal,
             }),
           ),
-        new Map(remote.map((row) => [row.id, row])),
+        remoteById,
       );
       if (!active()) return "cancelled";
       if (!branch.events.length) {
@@ -813,7 +1026,7 @@ export function createThreadView({
     const overlays = await overlaysRead;
     if (!active()) return "cancelled";
     if (!stage(union(pending, related(overlays, id)))) return "error";
-    const ids = union(remote, pending)
+    const ids = union([...remoteById.values()], pending)
       .filter(
         (event) =>
           AUX.has(event.kind) &&
@@ -831,18 +1044,17 @@ export function createThreadView({
     // Live deletions received while reads were held are retained only by this
     // reader; admit them with the fold so every reader withdraws the overlay.
     const staging = new Set(pending.map((event) => event.id));
-    const accepted = acceptTarget(
-      union(
-        pending,
-        remote.filter(
-          (event) =>
-            (event.kind === 5 || event.kind === 9005) &&
-            event.tags.some(
-              ([name, value]) => name === "e" && staging.has(value ?? ""),
-            ),
-        ),
-      ),
-    );
+    const liveDeletions: RelayEvent[] = [];
+    for (const event of remoteById.values()) {
+      if (
+        (event.kind === 5 || event.kind === 9005) &&
+        event.tags.some(
+          ([name, value]) => name === "e" && staging.has(value ?? ""),
+        )
+      )
+        liveDeletions.push(event);
+    }
+    const accepted = acceptTarget(union(pending, liveDeletions));
     if (!active()) return "cancelled";
     if (!accepted.some((event) => event.id === id)) {
       stage([]);
@@ -851,21 +1063,16 @@ export function createThreadView({
     // Rejected first-open evidence must never latch a root that later live
     // traffic could populate. Resolve identity only after final admission.
     if (!selecting) rootId = resolvedRoot;
-    const combined = union(remote, related(accepted, id));
-    if (!retain(combined)) return "error";
+    if (!retainDelta(related(accepted, id))) return "error";
     stage([]);
-    if (
-      (selecting || subthreadId) &&
-      !foldMessages(channelId, relayAuthor, combined, {
-        includeReplies: true,
-        signingAuthority,
-        agentOwner,
-      }).some((row) => row.id === id)
-    ) {
-      // Keep real tombstones, but do not replace the selected target with a
-      // message whose complete fold is unavailable.
-      publish();
-      return "unavailable";
+    if (selecting || subthreadId) {
+      flushProjection(localOperations());
+      if (!projection.foldRemoteRow(id)) {
+        // Keep real tombstones, but do not replace the selected target with a
+        // message whose complete fold is unavailable.
+        publish();
+        return "unavailable";
+      }
     }
     if (proofEpoch === rootProofEpoch && !threadReference(event))
       verifiedRootId = id;
@@ -1066,7 +1273,7 @@ export function createThreadView({
           window: readWindow(hinted, true),
           // Replies the view already had, as opposed to ones live traffic
           // brought while these reads were out.
-          before: new Set(remoteIds),
+          before: new Set(remoteById.keys()),
         }
       : undefined;
     early?.rootRead.catch(() => undefined);
@@ -1170,7 +1377,7 @@ export function createThreadView({
       const root = admit(rootResponse);
       if (!active()) return;
       requireRoot(root);
-      if (!retain(union(remote, related(root)))) return;
+      if (!retainDelta(related(root))) return;
       // An exact link can use proof for a root the reader already displays.
       // The ordinary window still controls when a newly read root is shown.
       if (
@@ -1224,14 +1431,14 @@ export function createThreadView({
         nextCursor = next ?? undefined;
         nextPages++;
         fetched = union(fetched, related(events));
-        if (!retain(fetched, false)) return;
+        if (!retainAll(fetched, false)) return;
         // Only the signed bounds prove exhaustion, never a short page.
         more = next !== null;
         if (nextPages === targetPages) range = { cursor: nextCursor };
         // Each older page commits as it lands, so a later failure retries
         // from the next page rather than the first.
         if (!replace) {
-          if (!retain(union(remote, fetched))) return;
+          if (!retainDelta(fetched)) return;
           cursor = nextCursor;
           pages = nextPages;
         }
@@ -1250,12 +1457,14 @@ export function createThreadView({
         nextPages = targetPages;
       }
       if (
-        !retain(
-          union(
-            unreached ? remote.filter((event) => !kept.has(event.id)) : remote,
-            fetched,
-          ),
-        )
+        !(unreached
+          ? retainAll(
+              union(
+                [...remoteById.values()].filter((event) => !kept.has(event.id)),
+                fetched,
+              ),
+            )
+          : retainDelta(fetched))
       )
         return;
       rootUnavailable = false;
@@ -1353,25 +1562,28 @@ export function createThreadView({
     }
   }
   let revisionCount = 0;
-  let revisionSeen: readonly (readonly RelayEvent[])[] = [];
+  let revisionRemote = -1;
+  let revisionStaged: readonly RelayEvent[] | undefined;
+  let revisionSelectionStaged: readonly RelayEvent[] | undefined;
   return {
     channelId,
     // Staged verified IDs allow immediate live delete-of-overlay access checks,
     // without publishing the incomplete finite overlay into any shared view.
     event: (id: string) =>
-      remote.find((event) => event.id === id) ??
+      remoteById.get(id) ??
       staged.find((event) => event.id === id) ??
       selectionStaged.find((event) => event.id === id),
-    events: () => [...remote, ...staged, ...selectionStaged],
-    /** Changes whenever `event` or `events` may answer differently: the view
-     * replaces these arrays and never edits one in place. */
+    events: () => [...remoteById.values(), ...staged, ...selectionStaged],
+    /** Changes whenever `event` or `events` may answer differently. */
     revision() {
       if (
-        revisionSeen[0] !== remote ||
-        revisionSeen[1] !== staged ||
-        revisionSeen[2] !== selectionStaged
+        revisionRemote !== remoteVersion ||
+        revisionStaged !== staged ||
+        revisionSelectionStaged !== selectionStaged
       ) {
-        revisionSeen = [remote, staged, selectionStaged];
+        revisionRemote = remoteVersion;
+        revisionStaged = staged;
+        revisionSelectionStaged = selectionStaged;
         revisionCount++;
       }
       return revisionCount;
@@ -1484,7 +1696,8 @@ export function createThreadView({
     },
     /** Profiles change the rows only through an owner the fold looked up. */
     ownersChanged() {
-      for (const [pubkey, owner] of owners)
+      if (projection.ownersChanged()) return publish({}, true);
+      for (const [pubkey, owner] of resumedOwners)
         if (agentOwner?.(pubkey) !== owner) return publish();
     },
     view: {

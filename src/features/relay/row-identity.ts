@@ -14,7 +14,7 @@ function sameArray<T>(
   );
 }
 
-function sameRow(left: ChannelMessage, right: ChannelMessage) {
+export function sameMessageRow(left: ChannelMessage, right: ChannelMessage) {
   return (
     left.id === right.id &&
     left.channelId === right.channelId &&
@@ -36,7 +36,20 @@ function sameRow(left: ChannelMessage, right: ChannelMessage) {
     left.threadTitle === right.threadTitle &&
     left.threadTitleFromEdit === right.threadTitleFromEdit &&
     left.request === right.request &&
+    left.notice === right.notice &&
+    left.modelUnavailable === right.modelUnavailable &&
+    left.pluginRequest?.id === right.pluginRequest?.id &&
     left.messageData === right.messageData &&
+    left.editId === right.editId &&
+    !!left.forward === !!right.forward &&
+    left.forward?.note === right.forward?.note &&
+    left.forward?.snapshot.id === right.forward?.snapshot.id &&
+    left.forward?.snapshot.content === right.forward?.snapshot.content &&
+    left.forward?.snapshot.authorId === right.forward?.snapshot.authorId &&
+    !!left.huddle === !!right.huddle &&
+    left.huddle?.room === right.huddle?.room &&
+    left.huddle?.state === right.huddle?.state &&
+    left.huddle?.endedAt === right.huddle?.endedAt &&
     !!left.diff === !!right.diff &&
     left.diff?.filePath === right.diff?.filePath &&
     left.diff?.repoUrl === right.diff?.repoUrl &&
@@ -107,7 +120,7 @@ export function shareMessageRows(
   const byId = new Map(previous.map((row) => [row.id, row]));
   const shared = next.map((row) => {
     const existing = byId.get(row.id);
-    return existing && sameRow(existing, row) ? existing : row;
+    return existing && sameMessageRow(existing, row) ? existing : row;
   });
   return sameArray(previous, shared) ? previous : shared;
 }
