@@ -22,6 +22,9 @@ export type DraftChips = Readonly<{
   /** Which message the chips belong to: the draft, or a scheduled message
    * being edited. A new one retires every command given for the last. */
   document: object;
+  /** The message commands may reach right now; it moves on before the next
+   * render, so a command for the last message misses at once. */
+  current(): object;
   list: readonly (ComposerChip & { owner: string })[];
   insert(owner: string, chip: ComposerChip): boolean;
   remove(owner: string, id: string): boolean;
@@ -200,7 +203,7 @@ function useOwnedChips(
     if (!document) return undefined;
     // A command reaches only the message it was given for.
     const current = () =>
-      active() && latest.current?.document === document
+      active() && latest.current?.current() === document
         ? latest.current
         : undefined;
     return Object.freeze({
