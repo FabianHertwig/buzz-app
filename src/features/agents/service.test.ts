@@ -8637,6 +8637,25 @@ describe("an agent in several communities", () => {
     expect(forgetDefaultAgent).toHaveBeenCalledWith(bot);
   });
 
+  it("removes it from this device without publishing its profile or waiting on a relay read", async () => {
+    const { service, native, session, select, second } = await joined();
+    select(second.origin);
+    await service.save(away, { name: "Renamed" });
+    native.publishProfile.mockClear();
+    // Agent choice reads that never settle.
+    for (const held of [session, second.session])
+      vi.mocked(held.agentChoices.refresh).mockReturnValue(
+        new Promise(() => {}),
+      );
+    await service.removeFromDevice(bot);
+    expect(service.memberships(bot)).toEqual([]);
+    expect(native.remove).toHaveBeenCalledTimes(2);
+    expect(native.publishProfile).not.toHaveBeenCalled();
+    expect(session.agentChoices.refresh).toHaveBeenCalledWith(true, {
+      fresh: true,
+    });
+  });
+
   it("reports the channels Delete couldn't check, once it finished everywhere else", async () => {
     const { service } = await joined();
     leaveChannels.mockResolvedValueOnce({ unchecked: ["hidden-channel"] });

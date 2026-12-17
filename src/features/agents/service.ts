@@ -1075,6 +1075,8 @@ export class AgentsService extends Service implements Agents {
   private unarchiving: Set<AgentKey>;
   /** Each Delete running, by pubkey, so pressing it again joins it. */
   private deleting = new Map<string, Promise<AgentRemoval>>();
+  /** Agents being removed from this device alone: sync leaves them be. */
+  private readonly localRemovals = new Set<string>();
   /** Why each hosted agent's provider couldn't remove it after its Delete
    * archived it, by session scope, then pubkey. */
   private stranded = new Map<string, Map<string, string>>();
@@ -7175,25 +7177,54 @@ export class AgentsService extends Service implements Agents {
   /** Deletes the agent from this device without leaving its communities,
    * for a Delete that couldn't finish: every row is marked first, then each
    * is forgotten under its lock, the community shown last so a failure
-   * leaves it listed here to try again. Contacts no community. */
+   * leaves it listed here to try again. Signs and publishes nothing, and no
+   * key waits on a relay read. */
   async removeFromDevice(pubkey: string) {
     const native = this.native;
     if (!native || !this.liveRows(pubkey).length)
       throw new Error("No such agent on this device");
-    await native.beginDelete(pubkey);
-    await this.refresh();
-    const shown = this.selectedOrigin();
-    const rows = this.liveRows(pubkey);
-    const here = rows.filter((row) => originOf(row.relay) === shown);
-    for (const row of [...rows.filter((row) => !here.includes(row)), ...here])
-      await this.forget(row.key);
+    this.localRemovals.add(pubkey);
+    const sessions = new Set<RelaySession>();
+    try {
+      await native.beginDelete(pubkey);
+      await this.refresh();
+      const shown = this.selectedOrigin();
+      const rows = this.liveRows(pubkey);
+      const here = rows.filter((row) => originOf(row.relay) === shown);
+      for (const row of [
+        ...rows.filter((row) => !here.includes(row)),
+        ...here,
+      ]) {
+        const session = this.bindingOf(row)?.session;
+        if (session) sessions.add(session);
+        await this.forgetRow(row);
+      }
+    } finally {
+      this.localRemovals.delete(pubkey);
+      // So the communities' agent choices no longer offer it, unawaited.
+      for (const session of sessions)
+        void session.agentChoices
+          .refresh(true, { fresh: true })
+          .catch((error: unknown) =>
+            console.warn("Agent choices were not refreshed", error),
+          );
+    }
     if (this.liveRows(pubkey).length)
       throw new Error("It is still on this device. Try again.");
   }
   async forget(key: AgentKey) {
-    const native = this.native;
     const member = this.liveMember(key);
-    if (!native || !member) throw new Error("No such agent on this device");
+    if (!member) throw new Error("No such agent on this device");
+    await this.forgetRow(member);
+    // So the community's agent choices no longer offer it.
+    await this.bindingOf(member)?.session.agentChoices.refresh(true, {
+      fresh: true,
+    });
+  }
+  private async forgetRow(member: Member) {
+    const native = this.native;
+    const { key } = member;
+    if (!native) throw new Error("No such agent on this device");
     if (!member.deleting)
       throw new Error("Only an agent whose Delete started can be forgotten");
     await native.holdRemoval(member);
@@ -7210,10 +7241,6 @@ export class AgentsService extends Service implements Agents {
     }
     await this.refresh();
     if (!this.liveRows(member.pubkey).length) forgetDefaultAgent(member.pubkey);
-    // So the community's agent choices no longer offer it.
-    await this.bindingOf(member)?.session.agentChoices.refresh(true, {
-      fresh: true,
-    });
   }
 
   joinable() {
@@ -9415,7 +9442,9 @@ export class AgentsService extends Service implements Agents {
     }
     const native = this.native;
     for (const identity of this.identities) {
-      if (!originOf(identity.relay)) continue;
+      // Removing it from this device alone publishes and cleans up nothing.
+      if (!originOf(identity.relay) || this.localRemovals.has(identity.pubkey))
+        continue;
       if (!identity.deleted)
         native
           ?.publishProfile(identity)
