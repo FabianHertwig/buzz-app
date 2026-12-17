@@ -80,10 +80,11 @@ async function fixture() {
     connection = connect();
     for (const watcher of watchers) watcher();
   };
+  const listed = [agent];
   const start = () =>
     tools.start({
       agents: {
-        snapshot: () => ({ agents: [agent] }) as never,
+        snapshot: () => ({ agents: listed }) as never,
         subscribe: () => () => {},
         callHostedTool,
       },
@@ -97,6 +98,7 @@ async function fixture() {
     start,
     reconnect,
     clientFor,
+    listed,
     claimToolCall,
     settleToolCall,
     publishToolMessage,
@@ -287,4 +289,54 @@ it("asks again for an unconfirmed message with the same operation until it is co
   const asked = h.publishToolMessage.mock.calls.length;
   await vi.advanceTimersByTimeAsync(60_000);
   expect(h.publishToolMessage).toHaveBeenCalledTimes(asked);
+});
+
+it("asks each agent's own community's server, and a server without the routes stops only its own agents", async () => {
+  const h = await fixture();
+  const other = {
+    ...agent,
+    key: "other-key",
+    pubkey: "cd".repeat(32),
+    relay: "wss://other.example",
+  } as Agent;
+  h.listed.push(other);
+  const old = {
+    claimToolCall: vi.fn<AgentClient["claimToolCall"]>(async () => {
+      throw Object.assign(new Error("missing"), { status: 404 });
+    }),
+    settleToolCall: vi.fn<AgentClient["settleToolCall"]>(),
+    publishToolMessage: vi.fn<AgentClient["publishToolMessage"]>(),
+  };
+  // The other community's server is unknown at first, then known.
+  let known = false;
+  const pending = {
+    ...old,
+    claimToolCall: vi.fn<AgentClient["claimToolCall"]>(async () => {
+      throw new Error("Still finding this community's server");
+    }),
+  };
+  const current = h.clientFor.getMockImplementation();
+  if (!current) throw new Error("Missing fixture client");
+  h.clientFor.mockImplementation((community) =>
+    community === other.relay ? (known ? old : pending) : current(community),
+  );
+  const stop = h.start();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(pending.claimToolCall).toHaveBeenCalledTimes(1);
+  known = true;
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(old.claimToolCall).toHaveBeenCalledExactlyOnceWith(
+    { pubkey: other.pubkey, community: other.relay },
+
+    expect.any(String),
+    expect.any(AbortSignal),
+  );
+  const asked = h.claimToolCall.mock.calls.length;
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(old.claimToolCall).toHaveBeenCalledTimes(1);
+  expect(h.claimToolCall.mock.calls.length).toBeGreaterThan(asked);
+  expect(
+    h.claimToolCall.mock.calls.every(([who]) => who.pubkey === agent.pubkey),
+  ).toBe(true);
+  stop();
 });

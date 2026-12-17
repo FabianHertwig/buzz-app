@@ -109,8 +109,10 @@ export function createHostedTools(
       | undefined;
     let controller: AbortController | undefined;
     let stopActivity: (() => void) | undefined;
-    // Sign-ins whose server has no tool call routes; they are not asked again.
-    const absent = new WeakSet<Credential>();
+    // Servers without tool call routes, each with the sign-in that found it
+    // so; they are not asked again under that sign-in. One server lacking
+    // the routes says nothing of another community's.
+    const absent = new WeakMap<ToolClient, Credential>();
     // The scope each agent's claim loop serves. A loop of an ended scope
     // leaves only after its request rejects, so it must not hold off the next.
     const claiming = new Map<string, NonNullable<typeof scope>>();
@@ -122,7 +124,7 @@ export function createHostedTools(
     function wanted(agent: Agent, active: NonNullable<typeof scope>) {
       if (
         active !== scope ||
-        absent.has(active.credential) ||
+        absent.get(clientFor(agent.relay)) === active.credential ||
         !agents
           .snapshot()
           .agents.some(
@@ -154,11 +156,10 @@ export function createHostedTools(
       result: Readonly<{ text: string; isError: boolean }>,
       signal: AbortSignal,
     ) {
-      const client = clientFor(agent.relay);
       for (let delay = 1000; ; delay = Math.min(delay * 2, 8000)) {
         const { claim } = state;
         try {
-          const settled = await client.settleToolCall(
+          const settled = await clientFor(agent.relay).settleToolCall(
             { pubkey: agent.pubkey, community: agent.relay },
             claim,
             result,
@@ -241,11 +242,13 @@ export function createHostedTools(
 
     async function claim(agent: Agent, active: NonNullable<typeof scope>) {
       const { signal } = active;
-      const client = clientFor(agent.relay);
       let claimId = crypto.randomUUID();
       let delay = IDLE_MS;
       try {
         while (wanted(agent, active)) {
+          // Resolved for each request: the community's sign-in server can
+          // become known, or change, while this loop lives.
+          const client = clientFor(agent.relay);
           try {
             const found = await client.claimToolCall(
               { pubkey: agent.pubkey, community: agent.relay },
@@ -258,7 +261,7 @@ export function createHostedTools(
           } catch (error) {
             signal.throwIfAborted();
             if ((error as { status?: unknown } | null)?.status === 404) {
-              absent.add(active.credential);
+              absent.set(client, active.credential);
               return;
             }
             // A lost answer may have issued a lease: ask for the same claim.
