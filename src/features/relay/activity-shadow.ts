@@ -330,13 +330,35 @@ export function createShadowReportRegistry(): ShadowReportRegistry {
   let closed = false;
   const sources = new Map<ShadowSessionSource, () => void>();
   const listeners = createListeners();
+  const retiredWrites = { ...ZERO_WRITES };
+  const retiredReads = { ...ZERO_READS };
   let current: ShadowReport | undefined;
   let recent: readonly ShadowDiagnosticMismatch[] = freezeArray([]);
+
+  const retire = (health: ActivityHealthSnapshot | undefined) => {
+    if (!health) return;
+    retiredWrites.applied += health.writes.applied;
+    retiredWrites.blocked += health.writes.blocked;
+    retiredWrites.invalid += health.writes.invalid;
+    retiredWrites.unknown += health.writes.unknown;
+    retiredWrites.dropped += health.writes.dropped;
+    // `writes.held` is a live queue-depth gauge, not a monotonic counter.
+    retiredReads.since += health.reads.since;
+    retiredReads.fill += health.reads.fill;
+    retiredReads.reset += health.reads.reset;
+    retiredReads.failures += health.reads.failures;
+    retiredReads.retryAfter += health.reads.retryAfter;
+  };
 
   const recompute = () => {
     if (closed) return;
     const entries = [...sources.keys()].map((source) => source.snapshot());
     const supported = entries.filter((entry) => entry.relay !== "unsupported");
+    const retiredHealth: ActivityHealthSnapshot = {
+      writes: retiredWrites,
+      reads: retiredReads,
+      settleSamples: [],
+    };
     const next: ShadowReport | undefined = entries.length
       ? Object.freeze({
           mode: entries.some((entry) => entry.mode === "on") ? "on" : "shadow",
@@ -351,9 +373,10 @@ export function createShadowReportRegistry(): ShadowReportRegistry {
               ? "done"
               : "held",
           ...sumShadowSummaries(entries.map((entry) => entry.summary)),
-          health: aggregateShadowHealth(
-            entries.flatMap((entry) => (entry.health ? [entry.health] : [])),
-          ),
+          health: aggregateShadowHealth([
+            retiredHealth,
+            ...entries.flatMap((entry) => (entry.health ? [entry.health] : [])),
+          ]),
         })
       : undefined;
     const nextRecent = freezeArray(
@@ -371,13 +394,15 @@ export function createShadowReportRegistry(): ShadowReportRegistry {
   return {
     register(source) {
       if (closed) return () => {};
-      sources.set(source, source.subscribe(recompute));
+      sources.get(source)?.();
+      const stop = source.subscribe(recompute);
+      sources.set(source, stop);
       recompute();
       return () => {
-        const unsubscribe = sources.get(source);
-        if (!unsubscribe) return;
+        if (sources.get(source) !== stop) return;
         sources.delete(source);
-        unsubscribe();
+        stop();
+        if (!closed) retire(source.snapshot().health);
         recompute();
       };
     },

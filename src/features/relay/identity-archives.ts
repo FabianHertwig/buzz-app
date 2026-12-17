@@ -212,9 +212,14 @@ export function createIdentityArchives(
           ),
         ].sort();
         head = { id: event.id, created_at: event.created_at };
+        // An unchanged list keeps its reference, so readers skip a render.
+        const known = snapshot.archived;
+        const same =
+          known.length === archived.length &&
+          known.every((key, index) => key === archived[index]);
         settle({
           status: "ready",
-          archived: publishStable(archived),
+          archived: same ? known : publishStable(archived),
           replacements: replacements(event),
           eventId: event.id,
           createdAt: event.created_at,

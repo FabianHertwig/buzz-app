@@ -1534,7 +1534,7 @@ pub fn run() {
         .manage(managed::ManagedLocks::default())
         .manage(host_files::ManagedFiles::default())
         .manage(agent_control::ControlFrames::default())
-        .manage(HostMcpServers::default())
+        .manage(HostMcpServers::from_env())
         .manage(HostForward::default())
         .manage(OAuthCallbackHost::default())
         .manage(NsecBackupHost::default().with_federated_identity(federated_identity))

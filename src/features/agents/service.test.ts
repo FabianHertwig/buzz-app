@@ -8438,6 +8438,15 @@ describe("an agent in several communities", () => {
     expect(forgetDefaultAgent).toHaveBeenCalledWith(bot);
   });
 
+  it("reports the channels Delete couldn't check, once it finished everywhere else", async () => {
+    const { service } = await joined();
+    leaveChannels.mockResolvedValueOnce({ unchecked: ["hidden-channel"] });
+    await expect(service.remove(bot)).resolves.toEqual({
+      unchecked: ["hidden-channel"],
+    });
+    expect(forgetDefaultAgent).toHaveBeenCalledWith(bot);
+  });
+
   it("lets one copy of the app at a time take it out of a community", async () => {
     const identities: AgentIdentity[] = [];
     const { service } = await joined({ identities });

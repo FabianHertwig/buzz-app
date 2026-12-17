@@ -118,7 +118,7 @@ function InboxPreviewCard({
   scope: NavigationScope;
   navigator: Navigation;
 }) {
-  const list = useChannelRoster(session.channels);
+  const list = useChannelRoster(session.channels, { asOf: true });
   const muted = useActivityMutes(session);
   // This page shows activity from every conversation: hear it at once.
   useEffect(() => session.foreground?.(), [session]);

@@ -215,14 +215,25 @@ function afterIdle(callback: () => void) {
 
 /** Opens with Virtua's default overscan so switching paints visible rows
  * first, then raises the scroll buffer once idle without re-rendering
- * Timeline or its positioning effects. */
+ * Timeline or its positioning effects. Waits one animation frame before
+ * scheduling idle work so WebKit's timeout fallback cannot fire before the
+ * opening click paints. */
 function DeferredVirtualizer<T>(
   props: Omit<VirtualizerProps<T>, "bufferSize"> & {
     ref?: Ref<VirtualizerHandle>;
   },
 ) {
   const [buffered, setBuffered] = useState(false);
-  useEffect(() => afterIdle(() => setBuffered(true)), []);
+  useEffect(() => {
+    let cancelIdle: (() => void) | undefined;
+    const frame = requestAnimationFrame(() => {
+      cancelIdle = afterIdle(() => setBuffered(true));
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      cancelIdle?.();
+    };
+  }, []);
   return (
     <Virtualizer
       {...props}

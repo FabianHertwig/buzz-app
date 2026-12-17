@@ -9,7 +9,8 @@ import {
   type AgentSessionAdmission,
   type AgentSessionRouter,
 } from "./session-admission";
-import { memoryStorage } from "./test-fakes";
+import { loadAgentStorage, type AgentStore } from "./state";
+import { memoryStorage, sharedFiles } from "./test-fakes";
 
 const roots: Context[] = [];
 afterEach(async () => {
@@ -38,7 +39,7 @@ function gate() {
 }
 async function setup(
   callbacks: Partial<AgentSessionRouter> = {},
-  storage = memoryStorage(),
+  storage: AgentStore = memoryStorage(),
 ) {
   const root = new Context();
   roots.push(root);
@@ -365,3 +366,60 @@ it.each([
     expect(route).not.toHaveBeenCalled();
   },
 );
+
+it("keeps saved receipts through a first move, so after New a restart refuses the older request and keeps its subthread", async () => {
+  const route = { root: source.root, parent: "d".repeat(64) };
+  const resolve = vi.fn<NonNullable<AgentSessionRouter["route"]>>(
+    async (input) => input.savedRoute ?? route,
+  );
+  // Another program on the same files admits and routes a request, then New.
+  const shared = sharedFiles();
+  const host = await setup({ route: resolve }, shared.open());
+  expect(await host.admissions.route(request("first"))).toEqual(route);
+  await host.admissions.prepare(request("first"));
+  await host.admissions.reset(agent, "example/native", source, async () => {});
+  // A window without agent storage saved other receipts for that request.
+  const local = memoryStorage();
+  const offline = await setup(
+    { route: async () => ({ ...route, parent: "e".repeat(64) }) },
+    local,
+  );
+  await offline.admissions.prepare(request("other"));
+  await offline.admissions.reset(
+    agent,
+    "example/native",
+    source,
+    async () => {},
+  );
+  await offline.admissions.route(request("first"));
+  await offline.admissions.prepare(request("first"));
+
+  // Its first start with agent storage moves them, with no move marker saved.
+  const storage = await loadAgentStorage(local, {
+    load: async (key?: string, skip: readonly string[] = []) =>
+      Object.fromEntries(
+        [...shared.disk].filter(([saved]) =>
+          key === undefined
+            ? !skip.some((prefix) => saved.startsWith(prefix))
+            : saved === key,
+        ),
+      ),
+    set: async (key: string, value: string | null) => {
+      if (value === null) shared.disk.delete(key);
+      else shared.disk.set(key, value);
+    },
+    add: async (key: string, value: string) => {
+      const held = shared.disk.get(key);
+      if (held !== undefined) return held;
+      shared.disk.set(key, value);
+      return null;
+    },
+  });
+  const restarted = await setup({ route: resolve }, storage);
+  await expect(restarted.admissions.prepare(request("first"))).rejects.toThrow(
+    "earlier session",
+  );
+  expect(
+    await restarted.admissions.route({ ...request("first"), resumed: true }),
+  ).toEqual(route);
+});

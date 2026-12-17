@@ -10,6 +10,10 @@ export type SavedStartup = LegacyRoster & {
   /** The verified-profile authority last observed, `null` once disabled, so
    * a cached session can show saved verified names before discovery. */
   verifiedProfiles?: unknown;
+  /** Whether the relay last advertised NIP-MA (`membershipAuthority`), so a
+   * cached session can show channels whose roster a membership authority
+   * signs before it connects. */
+  membershipAuthority?: boolean;
   preferences?: SavedPreferences;
 };
 type SavedPreferences = { savedAt: number; data: SidebarPreferences };

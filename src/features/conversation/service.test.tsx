@@ -54,6 +54,7 @@ it("registers both surfaces under the injecting plugin scope, removes and replac
     apply(ctx) {
       const conversation = ctx.conversation;
       expect(conversation.messageOpenActions).toBe(true);
+      expect(conversation.messageActionPopovers).toBe(true);
       expect(conversation.summaryAccessories).toBe(true);
       expect(conversation.attachmentSizes).toBe(true);
       expect(conversation.sendTools).toBe(true);
@@ -375,6 +376,52 @@ it("accepts a tool placed beside Send and rejects any other placement", async ()
   expect(h.service.tools.snapshot().map((tool) => tool.placement)).toEqual([
     "send",
   ]);
+});
+
+it("rejects a message action popover without a title and component, or off a menu action, and keeps an accepted one as registered", async () => {
+  const popover = { title: "Other language", component: Component };
+  const h = harness({
+    inject: ["conversation"],
+    apply(ctx) {
+      const base = {
+        id: "translate",
+        title: "Translate",
+        placement: "menu" as const,
+        matches: () => true,
+        component: Component,
+      };
+      for (const popover of [
+        null,
+        { title: "Other language" },
+        { title: " ", component: Component },
+        { component: Component },
+      ])
+        expect(() =>
+          ctx.conversation.registerMessageAction({
+            ...base,
+            popover,
+          } as never),
+        ).toThrow("popover");
+      for (const placement of ["toolbar", "open", undefined])
+        expect(() =>
+          ctx.conversation.registerMessageAction({
+            ...base,
+            placement,
+            popover: { title: "Other language", component: Component },
+          } as never),
+        ).toThrow("popover");
+      ctx.conversation.registerMessageAction({ ...base, popover });
+      popover.title = "";
+    },
+  });
+  h.runtime.reconcile([h.plugin]);
+  await vi.waitFor(() =>
+    expect(h.runtime.snapshot()[h.plugin.manifest.id]?.status).toBe("active"),
+  );
+  expect(h.service.actions.snapshot()[0]?.popover).toEqual({
+    title: "Other language",
+    component: Component,
+  });
 });
 
 it("rejects a link renderer order that is neither a number nor a function", async () => {

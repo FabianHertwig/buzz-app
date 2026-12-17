@@ -125,6 +125,9 @@ export type AgentSessionRouter = Readonly<{
   >;
 }>;
 
+/** Agent storage's start copy leaves out the "invocation" and "route"
+ * records (`UNCOPIED_PREFIXES` in state.ts): read them only through `read`,
+ * and save them only through `add`. */
 export const SESSION_ADMISSION_PREFIX = "buzz.agents.session-admission.v1:";
 type Pointer = Readonly<{
   sessionKey: string;
