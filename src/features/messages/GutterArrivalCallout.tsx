@@ -10,11 +10,7 @@ import { createPortal } from "react-dom";
 import type { Contribution } from "../../plugins/contributions";
 import { avatarMedia } from "../../shared/avatar-source";
 import { PaperclipIcon } from "../../shared/design-system/icons";
-import {
-  behindActiveOverlay,
-  behindModal,
-  observeOverlays,
-} from "../../shared/design-system/overlayLayer";
+import { observeOverlays } from "../../shared/design-system/overlayLayer";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { SurfaceButton } from "../../shared/design-system/ui/SurfaceButton";
 import type { GutterMark } from "../conversation/contracts";
@@ -101,6 +97,7 @@ export function GutterArrivalCallout({
     width: number;
     height: number;
   } | null>(null);
+  const scrollBehindSheets = useRef<Element[]>([]);
   const positionRef = useRef<() => void>(() => {});
 
   const syncRim = useCallback(
@@ -167,12 +164,18 @@ export function GutterArrivalCallout({
     const scrollerRect = scroller?.getBoundingClientRect();
     const boundaryRect = boundary?.getBoundingClientRect();
 
-    // Hide when the anchor mark has scrolled out of the visible scroller.
+    const sheetTop = Math.min(
+      ...scrollBehindSheets.current.map(
+        (sheet) => sheet.getBoundingClientRect().top,
+      ),
+    );
+    // A pending bottom scroll can bring the mark back into view next frame.
     if (
-      scrollerRect &&
-      scrollerRect.height > 0 &&
-      (anchorRect.bottom < scrollerRect.top + 2 ||
-        anchorRect.top > scrollerRect.bottom + 8)
+      anchorRect.bottom > sheetTop ||
+      (scrollerRect &&
+        scrollerRect.height > 0 &&
+        (anchorRect.bottom < scrollerRect.top + 2 ||
+          anchorRect.top > scrollerRect.bottom + 8))
     ) {
       positioner.dataset.anchorHidden = "";
       return;
@@ -193,10 +196,7 @@ export function GutterArrivalCallout({
 
     if (side === "left") {
       const left = Math.round(anchorRect.right + SIDE_OFFSET);
-      const available = Math.max(
-        160,
-        Math.floor(boundRight - left - EDGE_INSET),
-      );
+      const available = Math.max(0, Math.floor(boundRight - left - EDGE_INSET));
       positioner.style.left = `${left}px`;
       positioner.style.right = "auto";
       positioner.style.setProperty("--available-width", `${available}px`);
@@ -205,7 +205,7 @@ export function GutterArrivalCallout({
         window.innerWidth - anchorRect.left + SIDE_OFFSET,
       );
       const available = Math.max(
-        160,
+        0,
         Math.floor(anchorRect.left - SIDE_OFFSET - boundLeft - EDGE_INSET),
       );
       positioner.style.left = "auto";
@@ -215,7 +215,7 @@ export function GutterArrivalCallout({
 
     const cardHeight = card.offsetHeight || 56;
     const topLimit = viewportTop + TOP_INSET;
-    const bottomLimit = viewportBottom - EDGE_INSET;
+    const bottomLimit = Math.min(viewportBottom, sheetTop) - EDGE_INSET;
     let desiredTop = anchorRect.top;
     if (bottomLimit > topLimit && desiredTop + cardHeight > bottomLimit) {
       desiredTop = bottomLimit - cardHeight;
@@ -239,6 +239,39 @@ export function GutterArrivalCallout({
   const interactiveRef = useRef(interactive);
   interactiveRef.current = interactive;
 
+  // When an interactive callout is superseded into settling or unmounted while
+  // one of its items owns keyboard focus, transfer focus synchronously to its
+  // persistent gutter mark. Checking in the `!interactive` layout effect body
+  // runs after React's mutation-phase selection restoration when the settling
+  // popover stays mounted, while cleanup handles direct unmount.
+  useLayoutEffect(() => {
+    const restoreToMark = (
+      fallbackCard?: HTMLDivElement | null,
+      fallbackAnchor?: HTMLButtonElement | null,
+    ) => {
+      const currentCard = cardRef.current ?? fallbackCard;
+      const currentAnchor = anchorRef.current ?? fallbackAnchor;
+      if (
+        currentCard &&
+        typeof document !== "undefined" &&
+        currentCard.contains(document.activeElement) &&
+        currentAnchor?.isConnected &&
+        isGutterPaneVisible(currentAnchor)
+      ) {
+        currentAnchor.focus({ preventScroll: true });
+      }
+    };
+    if (!interactive) {
+      restoreToMark();
+      return;
+    }
+    const card = cardRef.current;
+    const anchor = anchorRef.current;
+    return () => {
+      restoreToMark(card, anchor);
+    };
+  }, [interactive, anchorRef]);
+
   // Promote to the top layer and dismiss/hide when the owning pane is concealed
   // (e.g. inactive tab under inert/aria-hidden) or covered by an active overlay.
   // Keep this effect independent of callback identity and interactive state so
@@ -247,28 +280,52 @@ export function GutterArrivalCallout({
   useLayoutEffect(() => {
     const positioner = positionerRef.current;
     if (!positioner) return;
+    const resize =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => positionRef.current())
+        : undefined;
     const update = () => {
       const anchor = anchorRef.current;
-      if (anchor && !isGutterPaneVisible(anchor)) {
+      const sheets: Element[] = [];
+      if (
+        anchor &&
+        !isGutterPaneVisible(anchor, (sheet) => sheets.push(sheet))
+      ) {
         positioner.hidePopover?.();
         if (interactiveRef.current) onDismissRef.current();
         return;
       }
-      if (anchor && behindActiveOverlay(anchor, positioner)) {
-        positioner.hidePopover?.();
-      } else {
-        try {
-          if (!positioner.matches?.(":popover-open"))
-            positioner.showPopover?.();
-        } catch {
-          positioner.showPopover?.();
+      try {
+        if (!positioner.matches?.(":popover-open")) positioner.showPopover?.();
+      } catch {
+        positioner.showPopover?.();
+      }
+      if (
+        sheets.length !== scrollBehindSheets.current.length ||
+        sheets.some(
+          (sheet, index) => sheet !== scrollBehindSheets.current[index],
+        )
+      ) {
+        resize?.disconnect();
+        scrollBehindSheets.current = sheets;
+        for (const sheet of sheets) {
+          resize?.observe(sheet);
+          // ComposerSheet scales from its bottom edge without resizing.
+          for (const animation of sheet.getAnimations?.() ?? []) {
+            animation.addEventListener("finish", () => positionRef.current(), {
+              once: true,
+            });
+          }
         }
+        positionRef.current();
       }
     };
     update();
     const stopObserving = observeOverlays(update);
     return () => {
       stopObserving();
+      resize?.disconnect();
+      scrollBehindSheets.current = [];
       try {
         positioner.hidePopover?.();
       } catch {
@@ -435,11 +492,7 @@ export function GutterArrivalCallout({
       const focusInCard = !!activeEl && card.contains(activeEl);
       const focusOnMark = !!activeEl && !!anchor?.contains(activeEl);
       if (!focusInCard && !focusOnMark) return;
-      if (
-        anchor &&
-        (behindModal(anchor) || behindActiveOverlay(anchor, positioner))
-      )
-        return;
+      if (!isGutterPaneVisible(anchor)) return;
       event.preventDefault();
       event.stopPropagation();
       if (focusInCard) anchor?.focus({ preventScroll: true });
@@ -481,39 +534,6 @@ export function GutterArrivalCallout({
     if (!stillFocused) focusedItemIdRef.current = null;
     onPauseChange("card-focus", stillFocused, version);
   }, [interactive, visibleIdsKey, onPauseChange, version]);
-
-  // When an interactive callout is superseded into settling or unmounted while
-  // one of its items owns keyboard focus, transfer focus synchronously to its
-  // persistent gutter mark. Checking in the `!interactive` layout effect body
-  // runs after React's mutation-phase selection restoration when the settling
-  // popover stays mounted, while cleanup handles direct unmount.
-  useLayoutEffect(() => {
-    const restoreToMark = (
-      fallbackCard?: HTMLDivElement | null,
-      fallbackAnchor?: HTMLButtonElement | null,
-    ) => {
-      const currentCard = cardRef.current ?? fallbackCard;
-      const currentAnchor = anchorRef.current ?? fallbackAnchor;
-      if (
-        currentCard &&
-        typeof document !== "undefined" &&
-        currentCard.contains(document.activeElement) &&
-        currentAnchor?.isConnected &&
-        isGutterPaneVisible(currentAnchor)
-      ) {
-        currentAnchor.focus({ preventScroll: true });
-      }
-    };
-    if (!interactive) {
-      restoreToMark();
-      return;
-    }
-    const card = cardRef.current;
-    const anchor = anchorRef.current;
-    return () => {
-      restoreToMark(card, anchor);
-    };
-  }, [interactive, anchorRef]);
 
   // Clear card hover/focus pause flags scoped to this version if this callout
   // unmounts or transitions out of interactive state while hovered/focused.

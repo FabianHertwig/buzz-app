@@ -1630,7 +1630,7 @@ export class ClaudeRuntime {
     const replyRoot =
       route?.parent ?? threadReference(event)?.rootId ?? event.id;
     await rememberCommunitySource(this.storage, agent.key, key, channel);
-    const admission = (deferred: boolean) =>
+    const admission = (deferred: boolean, requestSignal?: AbortSignal) =>
       delivery.prepareSession?.(
         {
           source: wake
@@ -1651,6 +1651,7 @@ export class ClaudeRuntime {
           },
         },
         deferred,
+        requestSignal,
       );
 
     let session = delivery.session;
@@ -1719,6 +1720,11 @@ export class ClaudeRuntime {
         : prior && (same ? prior.handed : prior.settled);
     let delivered!: Promise<Settled>;
     let interrupted = false;
+    const admissionStop = new AbortController();
+    const cancel = () => {
+      interrupted = true;
+      admissionStop.abort(new Error("The owner stopped the request"));
+    };
     let submitted = false;
     // Keep an idle process available until delivery takes over.
     const arriving = entry.sessions.incoming(key);
@@ -1733,7 +1739,15 @@ export class ClaudeRuntime {
           return;
         }
         if (reserved || !deferred) signal.throwIfAborted();
-        const admitted = await admission(deferred);
+        let admitted: Awaited<ReturnType<typeof admission>>;
+        try {
+          admitted = await admission(deferred, admissionStop.signal);
+        } catch (error) {
+          if (!admissionStop.signal.aborted) throw error;
+          await wait;
+          delivered = Promise.resolve({ ok: true, stopped: true });
+          return;
+        }
         session = admitted?.session ?? session;
         sessionContext = admitted?.context ?? sessionContext;
         const turnContext = [sessionContext, route?.turnContext]
@@ -1917,7 +1931,7 @@ export class ClaudeRuntime {
         (!nextEffort || nextEffort === picks.effort),
       picks,
       cancel() {
-        interrupted = true;
+        cancel();
         prior?.cancel();
       },
       handed: handed.catch(() => undefined),
@@ -1936,7 +1950,7 @@ export class ClaudeRuntime {
       this.notify();
     });
     interruptible?.(() => {
-      interrupted = true;
+      cancel();
       return submitted ? entry.sessions.interrupt(key) : Promise.resolve();
     });
     // Deliveries keep their order: a later one waits on this handover, and
@@ -2144,6 +2158,7 @@ export class ClaudeRuntime {
             prompt,
             signal,
             this.attribution(agent.key, delivery.gateway, "standalone", warned),
+            delivery.current,
           );
     this.notify();
     return done.finally(() => this.notify());
@@ -2540,6 +2555,7 @@ export class ClaudeRuntime {
         const client = () =>
           handle &&
           appClient(handle, {
+            attentionSession: conversation,
             // Each message it posts carries its session's context size.
             contextTokens: () => contextTokens,
             // Its PreToolUse hook reviews every tool, Buzz's included.

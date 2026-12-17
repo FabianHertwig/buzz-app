@@ -915,7 +915,7 @@ function fixture(
     release,
   };
 }
-it("keeps resumed Codex idle until a marked reply can route in the runner's community", async () => {
+it("starts resumed Codex once when a marked reply routes across a plugin update", async () => {
   const f = fixture();
   const signer = keypair();
   const communityOrigin = "https://background.example.org";
@@ -939,11 +939,9 @@ it("keeps resumed Codex idle until a marked reply can route in the runner's comm
   const admissions = createSessionAdmissions(ctx, memoryStorage());
   let reachableOrigin = "https://selected.example.org";
   const startedRouting = deferred<void>();
+  const closed = deferred<void>();
+  const replacementStarted = deferred<void>();
   const confirmedBinding = deferred<{ root: string; parent: string }>();
-  const route = vi.fn(() => {
-    startedRouting.resolve();
-    return confirmedBinding.promise;
-  });
   const routeResult = { root, parent: "d".repeat(64) };
   const base = f.delivery(event.content);
   const delivery: Delivery = {
@@ -966,9 +964,12 @@ it("keeps resumed Codex idle until a marked reply can route in the runner's comm
         true, // Native placement recorded before the signed intent was recognized.
       ),
   };
-  try {
-    await ctx
-      .extend({ pluginOwner: { id: "example", revision: "one" } })
+  const install = (
+    revision: string,
+    route: () => Promise<{ root: string; parent: string }>,
+  ) =>
+    ctx
+      .extend({ pluginOwner: { id: "example", revision } })
       .plugin((plugin) => {
         admissions.register(plugin, {
           id: "tasks",
@@ -978,25 +979,44 @@ it("keeps resumed Codex idle until a marked reply can route in the runner's comm
           route,
           prepare: async () => undefined,
         });
-      })
-      .await();
+      });
+  try {
+    const old = install("one", async () => {
+      startedRouting.resolve();
+      await closed.promise;
+      throw new Error("Artifact collection closed");
+    });
+    await old.await();
     await expect(f.runtime.run(delivery)).rejects.toThrow(
       "invocation router is unavailable",
     );
     expect(f.starts()).toHaveLength(0);
 
     reachableOrigin = communityOrigin;
-    const retry = f.runtime.run(delivery);
-    const admitted = expect(retry).resolves.toBeUndefined();
+    const running = f.runtime.run(delivery);
+    const admitted = expect(running).resolves.toBeUndefined();
     try {
       await Promise.race([
         startedRouting.promise,
-        retry.then(() => {
-          throw new Error("The retry skipped invocation routing");
+        running.then(() => {
+          throw new Error("Codex skipped invocation routing");
+        }),
+      ]);
+      await old.dispose();
+      closed.resolve();
+      await install("two", () => {
+        replacementStarted.resolve();
+        return confirmedBinding.promise;
+      }).await();
+      await Promise.race([
+        replacementStarted.promise,
+        running.then(() => {
+          throw new Error("Codex skipped the replacement router");
         }),
       ]);
       expect(f.starts()).toHaveLength(0);
     } finally {
+      closed.resolve();
       confirmedBinding.resolve(routeResult);
     }
     await admitted;
@@ -1005,6 +1025,7 @@ it("keeps resumed Codex idle until a marked reply can route in the runner's comm
       { key: JSON.stringify(["channel", routeResult.parent]) },
     ]);
     await f.complete();
+    expect(f.starts()).toHaveLength(1);
   } finally {
     await ctx.fiber.dispose();
   }
@@ -1139,7 +1160,9 @@ it("hands over promptly and runs conversations independently on one server", asy
     approvalPolicy: "never",
   });
   expect(started.baseInstructions).toBeUndefined();
-  expect(started.developerInstructions).toContain("coding agent in Buzz");
+  expect(started.config).not.toHaveProperty([
+    "shell_environment_policy.set.BUZZ_CREDENTIAL_PROVIDER",
+  ]);
   expect(started.developerInstructions).toContain(
     "Never publish a bare acknowledgement.",
   );
@@ -1153,6 +1176,13 @@ it("hands over promptly and runs conversations independently on one server", asy
     additionalContext: {
       "buzz.instructions": {
         kind: "application",
+        value: expect.stringContaining(`You are Codex (pubkey ${pubkey}).\n`),
+      },
+    },
+  });
+  expect(f.starts()[0]?.params).toMatchObject({
+    additionalContext: {
+      "buzz.instructions": {
         value: expect.stringContaining("TEST_INSTRUCTIONS"),
       },
     },
@@ -3598,6 +3628,11 @@ it("starts and resumes a thread with the owner's MCP servers through the saved s
     const d = f.delivery(text);
     return { ...d, config: { ...(d.config as object), mcpServers } };
   };
+  const provider = "shell_environment_policy.set.BUZZ_CREDENTIAL_PROVIDER";
+  Object.assign(f.process, {
+    toolCredential: async (agent: { pubkey: string }) =>
+      agent.pubkey === pubkey ? "test-provider" : undefined,
+  });
   const expected = {
     "company.tools": { command: "secret-tool", enabled: true },
     docs: { url: "https://docs.test/mcp", http_headers: { TOKEN: "t0ken" } },
@@ -3607,6 +3642,7 @@ it("starts and resumes a thread with the owner's MCP servers through the saved s
   const start = f.sent.find((wire) => wire.method === "thread/start")
     ?.params as { config: { mcp_servers: unknown } };
   expect(start.config.mcp_servers).toMatchObject(expected);
+  expect(start.config).toHaveProperty([provider], "test-provider");
   expect(start.config.mcp_servers).not.toHaveProperty("idle");
   await f.complete(0, "FIRST");
   await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(1));
@@ -3615,6 +3651,7 @@ it("starts and resumes a thread with the owner's MCP servers through the saved s
   const resume = f.sent.find((wire) => wire.method === "thread/resume")
     ?.params as { config: { mcp_servers: unknown } };
   expect(resume.config.mcp_servers).toMatchObject(expected);
+  expect(resume.config).toHaveProperty([provider], "test-provider");
   // The values go in the thread's config, never in the process env.
   expect(f.spawn.mock.calls.some(([, options]) => options?.mcpSlots)).toBe(
     false,
@@ -5435,7 +5472,7 @@ it("restores a persisted binding after reload and starts fresh in a different wo
   // and its first turn's context.
   const [[thread, parts] = []] = savedPrompts(f.storage);
   expect(parts).toEqual([
-    ["base", expect.stringContaining("a coding agent in Buzz")],
+    ["base", expect.stringContaining("## Buzz Tools")],
     ["each-turn", expect.stringContaining("<agent-instructions>")],
   ]);
   const restored = fixture();
@@ -8706,6 +8743,31 @@ it.each([
     await f.complete(1);
   },
 );
+
+it("leaves no hook bridge open when thread setup fails", async () => {
+  const close = vi.fn(async () => {});
+  const serve = vi.fn(async () => ({
+    url: "http://127.0.0.1:1/mcp",
+    headers: [],
+    close,
+    closed: new Promise<void>(() => {}),
+  }));
+  const f = fixture([], undefined, false, {}, undefined, {
+    serve,
+    run: async () => ({}),
+  });
+  Object.assign(f.process, {
+    toolCredential: async () => {
+      throw new Error("No credential");
+    },
+  });
+  await f.runtime.run(f.delivery("@Codex hi"));
+  await vi.waitFor(() =>
+    expect(f.runtime.sessions(pubkey)[0]?.status).toBe("Needs attention"),
+  );
+  // The host caps its MCP servers, so one left open is lost until reload.
+  expect(close).toHaveBeenCalledTimes(serve.mock.calls.length);
+});
 
 it("keeps interrupting an idle existing conversation a no-op", async () => {
   const f = fixture();

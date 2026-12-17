@@ -342,11 +342,14 @@ function buildCandidates(
   const listed = new Map<string, string>();
   const directoryAgents = new Set<string>();
   const verified = new Map<string, DirectoryPerson>();
+  // A directory row's own handle, for people the shared profiles don't hold.
+  const handles = new Map<string, string>();
   for (const person of directory) {
     if (!listed.has(person.pubkey)) listed.set(person.pubkey, person.name);
     if (person.isAgent) directoryAgents.add(person.pubkey);
     if (person.fullName || person.profileNames)
       verified.set(person.pubkey, person);
+    else if (person.username) handles.set(person.pubkey, person.username);
   }
   const rostered = new Map<string, string>();
   for (const person of roster ?? [])
@@ -370,14 +373,24 @@ function buildCandidates(
     .filter((p) => admits(p.pubkey))
     .map((recipient) => {
       const execution = executions.get(recipient.pubkey);
-      const shared = profiles.get(recipient.pubkey)?.verified;
+      const profile = profiles.get(recipient.pubkey);
+      const shared = profile?.verified;
       const searched = verified.get(recipient.pubkey);
       const fullName = shared?.fullName ?? searched?.fullName;
-      // Without a verified profile, kind:0's own handle still finds them.
+      // Without a verified profile, kind:0's own names still find them: an
+      // outside person's directory row, which already holds the newer of its
+      // kind:0 and the shared one, else the shared profile's.
+      const row =
+        !shared &&
+        !searched &&
+        !memberKeys.has(recipient.pubkey) &&
+        listed.get(recipient.pubkey);
       const username =
         shared || searched
           ? (shared?.username ?? searched?.username)
-          : profiles.get(recipient.pubkey)?.username;
+          : row
+            ? handles.get(recipient.pubkey)
+            : profile?.username;
       // A searched person's name already is their verified label.
       const otherName = shared
         ? otherVerifiedName(verifiedLabel(shared), shared)
@@ -409,13 +422,15 @@ function buildCandidates(
         aliases: [
           ...new Set(
             [
-              profiles.get(recipient.pubkey)?.name ||
+              row ||
+                profile?.name ||
                 listed.get(recipient.pubkey) ||
                 rostered.get(recipient.pubkey),
               ...(agentNames.get(recipient.pubkey) ?? []),
               hosts.has(recipient.pubkey) ? recipient.name : undefined,
               fullName,
               username,
+              shared?.displayName,
               ...(searched?.profileNames ?? []),
             ].filter((name): name is string => !!name),
           ),

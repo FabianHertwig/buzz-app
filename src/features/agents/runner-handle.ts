@@ -24,7 +24,11 @@ import {
   watchSummaries,
   type WriteOptions,
 } from "./attention-objects";
-import type { AttentionSpend } from "./attention-spend";
+import type {
+  AttentionActivity,
+  AttentionSpend,
+  RemovalSource,
+} from "./attention-spend";
 import type { LocalAgentActivity } from "./local-activity";
 import type { AgentKey } from "./membership";
 import {
@@ -94,6 +98,7 @@ export type RunnerHandleHost = {
     apply: (record: AgentRecord) => AgentRecord | Promise<AgentRecord>,
     checked?: boolean,
     revision?: Revision,
+    removal?: RemovalSource,
   ): Promise<AgentRecord>;
   protection?(agent: Agent): AgentHandle["protection"];
   agentTypes(): ReturnType<NonNullable<AgentHandle["agentTypes"]>>;
@@ -185,6 +190,7 @@ export type RunnerHandleHost = {
   remembered(key: AgentKey, slug: string, body: string | null): void;
   /** What each of the agent's watches spent over the last week. */
   spend?(key: AgentKey, signal: AbortSignal): Promise<AttentionSpend>;
+  recentAttention?(key: AgentKey): Promise<readonly AttentionActivity[]>;
 };
 
 /** Runner wake-queue inspection and cancellation exposed through AgentAttention. */
@@ -326,6 +332,13 @@ function createRunnerAttention(
       interests: (search?: string) => interestIds(record(), search),
       watches: (filter: WatchFilter = {}) =>
         watchSummaries(record(), filter, seconds()),
+      ...(host.recentAttention && {
+        recentActivity: async () => {
+          const result = (await host.recentAttention?.(key)) ?? [];
+          lifetime.throwIfAborted();
+          return result;
+        },
+      }),
       ...(host.spend && {
         spend: () =>
           (host.spend as NonNullable<RunnerHandleHost["spend"]>)(key, lifetime),
@@ -408,6 +421,8 @@ function createRunnerAttention(
             return next;
           },
           true,
+          undefined,
+          value === null ? { ...options.removal, actor: "agent" } : undefined,
         );
         return { ...(await show(after, slug, seconds())), existed };
       },

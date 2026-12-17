@@ -41,8 +41,9 @@ const signedOut = (result: Settled, generation?: Generation): Settled =>
 
 /** A conversation's session closes after this long without a message. */
 export const IDLE_MS = 15 * 60_000;
-/** The most MCP servers the pool's sessions hold at once, below the host's 64
- * for every plugin, so plugins not on this client keep room. */
+/** The most MCP servers the pool's sessions hold at once, below the host's
+ * default limit of 64 for every plugin, so plugins not on this client keep
+ * room. */
 export const POOL_LIMIT = 48;
 
 /** The most session ids a conversation keeps: each reopening starts one. */

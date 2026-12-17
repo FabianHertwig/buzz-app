@@ -12,7 +12,7 @@
 //! key, and its file holds `{"key": …, "value": …}` so `load` can recover it.
 use std::collections::HashMap;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,12 @@ pub(crate) struct AgentState {
     dir: Result<PathBuf, String>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct AgentStateEntry {
+    value: String,
+    version: Option<String>,
+}
+
 impl AgentState {
     /// `dir` is `agents/state`.
     pub(crate) fn new(dir: Result<PathBuf, String>) -> Self {
@@ -66,8 +72,19 @@ impl AgentState {
             .ok_or_else(|| "Invalid agent storage".into())
     }
 
-    /// Every key and its value. Unreadable or foreign files are skipped.
+    /// Every key and its value.
+    #[cfg(test)]
     pub(crate) fn load(&self) -> Result<HashMap<String, String>, String> {
+        self.load_where(|_| true)
+    }
+
+    /// The keys `wanted` accepts, and their values. Unreadable or foreign
+    /// files are skipped. A file whose name gives its key is read only when
+    /// its key is wanted; a hashed file is read to learn its key.
+    pub(crate) fn load_where(
+        &self,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<HashMap<String, String>, String> {
         let dir = self.dir()?;
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
@@ -79,7 +96,8 @@ impl AgentState {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             let key = decode(name);
-            if key.is_none() && !name.starts_with(HASHED) {
+            let readable = key.as_deref().map_or(name.starts_with(HASHED), &wanted);
+            if !readable {
                 continue;
             }
             let Ok(text) = fs::read_to_string(entry.path()) else {
@@ -95,6 +113,9 @@ impl AgentState {
                     _ => continue,
                 },
             };
+            if !wanted(&key) {
+                continue;
+            }
             // Where a moved folder holds both of a key's names, `read`'s wins.
             if file_name(dir, &key) == name {
                 items.insert(key, value);
@@ -108,15 +129,37 @@ impl AgentState {
     /// Reads one key. Only a missing file, or a name too long for the file system
     /// to hold, is absent; other failures stop the read.
     pub(crate) fn read(&self, key: &str) -> Result<Option<String>, String> {
+        Ok(self.read_entry(key, false)?.map(|entry| entry.value))
+    }
+
+    fn read_entry(&self, key: &str, versioned: bool) -> Result<Option<AgentStateEntry>, String> {
         if key.is_empty() {
             return Err("Invalid agent state key".into());
         }
         let dir = self.dir()?;
         let (name, other) = names(dir, key);
         for name in std::iter::once(name).chain(other) {
-            match fs::read_to_string(dir.join(&name)) {
-                Ok(text) => return stored_value(&name, key, text).map(Some),
-                Err(error) if missing(&error) => {}
+            match fs::File::open(dir.join(&name)) {
+                Ok(mut file) => {
+                    let failed = |_| "Could not read agent state".to_owned();
+                    let mut text = String::new();
+                    file.read_to_string(&mut text).map_err(failed)?;
+                    let version = if versioned {
+                        let metadata = file.metadata().map_err(failed)?;
+                        let id = crate::host_files::transcripts::file_id(&file, &metadata)?;
+                        let modified = metadata.modified().map_err(failed)?;
+                        // Stable replaces the file on a save, even if the
+                        // settings later return to the same bytes.
+                        Some(hex::encode(Sha256::digest(format!("{id}:{modified:?}"))))
+                    } else {
+                        None
+                    };
+                    return Ok(Some(AgentStateEntry {
+                        value: stored_value(&name, key, text)?,
+                        version,
+                    }));
+                }
+                Err(error) if missing(&error) => continue,
                 Err(_) => return Err("Could not read agent state".into()),
             }
         }
@@ -329,19 +372,36 @@ pub(crate) fn decode(name: &str) -> Option<String> {
     String::from_utf8(key).ok()
 }
 
+/// Reads `key` alone, or else the keys that start with `prefix`, or else
+/// every key; in the last two cases, none that starts with one of `skip`.
 #[tauri::command]
 pub(crate) async fn app_agent_state_load(
     state: tauri::State<'_, AgentState>,
     key: Option<String>,
+    prefix: Option<String>,
+    skip: Option<Vec<String>>,
 ) -> Result<HashMap<String, String>, String> {
-    match key {
-        Some(key) => Ok(state
+    if let Some(key) = key {
+        return Ok(state
             .read(&key)?
             .map(|value| (key, value))
             .into_iter()
-            .collect()),
-        None => state.load(),
+            .collect());
     }
+    let prefix = prefix.unwrap_or_default();
+    let skip = skip.unwrap_or_default();
+    state.load_where(|key| {
+        key.starts_with(&prefix) && !skip.iter().any(|skip| key.starts_with(skip.as_str()))
+    })
+}
+
+/// Reads the value and the identity of the same opened file.
+#[tauri::command]
+pub(crate) async fn app_agent_state_entry(
+    state: tauri::State<'_, AgentState>,
+    key: String,
+) -> Result<Option<AgentStateEntry>, String> {
+    state.read_entry(&key, true)
 }
 
 /// Saves or removes `value` under `key`. With `absent`, it saves only if no
@@ -362,6 +422,23 @@ pub(crate) async fn app_agent_state_set(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replacement_changes_the_version_even_with_the_same_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AgentState::new(Ok(dir.path().to_path_buf()));
+        state.set("key", Some("settings")).unwrap();
+        let before = state.read_entry("key", true).unwrap().unwrap();
+        assert_eq!(state.read("key").unwrap().as_deref(), Some("settings"));
+        assert_eq!(
+            state.read_entry("key", true).unwrap().unwrap().version,
+            before.version
+        );
+        state.set("key", Some("settings")).unwrap();
+        let after = state.read_entry("key", true).unwrap().unwrap();
+        assert_eq!(after.value, before.value);
+        assert_ne!(after.version, before.version);
+    }
 
     #[test]
     fn agents_root_preserves_startup_storage_errors() {
@@ -598,6 +675,24 @@ mod tests {
         .unwrap();
         fs::write(dir.join(format!("{HASHED}bad")), "not json").unwrap();
         assert!(state.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn loads_only_the_wanted_keys_of_both_name_kinds() {
+        let root = tempfile::tempdir().unwrap();
+        let state = AgentState::new(Ok(root.path().join("state")));
+        let long = format!("wanted:{}", "k".repeat(NAME_LIMIT));
+        for key in ["wanted:a", long.as_str(), "other", "wanted"] {
+            state.set(key, Some(key)).unwrap();
+        }
+        let items = state.load_where(|key| key.starts_with("wanted:")).unwrap();
+        assert_eq!(
+            items,
+            HashMap::from([
+                ("wanted:a".to_owned(), "wanted:a".to_owned()),
+                (long.clone(), long.clone()),
+            ])
+        );
     }
 
     #[test]

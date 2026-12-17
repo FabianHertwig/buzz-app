@@ -70,6 +70,8 @@ export function appClient(
     nativeCall?: () => void;
     /** The calling session's context size, as `BuzzClient.contextTokens`. */
     contextTokens?: () => number | undefined;
+    /** The session that made the tool call, for unaddressed Attention removals. */
+    attentionSession?: string | undefined;
   }>,
 ): BuzzClient {
   const check = () => {
@@ -287,6 +289,14 @@ export function appClient(
         check();
         return agent.attention.watches(filter);
       },
+      ...(agent.attention.recentActivity && {
+        recentActivity: async () => {
+          check();
+          const result = (await agent.attention.recentActivity?.()) ?? [];
+          check();
+          return result;
+        },
+      }),
       wakes: (filter) => {
         check();
         return agent.attention.wakes(filter);
@@ -301,9 +311,21 @@ export function appClient(
         check();
         return result;
       },
-      write: async (slug, value, options) => {
+      write: async (slug, value, write) => {
         check();
-        const result = await agent.attention.write(slug, value, options, check);
+        const removal = write.removal;
+        const unaddressed =
+          value === null && !removal?.channel && !removal?.session;
+        const session = unaddressed && options.attentionSession?.slice(0, 256);
+        const attributed = session
+          ? { ...write, removal: { ...removal, session } }
+          : write;
+        const result = await agent.attention.write(
+          slug,
+          value,
+          attributed,
+          check,
+        );
         check();
         return result;
       },

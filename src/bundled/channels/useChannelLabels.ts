@@ -24,6 +24,7 @@ export function useChannelLabels(
   queries: ProfileQueries,
   names?: IdentityNameView,
   nameCandidates?: readonly string[],
+  enrich = true,
 ) {
   const resolveName = useIdentityNames(names);
   const channels = useMemo(() => roster.filter(listed), [roster]);
@@ -60,13 +61,13 @@ export function useChannelLabels(
   );
   const generation = useProfileGeneration(queries);
   useEffect(() => {
-    if (!membership) return;
+    if (!membership || !enrich) return;
     void generation;
     const loaded = queries.snapshot();
     const missing = ids.filter((id) => !loaded.has(id));
     if (missing.length)
       void queries.ensure(missing, "background").catch(() => {});
-  }, [queries, ids, membership, generation]);
+  }, [queries, ids, membership, generation, enrich]);
   const labelled = useRef(
     new WeakMap<
       ChannelSummary,

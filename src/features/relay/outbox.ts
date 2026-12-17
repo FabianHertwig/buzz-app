@@ -128,6 +128,16 @@ export interface Outbox {
     recovery?: OutboxRecovery,
     active?: () => boolean,
   ): string;
+  /** `sendHeld` with a receipt for this event's initial local journal write.
+   * `persisted` resolves when the write commits and rejects if the save
+   * fails. It does not wait for signing, the hold, a delivery slot, or the
+   * relay. Publication and retry follow `sendHeld`. Older hosts omit this. */
+  sendHeldWithReceipt?(
+    input: OutboxInput,
+    hold: (id: string) => Promise<void>,
+    recovery?: OutboxRecovery,
+    active?: () => boolean,
+  ): Readonly<{ id: string; persisted: Promise<void> }>;
   /** `send`, but while the relay cannot answer the checks that precede
    * publication, such as the read that confirms the people a message
    * addresses are still members, the event stays `sending` and the checks
@@ -1498,6 +1508,12 @@ export function createOutbox(
       await run();
     });
   }
+  const sendHeldWithReceipt = (
+    input: OutboxInput,
+    hold: (id: string) => Promise<void>,
+    recovery?: OutboxRecovery,
+    active?: () => boolean,
+  ) => enqueue(input, recovery, active, { hold });
   const unsaved = () =>
     savesPending > 0 || ((saveFailed || !!storageError) && snapshot.length > 0);
   const outbox: Outbox = Object.freeze({
@@ -1739,12 +1755,9 @@ export function createOutbox(
       recovery?: OutboxRecovery,
       active?: () => boolean,
     ) => enqueue(input, recovery, active).id,
-    sendHeld: (
-      input: OutboxInput,
-      hold: (id: string) => Promise<void>,
-      recovery?: OutboxRecovery,
-      active?: () => boolean,
-    ) => enqueue(input, recovery, active, { hold }).id,
+    sendHeld: (...args: Parameters<typeof sendHeldWithReceipt>) =>
+      sendHeldWithReceipt(...args).id,
+    sendHeldWithReceipt,
     sendWaiting: (
       input: OutboxInput,
       recovery?: OutboxRecovery,

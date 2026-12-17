@@ -33,7 +33,11 @@ type FolderEntry = Readonly<{
   path: string;
   state: ManagedState;
 }>;
-type ReviewEntry = ManagedEntry | FolderEntry;
+/** `follow`: an agent's Git request that saves only the reference, verified at
+ * `commit`, instead of pinning the commit. */
+type ReviewEntry =
+  | (ManagedEntry & Readonly<{ follow?: boolean }>)
+  | FolderEntry;
 
 const location = (entry: ReviewEntry) =>
   "url" in entry
@@ -293,7 +297,13 @@ const entryKey = (entry: ReviewEntry) =>
     ? [entry.url, entry.sha256]
     : "folder" in entry
       ? [entry.folder, entry.path]
-      : [entry.repository, entry.reference, entry.commit, entry.path]
+      : [
+          entry.repository,
+          entry.reference,
+          entry.commit,
+          entry.path,
+          entry.follow ? "follow" : "",
+        ]
   ).join("\n");
 
 export function ManagedPluginReview({
@@ -396,7 +406,7 @@ export function ManagedPluginReview({
               signed?.repository ?? wanted.repository,
               wanted.reference,
               signed?.token,
-              ...gitScope(wanted.commit, wanted.path),
+              ...gitScope(wanted.commit, wanted.path, wanted.follow),
             )
           : wanted.state === "missing"
             ? await imports.folder(wanted.folder)
@@ -478,6 +488,21 @@ export function ManagedPluginReview({
     existing?.source === "external"
       ? importRollbackWarning(candidate, existing)
       : null;
+  const pinnedCommit =
+    existing?.updateSource && "repository" in existing.updateSource
+      ? existing.updateSource.commit
+      : undefined;
+  // An agent's request says whether the install pins; an existing pin may be the owner's.
+  const reference =
+    entry && "repository" in entry
+      ? entry.reference || "the default branch"
+      : "";
+  const requestedSource =
+    requestedBy && entry && "repository" in entry
+      ? entry.follow
+        ? `${pinnedCommit ? `Unpins the plugin from commit ${pinnedCommit.slice(0, 12)}. ` : ""}Later updates come from ${reference}.`
+        : `Pins the plugin to this commit. Later changes on ${reference} are not installed automatically.`
+      : undefined;
 
   async function install() {
     const wanted = latest.current.entry;
@@ -682,6 +707,9 @@ export function ManagedPluginReview({
                 ? "Edits to the plugin in this folder update live."
                 : `Commit: ${review.preview.commit}`}
           </p>
+          {requestedSource && (
+            <p className="mb-4 mt-0 break-words">{requestedSource}</p>
+          )}
           {existing?.source === "bundled" ? (
             <p className="m-0">
               This plugin is included with Buzz. Update Buzz to get its latest

@@ -47,6 +47,7 @@ type ConversationTabProps = {
    * conversation tab opens in place. */
   trailing?: ConversationWorkspaceProps["trailing"];
   subthreadId?: string | undefined;
+  localOnly?: boolean | undefined;
   latestRequest?: AbortSignal | undefined;
   active: boolean;
   /** Showing the tab visits its conversation, as Channels does. */
@@ -81,6 +82,7 @@ export function ConversationTab({
   body,
   trailing,
   subthreadId,
+  localOnly,
   latestRequest,
   active,
   visit = true,
@@ -185,7 +187,7 @@ export function ConversationTab({
           canOpenLink,
           onOpenMediaReview: media.open,
         }}
-        mediaReview={media.review}
+        mediaReview={localOnly ? undefined : media.review}
       >
         <section
           data-attachment-drop-zone=""
@@ -201,7 +203,10 @@ export function ConversationTab({
                   intro={intro}
                   body={body}
                   trailing={trailing}
-                  latestRequest={active ? latestRequest : undefined}
+                  latestRequest={
+                    active && !localOnly ? latestRequest : undefined
+                  }
+                  localOnly={localOnly}
                   active={active && !body}
                   shown={active}
                   messageId={tab.messageId}
@@ -228,7 +233,7 @@ export function ConversationTab({
                 />
               </PassMainDraft>
               {sheet}
-              <LayerReader channelId={channel.id} />
+              {!localOnly && <LayerReader channelId={channel.id} />}
             </ComposerScopeProvider>
           ) : (
             // The address names no view in a conversation tab, so its details

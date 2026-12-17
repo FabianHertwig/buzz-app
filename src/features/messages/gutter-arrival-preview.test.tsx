@@ -30,6 +30,7 @@ import type {
 import type { ChannelMessage, ChannelWindow } from "../relay/contracts";
 import { createRelaySession } from "../relay/session";
 import { ChannelTimeline } from "./ChannelTimeline";
+import { ComposerSheet } from "./ComposerSheet";
 import {
   ARRIVAL_HOLD_BOUNDED_MS,
   ARRIVAL_HOLD_FULL_MS,
@@ -725,7 +726,7 @@ it("silently pauses on hover or mid-exit with zero extra UI, resumes with floor,
   expect(mark).toHaveAttribute("aria-expanded", "true");
 });
 
-it("coalesces bursts to newest 2 items + earlier footer, supersedes older seams, and respects unfocused windows and reduced motion", () => {
+it("coalesces bursts to newest 2 items + earlier footer, supersedes older seams, and respects document visibility and reduced motion", () => {
   const h = createHarness();
 
   // 3 consecutive arrivals on the same seam coalesce into one callout with newest 2 + "+1 earlier".
@@ -835,20 +836,21 @@ it("coalesces bursts to newest 2 items + earlier footer, supersedes older seams,
     within(activeAfterNewSeam[0] as HTMLElement).getByText("Fresh seam below"),
   ).toBeVisible();
 
-  // Dismiss via focused Escape, then verify unfocused window settles silently without replaying on focus return.
-  const activeItem = within(
-    requireElement<HTMLElement>('[data-gutter-arrival="active"]'),
-  ).getByRole("button");
-  activeItem.focus();
-  fireEvent.keyDown(activeItem, { key: "Escape" });
+  // A window switch leaves activeElement on the mark. The preview should
+  // keep counting down and the next arrival should still appear.
+  const mark = requireElement<HTMLButtonElement>(
+    '[data-preview-message-id="newer-seam"]',
+  );
+  mark.focus();
+  expect(mark).toHaveFocus();
   vi.spyOn(document, "hasFocus").mockReturnValue(false);
   fireEvent(window, new Event("blur"));
-  const whileBlurred = makeMessage("blurred-arrival", {
-    createdAt: 1792152040,
-    content: "Arrived while unfocused",
-    threadTitle: true,
+  expect(activeAfterNewSeam[0]).toBeVisible();
+  act(() => {
+    vi.advanceTimersByTime(5000);
   });
-  h.update([
+  expect(activeAfterNewSeam[0]).not.toBeInTheDocument();
+  const rows = [
     ...h.initialRows,
     b1,
     b2,
@@ -857,14 +859,56 @@ it("coalesces bursts to newest 2 items + earlier footer, supersedes older seams,
     b4,
     dividerChat,
     newerSeam,
-    whileBlurred,
-  ]);
-  expect(document.querySelector('[data-gutter-arrival="active"]')).toBeNull();
-  act(() => {
-    vi.advanceTimersByTime(2000);
+    makeMessage("blurred-arrival", {
+      createdAt: 1792152040,
+      content: "Arrived while unfocused",
+      threadTitle: true,
+    }),
+  ];
+  h.update(rows);
+  const blurredItem = screen.getByRole("button", {
+    name: /Open thread: Arrived while unfocused/,
   });
+  expect(blurredItem).toBeVisible();
+  act(() => {
+    vi.advanceTimersByTime(5000);
+  });
+  expect(blurredItem).not.toBeInTheDocument();
+
   vi.spyOn(document, "hasFocus").mockReturnValue(true);
   fireEvent(window, new Event("focus"));
+  const visibleRows = [
+    ...rows,
+    makeMessage("visible-arrival", {
+      createdAt: 1792152045,
+      content: "Visible arrival",
+      threadTitle: true,
+    }),
+  ];
+  h.update(visibleRows);
+  const item = screen.getByRole("button", {
+    name: /Open thread: Visible arrival/,
+  });
+  item.focus();
+  expect(item).toHaveFocus();
+
+  // Hiding the document unmounts the focused card directly. The mark must
+  // receive focus before closing the native popover can reset it.
+  const visibility = vi.spyOn(document, "visibilityState", "get");
+  visibility.mockReturnValue("hidden");
+  fireEvent(document, new Event("visibilitychange"));
+  expect(item).not.toBeInTheDocument();
+  expect(mark).toHaveFocus();
+  h.update([
+    ...visibleRows,
+    makeMessage("hidden-arrival", {
+      createdAt: 1792152050,
+      threadTitle: true,
+    }),
+  ]);
+  expect(document.querySelector('[data-gutter-arrival="active"]')).toBeNull();
+  visibility.mockReturnValue("visible");
+  fireEvent(document, new Event("visibilitychange"));
   expect(document.querySelector('[data-gutter-arrival="active"]')).toBeNull();
 
   // Reduced motion omits the SVG rim sweep while still showing and auto-fading the callout.
@@ -880,6 +924,65 @@ it("coalesces bursts to newest 2 items + earlier footer, supersedes older seams,
     '[data-gutter-arrival="active"]',
   );
   expect(rmCallout.querySelector("[data-gutter-arrival-rim]")).toBeNull();
+});
+
+it("keeps previews beside a sibling sheet but dismisses them under a local scrim or a modal", async () => {
+  const h = createHarness();
+  const pane = h.view.container;
+  pane.setAttribute("data-overlay-boundary", "");
+  const sibling = render(<div />).container;
+  sibling.setAttribute("data-overlay-boundary", "");
+  const dock = sibling.appendChild(document.createElement("div"));
+  const composer = dock.appendChild(document.createElement("div"));
+  const sheet = (scrollBehind = false) => (
+    <ComposerSheet
+      open
+      onOpenChange={() => {}}
+      host={{ dock, composer }}
+      title="Details"
+      scrollBehind={scrollBehind}
+    >
+      Message details
+    </ComposerSheet>
+  );
+  const rows = [...h.initialRows];
+  const arrive = () => {
+    rows.push(
+      makeMessage(`arrival-${rows.length}`, {
+        threadTitle: true,
+        createdAt: 1792152020 + rows.length,
+      }),
+    );
+    h.update([...rows]);
+  };
+  const card = () => document.querySelector('[data-gutter-arrival="active"]');
+  arrive();
+  const reader = render(sheet());
+  expect(screen.getByRole("dialog")).toBeVisible();
+  expect(card()).toBeVisible();
+  arrive();
+  expect(
+    within(
+      requireElement<HTMLElement>('[data-gutter-arrival="active"]'),
+    ).getAllByRole("button"),
+  ).toHaveLength(2);
+
+  await act(async () => {
+    pane.append(dock);
+  });
+  expect(card()).toBeNull();
+  arrive();
+  expect(card()).toBeNull();
+
+  reader.rerender(sheet(true));
+  arrive();
+  expect(card()).toBeVisible();
+  await act(async () => {
+    render(<div role="dialog" aria-modal="true" aria-label="Media viewer" />);
+  });
+  expect(card()).toBeNull();
+  arrive();
+  expect(card()).toBeNull();
 });
 
 it("baselines after refresh and presentation enablement and dismisses when pane is concealed", async () => {
@@ -939,17 +1042,21 @@ it("baselines after refresh and presentation enablement and dismisses when pane 
     content: "Live title after returning to tab",
     threadTitle: true,
   });
-  h.update([
+  const revealedRows = [
     ...h.initialRows,
     refreshed,
     liveAfterRefresh,
     whileConcealed,
     afterReveal,
-  ]);
+  ];
+  h.update(revealedRows);
   const callout = requireElement<HTMLElement>('[data-gutter-arrival="active"]');
   expect(
     within(callout).getByText("Live title after returning to tab"),
   ).toBeVisible();
+
+  h.update(revealedRows, { hasNewer: true });
+  expect(callout).not.toBeInTheDocument();
 
   // 3. Disabled presentation skips tracking and establishes a clean baseline when enabled.
   cleanup();

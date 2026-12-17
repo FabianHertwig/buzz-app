@@ -27,6 +27,87 @@ import {
   threadWindowQuery,
 } from "./testing";
 
+it.each([0, 500])(
+  "preserves incoming notification order with %i saved outbox entries",
+  async (size) => {
+    const relay = keypair(),
+      viewer = keypair(),
+      peer = keypair();
+    const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+    const first = message(peer, "room", "first", 10);
+    const second = message(peer, "room", "second", 11);
+    const third = message(peer, "room", "third", 12);
+    const plainEcho = message(viewer, "room", "my message", 13);
+    const relayedEcho = message(viewer, "room", "relayed here", 14, [
+      ["relayed-from", peer.pubkey],
+    ]);
+    const dismissedEcho = message(viewer, "room", "relayed elsewhere", 15, [
+      ["relayed-from", peer.pubkey],
+    ]);
+    const saved = size
+      ? [
+          ...Array.from({ length: size - 2 }, (_, i) =>
+            message(viewer, "room", `older send ${i}`, 1),
+          ),
+          relayedEcho,
+          dismissedEcho,
+        ]
+      : [];
+    let live!: LiveCallbacks;
+    const owner = createRelaySession(
+      {
+        ...wire.transport,
+        writer: {
+          async sign() {
+            throw new Error("This test only delivers live events");
+          },
+          async publish() {},
+        },
+        subscribe(callbacks) {
+          live = callbacks;
+          return { update() {}, retry() {}, dispose() {} };
+        },
+      },
+      {
+        outboxStorage: {
+          load: () =>
+            saved.map((event) => ({ event, signed: event, delivery: "seen" })),
+          save() {},
+        },
+      },
+    );
+    try {
+      const { outbox } = owner.session;
+      assert.exists(outbox);
+      await outbox.ready();
+      live.state({ status: "connected", routes: [] });
+      live.receive([
+        roster(relay, "room", [viewer.pubkey]),
+        metadata(relay, "room", "Room"),
+      ]);
+      const notifications: string[][] = [];
+      owner.session.subscribeIncoming((batch) =>
+        notifications.push(batch.map(({ messageId }) => messageId)),
+      );
+      const receive = (events: RelayEvent[]) =>
+        live.receive(events, { phase: "live", channelId: "room" });
+
+      receive([first, plainEcho, relayedEcho, second, first]);
+      receive([second, third]);
+      expect(notifications).toEqual([
+        size ? [first.id, second.id] : [first.id, relayedEcho.id, second.id],
+        [third.id],
+      ]);
+
+      if (size) await outbox.dismiss(dismissedEcho.id);
+      receive([dismissedEcho]);
+      expect(notifications.slice(2)).toEqual([[dismissedEcho.id]]);
+    } finally {
+      owner.dispose();
+    }
+  },
+);
+
 it("clears retained repository homes on live recovery, cache clearing, and disposal", async () => {
   const relay = keypair(),
     viewer = keypair();

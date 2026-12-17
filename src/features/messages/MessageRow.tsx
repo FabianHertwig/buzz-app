@@ -159,7 +159,12 @@ import {
   MessageManagementItems,
   MessageReadStateItem,
 } from "./MessageManagement";
-import { MessageActionBar } from "./MessageActionBar";
+import { MessageActionBar, useAfterMessageMenuClose } from "./MessageActionBar";
+import {
+  PopoverPopup,
+  PopoverRoot,
+  PopoverTitle,
+} from "../../shared/design-system/ui/Popover";
 import { useForwardMessage } from "./ForwardMessage";
 import { useReplyHold } from "./reply-hold";
 import {
@@ -294,6 +299,7 @@ export type MessageRowProps = {
 
 // A thread keeps its request across row remounts. Plugins pass numbers.
 type InternalMessageRowProps = MessageRowProps & {
+  localOnly?: boolean | undefined;
   mediaSeek?: MediaSeek | undefined;
   /** The summary of the row's reply branch, from the host that draws the
    * branch, only while the branch shows one. It follows the message, above
@@ -308,7 +314,7 @@ type MessageContentProps = InternalMessageRowProps & {
   /** The thread summary's avatars leave out the message's author. */
   summaryWithoutAuthor?: boolean;
   renderMessage?: (
-    message: ReactNode,
+    messageContent: () => ReactElement,
     trigger: RefObject<HTMLButtonElement | null>,
     parts: Readonly<{
       /** The row's thread summary control, as accessories decorate it, or
@@ -468,6 +474,7 @@ function PresenceAvatarButton({
 }
 
 function MessageRowContent({
+  localOnly,
   row,
   broadcastRoot,
   broadcastExcerpt,
@@ -597,7 +604,15 @@ function MessageRowContent({
   const flat = useMessageDensity() === "compact";
   const pictureSize = useMessageAvatarSize();
   const resolveName = useChannelIdentityNames(references, row.channelId);
-  const directory = useReferenceDirectory(references, participantProfiles);
+  // A forward's parts are projected, so it follows every channel; any other
+  // row renders only the text it holds, and ignores channels that text can't name.
+  const directory = useReferenceDirectory(
+    references,
+    participantProfiles,
+    row.forward
+      ? undefined
+      : [row.content, ...(shownRow ? [shownRow.content] : [])],
+  );
   const attachmentRenderers = useAttachmentRenderers(extensions?.attachments);
   const reactions = row.reactions;
   const interactiveReactionContext =
@@ -925,7 +940,14 @@ function MessageRowContent({
     action: RowAction;
     session: RelaySession;
     messageId: string;
+    /** Where the menu item that opened the action's popover was, relative
+     * to the row, so the popover moves with it; without it, the action's
+     * component mounts. */
+    popoverAt?: DOMRect;
   }>();
+  /** Counts actions opened, so a popover waiting on its menu's close can
+   * tell that another action opened first. */
+  const activations = useRef(0);
   const openedAction = openAction?.action;
   const [stillOpen] = useRowActions(
     openedAction && extensions?.actions,
@@ -933,7 +955,10 @@ function MessageRowContent({
     session,
     (action) => action === openedAction,
   );
+  // Hidden, such as after moving to another view, the row retires the
+  // action's dialog or popover with it.
   const opened =
+    active &&
     openAction &&
     openAction.session === session &&
     openAction.messageId === row.id &&
@@ -1024,7 +1049,7 @@ function MessageRowContent({
     </MenuItem>
   );
   /** False when the action is gone or no longer matches this row. */
-  const activateAction = (action: RowAction) => {
+  const activateAction = (action: RowAction, popoverAt?: DOMRect) => {
     if (
       !session ||
       !active ||
@@ -1036,7 +1061,13 @@ function MessageRowContent({
     } catch {
       return false; // A failed matcher makes this action unavailable.
     }
-    setOpenAction({ action, session, messageId: row.id });
+    activations.current += 1;
+    setOpenAction({
+      action,
+      session,
+      messageId: row.id,
+      ...(popoverAt ? { popoverAt } : {}),
+    });
     return true;
   };
   // Each part that shows actions reads them itself, so a plugin that
@@ -1061,15 +1092,31 @@ function MessageRowContent({
           <ContributionBoundary key={contributionKey(action)} fallback={null}>
             {/* A list's shared menu renders this outside the row's provider. */}
             <TargetOpenerProvider canOpen={canOpenLink} open={openLink}>
-              <WithTargetOpener
-                component={action.component}
+              <MenuActionMount
+                action={action}
+                registry={extensions.actions}
                 props={{
                   message: row,
                   session,
-                  close: () => setOpenAction(undefined),
+                  // Leaves another action's dialog or popover open.
+                  close: () =>
+                    setOpenAction((current) =>
+                      current?.action === action ? undefined : current,
+                    ),
                 }}
-                registry={extensions.actions}
-                entry={action}
+                row={rowRef}
+                openPopover={
+                  action.popover
+                    ? (at) => {
+                        const seen = activations.current;
+                        // An action opened while the menu closes stays open.
+                        return () => {
+                          if (activations.current === seen)
+                            activateAction(action, at);
+                        };
+                      }
+                    : undefined
+                }
               />
             </TargetOpenerProvider>
           </ContributionBoundary>
@@ -1447,7 +1494,7 @@ function MessageRowContent({
     session && overflowItems === undefined ? (
       <MessageManagementItems row={row} session={session} group={group} />
     ) : undefined;
-  const messageActions = (target?: ReactElement, withToolbar?: boolean) => (
+  const renderActions = (target?: ReactElement, withToolbar?: boolean) => (
     <MessageActionBar
       withToolbar={withToolbar}
       rowRef={rowRef}
@@ -1552,25 +1599,81 @@ function MessageRowContent({
       {target}
     </MessageActionBar>
   );
+  // A late close from an action the user has since replaced leaves the newer
+  // one open.
+  const closeOpened = () =>
+    setOpenAction((current) =>
+      current?.action === opened ? undefined : current,
+    );
+  // The menu that opened a popover is gone; its ⋯ button stays, unless the
+  // row's controls never mounted, as on a right-click without a hover. The
+  // message then takes focus, as a revealed message does.
+  const returnFocus = () => {
+    if (menuTrigger.current) return menuTrigger.current;
+    const message =
+      rowRef.current?.closest<HTMLElement>("[data-message-id]") ??
+      rowRef.current;
+    if (message && !message.hasAttribute("tabindex")) message.tabIndex = -1;
+    return message;
+  };
+  const popoverAt = openAction?.popoverAt;
+  const openedPopover = popoverAt ? opened?.popover : undefined;
+  const messageActions = localOnly
+    ? (target?: ReactElement) => target ?? null
+    : renderActions;
   const overlays = (
     <>
       {opened && session && extensions?.actions && (
-        <ContributionBoundary key={contributionKey(opened)} fallback={null}>
-          <WithTargetOpener
-            component={opened.component}
-            props={{
-              message: row,
-              session,
-              // A late close from an action the user has since replaced
-              // leaves the newer one open.
-              close: () =>
-                setOpenAction((current) =>
-                  current?.action === opened ? undefined : current,
-                ),
-            }}
-            registry={extensions.actions}
-            entry={opened}
-          />
+        <ContributionBoundary
+          key={contributionKey(opened)}
+          fallback={null}
+          // A component that fails closes its action, so the row can open it
+          // again, and takes back focus that went with it.
+          onFailedChange={(failed) => {
+            if (!failed) return;
+            closeOpened();
+            if (
+              !document.activeElement ||
+              document.activeElement === document.body
+            )
+              menuTrigger.current?.focus({ preventScroll: true });
+          }}
+        >
+          {openedPopover && popoverAt ? (
+            <PopoverRoot
+              open
+              onOpenChange={(open) => {
+                if (!open) closeOpened();
+              }}
+            >
+              <PopoverPopup
+                // Left of where the chosen menu item was: submenus open
+                // rightward, so the menus it came from, now closed, were there.
+                // It moves with the row as the timeline scrolls.
+                anchor={besideRow(rowRef, popoverAt)}
+                side="left"
+                align="start"
+                finalFocus={returnFocus}
+              >
+                <div className="flex flex-col gap-3">
+                  <PopoverTitle>{openedPopover.title}</PopoverTitle>
+                  <WithTargetOpener
+                    component={openedPopover.component}
+                    props={{ message: row, session, close: closeOpened }}
+                    registry={extensions.actions}
+                    entry={opened}
+                  />
+                </div>
+              </PopoverPopup>
+            </PopoverRoot>
+          ) : (
+            <WithTargetOpener
+              component={opened.component}
+              props={{ message: row, session, close: closeOpened }}
+              registry={extensions.actions}
+              entry={opened}
+            />
+          )}
         </ContributionBoundary>
       )}
     </>
@@ -1866,7 +1969,9 @@ function MessageRowContent({
       </div>
     )
   );
-  const message = (
+  // A title line uses the summary, actions and reactions alone. Build the
+  // full message and its own summary only when the renderer includes it.
+  const messageContent = () => (
     <div
       data-message-id={renderMessage ? undefined : row.id}
       aria-current={!renderMessage && threadOpen ? true : undefined}
@@ -2176,7 +2281,7 @@ function MessageRowContent({
   return renderMessage ? (
     <>
       {messageActions(
-        renderMessage(message, menuTrigger, {
+        renderMessage(messageContent, menuTrigger, {
           summary: summaryThread ? summaryContent(false) : null,
           response: responseContent(),
           reactions: withoutReactions ? null : reactionContent,
@@ -2192,9 +2297,9 @@ function MessageRowContent({
       {overlays}
     </>
   ) : row.membership || row.huddle ? (
-    message
+    messageContent()
   ) : (
-    messageActions(message, true)
+    messageActions(messageContent(), true)
   );
 }
 // A mounted row can distinguish a new numeric request from its initial props.
@@ -2464,7 +2569,8 @@ function AgentsMessageRow(
     });
   }, [bubble]);
   const resolveName = useChannelIdentityNames(references, row.channelId);
-  const directory = useReferenceDirectory(references, participantProfiles);
+  // This row names people and agents only.
+  const directory = useReferenceDirectory(references, participantProfiles, []);
   const { recipients, body } = useMemo(
     () =>
       addressedMessage(
@@ -2527,7 +2633,7 @@ function AgentsMessageRow(
       layout="continuation"
       stackPrevious
       stackNext
-      renderMessage={(message, trigger) =>
+      renderMessage={(messageContent, trigger) =>
         failure ? (
           <div data-message-id={row.id} data-message-notice="execution-failure">
             <ActivityDisclosure
@@ -2556,7 +2662,7 @@ function AgentsMessageRow(
                 )
               }
             >
-              {message}
+              {messageContent()}
             </ActivityDisclosure>
           </div>
         ) : (
@@ -2656,7 +2762,9 @@ function AgentsMessageRow(
                 aria-hidden={!open || undefined}
               >
                 <div className={styles.activityExpansionContent}>
-                  <div className={styles.audienceContent}>{message}</div>
+                  <div className={styles.audienceContent}>
+                    {messageContent()}
+                  </div>
                 </div>
               </Collapsible.Panel>
             </Collapsible.Root>
@@ -2725,7 +2833,11 @@ function RelayedMessageRow(props: InternalMessageRowProps) {
     if (open) return keepMounted?.(row.id);
   }, [open, keepMounted, row.id]);
   const resolveName = useChannelIdentityNames(references, row.channelId);
-  const directory = useReferenceDirectory(references, participantProfiles);
+  // It reads only the chat the agent relayed from.
+  const directory = useReferenceDirectory(references, participantProfiles, {
+    texts: [],
+    channelIds: source?.channelId === undefined ? [] : [source.channelId],
+  });
   const showTime = useMessageTimeVisible(references?.channels, row.channelId);
   // The button's name carries the full date, so it follows time zone changes.
   useLocalDay();
@@ -2777,7 +2889,7 @@ function RelayedMessageRow(props: InternalMessageRowProps) {
       layout="continuation"
       stackPrevious
       stackNext
-      renderMessage={(message, trigger) => (
+      renderMessage={(messageContent, trigger) => (
         <div
           className={styles.relayedRow}
           data-relayed=""
@@ -2877,7 +2989,7 @@ function RelayedMessageRow(props: InternalMessageRowProps) {
               aria-hidden={!open || undefined}
             >
               <div className={styles.relayedBody}>
-                {message}
+                {messageContent()}
                 <p className={styles.relayedFooter}>
                   Sent as{" "}
                   {row.authorId === (props.viewer ?? session?.viewer)
@@ -2955,7 +3067,7 @@ function ThreadTitleRow(props: MessageRowProps) {
       stackPrevious
       stackNext
       renderMessage={(
-        _message,
+        _messageContent,
         trigger,
         { summary, response, reactions, toolbar, rowRef, open },
       ) => (
@@ -3258,6 +3370,84 @@ function ToggleMenuItem({
       {action.title}
     </MenuCheckboxItem>
   );
+}
+/** A `menu` action's component inside the message menu. `openPopover` reads
+ * where the item that called it is, then waits for the menu to close, so the
+ * menu doesn't take focus back from the popover. */
+function MenuActionMount({
+  action,
+  registry,
+  props,
+  row,
+  openPopover,
+}: {
+  action: RowAction;
+  registry: NonNullable<ConversationExtensions["actions"]>;
+  props: { message: ChannelMessage; session: RelaySession; close(): void };
+  row: RefObject<HTMLElement | null>;
+  /** Takes where the chosen item is, relative to `row`, and returns what
+   * opens the popover once the menu has closed. */
+  openPopover: ((at: DOMRect) => () => void) | undefined;
+}) {
+  const afterClose = useAfterMessageMenuClose();
+  const live = useRef(false);
+  useLayoutEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
+  return (
+    <WithTargetOpener
+      component={action.component}
+      props={{
+        ...props,
+        openPopover:
+          openPopover &&
+          ((from: Element) => {
+            // Only an item of the open menu has a place to show it beside.
+            if (
+              !live.current ||
+              !(from instanceof Element) ||
+              !from.isConnected
+            )
+              return;
+            const item = from.getBoundingClientRect();
+            const origin = row.current?.getBoundingClientRect();
+            const at = new DOMRect(
+              item.x - (origin?.x ?? 0),
+              item.y - (origin?.y ?? 0),
+              item.width,
+              item.height,
+            );
+            const open = openPopover(at);
+            if (afterClose) afterClose(open);
+            else open();
+          }),
+      }}
+      registry={registry}
+      entry={action}
+    />
+  );
+}
+/** A popover anchor at `at`, relative to `row`, that follows the row. */
+function besideRow(row: RefObject<HTMLElement | null>, at: DOMRect) {
+  return {
+    getBoundingClientRect: () => {
+      const origin = row.current?.getBoundingClientRect();
+      // Kept within the window's width, which can shrink below where the
+      // item was, so the popover stays on screen.
+      const right = document.documentElement.clientWidth - at.width;
+      return new DOMRect(
+        Math.max(0, Math.min(at.x + (origin?.x ?? 0), right)),
+        at.y + (origin?.y ?? 0),
+        at.width,
+        at.height,
+      );
+    },
+    // Repositions on its scroll containers' scrolls.
+    contextElement: row.current ?? undefined,
+  };
 }
 function RowActions({
   registry,

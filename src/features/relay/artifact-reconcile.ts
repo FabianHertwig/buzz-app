@@ -56,6 +56,21 @@ const queryFor = (type: string) => ({
 });
 const sourceFor = (type: string) => JSON.stringify(queryFor(type));
 const MAX_CURSOR_RETRIES = 2;
+// Keep the full loop check when resuming. If the history exceeds this bound,
+// restart the full capture after a failure.
+const MAX_RETAINED_CURSORS = 64;
+
+export type ArtifactFullCaptureProgress = {
+  continuation?:
+    | {
+        refresh: ArtifactRefresh;
+        expected: string | null;
+        startedAt: string;
+        cursor: string;
+        cursors: Set<string>;
+      }
+    | undefined;
+};
 
 function waitForCursorRetry(delay: number, signal: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
@@ -280,15 +295,26 @@ export async function reconcileArtifactDelta(
   options: {
     reportFailure?: boolean;
     cursorRetryDelay?: () => number | undefined;
+    fullCapture?: ArtifactFullCaptureProgress;
     recovery?: {
       state: { rejectedCheckpoint?: string | undefined };
       admit: (rejected: boolean) => (() => void) | undefined;
     };
   } = {},
 ) {
-  // Binding the source can drop progress saved for another query.
-  const refresh = await collection.beginRefresh(sourceFor(type));
-  const expected = await collection.checkpoint();
+  const progress = options.fullCapture;
+  const previous = progress?.continuation;
+  if (progress) progress.continuation = undefined;
+  const source = sourceFor(type);
+  const resume =
+    previous?.refresh.source === source &&
+    previous.expected === (await collection.checkpoint())
+      ? previous
+      : undefined;
+  // Reuse the refresh generation so a competing refresh invalidates the
+  // resumed commits. A fresh source binding can drop an old checkpoint.
+  const refresh = resume?.refresh ?? (await collection.beginRefresh(source));
+  const expected = resume ? resume.expected : await collection.checkpoint();
   signal.throwIfAborted();
   let checkpoint = savedCheckpoint(expected);
   const reset = options.recovery;
@@ -304,14 +330,18 @@ export async function reconcileArtifactDelta(
     return release !== undefined;
   };
   try {
-    if (recovery && !admitFullCapture()) return "deferred";
+    if (recovery && !admitFullCapture()) {
+      if (progress) progress.continuation = resume;
+      return "deferred";
+    }
     let next: string;
     while (true) {
-      let cursor: string | undefined;
+      let cursor = recovery ? resume?.cursor : undefined;
       try {
-        let startedAt: string | undefined;
+        let startedAt = recovery ? resume?.startedAt : undefined;
         let retries = 0;
-        const cursors = new Set<string>();
+        const cursors =
+          (recovery ? resume?.cursors : undefined) ?? new Set<string>();
         while (true) {
           signal.throwIfAborted();
           let page: Awaited<ReturnType<ArtifactIncrementalReader["delta"]>>;
@@ -328,7 +358,6 @@ export async function reconcileArtifactDelta(
           } catch (error) {
             if (
               cursor === undefined ||
-              retries >= MAX_CURSOR_RETRIES ||
               !(error instanceof ArtifactIncrementalError) ||
               error.code !== "incremental_unavailable" ||
               error.status !== 503
@@ -337,8 +366,27 @@ export async function reconcileArtifactDelta(
             signal.throwIfAborted();
             // The same 503 can mean a busy relay or a failed read. Only
             // retry in place while the collection has a short retry left.
-            const delay = options.cursorRetryDelay?.();
-            if (delay === undefined) throw error;
+            const delay =
+              retries < MAX_CURSOR_RETRIES
+                ? options.cursorRetryDelay?.()
+                : undefined;
+            if (delay === undefined) {
+              if (
+                recovery &&
+                progress &&
+                startedAt !== undefined &&
+                cursors.size <= MAX_RETAINED_CURSORS
+              ) {
+                progress.continuation = {
+                  refresh,
+                  expected,
+                  startedAt,
+                  cursor,
+                  cursors,
+                };
+              }
+              throw error;
+            }
             retries++;
             await waitForCursorRetry(delay, signal);
             continue;
@@ -346,6 +394,8 @@ export async function reconcileArtifactDelta(
           signal.throwIfAborted();
           if (startedAt !== undefined && page.startedAt !== startedAt)
             throw new Error("Artifact sync capture changes between pages");
+          if (page.nextCursor !== null && cursors.has(page.nextCursor))
+            throw new Error("Artifact sync page cursor repeats");
           startedAt = page.startedAt;
           await applyChanges(collection, refresh, page.changes, type, signal);
           if (page.nextCursor === null) {
@@ -354,8 +404,6 @@ export async function reconcileArtifactDelta(
             next = page.checkpoint;
             break;
           }
-          if (cursors.has(page.nextCursor))
-            throw new Error("Artifact sync page cursor repeats");
           cursors.add(page.nextCursor);
           cursor = page.nextCursor;
         }

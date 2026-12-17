@@ -19,7 +19,14 @@ function optionalId(value: unknown, pattern: RegExp) {
   return value;
 }
 
-export function messageRoute(input: QueueAgentMessage): MessageRoute {
+export function messageRoute(
+  input: Readonly<{
+    channel: string;
+    root?: string | undefined;
+    replyTo?: string | undefined;
+    wake?: AgentKey | undefined;
+  }>,
+): MessageRoute {
   const { channel } = input;
   if (typeof channel !== "string") throw new Error("Invalid message channel");
   if (!channel || channel.length > 128)

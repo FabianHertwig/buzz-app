@@ -51,6 +51,7 @@ import type {
   MessageRenderer,
   IdentityMark,
   DetailsPolicy,
+  ThreadBroadcastPolicy,
   ComposerDefault,
   MessageAction,
   ContributionReader,
@@ -141,6 +142,9 @@ export type Conversation = {
   /** `registerMessageAction` accepts `placement: "open"`. Absent on older
    * hosts, which list such an action in the message menu instead. */
   readonly messageOpenActions?: true;
+  /** `registerMessageAction` accepts `popover`, and passes its `menu`
+   * component `openPopover`. Absent on older hosts, which ignore `popover`. */
+  readonly messageActionPopovers?: true;
   /** `registerAccessory` accepts `placement: "summary"`. Absent on older
    * hosts, which refuse that placement. */
   readonly summaryAccessories?: true;
@@ -157,6 +161,8 @@ export type Conversation = {
   detailsPolicies: ContributionReader<DetailsPolicy>;
   /** Opens details messages in full where they first show; see `DetailsPolicy`. */
   registerDetailsPolicy(policy: DetailsPolicy): void;
+  threadBroadcastPolicies: ContributionReader<ThreadBroadcastPolicy>;
+  registerThreadBroadcastPolicy?(value: ThreadBroadcastPolicy): void;
   composerDefaults: ContributionReader<ComposerDefault>;
   /** Names who a top-level composer starts addressed to; see `ComposerDefault`. */
   registerComposerDefault(value: ComposerDefault): void;
@@ -283,6 +289,7 @@ const settingsCardId = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 
 export class ConversationService extends Service implements Conversation {
   readonly messageOpenActions = true as const;
+  readonly messageActionPopovers = true as const;
   readonly summaryAccessories = true as const;
   readonly attachmentSizes = true as const;
   readonly sendTools = true as const;
@@ -318,6 +325,8 @@ export class ConversationService extends Service implements Conversation {
   private readonly sendGateEntries;
   readonly detailsPolicies;
   private readonly detailsPolicyEntries;
+  readonly threadBroadcastPolicies;
+  private readonly threadBroadcastPolicyEntries;
   readonly composerDefaults;
   private readonly composerDefaultEntries;
   private readonly tabEntries;
@@ -433,6 +442,13 @@ export class ConversationService extends Service implements Conversation {
     this.detailsPolicies = {
       snapshot: detailsPolicies.snapshot,
       subscribe: detailsPolicies.subscribe,
+    };
+    const threadBroadcastPolicies =
+      createContributions<ThreadBroadcastPolicy>(ctx);
+    this.threadBroadcastPolicyEntries = threadBroadcastPolicies;
+    this.threadBroadcastPolicies = {
+      snapshot: threadBroadcastPolicies.snapshot,
+      subscribe: threadBroadcastPolicies.subscribe,
     };
     const composerDefaults = createContributions<ComposerDefault>(ctx);
     this.composerDefaultEntries = composerDefaults;
@@ -565,10 +581,34 @@ export class ConversationService extends Service implements Conversation {
       (value.pressed !== undefined && typeof value.pressed !== "function")
     )
       throw new Error("A message action needs a matcher");
+    const { popover } = value;
+    if (
+      popover !== undefined &&
+      (!popover ||
+        typeof popover.title !== "string" ||
+        !popover.title.trim() ||
+        typeof popover.component !== "function")
+    )
+      throw new Error("A message action popover needs a title and component");
+    // Only a `menu` component is given `openPopover`.
+    if (popover !== undefined && value.placement !== "menu")
+      throw new Error("Only a menu message action can have a popover");
     // An unknown group is not an error: an older host files it under `more`.
     if (value.order !== undefined && typeof value.order !== "number")
       throw new Error("A message action order must be a number");
-    this.actionEntries.register(this.ctx, value);
+    // Kept as validated: the popover's title names its dialog.
+    this.actionEntries.register(
+      this.ctx,
+      popover
+        ? {
+            ...value,
+            popover: Object.freeze({
+              title: popover.title,
+              component: popover.component,
+            }),
+          }
+        : value,
+    );
   }
   registerIdentityMark(value: IdentityMark) {
     validate(value);
@@ -593,6 +633,18 @@ export class ConversationService extends Service implements Conversation {
     )
       throw new Error("A details policy needs an id, title and opensByDefault");
     this.detailsPolicyEntries.register(this.ctx, value);
+  }
+  registerThreadBroadcastPolicy(value: ThreadBroadcastPolicy) {
+    if (
+      !value ||
+      !/^[a-z0-9][a-z0-9._-]*$/.test(value.id) ||
+      typeof value.hide !== "function" ||
+      typeof value.subscribe !== "function"
+    )
+      throw new Error(
+        "A thread broadcast policy needs an id, hide and subscribe functions",
+      );
+    this.threadBroadcastPolicyEntries.register(this.ctx, value);
   }
   registerComposerDefault(value: ComposerDefault) {
     if (
