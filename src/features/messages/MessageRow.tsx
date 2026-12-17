@@ -103,6 +103,7 @@ import type { UnreadCapability } from "../relay/unread";
 import type { MediaPlayback } from "./MediaAttachment";
 import { parseMediaTimeReply } from "./media-timecode";
 import {
+  profileKey,
   profileTarget,
   profileActivityViewTarget,
   openProfileTranscript,
@@ -181,6 +182,9 @@ import { avatarMedia, identityPicture } from "../../shared/avatar-source";
 import { useSavedThreadDraft, useThreadDraft } from "./draft-places";
 import { useMissingThreadRoot } from "./missing-thread-roots";
 import type { MediaSize } from "../relay/transport";
+import { rowProfileIds } from "../relay/membership";
+import { holdersOf } from "./ReferenceText";
+import { checkedHandle } from "./profile-mentions";
 import {
   channelTyping,
   useChannelTypingSubscription,
@@ -290,7 +294,12 @@ export type MessageRowProps = {
 
 // A thread keeps its request across row remounts. Plugins pass numbers.
 type InternalMessageRowProps = MessageRowProps & {
+  localOnly?: boolean | undefined;
   mediaSeek?: MediaSeek | undefined;
+  /** The summary of the row's reply branch, from the host that draws the
+   * branch, only while the branch shows one. It follows the message, above
+   * the work the message started, which then does not join the row's group. */
+  branchSummary?: ReactNode;
 };
 
 type MessageContentProps = InternalMessageRowProps & {
@@ -333,7 +342,11 @@ function useCompletedMessageWork(
   activity: RelaySession["agentActivity"] | undefined,
   row: ChannelMessage,
 ) {
-  const subscribe = useChannelActivitySubscription(activity, row.channelId);
+  const subscribe = useChannelActivitySubscription(
+    activity,
+    row.channelId,
+    "requests",
+  );
   const read = () => {
     const snapshot = activity?.snapshot(row.channelId);
     if (!snapshot) return false;
@@ -456,6 +469,7 @@ function PresenceAvatarButton({
 }
 
 function MessageRowContent({
+  localOnly,
   row,
   broadcastRoot,
   broadcastExcerpt,
@@ -507,6 +521,7 @@ function MessageRowContent({
   anchoredAgents,
   anchorsWork,
   stoppedRequest,
+  branchSummary,
   alignViewer = true,
 
   mediaMode = "inline",
@@ -525,6 +540,7 @@ function MessageRowContent({
   const [continued, setContinued] = useState(0);
   const stackNext = stacksNext || continued > 0;
   const ownAvatar = useRef<HTMLDivElement>(null);
+  const menuTrigger = useRef<HTMLButtonElement>(null);
   // The control last focused in this row's own avatar or in its profile
   // preview. The preview is drawn outside the avatar, but is inside it in
   // React's tree, so its focus events arrive at the avatar.
@@ -545,13 +561,39 @@ function MessageRowContent({
     window.addEventListener("focus", recheck);
     return () => window.removeEventListener("focus", recheck);
   }, [avatarFocused]);
-  const joinGroup = useCallback(() => {
+  // Work that was a row of its own, under this row's branch summary, joins
+  // with the focus that was on its own portrait or name. Both go as it joins,
+  // and the group's avatar, this row's own, names it from then on, so the
+  // focus moves there.
+  const [namedFocus, setNamedFocus] = useState<Element>();
+  const joinGroup = useCallback((named?: Element) => {
     setContinued((count) => count + 1);
+    if (named) setNamedFocus(named);
     return () => setContinued((count) => count - 1);
   }, []);
+  useLayoutEffect(() => {
+    if (!namedFocus) return;
+    setNamedFocus(undefined);
+    // An intervening move of the focus wins.
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== namedFocus) return;
+    const own = ownAvatar.current?.querySelector("button");
+    // A row that continues its sender's previous one draws no avatar. The
+    // focus goes to the row's menu, as it does from the other controls the
+    // row loses.
+    (own ?? menuTrigger.current)?.focus({ preventScroll: true });
+    // A window in the background reports no focus, so the hold does not
+    // wait for the event.
+    if (own && document.activeElement === own) {
+      ownAvatarFocus.current = own;
+      setAvatarFocused(true);
+    }
+  }, [namedFocus]);
+  // A summary ends the row: work under it is a row of its own, as it is
+  // under a request, and the message keeps its avatar.
   const messageGroup = useMemo(
-    () => (anchorsWork ? { join: joinGroup } : undefined),
-    [anchorsWork, joinGroup],
+    () => (anchorsWork && !branchSummary ? { join: joinGroup } : undefined),
+    [anchorsWork, branchSummary, joinGroup],
   );
   // Compact is a flat list: everyone's rows start at the left, with no own surface.
   const flat = useMessageDensity() === "compact";
@@ -835,7 +877,6 @@ function MessageRowContent({
     !readOnly
   );
   const rowRef = useRef<HTMLDivElement>(null);
-  const menuTrigger = useRef<HTMLButtonElement>(null);
   const reply =
     (onReply ? () => onReply(row.id) : undefined) ??
     (onOpenThread && startsThreads
@@ -1167,7 +1208,9 @@ function MessageRowContent({
     attachmentCards({
       ...attachmentList,
       renderers: attachmentRenderers,
-      attachments: copiedGroups(copied).filter(inRail).flat(),
+      attachments: copiedGroups(copied)
+        .filter((group) => inRail(group, attachmentRenderers))
+        .flat(),
       onLent: trackLent,
     });
   const railProps = {
@@ -1180,10 +1223,14 @@ function MessageRowContent({
   const copiedCards = railCards(true);
   const cards = railCards();
   const attachmentContent = (copied = false) =>
-    copiedGroups(copied).some((group) => !inRail(group)) && (
+    copiedGroups(copied).some(
+      (group) => !inRail(group, attachmentRenderers),
+    ) && (
       <MessageAttachments
         {...attachmentList}
-        groups={copiedGroups(copied).filter((group) => !inRail(group))}
+        groups={copiedGroups(copied).filter(
+          (group) => !inRail(group, attachmentRenderers),
+        )}
         forwarded={copied}
         // A forward keeps its list.
         masonry={!copied}
@@ -1402,7 +1449,7 @@ function MessageRowContent({
     session && overflowItems === undefined ? (
       <MessageManagementItems row={row} session={session} group={group} />
     ) : undefined;
-  const messageActions = (target?: ReactElement, withToolbar?: boolean) => (
+  const renderActions = (target?: ReactElement, withToolbar?: boolean) => (
     <MessageActionBar
       withToolbar={withToolbar}
       rowRef={rowRef}
@@ -1507,6 +1554,9 @@ function MessageRowContent({
       {target}
     </MessageActionBar>
   );
+  const messageActions = localOnly
+    ? (target?: ReactElement) => target ?? null
+    : renderActions;
   const overlays = (
     <>
       {opened && session && extensions?.actions && (
@@ -1854,7 +1904,6 @@ function MessageRowContent({
             }
           >
             {/* A live append must not remove the reader's current focus target. */}
-            {/* Every group starts with its avatar beside the byline. */}
             {!renderMessage && (!stackPrevious || avatarFocused) && (
               // biome-ignore lint/a11y/noStaticElementInteractions: observes focus in the avatar and its preview; the avatar's button is the control.
               <div
@@ -2125,6 +2174,7 @@ function MessageRowContent({
           {summaryContent()}
         </div>
       </div>
+      {branchSummary}
       {responseContent()}
     </div>
   );
@@ -2201,6 +2251,9 @@ export const MessageRow = memo(function AudienceMessageRow(
   const props = numericSeek
     ? { ...inputs, mediaSeek: inputs.mediaSeek ?? numericSeek }
     : inputs;
+  // Only a full row places its branch summary. A quiet line draws itself, so
+  // the summary follows it.
+  const { branchSummary, ...line } = props;
   const { onOpenLink, canOpenLink, row } = props;
   const rootId = row.threadRootId ?? row.id;
   const view = useComposerScope();
@@ -2231,20 +2284,116 @@ export const MessageRow = memo(function AudienceMessageRow(
               : {})}
           />
         ) : (
-          <AgentsMessageRow {...props} failure />
+          <>
+            <AgentsMessageRow {...line} failure />
+            {branchSummary}
+          </>
         )
       ) : row.relayedFrom?.verified ? (
-        <RelayedMessageRow {...props} />
+        <>
+          <RelayedMessageRow {...line} />
+          {branchSummary}
+        </>
       ) : titleLine(props, titleRenderer) ? (
-        <ThreadTitleRow {...props} />
+        <>
+          <ThreadTitleRow {...line} />
+          {branchSummary}
+        </>
       ) : row.audience === "agents" ? (
-        <AgentsMessageRow {...props} />
+        <>
+          <AgentsMessageRow {...line} />
+          {branchSummary}
+        </>
       ) : (
         <FullMessageRow {...props} />
       )}
     </TargetOpenerProvider>
   );
-});
+}, sameRowProps);
+
+const explicitProfileLinks = /nostr:npub1[023456789acdefghjklmnpqrstuvwxyz]+/g;
+const rowStaticProfileIds = new WeakMap<ChannelMessage, readonly string[]>();
+
+/** Every profile key a message row can render from its own immutable payload:
+ * signed profile ids, forwarded mention labels, and explicit nostr:npub links. */
+function staticProfileIds(row: ChannelMessage): readonly string[] {
+  let ids = rowStaticProfileIds.get(row);
+  if (!ids) {
+    const unique = new Set<string>(rowProfileIds(row));
+    for (const label of row.forward?.snapshot.mentionLabels ?? []) {
+      unique.add(label.id);
+    }
+    for (const text of [row.content, row.forward?.snapshot.content]) {
+      if (!text?.includes("nostr:npub1")) continue;
+      for (const match of text.matchAll(explicitProfileLinks)) {
+        const key = profileKey(match[0]);
+        if (key) unique.add(key);
+      }
+    }
+    ids = [...unique];
+    rowStaticProfileIds.set(row, ids);
+  }
+  return ids;
+}
+
+/** Hosts pass every row the profiles and agent keys of the whole list, which
+ * change whenever anyone's profile loads. A row redraws only when the people
+ * it renders (or a one-to-one DM peer for View activity, or the uniqueness of
+ * a verified handle it shows) change, so one new author does not redraw every
+ * row. */
+function sameRowProps(
+  previous: InternalMessageRowProps,
+  next: InternalMessageRowProps,
+) {
+  const keys = Object.keys(next) as (keyof InternalMessageRowProps)[];
+  if (keys.length !== Object.keys(previous).length) return false;
+  let people: readonly string[] | undefined;
+  const named = () => {
+    if (people) return people;
+    const base = staticProfileIds(next.row);
+    const channel = (next.references ?? next.session)?.channels
+      ?.list()
+      .channels.find((item) => item.id === next.row.channelId);
+    if (channel?.channelType === "dm" && channel.members?.length === 2) {
+      const unique = new Set(base);
+      for (const member of channel.members) unique.add(member);
+      people = [...unique];
+    } else {
+      people = base;
+    }
+    return people;
+  };
+  return keys.every((key) => {
+    if (!Object.hasOwn(previous, key)) return false;
+    const before = previous[key];
+    const after = next[key];
+    if (Object.is(before, after)) return true;
+    if (key === "participantProfiles") {
+      const prevProfiles = previous.participantProfiles;
+      const nextProfiles = next.participantProfiles;
+      if (!prevProfiles || !nextProfiles) return false;
+      return named().every((id) => {
+        const prevProfile = prevProfiles.get(id);
+        if (prevProfile !== nextProfiles.get(id)) return false;
+        const handle = checkedHandle(prevProfile);
+        if (!handle) return true;
+        return (
+          (holdersOf(prevProfiles).get(handle) ?? 0) <= 1 ===
+          (holdersOf(nextProfiles).get(handle) ?? 0) <= 1
+        );
+      });
+    }
+    if (key === "agentPubkeys")
+      return (
+        !!before &&
+        !!after &&
+        named().every(
+          (id) => next.agentPubkeys?.has(id) === previous.agentPubkeys?.has(id),
+        )
+      );
+    return false;
+  });
+}
 
 // What can hold focus in an activity entry. Its line is the first.
 const focusStops =
@@ -2394,6 +2543,7 @@ function AgentsMessageRow(
               summary={<ActivityOutcome state="error" />}
               expandedSummary={<ActivityOutcome state="error" />}
               actions={
+                open &&
                 props.canOpenLink?.(
                   profileActivityViewTarget(author.pubkey) ?? "",
                 ) && (

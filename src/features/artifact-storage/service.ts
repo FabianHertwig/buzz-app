@@ -131,6 +131,10 @@ export class ArtifactStorageService extends Service implements ArtifactStorage {
         valid();
         return checked(collection.pageMatching(query));
       },
+      hasEntries(index, values) {
+        valid();
+        return checked(collection.hasEntries(index, values));
+      },
       subscribe(listener) {
         valid();
         return ownSubscription(
@@ -155,6 +159,19 @@ export class ArtifactStorageService extends Service implements ArtifactStorage {
         update(id, change) {
           valid();
           return collection.preferences.update(id, change);
+        },
+        updateWithArtifacts(id, inputIds, change) {
+          valid();
+          return collection.preferences.updateWithArtifacts(
+            id,
+            inputIds,
+            (target, inputs) => {
+              valid();
+              const value = change(target, inputs);
+              valid();
+              return value;
+            },
+          );
         },
       },
       importBatch(batch) {

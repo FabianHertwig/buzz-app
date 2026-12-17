@@ -1233,6 +1233,9 @@ test("unified chat naming and lifetime retain host focus and save only explicit 
     exact: true,
   });
   await expect(inlineName).toBeFocused();
+  // The field stays read-only until the chat's details load; typing earlier
+  // is dropped, and the load then selects the whole name again.
+  await expect(inlineName).toBeEditable();
   await expect
     .poll(() =>
       inlineName.evaluate((input) => [
@@ -1257,6 +1260,7 @@ test("unified chat naming and lifetime retain host focus and save only explicit 
   expect(rename.tags.some(([key]) => key === "ttl")).toBe(false);
   await inlineRow.dblclick();
   await expect(inlineName).toBeFocused();
+  await expect(inlineName).toBeEditable();
   await page.keyboard.type("Discard this");
   await inlineName.press("Escape");
   await expect(inlineName).toHaveCount(0);

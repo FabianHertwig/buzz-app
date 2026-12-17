@@ -130,6 +130,10 @@ function usePreload(url: string | undefined, loaded: () => void) {
     );
     return () => {
       active = false;
+      // Releases a load still in flight, such as large once zoom has moved
+      // the stage on to the original. The browser cancels its request; the
+      // desktop media handler may still finish a fetch it has started.
+      loading.src = "";
     };
   }, [url]);
 }

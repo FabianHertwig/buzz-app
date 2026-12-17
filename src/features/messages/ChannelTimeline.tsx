@@ -50,8 +50,13 @@ import {
   Fragment,
   type KeyboardEvent,
   type ReactNode,
+  type Ref,
 } from "react";
-import { Virtualizer, type VirtualizerHandle } from "virtua";
+import {
+  Virtualizer,
+  type VirtualizerHandle,
+  type VirtualizerProps,
+} from "virtua";
 import { MessageRow, type MessageLinkOrigin } from "./MessageRow";
 import { MessageContextMenus } from "./MessageActionBar";
 import {
@@ -105,6 +110,7 @@ import {
 } from "./history-prefetch";
 import { useMessageSelection } from "./use-message-selection";
 import { useMessageVisit } from "./MessageManagement";
+import { usePanelShown } from "../panels/pane-shown";
 import { useReplyHold } from "./reply-hold";
 
 // Native upward scrolling can start on a focused message link or button.
@@ -191,6 +197,11 @@ function subscribeDocumentActive(listener: () => void) {
   };
 }
 const TIMELINE_PLACE = "timeline";
+// Rows Virtua keeps mounted beyond the viewport, in pixels. A visit first
+// mounts only Virtua's default margin, so opening a conversation renders the
+// rows in view; the scroll buffer follows once the main thread is idle.
+const OPEN_BUFFER_PX = 200;
+const SCROLL_BUFFER_PX = 1600;
 /** Run `callback` once the main thread is idle: within 500ms, or after 50ms
  * without idle callbacks. Returns a cancel. */
 function afterIdle(callback: () => void) {
@@ -200,6 +211,24 @@ function afterIdle(callback: () => void) {
   }
   const id = setTimeout(callback, 50);
   return () => clearTimeout(id);
+}
+
+/** Opens with Virtua's default overscan so switching paints visible rows
+ * first, then raises the scroll buffer once idle without re-rendering
+ * Timeline or its positioning effects. */
+function DeferredVirtualizer<T>(
+  props: Omit<VirtualizerProps<T>, "bufferSize"> & {
+    ref?: Ref<VirtualizerHandle>;
+  },
+) {
+  const [buffered, setBuffered] = useState(false);
+  useEffect(() => afterIdle(() => setBuffered(true)), []);
+  return (
+    <Virtualizer
+      {...props}
+      bufferSize={buffered ? SCROLL_BUFFER_PX : OPEN_BUFFER_PX}
+    />
+  );
 }
 // Older pages a visit reads unasked, and the screens of history they keep
 // above the reader so a fling on open stays inside loaded rows.
@@ -246,6 +275,19 @@ function roomFollowOffset(element: HTMLElement, gap: number | undefined) {
   return gap === undefined
     ? 0
     : Math.max(0, sheetScrollRoom(element) - Math.max(0, gap));
+}
+
+/** Keeps a following reader at the end when layout below the list moves it.
+ * Virtua reads a plain scroll as the reader's and unmounts the rows buffered
+ * behind it until idle mounts them again; announced, it keeps them. */
+function followLayout(element: HTMLElement, top: number) {
+  const before = element.scrollTop;
+  element.scrollTop = top;
+  // Announce only when the write actually moved the offset (not clamped to the
+  // same value): its queued scroll event runs asynchronously and ends the
+  // announcement at idle.
+  if (element.scrollTop !== before)
+    element.dispatchEvent(new Event("virtua-scroll-adjust"));
 }
 
 function positionAt(
@@ -582,6 +624,16 @@ function Timeline({
   // page read meanwhile says nothing about the head still being read.
   const headPending = useHeadReadPending(queries.live, channelId);
   const awaitingHead = window.refreshing === true || headPending;
+  const pageVerified =
+    window.status === "ready" &&
+    window.freshness === "verified" &&
+    !awaitingHead;
+  // The channel's row sees what this timeline shows: loaded messages on
+  // screen, not on entry or behind another tab.
+  const panelShown = usePanelShown();
+  useEffect(() => {
+    if (pageVerified && panelShown) return messageVisit?.show();
+  }, [pageVerified, panelShown, messageVisit]);
   const boundaryBaseline = useRef<NewMessageBoundaryBaseline | undefined>(
     retainedVisit?.baseline,
   );
@@ -609,12 +661,7 @@ function Timeline({
   // is what the reader enters on, so those rows are its entry membership;
   // whatever arrives after that page is not. Entry history stays incomplete,
   // so the oldest-unread and read-row checks below still apply.
-  if (
-    !baseline.messageIds &&
-    window.status === "ready" &&
-    window.freshness === "verified" &&
-    !awaitingHead
-  )
+  if (!baseline.messageIds && pageVerified)
     baseline.messageIds = new Set(window.rows.map((row) => row.id));
   // Rows that can be unread, and so can define or witness a boundary.
   const classifiable = (row: ChannelMessage) =>
@@ -1089,8 +1136,10 @@ function Timeline({
     const observer = new ResizeObserver(() => {
       if (settled.current && follow.current) {
         layoutCorrection.current = true;
-        element.scrollTop =
-          latestScrollTop(element) + roomFollowOffset(element, roomGap.current);
+        followLayout(
+          element,
+          latestScrollTop(element) + roomFollowOffset(element, roomGap.current),
+        );
       }
     });
     observer.observe(tail);
@@ -1106,8 +1155,10 @@ function Timeline({
       room = next;
       if (settled.current && follow.current && roomGap.current !== undefined) {
         layoutCorrection.current = true;
-        element.scrollTop =
-          latestScrollTop(element) + roomFollowOffset(element, roomGap.current);
+        followLayout(
+          element,
+          latestScrollTop(element) + roomFollowOffset(element, roomGap.current),
+        );
       }
     });
     roomChange.observe(element, {
@@ -1355,13 +1406,9 @@ function Timeline({
     awaitingHead,
     loadingOlder: window.loadingOlder,
     detached: detached.current,
-    documentActive,
     scrollerRef: scroller,
-    isAtBottom: () =>
-      follow.current &&
-      !showJumpToLatest &&
-      !detached.current &&
-      (!scroller.current || nearBottom(scroller.current)),
+    // The list can grow before Virtua applies the pending bottom scroll.
+    isAtBottom: () => follow.current && !showJumpToLatest && !detached.current,
     viewer: viewer ?? queries.viewer,
     compact: messageDensity === "compact",
     expandedIds: expandedActivity,
@@ -2889,9 +2936,13 @@ function Timeline({
         savePosition();
       }}
       onFocus={(event) => {
+        // Focus in the body portal belongs to the mark. Keep its virtual row
+        // mounted through the focus handoff when scrolling dismisses the card.
         setFocusedActivityId(
-          event.target.closest<HTMLElement>("[data-activity-group-id]")?.dataset
-            .activityGroupId,
+          event.target.closest('[data-gutter-arrival="active"]')
+            ? gutterArrival.active?.runId
+            : event.target.closest<HTMLElement>("[data-activity-group-id]")
+                ?.dataset.activityGroupId,
         );
         setFocusedMessageId(
           event.target.closest<HTMLElement>("[data-message-id]")?.dataset
@@ -2968,13 +3019,12 @@ function Timeline({
         onClick={jumpToLatest}
       />
       {width > 0 && (
-        <Virtualizer
+        <DeferredVirtualizer
           ref={handle}
           scrollRef={scroller}
           // Before Virtua measures its viewport there is no reading position
           // to preserve; shifting then can freeze its initial empty range.
           shift={prepend && !!handle.current?.viewportSize}
-          bufferSize={1600}
           // Reflow must not evict the focused control or a pinned row.
           keepMounted={keptIndices}
           onResize={() => {
@@ -3353,7 +3403,7 @@ function Timeline({
               </Fragment>
             );
           })}
-        </Virtualizer>
+        </DeferredVirtualizer>
       )}
       {!rows.length &&
         !shownIntro &&

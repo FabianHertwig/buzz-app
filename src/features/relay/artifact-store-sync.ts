@@ -6,6 +6,7 @@ import type {
 import { hasEventProof } from "./events";
 import type { RelaySession } from "./session";
 import {
+  type ArtifactFullCaptureProgress,
   reconcileArtifactDelta,
   reconcileArtifactCurrent,
 } from "./artifact-reconcile";
@@ -17,6 +18,7 @@ import { transportPartition } from "./partition";
 import { RECOVERY_DELAYS_MS } from "./recovery";
 
 const REPAIR_MS = 60_000;
+const SHORT_RETRY_COUNT = 3;
 // A relay access change can reject every collection's checkpoint at once.
 const FULL_CAPTURE_INTERVAL_MS = 10 * REPAIR_MS;
 const RECENT_COLLECTION_LIMIT = 256;
@@ -163,6 +165,8 @@ export function provideArtifactStoreSync(
     let timer: ReturnType<typeof setTimeout> | undefined;
     let batch: AbortController | undefined;
     let capturing = false;
+    let captureEntry: OpenArtifactCollection | undefined;
+    let fullCapture: ArtifactFullCaptureProgress = {};
     let deferredUntil = 0;
     const admitFullCapture = (rejected: boolean) => {
       if (!group.entries.size) return;
@@ -267,6 +271,10 @@ export function provideArtifactStoreSync(
         try {
           if (requested && canTryDelta()) {
             requested = false;
+            if (captureEntry !== entry) {
+              captureEntry = entry;
+              fullCapture = {};
+            }
             let deferred = false;
             try {
               const result = await reconcileArtifactDelta(
@@ -275,7 +283,14 @@ export function provideArtifactStoreSync(
                 entry.definition.type,
                 signal,
                 {
-                  reportFailure: retry >= 3,
+                  get reportFailure() {
+                    return retry >= SHORT_RETRY_COUNT;
+                  },
+                  cursorRetryDelay() {
+                    if (retry >= SHORT_RETRY_COUNT) return;
+                    return RECOVERY_DELAYS_MS[retry++];
+                  },
+                  fullCapture,
                   recovery: {
                     state: group.recovery,
                     admit(rejected) {
@@ -307,6 +322,8 @@ export function provideArtifactStoreSync(
             ARTIFACT_INCREMENTAL_LIMITS.currentRows,
           );
           if (ids.length && !entry.signal.aborted && !signal.aborted) {
+            // The current read starts a new refresh generation.
+            fullCapture.continuation = undefined;
             for (const id of ids) dirty.delete(id);
             try {
               await reconcileArtifactCurrent(
@@ -315,7 +332,7 @@ export function provideArtifactStoreSync(
                 entry.definition.type,
                 ids,
                 signal,
-                { reportFailure: retry >= 3 },
+                { reportFailure: retry >= SHORT_RETRY_COUNT },
               );
             } catch (error) {
               for (const id of ids) {
@@ -350,7 +367,7 @@ export function provideArtifactStoreSync(
                 "incremental_unsupported_scope",
               ].includes(error.code);
             const delay =
-              !permanent && retry <= 3
+              !permanent && retry <= SHORT_RETRY_COUNT
                 ? (RECOVERY_DELAYS_MS[retry - 1] ?? REPAIR_MS)
                 : REPAIR_MS + Math.floor(Math.random() * 30_000);
             notBefore = Date.now() + delay;
@@ -400,9 +417,11 @@ export function provideArtifactStoreSync(
       const ready = active();
       if (!ready) {
         batch?.abort();
+        fullCapture = {};
         requested = true;
         leaveQueue(group);
       } else if (!connected || changed) {
+        fullCapture = {};
         retry = 0;
         notBefore = 0;
         request();

@@ -28,7 +28,7 @@ import {
   PluginMessageBody,
   type MessageBodyProps,
 } from "../messages/PluginMessageBody";
-import { ReplyBranch } from "../messages/ReplyBranch";
+import { ReplyBranch, type ReplyBranchProps } from "../messages/ReplyBranch";
 import { ReplySummary } from "../messages/ReplySummary";
 import {
   formatDayGroupLabel,
@@ -147,6 +147,9 @@ export type Conversation = {
   /** `registerAttachment` honours `sizes`. Absent on older hosts, which give
    * every rail attachment card the small slot. */
   readonly attachmentSizes?: true;
+  /** `registerTool` accepts `placement: "send"`. Absent on older hosts, which
+   * ignore the placement and show the tool in the tool row. */
+  readonly sendTools?: true;
   identityMarks: ContributionReader<IdentityMark>;
   registerIdentityMark(mark: IdentityMark): void;
   /** Lets a plugin keep messages a composer is about to publish; see `SendGate`. */
@@ -195,12 +198,12 @@ export type Conversation = {
     MessageBody: (props: MessageBodyProps) => ReactNode;
     /** The host's card for a preview rail's small slot: an optional tile, a
      * title, a caption, an optional status pill with `statusTone` and one
-     * action. A link preview renderer
-     * that sets `rail` can draw it to look like the host's own cards.
+     * action. A link preview renderer can draw it to look like the host's own
+     * cards.
      * Buzz 1.0.16 and later; set `minBuzzVersion` rather than checking. */
     SmallCard: (props: SmallCardProps) => ReactNode;
     /** Controlled native reply grouping for caller-owned retained readers. */
-    ReplyBranch: typeof ReplyBranch;
+    ReplyBranch: (props: ReplyBranchProps) => ReactNode;
     /** Native reply summary from the caller's count and participant facts. */
     ReplySummary: typeof ReplySummary;
     /** The page's content as the first tab, beside conversations it opens;
@@ -282,6 +285,7 @@ export class ConversationService extends Service implements Conversation {
   readonly messageOpenActions = true as const;
   readonly summaryAccessories = true as const;
   readonly attachmentSizes = true as const;
+  readonly sendTools = true as const;
   readonly attachments;
   private readonly attachmentEntries;
   // An accessor defined in the constructor: it reads its caller's context, and
@@ -662,6 +666,8 @@ export class ConversationService extends Service implements Conversation {
   }
   registerTool(value: ComposerTool) {
     validate(value);
+    if (value.placement !== undefined && value.placement !== "send")
+      throw new Error("Invalid tool placement");
     this.toolEntries.register(this.ctx, value);
   }
   registerCompletion(value: ComposerCompletion) {

@@ -50,6 +50,10 @@ export type AddedTool = Readonly<{
   inputSchema: Readonly<Record<string, unknown>>;
   /** A provider operation checked with these exact tool arguments. */
   operation?: AgentToolOperation;
+  /** Lets a hosted agent call it too, where its provider names it (see
+   * `RemoteAgentType.tools`). Its client then has no device-only parts, and
+   * `context.hosted` names the call and turn its provider reports. */
+  hosted?: true;
   /** Runs as the agent in `context`. Use `client.signal` to cancel waits and
    * check it before external writes. A throw is a tool error for the agent. */
   call(

@@ -207,7 +207,6 @@ export const apply: PluginModule["apply"] = (ctx) => {
               id: "code",
               title: "Code viewer",
               matches: (url) => !!parseCodeLink(url)?.lines,
-              rail: true,
               // Code is a picture of the thing, so it prefers the large slot.
               sizes: () => ({
                 small: true,

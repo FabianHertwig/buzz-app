@@ -4,9 +4,17 @@ import type { Agents } from "../../features/agents/service";
 import type { Navigation } from "../../features/navigation/controller";
 import type { RelayData } from "../../features/relay/service";
 import { ChartBarIcon } from "../../shared/design-system/icons";
+import { TodaySpend } from "./TodaySpend";
+import { todayStore } from "./today";
 import { UsagePage } from "./UsagePage";
 
-export const inject = ["settingsCards", "agents", "navigation", "relay"];
+export const inject = [
+  "settingsCards",
+  "agents",
+  "navigation",
+  "relay",
+  "conversation",
+];
 export const apply: PluginModule["apply"] = (ctx) => {
   const { agents, navigation, relay } = ctx;
   ctx.settingsCards.register({
@@ -17,6 +25,22 @@ export const apply: PluginModule["apply"] = (ctx) => {
     component: () => (
       <UsageCard agents={agents} relay={relay} open={navigation.open} />
     ),
+  });
+  const today = todayStore(agents);
+  ctx.effect(() => () => today.dispose());
+  const openUsage = () =>
+    void navigation.open({
+      version: 1,
+      kind: "settings",
+      section: `${ctx.pluginOwner?.id ?? "buzz.usage"}/usage`,
+    });
+  // Every composer shows it beside Send, a thread's too: an inline thread
+  // covers its channel's. All read one store, so two in view always agree.
+  ctx.conversation.registerTool({
+    id: "today",
+    title: "Today’s agent spend",
+    placement: "send",
+    component: () => <TodaySpend store={today} openUsage={openUsage} />,
   });
 };
 

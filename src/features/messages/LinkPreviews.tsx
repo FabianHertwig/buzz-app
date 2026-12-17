@@ -174,9 +174,8 @@ function useRendererStates(
 function linkSlot(
   renderer: Contribution<LinkPreviewRenderer>,
   url: string,
-): RailItem["slot"] {
+): NonNullable<RailItem["slot"]> {
   const choice = cardChoice(renderer, url, url);
-  if (!choice) return undefined;
   return cardSize(choice) === "large" && choice.large !== undefined
     ? { large: choice.large }
     : "small";
@@ -265,7 +264,7 @@ function cardItem(
           url={url}
           registry={card.reader}
           renderer={renderer}
-          size={slot && (slot === "small" ? "small" : "large")}
+          size={slot === "small" ? "small" : "large"}
           report={report}
         />
       </ContributionBoundary>

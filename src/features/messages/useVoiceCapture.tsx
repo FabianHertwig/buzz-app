@@ -8,6 +8,15 @@ import {
 import type { ComposerCaptureProps } from "../conversation/contracts";
 import { MAX_ATTACHMENT_FILES, type AttachmentDraft } from "./attachment-draft";
 
+/** Captures not yet accepted or canceled in any composer. Their audio exists
+ * nowhere else, so an unattended app restart waits for them. */
+const captures = new Set<object>();
+
+/** Whether a composer is capturing a voice note now. */
+export function voiceCaptureActive() {
+  return captures.size > 0;
+}
+
 /** Unaccepted microphone capture is revoked with its composer; accepted files use the shared draft. */
 export function useVoiceCapture(
   store: AttachmentDraft,
@@ -23,6 +32,7 @@ export function useVoiceCapture(
   const blocked = useRef(disabled);
   blocked.current = disabled;
   const cancel = useCallback(() => {
+    if (current.current) captures.delete(current.current.token);
     current.current = undefined;
     setCapture(undefined);
   }, []);
@@ -30,6 +40,7 @@ export function useVoiceCapture(
     live.current = true;
     return () => {
       live.current = false;
+      if (current.current) captures.delete(current.current.token);
       current.current = undefined;
     };
   }, []);
@@ -49,6 +60,7 @@ export function useVoiceCapture(
       return false;
     }
     const value = { component, token: {} };
+    captures.add(value.token);
     current.current = value;
     setCapture(value);
     return () => {

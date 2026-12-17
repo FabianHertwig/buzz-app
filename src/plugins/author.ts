@@ -122,7 +122,13 @@ export type {
 export type {
   SidebarCardBodyProps,
   SidebarCardContribution,
+  SidebarCardConversation,
+  SidebarCardMenuAction,
+  SidebarCardRowAction,
+  SidebarCardRowActionMenuItem,
   SidebarCardRowProps,
+  SidebarCardState,
+  SidebarCardStateSource,
   SidebarSectionAction,
   SidebarSectionContribution,
   SidebarSectionRow,
@@ -139,6 +145,7 @@ export type {
 export type {
   UrlPluginUpdateOffer,
   PluginUpdateBatchOutcome,
+  PluginUpdateBatchResult,
 } from "./url-update-batch";
 export type {
   SidebarRestriction,
@@ -293,6 +300,11 @@ export type {
   OpenFailure,
 } from "../features/navigation/controller";
 export type {
+  NavigationToolbarControl,
+  NavigationToolbarContentProps,
+  NavigationToolbar,
+} from "../features/navigation/toolbar";
+export type {
   OpenTarget,
   NavigationScope,
   JsonValue,
@@ -322,6 +334,9 @@ export type {
   AgentAvatarSource,
   AgentHandle,
   AgentInstructions,
+  AgentInstructionBlock,
+  AgentInstructionBlocks,
+  AgentInstructionSection,
   AgentType,
   AgentSession,
   AgentSessions,

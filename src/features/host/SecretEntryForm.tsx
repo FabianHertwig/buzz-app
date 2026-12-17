@@ -81,7 +81,7 @@ export function SecretEntryForm({ entry }: { entry: CredentialEntry }) {
   const policy = slotPolicy(context.slot);
   return (
     <form className="flex h-dvh flex-col" onSubmit={save}>
-      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-6 pb-4">
+      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto scroll-pb-4 p-6 pb-4">
         <Header
           level={1}
           title={context.plugin}

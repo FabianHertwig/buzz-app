@@ -328,4 +328,8 @@ export type Context = Readonly<{
   sourceRoot?: string;
   topLevel?: boolean;
   wholeChannel?: boolean;
+  /** Set only for a hosted agent's call, from what its provider reports:
+   * `call` names the call across retries and restarts, and `turn` the turn
+   * that made it. `channel` and `root` are then that turn's conversation. */
+  hosted?: Readonly<{ call: string; turn: string }>;
 }>;

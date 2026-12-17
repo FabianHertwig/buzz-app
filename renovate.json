@@ -42,6 +42,12 @@
       "allowedVersions": "<0.42"
     },
     {
+      "description": "The Mesh crates come from one repository, so they move together and only to tagged releases.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["Mesh-LLM/mesh-llm"],
+      "groupName": "mesh-llm"
+    },
+    {
       "description": "Upgrade cordis only with a port of its patch, which pnpm-workspace.yaml applies to 4.0.2 by exact version.",
       "matchManagers": ["npm"],
       "matchPackageNames": ["@deepseek-ai/cordis"],
@@ -66,6 +72,12 @@
       "matchPackageNames": ["pnpm"],
       "matchDepTypes": ["packageManager"],
       "enabled": false
+    },
+    {
+      "description": "CI and the Linux installers run on Ubuntu 24.04, the oldest Ubuntu Buzz supports, so its runners and containers take digest updates but not newer Ubuntu releases.",
+      "matchDatasources": ["github-runners", "docker"],
+      "matchPackageNames": ["ubuntu"],
+      "allowedVersions": "/^24\\.04$/"
     }
   ]
 }

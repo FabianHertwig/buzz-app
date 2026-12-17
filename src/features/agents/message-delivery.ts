@@ -60,18 +60,30 @@ export type MessageDeliveryRow = Readonly<{
   attempted?: boolean;
   retries?: number;
   retryAt?: number;
+  queuedAt?: number;
   wakeClaim?: string;
   receipt: AgentMessageReceipt;
 }>;
 
 type LocalAccess = "allowed" | "denied" | "unknown";
 type DeliveryHost = Readonly<{
+  /** Reserves a wake until the journal settles, or returns null during restart. */
+  holdWakeClaim?(): (() => void) | null;
   access(
     operation: Operation,
     route: MessageRoute,
     admission?: true,
   ): LocalAccess;
-  sign(operation: Operation, template: AgentEventTemplate): Promise<RelayEvent>;
+  /** Whether `sign` also posts, as for a caller whose provider holds its
+   * key. Its `sign` must answer the same event again for the same `id`. */
+  postsWhenSigning?(operation: Operation): boolean;
+  /** A signer that also posts must stop when `allowed` turns false. */
+  sign(
+    operation: Operation,
+    template: AgentEventTemplate,
+    id: string,
+    allowed: () => boolean,
+  ): Promise<RelayEvent>;
   confirmed(operation: Operation, event: RelayEvent): Promise<boolean>;
   post(
     operation: Operation,
@@ -104,8 +116,9 @@ export async function readAgentMessageReceipt(
 }
 
 // The relay checks its write window before it deduplicates exact event IDs.
+const WRITE_WINDOW_MS = 15 * 60_000;
 const expired = (event: RelayEvent) =>
-  event.created_at < Math.floor(Date.now() / 1_000) - 15 * 60;
+  event.created_at * 1_000 < Date.now() - WRITE_WINDOW_MS;
 
 const pending = (
   row: MessageDeliveryRow,
@@ -136,6 +149,15 @@ function sameWake(route: MessageRoute, { recipient, wake }: WakeDelivery) {
     wake.root === thread &&
     wake.topLevel === (thread ? undefined : true)
   );
+}
+
+function checkWake(
+  row: MessageDeliveryRow | undefined,
+  delivery: WakeDelivery,
+) {
+  delivery.check();
+  if (row && !sameWake(row.route, delivery))
+    throw new Error("Wake does not match the queued message");
 }
 
 const canClaimWake = ({ status, wakeStatus }: AgentMessageReceipt) =>
@@ -172,9 +194,18 @@ export class AgentMessageOutbox {
     });
   }
 
-  private async prepare(operation: Operation, row: MessageDeliveryRow) {
+  private async prepare(
+    operation: Operation,
+    row: MessageDeliveryRow,
+    access: () => LocalAccess,
+  ) {
     if (row.signed) return row.signed;
-    const signed = await this.host.sign(operation, messageTemplate(row));
+    const signed = await this.host.sign(
+      operation,
+      messageTemplate(row),
+      row.receipt.operationId,
+      () => access() === "allowed",
+    );
     const saved = await messageJournal().change(row.key, (current) => {
       if (!pending(row, current)) return current;
       const { text: _, ...rest } = current;
@@ -217,14 +248,46 @@ export class AgentMessageOutbox {
     return this.finish(row, row.attempted ? "unknown" : "refused", eventId);
   }
 
-  private async deliver(row: MessageDeliveryRow, signal: AbortSignal) {
-    const [partition, plugin, caller] = row.key;
+  private async deliver(queued: MessageDeliveryRow, signal: AbortSignal) {
+    const [partition, plugin, caller] = queued.key;
     const operation = { partition, plugin, caller };
     const access = (): LocalAccess =>
-      signal.aborted ? "unknown" : this.host.access(operation, row.route);
-    const paused = this.pauseDelivery(access(), row);
+      signal.aborted ? "unknown" : this.host.access(operation, queued.route);
+    const paused = this.pauseDelivery(access(), queued);
     if (paused) return paused;
-    const signed = await this.prepare(operation, row);
+    // A post made while signing has no receipt until a read confirms it.
+    const row =
+      queued.signed || !this.host.postsWhenSigning?.(operation)
+        ? queued
+        : await messageJournal().change(queued.key, (current) =>
+            pending(queued, current)
+              ? { ...current, attempted: true }
+              : current,
+          );
+    if (!pending(queued, row)) return;
+    // Access can end during that write, and nothing guards the signer's post.
+    const beforeSign = row === queued ? "allowed" : access();
+    // Nothing was posted yet, so a first attempt stays unattempted.
+    if (beforeSign === "unknown" && !queued.attempted)
+      return this.defer(queued, false);
+    const pausedBeforeSign = this.pauseDelivery(
+      beforeSign,
+      queued.attempted ? row : queued,
+    );
+    if (pausedBeforeSign) return pausedBeforeSign;
+    // A signer that also posts may fail for good. Without an event, only the
+    // row's age can settle it, and the signer may still have posted.
+    const stale =
+      row.attempted &&
+      !row.signed &&
+      (row.queuedAt ?? Number.POSITIVE_INFINITY) < Date.now() - WRITE_WINDOW_MS;
+    const signed = await this.prepare(operation, row, access).catch(
+      (error: unknown) => {
+        if (!stale || signal.aborted) throw error;
+        return null;
+      },
+    );
+    if (signed === null) return this.finish(row, "unknown");
     if (!signed) return;
     signal.throwIfAborted();
     const reconciled =
@@ -291,6 +354,7 @@ export class AgentMessageOutbox {
         partition: operation.partition,
         pending: operation.partition,
         retryAt: Date.now(),
+        queuedAt: Date.now(),
         route,
         text,
         digest,
@@ -321,11 +385,8 @@ export class AgentMessageOutbox {
   ) {
     const claim = crypto.randomUUID();
     const row = await messageJournal().change(key, (existing) => {
-      delivery.check();
-      if (!existing) return;
-      if (!sameWake(existing.route, delivery))
-        throw new Error("Wake does not match the queued message");
-      if (!canClaimWake(existing.receipt)) return existing;
+      checkWake(existing, delivery);
+      if (!existing || !canClaimWake(existing.receipt)) return existing;
       // A crash after this write may hide the only wake's outcome.
       return {
         ...existing,
@@ -342,22 +403,32 @@ export class AgentMessageOutbox {
     delivery: WakeDelivery,
   ): Promise<Readonly<{ status: WakeStatus }>> {
     const key = operationKey(operation, id);
-    const { row, claim } = await this.claimWake(key, delivery);
-    if (row?.wakeClaim !== claim)
+    const release = this.host.holdWakeClaim?.();
+    if (release === null) {
+      const row = await messageJournal().get(key);
+      checkWake(row, delivery);
       return { status: row?.receipt.wakeStatus ?? "unknown" };
-    const outcome = await delivery
-      .run(row.route)
-      .catch(() => ({ status: "unknown" as const }));
-    if (outcome.status === "unknown") return outcome;
-    await messageJournal().change(key, (current) => {
-      if (current?.wakeClaim !== claim) return current;
-      const { wakeClaim, ...completed } = current;
-      return {
-        ...completed,
-        receipt: { ...current.receipt, wakeStatus: outcome.status },
-      };
-    });
-    return outcome;
+    }
+    try {
+      const { row, claim } = await this.claimWake(key, delivery);
+      if (row?.wakeClaim !== claim)
+        return { status: row?.receipt.wakeStatus ?? "unknown" };
+      const outcome = await delivery
+        .run(row.route)
+        .catch(() => ({ status: "unknown" as const }));
+      if (outcome.status === "unknown") return outcome;
+      await messageJournal().change(key, (current) => {
+        if (current?.wakeClaim !== claim) return current;
+        const { wakeClaim, ...completed } = current;
+        return {
+          ...completed,
+          receipt: { ...current.receipt, wakeStatus: outcome.status },
+        };
+      });
+      return outcome;
+    } finally {
+      release?.();
+    }
   }
 
   async drain(partition: string, signal: AbortSignal) {

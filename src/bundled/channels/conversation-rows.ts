@@ -18,6 +18,10 @@ const rowId = (row: HTMLElement) =>
   row.dataset.channelId ??
   row.dataset.soloChannelId ??
   row.dataset.soloDestinationId;
+/** Canonical activation target when a row deep-links to a thread or message;
+ * whole-channel rows without a deep link activate their channel's top level. */
+const activationTarget = (row: HTMLElement) =>
+  row.dataset.sidebarTarget ?? rowId(row);
 /** Rows that stay `aria-current="page"` while a more specific thread, message
  * or plugin view inside their channel is open. */
 const isWholeChannelRow = (row: HTMLElement) =>
@@ -114,8 +118,17 @@ export function adjacentConversation(
         ? rows.slice(rows.indexOf(last) + 1)
         : rows.slice(0, rows.indexOf(first))
       : rows;
-  const sameAsCurrent = (row: HTMLButtonElement) =>
-    currentId !== undefined ? rowId(row) === currentId : active.includes(row);
+  const activeTargets = new Set(
+    active
+      .map(activationTarget)
+      .filter((value): value is string => value !== undefined),
+  );
+  const sameAsCurrent = (row: HTMLButtonElement) => {
+    if (currentId !== undefined && rowId(row) === currentId) return true;
+    const target = activationTarget(row);
+    if (target !== undefined && activeTargets.has(target)) return true;
+    return active.includes(row);
+  };
   const nearest = (from: HTMLButtonElement[]) => {
     const eligible = from.filter(
       (row) => !sameAsCurrent(row) && (!unreadOnly || needsYou(row)),

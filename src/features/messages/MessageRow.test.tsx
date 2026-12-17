@@ -3,7 +3,15 @@ import {
   createLocalAgentActivity,
   REPLY_CORRELATION_MS,
 } from "../agents/local-activity";
-import { Profiler, StrictMode, useEffect, useState } from "react";
+import {
+  Activity,
+  Profiler,
+  StrictMode,
+  useEffect,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { ExpandedActivityGroupContext } from "./ActivityDisclosure";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesToHex } from "nostr-tools/utils";
@@ -124,10 +132,16 @@ it("discloses an automatic failure reply while keeping its original text availab
   const content =
     "Sorry, I couldn’t complete this request. Please try again in a new thread, or try a different model.";
   const props = {
-    row: { ...row, content, notice: "execution-failure" as const },
+    row: {
+      ...row,
+      authorId: "d".repeat(64),
+      content,
+      notice: "execution-failure" as const,
+    },
     profile: { name: "Spongebob", isAgent: true as const },
     media: () => undefined,
     onOpenLink: () => false,
+    canOpenLink: () => true,
     day: false,
     retry: undefined,
   };
@@ -140,6 +154,9 @@ it("discloses an automatic failure reply while keeping its original text availab
     expect(screen.queryByText(content)).not.toBeInTheDocument();
     fireEvent.click(details);
     expect(screen.getByText(content)).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "View transcript" }),
+    ).toBeVisible();
     expect(details).toHaveAttribute("aria-expanded", "true");
     expect(details).toHaveAccessibleName(
       "Collapse activity history: Spongebob: Couldn’t finish",
@@ -1569,6 +1586,179 @@ it("selects the opening root for a broadcast reply instead of its own row ID", (
   });
 });
 
+it("updates visible identity, mention, forward, and activity state for referenced people across list profile updates", async () => {
+  const validAuthor = "a".repeat(64);
+  const recipient = "b".repeat(64);
+  const stranger = "c".repeat(64);
+  const linked = "d".repeat(64);
+  const quoted = "e".repeat(64);
+  const linkedTarget = profileTarget(linked) as string;
+  const media = () => undefined;
+  const openLink = () => false;
+  const canOpenLink = () => true;
+  const mic: Profile = {
+    name: "Mic Canonical",
+    verified: {
+      displayName: "Mic Canonical",
+      username: "mic",
+      issuerLabel: "Relay",
+      verifiedAt: 1,
+      status: "checked",
+      multipleIssuers: false,
+    },
+  };
+  const avery: Profile = { name: "Avery" };
+
+  // 1. Mentioned person, explicit profile link, signed handle ambiguity, and
+  // isolated agentPubkeys change (reusing the exact same profiles Map).
+  const richRow: ChannelMessage = {
+    ...row,
+    authorId: validAuthor,
+    content: `Hello @mic and [Linked](${linkedTarget})`,
+    mentions: [recipient],
+  };
+  const authorProfile: Profile = { name: "Author" };
+  const richReferences = {
+    names: {
+      resolve: (pubkey: string, fallback: string) =>
+        pubkey === recipient ? "Mic Canonical" : fallback,
+      subscribe: () => () => {},
+      snapshot: () => 0,
+    },
+  } as unknown as RelaySession;
+  const drawRich = (
+    profiles: ReadonlyMap<string, Profile>,
+    agents: ReadonlySet<string>,
+  ) => (
+    <MessageRow
+      row={richRow}
+      profile={authorProfile}
+      participantProfiles={profiles}
+      agentPubkeys={agents}
+      references={richReferences}
+      media={media}
+      onOpenLink={openLink}
+      canOpenLink={canOpenLink}
+      day={false}
+      retry={undefined}
+    />
+  );
+  const stableAgents = new Set<string>([stranger]);
+  const initialProfiles = new Map<string, Profile>([[recipient, mic]]);
+  const view = renderDom(drawRich(initialProfiles, stableAgents));
+  // Unique verified handle renders as written ("mic").
+  expect(
+    view.container.querySelector('[data-mention-name="mic"]'),
+  ).not.toBeNull();
+  // Loading an unrelated person leaves the unique handle intact.
+  view.rerender(
+    drawRich(
+      new Map([
+        [recipient, mic],
+        [stranger, avery],
+      ]),
+      stableAgents,
+    ),
+  );
+  expect(
+    view.container.querySelector('[data-mention-name="mic"]'),
+  ).not.toBeNull();
+  // Loading a second holder of the same verified username (same agent set,
+  // same mic profile object) makes the handle ambiguous and switches to the
+  // resolved name.
+  const sameHandle: Profile = {
+    name: "Other Mic",
+    verified: {
+      displayName: "Other Mic",
+      username: "mic",
+      issuerLabel: "Relay",
+      verifiedAt: 1,
+      status: "checked",
+      multipleIssuers: false,
+    },
+  };
+  view.rerender(
+    drawRich(
+      new Map([
+        [recipient, mic],
+        [stranger, sameHandle],
+      ]),
+      stableAgents,
+    ),
+  );
+  expect(
+    view.container.querySelector('[data-mention-name="Mic Canonical"]'),
+  ).not.toBeNull();
+  // Separate step: explicit nostr:npub profile link picks up its late agent
+  // styling while the agent set stays identical.
+  const withLinked = new Map<string, Profile>([
+    [recipient, mic],
+    [stranger, sameHandle],
+    [linked, { name: "Linked Bot", isAgent: true }],
+  ]);
+  view.rerender(drawRich(withLinked, stableAgents));
+  expect(
+    view.container.querySelector(
+      `[data-profile-target="${linkedTarget}"][data-mention-kind="agent"]`,
+    ),
+  ).not.toBeNull();
+  // Isolated agentPubkeys-only change (exact same profiles Map and author
+  // profile references): the row's author becomes a known agent and gains
+  // "View activity".
+  view.rerender(drawRich(withLinked, new Set([stranger, validAuthor])));
+  fireEvent.click(screen.getByRole("button", { name: "More message actions" }));
+  expect(
+    await screen.findByRole("menuitem", { name: "View activity" }),
+  ).toBeVisible();
+  view.unmount();
+
+  // 2. Forwarded snapshot mentionLabels pick up late agent profile styling
+  // with all other props held referentially stable.
+  const forwardRow: ChannelMessage = {
+    ...row,
+    authorId: validAuthor,
+    content: "",
+    mentions: [],
+    forward: {
+      note: "",
+      snapshot: {
+        id: "src-msg",
+        channelId: "src",
+        authorId: validAuthor,
+        authorName: "Source",
+        createdAt: 1,
+        content: "Ping @Quoted",
+        mentionLabels: [{ id: quoted, names: ["Quoted"] }],
+      },
+    },
+  };
+  const emptyAgents = new Set<string>();
+  const drawForward = (profiles: ReadonlyMap<string, Profile>) => (
+    <MessageRow
+      row={forwardRow}
+      profile={authorProfile}
+      participantProfiles={profiles}
+      agentPubkeys={emptyAgents}
+      media={media}
+      onOpenLink={openLink}
+      canOpenLink={canOpenLink}
+      day={false}
+      retry={undefined}
+    />
+  );
+  const forwardView = renderDom(drawForward(new Map()));
+  expect(
+    forwardView.container.querySelector('[data-mention-kind="person"]'),
+  ).not.toBeNull();
+  forwardView.rerender(
+    drawForward(new Map([[quoted, { name: "Quoted", isAgent: true }]])),
+  );
+  expect(
+    forwardView.container.querySelector('[data-mention-kind="agent"]'),
+  ).not.toBeNull();
+  forwardView.unmount();
+});
+
 it("renders exact identity controls only while a target can be opened", () => {
   const author = "a".repeat(64),
     recipient = "b".repeat(64);
@@ -2060,7 +2250,7 @@ it("renders proxy audio attachments with an inline player", () => {
   expect(html).not.toContain("Download file");
 });
 
-it("lets a plugin draw an image it claims, apart from the gallery", () => {
+it("lets a plugin draw an image it claims in the rail, apart from the gallery", () => {
   const card = {
     id: "card",
     title: "Card",
@@ -2103,7 +2293,7 @@ it("lets a plugin draw an image it claims, apart from the gallery", () => {
   expect(html).toContain(
     "card from /api/relay/media?url=https%3A%2F%2Fimage.test%2Fada.png",
   );
-  // The images around it stay pictures, each in its own group.
+  // The images around it stay pictures, above the rail.
   const container = document.createElement("div");
   container.innerHTML = html;
   expect(
@@ -2114,8 +2304,8 @@ it("lets a plugin draw an image it claims, apart from the gallery", () => {
     ),
   ).toEqual([
     "1 image",
-    "card from /api/relay/media?url=https%3A%2F%2Fimage.test%2Fada.png",
     "1 image",
+    "card from /api/relay/media?url=https%3A%2F%2Fimage.test%2Fada.png",
   ]);
 });
 
@@ -2747,9 +2937,8 @@ it("opens a selected message's thread before its action bar renders", () => {
     vi.unstubAllGlobals();
   }
 });
-function messageRow(
-  patch: Partial<import("./MessageRow").MessageRowProps> = {},
-) {
+// The row's host takes more than a plugin's `MessageRowProps`.
+function messageRow(patch: Partial<ComponentProps<typeof MessageRow>> = {}) {
   return (
     <MessageRow
       row={row}
@@ -3215,7 +3404,7 @@ it("forwards replied agents and the stopped request to response accessories", ()
   }
 });
 
-it("stacks onto its author's work shown under it, and is whole again when that work leaves or moves", () => {
+it("stacks onto its author's work shown under it, and is whole again when that work leaves or moves", async () => {
   const subscribe = () => () => {};
   const channels = { channels: [], status: "ready" };
   const noTyping: never[] = [];
@@ -3245,12 +3434,18 @@ it("stacks onto its author's work shown under it, and is whole again when that w
     useEffect(() => {
       show = (...shown) => setWork(shown);
     }, []);
+    // As a row of its own, the work's portrait and name open its agent.
+    const agent = {
+      name: "Mic",
+      pubkey: authorId,
+      canOpenProfile: () => true,
+      openProfile: open,
+    };
     return (
       <>
         {earlier && (
           <AgentResponsePreview
-            name="Mic"
-            pubkey={authorId}
+            {...agent}
             continues={earlier}
             // The group ends with the last work that still shows.
             stackNext={work === "live"}
@@ -3259,7 +3454,7 @@ it("stacks onto its author's work shown under it, and is whole again when that w
           </AgentResponsePreview>
         )}
         {work && (
-          <AgentResponsePreview name="Mic" pubkey={authorId} continues={work}>
+          <AgentResponsePreview {...agent} continues={work}>
             Working
           </AgentResponsePreview>
         )}
@@ -3393,6 +3588,73 @@ it("stacks onto its author's work shown under it, and is whole again when that w
     act(() => show(undefined));
     expect(avatar(message())).toBeInTheDocument();
     expect(avatar(message())).not.toHaveFocus();
+    // A branch summary under the message ends its group: the work is a row
+    // of its own, with its name, and the message no longer stacks onto it.
+    act(() => show("live"));
+    const summarised = messageRow({
+      ...props,
+      branchSummary: <button type="button">View 1 reply</button>,
+    });
+    view.rerender(summarised);
+    expect(message()).not.toHaveAttribute("data-stack-next");
+    expect(work()).not.toHaveAttribute("data-stack-previous");
+    expect(within(work()).getByText("Mic")).toBeVisible();
+    // Without the summary the work joins the message again, and gives up
+    // what named it. Focus on either moves to the group's avatar.
+    for (const named of [
+      () => avatar(work()),
+      () => within(work()).getByRole("button", { name: "Mic" }),
+    ]) {
+      view.rerender(summarised);
+      act(() => named()?.focus());
+      expect(named()).toHaveFocus();
+      view.rerender(messageRow(props));
+      expect(message()).toHaveAttribute("data-stack-next");
+      expect(avatars()).toEqual([avatar(message())]);
+      expect(avatar(message())).toHaveFocus();
+    }
+    // A row that continues its sender's previous one draws no avatar: the
+    // focus goes to its menu.
+    for (const named of [
+      () => avatar(work()),
+      () => within(work()).getByRole("button", { name: "Mic" }),
+    ]) {
+      view.rerender(
+        messageRow({
+          ...props,
+          stackPrevious: true,
+          branchSummary: <button type="button">View 1 reply</button>,
+        }),
+      );
+      act(() => named()?.focus());
+      expect(named()).toHaveFocus();
+      view.rerender(messageRow({ ...props, stackPrevious: true }));
+      expect(avatars()).toEqual([]);
+      expect(
+        within(message()).getByRole("button", {
+          name: "More message actions",
+          hidden: true,
+        }),
+      ).toHaveFocus();
+    }
+    // A hidden page keeps its rows, and work that joins there joins when the
+    // page shows. The focus that was on its name as the page hid went with
+    // the page, so the avatar takes none.
+    const page = (mode: "visible" | "hidden", shown: ReactNode) => (
+      <Activity mode={mode}>{shown}</Activity>
+    );
+    view.rerender(page("visible", summarised));
+    act(() => show("live"));
+    const name = within(work()).getByRole("button", { name: "Mic" });
+    act(() => name.focus());
+    view.rerender(page("hidden", summarised));
+    // A browser takes the focus from a control that is no longer displayed.
+    await act(async () => name.blur());
+    view.rerender(page("hidden", messageRow(props)));
+    view.rerender(page("visible", messageRow(props)));
+    expect(message()).toHaveAttribute("data-stack-next");
+    expect(avatars()).toEqual([avatar(message())]);
+    expect(document.body).toHaveFocus();
   } finally {
     view.unmount();
     if (showPopover) HTMLElement.prototype.showPopover = showPopover;
@@ -3900,7 +4162,6 @@ it("puts photos first, then files, and link cards last", () => {
     pluginId: "frames",
     revision: "1",
     matches: (url: string) => url.startsWith("https://frames.example/"),
-    rail: true,
     component: () => <span>Frame card</span>,
   };
   const html = renderToStaticMarkup(
@@ -3955,7 +4216,6 @@ it("draws a plugin's large file card in the large rail, ahead of large link card
     pluginId: id,
     revision: "1",
     matches,
-    rail: true,
     sizes,
     component: ({ size }: { size?: string }) => (
       <span>
@@ -4014,6 +4274,78 @@ it("draws a plugin's large file card in the large rail, ahead of large link card
   ).toBe("skim small");
 });
 
+it("draws an image a renderer claims as a rail card, whether or not it sets rail, and any other image in the attachment list", () => {
+  const renderer = (
+    id: string,
+    matches: (attachment: Attachment) => boolean,
+    rail: boolean,
+  ) => ({
+    id,
+    title: id,
+    key: id,
+    pluginId: id,
+    revision: "1",
+    matches,
+    ...(rail ? { rail: true, sizes: () => ({ large: { aspect: 1.6 } }) } : {}),
+    component: ({ size }: { size?: string }) => (
+      <span>
+        {id} {size}
+      </span>
+    ),
+  });
+  const entries = [
+    renderer("card", ({ name }) => !!name?.endsWith(".agent.png"), true),
+    renderer("plain", ({ name }) => !!name?.endsWith(".wide.png"), false),
+  ];
+  const html = renderToStaticMarkup(
+    <MessageRow
+      row={{
+        ...row,
+        content: "Here",
+        attachments: [
+          {
+            kind: "image",
+            url: "https://image.test/a.png",
+            name: "a.agent.png",
+          },
+          {
+            kind: "image",
+            url: "https://image.test/b.png",
+            name: "b.wide.png",
+          },
+          { kind: "image", url: "https://image.test/c.png", name: "c.png" },
+        ],
+      }}
+      extensions={
+        {
+          linkPreviews: { snapshot: () => [], subscribe: () => () => {} },
+          attachments: { snapshot: () => entries, subscribe: () => () => {} },
+          inline: { snapshot: () => [], subscribe: () => () => {} },
+          links: { snapshot: () => [], subscribe: () => () => {} },
+        } as never
+      }
+      profile={undefined}
+      media={(url) => url}
+      onOpenLink={() => false}
+      onOpenMediaReview={() => {}}
+      day={false}
+      retry={undefined}
+    />,
+  );
+  const document = new DOMParser().parseFromString(html, "text/html");
+  expect(
+    document.querySelector('[aria-label="Large attachments"]')?.textContent,
+  ).toBe("card large");
+  expect(
+    document.querySelector('[aria-label="Attachments"]')?.textContent,
+  ).toBe("plain small");
+  const list = document.querySelector(
+    'div[data-message-attachments="true"]:not([role])',
+  );
+  expect(list?.textContent).not.toContain("plain");
+  expect(list?.querySelectorAll("img")).toHaveLength(1);
+});
+
 it("reveals message actions over a captionless message's only card when it draws large, and names the empty small rail for it", async () => {
   vi.stubGlobal(
     "ResizeObserver",
@@ -4037,7 +4369,6 @@ it("reveals message actions over a captionless message's only card when it draws
     pluginId: "reader",
     revision: "1",
     matches: () => true,
-    rail: true,
     sizes: () => ({ large: { aspect: 1 } }),
     component: ({ size }: { size?: string }) => <span>reader {size}</span>,
   };
@@ -5515,6 +5846,25 @@ it("identifies the author on each activity summary in a message group", () => {
   }
 });
 
+it("shows a branch summary with a quiet line", () => {
+  try {
+    renderDom(
+      <MessageRow
+        row={{ ...row, audience: "agents" }}
+        profile={{ name: "Activity author" }}
+        media={() => undefined}
+        onOpenLink={() => false}
+        day={false}
+        retry={undefined}
+        branchSummary={<button type="button">View 1 reply</button>}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "View 1 reply" })).toBeVisible();
+  } finally {
+    cleanup();
+  }
+});
+
 it.each([280, 281])(
   "caps activity previews at 280 characters (%s input)",
   (length) => {
@@ -5900,8 +6250,60 @@ it("offers the viewer's own message the activity of each agent it names", async 
     );
     cleanup();
 
-    // A one-to-one DM wakes its agent without a mention.
-    render([], viewer, { channelType: "dm", members: [viewer, first] });
+    // A one-to-one DM wakes its agent without a mention, including when the
+    // peer's agent profile arrives after the viewer's message rendered and
+    // the host supplies session without explicit references.
+    const dmList = {
+      channels: [
+        { id: row.channelId, channelType: "dm", members: [viewer, first] },
+      ],
+      status: "ready",
+    };
+    const dmSession = {
+      channels: { list: () => dmList, subscribeList: () => () => {} },
+      unread: {
+        subscribe: () => () => {},
+        snapshot: () => undefined,
+        subscribeSync: () => () => {},
+        following: () => false,
+      },
+    } as unknown as RelaySession;
+    const dmRow = { ...row, id: "prompt", authorId: viewer, mentions: [] };
+    const dmMedia = () => undefined;
+    const dmCanOpen = () => true;
+    const dmAgents = new Set<string>();
+    const dmView = renderDom(
+      <MessageRow
+        row={dmRow}
+        profile={undefined}
+        viewer={viewer}
+        agentPubkeys={dmAgents}
+        participantProfiles={new Map()}
+        session={dmSession}
+        media={dmMedia}
+        onOpenLink={open}
+        canOpenLink={dmCanOpen}
+        day={false}
+        retry={undefined}
+      />,
+    );
+    dmView.rerender(
+      <MessageRow
+        row={dmRow}
+        profile={undefined}
+        viewer={viewer}
+        agentPubkeys={dmAgents}
+        participantProfiles={
+          new Map([[first, { name: "Carl", isAgent: true }]])
+        }
+        session={dmSession}
+        media={dmMedia}
+        onOpenLink={open}
+        canOpenLink={dmCanOpen}
+        day={false}
+        retry={undefined}
+      />,
+    );
     await menu();
     expect(activityItems()).toEqual(["View Carl’s activity"]);
     cleanup();

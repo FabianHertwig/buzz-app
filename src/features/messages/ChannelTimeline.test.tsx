@@ -1,7 +1,6 @@
 import { Button } from "../../shared/design-system/ui/Button";
 import { afterEach, expect, it, vi } from "vitest";
 import type { ReactElement } from "react";
-import { Virtualizer } from "virtua";
 import { ChannelTimeline } from "./ChannelTimeline";
 import { JumpToLatestButton } from "./JumpToLatestButton";
 import { createAgentLibrary } from "../agents/library";
@@ -375,13 +374,20 @@ function setup({
       },
       getBoundingClientRect: () => ({ height: 0 }),
     };
-    const virtualizer = section.props.children.find(
-      (child) =>
-        !!child &&
-        typeof child === "object" &&
-        "type" in child &&
-        child.type === Virtualizer,
-    ) as ReactElement<{ ref: { current: unknown } }>;
+    const findVirtualizer = () =>
+      section.props.children.find(
+        (child) =>
+          !!child &&
+          typeof child === "object" &&
+          "props" in child &&
+          !!child.props &&
+          typeof child.props === "object" &&
+          "keepMounted" in child.props &&
+          "scrollRef" in child.props,
+      );
+    const virtualizer = findVirtualizer() as ReactElement<{
+      ref: { current: unknown };
+    }>;
     if (virtualizer) virtualizer.props.ref.current = handle;
     for (const effect of hooks.pending.splice(0)) effect();
     if (runFrames) flush();
@@ -409,8 +415,11 @@ function setup({
         (child) =>
           !!child &&
           typeof child === "object" &&
-          "type" in child &&
-          child.type === Virtualizer,
+          "props" in child &&
+          !!child.props &&
+          typeof child.props === "object" &&
+          "keepMounted" in child.props &&
+          "scrollRef" in child.props,
       ) as ReactElement<{ keepMounted: number[] }>;
       return virtualizer.props.keepMounted;
     },
