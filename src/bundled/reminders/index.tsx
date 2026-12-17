@@ -79,7 +79,7 @@ export function suggestsIn(session: RelaySession, channelId: string) {
 }
 
 /** Like Reply and Report: a message the relay never stored has nothing to
- * come back to, so it gets no reminder. */
+ * come back to, so it cannot be saved or reminded about. */
 const stored = (message: Pick<ChannelMessage, "delivery">) =>
   !message.delivery || ["accepted", "seen"].includes(message.delivery);
 
@@ -360,20 +360,22 @@ export const apply: PluginModule["apply"] = (ctx) => {
       reminders?.snapshot ?? noState,
     );
     const saved = savedForMessages(state).get(message.id);
-    if (!saved) return null;
+    if (!saved || !stored(message)) return null;
     const at = pendingMessageDue(state).get(message.id);
-    // No alarm where Remind me isn't offered: the message stays only saved.
-    const dated =
-      stored(message) && saved.some((item) => item.notBefore !== undefined);
+    const dated = saved.some((item) => item.notBefore !== undefined);
     const label = dated
       ? at !== undefined && isDisplayable(at)
         ? `Reminder set for ${formatDue(at)}`
         : "Reminder set"
       : "Saved";
     const Icon = dated ? AlarmIcon : BookmarkFilledIcon;
-    // Labelled only: a title would repeat the label as its description.
     return (
-      <span className={styles.marker} role="img" aria-label={label}>
+      <span
+        className={styles.marker}
+        role="img"
+        aria-label={label}
+        title={label}
+      >
         <Icon size={14} aria-hidden="true" />
       </span>
     );
@@ -418,7 +420,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
       ) : (
         <BookmarkIcon size={16} aria-hidden="true" />
       ),
-    matches: (_message, session) => !!session.reminders,
+    matches: (message, session) => !!session.reminders && stored(message),
     pressed: isSaved,
     subscribe: subscribeSaved,
     component: SaveAction,

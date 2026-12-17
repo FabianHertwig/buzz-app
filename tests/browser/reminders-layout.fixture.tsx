@@ -1,3 +1,8 @@
+import { MessageRow } from "../../src/features/messages/MessageRow";
+import { createRelaySession } from "../../src/features/relay/session";
+import { eventDto } from "../../src/features/relay/events";
+import { keypair, signed } from "../../src/features/relay/testing";
+import type { MessageAction } from "../../src/features/conversation/contracts";
 import { apply as applyReminders } from "../../src/bundled/reminders";
 import { PageNavigation } from "../../src/app/shell/PageNavigation";
 import type { Page, RegisteredPage } from "../../src/features/pages/service";
@@ -203,7 +208,8 @@ const relay = {
 // Capture the real plugin's contribution. Effects are not started: this fixture
 // controls the relay boundary and has no notification or background-timer work.
 const pages: RegisteredPage[] = [];
-if (dock) {
+const actions: MessageAction[] = [];
+if (dock || params.has("marks")) {
   applyReminders({
     relay,
     pages: {
@@ -217,7 +223,11 @@ if (dock) {
       },
     },
     notifications: { register: () => ({ submit: async () => {} }) },
-    conversation: { registerMessageAction() {} },
+    conversation: {
+      registerMessageAction(action: MessageAction) {
+        actions.push(action);
+      },
+    },
     // No decisions provider here, so new saves stay unlabeled.
     inject() {},
     effect() {},
@@ -357,6 +367,83 @@ function Preview() {
     </div>
   );
 }
+function MessageMarksPreview() {
+  const [owner] = useState(() => {
+    const owner = createRelaySession(null);
+    const relay = keypair();
+    const pins = signed(relay, {
+      kind: 30623,
+      tags: [
+        ["d", "c"],
+        ["h", "c"],
+        ["e", target("b").eventId],
+      ],
+      content: "",
+    });
+    return {
+      ...owner.session,
+      viewer: "f".repeat(64),
+      reminders,
+      relayAuthor: relay.pubkey,
+      workflowAuthority: relay.pubkey,
+      read: async () => [eventDto(pins)],
+    };
+  });
+  const none: never[] = [];
+  const registered = actions.map((action) => ({
+    ...action,
+    key: `buzz.reminders/${action.id}`,
+    pluginId: "buzz.reminders",
+    revision: "fixture",
+  }));
+  return (
+    <main style={{ width }}>
+      {["b", "c", "d"].map((id) => (
+        <section key={id} aria-label={`Message ${id}`}>
+          <MessageRow
+            row={
+              {
+                id: target(id).eventId,
+                channelId: "c",
+                authorId: params.has("own") ? owner.viewer : viewer,
+                content: "Follow up on the release checklist",
+                createdAt: now,
+                replyCount: 0,
+                mentions: [],
+                participants: [],
+                attachments: [],
+                reactions: [],
+              } as ChannelMessage
+            }
+            session={owner}
+            layout="continuation"
+            profile={undefined}
+            media={() => undefined}
+            onOpenLink={() => false}
+            day={false}
+            retry={undefined}
+            extensions={{
+              tools: { snapshot: () => none, subscribe: () => () => {} },
+              inline: { snapshot: () => none, subscribe: () => () => {} },
+              actions: {
+                snapshot: () => registered,
+                subscribe: () => () => {},
+              },
+            }}
+          />
+        </section>
+      ))}
+    </main>
+  );
+}
 createRoot(root).render(
-  <ToastProvider>{dock ? <DockPreview /> : <Preview />}</ToastProvider>,
+  <ToastProvider>
+    {params.has("marks") ? (
+      <MessageMarksPreview />
+    ) : dock ? (
+      <DockPreview />
+    ) : (
+      <Preview />
+    )}
+  </ToastProvider>,
 );

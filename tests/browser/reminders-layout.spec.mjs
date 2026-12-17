@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { watchPageErrors } from "./page-errors.mjs";
 
+test.use({ video: "on" });
+
 let server;
 let directory;
 let url;
@@ -74,3 +76,46 @@ test("Space and Enter mark a due item done, move focus to the next row, and upda
   ).toHaveCount(5);
   expect(errors).toEqual([]);
 });
+
+// These captions are hidden by CSS in empty grouped rows; jsdom cannot
+// exercise that contract or the pin and reminder's shared line.
+for (const theme of ["light", "dark"]) {
+  test(`grouped message marks share a caption and empty captions collapse (${theme})`, async ({
+    page,
+  }) => {
+    const { errors } = watchPageErrors(page);
+    for (const width of [360, 900]) {
+      for (const own of [false, true]) {
+        await page.goto(
+          `${url}?marks&theme=${theme}&width=${width}${own ? "&own" : ""}`,
+        );
+        const pinned = page.getByRole("region", { name: "Message b" });
+        const pin = pinned.getByRole("img", { name: "Pinned", exact: true });
+        const alarm = pinned.getByRole("img", { name: /^Reminder set for/ });
+        await expect(pin).toBeVisible();
+        await expect(alarm).toBeVisible();
+        // Both marks must fit on the same caption, not two stacked lines.
+        const pinBox = await pin.boundingBox();
+        const alarmBox = await alarm.boundingBox();
+        expect(Math.abs(pinBox.y - alarmBox.y)).toBeLessThan(3);
+        await expect(alarm).toHaveAttribute(
+          "title",
+          await alarm.getAttribute("aria-label"),
+        );
+        const unmarked = page.getByRole("region", { name: "Message d" });
+        await expect(unmarked.locator('[class*="marks"]')).toBeHidden();
+        await expect(
+          unmarked.getByText("Follow up on the release checklist", {
+            exact: true,
+          }),
+        ).toBeVisible();
+        await page.screenshot({
+          path: test
+            .info()
+            .outputPath(`marks-${width}-${own ? "own" : "received"}.png`),
+        });
+      }
+    }
+    expect(errors).toEqual([]);
+  });
+}

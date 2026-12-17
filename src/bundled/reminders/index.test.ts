@@ -150,26 +150,31 @@ it.each([
   ["sending", false],
   ["unknown", false],
   ["failed", false],
-] as const)("offers Remind me on a %s message: %s", (delivery, offered) => {
-  const { actions } = mount();
-  const action = actions.mock.calls
-    .map(([value]) => value as MessageAction)
-    .find((value) => value.id === "remind-me");
-  if (!action) throw new Error("Remind me action is not registered");
-  const message = { id: "m", ...(delivery ? { delivery } : {}) };
-  expect(
-    action.matches(
-      message as ChannelMessage,
-      {
-        reminders: session(Promise.resolve([])).capability,
-      } as unknown as RelaySession,
-    ),
-  ).toBe(offered);
-  // Without the reminder store there is nothing to offer, delivered or not.
-  expect(action.matches(message as ChannelMessage, {} as RelaySession)).toBe(
-    false,
-  );
-});
+] as const)(
+  "offers Save and Remind me on a %s message: %s",
+  (delivery, offered) => {
+    const { actions } = mount();
+    for (const id of ["save", "remind-me"]) {
+      const action = actions.mock.calls
+        .map(([value]) => value as MessageAction)
+        .find((value) => value.id === id);
+      if (!action) throw new Error(`${id} action is not registered`);
+      const message = { id: "m", ...(delivery ? { delivery } : {}) };
+      expect(
+        action.matches(
+          message as ChannelMessage,
+          {
+            reminders: session(Promise.resolve([])).capability,
+          } as unknown as RelaySession,
+        ),
+      ).toBe(offered);
+      // Without the reminder store there is nothing to offer, delivered or not.
+      expect(
+        action.matches(message as ChannelMessage, {} as RelaySession),
+      ).toBe(false);
+    }
+  },
+);
 
 it("labels a message's mark with its earliest pending due time", () => {
   const { actions } = mount();
@@ -212,8 +217,8 @@ it("labels a message's mark with its earliest pending due time", () => {
     reminder("sooner", "pending", 2_000_000_000),
   ]);
   expect(marked).toContain(`aria-label="${label}"`);
-  // Announced once: a title or hint would repeat the label as a description.
-  expect(marked).not.toMatch(/title=|tooltip-trigger/);
+  // Sighted pointer users can discover the same due time.
+  expect(marked).toContain(`title="${label}"`);
   // A due time Date cannot show still marks the message.
   expect(markup([reminder("far", "pending", 8_640_000_000_001)])).toContain(
     'aria-label="Reminder set"',
@@ -222,13 +227,14 @@ it("labels a message's mark with its earliest pending due time", () => {
     'aria-label="Saved"',
   );
   expect(markup([reminder("done", "done", 2_000_000_000)])).toBe("");
-  // The alarm follows Remind me's delivery gate; the save itself still shows.
+  // Even an existing save is not marked on an undelivered message.
   const dated = [reminder("sooner", "pending", 2_000_000_000)];
   for (const delivery of ["accepted", "seen"] as const) {
     expect(markup(dated, delivery)).toContain(`aria-label="${label}"`);
   }
   for (const delivery of ["sending", "unknown", "failed"] as const) {
-    expect(markup(dated, delivery)).toContain('aria-label="Saved"');
+    expect(markup(dated, delivery)).toBe("");
+    expect(markup([reminder("undated", "pending")], delivery)).toBe("");
   }
 });
 

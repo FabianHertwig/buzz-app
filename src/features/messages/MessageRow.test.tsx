@@ -3,7 +3,6 @@ import {
   createLocalAgentActivity,
   REPLY_CORRELATION_MS,
 } from "../agents/local-activity";
-import { readFileSync } from "node:fs";
 import {
   Activity,
   Profiler,
@@ -4873,16 +4872,13 @@ it("shows a plugin mark on a grouped message, once, outside its hidden byline", 
     expect(mark().closest(".sr-only")).toBeNull();
     expect(mark().parentElement?.querySelector("time")).not.toBeNull();
     cleanup();
-    // A marker with nothing to show leaves an empty line, which collapses.
-    // jsdom applies no CSS, so the stylesheet's rule is read directly.
+    // Empty contributions leave no content; real-engine coverage in
+    // reminders-layout.spec.mjs verifies that the caption collapses.
     marked = false;
     const { container } = renderDom(
       <MessageRow {...props} layout="continuation" />,
     );
     expect(container.querySelector(`.${styles.marks}`)).toBeEmptyDOMElement();
-    expect(
-      readFileSync("src/features/messages/Messages.module.css", "utf8"),
-    ).toMatch(/\.marks:empty\s*\{\s*display:\s*none;\s*\}/);
   } finally {
     cleanup();
   }

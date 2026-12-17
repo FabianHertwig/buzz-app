@@ -874,9 +874,11 @@ Saved is a bundled plugin, off by default in new profiles. Turn it on in **Setti
 Manage plugins**, then open **Saved** from the sidebar's **Plugins** card.
 
 Hover a message and choose the bookmark, or right-click it and choose
-**Save**, to keep it in **Saved**. Choose the bookmark again to remove it. **⋯ → Remind me** on a sent message saves it with a due time, which notifies you when
-it arrives. A confirmation names the due time, and the message shows an alarm mark
-while its reminder is pending. **⋯ → Save and mark unread** also leaves it unread. Saved lists items under **Due now** and **Later**, and filters them
+**Save**, to keep it in **Saved**. Save and Remind me are available only after the
+message is sent. Choose the bookmark again to remove it. **⋯ → Remind me** saves it
+with a due time, which notifies you when it arrives. A confirmation names the due
+time, and the message shows an alarm mark while its reminder is pending. Hover the
+mark to see the due time. **⋯ → Save and mark unread** also leaves it unread. Saved lists items under **Due now** and **Later**, and filters them
 by label (**To-do**, **Follow up** or **Keep**) or shows **Completed** ones. Saving a completed message again moves it back out of Completed with its label. In a
 private chat with just you and one of your agents running in this app, you can
 also ask the agent to save a note, or a message you can both read, with an

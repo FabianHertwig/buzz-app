@@ -2039,17 +2039,13 @@ function MessageRowContent({
                 )}
                 {!stackPrevious && markers}
               </div>
-              {stackPrevious &&
-                session?.relayAuthor &&
-                !row.membership &&
-                !row.huddle && (
-                  <PinnedLineMark session={session} row={row} continuation />
-                )}
-              {/* A continuation's byline is hidden, so its marks get their own
-                line; like that byline, a copy leaves them out. A marker may
-                render nothing, so the line collapses while empty. */}
-              {stackPrevious && markers && (
+              {/* A continuation's byline is hidden, so its pin and plugin
+                marks share one caption. Empty contributions leave no line. */}
+              {stackPrevious && session && (
                 <div className={`${styles.byline} ${styles.marks} select-none`}>
+                  {session.relayAuthor && !row.membership && !row.huddle && (
+                    <PinnedLineMark session={session} row={row} />
+                  )}
                   {markers}
                 </div>
               )}
@@ -3282,11 +3278,9 @@ function useThreadAgents(
 function PinnedLineMark({
   session,
   row,
-  continuation,
 }: {
   session: RelaySession;
   row: ChannelMessage;
-  continuation?: boolean;
 }) {
   const openPinned = useContext(OpenPinnedMessagesContext);
   const pins = usePinnedMessages(session, row.channelId);
@@ -3317,5 +3311,5 @@ function PinnedLineMark({
         <PinIcon size={12} aria-hidden="true" />
       </span>
     );
-  return continuation ? <div className={styles.byline}>{mark}</div> : mark;
+  return mark;
 }
