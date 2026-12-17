@@ -6553,6 +6553,54 @@ it.each(["mention", "watch"] as const)(
   },
 );
 
+it.each([true, false])(
+  "targets controls for a prior harness's quiet request (routing: %s)",
+  async (invocationRouting) => {
+    const root = "a".repeat(64);
+    const parent = "b".repeat(64);
+    const target = { channelId: channel, root, replyBranch: parent };
+    const expected = invocationRouting
+      ? { channelId: channel, root: parent, isolated: true }
+      : { channelId: channel, root };
+    const run = vi.fn(async () => {});
+    const controls = {
+      scope: () =>
+        invocationRouting ? ("community" as const) : ("thread" as const),
+      state: (_agent: unknown, place: unknown) => {
+        expect(place).toEqual(expected);
+        return "idle" as const;
+      },
+      run,
+    };
+    const { service, storage } = await setup({
+      invocationRouting,
+      sessionControls: controls,
+    });
+    await storage.set(
+      "buzz.agents.session-admission.v1:" +
+        JSON.stringify([
+          "route-conversation",
+          bot,
+          "example/previous",
+          channel,
+          parent,
+        ]),
+      JSON.stringify({ root, parent, quiet: true }),
+    );
+    await service.create({ type: "example/echo", name: "Echo" });
+    await vi.waitFor(() =>
+      expect(service.sessionState(bot, target)).toBe("idle"),
+    );
+    await service.session(bot, target, "new");
+    expect(run).toHaveBeenCalledWith(
+      expect.anything(),
+      expected,
+      "new",
+      undefined,
+    );
+  },
+);
+
 it("keeps New and compaction checks on the saved quiet branch", async () => {
   const author = keypair();
   const discussion = message(author, channel, "Main", 1);
@@ -6612,6 +6660,7 @@ it("keeps New and compaction checks on the saved quiet branch", async () => {
   let compacting = true;
   const { service, storage } = await setup({
     sessionAdmission: true,
+    invocationRouting: true,
     sessionControls: {
       state: (_, place) =>
         place.root === parent || !compacting ? "idle" : "compacting",

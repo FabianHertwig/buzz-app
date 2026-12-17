@@ -5422,18 +5422,36 @@ export class AgentsService extends Service implements Agents {
     if (match?.mentions !== "quiet") return undefined;
     return Object.freeze(match.hint ? { hint: match.hint } : {});
   }
+  private controlPlace(
+    agent: Agent,
+    type: RegisteredAgentType,
+    place: SessionPlace,
+  ) {
+    if (!type.invocationRouting) return this.sessionPlace(agent, type, place);
+    const source = this.sessionAdmissions.controlSource(
+      agent.key,
+      agent.type,
+      place,
+      place.replyBranch,
+      agent.owner,
+    );
+    // A verified opener can predate this harness's first route receipt.
+    return (
+      source &&
+      this.sessionPlace(agent, type, source, source.root !== place.root)
+    );
+  }
   private sessionPlace(
     agent: Agent,
     type: RegisteredAgentType,
     source: SessionPlace,
+    routedBranch = false,
   ): SessionPlace {
     const summary = this.channelOf(agent, { tags: [["h", source.channelId]] });
     const scope = type.sessionControls?.scope(agent);
-    const isolated = this.sessionAdmissions.routed(
-      agent.key,
-      agent.type,
-      source,
-    );
+    const isolated =
+      routedBranch ||
+      this.sessionAdmissions.routed(agent.key, agent.type, source);
     const whole =
       summary?.channelType === "solo" ||
       summary?.channelType === "dm" ||
@@ -5459,20 +5477,9 @@ export class AgentsService extends Service implements Agents {
       runnersOf(this).transitioning(key)
     )
       return "unavailable";
-    const source = this.sessionAdmissions.controlSource(
-      key,
-      agent.type,
-      place,
-      place.replyBranch,
-      agent.owner,
-    );
-    if (!source) return "unavailable";
-    return (
-      type?.sessionControls?.state(
-        agent,
-        this.sessionPlace(agent, type, source),
-      ) ?? "unavailable"
-    );
+    if (!type?.sessionControls) return "unavailable";
+    const actual = this.controlPlace(agent, type, place);
+    return actual ? type.sessionControls.state(agent, actual) : "unavailable";
   }
   async session(
     key: AgentKey,
@@ -5495,15 +5502,8 @@ export class AgentsService extends Service implements Agents {
       const current = shown();
       if (current?.type !== agent.type || !this.types().includes(type))
         throw new Error("The agent's harness changed. Try again.");
-      const source = this.sessionAdmissions.controlSource(
-        key,
-        current.type,
-        place,
-        place.replyBranch,
-        current.owner,
-      );
-      if (!source) throw new Error("The reply target is unavailable.");
-      const actual = this.sessionPlace(current, type, source);
+      const actual = this.controlPlace(current, type, place);
+      if (!actual) throw new Error("The reply target is unavailable.");
       await type.sessionControls?.run(
         current,
         actual,
