@@ -559,8 +559,9 @@ details:not([open]) > summary .sectionChevron {
 .timelinePlaceholder {
   flex: 1;
 }
-/* The loading placeholders fill the timeline's slot edge to edge: they bring
-   the timeline's own side insets, so they sit where its rows will. */
+/* The slot the loading placeholders fill, edge to edge: their waiting area
+   (.timelineWaiting in Messages.module.css) brings the timeline's own side
+   insets, so they sit where its rows will. */
 .timelineLoading {
   display: flex;
   flex-direction: column;

@@ -1,16 +1,31 @@
-/* Centered in the timeline's measure, as the history's list is. The rows are
-   real message rows (Messages.module.css) in block flow, as in that list, so
-   their width, avatar column and avatar gap follow the loaded rows at every
-   density. Where the reader sets no measure, list and rows fill it. They are
-   not messages, so they take no pointer and never show a row's hover. */
+/* Centered in the reader's measure; where the reader sets none, they fill it. */
 .messages {
   width: min(100%, var(--timeline-measure));
   margin-inline: auto;
   overflow: hidden;
+}
+/* Outside a timeline the placeholders keep their own rows: such a reader, as
+   the media review's comments, lays its rows out its own way. */
+.messages:not(.timeline) {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+.row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+/* Standing in for a timeline, the rows are its own message rows
+   (Messages.module.css) in block flow, as in the history's list, so their
+   width, avatar column, avatar gap and block padding follow the loaded rows
+   at every density. They are not messages, so they take no pointer and never
+   show a row's hover. */
+.timeline {
   pointer-events: none;
 }
 /* With a row's own block padding, the space between message groups. */
-.messages > * + * {
+.timeline > * + * {
   margin-block-start: var(--space-2);
 }
 .body {

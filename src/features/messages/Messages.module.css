@@ -1493,7 +1493,7 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
 /* Standing in for a timeline, the waiting area takes its frame, so the
    placeholders sit where the rows will. It never scrolls; hidden overflow
    makes it reserve the frame's scrollbar gutter as the history does. */
-.timelineLoading {
+.timelineWaiting {
   composes: timelineFrame;
   overflow: hidden;
 }
