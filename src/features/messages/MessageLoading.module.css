@@ -1,7 +1,5 @@
-/* Centered in the reader's measure; where the reader sets none, they fill it. */
+/* Fills its reader. In a timeline the rows take the measure themselves. */
 .messages {
-  width: min(100%, var(--timeline-measure));
-  margin-inline: auto;
   overflow: hidden;
 }
 /* Outside a timeline the placeholders keep their own rows: such a reader, as
