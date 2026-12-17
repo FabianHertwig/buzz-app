@@ -83,7 +83,7 @@ async fn execute(
     let request = if let Request::Ingest { event, revision } = request {
         let expected = viewer.clone();
         identity
-            .with_conversations(move |conversations, current, _| {
+            .with_conversations(move |conversations, current| {
                 if current != expected {
                     return Err("Archive viewer changed".into());
                 }
@@ -169,7 +169,7 @@ async fn execute(
             if read_only && identity.viewer().await? != viewer { return Err("Archive viewer changed".into()); }
             Ok(value)
         }
-        Reply::Page { rows, agents, revision } => identity.with_conversations(move |conversations, current, _| {
+        Reply::Page { rows, agents, revision } => identity.with_conversations(move |conversations, current| {
             // Recheck after the database wait, before decrypting for the renderer.
             if current != viewer { return Err("Archive viewer changed".into()); }
             let cursor = if rows.len() == 100 { rows.last().map(|row| row.0) } else { None };

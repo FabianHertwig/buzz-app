@@ -32,10 +32,7 @@ const AMBIGUOUS: &str = "More than one saved identity matches in secure storage,
 const MAX_CONVERSATION_KEYS: usize = 256;
 
 // Callers enforce their encoded-payload budget before reaching this helper.
-pub(crate) fn decrypt_with_conversation(
-    conversation: &nip44::v2::ConversationKey,
-    content: &str,
-) -> Result<String> {
+pub(crate) fn decrypt_with_conversation(conversation: &[u8; 32], content: &str) -> Result<String> {
     if content.is_empty() || content.starts_with('#') {
         return Err("Invalid encrypted record".into());
     }
@@ -46,19 +43,18 @@ pub(crate) fn decrypt_with_conversation(
     if payload.first() != Some(&2) {
         return Err("Invalid encrypted record".into());
     }
-    let bytes = nip44::v2::decrypt_to_bytes(conversation, &payload)
+    let conversation = nip44::v2::ConversationKey::new(*conversation);
+    let bytes = nip44::v2::decrypt_to_bytes(&conversation, &payload)
         .map_err(|_| "Invalid encrypted record")?;
     String::from_utf8(bytes).map_err(|_| "Invalid encrypted record".into())
 }
 
-fn encrypt_with_conversation(
-    conversation: &nip44::v2::ConversationKey,
-    plaintext: &str,
-) -> Result<String> {
+fn encrypt_with_conversation(conversation: &[u8; 32], plaintext: &str) -> Result<String> {
     let mut nonce = Zeroizing::new([0u8; 32]);
     getrandom::fill(nonce.as_mut()).map_err(|_| "Could not encrypt record")?;
+    let conversation = nip44::v2::ConversationKey::new(*conversation);
     let payload =
-        nip44::v2::encrypt_to_bytes_with_nonce(conversation, plaintext.as_bytes(), *nonce)
+        nip44::v2::encrypt_to_bytes_with_nonce(&conversation, plaintext.as_bytes(), *nonce)
             .map_err(|_| "Could not encrypt record")?;
     Ok(STANDARD.encode(payload))
 }
@@ -1123,7 +1119,7 @@ struct ConversationCache {
     generation: u64,
     viewer: String,
     clock: u64,
-    entries: HashMap<String, (Arc<nip44::v2::ConversationKey>, u64)>,
+    entries: HashMap<String, (Arc<Zeroizing<[u8; 32]>>, u64)>,
 }
 
 impl ConversationCache {
@@ -1139,7 +1135,7 @@ impl ConversationCache {
         generation: u64,
         viewer: &str,
         peer: &str,
-    ) -> Option<Arc<nip44::v2::ConversationKey>> {
+    ) -> Option<Arc<Zeroizing<[u8; 32]>>> {
         if self.generation != generation || self.viewer != viewer {
             return None;
         }
@@ -1154,7 +1150,7 @@ impl ConversationCache {
         generation: u64,
         viewer: &str,
         peer: String,
-        conversation: Arc<nip44::v2::ConversationKey>,
+        conversation: Arc<Zeroizing<[u8; 32]>>,
     ) {
         if self.generation != generation || self.viewer != viewer {
             self.clear(generation);
@@ -1423,7 +1419,7 @@ impl IdentityHost {
         viewer: &str,
         generation: u64,
         peer: &str,
-    ) -> Result<Arc<nip44::v2::ConversationKey>> {
+    ) -> Result<Arc<Zeroizing<[u8; 32]>>> {
         if !self.is_generation_current(generation) {
             return Err(SIGNING_OUT.into());
         }
@@ -1437,10 +1433,11 @@ impl IdentityHost {
         }
         let secret = NostrSecretKey::from_slice(key.0.as_ref()).map_err(|_| INVALID)?;
         let peer_public = NostrPublicKey::from_hex(peer).map_err(|_| "Invalid peer public key")?;
-        let derived = Arc::new(
-            nip44::v2::ConversationKey::derive(&secret, &peer_public)
-                .map_err(|_| "Could not derive conversation key")?,
-        );
+        let derived_key = nip44::v2::ConversationKey::derive(&secret, &peer_public)
+            .map_err(|_| "Could not derive conversation key")?;
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        bytes.copy_from_slice(derived_key.as_bytes());
+        let derived = Arc::new(bytes);
         let admission = self.1.read().map_err(|_| "Identity is unavailable")?;
         if admission.preparing
             || admission.generation != generation
@@ -1653,28 +1650,9 @@ impl IdentityHost {
         .map_err(|_| "Identity operation could not complete")?
     }
 
-    pub(crate) async fn with_conversation_key<T: Send + 'static>(
-        &self,
-        peer: String,
-        action: impl FnOnce(&nip44::v2::ConversationKey, &str, u64) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let (key, viewer, generation) = self.key_snapshot().await?;
-        let host = self.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let conversation = host.conversation_key_for(&key, &viewer, generation, &peer)?;
-            let result = action(&conversation, &viewer, generation);
-            if !host.is_generation_current(generation) {
-                return Err(SIGNING_OUT.into());
-            }
-            result
-        })
-        .await
-        .map_err(|_| "Identity operation could not complete")?
-    }
-
     pub(crate) async fn with_conversations<T: Send + 'static>(
         &self,
-        action: impl FnOnce(&ConversationResolver, &str, u64) -> Result<T> + Send + 'static,
+        action: impl FnOnce(&ConversationResolver, &str) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (key, viewer, generation) = self.key_snapshot().await?;
         let host = self.clone();
@@ -1688,7 +1666,7 @@ impl IdentityHost {
                 viewer: viewer.clone(),
                 generation,
             };
-            let result = action(&resolver, &viewer, generation);
+            let result = action(&resolver, &viewer);
             if !host.is_generation_current(generation) {
                 return Err(SIGNING_OUT.into());
             }
@@ -2016,7 +1994,7 @@ pub(crate) struct ConversationResolver {
 }
 
 impl ConversationResolver {
-    pub(crate) fn conversation_key(&self, peer: &str) -> Result<Arc<nip44::v2::ConversationKey>> {
+    pub(crate) fn conversation_key(&self, peer: &str) -> Result<Arc<Zeroizing<[u8; 32]>>> {
         self.host
             .conversation_key_for(&self.key, &self.viewer, self.generation, peer)
     }

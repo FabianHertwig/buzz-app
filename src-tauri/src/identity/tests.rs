@@ -1084,12 +1084,24 @@ async fn sign_out_and_key_rotation_immediately_invalidate_viewer_snapshot_and_co
 
     let agent_one = pubkey_for_secret([11u8; 32]);
     let agent_two = pubkey_for_secret([12u8; 32]);
-    host.with_conversation_key(agent_one.clone(), |_, _, _| Ok(()))
-        .await
-        .unwrap();
-    host.with_conversation_key(agent_two.clone(), |_, _, _| Ok(()))
-        .await
-        .unwrap();
+    host.with_conversations({
+        let peer = agent_one.clone();
+        move |conversations, _| {
+            let _ = conversations.conversation_key(&peer)?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    host.with_conversations({
+        let peer = agent_two.clone();
+        move |conversations, _| {
+            let _ = conversations.conversation_key(&peer)?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(host.conversation_cache_len(), 2);
 
     let viewer_two = host.rotate_key_for_test([2u8; 32]);
@@ -1102,9 +1114,15 @@ async fn sign_out_and_key_rotation_immediately_invalidate_viewer_snapshot_and_co
     assert_eq!(host.matches_cached_viewer(&viewer_two), Some(Ok(true)));
 
     let generation_two = host.generation();
-    host.with_conversation_key(agent_one.clone(), |_, _, _| Ok(()))
-        .await
-        .unwrap();
+    host.with_conversations({
+        let peer = agent_one.clone();
+        move |conversations, _| {
+            let _ = conversations.conversation_key(&peer)?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(host.conversation_cache_len(), 1);
 
     let (departing, fence) = host.prepare_sign_out().unwrap();
@@ -1118,7 +1136,13 @@ async fn sign_out_and_key_rotation_immediately_invalidate_viewer_snapshot_and_co
     ));
     assert!(host.viewer().await.is_err());
     assert!(host
-        .with_conversation_key(agent_one.clone(), |_, _, _| Ok(()))
+        .with_conversations({
+            let peer = agent_one.clone();
+            move |conversations, _| {
+                let _ = conversations.conversation_key(&peer)?;
+                Ok(())
+            }
+        })
         .await
         .is_err());
 
@@ -1169,8 +1193,12 @@ async fn cached_conversation_keys_decrypt_identically_to_nip44_decrypt_across_ag
                 let reference =
                     nip44::decrypt(&viewer_nostr_secret, &agent_nostr_public, &ciphertext).unwrap();
                 let cached = host
-                    .with_conversation_key(agent_hex.clone(), move |conversation, _, _| {
-                        decrypt_with_conversation(conversation, &ciphertext)
+                    .with_conversations({
+                        let peer = agent_hex.clone();
+                        move |conversations, _| {
+                            let conversation = conversations.conversation_key(&peer)?;
+                            decrypt_with_conversation(&conversation, &ciphertext)
+                        }
                     })
                     .await
                     .unwrap();
@@ -1190,9 +1218,90 @@ async fn conversation_cache_is_bounded_and_evicts_oldest_entries() {
         let mut bytes = [0u8; 32];
         bytes[24..32].copy_from_slice(&(index as u64).to_be_bytes());
         let peer = pubkey_for_secret(bytes);
-        host.with_conversation_key(peer, |_, _, _| Ok(()))
-            .await
-            .unwrap();
+        host.with_conversations(move |conversations, _| {
+            let _ = conversations.conversation_key(&peer)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
     assert_eq!(host.conversation_cache_len(), MAX_CONVERSATION_KEYS);
+}
+
+#[tokio::test]
+async fn cached_conversation_keys_are_zeroized_on_eviction_rotation_and_sign_out() {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+
+    let host = IdentityHost::fixture_with_secret([6u8; 32]);
+    let peer_a = pubkey_for_secret([31u8; 32]);
+
+    let first_weak = {
+        let first = host
+            .with_conversations({
+                let peer = peer_a.clone();
+                move |conversations, _| conversations.conversation_key(&peer)
+            })
+            .await
+            .unwrap();
+        let second = host
+            .with_conversations({
+                let peer = peer_a.clone();
+                move |conversations, _| conversations.conversation_key(&peer)
+            })
+            .await
+            .unwrap();
+        assert_zeroize_on_drop(&*first);
+        assert!(Arc::ptr_eq(&first, &second));
+        Arc::downgrade(&first)
+    };
+    assert_eq!(first_weak.strong_count(), 1);
+
+    host.rotate_key_for_test([7u8; 32]);
+    assert_eq!(first_weak.strong_count(), 0);
+    assert!(first_weak.upgrade().is_none());
+
+    let evicted_weak = {
+        let entry = host
+            .with_conversations({
+                let peer = peer_a.clone();
+                move |conversations, _| conversations.conversation_key(&peer)
+            })
+            .await
+            .unwrap();
+        assert_zeroize_on_drop(&*entry);
+        Arc::downgrade(&entry)
+    };
+    assert_eq!(evicted_weak.strong_count(), 1);
+
+    for index in 1..=MAX_CONVERSATION_KEYS {
+        let mut bytes = [0u8; 32];
+        bytes[24..32].copy_from_slice(&(index as u64 + 1000).to_be_bytes());
+        let peer = pubkey_for_secret(bytes);
+        host.with_conversations(move |conversations, _| {
+            let _ = conversations.conversation_key(&peer)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(host.conversation_cache_len(), MAX_CONVERSATION_KEYS);
+    assert_eq!(evicted_weak.strong_count(), 0);
+    assert!(evicted_weak.upgrade().is_none());
+
+    let sign_out_weak = {
+        let entry = host
+            .with_conversations({
+                let peer = peer_a.clone();
+                move |conversations, _| conversations.conversation_key(&peer)
+            })
+            .await
+            .unwrap();
+        assert_zeroize_on_drop(&*entry);
+        Arc::downgrade(&entry)
+    };
+    assert_eq!(sign_out_weak.strong_count(), 1);
+
+    host.close();
+    assert_eq!(sign_out_weak.strong_count(), 0);
+    assert!(sign_out_weak.upgrade().is_none());
 }

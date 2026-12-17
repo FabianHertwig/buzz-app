@@ -233,7 +233,7 @@ pub(crate) async fn decode_observer_with_host(
     host: &IdentityHost,
     event: AgentEvent,
 ) -> Result<Value> {
-    host.with_conversations(move |conversations, viewer, _| {
+    host.with_conversations(move |conversations, viewer| {
         if event.kind != 24200 {
             return Err("Invalid observer envelope".into());
         }
@@ -352,7 +352,9 @@ pub(crate) fn decode_archive(
     let agent = NostrPublicKey::from_hex(&event.pubkey).map_err(|_| "Invalid agent envelope")?;
     let conversation =
         ConversationKey::derive(&secret, &agent).map_err(|_| "Invalid encrypted agent envelope")?;
-    decode_archive_with_conversation(&conversation, viewer, event, history)
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+    bytes.copy_from_slice(conversation.as_bytes());
+    decode_archive_with_conversation(&bytes, viewer, event, history)
 }
 
 pub(crate) fn decode_archive_with_conversations(
@@ -370,7 +372,7 @@ pub(crate) fn decode_archive_with_conversations(
 
 #[cfg(test)]
 fn decode_archive_with_conversation(
-    conversation: &ConversationKey,
+    conversation: &[u8; 32],
     viewer: &str,
     event: &AgentEvent,
     history: bool,
@@ -399,7 +401,7 @@ fn validate_archive_envelope(viewer: &str, event: &AgentEvent, history: bool) ->
     Ok(())
 }
 
-fn decrypt_archive_payload(conversation: &ConversationKey, event: &AgentEvent) -> Result<Value> {
+fn decrypt_archive_payload(conversation: &[u8; 32], event: &AgentEvent) -> Result<Value> {
     let text = decrypt_with_conversation(conversation, &event.content)
         .map_err(|_| "Invalid encrypted agent envelope".to_owned())?;
     if text.len() > 65535 {
@@ -659,8 +661,9 @@ async fn read_agent_memories(
     }
     if let Some(name) = slug.clone() {
         let target = agent.clone();
-        let address = host.with_conversation_key(target, move |conversation, _, _| {
-            memory_address(conversation, &name)
+        let address = host.with_conversations(move |conversations, _| {
+            let conversation = conversations.conversation_key(&target)?;
+            memory_address(&ConversationKey::new(**conversation), &name)
         });
         let Ok(address) = tokio::time::timeout_at(deadline, address).await else {
             return Ok(unread_memories());
@@ -727,7 +730,7 @@ fn decode_page<'a>(
     ended: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> impl std::future::Future<Output = Result<()>> + 'a {
     let (viewer, agent) = (viewer.to_owned(), agent.to_owned());
-    host.with_conversations(move |conversations, now, _| {
+    host.with_conversations(move |conversations, now| {
         if !key(&agent) || agent == now || now != viewer || records.len() > MEMORY_EVENTS {
             return Err("Invalid memory target".into());
         }
@@ -736,7 +739,7 @@ fn decode_page<'a>(
             .map_err(|_| "Invalid memory target".to_owned())?;
         decode_memory_events_with_conversation(
             &decoder,
-            &conversation,
+            &ConversationKey::new(**conversation),
             now,
             &viewer,
             &agent,
@@ -2436,141 +2439,5 @@ mod tests {
 
         event.id = "0".repeat(64);
         assert!(verified(&event).is_err());
-    }
-
-    #[tokio::test]
-    #[ignore = "performance benchmark; run with --release -- --ignored --nocapture"]
-    async fn bench_telemetry_ecdh_cache_1000_frames() {
-        use std::time::Instant;
-
-        let viewer_secret = [31u8; 32];
-        let host = IdentityHost::fixture_with_secret(viewer_secret);
-        let viewer = host.viewer().await.unwrap();
-        let viewer_nostr_secret = NostrSecretKey::from_slice(&viewer_secret).unwrap();
-        let viewer_nostr_public = NostrPublicKey::from_hex(&viewer).unwrap();
-
-        let agent_secrets = [[41u8; 32], [42u8; 32], [43u8; 32], [44u8; 32]];
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        let make_batch = |offset: usize| -> Vec<AgentEvent> {
-            (0..1000usize)
-                .map(|index| {
-                    let seq = offset + index;
-                    let agent_secret = agent_secrets[index % agent_secrets.len()];
-                    let agent_nostr_secret = NostrSecretKey::from_slice(&agent_secret).unwrap();
-                    let agent_pair = Keypair::from_secret_key(
-                        &secp256k1::SecretKey::from_secret_bytes(agent_secret).unwrap(),
-                    );
-                    let agent_hex = agent_pair.x_only_public_key().0.to_string();
-                    let payload = format!(
-                        r#"{{"kind":"tool_progress","turnId":"turn-{}","channelId":"channel-main","seq":{seq},"payload":{{"detail":"{}"}}}}"#,
-                        seq / 4,
-                        "z".repeat(256)
-                    );
-                    let content = nip44::encrypt(
-                        &agent_nostr_secret,
-                        &viewer_nostr_public,
-                        &payload,
-                        nip44::Version::V2,
-                    )
-                    .unwrap();
-                    signed_event_at(
-                        &agent_secret,
-                        24200,
-                        vec![
-                            vec!["p".into(), viewer.clone()],
-                            vec!["agent".into(), agent_hex],
-                            vec!["frame".into(), "telemetry".into()],
-                        ],
-                        content,
-                        now,
-                    )
-                })
-                .collect()
-        };
-
-        let events_before = make_batch(0);
-        let events_after = make_batch(10_000);
-
-        let start_uncached_decrypt = Instant::now();
-        for event in &events_before {
-            let agent_public = NostrPublicKey::from_hex(&event.pubkey).unwrap();
-            let plain =
-                nip44::decrypt(&viewer_nostr_secret, &agent_public, &event.content).unwrap();
-            std::hint::black_box(plain);
-        }
-        let uncached_decrypt_ms = start_uncached_decrypt.elapsed().as_secs_f64() * 1000.0;
-
-        let events_for_cached = events_before.clone();
-        let start_cached_decrypt = Instant::now();
-        host.with_conversations(move |conversations, _, _| {
-            for event in &events_for_cached {
-                let conversation = conversations.conversation_key(&event.pubkey)?;
-                let plain = decrypt_with_conversation(&conversation, &event.content)?;
-                std::hint::black_box(plain);
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
-        let cached_decrypt_ms = start_cached_decrypt.elapsed().as_secs_f64() * 1000.0;
-
-        let start_uncached_full = Instant::now();
-        for event in &events_before {
-            let decoded = decode_archive(&viewer_secret, &viewer, event, false).unwrap();
-            std::hint::black_box(decoded);
-        }
-        let uncached_full_ms = start_uncached_full.elapsed().as_secs_f64() * 1000.0;
-
-        let events_for_fresh = events_after.clone();
-        let start_cached_fresh = Instant::now();
-        host.with_conversations(move |conversations, current, _| {
-            for event in &events_for_fresh {
-                let decoded =
-                    decode_archive_with_conversations(conversations, current, event, false)?;
-                std::hint::black_box(decoded);
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
-        let cached_fresh_ms = start_cached_fresh.elapsed().as_secs_f64() * 1000.0;
-
-        let events_for_repeat = events_after;
-        let start_cached_repeat = Instant::now();
-        host.with_conversations(move |conversations, current, _| {
-            for event in &events_for_repeat {
-                let decoded =
-                    decode_archive_with_conversations(conversations, current, event, false)?;
-                std::hint::black_box(decoded);
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
-        let cached_repeat_ms = start_cached_repeat.elapsed().as_secs_f64() * 1000.0;
-
-        println!(
-            "BENCH_B_DECRYPT frames=1000 before_ms={uncached_decrypt_ms:.2} before_fps={:.0} after_ms={cached_decrypt_ms:.2} after_fps={:.0} speedup={:.2}x",
-            1000.0 / (uncached_decrypt_ms / 1000.0),
-            1000.0 / (cached_decrypt_ms / 1000.0),
-            uncached_decrypt_ms / cached_decrypt_ms
-        );
-        println!(
-            "BENCH_B_FULL_FRESH frames=1000 before_ms={uncached_full_ms:.2} before_fps={:.0} after_ms={cached_fresh_ms:.2} after_fps={:.0} speedup={:.2}x",
-            1000.0 / (uncached_full_ms / 1000.0),
-            1000.0 / (cached_fresh_ms / 1000.0),
-            uncached_full_ms / cached_fresh_ms
-        );
-        println!(
-            "BENCH_B_FULL_REPEAT frames=1000 before_ms={uncached_full_ms:.2} before_fps={:.0} after_ms={cached_repeat_ms:.2} after_fps={:.0} speedup={:.2}x",
-            1000.0 / (uncached_full_ms / 1000.0),
-            1000.0 / (cached_repeat_ms / 1000.0),
-            uncached_full_ms / cached_repeat_ms
-        );
-        assert_eq!(host.conversation_cache_len(), agent_secrets.len());
     }
 }
