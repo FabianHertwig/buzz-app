@@ -19,11 +19,23 @@ test.use({
   video: "on",
 });
 
-test("a new Ask chat stays in the selected agent’s recent chats", async ({
+async function chatLifetime(page, channel) {
+  return page.evaluate(async (id) => {
+    if (!window.localAgentFixture?.ready()) return "loading";
+    const session = window.localAgentFixture
+      .services()
+      .relay.snapshot().session;
+    const chat = session?.channels.get(id);
+    if (!chat || chat.cached || chat.metadataCached) return "loading";
+    return (await session.channelDetails.load(id)).ttlSeconds ?? null;
+  }, channel);
+}
+
+test("a new Ask chat reopens from recents and stays ongoing when filed from the docked toolbar", async ({
   page,
   app,
 }) => {
-  await page.goto(app.origin);
+  await open(page, app);
   const ask = page.getByRole("button", { name: "Ask an agent", exact: true });
   await ask.click();
   const panel = page.getByRole("dialog", { name: "Ask an agent", exact: true });
@@ -45,6 +57,138 @@ test("a new Ask chat stays in the selected agent’s recent chats", async ({
       .getByRole("region", { name: "Chat messages" })
       .getByText("Plan the field trip", { exact: true }),
   ).toBeVisible();
+
+  const channel = app.report.soloCreations[0].tags.find(
+    ([tag]) => tag === "h",
+  )[1];
+  await panel.getByRole("button", { name: "Chat actions" }).click();
+  await page.getByRole("menuitem", { name: "Open chat in side panel" }).click();
+  const side = page.locator("[data-panel-workspace]");
+  await expect(side.getByRole("textbox")).toBeVisible();
+  expect(await chatLifetime(page, channel)).toBe(604800);
+  await side.getByRole("button", { name: "Chat actions" }).click();
+  await page.getByRole("menuitem", { name: "Move to", exact: true }).focus();
+  await page.keyboard.press("ArrowRight");
+  await page.getByRole("menuitem", { name: "Create new…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Move to new workspace" });
+  const name = dialog.getByRole("textbox", { name: "Name", exact: true });
+  await name.fill("Field trips");
+  // The broker stores this assignment, but its acknowledgement is lost.
+  await page.route(
+    "**/sidebar-assignment",
+    async (route) => {
+      const response = await route.fetch({
+        headers: {
+          ...(await route.request().allHeaders()),
+          connection: "close",
+        },
+      });
+      expect(response.ok()).toBe(true);
+      app.report.sidebarAssignmentFailures ??= [];
+      app.report.sidebarAssignmentFailures.push(route.request().url());
+      await route.fulfill({
+        status: 502,
+        json: { error: "Assignment acknowledgement lost" },
+      });
+    },
+    { times: 1 },
+  );
+  await name.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  await page.reload();
+  const saved = page
+    .locator("[data-sidebar-card]")
+    .filter({ has: page.locator("summary", { hasText: "Field trips" }) });
+  await expect(saved.locator(`[data-channel-id="${channel}"]`)).toBeVisible();
+  await expect.poll(() => chatLifetime(page, channel)).toBeNull();
+});
+
+test("a docked chat survives a refused history filing and both Retry buttons respect its newer workspace", async ({
+  page,
+  app,
+}) => {
+  await open(page, app);
+  const refuseAssignment = () =>
+    page.route(
+      "**/sidebar-assignment",
+      async (route) => {
+        app.report.sidebarAssignmentFailures ??= [];
+        app.report.sidebarAssignmentFailures.push(route.request().url());
+        await route.fulfill({ status: 502, json: { error: "Filing refused" } });
+      },
+      { times: 1 },
+    );
+  await refuseAssignment();
+  await page.getByRole("button", { name: "Ask an agent", exact: true }).click();
+  const panel = page.getByRole("dialog", { name: "Ask an agent", exact: true });
+  const input = panel.getByRole("textbox", { name: "Message Local tester" });
+  await input.fill("Plan the itinerary");
+  await input.press("Enter");
+  const historyRetry = page.getByRole("button", { name: "Retry filing" });
+  await expect(historyRetry).toBeVisible();
+  const channel = app.report.soloCreations[0].tags.find(
+    ([tag]) => tag === "h",
+  )[1];
+  await input.fill("Keep this follow-up");
+  await panel.getByRole("button", { name: "Chat actions" }).click();
+  await page.getByRole("menuitem", { name: "Open chat in side panel" }).click();
+  const side = page.locator("[data-panel-workspace]");
+  await expect(side.getByRole("textbox")).toHaveText("Keep this follow-up");
+  expect(await chatLifetime(page, channel)).toBe(604800);
+
+  await side.getByRole("button", { name: "Chat actions" }).click();
+  await page.getByRole("menuitem", { name: "Move to", exact: true }).focus();
+  await page.keyboard.press("ArrowRight");
+  await page.getByRole("menuitem", { name: "Create new…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Move to new workspace" });
+  const name = dialog.getByRole("textbox", { name: "Name", exact: true });
+  await name.fill("First destination");
+  await refuseAssignment();
+  await name.press("Enter");
+  await expect(dialog.getByRole("alert")).toContainText("Chat kept");
+  await expect.poll(() => chatLifetime(page, channel)).toBeNull();
+
+  const second = await page.context().newPage();
+  await second.goto(app.origin);
+  await expect.poll(() => chatLifetime(second, channel)).toBeNull();
+  await second.evaluate(async (id) => {
+    const prefs = window.localAgentFixture.services().relay.snapshot()
+      .session.sidebarPreferences;
+    await prefs.refresh();
+    await prefs.createAndAssign(id, {
+      id: "newer-choice",
+      name: "Newer destination",
+    });
+  }, channel);
+  await page.bringToFront();
+  const refreshPlacement = () =>
+    page.evaluate(async (id) => {
+      const session =
+        window.localAgentFixture?.ready() &&
+        window.localAgentFixture.services().relay.snapshot().session;
+      if (!session) return;
+      await session.sidebarPreferences.refresh();
+      return session.sidebarPreferences.snapshot().data?.assignments[id];
+    }, channel);
+  await expect.poll(refreshPlacement).toBe("newer-choice");
+  await dialog.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText("moved elsewhere");
+  await dialog
+    .getByRole("contentinfo")
+    .getByRole("button", { name: "Close", exact: true })
+    .click();
+  await expect(dialog).toHaveCount(0);
+  const historyResponse = page.waitForResponse((res) =>
+    res.url().endsWith("/sidebar-assignment"),
+  );
+  await historyRetry.focus();
+  await historyRetry.press("Enter");
+  expect((await historyResponse).ok()).toBe(true);
+  await page.reload();
+  await expect.poll(refreshPlacement).toBe("newer-choice");
+  await expect.poll(() => chatLifetime(page, channel)).toBeNull();
+  expect(app.report.detailsPublications).toHaveLength(1);
+  await second.close();
 });
 
 test("an Ask chat brings follow-ups into view and disappears after archiving", async ({
@@ -444,6 +588,39 @@ test.describe("docking an Ask chat", () => {
     ).toBeVisible();
     await expect(composer).toHaveText("Keep this docking draft");
     expect(await placement()).toBe(`ask-agent:${agent}`);
+    // Refuse filing after retention has been confirmed.
+    await page.route(
+      "**/sidebar-assignment",
+      async (route) => {
+        expect(app.report.detailsPublications.at(-1).tags).toContainEqual([
+          "ttl",
+          "",
+        ]);
+        app.report.sidebarAssignmentFailures ??= [];
+        app.report.sidebarAssignmentFailures.push(route.request().url());
+        await route.fulfill({
+          status: 502,
+          json: { error: "Workspace move refused" },
+        });
+      },
+      { times: 1 },
+    );
+    await hoverWorkspace();
+    await page.mouse.up();
+    await expect(
+      page
+        .getByText(
+          "Chat kept. Couldn’t move it to this workspace. Try again.",
+          { exact: true },
+        )
+        .first(),
+    ).toBeVisible();
+    await expect.poll(placement).toBe(`ask-agent:${agent}`);
+    await page.reload();
+    await expect.poll(placement).toBe(`ask-agent:${agent}`);
+    await reopen();
+    await expect(composer).toHaveText("Keep this docking draft");
+    expect(await chatLifetime(page, earlier)).toBeNull();
     // Filing is also available from pages that have no conversation pane.
     await panel
       .getByRole("button", { name: "Back to Ask", exact: true })
@@ -455,20 +632,14 @@ test.describe("docking an Ask chat", () => {
     await page.mouse.up();
     await expect(panel).toHaveCount(0);
     await expect.poll(placement).toBe("saved-chats");
-    expect(app.report.detailsPublications).toEqual([
-      expect.objectContaining({
-        tags: expect.arrayContaining([
-          ["h", earlier],
-          ["ttl", ""],
-        ]),
-      }),
-    ]);
     await expect(
       page.locator("[data-solo-focus-pane]").getByRole("textbox"),
     ).toHaveText("Keep this docking draft");
     await expect(workspace).not.toHaveAttribute("data-tab-drop-target");
     await page.reload();
     await expect.poll(placement).toBe("saved-chats");
+    await expect.poll(() => chatLifetime(page, earlier)).toBeNull();
+    expect(app.report.detailsPublications).toHaveLength(1);
     await expect(
       page.locator("[data-solo-focus-pane]").getByRole("textbox"),
     ).toHaveText("Keep this docking draft");

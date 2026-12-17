@@ -8,6 +8,8 @@ export const SOLO_NAMED_LABEL = "buzz.session.named";
  * metadata. Presentation and composition only; ordinary channel permissions
  * remain the access authority. Conversion to a channel clears it. */
 export const SOLO_LABEL = "buzz.solo";
+/** Marks chats created by Ask even when their separate history filing fails. */
+export const ASK_CHAT_LABEL = "buzz.solo.ask";
 
 export const SOLO_ACCESS_DISCLOSURE =
   "Everyone in this community will be able to read this chat’s full history and Canvas, including its workspace folders and agent instructions.";

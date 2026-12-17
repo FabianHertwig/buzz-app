@@ -33,6 +33,7 @@ import {
   legacyWorkspaceRecipeCoordinate,
   parseLineup,
 } from "../channel-templates/model";
+import { ASK_CHAT_LABEL, ownSolo } from "../solo/labels";
 import { projectTemplateId, templateEntry } from "../solo/workspace";
 import { createChannelKit } from "../channel-templates/capability";
 import { channelTemplates } from "../channel-templates/local";
@@ -2982,6 +2983,14 @@ export function createRelaySession(
       );
   }
   const sidebarPreferences = createSidebarPreferencesStore({
+    hasAskLabel: (id) => {
+      const channel = channels.queries.get?.(id);
+      return (
+        ownSolo(channel, transport?.viewer) &&
+        !!channel?.labels?.includes(ASK_CHAT_LABEL)
+      );
+    },
+    channelDetails: details.capability,
     read: readPreferences,
     readAfterWrite: (signal) => readPreferences(signal, "strong"),
     available: !!transport?.decodeSidebarPreferences,

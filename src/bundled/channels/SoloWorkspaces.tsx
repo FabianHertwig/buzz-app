@@ -1178,13 +1178,18 @@ export function SoloWorkspaces({
           session={session}
           moveConversation
           close={() => setCreatingFor(undefined)}
-          create={(section) => {
+          create={(section, retry) => {
             if (
               !preferences.writable ||
               prepareSoloMove(session, creatingFor.id)
             )
               throw new Error("Workspaces are unavailable. Try again.");
-            return preferences.createAndAssign(creatingFor.id, section);
+            return preferences.createAndAssign(
+              creatingFor.id,
+              section,
+              undefined,
+              retry,
+            );
           }}
         />
       )}

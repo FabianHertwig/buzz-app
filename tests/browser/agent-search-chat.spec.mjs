@@ -124,3 +124,68 @@ test("Ask offers an owned agent and closes when the sidebar is clicked", async (
   await page.keyboard.press("Escape");
   await expect(ask).toBeFocused();
 });
+
+test.describe("Ask with two owned agents", () => {
+  test.use({
+    channelCreation: false,
+    channelLifecycle: true,
+    newChatCreation: true,
+    soloAgentNames: ["Owned Honey", "Owned Willow"],
+  });
+
+  test("switching agents keeps the question and sends it only to the new agent", async ({
+    page,
+    app,
+  }) => {
+    const [honey, willow] = app.soloAgents;
+    await page.goto(app.origin);
+    await page.getByRole("button", { name: "Ask an agent" }).click();
+    const panel = page.getByRole("dialog", { name: "Ask an agent" });
+    const original = panel.getByRole("textbox", {
+      name: "Message Owned Honey",
+    });
+    await original.pressSequentially("@Owned Ho");
+    await page
+      .getByRole("option")
+      .and(page.locator(`[data-completion-id="${honey.pubkey}"]`))
+      .click();
+    await original.pressSequentially("Summarize this");
+    const question = "@Owned Honey Summarize this";
+    await expect(original).toHaveJSProperty("value", question);
+
+    await panel
+      .getByRole("button", { name: "Choose agent. Selected: Owned Honey" })
+      .click();
+    await panel
+      .getByRole("button", { name: "Owned Willow", exact: true })
+      .click();
+    const retargeted = panel.getByRole("textbox", {
+      name: "Message Owned Willow",
+    });
+    await expect(retargeted).toHaveJSProperty("value", question);
+    await retargeted.press("Enter");
+    await expect(
+      panel
+        .getByRole("region", { name: "Chat messages" })
+        .getByText(question, { exact: true }),
+    ).toBeVisible();
+
+    const createdChats = () =>
+      app.report.publications
+        .map(({ event }) => event)
+        .filter((event) => event.kind === 9007);
+    await expect.poll(() => createdChats().length).toBe(1);
+    const [chat] = createdChats();
+    expect(
+      chat.tags.filter(([name]) => name === "p").map(([, key]) => key),
+    ).toEqual([willow.pubkey]);
+    const sentQuestions = () =>
+      app.report.publications
+        .map(({ event }) => event)
+        .filter((event) => event.kind === 9 && event.content === question);
+    await expect.poll(() => sentQuestions().length).toBe(1);
+    expect(sentQuestions()[0].tags.filter(([name]) => name === "p")).toEqual([
+      ["p", willow.pubkey],
+    ]);
+  });
+});

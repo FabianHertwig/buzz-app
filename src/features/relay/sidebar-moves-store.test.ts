@@ -1,5 +1,7 @@
 import { assert, expect, it, vi } from "vitest";
 import { createSidebarPreferencesStore } from "./sidebar-preferences-store";
+import type { ChannelDetailsCapability } from "./channel-details";
+import type { ChannelDetails } from "./channel-details-protocol";
 import type {
   SidebarAssignmentIntent,
   SidebarMuteMutator,
@@ -17,7 +19,7 @@ function deferred<T>() {
   });
   return { promise, resolve, reject };
 }
-async function setup() {
+async function setup(channelDetails?: ChannelDetailsCapability) {
   let data: SidebarPreferences = {
     sections: [
       { id: "work", name: "Work", order: 0 },
@@ -82,6 +84,7 @@ async function setup() {
   const owner = createSidebarPreferencesStore({
     read,
     readAfterWrite,
+    channelDetails,
     available: true,
     write: assignment,
     writeStar: star,
@@ -100,6 +103,76 @@ async function setup() {
     sort,
   };
 }
+
+async function setupAskChat() {
+  let details: ChannelDetails = {
+    channelId: "alpha",
+    name: "Field trips",
+    description: "",
+    version: "1",
+    visibility: "private",
+    labels: ["buzz.solo"],
+    canEdit: true,
+    ttlSeconds: 604800,
+  };
+  const save = vi.fn<ChannelDetailsCapability["save"]>(async (base, draft) => {
+    details = { ...base, ...draft };
+  });
+  const h = await setup({
+    available: true,
+    load: async () => details,
+    save,
+    snapshot: () => undefined,
+    check: async () => undefined,
+    subscribe: () => () => {},
+  });
+  await h.prefs.createAndAssign("alpha", {
+    id: "ask-agent:honey",
+    name: "Chats with Honey",
+  });
+  return { ...h, save, lifetime: () => details.ttlSeconds };
+}
+
+it("keeps a queued Ask chat before filing it when the preceding move was refused", async () => {
+  const h = await setupAskChat();
+  try {
+    h.save.mockRejectedValueOnce(new Error("Lifetime refused"));
+    const first = expect(h.prefs.assign("alpha", "work")).rejects.toThrow(
+      "Lifetime refused",
+    );
+    const second = h.prefs.assign("alpha", "later");
+    await Promise.all([first, second]);
+    expect((await h.read()).assignments.alpha).toBe("later");
+    expect(h.lifetime()).toBeUndefined();
+  } finally {
+    h.owner.dispose();
+  }
+});
+
+it("shows a filed Ask chat after Favorites fails and preserves a newer workspace on retry", async () => {
+  const h = await setupAskChat();
+  try {
+    await h.prefs.setStar("alpha", true);
+    h.star.mockRejectedValueOnce(new Error("Favorites offline"));
+    await expect(h.prefs.assign("alpha", "work")).rejects.toThrow(
+      "Workspace saved",
+    );
+    expect(h.prefs.snapshot().data).toMatchObject({
+      assignments: { alpha: "work" },
+      starred: ["alpha"],
+    });
+    expect((await h.read()).assignments.alpha).toBe("work");
+    expect(h.lifetime()).toBeUndefined();
+
+    // Another device moves the chat before the user retries the Favorites step.
+    await h.assignment({ channelId: "alpha", sectionId: "later" });
+    await h.prefs.refresh();
+    await expect(h.prefs.retryMove("alpha")).rejects.toThrow("moved elsewhere");
+    expect((await h.read()).assignments.alpha).toBe("later");
+  } finally {
+    h.owner.dispose();
+  }
+});
 
 it("cleans up a confirmed deletion without recording a user move", async () => {
   const h = await setup();

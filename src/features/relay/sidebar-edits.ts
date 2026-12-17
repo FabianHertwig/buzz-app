@@ -1,3 +1,4 @@
+import { isAskWorkspace } from "../solo/ask-workspace-id.ts";
 import { isSidebarSortMode } from "./sidebar-sort.ts";
 import {
   projectSidebarPreferences,
@@ -139,6 +140,11 @@ export function validSidebarAssignment(
       ? !!createSection
       : validSidebarChannelId(channelId)) &&
     (sectionId === undefined || validSidebarChannelId(sectionId)) &&
+    (intent.expectedSectionId === undefined ||
+      (!!channelId &&
+        (intent.expectedSectionId === null ||
+          (typeof intent.expectedSectionId === "string" &&
+            validSidebarChannelId(intent.expectedSectionId))))) &&
     (reclaim === undefined ||
       (reclaim !== null &&
         !!channelId &&
@@ -234,6 +240,19 @@ export function editSidebarAssignment(
 ): Record<string, unknown> {
   const { channelId, sectionId, createSection, reclaim } = intent;
   const section = createSection?.id ?? sectionId;
+  const assignments = current.assignments as SidebarGroups["assignments"];
+  if (intent.expectedSectionId !== undefined && channelId) {
+    const placement = assignments[channelId] ?? null;
+    // Retrying initial history filing must never reclaim a chat already saved.
+    if (
+      intent.expectedSectionId === null &&
+      placement &&
+      isAskWorkspace(section)
+    )
+      return current;
+    if (placement !== intent.expectedSectionId && placement !== section)
+      throw new Error("The conversation moved to another workspace.");
+  }
   const existing = current.sections as SidebarGroups["sections"];
   const sections = [...existing];
   if (createSection) {
@@ -261,7 +280,6 @@ export function editSidebarAssignment(
     throw new Error("Sidebar group no longer exists");
   const writes: [string[], unknown][] =
     channelId === undefined ? [] : [[["a", channelId], section ?? null]];
-  const assignments = current.assignments as SidebarGroups["assignments"];
   if (
     current.sectionOrder !== undefined &&
     channelId !== undefined &&

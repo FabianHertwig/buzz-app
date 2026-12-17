@@ -505,11 +505,15 @@ export type SidebarSectionEdit = Readonly<{
   name?: string | undefined;
   icon?: string | null | undefined;
 }>;
+/** Holds the source confirmed by the first attempt while a workspace dialog is open. */
+export type SidebarMoveRetry = { expectedSectionId?: string | null };
 export type SidebarAssignmentIntent = Readonly<{
   /** Omit only when creating an empty section. */
   channelId?: string;
   sectionId?: string;
   createSection?: SidebarSectionDraft & Readonly<{ position?: "first" }>;
+  /** A guarded move expects this workspace, or null for an unfiled chat. */
+  expectedSectionId?: string | null;
   /** A verified archived chat filing that may make room for one new filing. */
   reclaim?: Readonly<{ channelId: string; sectionId: string }>;
 }>;

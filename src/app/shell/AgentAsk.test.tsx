@@ -294,28 +294,9 @@ it("shows a rejected Ask message and retries the original signed message", async
   expect(screen.getByText("Keep my question")).toBeVisible();
 });
 
-it("keeps a temporary chat ongoing before filing it, and leaves it in Ask if that change is refused", async () => {
+it("keeps Ask open for a refused move and waits for the retry before navigating", async () => {
   const { session, navigation, assign } = fixture();
-  const base = {
-    channelId: "second-chat",
-    version: "current",
-    canEdit: true,
-    name: "Second chat",
-    description: "Preserve the source links",
-    ttlSeconds: 604800,
-  };
-  const save = vi
-    .fn()
-    .mockRejectedValueOnce(new Error("Refused"))
-    .mockResolvedValueOnce(undefined);
-  Object.assign(session, {
-    channelDetails: {
-      available: true,
-      snapshot: () => undefined,
-      load: async () => base,
-      save,
-    },
-  });
+  assign.mockRejectedValueOnce(new Error("Refused"));
   const user = userEvent.setup();
   render(
     <ToastProvider>
@@ -340,7 +321,6 @@ it("keeps a temporary chat ongoing before filing it, and leaves it in Ask if tha
   };
   await move();
   await screen.findByText("Could not move the chat. Try again.");
-  expect(assign).not.toHaveBeenCalled();
   expect(navigation.open).not.toHaveBeenCalled();
   let finish!: () => void;
   assign.mockImplementationOnce(
@@ -357,10 +337,6 @@ it("keeps a temporary chat ongoing before filing it, and leaves it in Ask if tha
   await waitFor(() =>
     expect(assign).toHaveBeenCalledWith("second-chat", "workspace"),
   );
-  expect(save).toHaveBeenLastCalledWith(base, {
-    ...base,
-    ttlSeconds: undefined,
-  });
   expect(navigation.open).toHaveBeenCalledWith(
     expect.objectContaining({ channelId: "second-chat" }),
   );

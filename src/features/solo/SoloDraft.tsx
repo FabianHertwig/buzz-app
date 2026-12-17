@@ -5,6 +5,7 @@ import {
   canonicalDetailsName,
   detailsDraftErrors,
 } from "../relay/channel-details-protocol";
+import { ASK_CHAT_LABEL } from "./labels";
 import { startingChatTitle } from "./chat-title";
 import { splitPartition } from "../relay/partition";
 import {
@@ -704,7 +705,14 @@ function SoloDraftEditor({
           // Unguarded, so a restart can retry it like any New chat.
           {
             admins,
-            ...(region ? { labels: [region] } : {}),
+            ...(compact || region
+              ? {
+                  labels: [
+                    ...(compact ? [ASK_CHAT_LABEL] : []),
+                    ...(region ? [region] : []),
+                  ],
+                }
+              : {}),
           },
         );
       } catch (reason) {

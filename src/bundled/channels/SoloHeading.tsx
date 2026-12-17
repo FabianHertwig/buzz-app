@@ -242,10 +242,15 @@ export function SoloToolbar({
           moveConversation
           finalFocus={actionsTrigger}
           close={() => setCreatingWorkspace(false)}
-          create={(section) => {
+          create={(section, retry) => {
             if (!preferences.writable || prepareSoloMove(session, channel.id))
               throw new Error("Workspaces are unavailable. Try again.");
-            const moving = preferences.createAndAssign(channel.id, section);
+            const moving = preferences.createAndAssign(
+              channel.id,
+              section,
+              undefined,
+              retry,
+            );
             onMove(moving);
             return moving;
           }}

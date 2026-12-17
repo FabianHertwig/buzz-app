@@ -129,7 +129,13 @@ function validAssignmentIntent(intent) {
         ))) &&
     validSidebarAssignment(intent) &&
     Object.keys(intent).every((key) =>
-      ["channelId", "sectionId", "createSection", "reclaim"].includes(key),
+      [
+        "channelId",
+        "sectionId",
+        "createSection",
+        "reclaim",
+        "expectedSectionId",
+      ].includes(key),
     )
   );
 }

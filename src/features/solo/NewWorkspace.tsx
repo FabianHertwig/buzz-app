@@ -1,5 +1,8 @@
 import { SidebarSectionEmojiInput } from "../../bundled/channels/SidebarSectionEmojiInput";
-import type { SidebarSectionDraft } from "../relay/sidebar-preferences";
+import type {
+  SidebarMoveRetry,
+  SidebarSectionDraft,
+} from "../relay/sidebar-preferences";
 import {
   useId,
   useLayoutEffect,
@@ -49,7 +52,10 @@ export function NewWorkspace({
 }: {
   finalFocus?: ComponentProps<typeof Dialog>["finalFocus"];
   session: RelaySession;
-  create(project: SidebarSectionDraft): Promise<unknown>;
+  create(
+    project: SidebarSectionDraft,
+    retry?: SidebarMoveRetry,
+  ): Promise<unknown>;
   moveConversation?: boolean;
   close(): void;
   onCreated?(id: string): void | Promise<void>;
@@ -71,6 +77,7 @@ export function NewWorkspace({
   const [conflict, setConflict] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const pending = useRef(false);
+  const moveRetry = useRef<SidebarMoveRetry>({});
   const published = useRef<{
     template: ReturnType<typeof projectTemplate> | undefined;
   }>(undefined);
@@ -135,7 +142,9 @@ export function NewWorkspace({
       }
       const { template } = published.current;
       setSubmitted(true);
-      await create({ id, name: trimmed, ...(icon ? { icon } : {}) });
+      const section = { id, name: trimmed, ...(icon ? { icon } : {}) };
+      if (moveConversation) await create(section, moveRetry.current);
+      else await create(section);
       if (template) {
         // A confirmed save may have reported failure to its caller. Reconcile
         // the existing record before retrying its exact signed outbox intent.

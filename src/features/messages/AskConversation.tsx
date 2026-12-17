@@ -3,6 +3,7 @@ import { MessageEditScope } from "./MessageEditScope";
 import { Reading, readingPositioned } from "./use-reading";
 import { useLifecycleOffer } from "../../bundled/channels/useLifecycleOffer";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
+import { AskFilingError } from "../relay/ask-chat-assignment";
 import { isAskWorkspace } from "../solo/ask-workspace";
 import type { TabDragSource } from "../panels/useTabDrag";
 import { NewWorkspace } from "../solo/NewWorkspace";
@@ -120,28 +121,21 @@ export function AskConversation({
   );
   const actionsTrigger = useRef<HTMLButtonElement>(null);
   const notify = useToastNotification();
-  const keepChat = async () => {
-    const details = session.channelDetails;
-    if (!details?.available) {
-      if (channel.ttlSeconds) throw new Error("Chat lifetime is unavailable.");
-      return;
-    }
-    if (details.snapshot(channel.id)) await details.check(channel.id);
-    const current = await details.load(channel.id);
-    if (current.ttlSeconds !== undefined)
-      await details.save(current, { ...current, ttlSeconds: undefined });
-  };
   const moveToWorkspace = async (id: string) => {
     if (movePending.current) return;
     movePending.current = true;
     setMoving(true);
     onMoving(true);
     try {
-      await keepChat();
       await preferences.assign(channel.id, id);
       if (movePending.current) onOpenChat();
-    } catch {
-      notify("Could not move the chat. Try again.", "error");
+    } catch (error) {
+      notify(
+        error instanceof AskFilingError
+          ? error.message
+          : "Could not move the chat. Try again.",
+        "error",
+      );
     } finally {
       if (movePending.current) {
         movePending.current = false;
@@ -383,10 +377,14 @@ export function AskConversation({
                   moveConversation
                   finalFocus={actionsTrigger}
                   close={() => setCreatingWorkspace(false)}
-                  create={async (section) => {
-                    await keepChat();
-                    await preferences.createAndAssign(channel.id, section);
-                  }}
+                  create={(section, retry) =>
+                    preferences.createAndAssign(
+                      channel.id,
+                      section,
+                      undefined,
+                      retry,
+                    )
+                  }
                   onCreated={onOpenChat}
                 />
               )}

@@ -21,6 +21,25 @@ it("validates sidebar removal identifiers without normalizing their wire value",
     expect(validSidebarSectionRemoval(id)).toBe(false);
 });
 
+it("preserves a newer workspace when a saved move is retried", () => {
+  const current = {
+    version: 1,
+    sections: [
+      { id: "trips", name: "Field trips", order: 0 },
+      { id: "family", name: "Family", order: 1 },
+    ],
+    assignments: { chat: "family" },
+  };
+  const retry = {
+    channelId: "chat",
+    sectionId: "trips",
+    expectedSectionId: "ask-agent:original",
+  };
+  expect(() => editSidebarAssignment(current, 1, retry)).toThrow(
+    "moved to another workspace",
+  );
+});
+
 it("tombstones one legacy section and clears only its channel assignments", () => {
   const current = {
     version: 1,

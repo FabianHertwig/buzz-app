@@ -28,6 +28,7 @@ import {
 } from "./conversion";
 import {
   SOLO_ACCESS_DISCLOSURE,
+  ASK_CHAT_LABEL,
   SOLO_LABEL,
   soloLabels,
   soloRetainedAccessWarning,
@@ -60,7 +61,9 @@ export function canConvertToChannel(
 }
 
 const withoutSolo = (labels: readonly string[] | undefined) =>
-  (labels ?? []).filter((label) => label !== SOLO_LABEL);
+  (labels ?? []).filter(
+    (label) => label !== SOLO_LABEL && label !== ASK_CHAT_LABEL,
+  );
 
 function matchesConversion(base: ChannelDetails, receipt: ChatConversion) {
   return (

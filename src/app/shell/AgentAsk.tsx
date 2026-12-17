@@ -30,6 +30,11 @@ import {
   AskConversation,
   askConversationSpring,
 } from "../../features/messages/AskConversation";
+import {
+  projectComposerDocument,
+  readComposerDocument,
+} from "../../features/messages/composer-document";
+import { mentionDraft } from "../../features/messages/mention-draft";
 import { buzzLinkTarget } from "../../features/navigation/buzz-links";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { Navigation } from "../../features/navigation/controller";
@@ -68,6 +73,8 @@ import { AskAgentAvatar as AskAvatar } from "../../features/solo/AskAgentAvatar"
 import { AskAgentChecklist } from "../../features/solo/AskAgentChecklist";
 
 const lastAgentKey = "ask:last-agent";
+const askDraftKey = "ask";
+const askPromptKey = `${askDraftKey}:new-draft`;
 const noTabs = new Set<string>();
 
 export function AgentAsk({
@@ -90,6 +97,21 @@ export function AgentAsk({
     (picked || saved.read || saved.error ? agents[0] : undefined);
   const name = active?.managedName ?? active?.name ?? "";
   const pickAgent = (pubkey: string) => {
+    if (active && active.pubkey !== pubkey) {
+      const draft = mentionDraft(readView<unknown>(scope, askPromptKey, null));
+      const recipients = draft.recipients.filter(
+        (recipient) => recipient.pubkey !== active.pubkey,
+      );
+      if (recipients.length !== draft.recipients.length) {
+        // Keep the previous agent's name in the prompt as text.
+        const next = { ...draft, recipients };
+        if (next.document)
+          next.document = projectComposerDocument(
+            readComposerDocument(next, []),
+          ).draft.document;
+        writeView(scope, askPromptKey, next);
+      }
+    }
     setPicked(pubkey);
     writeView(scope, lastAgentKey, pubkey);
   };
@@ -620,7 +642,7 @@ function AgentAskContent({
                     />
                   </SurfaceButton>
                 ),
-                draftKey: "ask",
+                draftKey: askDraftKey,
                 recipient: { pubkey: active.pubkey, name },
                 onBusyChange: setBusy,
                 onConfirmed: (id) => void fileChat(id, project),
