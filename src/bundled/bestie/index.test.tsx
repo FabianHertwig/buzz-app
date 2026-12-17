@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { composerDOMFixture } from "../../features/messages/composer-testing";
@@ -129,50 +129,36 @@ it.each([
     detail: "profile://example",
     rootId: "b".repeat(64),
   },
-])(
-  "opens a saved Bestie content address in its original ordinary DM: %j",
-  async (params) => {
-    const h = await bestieFixture(native.invoke);
-    const Page = h.pages.snapshot()[0]?.component;
-    if (!Page) throw new Error("Missing Bestie compatibility page");
-    const controller = createNavigationController(
-      createMemoryHistory({
-        version: 1,
-        kind: "page",
-        pluginId: "buzz.bestie",
-        pageId: "bestie",
-        route: { version: 1, params },
-      }),
-    );
-    cleanups.push(controller.dispose);
-    const { entry, attempt } = controller.navigation.snapshot();
-    const navigation: PageNavigation = {
-      entryId: entry.id,
-      openingId: attempt.id,
-      target: entry.target,
-      signal: attempt.signal,
-      resolve: (target) => controller.resolve(attempt, target),
-      passThrough: (passes) => controller.passThrough(entry.id, passes),
-      position: () => undefined,
-      savePosition: () => {},
-      forSession: () => navigation,
-      complete: (result) => controller.complete(attempt, result),
-    };
-    render(<Page navigation={navigation} />);
-    const expected =
-      "detail" in params
-        ? { detail: { target: params.detail, rootId: params.rootId } }
-        : "inline" in params
-          ? { inline: params.inline, inlineMessage: params.inlineMessage }
-          : { inline: params.threadRootId, inlineMessage: params.messageId };
-    await waitFor(() =>
-      expect(controller.navigation.snapshot().entry.target).toEqual({
-        version: 1,
-        kind: "conversation",
-        scope: { viewer: h.viewer, communityOrigin: COMMUNITY },
-        channelId: "original-dm",
-        ...expected,
-      }),
-    );
-  },
-);
+])("keeps an unverified content address in the chooser: %j", async (params) => {
+  const h = await bestieFixture(native.invoke);
+  const Page = h.pages.snapshot()[0]?.component;
+  if (!Page) throw new Error("Missing Bestie compatibility page");
+  const controller = createNavigationController(
+    createMemoryHistory({
+      version: 1,
+      kind: "page",
+      pluginId: "buzz.bestie",
+      pageId: "bestie",
+      route: { version: 1, params },
+    }),
+  );
+  cleanups.push(controller.dispose);
+  const { entry, attempt } = controller.navigation.snapshot();
+  const navigation: PageNavigation = {
+    entryId: entry.id,
+    openingId: attempt.id,
+    target: entry.target,
+    signal: attempt.signal,
+    resolve: (target) => controller.resolve(attempt, target),
+    passThrough: (passes) => controller.passThrough(entry.id, passes),
+    position: () => undefined,
+    savePosition: () => {},
+    forSession: () => navigation,
+    complete: (result) => controller.complete(attempt, result),
+  };
+  render(<Page navigation={navigation} />);
+  expect(
+    await screen.findByRole("button", { name: "Create an agent" }),
+  ).toBeVisible();
+  expect(controller.navigation.snapshot().entry.target).toEqual(entry.target);
+});

@@ -4,7 +4,6 @@ import type {
   OpenTarget,
 } from "../../features/navigation/targets";
 
-type BestiePageTarget = Extract<OpenTarget, { kind: "page" }>;
 export type BestieRoute = {
   channelId: string;
   messageId: string;
@@ -32,21 +31,6 @@ export function bestieRoute(
     messageId: route.messageId,
     threadRootId: route.threadRootId,
   };
-}
-
-export function bestieThreadTarget(
-  target: BestiePageTarget,
-  route: BestieRoute,
-): BestiePageTarget {
-  return {
-    ...target,
-    route: { version: 1, params: { ...route } },
-  };
-}
-
-export function bestieBaseTarget(target: BestiePageTarget): BestiePageTarget {
-  const { route: _route, ...base } = target;
-  return base;
 }
 
 /** The thread with root `inline` read over the conversation's composer,
@@ -84,13 +68,6 @@ export function bestieInlineRoute(
   };
 }
 
-export function bestieInlineTarget(
-  target: BestiePageTarget,
-  route: BestieInlineRoute,
-): BestiePageTarget {
-  return { ...target, route: { version: 1, params: { ...route } } };
-}
-
 export type BestieDetailRoute = {
   channelId: string;
   detail: string;
@@ -110,8 +87,7 @@ export function bestieDetailRoute(
     typeof route.channelId !== "string" ||
     !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(route.channelId) ||
     typeof route.detail !== "string" ||
-    !route.detail.trim() ||
-    route.detail.length > 8192 ||
+    !/^[!-~]{1,4096}$/.test(route.detail) ||
     (route.rootId !== undefined &&
       (typeof route.rootId !== "string" || !hex.test(route.rootId)))
   )
@@ -121,13 +97,6 @@ export function bestieDetailRoute(
     detail: route.detail,
     ...(typeof route.rootId === "string" && { rootId: route.rootId }),
   };
-}
-
-export function bestieDetailTarget(
-  target: BestiePageTarget,
-  route: BestieDetailRoute,
-): BestiePageTarget {
-  return { ...target, route: { version: 1, params: { ...route } } };
 }
 
 /** Translate persisted Bestie view addresses to the shared conversation owner. */

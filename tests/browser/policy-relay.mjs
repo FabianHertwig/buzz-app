@@ -33,6 +33,7 @@ export function policyRelay({
   discovery,
   acceptPublication,
   newChatCreation = false,
+  dmIds = [],
   latencyMs = 0,
   holdOlder = true,
   holdThreadPages = false,
@@ -368,6 +369,8 @@ export function policyRelay({
             );
           else {
             const consistency =
+              (newChatCreation ||
+                (ids.length === 1 && dmIds.includes(ids[0]))) &&
               filters[0].consistency === "strong"
                 ? { consistency: "strong" }
                 : {};

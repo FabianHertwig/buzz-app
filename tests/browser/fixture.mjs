@@ -2494,6 +2494,7 @@ export const test = base.extend({
           report,
           pending,
           newChatCreation,
+          dmIds: Object.keys(dmMembers ?? {}),
           olderPageDelayMs,
           holdThreadPages,
           // The production broker advertises read-state writes for every session,
